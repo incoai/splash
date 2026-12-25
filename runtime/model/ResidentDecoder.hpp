@@ -40,7 +40,8 @@ public:
                   NemoExpertStreaming expertStreaming = {},
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
                   metal::AllocationAdmission admit = metal::admittedWithin,
-                  const std::filesystem::path &outputKeepList = {});
+                  const std::filesystem::path &outputKeepList = {},
+                  const std::filesystem::path &mtpKeepList = {});
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

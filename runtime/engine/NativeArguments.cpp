@@ -203,6 +203,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                          std::to_string(model::NemoChonk::expertsPerToken) + "]");
     } else if (option == "--output-keep-list") {
       result.outputKeepList = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--mtp-keep-list") {
+      result.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--expert-file-cache") {
       result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
@@ -275,6 +277,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--experts-per-token requires a NemoChonk target");
   } else if (!result.outputKeepList.empty()) {
     throw UsageError("--output-keep-list requires a NemoChonk target");
+  } else if (!result.mtpKeepList.empty()) {
+    throw UsageError("--mtp-keep-list requires a NemoChonk target");
   } else {
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);

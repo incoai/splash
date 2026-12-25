@@ -35,6 +35,28 @@ void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t
 // the 1000 special tokens, or of fewer rows than the draft head's base.
 std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path);
 
+// The draft head's base tokens from --mtp-keep-list's file: "# splash-draft-list
+// v1 vocab=262144", then distinct decimal ids, the most frequent first, of
+// which the first TEXT_PROXY_BASE_ROWS are the base. Refuses a shorter list and
+// one whose base lacks a special token.
+std::vector<uint32_t> readNemoDraftList(const std::filesystem::path &path);
+
+// The (proxy row, head row) pairs packProxyRows takes for a draft list's
+// tokens, into `pairs`, and their count. `tokenRows` maps a token to its row of
+// a kept head (~0 without one, which leaves the token out); null for the whole
+// head, whose rows are the ids.
+inline uint32_t nemoDraftPairs(std::span<const uint32_t> list, const uint32_t *tokenRows, uint32_t *pairs) {
+  uint32_t count = 0;
+  for (const uint32_t token : list) {
+    const uint32_t row = tokenRows ? tokenRows[token] : token;
+    if (row == ~0u) continue;
+    pairs[2 * count] = count;
+    pairs[2 * count + 1] = row;
+    ++count;
+  }
+  return count;
+}
+
 // The rows `keep` (ascending, but for repeats at the end) of a tensor of
 // `rowBytes` a row, one after another into `dst`: a read(offset, span) a run of
 // consecutive rows.
@@ -142,7 +164,7 @@ public:
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
-            const std::filesystem::path &outputKeepList = {});
+            const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {});
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;

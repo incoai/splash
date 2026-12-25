@@ -766,6 +766,102 @@ void keptHead(MetalBackend &backend, Fmt f) {
   std::printf("%-15s kept logits equal the CPU product, drafts stay on the list\n", what.c_str());
 }
 
+// A draft head whose base is a list's tokens (--mtp-keep-list) instead of the
+// head's first rows: it drafts a listed token past them, and none it lacks.
+void draftList(MetalBackend &backend, Fmt f) {
+  constexpr uint32_t kVocab = 4096, kBase = 2048, kCap = kBase + 32, kQueries = 4, kIn = WIDE_WIDTH;
+  constexpr uint32_t kTiles = kCap / TEXT_PROXY_TILE_ROWS;
+  std::mt19937 rng(0x6C697374 + f);
+  const std::string what = std::string(fmtName(f)) + " draft list";
+  const auto native = makeNative(f, kVocab, kIn, rng, [] { return f2h(1.0F / 4096); });
+  const auto values = valuesOf(f, native, kVocab, kIn);
+  splash::ops::TextMatrix head{sharedBuffer(backend, native.size()), kVocab, kIn};
+  head.trunkFormat = fmtName(f);
+  std::memcpy(head.values.contents(), native.data(), native.size());
+  // The specials, then from the last token down, as a frequency order may run.
+  std::vector<uint32_t> list(1000);
+  std::iota(list.begin(), list.end(), 0u);
+  for (uint32_t t = kVocab - 1; list.size() < kBase; --t) list.push_back(t);
+  const std::vector<bool> listed = [&] {
+    std::vector<bool> in(kVocab);
+    for (const uint32_t t : list) in[t] = true;
+    return in;
+  }();
+  const uint32_t wanted[kQueries] = {3100, 3500, 4095, 1100}; // the last off the list
+  const auto x = sharedBuffer(backend, uint64_t{kQueries} * kIn * 2);
+  for (uint32_t q = 0; q < kQueries; ++q)
+    for (uint32_t k = 0; k < kIn; ++k)
+      data<uint16_t>(x)[size_t{q} * kIn + k] = roundBfloat16(
+          std::clamp(std::round(values[size_t{wanted[q]} * kIn + k] * 512.0F), -3.0F, 3.0F) / 16.0F);
+  auto product = [&](uint32_t q, uint32_t token) {
+    double sum = 0;
+    for (uint32_t k = 0; k < kIn; ++k)
+      sum += double(widenBfloat16(data<uint16_t>(x)[size_t{q} * kIn + k])) * values[size_t{token} * kIn + k];
+    return float(sum);
+  };
+  splash::ops::HybridText text(backend, 8, 64);
+  auto draft = [&](bool byList) {
+    auto zeroed = [&](uint64_t bytes) {
+      auto b = sharedBuffer(backend, bytes);
+      std::memset(b.contents(), 0, bytes);
+      return b;
+    };
+    const splash::ops::ProxyDraftHead proxy{zeroed(uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16),
+                                            zeroed(uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4),
+                                            zeroed(uint64_t{kCap} * 4), kCap, kBase};
+    std::fill_n(data<uint32_t>(proxy.dv2v), kCap, UINT32_MAX);
+    const auto pairs = zeroed(uint64_t{kBase} * 8), params = zeroed(kQueries * sizeof(TextDraftRowParams));
+    const auto ids = zeroed(kQueries * 4), dist = zeroed(kQueries * sizeof(TextProxySampleDist));
+    for (uint32_t q = 0; q < kQueries; ++q) data<TextDraftRowParams>(params)[q] = {TEXT_ALLOW_MASKED, 0, 0, 0, 0u, {}};
+    CommandGraph graph;
+    if (byList) {
+      const uint32_t count = splash::model::nemoDraftPairs(list, nullptr, data<uint32_t>(pairs));
+      text.packProxyRows(graph, head, proxy, pairs, count, false, 0);
+    } else {
+      text.packProxyRows(graph, head, proxy, pairs, kBase, true, 0);
+    }
+    text.proposeProxy(graph, head, proxy, x, params, ids, dist, kQueries);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    return std::vector<uint32_t>(data<uint32_t>(ids), data<uint32_t>(ids) + kQueries);
+  };
+  const auto byList = draft(true);
+  for (uint32_t q = 0; q < kQueries; ++q) {
+    require(byList[q] < kVocab && listed[byList[q]], what + ": a draft is off the list");
+    if (listed[wanted[q]])
+      require(product(q, byList[q]) >= product(q, wanted[q]), what + ": a listed token past the first rows was missed");
+  }
+  // The control: the first rows hold none of the three tokens.
+  const auto first = draft(false);
+  for (uint32_t q = 0; q < 3; ++q) require(first[q] < kBase, what + ": the plain base drafted past its rows");
+
+  // A token a kept head holds no row of is left out, the rest packed together.
+  const uint32_t three[] = {5, 6, 7};
+  std::vector<uint32_t> tokenRows(8, ~0u);
+  tokenRows[5] = 1, tokenRows[7] = 2;
+  uint32_t pairs[6] = {};
+  require(splash::model::nemoDraftPairs(three, tokenRows.data(), pairs) == 2 && pairs[0] == 0 && pairs[1] == 1 &&
+              pairs[2] == 1 && pairs[3] == 2,
+          what + ": a kept head's pairs are wrong");
+
+  const TemporaryDirectory directory("nano-draft");
+  const auto path = directory.path() / "draft.txt";
+  // `count` ids from the last down, the specials after them, but `skip`.
+  auto read = [&](uint32_t count, uint32_t skip, const std::string &tail = "") {
+    std::string out = "# splash-draft-list v1 vocab=262144\n";
+    for (uint32_t t = 0; t < count; ++t)
+      if (const uint32_t id = count - 1 - t; id != skip) out += std::to_string(id) + "\n";
+    writeFile(path, out + tail);
+    return splash::model::readNemoDraftList(path);
+  };
+  const auto ordered = read(32768, ~0u, "40000\n");
+  require(ordered.size() == 32768 && ordered.front() == 32767 && ordered.back() == 0,
+          what + ": the base is not the first 32768 in their order");
+  rejects([&] { read(32768, ~0u, "7\n"); }, "twice", what + ": a repeated id was accepted");
+  rejects([&] { read(32768, 9, "40000\n"); }, "special", what + ": a base without the tool-call token was accepted");
+  rejects([&] { read(2000, ~0u); }, "draft head's base", what + ": a short list was accepted");
+  std::printf("%-15s a list's base drafts its tokens past the first rows\n", what.c_str());
+}
+
 // Fewer experts a token (--experts-per-token): the first of the model's ten,
 // their weights over their own sum, and each kernel over routes at that count.
 // The digest is of the ten's outputs, to compare two builds by.
@@ -999,6 +1095,7 @@ int main(int argc, char **argv) {
         trunkProjections(backend, f);
         draftHead(backend, f);
         keptHead(backend, f);
+        draftList(backend, f);
       }
     std::puts("nano formats passed");
     return 0;

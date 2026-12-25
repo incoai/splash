@@ -869,6 +869,21 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--output-keep-list"),
     ),
     ServeOption(
+        "--mtp-keep-list",
+        "requests",
+        dict(
+            type=parse_output_keep_list,
+            default=None,
+            metavar="FILE",
+            help="NemoChonk Nano: the tokens the predictor's draft head "
+            "starts from, the most frequent first "
+            "(dev/tools/nano_draft_list.py), instead of the first 32768 rows "
+            "of the output head; recent tokens of a conversation are drafted "
+            "as before, and answers do not change (default: the first rows)",
+        ),
+        engine=EngineArgument("--mtp-keep-list"),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(

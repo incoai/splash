@@ -1784,14 +1784,19 @@ ops::ProjectionShape af4g64Shape(uint32_t out, uint32_t in) {
 
 } // namespace
 
-std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path) {
+namespace {
+
+// A list file's ids after its header "# splash-<kind> v1 vocab=262144", each
+// given to `check` with its line.
+template <class Check>
+std::vector<uint32_t> readTokenList(const std::filesystem::path &path, const std::string &kind, Check check) {
   const auto refuse = [&](uint64_t line, const std::string &cause) -> void {
-    throw WeightStoreError("the keep-list " + path.string() + (line ? ", line " + std::to_string(line) : "") + ": " +
+    throw WeightStoreError("the " + kind + " " + path.string() + (line ? ", line " + std::to_string(line) : "") + ": " +
                            cause);
   };
   std::ifstream file(path);
   if (!file) refuse(0, "cannot be opened");
-  const std::string header = "# splash-keep-list v1 vocab=" + std::to_string(NemoChonk::vocabulary);
+  const std::string header = "# splash-" + kind + " v1 vocab=" + std::to_string(NemoChonk::vocabulary);
   std::string text;
   if (!std::getline(file, text) || text != header) refuse(1, "the header is not \"" + header + "\"");
   std::vector<uint32_t> ids;
@@ -1800,10 +1805,44 @@ std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path) {
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
     if (error != std::errc{} || end != text.data() + text.size() || id >= NemoChonk::vocabulary)
       refuse(line, "not a token id of the vocabulary");
-    if (!ids.empty() && id <= ids.back()) refuse(line, "token ids do not ascend");
+    if (const char *cause = check(ids, id)) refuse(line, cause);
     ids.push_back(id);
   }
   if (file.bad()) refuse(0, "cannot be read");
+  return ids;
+}
+
+} // namespace
+
+std::vector<uint32_t> readNemoDraftList(const std::filesystem::path &path) {
+  std::vector<bool> seen(NemoChonk::vocabulary);
+  std::vector<uint32_t> ids =
+      readTokenList(path, "draft-list", [&](const std::vector<uint32_t> &, uint32_t id) -> const char * {
+        if (seen[id]) return "the token id is listed twice";
+        seen[id] = true;
+        return nullptr;
+      });
+  const auto refuse = [&](const std::string &cause) {
+    throw WeightStoreError("the draft-list " + path.string() + ": " + cause);
+  };
+  if (ids.size() < TEXT_PROXY_BASE_ROWS)
+    refuse("holds fewer than " + std::to_string(TEXT_PROXY_BASE_ROWS) + " tokens, the draft head's base");
+  ids.resize(TEXT_PROXY_BASE_ROWS);
+  // Distinct ids: the base holds every special token iff it holds 1000 ids below 1000.
+  if (std::ranges::count_if(ids, [](uint32_t id) { return id < NemoChonk::firstTextToken; }) !=
+      NemoChonk::firstTextToken)
+    refuse("lacks a special, control or tool-call token in its base (all of 0 to 999 stay)");
+  return ids;
+}
+
+std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path) {
+  std::vector<uint32_t> ids =
+      readTokenList(path, "keep-list", [](const std::vector<uint32_t> &before, uint32_t id) -> const char * {
+        return !before.empty() && id <= before.back() ? "token ids do not ascend" : nullptr;
+      });
+  const auto refuse = [&](uint64_t, const std::string &cause) -> void {
+    throw WeightStoreError("the keep-list " + path.string() + ": " + cause);
+  };
   // Ascending ids: the special tokens are all there iff the 1000th is 999.
   constexpr uint32_t specials = NemoChonk::firstTextToken;
   if (ids.size() < specials || ids[specials - 1] != specials - 1)
@@ -1964,6 +2003,8 @@ uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantiz
 struct NemoChonk::Impl final {
   // --output-keep-list's tokens, one a head row; none for the whole head.
   const std::vector<uint32_t> keptTokens;
+  // --mtp-keep-list's tokens, the draft head's base; none for the first head rows.
+  const std::vector<uint32_t> draftList;
   MetalBackend &backend;
   std::shared_ptr<SafetensorsCheckpoint> source;
   std::shared_ptr<OpenGguf> ggufTarget;
@@ -2047,8 +2088,9 @@ struct NemoChonk::Impl final {
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep)
-      : keptTokens(std::move(keep)), backend(device), storage(device, {}), context(window), capacity(rows),
+       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep,
+       std::vector<uint32_t> drafts)
+      : keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window, expertStreaming.perToken) {
@@ -2424,6 +2466,8 @@ struct NemoChonk::Impl final {
       dflashDecode.logits = batchLogits;
       dflashSelector.logits = batchLogits;
     }
+    if (!draftList.empty() && !hasPredictor)
+      throw WeightStoreError("--mtp-keep-list takes a pack that drafts with its predictor");
     if (hasPredictor) {
       constexpr uint64_t proxyCodeBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u;
       constexpr uint64_t proxyScaleBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u;
@@ -2431,7 +2475,8 @@ struct NemoChonk::Impl final {
       proxyHead.scales = shared(backend, proxyScaleBytes, "proxy draft scales");
       proxyHead.dv2v = shared(backend, uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u, "proxy draft vocab");
       proxyHead.capacityRows = TEXT_PROXY_TOTAL_ROWS;
-      proxyPackPairs = shared(backend, uint64_t{TEXT_PROXY_CTX_ROWS} * 8u, "proxy pack pairs");
+      proxyPackPairs = shared(backend, std::max<uint64_t>(TEXT_PROXY_CTX_ROWS, draftList.size()) * 8u,
+                              "proxy pack pairs");
       proxySampleDist =
           shared(backend, uint64_t{predictionDepth} * numLanes * sizeof(TextProxySampleDist), "proxy sample dist");
       proxyInSub.assign(vocabulary, 0u);
@@ -2582,13 +2627,24 @@ struct NemoChonk::Impl final {
     auto *dvPtr = static_cast<uint32_t *>(proxyHead.dv2v.contents());
     std::fill_n(dvPtr, TEXT_PROXY_TOTAL_ROWS, UINT32_MAX);
     std::fill(proxyInSub.begin(), proxyInSub.end(), uint8_t{0});
-    std::fill_n(proxyInSub.begin(), TEXT_PROXY_BASE_ROWS, uint8_t{1});
+    // The base: the head's first rows, or the draft list's. Marked, so the
+    // context ring takes only tokens outside it.
+    uint32_t baseCount = TEXT_PROXY_BASE_ROWS;
+    if (draftList.empty()) {
+      std::fill_n(proxyInSub.begin(), TEXT_PROXY_BASE_ROWS, uint8_t{1});
+    } else {
+      auto *pairs = static_cast<uint32_t *>(proxyPackPairs.contents());
+      const auto &tokenRows = weights.output.tokenRows;
+      baseCount = nemoDraftPairs(
+          draftList, tokenRows ? static_cast<const uint32_t *>(tokenRows.contents()) : nullptr, pairs);
+      for (uint32_t i = 0; i < baseCount; ++i) proxyInSub[pairs[2 * i + 1]] = 1u;
+    }
     proxyCtxToks.fill(UINT32_MAX);
     proxyDirty.fill(0u);
     proxyDirtySlots.clear();
     proxyCtxCursor = 0;
     CommandGraph initGraph(8);
-    text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, TEXT_PROXY_BASE_ROWS, true, 0u);
+    text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, baseCount, draftList.empty(), 0u);
     static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
   }
 
@@ -2648,7 +2704,7 @@ struct NemoChonk::Impl final {
       // A kept head's proxy works in its rows; ~0 for a token without one.
       if (weights.output.tokenRows && tok < vocabulary)
         tok = static_cast<const uint32_t *>(weights.output.tokenRows.contents())[tok];
-      if (tok < TEXT_PROXY_BASE_ROWS || tok >= vocabulary || proxyInSub[tok]) continue;
+      if (tok >= vocabulary || proxyInSub[tok]) continue;
       const uint32_t slot = proxyCtxCursor;
       proxyCtxCursor = (proxyCtxCursor + 1u) % TEXT_PROXY_CTX_ROWS;
       const uint32_t prev = proxyCtxToks[slot];
@@ -3931,11 +3987,12 @@ struct NemoChonk::Impl final {
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
                      std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
-                     const std::filesystem::path &outputKeepList)
-    : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
-                                   expertStreaming, std::move(draftDirectory), prefillChunks,
-                                   outputKeepList.empty() ? std::vector<uint32_t>{}
-                                                          : readNemoKeepList(outputKeepList))) {}
+                     const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList)
+    : impl_(std::make_unique<Impl>(
+          backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk, expertStreaming,
+          std::move(draftDirectory), prefillChunks,
+          outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
+          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList))) {}
 
 NemoChonk::~NemoChonk() = default;
 std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {

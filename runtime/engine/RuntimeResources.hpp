@@ -224,6 +224,9 @@ struct RuntimeResourcesConfig {
   // --output-keep-list: the tokens the resident target's head holds rows of
   // (model::readNemoKeepList); empty, every token.
   std::filesystem::path outputKeepList;
+  // --mtp-keep-list: the draft head's base tokens (model::readNemoDraftList);
+  // empty, the head's first rows.
+  std::filesystem::path mtpKeepList;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block

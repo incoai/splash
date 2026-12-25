@@ -103,6 +103,8 @@ struct NativeArguments final {
   uint32_t expertsPerToken = 0;
   // --output-keep-list FILE (RuntimeResourcesConfig::outputKeepList).
   std::filesystem::path outputKeepList;
+  // --mtp-keep-list FILE (RuntimeResourcesConfig::mtpKeepList).
+  std::filesystem::path mtpKeepList;
   // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
   bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).

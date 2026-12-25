@@ -214,6 +214,11 @@ OPTIONS = {
         {"/tmp/keep.txt": "/tmp/keep.txt"},
         ("",),
     ),
+    "--mtp-keep-list": values(
+        "--mtp-keep-list",
+        {"/tmp/draft.txt": "/tmp/draft.txt"},
+        ("",),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

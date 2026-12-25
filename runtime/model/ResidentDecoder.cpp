@@ -660,7 +660,8 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory,
-                                 metal::AllocationAdmission admit, const std::filesystem::path &outputKeepList)
+                                 metal::AllocationAdmission admit, const std::filesystem::path &outputKeepList,
+                                 const std::filesystem::path &mtpKeepList)
     : lanes_(lanes),
       commandRows_(prefillCommandRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes))),
       pages_(NemoChonk::poolPageCount(context, lanes)),
@@ -669,7 +670,8 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       admit_(std::move(admit)),
       model_(backend, directory, context,
              prefillChunkRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), imagePatches, lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
-             prefillGroupChunks(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), outputKeepList),
+             prefillGroupChunks(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), outputKeepList,
+             mtpKeepList),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
