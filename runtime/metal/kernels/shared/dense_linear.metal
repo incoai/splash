@@ -117,6 +117,8 @@ DENSE_LINEAR_KERNEL(dense_linear_##tile##_gelu_erf, tile_m, tile_n,           \
                     simdgroups, DenseGeluErf, bfloat)                         \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_residual, tile_m, tile_n,           \
                     simdgroups, DenseResidual, float)                         \
+DENSE_LINEAR_KERNEL(dense_linear_##tile##_f32, tile_m, tile_n, simdgroups,    \
+                    DenseNone, float)                                         \
 DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
                            tile_n, simdgroups)
 

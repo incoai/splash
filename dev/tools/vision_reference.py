@@ -311,14 +311,25 @@ def load_model(root: Path) -> tuple[VisionLayout, dict]:
     patch-row, patch-col], and a GGUF projector one [channel, patch-row,
     patch-col] weight per frame."""
     config = json.loads((root / "config.json").read_text())
-    if config.get("vision_config", {}).get("model_type") == "inkling2_vision":
+    if (config.get("vision_config") or {}).get("model_type") == "inkling2_vision":
         return INKLING_LAYOUT, inkling_weights(root / "vision" / "mmproj.gguf")
-    if config.get("vision_config", {}).get("model_type") == "muse_glimmer_vision":
+    if (config.get("vision_config") or {}).get("model_type") == "muse_glimmer_vision":
         projector = root / "vision" / "mmproj.gguf"
         if projector.exists():
             return muse_glimmer_weights(projector)
         return muse_checkpoint(root / "vision", config["vision_config"])
-    layout = VisionLayout(out_hidden=config["text_config"]["hidden_size"])
+    # The tower's geometry from its vision_config: the
+    # 27-block default, or Qwen3.5-4B's 24 blocks of 1024.
+    vision = config.get("vision_config") or {}
+    hidden = vision.get("hidden_size", VisionLayout.hidden)
+    layout = VisionLayout(
+        depth=vision.get("depth", VisionLayout.depth),
+        hidden=hidden,
+        intermediate=vision.get("intermediate_size", VisionLayout.intermediate),
+        merged_hidden=hidden * MERGE * MERGE,
+        out_hidden=config["text_config"]["hidden_size"],
+        heads=vision.get("num_heads", VisionLayout.heads),
+    )
     mmproj = root / "vision" / "mmproj.gguf"
     if mmproj.exists():
         names = dict(gguf_names(layout))

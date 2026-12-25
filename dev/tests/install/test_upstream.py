@@ -1489,7 +1489,7 @@ class UpstreamTest(unittest.TestCase):
 
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
         # With vision or without, a model of another size with an MLX tower,
-        # as Qwen3.5-4B is, is refused for what it is, before anything but
+        # as Qwen3.5-2B is, is refused for what it is, before anything but
         # config.json is fetched.
         def tower(root, prefix):
             (root / "model.safetensors").unlink()
@@ -1505,16 +1505,16 @@ class UpstreamTest(unittest.TestCase):
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         def other_size(root):
-            mlx_target(root, DENSE, changes={"hidden_size": 2560})
+            mlx_target(root, DENSE, changes={"hidden_size": 2048})
             tower(root, "vision_tower.")
 
         fake = FakeHub(self, self.cache)
         for model, build, refusal in (
             (
-                "mlx-community/Qwen3.5-4B-MLX-4bit",
+                "mlx-community/Qwen3.5-2B-MLX-4bit",
                 other_size,
                 UNSUPPORTED.format(
-                    "text config hidden_size: safetensors 2560, Qwen3.8-27B 5120"
+                    "text config hidden_size: safetensors 2048, Qwen3.8-27B 5120"
                 ),
             ),
         ):
