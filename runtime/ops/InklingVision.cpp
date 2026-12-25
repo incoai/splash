@@ -1,6 +1,5 @@
 #include "InklingVision.hpp"
 
-#include "Checked.hpp"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
@@ -18,23 +17,14 @@ namespace {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
-constexpr uint64_t kBf16Bytes = 2;
-constexpr uint64_t kFloatBytes = 4;
-
-// The one tower inkling_vision.metal is specialized for; its projections'
-// sizes are DenseLinear's to check (requireWeights). Its heads of 64 need no
-// padding for the dense attention.
+// The one tower inkling_vision.metal is specialized for. Its heads need no padding for the dense attention.
 constexpr VisionLayout kTower = kInklingVisionLayout;
 static_assert(kTower.headDimension == 64 && kTower.heads * kTower.headDimension == kTower.hiddenSize &&
                   kTower.mergedHiddenSize == kTower.hiddenSize * kTower.spatialMerge * kTower.spatialMerge,
               "Inkling vision kernels' assumptions");
 
-// Scratch tensor byte sizes for one encoder sized to maximumPatches, whose
-// images have a token more, their class token's. The projections read whole
-// row tiles, and a Q8_0 one writes them into the residual rows where they
-// hold them (DenseLinear::add), attention reads whole key tiles, and the merger reads the patch
-// rows as (patches / 4, 4096), which the normalized rows (its input) and the
-// q/k/v rows (its hidden rows) hold.
+// Sized for maximumPatches and the class token. Projections and the merger read whole row tiles, attention whole key
+// tiles; the merger reuses the normalized and q/k/v rows.
 std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout, uint32_t maximumPatches) {
   const uint32_t tokens = maximumPatches + 1;
   const uint64_t rows = DenseLinear::paddedRows(tokens);
@@ -62,12 +52,6 @@ void requireLayout(const VisionLayout &layout) {
     throw std::invalid_argument("Inkling vision kernels are specialized for its 23-block tower");
 }
 
-// Every weight the kernels read: bf16 [output][input] matrices, or Q8_0
-// planes of them (the blocks' and the merger's), with a bias
-// per output (the patch embedding's and the projector's zero), LayerNorm
-// weights and biases, the LayerScales of the blocks' output projections,
-// the class token's two rows and the learned position of every cell of the
-// grid.
 void requireWeights(const VisionWeights &model) {
   const VisionLayout &layout = model.layout;
   if (model.blocks.size() != layout.depth)
@@ -100,15 +84,14 @@ void requireWeights(const VisionWeights &model) {
 uint64_t InklingVision::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
   requireLayout(layout);
   requireEncoderPatches(maximumPatches);
-  // A tensor of each Scratch, in their order.
   static_assert(std::tuple_size_v<decltype(scratchLayout(layout, maximumPatches))> ==
                 static_cast<size_t>(Scratch::Count));
   return ScratchArena::bytes(scratchLayout(layout, maximumPatches));
 }
 
 InklingVision::InklingVision(metal::MetalBackend &backend, const VisionWeights &model, uint32_t maximumPatches)
-    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()) {
-  // Its layout, patches and scratch's size first, then its weights.
+    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
+      attention_(backend.capabilities()) {
   static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
   arena_ = ScratchArena(backend, scratchLayout(model.layout, maximumPatches));
@@ -133,9 +116,7 @@ void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffe
   const float epsilon = static_cast<float>(SPLASH_INKLING_VISION_NORM_EPSILON);
   const VisionGridParams gridParams{grid.height, grid.width};
   const VisionQkvParams qkvParams{tokens, padded};
-  // inkling_vision_qkv_prepare's per-head planes of every padded token, of
-  // 64 dimensions each; the output goes straight to the context rows the
-  // projection reads, each head's 64 dimensions after the heads before it.
+  // The output goes straight to the rows the projection reads.
   const auto plane = [&](Scratch tensor) {
     return HeadTensor{scratch(tensor), padded * layout.headDimension, layout.headDimension};
   };
@@ -147,15 +128,13 @@ void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffe
   const MetalBuffer &qkv = scratch(Scratch::Qkv);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  // The image's own pixels, of a grid of zero content all of it.
+  // A grid without a content size is all content.
   const uint32_t patch = layout.patchSize;
-  const InklingPatchifyParams patchify{grid.height, grid.width,
+  const InklingPatchifyParams patchify{grid.width,
                                        grid.contentHeight ? grid.contentHeight : grid.height * patch,
                                        grid.contentWidth ? grid.contentWidth : grid.width * patch};
   graph.add("inkling_vision_patchify", {pixels, scratch(Scratch::Patches)}, patchify, {patches, 1, 1});
-  // The positions and the class token start the rows the patch embedding
-  // (of the patches' rows; it has no bias) adds to; the LayerNorm after it
-  // starts the residual stream.
+  // The patch embedding adds to rows that already hold the positions and the class token.
   graph.add("inkling_vision_prepare_positions",
             {model_.positionTable, model_.classToken, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
             gridParams, {tokens, 1, 1});
@@ -167,14 +146,12 @@ void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffe
   for (const VisionBlock &block : model_.blocks) {
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
-    // Padded key tokens are zeroed by the prepare pass so every 128-key tile
-    // is finite under the softmax mask.
+    // Zeroes the padded key tokens too, so that every key tile is finite under the softmax mask.
     graph.add("inkling_vision_qkv_prepare",
               {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin), scratch(Scratch::Queries),
                scratch(Scratch::Keys), scratch(Scratch::Values)},
               qkvParams, {padded, 1, 1});
-    // Every token attends every token of the image, the class token's too.
-    DenseAttention::add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
+    attention_.add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
     dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens,
                DenseEpilogue::ScaledResidual);
     Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
@@ -184,8 +161,7 @@ void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffe
                tokens, DenseEpilogue::ScaledResidual);
   }
 
-  // The merger reads the patch rows as (merged, 4096): four consecutive
-  // block-major patches form one merged token.
+  // Four consecutive block-major patches form one merged token.
   graph.add("inkling_vision_patch_rows", {hidden, normalized}, {patches, 1, 1});
   dense_.add(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized, qkv,
              merged, DenseEpilogue::GeluErf);

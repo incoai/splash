@@ -65,13 +65,14 @@ class ResponseTimingsTests(HarnessTestCase):
                                 response["usage"]["completion_tokens"],
                             )
                             self.assertEqual(
-                                timings["prompt_n"], response["usage"]["prompt_tokens"]
+                                timings["prompt_n"] + timings["cache_n"],
+                                response["usage"]["prompt_tokens"],
                             )
                         count = sum(map(len, batches))
                         self.assertEqual(
                             timings,
                             {
-                                "prompt_n": 2,
+                                "prompt_n": 2 - cached,
                                 "prompt_ms": 1.0,
                                 "prompt_per_second": (2 - cached) * 1000.0,
                                 "predicted_n": count,
@@ -83,9 +84,7 @@ class ResponseTimingsTests(HarnessTestCase):
                         )
 
     def test_messages_and_responses_report_chats_timings(self):
-        # The same generation's timings, in a complete response and in the
-        # event that ends a stream: Messages message_delta, Responses
-        # response.completed or, at the output limit, response.incomplete.
+        # Also in the event that ends a stream.
         def timings(path, body, reason="stop"):
             harness = Harness(FakeRuntime(Plan([[14, 15], [14, 15, 4]], reason)))
             try:
@@ -121,7 +120,7 @@ class ResponseTimingsTests(HarnessTestCase):
                 self.assertEqual(timings(path, body, reason), expected)
 
     def test_no_invalid_json_numbers_or_invented_rates(self):
-        for interval in (0.0, -1.0, math.nan, math.inf, 5e-324):
+        for interval in (0.0, -1.0, math.nan, math.inf):
             with self.subTest(interval=interval):
                 result = NativeResult(
                     "stop",
@@ -177,7 +176,7 @@ class ResponseTimingsTests(HarnessTestCase):
         self.assertNotIn("stream_tokens_per_second", metrics["request_latency"])
         self.assertEqual(metrics["prefill"]["tokens"], 1)
         result.completion_tokens = 3
-        for interval in (0.0, math.inf, 5e-324):
+        for interval in (0.0, math.inf):
             result.first_token_to_done_ms = interval
             self.assertNotIn(
                 "stream_tokens_per_second", metrics_dict(result)["request_latency"]

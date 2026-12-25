@@ -32,11 +32,11 @@ using splash::ops::VisionWeights;
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
-      if (argc < 2 || argc > 3) {
+      const uint32_t encodes = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 9;
+      if (argc < 2 || argc > 3 || !encodes) {
         std::cerr << "usage: vision-tower-benchmark <metallib> [encodes]\n";
         return 2;
       }
-      const uint32_t encodes = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 9;
       MetalBackend backend(argv[1]);
       const auto zeros = [&](uint64_t elements) {
         return backend.allocateBuffer(elements * 2, BufferStorage::Private, "vision benchmark weights");

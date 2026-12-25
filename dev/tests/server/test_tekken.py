@@ -13,12 +13,11 @@ from llguidance import LLMatcher
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
-from dev.tests.tool_output import put, streamed_arguments, tool_policy
+from dev.tests.tool_output import Reader, put, streamed_arguments, tool_policy
 from server import images, tool_schema
 from server.chat_format import TEKKEN
 from server.dialects import scoring
 from server.errors import APIError
-from server.output import StreamingToolCallProjector
 from server.tekken import Tekken
 
 
@@ -307,8 +306,8 @@ class TekkenTest(unittest.TestCase):
         text = f"[TOOL_CALLS]weather[ARGS]{first}[TOOL_CALLS]weather[ARGS]{{}}"
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
-            projector = StreamingToolCallProjector(
-                policy, "0123456789abcdef", syntax=TEKKEN.call_syntax, streaming=streaming
+            projector = Reader(
+                policy, "0123456789abcdef", chat_format=TEKKEN, streaming=streaming
             )
             events = put(projector, text, 1)
             _, calls, owed = projector.finish(False)
@@ -329,8 +328,8 @@ class TekkenTest(unittest.TestCase):
             function=dict(name="weather", parameters=dict(type="object")),
         )
         many_text = "[TOOL_CALLS]weather[ARGS]{}" * 11
-        projector = StreamingToolCallProjector(
-            policy, "0abcde1234567890", syntax=TEKKEN.call_syntax, streaming=False
+        projector = Reader(
+            policy, "0abcde1234567890", chat_format=TEKKEN, streaming=False
         )
         put(projector, many_text, 7)
         _, calls, _ = projector.finish(False)
@@ -350,13 +349,8 @@ class TekkenTest(unittest.TestCase):
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
-        for policy, syntax in [
-            (None, None),
-            (tool_policy({"weather": dict(type="object")}), TEKKEN.call_syntax),
-        ]:
-            projector = StreamingToolCallProjector(
-                policy, "test", structured=True, syntax=syntax
-            )
+        for policy in (None, tool_policy({"weather": dict(type="object")})):
+            projector = Reader(policy, "test", structured=True, chat_format=TEKKEN)
             put(projector, text, 1)
             self.assertEqual(projector.finish(False)[0], text)
 

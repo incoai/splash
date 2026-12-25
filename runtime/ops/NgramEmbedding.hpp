@@ -1,12 +1,6 @@
 #pragma once
 
-// The n-gram embedding (kernels/shared/ngram_embedding.metal), the Qwen4
-// architecture's PLE: the GPU's hash of a step's n-grams into table
-// rows, and the gate and dilated convolution through which the rows'
-// projections reach each stream of a hyper-connected residual
-// (ops/HyperConnection.hpp). Its table's gather is ops::Embedding's and its
-// projections run through ops::Linear; model/Qwen4ExpTarget.cpp composes
-// them.
+// The n-gram embedding of the Qwen4 architecture (kernels/shared/ngram_embedding.metal).
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/NgramEmbedding.h"
@@ -20,22 +14,18 @@
 
 namespace splash::ops {
 
-// The gate and convolution over `streams` streams of `hidden` values: `taps`
-// taps `dilation` rows apart.
+// `taps` convolution taps, `dilation` rows apart, over `streams` streams of `hidden` values.
 struct NgramShape final {
   uint32_t hidden = 0;
   uint32_t streams = 0;
   uint32_t taps = 0;
   uint32_t dilation = 0;
+  FloatOutput streamElement = FloatOutput::Float32;
   [[nodiscard]] constexpr uint32_t width() const noexcept { return hidden * streams; }
   [[nodiscard]] constexpr uint32_t history() const noexcept { return (taps - 1) * dilation; }
 };
 
-// The buffers of a verify step's n-gram hash: each of the step's rows' token
-// and tree row (metal/abi/VerifyTree.h), each lane's rows of the step
-// (SplashLaneRows), which the step's proposer writes, the ngram - 1 tokens
-// before each lane's first row (NgramHashParams), and the table rows it
-// writes for each of the step's rows.
+// `before` holds the ngram - 1 tokens before each lane's first row; `indices` receives the table rows.
 struct NgramHashBuffers final {
   metal::MetalBuffer tokens;
   metal::MetalBuffer tree;
@@ -49,47 +39,27 @@ struct NgramEmbedding final {
                       metal::MetalBuffer streams, const NormWeights &keyNorm, const NormWeights &queryNorm,
                       const NormWeights &convolutionNorm, metal::MetalBuffer gated,
                       metal::MetalBuffer convolutionInput, NgramShape shape, uint32_t rows);
-  // The convolution of a command's sequences' rows (a prompt chunk's
-  // sequences, or a verify step's lanes) as its layout holds them (`layout`,
-  // a SplashLaneRows a sequence, of `rows`), in one dispatch whose grid spans
-  // the sequences' bound, through `histories`, a table (laneTable) of each
-  // sequence's history before its rows and, for a prompt's, after them
-  // (another buffer): sequence s's taps before its first row read the
-  // first, and a prompt sequence's history after its rows goes to the
-  // second. With `tree`, the rows' places (a SplashTreeRow a row) of verify
-  // blocks of at most 32 rows, whose taps follow each row's path; the commit
-  // then writes their history (addCommit).
+  // `histories` holds each sequence's history before its rows and, for a prompt, after them (another buffer).
+  // With `tree`, the taps follow each row's path and addCommit writes the history.
   static void addConvolution(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
                              const LaneTable &histories, metal::MetalBuffer taps, metal::MetalBuffer gated,
                              metal::MetalBuffer streams, NgramShape shape, metal::MetalBuffer layout,
                              const LayoutRows &rows, metal::MetalBuffer tree = {});
-  // The history after the first `rows` rows of one sequence's prefill (a
-  // state captured inside its command).
+  // The history after the first `rows` rows of one sequence's prefill.
   static void addHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
                          metal::MetalBuffer historyIn, metal::MetalBuffer historyOut, NgramShape shape,
                          uint32_t rows);
-  // The history after each lane's accepted path (`paths`, a row mask the GPU
-  // wrote a lane, metal/abi/VerifyTree.h) of its verify block's rows in
-  // convolutionInput, as the step's layout holds them (`layout`, a
-  // SplashLaneRows a lane, of `rows`, at most 32 rows a lane), in one
-  // dispatch: lane l's history before it historyIn[l], after it
-  // historyOut[l].
+  // The history after each lane's accepted path (`paths`, a row mask a lane, metal/abi/VerifyTree.h).
   static void addCommit(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
                         std::span<const metal::MetalBuffer> historyIn, std::span<const metal::MetalBuffer> historyOut,
                         metal::MetalBuffer paths, NgramShape shape, metal::MetalBuffer layout,
                         const LayoutRows &rows);
-  // A decode capture's fold of one lane (`path`, its accepted path, and
-  // `layout`, its SplashLaneRows of the step's `stepRows` rows in
-  // convolutionInput): the history after the path's first `pathRows` rows,
-  // from `historyIn`, the lane's history before the step, into `fold`, bit
-  // for bit the history addCommit writes where the lane retained exactly
-  // those rows, by the same kernel. A path of fewer rows leaves the fold as
-  // it was.
+  // One lane's history after its path's first `pathRows` rows, bit for bit what addCommit would write;
+  // a path of fewer rows leaves `fold` as it was.
   static void addFold(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput, metal::MetalBuffer historyIn,
                       metal::MetalBuffer fold, metal::MetalBuffer path, NgramShape shape, metal::MetalBuffer layout,
                       uint32_t stepRows, uint32_t pathRows);
-  // The table rows of each lane's rows of a verify step (`step`) by the hash
-  // `params` describes, whose lane and row counts it sets.
+  // Sets the lane and row counts of `params`.
   static void addHash(metal::CommandGraph &graph, NgramHashBuffers buffers, NgramHashParams params,
                       const StepRows &step, uint32_t heads);
 };

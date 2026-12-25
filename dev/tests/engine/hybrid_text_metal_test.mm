@@ -544,6 +544,38 @@ void projectionsAndArgmax(MetalBackend &backend) {
       }
     }
   }
+  // HybridText::project BF16 dispatch across Apple9 and Apple10+ row classes
+  // (16-row 2-lane verify head, 37-row and 74-row multi-tile router prefill).
+  {
+    constexpr uint32_t inputs = 128, outputs = 192;
+    splash::ops::HybridText text(backend, 128, 256);
+    const auto w = sharedBuffer(backend, outputs * inputs * 2);
+    for (uint32_t i = 0; i < outputs * inputs; ++i) bits(w)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    const splash::ops::TextMatrix mat{w, outputs, inputs};
+    for (const uint32_t rows : {16u, 37u, 74u}) {
+      const uint32_t padded = splash::ops::DenseLinear::paddedRows(rows);
+      const auto x = sharedBuffer(backend, padded * inputs * 2);
+      const auto yF32 = sharedBuffer(backend, rows * outputs * 4);
+      const auto yBf16 = sharedBuffer(backend, rows * outputs * 2);
+      for (uint32_t i = 0; i < rows * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+      CommandGraph graph;
+      text.project(graph, mat, x, yF32, rows, true);
+      text.project(graph, mat, x, yBf16, rows, false);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *gotF32 = static_cast<const float *>(yF32.contents());
+      const auto *gotBf16 = bits(yBf16);
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < outputs; ++c) {
+          double ref = 0;
+          for (uint32_t k = 0; k < inputs; ++k)
+            ref += double(widenBfloat16(bits(x)[r * inputs + k])) * double(widenBfloat16(bits(w)[c * inputs + k]));
+          require(std::abs(gotF32[r * outputs + c] - float(ref)) < 1e-2F, "HybridText::project bf16->f32 mismatch");
+          require(std::abs(widenBfloat16(gotBf16[r * outputs + c]) - float(ref)) < 0.05F,
+                  "HybridText::project bf16->bf16 mismatch");
+        }
+      }
+    }
+  }
 }
 
 void multiRequestKernels(MetalBackend &backend) {
@@ -2901,7 +2933,7 @@ void sizingAndStepScratch(MetalBackend &backend) {
     const splash::model::DraftStateLayout layout{2u, 4u, 64u, 256u};
     const uint64_t beforeDraft = backend.memoryStats().allocatedBytes;
     splash::model::DFlashDraftRing ring(backend, tracker, layout, "test dflash ring");
-    splash::model::DFlashContextWindow window(backend, tracker, layout, "test dflash window");
+    splash::model::StateAllocation window(backend, tracker, layout.windowBytes(), "test dflash window");
     const uint64_t withDraft = backend.memoryStats().allocatedBytes;
     require(withDraft > beforeDraft &&
                 ring.base().allocatedBytes() + window.buffer().allocatedBytes() == withDraft - beforeDraft,

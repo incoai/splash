@@ -503,6 +503,7 @@ struct LatentExpertStore::Impl final {
     const uint64_t tables = slotTableBytesFor(numLayers);
     s.capBytes = tables + uint64_t{plan.capSlots} * LATENT_EXPERT_SLOT_STRIDE;
     s.floorBytes = tables + uint64_t{plan.floorSlots} * LATENT_EXPERT_SLOT_STRIDE;
+    s.chargedBytes = s.capBytes;
     s.capChunks = plan.slotsPerChunk.size();
     s.experts = uint64_t{numLayers} * LATENT_EXPERTS;
     s.slotBytes = {LATENT_EXPERT_SLOT_STRIDE};
@@ -518,7 +519,6 @@ struct LatentExpertStore::Impl final {
       s.resident = residentCount;
       if (!failed) {
         if (liveChunkCount > plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * LATENT_EXPERT_SLOT_STRIDE;
           for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
             s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * LATENT_EXPERT_SLOT_STRIDE);
         }

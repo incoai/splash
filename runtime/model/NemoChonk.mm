@@ -1640,13 +1640,13 @@ NemoDraftConfig readDraftConfig(const std::filesystem::path &configPath) {
 
     const uint32_t qHeads = reqWhole(d[@"num_attention_heads"], "draft num_attention_heads");
     const uint32_t kvHeads = reqWhole(d[@"num_key_value_heads"], "draft num_key_value_heads");
-    const uint32_t queryRows =
+    const uint32_t longestBlock =
         draft_heads_compiled(qHeads, kvHeads, blockSize) ? blockSize : SPLASH_DRAFT_QUERY_ROWS;
     const DraftAttentionHeads heads{.query = qHeads,
                                     .kv = kvHeads,
                                     .causal = reqBool(d, @"is_causal", "draft is_causal"),
+                                    .longestBlock = longestBlock,
                                     .convTaps = convTaps,
-                                    .queryRows = queryRows,
                                     .noRopeLayerMask = noRopeMask};
     return {draftLayout(WIDE_WIDTH, NemoChonk::vocabulary, numLayers, inter, theta, targetLayers, heads,
                         SPLASH_RMS_EPSILON),
@@ -1826,6 +1826,9 @@ struct NemoChonk::Impl final {
     uint32_t batchRowOffset = 0, batchRows = 0;
     uint32_t verifyOffset = 0, verifyCount = 0;
     uint32_t predSlot = 0;
+    float dflashInvTemp = 0.0f;
+    mutable std::array<std::array<float, SPLASH_DRAFT_CANDIDATES>, SPLASH_DRAFT_MOST_PROPOSAL_TOKENS>
+        dflashDistProbs{};
     uint32_t lastStartPos = 0;
     bool usedGpuArgmax = false, hasLogits = false, hasFiltered = false;
     bool prevReadoutOnGpu = false;
@@ -1837,7 +1840,7 @@ struct NemoChonk::Impl final {
     MetalBuffer pages;
     MetalBuffer logits;
     std::unique_ptr<DFlashDraftRing> draftRing;
-    std::unique_ptr<DFlashContextWindow> draftWindow;
+    std::unique_ptr<StateAllocation> draftWindow;
     MetalBuffer pendingContextHidden;
   };
 
@@ -1862,6 +1865,8 @@ struct NemoChonk::Impl final {
 
   // External DFlash2 draft state (populated only when draftDirectory is given).
   uint32_t dflashMaskToken = 0;
+  uint32_t dflashLastLanes = 0;
+  uint32_t dflashLastPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   bool dflashBlockReadoutTaps = false;
   DFlashDraftLayout dflashLayout{};
   DFlashDraftWeights dflashWeights;
@@ -2022,7 +2027,6 @@ struct NemoChonk::Impl final {
       struct HeadPlan final {
         std::shared_ptr<SafetensorsCheckpoint> stOwner;
         std::shared_ptr<OpenGguf> ggufOwner;
-        SourceTensor synthTensor;
         gguf::Image image;
       };
       auto headPlan = std::make_shared<HeadPlan>();
@@ -2035,8 +2039,15 @@ struct NemoChonk::Impl final {
           throw WeightStoreError("unexpected output.weight shape or dtype for DFlash2 head");
         const QuantFormat &fmt = kQuantFormats[GGUF_FMT_AF4G64];
         gguf::Repack repack = headBuilder.planes(GGUF_FMT_AF4G64, vocabulary, WIDE_WIDTH, "output");
-        repack.sources.push_back(
-            {"output", fmt.ggml_type, 0, vocabulary, ggufRowBytes(fmt, WIDE_WIDTH), {}, t.file, {.bfloat16 = &t}});
+        repack.sources.push_back({.name = "output",
+                                  .type = fmt.ggml_type,
+                                  .offset = t.offset,
+                                  .rows = vocabulary,
+                                  .rowBytes = ggufRowBytes(fmt, WIDE_WIDTH),
+                                  .file = t.file,
+                                  .origin = gguf::RowOrigin::QuantizedFloat16,
+                                  .fileType = ggml::kBF16,
+                                  .fileRowBytes = uint64_t{WIDE_WIDTH} * 2u});
         headBuilder.repack(std::move(repack));
         checkHeadSource = [src = source] { src->checkUnchanged(); };
       } else {
@@ -2047,11 +2058,17 @@ struct NemoChonk::Impl final {
           throw WeightStoreError("unexpected GGUF output.weight shape for DFlash2 head");
         const WeightSource &src = gf.source(t.file);
         if (t.type == ggml::kBF16) {
-          headPlan->synthTensor = {&src, "BF16", {vocabulary, WIDE_WIDTH}, t.offset, t.bytes};
           const QuantFormat &fmt = kQuantFormats[GGUF_FMT_AF4G64];
           gguf::Repack repack = headBuilder.planes(GGUF_FMT_AF4G64, vocabulary, WIDE_WIDTH, "output");
-          repack.sources.push_back({"output", fmt.ggml_type, 0, vocabulary, ggufRowBytes(fmt, WIDE_WIDTH), {}, &src,
-                                    {.bfloat16 = &headPlan->synthTensor}});
+          repack.sources.push_back({.name = "output",
+                                    .type = fmt.ggml_type,
+                                    .offset = t.offset,
+                                    .rows = vocabulary,
+                                    .rowBytes = ggufRowBytes(fmt, WIDE_WIDTH),
+                                    .file = &src,
+                                    .origin = gguf::RowOrigin::QuantizedFloat16,
+                                    .fileType = ggml::kBF16,
+                                    .fileRowBytes = uint64_t{WIDE_WIDTH} * 2u});
           headBuilder.repack(std::move(repack));
         } else if (t.type == ggml::kQ8_0) {
           const QuantFormat &fmt = kQuantFormats[GGUF_FMT_Q80];
@@ -2062,10 +2079,15 @@ struct NemoChonk::Impl final {
         } else if (t.type == ggml::kF16) {
           const QuantFormat &fmt = kQuantFormats[GGUF_FMT_Q80];
           gguf::Repack repack = headBuilder.planes(GGUF_FMT_Q80, vocabulary, WIDE_WIDTH, "output");
-          gguf::TensorRows tr{"output", ggml::kQ8_0, t.offset, vocabulary, ggufRowBytes(fmt, WIDE_WIDTH), {}, &src};
-          tr.float16Type = ggml::kF16;
-          tr.float16RowBytes = uint64_t{WIDE_WIDTH} * 2u;
-          repack.sources.push_back(std::move(tr));
+          repack.sources.push_back({.name = "output",
+                                    .type = ggml::kQ8_0,
+                                    .offset = t.offset,
+                                    .rows = vocabulary,
+                                    .rowBytes = ggufRowBytes(fmt, WIDE_WIDTH),
+                                    .file = &src,
+                                    .origin = gguf::RowOrigin::QuantizedFloat16,
+                                    .fileType = ggml::kF16,
+                                    .fileRowBytes = uint64_t{WIDE_WIDTH} * 2u});
           headBuilder.repack(std::move(repack));
         } else {
           throw WeightStoreError("unsupported GGUF output.weight type for DFlash2 draft head: " +
@@ -2081,7 +2103,8 @@ struct NemoChonk::Impl final {
       dflashHead.destination = ops::FloatOutput::Float32;
 
       dflashPlans = std::make_unique<ops::ExecutionPlans>(backend.capabilities(), ops::Int8Activations::Off);
-      dflash = std::make_unique<DFlashDraft>(dflashWeights, backend, *dflashPlans, dflashHead, ops::DraftVocabulary{},
+      dflash = std::make_unique<DFlashDraft>(dflashWeights, dflashLayout.longestBlock, backend, *dflashPlans,
+                                             dflashHead, ops::DraftVocabulary{},
                                              ops::LogitFinishValues{0.0f, vocabulary}, ops::StopTokens{});
       dflashStateTracker = std::make_shared<StateAllocationTracker>();
 
@@ -2095,26 +2118,35 @@ struct NemoChonk::Impl final {
           af4g64Shape(dl.hiddenSize, dl.targetHiddenSize()), af4g64Shape(dl.contextKvSize(), dl.hiddenSize)};
 
       ops::LinearScratchSize decScratch{};
-      const uint32_t qRows = dl.queryRows;
-      uint32_t dflashDecodeStorageRows = numLanes * qRows;
-      dflashHeadStorageRows = numLanes * SPLASH_DRAFT_PROPOSAL_TOKENS;
+      ops::DraftAttentionWorkspace maxAttnWs{};
+      uint32_t maxLayerRows = 0;
+      uint32_t maxHeadRows = 0;
+      uint32_t dflashDecodeStorageRows = 0;
+      uint64_t gateBytes = 0;
       for (uint32_t l = 1; l <= numLanes; ++l) {
-        const uint32_t layerRows = l * qRows;
-        const uint32_t headRows = l * SPLASH_DRAFT_PROPOSAL_TOKENS;
+        const uint32_t block = dflash->blockRows(l);
+        const uint32_t layerRows = l * block;
+        const uint32_t headRows = l * (block - 1u);
+        maxLayerRows = std::max(maxLayerRows, layerRows);
+        maxHeadRows = std::max(maxHeadRows, headRows);
         dflashHeadStorageRows =
-            std::max(dflashHeadStorageRows, dflashPlans->decodeLinear().headStorageRows(headRows, headShape));
-        dflashDecodeStorageRows = std::max(dflashDecodeStorageRows, dflashHeadStorageRows);
+            std::max(dflashHeadStorageRows, dflashPlans->decodeLinear().storageRows(headRows, headShape));
+        dflashDecodeStorageRows = std::max({dflashDecodeStorageRows, layerRows, dflashHeadStorageRows});
+        decScratch.include(dflashPlans->decodeLinear().scratchSize(headShape, headRows));
         for (size_t s = 0; s < decodeShapes.size(); ++s) {
           const uint32_t r = (s + 1 == decodeShapes.size()) ? headRows : layerRows;
           dflashDecodeStorageRows =
               std::max(dflashDecodeStorageRows, dflashPlans->draftLinear().storageRows(r, decodeShapes[s]));
+          decScratch.include(dflashPlans->draftLinear().scratchSize(decodeShapes[s], r));
         }
-      }
-      decScratch.include(dflashPlans->decodeLinear().scratchSize(headShape, numLanes * SPLASH_DRAFT_PROPOSAL_TOKENS));
-      for (size_t s = 0; s < decodeShapes.size(); ++s) {
-        const uint32_t maxR =
-            (s + 1 == decodeShapes.size()) ? (numLanes * SPLASH_DRAFT_PROPOSAL_TOKENS) : (numLanes * qRows);
-        decScratch.include(dflashPlans->draftLinear().scratchSize(decodeShapes[s], maxR));
+        gateBytes = std::max(
+            gateBytes, dflashPlans->draftLinear().gateUpWorkspace(af4g64Shape(dl.intermediateSize, dl.hiddenSize), layerRows));
+        const auto ws = dflashPlans->draftAttention(dl.attentionShape(block), l).workspace();
+        maxAttnWs.convolutionBytes = std::max(maxAttnWs.convolutionBytes, ws.convolutionBytes);
+        maxAttnWs.qkvBytes = std::max(maxAttnWs.qkvBytes, ws.qkvBytes);
+        maxAttnWs.groupedQueriesBytes = std::max(maxAttnWs.groupedQueriesBytes, ws.groupedQueriesBytes);
+        maxAttnWs.queryKeysBytes = std::max(maxAttnWs.queryKeysBytes, ws.queryKeysBytes);
+        maxAttnWs.queryValuesBytes = std::max(maxAttnWs.queryValuesBytes, ws.queryValuesBytes);
       }
 
       ops::LinearScratchSize preScratch{};
@@ -2129,15 +2161,6 @@ struct NemoChonk::Impl final {
         for (const auto &sh : contextShapes)
           pendingStorageRows = std::max(pendingStorageRows, dflashPlans->draftLinear().storageRows(r, sh));
 
-      ops::DraftAttentionWorkspace maxAttnWs{};
-      for (uint32_t l = 1; l <= numLanes; ++l) {
-        const auto ws = dflashPlans->draftAttention(dl.attentionShape(), l).workspace();
-        maxAttnWs.convolutionBytes = std::max(maxAttnWs.convolutionBytes, ws.convolutionBytes);
-        maxAttnWs.qkvBytes = std::max(maxAttnWs.qkvBytes, ws.qkvBytes);
-        maxAttnWs.groupedQueriesBytes = std::max(maxAttnWs.groupedQueriesBytes, ws.groupedQueriesBytes);
-        maxAttnWs.queryKeysBytes = std::max(maxAttnWs.queryKeysBytes, ws.queryKeysBytes);
-        maxAttnWs.queryValuesBytes = std::max(maxAttnWs.queryValuesBytes, ws.queryValuesBytes);
-      }
       const uint64_t ds = dflashDecodeStorageRows;
       dflashDecode.linearScratch = allocateLinearScratch(backend, decScratch, "dflash dec");
       dflashDecode.hidden[0] = shared(backend, ds * dl.hiddenSize * 2u, "dflash h0");
@@ -2160,9 +2183,7 @@ struct NemoChonk::Impl final {
       const uint64_t decRopeBytes = uint64_t{numLanes} * SPLASH_TARGET_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS * 4u;
       dflashDecode.ropeCos = shared(backend, decRopeBytes, "dflash dec cos");
       dflashDecode.ropeSin = shared(backend, decRopeBytes, "dflash dec sin");
-      const uint64_t gateBytes = std::max(
-          dflashPlans->draftLinear().gateUpWorkspace(af4g64Shape(dl.intermediateSize, dl.hiddenSize), numLanes * qRows),
-          ds * dl.intermediateSize * 2u);
+      gateBytes = std::max(gateBytes, ds * dl.intermediateSize * 2u);
       dflashDecode.gateScratch = shared(backend, gateBytes, "dflash gate");
       dflashDecode.rings.resize(dl.layers);
 
@@ -2184,13 +2205,13 @@ struct NemoChonk::Impl final {
       auto *invPtr = static_cast<float *>(dflashInvFreq.contents());
       for (uint32_t dim = 0; dim < SPLASH_DRAFT_ROPE_PAIRS; ++dim)
         invPtr[dim] = std::pow(dl.rotaryTheta, -static_cast<float>(dim) / SPLASH_DRAFT_ROPE_PAIRS);
-      dflashInputTokens = shared(backend, uint64_t{numLanes} * qRows * 4u, "dflash input tokens");
+      dflashInputTokens = shared(backend, uint64_t{maxLayerRows} * 4u, "dflash input tokens");
       dflashDraftPositions =
           shared(backend, uint64_t{numLanes} * SPLASH_TARGET_VERIFY_ROWS * 4u, "dflash draft positions");
       dflashContextPositions = shared(backend, uint64_t{kPrefillBudget} * 4u, "dflash context positions");
       dflashLengths = shared(backend, sizeof(DraftAttentionBatchParams), "dflash attn lengths");
 
-      const ops::DraftSelectorWorkspace sw = ops::DraftSelector::workspace(numLanes * SPLASH_DRAFT_PROPOSAL_TOKENS);
+      const ops::DraftSelectorWorkspace sw = ops::DraftSelector::workspace(maxHeadRows);
       const uint64_t treeRows = uint64_t{numLanes} * SPLASH_TARGET_VERIFY_ROWS;
       dflashSelector.partialIds = shared(backend, sw.partialIdsBytes, "dflash sel pIds");
       dflashSelector.partialValues = shared(backend, sw.partialValuesBytes, "dflash sel pVals");
@@ -2205,8 +2226,6 @@ struct NemoChonk::Impl final {
       dflashSelector.trees = shared(backend, treeRows * sizeof(SplashTreeRow), "dflash sel trees");
       dflashSelector.treeScores = shared(backend, treeRows * 8u, "dflash sel tree scores");
       dflashSelector.treeSizes = shared(backend, uint64_t{numLanes} * 4u, "dflash sel tree sizes");
-      dflashSelector.treeDraws = shared(backend, treeRows * SPLASH_TREE_CHILDREN, "dflash sel tree draws");
-      dflashSelector.treeNext = shared(backend, treeRows * SPLASH_DRAFT_CANDIDATES * 4u, "dflash sel tree next");
       dflashSelector.treeCaps = shared(backend, treeRows * 4u, "dflash sel tree caps");
     }
 
@@ -2266,8 +2285,8 @@ struct NemoChonk::Impl final {
       if (hasExternalDraft) {
         lane.draftRing = std::make_unique<DFlashDraftRing>(backend, dflashStateTracker, dflashLayout.stateLayout(),
                                                            "dflash ring " + std::to_string(l));
-        lane.draftWindow = std::make_unique<DFlashContextWindow>(backend, dflashStateTracker, dflashLayout.stateLayout(),
-                                                                 "dflash window " + std::to_string(l));
+        lane.draftWindow = std::make_unique<StateAllocation>(
+            backend, dflashStateTracker, dflashLayout.stateLayout().windowBytes(), "dflash window " + std::to_string(l));
         lane.pendingContextHidden = shared(backend, uint64_t{verifyRows} * tapRowBytes, "dflash pending lane");
       }
       for (const auto &layer : weights.layers) {
@@ -2344,8 +2363,7 @@ struct NemoChonk::Impl final {
       for (const MetalBuffer &b :
            {dflashSelector.partialIds, dflashSelector.partialValues, dflashSelector.candidates, dflashSelector.unary,
             dflashSelector.chainTokens, dflashSelector.chainRates, dflashSelector.treeTokens, dflashSelector.trees,
-            dflashSelector.treeScores, dflashSelector.treeSizes, dflashSelector.treeDraws, dflashSelector.treeNext,
-            dflashSelector.treeCaps})
+            dflashSelector.treeScores, dflashSelector.treeSizes, dflashSelector.treeCaps})
         addScratch(b);
     }
     for (const auto &lane : lanes) {
@@ -2657,6 +2675,7 @@ struct NemoChonk::Impl final {
     };
     if (bf16Wide) prepareProjectMatrix(*bf16Wide, false);
     if (bf16SmallOut && capacity >= 9u) text.project(graph, *bf16SmallOut, text.input, text.delta.packed, 9u, false);
+    if (bf16SmallOut && capacity >= 16u) text.project(graph, *bf16SmallOut, text.input, text.delta.packed, 16u, false);
     if (q8Wide) prepareProjectMatrix(*q8Wide, q8Unpack == q8Wide);
     if (q8Unpack && q8Unpack != q8Wide && capacity >= 2048u)
       text.project(graph, *q8Unpack, text.input, text.delta.packed, 2048u, false);
@@ -2762,13 +2781,14 @@ struct NemoChonk::Impl final {
                            {.target_rows = 0, .draft_rows = SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
                            numLanes * SPLASH_TARGET_VERIFY_ROWS);
       if (weights.embedding.isQ8()) {
-        text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], dflashLayout.queryRows);
+        text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], dflash->blockRows(1u));
       } else {
         ops::Embedding::add(graph, dflashInputTokens,
                             ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding.values, GGUF_FMT_BF16}),
-                            dflashDecode.hidden[0], dflashLayout.queryRows);
+                            dflashDecode.hidden[0], dflash->blockRows(1u));
       }
       for (uint32_t P = 1u; P <= numLanes; ++P) {
+        const uint32_t qRows = dflash->blockRows(P);
         std::vector<MetalBuffer> ringKeys(P), ringValues(P);
         for (uint32_t layer = 0; layer < dflashLayout.layers; ++layer) {
           for (uint32_t p = 0; p < P; ++p) {
@@ -2792,10 +2812,9 @@ struct NemoChonk::Impl final {
         }
         dflash->addMaskRows(graph, dflashDecode.hidden[0], P);
         ops::DraftAttention::writeLengths(dflashLengths, {cacheLengths.data(), P},
-                                          dflashPlans->draftAttention(dflashLayout.attentionShape(), P));
+                                          dflashPlans->draftAttention(dflashLayout.attentionShape(qRows), P));
         dflash->addLayers(graph, dflashDecode, P, dflashLengths);
-        const DFlashDraftStep dStep =
-            dflash->step({cacheLengths.data(), P}, {emptyTokens.data(), P}, {trees.data(), P});
+        const DFlashDraftStep dStep = dflash->step({emptyTokens.data(), P}, {trees.data(), P});
         dflash->addHead(graph, dflashDecode, dStep);
         dflash->addSelection(graph, dflashSelector, dStep);
       }
@@ -3323,7 +3342,9 @@ struct NemoChonk::Impl final {
       if (batch[b].proposals > 0) predOrder.push_back(b);
     if (!predOrder.empty() && hasExternalDraft) {
       const uint32_t P = static_cast<uint32_t>(predOrder.size());
-      const uint32_t qRows = dflashLayout.queryRows;
+      const uint32_t qRows = dflash->blockRows(P);
+      dflashLastLanes = P;
+      dflashLastPositions = qRows - 1u;
       auto *inTokPtr = static_cast<uint32_t *>(dflashInputTokens.contents());
       auto *posPtr = static_cast<uint32_t *>(dflashDraftPositions.contents());
       auto *verifyMetaPtr = static_cast<uint32_t *>(packVerifyMeta.contents());
@@ -3333,6 +3354,7 @@ struct NemoChonk::Impl final {
         const auto &item = batch[predOrder[p]];
         auto &L = lanes[item.lane];
         L.predSlot = p;
+        L.dflashInvTemp = item.options.invTemperature;
         const uint32_t anchor = item.tokens[0];
         inTokPtr[p * qRows] = anchor;
         for (uint32_t r = 1; r < qRows; ++r)
@@ -3376,11 +3398,10 @@ struct NemoChonk::Impl final {
       }
       dflash->addMaskRows(graph, dflashDecode.hidden[0], P);
       ops::DraftAttention::writeLengths(dflashLengths, {cacheLengths.data(), P},
-                                        dflashPlans->draftAttention(dflashLayout.attentionShape(), P));
+                                        dflashPlans->draftAttention(dflashLayout.attentionShape(qRows), P));
       dflash->addLayers(graph, dflashDecode, P, dflashLengths);
       std::array<std::span<const uint32_t>, maximumLanes> emptyTokens{};
-      const DFlashDraftStep dStep =
-          dflash->step({cacheLengths.data(), P}, {emptyTokens.data(), P}, {trees.data(), P});
+      const DFlashDraftStep dStep = dflash->step({emptyTokens.data(), P}, {trees.data(), P});
       dflash->addHead(graph, dflashDecode, dStep);
       dflash->addSelection(graph, dflashSelector, dStep);
       text.packDFlashVerifyIds(graph, dflashSelector.treeTokens, dflashSelector.treeSizes, packVerifyMeta, targetIds, P);
@@ -3873,13 +3894,66 @@ NemoProposalDist NemoChonk::proposalDist(uint32_t index, uint32_t laneIndex) con
   const auto &L = impl_->laneAt(laneIndex);
   if (index >= L.pending) throw std::out_of_range("proposal distribution index");
   if (impl_->hasExternalDraft) {
-    const uint32_t token = static_cast<const uint32_t *>(impl_->dflashSelector.treeTokens.contents())
-        [uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index + 1];
-    const auto *cands = static_cast<const uint32_t *>(impl_->dflashSelector.candidates.contents()) +
-                        (uint64_t{L.predSlot} * SPLASH_DRAFT_PROPOSAL_TOKENS + index) * SPLASH_DRAFT_CANDIDATES;
-    const auto *probs = static_cast<const float *>(impl_->dflashSelector.treeNext.contents()) +
-                        (uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index) * SPLASH_DRAFT_CANDIDATES;
-    return {token, {cands, SPLASH_DRAFT_CANDIDATES}, {probs, SPLASH_DRAFT_CANDIDATES}};
+    const uint32_t positions = impl_->dflashLastPositions;
+    const auto *treeTokens = static_cast<const uint32_t *>(impl_->dflashSelector.treeTokens.contents());
+    const uint64_t treeBase = uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS;
+    const uint32_t token = treeTokens[treeBase + index + 1];
+    const auto *allCands = static_cast<const uint32_t *>(impl_->dflashSelector.candidates.contents());
+    const uint64_t rowBase = (uint64_t{L.predSlot} * positions + index) * SPLASH_DRAFT_CANDIDATES;
+    const uint32_t *cands = allCands + rowBase;
+    uint32_t pred = 0;
+    if (index > 0) {
+      const uint32_t parentToken = treeTokens[treeBase + index];
+      const uint32_t *prevCands =
+          allCands + (uint64_t{L.predSlot} * positions + (index - 1)) * SPLASH_DRAFT_CANDIDATES;
+      for (uint32_t i = 0; i < SPLASH_DRAFT_CANDIDATES; ++i) {
+        if (prevCands[i] == parentToken) {
+          pred = i;
+          break;
+        }
+      }
+    }
+    const auto *unary = static_cast<const float *>(impl_->dflashSelector.unary.contents()) + rowBase;
+    const uint64_t edgeOrigin =
+        uint64_t{impl_->dflashLastLanes} * positions * SPLASH_DRAFT_SAMPLING_MOST_SHARDS * SPLASH_DRAFT_CANDIDATES;
+    const auto *edges =
+        static_cast<const float *>(impl_->dflashSelector.partialValues.contents()) + edgeOrigin +
+        ((uint64_t{L.predSlot} * positions + index) * SPLASH_DRAFT_CANDIDATES + pred) * SPLASH_DRAFT_CANDIDATES;
+    auto &probs = L.dflashDistProbs[index];
+    if (L.dflashInvTemp > 0.0f) {
+      // draft_select_tree scores candidates with sum / T - 0.5 * log(E_i), so the
+      // Gumbel-max proposal distribution is softmax(sum * (2 / T)).
+      constexpr float kDraftNoise = 0.5f;
+      const float scale = L.dflashInvTemp / kDraftNoise;
+      float best = -std::numeric_limits<float>::infinity();
+      std::array<float, SPLASH_DRAFT_CANDIDATES> scores{};
+      for (uint32_t i = 0; i < SPLASH_DRAFT_CANDIDATES; ++i) {
+        const float sum = unary[i] + edges[i];
+        scores[i] = std::isfinite(sum) ? sum * scale : -std::numeric_limits<float>::infinity();
+        best = std::max(best, scores[i]);
+      }
+      double mass = 0.0;
+      for (uint32_t i = 0; i < SPLASH_DRAFT_CANDIDATES; ++i) {
+        const float w = std::isfinite(scores[i]) && std::isfinite(best) ? std::exp(scores[i] - best) : 0.0f;
+        probs[i] = w;
+        mass += w;
+      }
+      if (mass > 0.0) {
+        const float inv = static_cast<float>(1.0 / mass);
+        for (uint32_t i = 0; i < SPLASH_DRAFT_CANDIDATES; ++i) probs[i] *= inv;
+      } else {
+        probs.fill(0.0f);
+      }
+    } else {
+      probs.fill(0.0f);
+      for (uint32_t i = 0; i < SPLASH_DRAFT_CANDIDATES; ++i) {
+        if (cands[i] == token) {
+          probs[i] = 1.0f;
+          break;
+        }
+      }
+    }
+    return {token, {cands, SPLASH_DRAFT_CANDIDATES}, {probs.data(), SPLASH_DRAFT_CANDIDATES}};
   }
   if (!impl_->hasPredictor) throw std::out_of_range("proposal distribution unavailable");
   const auto &d = static_cast<const TextProxySampleDist *>(impl_->proxySampleDist.contents())

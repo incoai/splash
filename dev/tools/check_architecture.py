@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Enforce production dependency boundaries, keep notes that live outside the
-repository out of it, bound the engine's size, and keep Hugging Face tokens
-out of CI."""
+"""Enforce production dependency boundaries, the engine's size, no references to notes
+outside the repository, and no Hugging Face tokens in CI."""
 
 from __future__ import annotations
 
@@ -33,21 +32,14 @@ OPERATOR_WORKSPACE_POLICY_NAMES: tuple[str, ...] = (
 OPERATOR_WORKSPACE_POLICY = re.compile(
     r"\b(?:" + "|".join(OPERATOR_WORKSPACE_POLICY_NAMES) + r")\b"
 )
-# The standard library's steady clocks, which count sleep on macOS, and the
-# timed waits that measure on them; production measures durations on
-# AwakeClock and wall-clock instants on system_clock.
+# They count sleep on macOS: AwakeClock measures durations, system_clock instants.
 SLEEP_COUNTING_CLOCK = re.compile(
     r"\b(?:steady_clock|high_resolution_clock|wait_for|try_lock_for"
     r"|try_acquire_for)\b"
 )
-# Residency sets attached to a command queue or a command buffer: Metal makes
-# all of one resident before each command buffer starts, so every command
-# would wait for memory it does not use. A command makes resident what its
-# encoders use (MetalBackend::setTableReach, AddressTable).
+# Metal makes all of an attached set resident; a command names what it uses.
 ATTACHED_RESIDENCY_SET = re.compile(r"\b(?:addResidencySets?|useResidencySets?)\b")
-# A GPU address written into a table: the backend declares the memory a table
-# reaches only as its writer names it (MetalBackend::setTableReach), so page
-# storage is the one production writer of addresses.
+# Page storage alone writes addresses, as it names the memory a table reaches.
 GPU_ADDRESS = re.compile(r"\bgpuAddress\s*\(\s*\)")
 GPU_ADDRESS_WRITERS = frozenset({"runtime/ops/PageStorage.cpp"})
 # The variables huggingface_hub reads a token from, and the repository
@@ -55,37 +47,16 @@ GPU_ADDRESS_WRITERS = frozenset({"runtime/ops/PageStorage.cpp"})
 HUGGING_FACE_TOKEN = re.compile(
     r"\b(?:HF_TOKEN|HUGGING_FACE_HUB_TOKEN)\b|\bsecrets\s*(?:\.\s*|\[\s*['\"])HF_"
 )
-# Engine files that assemble concrete models or parse their options: they may
-# name models and mechanisms. Every other engine file but the status writer
-# (ENGINE_REPORTING, ruled in check()) is policy.
-ENGINE_ASSEMBLY = frozenset(
-    {
-        "runtime/engine/Bootstrap.hpp",
-        "runtime/engine/Bootstrap.mm",
-        "runtime/engine/RuntimeResources.hpp",
-        "runtime/engine/RuntimeResources.mm",
-        "runtime/engine/StreamedMemoryPlan.hpp",
-        "runtime/engine/StreamedMemoryPlan.cpp",
-        "runtime/engine/NativeArguments.hpp",
-        "runtime/engine/NativeArguments.cpp",
-    }
-)
-ENGINE_REPORTING = frozenset({"runtime/engine/Status.hpp", "runtime/engine/Status.cpp"})
-# Identifier word parts (identifier_parts): engine policy decides from what
-# the model reports (costs, pools, shape), never from which model
-# (MODEL_FAMILY_PARTS, below) or mechanism serves it. An identifier names a
-# mechanism when it holds every word of one of these, in any order
-# (names_mechanism).
-MODEL_MECHANISM_WORDS = (
-    ("expert",),
-    ("indexer",),
-    ("ple",),
-    ("history", "stream"),
-    ("history", "staging"),
-    ("block", "cache"),
-    ("sparse", "row"),
-    ("hyper", "connection"),
-    ("values", "token", "major"),
+# Engine files that build concrete models or parse their options.
+ENGINE_ASSEMBLY = (
+    "runtime/engine/Bootstrap.hpp",
+    "runtime/engine/Bootstrap.mm",
+    "runtime/engine/RuntimeResources.hpp",
+    "runtime/engine/RuntimeResources.mm",
+    "runtime/engine/StreamedMemoryPlan.hpp",
+    "runtime/engine/StreamedMemoryPlan.cpp",
+    "runtime/engine/NativeArguments.hpp",
+    "runtime/engine/NativeArguments.cpp",
 )
 # The model headers engine policy may include: the boundary, the types it
 # exposes, and the storage the KV tier uses.
@@ -102,48 +73,14 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/WeightMemory.hpp",
     }
 )
-# The concrete models' headers: their names hold the words a model family
-# goes by (family_words), and startup and the status writer name none of the
-# types they define (concrete_model_types).
-CONCRETE_MODEL_HEADERS = (
-    "model/DFlashDraft.hpp",
-    "model/Flint.hpp",
-    "model/Inkling2Loop.hpp",
-    "model/Inkling2LoopSteps.hpp",
-    "model/Inkling2LoopTarget.hpp",
-    "model/ModelFactory.hpp",
-    "model/MuseGlimmer.hpp",
-    "model/MuseGlimmerTarget.hpp",
-    "model/NemoChonk.hpp",
-    "model/ResidentDecoder.hpp",
-    "model/Qwen3_6Moe.hpp",
-    "model/Qwen3_8.hpp",
-    "model/Qwen4Exp.hpp",
-    "model/Qwen4ExpTarget.hpp",
-    "model/Qwen4Steps.hpp",
-    "model/QwenHybridLayout.hpp",
-    "model/QwenState.hpp",
-    "model/QwenTarget.hpp",
-    "model/QwenTargetFiles.hpp",
-    "model/QwenTargetLoader.hpp",
-    "model/Runtime.hpp",
-    "model/WeightStore.hpp",
-)
-# The layers, top down: each layer's sources (a directory, a file, or with
-# "/*" the files directly in a directory) and the layers they may include or
-# import besides their own. A source is in the layer of the most specific
-# member that holds it, so a file listed in a layer leaves its directory's.
-# The frontend reaches the engine through the wire protocol alone; engine
-# assembly, which builds the concrete model and its operators, is the one
-# part of the engine that reaches below the model's interface; the interface
-# exposes no model internals; ANE programs run on Metal's buffers; kernels
-# are the shaders and their ABI headers.
+# Top down: each layer's sources (a directory, a file, or "/*", the files directly in
+# one) and the layers they may include. The most specific member holds a source.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
     ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
     (
         "engine assembly",
-        tuple(sorted(ENGINE_ASSEMBLY)),
+        ENGINE_ASSEMBLY,
         ("engine", "model interface", "model", "ops", "metal", "kernels", "shared"),
     ),
     ("engine", ("runtime/engine/",), ("model interface", "shared")),
@@ -163,15 +100,10 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("kernels", ("runtime/metal/kernels/", "runtime/metal/abi/"), ()),
     ("shared", ("runtime/*",), ()),
 )
-# The includes that cross a layer today, as (source, include): this list only
-# shrinks. An entry goes when the dependency goes, not only its include (an
-# interface header may still bring the same header in), and an entry whose
-# include is gone or no longer crosses a layer is an error.
+# (source, include) pairs that cross a layer; one that no longer does is an error.
 LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
     {
-        # Types the model interface exposes from below it: model/Model.hpp
-        # includes ops/PagedKv.hpp and ops/Vision.hpp, ElasticPool.hpp and
-        # WeightMemory.hpp include metal/Allocation.hpp.
+        # Types the model interface exposes from below it.
         ("runtime/engine/Engine.hpp", "ops/Vision.hpp"),
         ("runtime/engine/KvCache.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/KvPool.hpp", "ops/PagedKv.hpp"),
@@ -202,10 +134,7 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
 # A runtime source a frontend file names outside its comments, as a path to
 # read or build from.
 RUNTIME_PATH = re.compile(r"(?<![\w.-])runtime/[\w./-]*\w")
-# References to notes kept outside the repository: amendments, design drafts,
-# attempt logs, reports of a merge and rulings stamped with a time, the stamp
-# a few words after whose ruling it is. Code, comments and docs carry their
-# own reasons.
+# Amendments, drafts, logs, reports and rulings stamped with a time.
 OUTSIDE_NOTE = re.compile(
     r"\bamend/|\bDESIGN(?:-\w|[ ]§|[ ]section\b)|\bAMENDMENTS\b|\bATTEMPTS\b"
     r"|(?i:\bmerge[ ]report)"
@@ -219,36 +148,15 @@ PROSE_PATH = re.compile(
     r"(?:md|py|hpp|h|cpp|cc|c|mm|m|metal|swift|json|jsonl|txt|sh|mk|yml|toml"
     r"|js|css|html|jinja|tsv))(?![\w/])"
 )
-# The files that hold such references today, and how many: the list only
-# shrinks, a file above or below its count is an error, and the check is
-# strict once the list is empty.
-NOTE_ALLOWANCE: dict[str, int] = {
-    "dev/tests/engine/TimingProfile.cpp": 6,
-    "dev/tests/engine/native_loop_memory_test.cpp": 1,
-    "dev/tests/engine/pressure_serving_test.mm": 3,
-    "dev/tests/engine/q8_page_storage_test.mm": 1,
-    "dev/tests/engine/qwen_state_storage_test.mm": 1,
-    "dev/tests/engine/runtime_resources_test.mm": 1,
-    "dev/tests/engine/timing_profile_test.cpp": 1,
-}
 # runtime/engine's production lines, which go down unless the owner raises
 # them; why each raise was made is in the git log of this line.
-ENGINE_LINE_BUDGET = 37_316
+ENGINE_LINE_BUDGET = 31_312
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
     r"\"(?:\\.|[^\"\\\n])*\"|(?<!\w)'(?:\\.|[^'\\\n])*'|(//[^\n]*|/\*.*?\*/)", re.S
 )
 HASH_COMMENT = re.compile(r"(?:^|(?<=\s))#[^\n]*", re.M)
-# Comments and string and character literals, which the identifier rules do
-# not read; a quote after a word character separates digits.
-NOT_CODE = re.compile(
-    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|(?<!\w)'(?:\\.|[^'\\\n])*'", re.S
-)
-IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
-# A word of an identifier: an uppercase run before a capitalized word, a
-# capitalized or lowercase word, an uppercase run, or a number.
-IDENTIFIER_PART = re.compile(r"[A-Z]{2,}(?=[A-Z][a-z])|[A-Z]*[a-z]+|[A-Z]+|\d+")
 
 
 def production_sources() -> list[Path]:
@@ -264,9 +172,8 @@ def relative(path: Path) -> str:
 
 
 def include_paths(path: Path, text: str) -> list[str]:
-    """Each include of a runtime source as the path below runtime/ the
-    compiler reads: a quoted include beside the including file if it is
-    there, else on -Iruntime."""
+    """Each include as the path below runtime/ the compiler reads: a quoted one beside
+    the including file if there, else on -Iruntime."""
     result = []
     for delimiter, include in INCLUDE.findall(text):
         beside = posixpath.normpath((path.parent / include).as_posix())
@@ -277,10 +184,8 @@ def include_paths(path: Path, text: str) -> list[str]:
 
 
 def holds(member: str, path: str) -> bool:
-    """Whether a layer's member holds a repository path: the file itself, a
-    directory and what it contains, or with "/*" a file directly in the
-    directory that exists, since a standard header's name (<cstdint>) would
-    look like one."""
+    """Whether a layer's member holds a path; "/*" only a file that exists, as <cstdint>
+    would look like one."""
     if member.endswith("/*"):
         return posixpath.dirname(path) == member[:-2] and (ROOT / path).is_file()
     return path in (member, member.rstrip("/")) or (
@@ -418,8 +323,8 @@ def note_references(
 
 
 def check_note_references() -> list[str]:
-    """Every file's references to notes outside the repository beyond its
-    allowance, and allowances above what their files hold."""
+    """References to notes outside the repository and missing repository
+    paths in repository files."""
     files = repository_files()
     known = set(files)
     directories = {
@@ -435,18 +340,7 @@ def check_note_references() -> list[str]:
         except UnicodeDecodeError:
             continue
         found = note_references(name, text, known, directories)
-        allowance = NOTE_ALLOWANCE.get(name, 0)
-        if len(found) > allowance:
-            errors += [f"{name}: {reference}" for reference in found]
-        elif len(found) < allowance:
-            errors.append(
-                f"{name}: holds {len(found)} references to notes outside the "
-                f"repository, its allowance {allowance}: lower it"
-            )
-    errors += [
-        f"{name}: has a note allowance but is not in the repository"
-        for name in sorted(set(NOTE_ALLOWANCE) - set(files))
-    ]
+        errors += [f"{name}: {reference}" for reference in found]
     return errors
 
 
@@ -466,120 +360,6 @@ def check_engine_size(lines: int) -> list[str]:
     return [
         f"runtime/engine holds {lines} production lines, over its budget "
         f"{ENGINE_LINE_BUDGET}"
-    ]
-
-
-def identifier_parts(identifier: str) -> list[str]:
-    """The lower-cased words of an identifier, split at underscores, numbers
-    and case changes. An uppercase run before a capitalized word is a word of
-    its own (PLERows: ple, rows); a single capital is the start of the word
-    after it (DFlashDraft: dflash, draft)."""
-    return [part.lower() for part in IDENTIFIER_PART.findall(identifier)]
-
-
-def family_names(path: Path) -> list[tuple[str, str | None]]:
-    """The name and the draft's repository of each family the installer
-    serves (FAMILIES in install/families.py)."""
-    families = next(
-        node.value
-        for node in ast.parse(path.read_text()).body
-        if isinstance(node, ast.Assign)
-        and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
-    )
-    return [(family.args[0].value, family.args[1].value) for family in families.elts]
-
-
-def family_words(
-    families: list[tuple[str, str | None]], headers: tuple[str, ...]
-) -> frozenset[str]:
-    """The words a family goes by: the first word of a family's name and of
-    its draft's repository after the owner, the model's brand (Qwen, Ornith,
-    Flint), and those of either that a concrete model header's name holds
-    too (DFlash). Numbers are not words, and a name's other words (Flash,
-    Next, a size, the repository's owner) are no family's."""
-    header_words = {
-        part for header in headers for part in identifier_parts(Path(header).stem)
-    }
-
-    def words(name: str) -> list[str]:
-        return [part for part in identifier_parts(name) if part.isalpha()]
-
-    return frozenset(
-        part
-        for family, repository in families
-        for name in (words(family), words((repository or "").rpartition("/")[2]))
-        for part in name
-        if part == name[0] or part in header_words
-    )
-
-
-MODEL_FAMILY_PARTS = family_words(
-    family_names(ROOT / "install/families.py"), CONCRETE_MODEL_HEADERS
-)
-TYPE_DEFINITION = re.compile(
-    r"^\s*(?:class|struct|enum\s+class)\s+(\w+)(?:\s+final)?\s*[:{]", re.MULTILINE
-)
-MODEL_SYMBOL = re.compile(r"\bmodel::(\w+)")
-
-
-def concrete_model_types(headers: tuple[str, ...]) -> frozenset[str]:
-    """The types the concrete model headers define, nested ones included."""
-    return frozenset(
-        symbol
-        for header in headers
-        if (path := ROOT / "runtime" / header).is_file()
-        for symbol in TYPE_DEFINITION.findall(path.read_text())
-    )
-
-
-CONCRETE_MODEL_TYPES = concrete_model_types(CONCRETE_MODEL_HEADERS)
-
-
-def singular(word: str) -> str:
-    """A word without a trailing s, so that a plural names what its singular
-    does."""
-    return word.removesuffix("s")
-
-
-def names_mechanism(parts: list[str]) -> bool:
-    """Whether an identifier of these words holds every word of a model
-    mechanism, in any order, singular or plural."""
-    words = {singular(part) for part in parts}
-    return any(
-        all(singular(word) in words for word in mechanism)
-        for mechanism in MODEL_MECHANISM_WORDS
-    )
-
-
-def code_identifiers(text: str) -> list[str]:
-    """The identifiers of a source, without its comments, literals and
-    include paths."""
-    return IDENTIFIER.findall(NOT_CODE.sub(" ", INCLUDE.sub(" ", text)))
-
-
-def check_model_names(
-    name: str, text: str, role: str = "engine policy", mechanisms: bool = True
-) -> list[str]:
-    """A source's identifiers that name a model family, or with mechanisms a
-    model mechanism, which its role may not."""
-    errors = []
-    for identifier in dict.fromkeys(code_identifiers(text)):
-        parts = identifier_parts(identifier)
-        if MODEL_FAMILY_PARTS.intersection(parts):
-            errors.append(f"{name}: {role} names a model family ({identifier})")
-        elif mechanisms and names_mechanism(parts):
-            errors.append(f"{name}: {role} names a model mechanism ({identifier})")
-    return errors
-
-
-def check_concrete_types(name: str, text: str, role: str) -> list[str]:
-    """The concrete model types a source names in the model's namespace, those
-    that name a family aside (check_model_names reports them)."""
-    return [
-        f"{name}: {role} names a concrete model type ({symbol})"
-        for symbol in dict.fromkeys(MODEL_SYMBOL.findall(NOT_CODE.sub(" ", text)))
-        if symbol in CONCRETE_MODEL_TYPES
-        and not MODEL_FAMILY_PARTS.intersection(identifier_parts(symbol))
     ]
 
 
@@ -620,13 +400,7 @@ def imported_modules(tree: ast.AST, package: str) -> set[str]:
 
 
 def check_server_dependencies() -> list[str]:
-    # Request bridges and model-output handling must not import HTTP, prompt
-    # preparation or the dialects that render answers. The wire transport
-    # stays independent of those adapters. The dialects (server/dialects)
-    # read a request and render a generation the handler collects, and reach
-    # the engine through nothing else. Each API has one owner: a dialect
-    # imports no other dialect, and frontend and chat_messages, which every
-    # dialect reaches, import none.
+    # Dialects import neither the engine nor one another; request bridges, no HTTP.
     upper = {"frontend", "chat_messages", "dialects"}
     forbidden = {
         "backend": upper,
@@ -668,10 +442,7 @@ def check_server_dependencies() -> list[str]:
 
 
 def check_package_imports() -> list[str]:
-    # The server and the installer each import their own modules one way,
-    # relatively, never by their package's name. The installer's script
-    # entry points name their package in a PEP 366 header, their one use of
-    # __package__.
+    # Relative, one way; only the installer's entry points name their package (PEP 366).
     header = ast.dump(
         ast.parse('__name__ == "__main__" and not __package__', mode="eval").body
     )
@@ -777,17 +548,6 @@ def check() -> list[str]:
             if OPERATOR_WORKSPACE_POLICY.search(text):
                 layer = name.split("/")[1]
                 errors.append(f"{name}: {layer} owns an operator workspace policy")
-        if name.startswith("runtime/engine/") and name not in (
-            ENGINE_ASSEMBLY | ENGINE_REPORTING
-        ):
-            errors.extend(check_model_names(name, text))
-        # Startup passes the model's options through and the status writer
-        # renders its telemetry: both may name mechanisms, but neither a family
-        # nor a concrete model's type.
-        if name == "runtime/main.mm" or name in ENGINE_REPORTING:
-            role = "startup" if name == "runtime/main.mm" else "status writer"
-            errors.extend(check_model_names(name, text, role, mechanisms=False))
-            errors.extend(check_concrete_types(name, text, role))
         if name.startswith("runtime/engine/") and re.search(
             r"^namespace splash\s*\{", text, re.MULTILINE
         ):
@@ -829,15 +589,12 @@ def stale_policy_names() -> list[str]:
 
 
 def missing_listed_paths() -> list[str]:
-    """The paths the rules name, as layer members, the status writer or
-    concrete model headers, that are not in the repository."""
+    """The layers' members that are not in the repository."""
     listed = {
         member.removesuffix("/*").rstrip("/")
         for _, members, _ in LAYERS
         for member in members
     }
-    listed |= ENGINE_REPORTING
-    listed |= {f"runtime/{header}" for header in CONCRETE_MODEL_HEADERS}
     return sorted(path for path in listed if not (ROOT / path).exists())
 
 

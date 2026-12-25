@@ -51,7 +51,7 @@ struct LatentExpertStoreOptions final {
   uint64_t memoryBytes = 0;
   // Minimum floor bytes retained under pressure (0 -> floorShare of cap).
   uint64_t floorBytes = 0;
-  double floorShare = kExpertFloorShare;
+  double floorShare = 0.85;
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
   uint64_t bufferBytes = 0;
   // Target MoE layers eligible for sequential prefill read-ahead (e.g. 28).
@@ -119,7 +119,7 @@ public:
             .floorBytes = s.liveBytes ? s.floorBytes : 0,
             .currentBytes = s.liveBytes,
             .capBytes = s.capBytes,
-            .releaseUnitBytes = s.releaseUnitBytes,
+            .releaseUnitBytes = s.releaseUnits.empty() ? 0 : s.releaseUnits.front(),
             .releaseUnits = s.releaseUnits,
             .growUnitBytes = s.growUnitBytes};
   }

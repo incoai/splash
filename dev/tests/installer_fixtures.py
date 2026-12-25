@@ -111,18 +111,22 @@ def qwen_tower(family, prefix, quantized=None):
     (VisionLoader.cpp qwenPlan) in BF16; with quantized, the suffix of the
     scales a quantized module keeps beside its packed weight (.scales,
     .weight_scale or .weight_scale_inv), every linear module's weight packed
-    beside them."""
+    beside them, as MLX's affine modules with .scales."""
     vision = mlx_config(family)["vision_config"]
     hidden, side = vision["hidden_size"], vision["patch_size"]
     merged = hidden * vision["spatial_merge_size"] ** 2
     tensors = {}
 
     def linear(name, rows, columns):
+        affine = quantized == ".scales"
+        packed = quantized and not (affine and columns % 64)
         tensors[prefix + name + ".weight"] = (
-            ("U32", [rows, columns // 8]) if quantized else ("BF16", [rows, columns])
+            ("U32", [rows, columns // 8]) if packed else ("BF16", [rows, columns])
         )
-        if quantized:
+        if packed:
             tensors[prefix + name + quantized] = ("BF16", [rows, columns // 64])
+        if packed and affine:
+            tensors[prefix + name + ".biases"] = ("BF16", [rows, columns // 64])
         tensors[prefix + name + ".bias"] = ("BF16", [rows])
 
     def norm(name):
@@ -427,6 +431,21 @@ def selection(root, model=MODEL, **options):
     )
 
 
+def link_by_path(link):
+    """Link a selection by its assembly's path, as releases up to 1.9.1 did."""
+    built = link.resolve()
+    link.unlink()
+    link.symlink_to(built)
+
+
+# How a folder of models is named otherwise than when they were installed.
+OTHER_NAMES = {
+    "letter case": lambda folder: folder.with_name(folder.name.swapcase()),
+    "mount point": lambda folder: Path("/System/Volumes/Data", *folder.parts[1:]),
+    "renamed": lambda folder: folder.rename(folder.with_name("renamed")),
+}
+
+
 def http_error(status, kind=HfHubHTTPError, missing="Revision"):
     """A Hub refusal of status, as huggingface_hub raises it: kind, by the
     Hub's error code (RepositoryNotFoundError for a repository it does not
@@ -489,8 +508,9 @@ class FakeHub:
         build(self.remote / repo_id / commit)
         self.branches[repo_id, branch] = commit
 
-    def snapshot(self, repo_id, commit):
-        return self.cache / hub.folder_name(repo_id) / "snapshots" / commit
+    def snapshot(self, repo_id, commit, cache=None):
+        root = (cache or self.cache) / hub.folder_name(repo_id)
+        return root / "snapshots" / commit
 
     def model_info(self, repo_id, *, revision=None, files_metadata, timeout):
         self.requests.append((repo_id, revision))
@@ -535,17 +555,25 @@ class FakeHub:
         return path
 
     def snapshot_download(
-        self, repo_id, *, revision, allow_patterns, max_workers, tqdm_class=None
-    ):
-        for name in allow_patterns:
-            self.fetch(repo_id, name, revision)
-        return str(self.snapshot(repo_id, revision))
-
-    def hf_hub_download(
-        self, repo_id, filename, *, revision, cache_dir=None, tqdm_class=None
+        self,
+        repo_id,
+        *,
+        revision,
+        cache_dir,
+        allow_patterns,
+        max_workers,
+        tqdm_class=None,
     ):
         cache = Path(cache_dir) if cache_dir is not None else None
-        return str(self.fetch(repo_id, filename, revision, cache))
+        trees = (cache or self.cache) / hub.folder_name(repo_id) / "trees"
+        trees.mkdir(parents=True, exist_ok=True)
+        (trees / f"{revision}.json").write_text("{}")
+        for name in allow_patterns:
+            self.fetch(repo_id, name, revision, cache)
+        return str(self.snapshot(repo_id, revision, cache))
+
+    def hf_hub_download(self, repo_id, filename, *, revision):
+        return str(self.fetch(repo_id, filename, revision))
 
     def try_to_load_from_cache(self, repo_id, filename, *, revision):
         path = self.snapshot(repo_id, revision) / filename

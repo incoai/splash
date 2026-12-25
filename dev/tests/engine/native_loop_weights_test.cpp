@@ -37,6 +37,8 @@ using splash::test::require;
 using splash::test::runUntilIdle;
 using splash::test::Weights;
 
+const ReleasableMemory::Split kNoSplit{[] { return false; }, [] {}};
+
 // The error event the loop wrote for request `id`, if any.
 std::optional<protocol::ErrorEvent> errorOf(const LoopFixture &fixture, uint64_t id) {
   for (const auto &message : fixture.events())
@@ -45,8 +47,7 @@ std::optional<protocol::ErrorEvent> errorOf(const LoopFixture &fixture, uint64_t
   return std::nullopt;
 }
 
-// Admits every allocation, or refuses each for want of host memory while
-// `refuse` is set.
+// Admits every allocation, or refuses each for want of host memory while `refuse` is set.
 metal::AllocationAdmission refusing(const bool &refuse) {
   return [&refuse](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
     if (refuse)
@@ -56,10 +57,8 @@ metal::AllocationAdmission refusing(const bool &refuse) {
   };
 }
 
-// The last command left a GPU pause. Releasing the weights must
-// neither cancel that pause nor leave a timer waking the idle loop.
-// After the pause ends or a change of share ends it, the idle time
-// is not part of the first command after restoring the weights.
+// Releasing the weights neither cancels a pause the last command left nor leaves a timer waking the idle loop, and the
+// idle time is no part of the first command after the restore.
 void testGpuPauseEndsWithWeightsReleased(bool changeShare) {
   for (bool manual : {false, true}) {
     for (uint32_t share : {50u, 75u}) {
@@ -108,20 +107,13 @@ void testGpuPauseEndsWithWeightsReleased(bool changeShare) {
   }
 }
 
-// The control pass between commands releases the weights once the engine has
-// held no request for the idle release, counted from Ready or from the end of
-// the last request however long it ran, never while one is there. A request
-// waits while they are written back, an image per tick, so the loop answers
-// frames between them, and the images all come back even when it is cancelled,
-// while memory admits them (testRefusedRestoreWaitsForMemory). A restore that
-// fails other than for memory stops the engine. What the engine gives back
-// while idle without a Neural Engine split, ReleasableMemory over the images
-// alone, is the images: the test runs through it when `releasable`.
+// The control pass releases the weights once the engine held no request for the idle release. A request waits while
+// they come back, an image per tick, and all do even when it is cancelled.
 void testIdleWeightsAreReleasedAndRestored(bool releasable) {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double idleRelease = 1000.0 * kIdleReleaseSeconds;
   Weights weights;
-  ReleasableMemory memory(&weights, nullptr, std::nullopt);
+  ReleasableMemory memory(&weights, nullptr, kNoSplit);
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.weights = WeightResidencyConfig{
@@ -169,9 +161,8 @@ void testIdleWeightsAreReleasedAndRestored(bool releasable) {
   runUntilIdle(loop);
 
   require(loop.receive(protocol::peer::serialize(request(2))), "a second request failed");
-  // It runs past the idle release, without a control pass between commands.
-  // The clock moves before each tick alone: the snapshot idle() checks reads
-  // it too, for the requests' ages.
+  // It runs past the idle release, without a control pass between commands. The clock moves before each tick alone, as
+  // idle()'s snapshot reads it too.
   for (uint32_t step = 0; step < 32 && !idle(loop); ++step) {
     fixture.monotonic += idleRelease;
     static_cast<void>(loop.tick());
@@ -182,14 +173,16 @@ void testIdleWeightsAreReleasedAndRestored(bool releasable) {
   require(loop.receive(protocol::peer::serialize(request(3))) && loop.tick() &&
               loop.receive(protocol::peer::serialize(protocol::CancelFrame{3})),
           "a request cancelled while the weights came back failed");
-  while (weights.released())
+  while (weights.released()) {
+    fixture.monotonic += idleRelease;
     require(loop.tick(), "a cancelled request stopped its weights coming back");
+  }
   require(weights.restores == 2 * Weights::kImages, "an image was written back twice");
-  // The transport ticks again after a tick that progressed: the engine then
-  // lets the cancelled request go.
+  // The transport ticks again after a tick that progressed: the engine then lets the cancelled request go.
   static_cast<void>(loop.tick());
 
-  require(idlePass(idleRelease), "weights were kept past the idle release after a cancel");
+  require(!idlePass(idleRelease - 1) && idlePass(1),
+          "after a cancel the idle release did not count from the restore's end");
   weights.failRestore = true;
   require(loop.receive(protocol::peer::serialize(request(4))) && !loop.tick(),
           "a failed restore kept the engine running");
@@ -205,9 +198,8 @@ void testIdleWeightsAreReleasedAndRestored(bool releasable) {
           "a failed restore did not stop the engine");
 }
 
-// A store of streamed experts (model::ExpertStore), the part after the images,
-// goes back with them and comes back in one restore after their last; a
-// release during a restore gives back what came back.
+// A store of streamed experts goes back with the images and comes back in one restore after the last of them; a release
+// during a restore gives back what came back.
 void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
   Weights weights;
   struct Experts final : model::WeightMemory {
@@ -222,7 +214,7 @@ void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
       return true;
     }
   } experts;
-  ReleasableMemory memory(&weights, &experts, std::nullopt);
+  ReleasableMemory memory(&weights, &experts, kNoSplit);
   const metal::AllocationAdmission admit = [](uint64_t, const std::function<void()> &operation) {
     operation();
     return metal::AllocationResult{};
@@ -244,20 +236,14 @@ void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
           "a release during a restore kept what came back");
 }
 
-// With the Neural Engine split, the idle release gives back the images, then
-// the split's program. A request waits while the images are written back, an
-// image per tick, and the program is loaded in one tick more, before the
-// request begins. A program that does not load again stops the split, never
-// the engine (ops::AneFfn::restore): the request runs. The stopped split gives
-// back what a load that ran late may have left once, at the next idle
-// release, and loads nothing, so that the images alone come back after that.
+// The idle release gives back the images, then the split's program, and a restore brings them back in that order. A
+// program that does not load again stops the split, never the engine.
 void testIdleReleaseRestoresTheSplitLast() {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double idleRelease = 1000.0 * kIdleReleaseSeconds;
   Weights weights;
-  // The split's program: whether it is loaded, whether the split released
-  // it, the times it was loaded again, and whether the split stopped, as one
-  // whose program does not load again (`failLoad`) does.
+  // The split's program: whether it is loaded or released, the times it was loaded again, and whether the split
+  // stopped, as after a load that fails (`failLoad`).
   bool loaded = true, released = false, stopped = false, failLoad = false;
   uint32_t loads = 0;
   ReleasableMemory memory(&weights, nullptr,
@@ -348,19 +334,8 @@ void testIdleReleaseRestoresTheSplitLast() {
   require(loop.statusSnapshot().completed == 4, "a later request did not run");
 }
 
-// A restore takes the weights' memory under the governor's admission as
-// memory the requests waiting need: the host's margins do not refuse it, and
-// critical pressure does. A refused restore keeps the parts that came back
-// and makes no progress; the loop tries again after the retry backoff, and
-// every request waits for memory, as their resource wait reports, for the
-// resource wait limit from the first refusal after the last part that came
-// back. Memory that comes back in time lets the restore go on. Once the limit
-// passes, every request waiting fails retryably and the weights give back the
-// parts that came back, the split's program still released for the next
-// restore to load last; the engine stays up, and the next request starts
-// over, its wait counted afresh. A refused restore that no request waits for
-// any more takes no memory past the host's margins: it gives up at once and
-// counts no failure.
+// Critical pressure and wired memory refuse a restore, the host's margins do not. Refused, it keeps the parts that came
+// back and tries again until the wait limit fails every request waiting; with none waiting it gives up at once.
 void testRefusedRestoreWaitsForMemory() {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double kWaitLimit = 400.0;
@@ -368,9 +343,9 @@ void testRefusedRestoreWaitsForMemory() {
   constexpr uint64_t kHostMemory = 64ULL << 30;
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
-  uint64_t hostAvailable = kHostMemory;
+  uint64_t hostAvailable = kHostMemory, swappable = 0;
   MemoryGovernor governor(backend, 40ULL << 30, kReserve, kReserve,
-                          [&] { return hostMemory(hostAvailable); }, 0);
+                          [&] { return HostMemory{hostAvailable, hostAvailable, swappable}; }, 0);
   Weights weights;
   uint32_t programReleases = 0, programLoads = 0;
   ReleasableMemory memory(&weights, nullptr,
@@ -399,16 +374,16 @@ void testRefusedRestoreWaitsForMemory() {
   require(memory.released() && programReleases == 1, "idle weights were kept");
   hostAvailable = kReserve + (512ULL << 20);
   {
-    // Memory no request needs is a Start claim's, as the restore's is with
-    // no request waiting.
+    // Memory no request needs is a Start claim's, as the restore's is with no request waiting.
     const test::ClaimScope start(governor, ClaimClass::Start);
     require(governor.allocationAdmission()(Weights::kImageBytes, [] {}).failure ==
                 metal::AllocationFailure::HostPressure,
             "the host's margin admitted memory no request needs");
   }
-  require(loop.receive(protocol::peer::serialize(request(1))) && loop.tick() &&
-              weights.held() == 1,
-          "the host's margin held back weights a request waits for");
+  require(loop.receive(protocol::peer::serialize(request(1))) && !loop.tick() && weights.held() == 0,
+          "weights came back into the reserve beside wired memory");
+  swappable = Weights::kImageBytes;
+  require(loop.tick() && weights.held() == 1, "the host's margin held back weights a request waits for");
 
   pass(MemoryPressure::Critical);
   require(!loop.tick() && weights.held() == 1 && weights.restores == 1,
@@ -491,9 +466,8 @@ void testRefusedRestoreWaitsForMemory() {
           "on, or counted a failure");
 }
 
-// With --idle-release off the control pass never releases the weights,
-// however long the engine holds no request, but a release request still does,
-// and the next request restores them.
+// With --idle-release off the control pass never releases the weights, but a release request still does, and the next
+// request restores them.
 void testIdleReleaseOffReleasesOnlyOnRequest() {
   Weights weights;
   engine::NativeLoopConfig config;
@@ -521,15 +495,11 @@ void testIdleReleaseOffReleasesOnlyOnRequest() {
   }
 }
 
-// A release request gives the weights back now, as the idle release does, when
-// the engine holds no request and no restore is under way, and otherwise leaves
-// them as they are. Either way its answer reports what the engine did: released
-// and not restoring only once the weights are given back; a restore under way,
-// which leaves them released until its last image, as restoring. The next
-// request restores them as after the idle release.
+// A release request gives the weights back when the engine holds no request and no restore is under way, and otherwise
+// leaves them. Either way its answer reports what the engine did.
 void testReleaseRequestGivesTheWeightsBackWhenIdle() {
   Weights weights;
-  ReleasableMemory memory(&weights, nullptr, std::nullopt);
+  ReleasableMemory memory(&weights, nullptr, kNoSplit);
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.weights = WeightResidencyConfig{.weights = &memory};
@@ -546,9 +516,7 @@ void testReleaseRequestGivesTheWeightsBackWhenIdle() {
   require(weights.released() && answer.released && !answer.restoring,
           "releasing released weights again failed");
 
-  // A request restores them, an image per tick, from its arrival. A release
-  // request during the restore leaves it alone, and its answer reports the
-  // restore.
+  // A release request during a restore leaves it alone, and its answer reports the restore.
   require(loop.receive(protocol::peer::serialize(request(1))) && loop.weightsSnapshot().restoring,
           "a request that found the weights released did not start their restore");
   require(loop.tick() && weights.held() == 1, "the request did not start the restore");
@@ -639,10 +607,8 @@ void testHoldingRequestsSpansFirstToLastRequest() {
           "a request refused on arrival was held");
 }
 
-// A request whose deadline passes while a refused restore keeps the weights
-// released ends at its deadline, DeadlineExceeded, not at the resource wait
-// limit: the loop wakes for it. The restore no request waits for any more
-// then gives back what came back and counts no failure.
+// A request whose deadline passes while a refused restore keeps the weights released ends at its deadline, not at the
+// resource wait limit. The restore then gives back what came back and counts no failure.
 void testDeadlineEndsARequestWaitingForTheWeights() {
   bool refuse = false;
   engine::NativeLoopConfig config;
@@ -676,10 +642,8 @@ void testDeadlineEndsARequestWaitingForTheWeights() {
           "the restore no request waited for kept what came back or counted a failure");
 }
 
-// While the weights are being restored the engine goes on with the work that
-// needs none: a transfer that lands is collected at the next tick, and the
-// copies of a replay point written behind go on, while the request waits for
-// memory the restore is refused.
+// While the weights are being restored a transfer that lands is collected at the next tick, and the copies of a replay
+// point written behind go on.
 void testTransfersLandWhileTheWeightsAreRestored() {
   test::TestKvStorage storage{72, 4096, 4};
   KvPool pool{storage, 0};
@@ -706,8 +670,7 @@ void testTransfersLandWhileTheWeightsAreRestored() {
   loop.serveStatus(test::readyStatusJson);
   storage.commandInFlight = [&] { return loop.commandInFlight(); };
   loop.announceReady(protocol::peer::kTestReady);
-  // A conversation leaves its replay point, whose copies start once it has
-  // waited the write-behind delay.
+  // A conversation leaves its replay point, whose copies start once it has waited the write-behind delay.
   protocol::RequestFrame conversation = request(1);
   conversation.promptTokens.assign(2060, 7);
   require(loop.receive(protocol::peer::serialize(conversation)), "the conversation was refused");
@@ -733,13 +696,8 @@ void testTransfersLandWhileTheWeightsAreRestored() {
           "the request ran before the weights were back");
 }
 
-// While a part of the weights is written on its thread (model::WeightImages),
-// the loop answers frames and ends requests, cancelled or past their
-// deadlines, and the rest of each tick waits for the write's end: no other
-// part comes back, the control pass waits as for a command in flight, and the
-// loop wakes for nothing but a request's deadline and the write's end, which
-// the part's thread signals through the loop's completion notifier. The
-// request runs once every part is written back.
+// While a part of the weights is written the loop answers frames and ends requests, and the rest of each tick waits: it
+// wakes only for a deadline and the write's end.
 void testTheLoopAnswersWhileAPartIsWritten() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -787,10 +745,8 @@ void testTheLoopAnswersWhileAPartIsWritten() {
   require(loop.statusSnapshot().completed == 1, "the request did not run once every image was written back");
 }
 
-// Each request waiting for the weights waits for memory on its own clock, as
-// a start refused memory does: the engine's resource wait counts it from its
-// first refusal, and one that came later fails at its own limit, not at the
-// first one's, and gets the weights once memory comes back.
+// Each request waiting for the weights waits on its own clock: one that came later fails at its own limit, not at the
+// first one's.
 void testRequestsWaitForTheWeightsEachOnItsOwnClock() {
   constexpr double kWaitLimit = 400.0;
   bool refuse = false;
@@ -828,10 +784,8 @@ void testRequestsWaitForTheWeightsEachOnItsOwnClock() {
           "the request on its own clock did not get the weights once memory came back");
 }
 
-// A request waiting for the weights fails at its resource wait limit only
-// once the restore's attempt there is refused too: memory the host freed
-// since the last attempt, which nothing in the engine signals, lets the
-// restore go on, and the request runs.
+// A request waiting for the weights fails at its limit only once the restore's attempt there is refused too: memory the
+// host freed meanwhile lets the restore go on.
 void testRestoreTriesAgainAtTheLimit() {
   constexpr double kWaitLimit = 400.0;
   bool refuse = false;
@@ -848,8 +802,7 @@ void testRestoreTriesAgainAtTheLimit() {
   require(loop.receive(protocol::peer::serialize(request(1))) && !loop.tick() &&
               loop.resourceWaitSnapshot().memory == 1,
           "the request did not wait for memory");
-  // The last attempt before the limit is refused; the host frees memory
-  // after it.
+  // The last attempt before the limit is refused; the host frees memory after it.
   fixture.monotonic += kWaitLimit - 50.0;
   require(!loop.tick() && !errorOf(fixture, 1) && fixture.weights.held() == 0,
           "a refused restore gave up before the resource wait limit");
@@ -863,10 +816,8 @@ void testRestoreTriesAgainAtTheLimit() {
           "the request did not get the weights that came back at its limit");
 }
 
-// A part of the weights that comes back ends the waits for memory of the
-// requests waiting for them: a request refused memory at its start once the
-// weights are back waits the resource wait limit from that refusal, however
-// long the restore kept it waiting for the last part.
+// A part of the weights that comes back ends the waits for memory of the requests waiting: one refused memory at its
+// start afterwards waits the whole limit from there.
 void testARestoredRequestWaitsAfreshAtItsStart() {
   constexpr double kWaitLimit = 400.0;
   bool refuseWeights = false, refuseStates = false;
@@ -911,9 +862,8 @@ void testARestoredRequestWaitsAfreshAtItsStart() {
           "the request refused memory at its start did not fail at its limit");
 }
 
-// The expert store as weight memory: a release gives back its floor and
-// the chunks above it, and a restore takes the floor back alone in one
-// admission (`floors` counts those), as model::ExpertStore::restore does.
+// The expert store as weight memory: a release gives back its floor and the chunks above it, and a restore takes the
+// floor alone in one admission (`floors` counts those).
 struct StoreMemory final : model::WeightMemory {
   [[nodiscard]] bool released() const noexcept override { return out; }
   void release() override { out = true; }
@@ -929,10 +879,8 @@ struct StoreMemory final : model::WeightMemory {
   uint32_t floors = 0;
 };
 
-// The expert store's idle restore takes its floor back, in one admission, as
-// memory the request waiting needs: the request runs at once. The chunks
-// above the floor come back as the ledger grows the store's pool
-// (native_loop_memory_test's testRestoreBringsTheFloorThenGrowthTheRest).
+// The expert store's idle restore takes its floor back in one admission, and the request runs at once; the chunks above
+// it come back as the ledger grows the pool.
 void testIdleRestoreTakesTheFloorForTheRequest() {
   StoreMemory store;
   engine::NativeLoopConfig config;
@@ -949,10 +897,8 @@ void testIdleRestoreTakesTheFloorForTheRequest() {
           "the restore did not take the floor back in one admission, or held the request");
 }
 
-// Under the governor's admissions (Bootstrap's), the restore takes back the
-// store's floor alone, whatever the host spares, and the request runs: a
-// request waits for it, so it is a Floor claim's, which the host's margin
-// does not refuse.
+// Under the governor's admissions the restore takes back the store's floor whatever the host spares, as a request waits
+// for it.
 void testRestoreTakesTheFloorWhateverTheHostSpares() {
   constexpr uint64_t chunk = 1ULL << 30;
   constexpr uint64_t hostReserve = 2ULL << 30;
@@ -963,7 +909,7 @@ void testRestoreTakesTheFloorWhateverTheHostSpares() {
     // Short of the host's margin, or past it by the whole store.
     const uint64_t spare = ample ? 3 * chunk + kHostMarginBytes : kHostMarginBytes - 4096;
     MemoryGovernor governor(backend, 40ULL << 30, hostReserve, hostReserve,
-                            [&] { return hostMemory(hostReserve + spare); }, 0);
+                            [&] { return HostMemory{hostReserve + spare, hostReserve + spare, chunk}; }, 0);
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
     engine::connectToGovernor(config.engine, governor);

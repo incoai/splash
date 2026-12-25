@@ -21,6 +21,7 @@ from dev.tests.server_fixtures import (
 from server import documents
 from server import server as api
 from server.lru import LRUCache
+from server.output import Counts
 
 
 class BlockingTokenizer(FakeTokenizer):
@@ -71,13 +72,10 @@ class WatchedLock:
 
 class PreparationTests(HarnessTestCase):
     def test_a_request_waits_for_the_pdf_worker_without_a_preparation_slot(self):
-        # One worker renders PDFs. A request that waits for it, while another
-        # PDF renders, gives its preparation slot back, so the only slot
-        # prepares other requests meanwhile, and takes it again to finish; a
-        # request whose PDF fails to render ends without one.
+        # The only slot prepares other requests meanwhile.
         app = make_frontend(
             ImagePadTokenizer(),
-            SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
+            SimpleNamespace(status=lambda: {}, thinking_counts=Counts()),
             "test-model",
             65536,
             10,
@@ -135,7 +133,7 @@ class PreparationTests(HarnessTestCase):
         tokenizer = BlockingTokenizer()
         app = make_frontend(
             tokenizer,
-            SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
+            SimpleNamespace(status=lambda: {}, thinking_counts=Counts()),
             "test-model",
             32768,
             2.0,

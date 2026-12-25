@@ -2,7 +2,7 @@
 #include "metal/kernels/common/draft_context_kv.h"
 #include "metal/kernels/common/draft_context_window.h"
 
-// A grid of (row, KV head) tasks of a draft of KVHeads KV heads.
+// The grid is (row, KV head).
 template <uint KVHeads, class Epsilon, bool UseRope>
 inline void prefill_draft_context_kv_body(
     device const bfloat *context_kv, device const bfloat *k_norm,
@@ -42,8 +42,7 @@ inline void prefill_draft_context_kv_body(
         thread_index, lane, simd_group, reductions, normalized);               \
   }
 
-// Each KV head count's RoPE and NoPE writers, and the first pair's for the key
-// norm of epsilon 1e-5 as well (_e5, metal/abi/DraftAttention.h).
+// Each KV head count's RoPE and NoPE writers, and the first pair's for epsilon 1e-5 (_e5).
 #define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(kv, kv_suffix)                    \
   SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv,     \
                                   RmsEpsilon, true)                            \

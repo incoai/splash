@@ -21,7 +21,8 @@ uint64_t Pixtral::plannedArenaBytes(uint32_t maximumPatches) noexcept {
 }
 
 Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches)
-    : linear_(backend.capabilities()), weights_(std::move(weights)), patches_(std::min(maximumPatches, maxSide * maxSide)) {
+    : linear_(backend.capabilities()), attention_(backend.capabilities()), weights_(std::move(weights)),
+      patches_(std::min(maximumPatches, maxSide * maxSide)) {
   if (patches_ < 4) throw std::invalid_argument("Pixtral requires a complete 2x2 grid");
   const auto buffer = [&](uint64_t values) {
     auto b = backend.allocateBuffer(values * 2, metal::BufferStorage::Shared, "Pixtral scratch");
@@ -81,7 +82,7 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
     project(norm_, block.k, k_, hidden, hidden, rows);
     project(norm_, block.v, v_, hidden, hidden, rows);
     graph.add("pixtral_rope", {q_, k_}, size, {rows * hidden / 512, 1, 1});
-    DenseAttention::add(graph, attention, 16, 128, rows, 1.0F / std::sqrt(128.0F));
+    attention_.add(graph, attention, 16, 128, rows, 1.0F / std::sqrt(128.0F));
     project(norm_, block.out, q_, hidden, hidden, rows);
     add();
     norm(residual_, block.ffnNorm, norm_);

@@ -1,18 +1,5 @@
-// Muse Glimmer 1.5's vision tower's own kernels (ops/MuseGlimmerVision.cpp):
-// pixel patchify, the position rows with the rotary tables, the rotation of
-// the queries and keys in place, and the merger's input rows. Its
-// projections, LayerNorms and attention are the shared dense operators
-// (shared/dense_linear.metal, shared/gguf_linear.metal's dense tile,
-// shared/normalization.metal, shared/dense_attention.metal), as the other
-// towers' are. 256 threads a threadgroup, one token or merged token each.
-//
-// Token order: the reference's window order. The grid is cut into windows
-// of kMuseGridSide patches a side from its top left (those at its bottom
-// and right edges cut there); the windows follow each other row-major, and
-// a window's patches are row-major inside it. A window is then one run of
-// rows, which a window block's attention takes alone, and the residual
-// stream keeps this order from the patchify to the merge, which reads it
-// back in the merged grid's raster order.
+// Kernels of Muse Glimmer 1.5's vision tower alone (ops/MuseGlimmerVision.cpp), 256 threads a threadgroup.
+// Tokens are in window order: windows of kMuseGridSide patches a side follow row-major, as do the patches inside one.
 
 #include "metal/abi/Vision.h"
 #include <metal_stdlib>
@@ -23,13 +10,11 @@ constant ushort kMuseHidden = 1536;
 constant ushort kMuseHeadDim = 96;
 constant ushort kMusePatch = 14;
 constant ushort kMuseMerge = 2;
-// A patch's values [channel, frame, patch-row, patch-col] over its two
-// temporal frames, as the image stores its patch embedding's input
-// (model/MuseGlimmerVision.hpp), padded with zeros to the GEMM's 1280.
+// [channel, frame, patch-row, patch-col], as the image stores the patch embedding, zero-padded to the GEMM's 1280.
 constant ushort kMuseFrames = 2;
 constant ushort kMusePatchValues = 3 * kMuseFrames * kMusePatch * kMusePatch;
 constant ushort kMusePatchDim = 1280;
-// The learned position table's side, which is a window's too.
+// The side of the learned position table and of a window.
 constant uint kMuseGridSide = 32;
 constant float kMuseRopeTheta = SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA;
 
@@ -38,7 +23,6 @@ inline uint2 muse_glimmer_patch_position(uint token, uint grid_height, uint grid
     const uint band = token / (kMuseGridSide * grid_width);
     const uint band_height = min(kMuseGridSide, grid_height - band * kMuseGridSide);
     const uint in_band = token - band * kMuseGridSide * grid_width;
-    // The windows before this one in its band are whole ones.
     const uint window = in_band / (kMuseGridSide * band_height);
     const uint window_width = min(kMuseGridSide, grid_width - window * kMuseGridSide);
     const uint in_window = in_band - window * kMuseGridSide * band_height;
@@ -55,12 +39,7 @@ inline uint muse_glimmer_patch_token(uint row, uint col, uint grid_height, uint 
            (row % kMuseGridSide) * window_width + col % kMuseGridSide;
 }
 
-// Patchify: uint8 RGB pixels (H, W, 3) of each frame, back to back, 14 per
-// patch, into bf16 patch rows (tokens, 1280) in window order, normalized x /
-// 127.5 - 1, a patch's values [channel, frame, patch-row, patch-col]: an
-// image's one frame in both temporal frames, as the reference's processor
-// fills them, or a video group's two, its first frame in the first, and the
-// columns past the 1176 zero.
+// uint8 RGB (H, W, 3) of each frame, back to back, into bf16 patch rows normalized x / 127.5 - 1.
 kernel void muse_glimmer_vision_patchify(
     device const uchar *pixels [[buffer(0)]],
     device bfloat *patches [[buffer(1)]],
@@ -70,7 +49,7 @@ kernel void muse_glimmer_vision_patchify(
 {
     const uint2 position = muse_glimmer_patch_position(token, params.grid_height, params.grid_width);
     const uint image_width = params.grid_width * kMusePatch;
-    // A frame's bytes; an image's one frame stands in both slots.
+    // An image's one frame stands in both slots.
     const ulong frame_bytes = params.frames > 1 ? ulong(params.grid_height) * kMusePatch * image_width * 3 : 0;
     device bfloat *row = patches + ulong(token) * kMusePatchDim;
     for (uint feature = thread_index; feature < kMusePatchDim; feature += 256) {
@@ -88,14 +67,8 @@ kernel void muse_glimmer_vision_patchify(
     }
 }
 
-// The fp32 rows the patch embedding adds to: each patch's position, the
-// learned 32x32 table resampled to the grid as grid_sample does without
-// aligned corners, a patch's row over the table's rows and its column over
-// its columns (half-pixel centres; a tap past the table's edge weighs
-// nothing: zero padding). And each token's rotary tables, 96 cos and sin: a
-// head's first 48 values rotate in adjacent pairs by the column, the last 48
-// by the row, pair i at the frequency theta^(-2i / 48), the position counted
-// from 1 (rows its q and k projections store pairwise, model/MuseGlimmerVision.hpp).
+// The position table resampled as grid_sample does (half-pixel centres, zero padding), and each token's 96 cos and sin:
+// a head's first 48 values rotate by the column, the last 48 by the row, pair i at theta^(-2i / 48), positions from 1.
 
 inline void muse_glimmer_bilinear_taps(uint index, uint size, thread uint *tap, thread float *weight) {
     const float source = (float(index) + 0.5f) * (float(kMuseGridSide) / float(size)) - 0.5f;
@@ -143,9 +116,7 @@ kernel void muse_glimmer_vision_prepare_positions(
     }
 }
 
-// The rotation of a token's queries and keys in place, its q|k row of 3072
-// (q's 16 heads of 96, then k's): each adjacent pair (x0, x1) -> (x0 cos -
-// x1 sin, x1 cos + x0 sin) at its pair's angle, a pair a thread, in fp32.
+// Rotates the adjacent pairs of a token's q|k row of 3072 (16 heads of 96 each) in place, in fp32.
 kernel void muse_glimmer_vision_rope(
     device bfloat *qk [[buffer(0)]],
     device const float *rope_cos [[buffer(1)]],
@@ -165,12 +136,8 @@ kernel void muse_glimmer_vision_rope(
     }
 }
 
-// The merger's input: merged token m, raster over the (H / 2p, W / 2p) grid
-// of a pool of p (1 for an image), gathers its 2x2 cells s = 0..3
-// (row-major), each the fp32 mean of its p x p patches' post-LayerNorm rows
-// (in window order) rounded to bf16, an image's its one patch's,
-// channel-major: value c * 4 + s is channel c of cell s, as the reference
-// pools a video group's raster grid and its pixel shuffle views the cells.
+// Merged token m, raster over the pooled grid, gathers its 2x2 cells s (row-major), each the mean of its patches' rows:
+// value c * 4 + s is channel c of cell s.
 kernel void muse_glimmer_vision_merge(
     device const bfloat *normalized [[buffer(0)]],
     device bfloat *merged [[buffer(1)]],

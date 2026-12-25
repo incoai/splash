@@ -274,14 +274,24 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                        : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
     graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
-  } else if (rows >= 16 && m.inputs % 32 == 0) {
+  } else if (rows >= GGUF_FRAGMENT_ROWS && m.inputs % GGUF_FLOAT_NA_STEP == 0 &&
+             KernelCalibration::of(backend_.capabilities()).matmulLanes == MatmulLanes::Quads) {
     const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
     graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
-              {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
+              {x, m.values, out, m.values, out}, p,
+              {(m.outputs + GGUF_FLOAT_NA_COLUMNS - 1u) / GGUF_FLOAT_NA_COLUMNS,
+               (rows + GGUF_FLOAT_NA_ROWS - 1u) / GGUF_FLOAT_NA_ROWS, 1},
+              {GGUF_FLOAT_NA_BF16_THREADS, 1, 1});
   } else if (!floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
              x.sizeBytes() >= uint64_t{(rows + 7) / 8 * 8} * m.inputs * 2) {
     graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {m.outputs / 64, (rows + 7) / 8, 1}, {256, 1, 1});
+  } else if (rows >= GGUF_FRAGMENT_ROWS && m.outputs % GGUF_FLOAT_COLUMNS == 0 && m.inputs % 8 == 0) {
+    const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
+    graph.add(floatOutput ? "gguf_float_bf16_f32" : "gguf_float_bf16_bf16",
+              {x, m.values, out, m.values, out}, p,
+              {m.outputs / GGUF_FLOAT_COLUMNS, (rows + GGUF_FLOAT_ROWS - 1u) / GGUF_FLOAT_ROWS, 1},
+              {GGUF_FLOAT_THREADS, 1, 1});
   } else {
     graph.add(floatOutput ? "text_project_f32" : "text_project_bf16", {x, m.values, out},
               TextProjectionParams{m.inputs, m.outputs, rows}, {(m.outputs + 7) / 8, (rows + 7) / 8, 1});

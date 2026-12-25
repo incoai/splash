@@ -186,21 +186,16 @@ preflight: model-selection
 	@$(PYTHON) -m pip check >/dev/null
 	@TRANSFORMERS_VERBOSITY=error $(PYTHON) -c 'import server.server'
 
-$(BUILD):
-	mkdir -p $(BUILD)
-
-$(METAL_BUILD): | $(BUILD)
-	mkdir -p $@
-
-$(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
-		| $(METAL_BUILD)
-	@mkdir -p $(dir $@)
+$(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
+# A new file each time: a running server has the old one mapped.
 $(LIB): $(PRODUCTION_AIRS)
+	$(RM) $@
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
 
-$(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
+$(HOST_STEP_LIB): $(HOST_STEP_SOURCE)
+	$(RM) $@
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
 		echo "warning: Metal did not build $@; awake host steps will run as plain ones" >&2; }
 
@@ -213,47 +208,35 @@ ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
 BUILD_CONFIG_TOOL := dev/tools/build_config.py
+shell-quote = '$(subst ','"'"',$(1))'
+digest = $(shell printf %s $(call shell-quote,$(1)) | shasum -a 256 | cut -c1-16)
 # Production outputs record only the production rules and their own tools'
 # flags: a test rule in dev/native.mk or a C++ flag does not rebuild the
 # kernels, nor a Metal flag the engine objects.
-BUILD_RULES_DIGEST := $(shell shasum -a 256 Makefile $(BUILD_CONFIG_TOOL) \
-	| shasum -a 256 | cut -c1-16)
-shell-quote = '$(subst ','"'"',$(1))'
-CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
-	$(call shell-quote,$(CXX)) $(call shell-quote,$(ENGINE_CXXFLAGS)) \
-	$(call shell-quote,$(ENGINE_OBJCXXFLAGS)) $(call shell-quote,$(ENGINE_DEPFLAGS)) \
-	$(call shell-quote,$(ENGINE_LINKFLAGS)) $(call shell-quote,$(AR)) \
-	| shasum -a 256 | cut -c1-16)
-METAL_CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
-	$(call shell-quote,$(METAL)) $(call shell-quote,$(PROD_METALFLAGS)) \
-	$(call shell-quote,$(METALLIB)) | shasum -a 256 | cut -c1-16)
+BUILD_RULES := $(shell shasum -a 256 Makefile $(BUILD_CONFIG_TOOL))
+CONFIG_DIGEST := $(call digest,$(BUILD_RULES)|$(CXX)|$(ENGINE_CXXFLAGS)|$(ENGINE_OBJCXXFLAGS)|\
+	$(ENGINE_DEPFLAGS)|$(ENGINE_LINKFLAGS)|$(AR))
+METAL_CONFIG_DIGEST := $(call digest,$(BUILD_RULES)|$(METAL)|$(PROD_METALFLAGS)|$(METALLIB))
+# CONFIGURED, at the end, names every output with its configuration, as CONFIG=OUTPUT.
 RUN_CONFIGURED = $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) record \
-	--output $(call shell-quote,$@) --config $(BUILD_CONFIG) --
+	--output $(call shell-quote,$@) --config $(patsubst %=$@,%,$(filter %=$@,$(CONFIGURED))) --
 BUILD_INPUTS = $(filter-out force-build-config,$^)
 BUILD_ID_SCRIPT := dev/tools/build_identity.py
 BUILD_ID_HEADER := $(ENGINE_BUILD)/BuildIdentity.hpp
 BUILD_ID_STAMP := $(ENGINE_BUILD)/build-identity.json
-PRODUCTION_ENGINE_INPUTS := $(sort $(shell find runtime -type f \
-	\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' \
-		-o -name '*.hpp' -o -name '*.m' -o -name '*.mm' \) \
-	-print))
 BUILD_ID_CONSTANT_ARGS = \
-	--constant 'runtime=qwen-hybrid-dflash8' \
 	--constant 'engine_cxxflags=$(ENGINE_CXXFLAGS)' \
 	--constant 'engine_objcxxflags=$(ENGINE_OBJCXXFLAGS)' \
 	--constant 'engine_linkflags=$(ENGINE_LINKFLAGS)' \
 	--constant 'production_metalflags=$(PROD_METALFLAGS)'
+BUILD_ID_ARGS = --header $(BUILD_ID_HEADER) --stamp $(BUILD_ID_STAMP) $(BUILD_ID_CONSTANT_ARGS)
 ENGINE_MAIN_OBJECT := $(ENGINE_BUILD)/main.o
-ENGINE_METAL_RUNTIME_OBJECT := $(ENGINE_BUILD)/metal/MetalBackend.o
-# MetalBackend with the test seam metal/BackendInstrumentation.hpp declares.
-# Only tests and benchmarks link it, ahead of the engine library, whose own
-# MetalBackend object the linker then never pulls.
+# Objects with the test seams metal/BackendInstrumentation.hpp,
+# ane/ProgramInstrumentation.hpp and model/RuntimeInstrumentation.hpp declare.
+# Only tests and benchmarks link them, ahead of the engine library, whose own
+# object the linker then never pulls.
 ENGINE_INSTRUMENTED_METAL_OBJECT := $(ENGINE_BUILD)/metal/MetalBackendInstrumented.o
-# Program with the fault seam ane/ProgramInstrumentation.hpp declares, linked
-# the same way.
 ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
-# Runtime with the test seam model/RuntimeInstrumentation.hpp declares, linked
-# the same way.
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfn.cpp \
@@ -386,73 +369,53 @@ ENGINE_MM_SOURCES := \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \
-	runtime/VideoFrames.mm
+	runtime/VideoFrames.mm \
+	runtime/metal/MetalBackend.mm
 ENGINE_OBJECTS := \
 	$(patsubst runtime/%.cpp,$(ENGINE_BUILD)/%.o,$(ENGINE_CPP_SOURCES)) \
-	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.o,$(ENGINE_MM_SOURCES)) \
-	$(ENGINE_METAL_RUNTIME_OBJECT)
+	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.o,$(ENGINE_MM_SOURCES))
 PRODUCTION_CONFIG_TARGETS := $(ENGINE_OBJECTS) $(ENGINE_MAIN_OBJECT) \
 	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
 	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(ENGINE_LIBRARY) $(TARGET)
-ENGINE_DEPFILES := $(ENGINE_OBJECTS:.o=.d) $(ENGINE_MAIN_OBJECT:.o=.d) \
-	$(ENGINE_INSTRUMENTED_METAL_OBJECT:.o=.d) $(ENGINE_INSTRUMENTED_ANE_OBJECT:.o=.d) \
-	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT:.o=.d)
 
--include $(ENGINE_DEPFILES)
+-include $(patsubst %.o,%.d,$(filter %.o,$(PRODUCTION_CONFIG_TARGETS)))
 
 force-build-identity:
 
-$(ENGINE_BUILD): | $(BUILD)
-	mkdir -p $@
-
-$(BUILD_ID_STAMP): force-build-identity | $(ENGINE_BUILD)
-	@$(BUILD_ID_PYTHON) $(BUILD_ID_SCRIPT) write --root . \
-		--header $(BUILD_ID_HEADER) --stamp $(BUILD_ID_STAMP) \
-		$(BUILD_ID_CONSTANT_ARGS) >/dev/null
+$(BUILD_ID_STAMP): force-build-identity
+	@$(BUILD_ID_PYTHON) $(BUILD_ID_SCRIPT) write $(BUILD_ID_ARGS) >/dev/null
 
 $(BUILD_ID_HEADER): $(BUILD_ID_STAMP)
 	@:
 
 $(ENGINE_BUILD)/%.o: runtime/%.cpp
-	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_BUILD)/%.o: runtime/%.mm
-	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
-
-$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm
-	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
-	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_BACKEND_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_ANE_OBJECT): runtime/ane/Program.mm
-	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_ANE_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT): runtime/model/Runtime.cpp
-	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_RUNTIME_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_MAIN_OBJECT): runtime/main.mm $(BUILD_ID_HEADER)
-	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
 		-include $(BUILD_ID_HEADER) -c $< -o $@
 
 $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
-	@mkdir -p $(dir $@)
 	$(RM) $@
 	$(RUN_CONFIGURED) $(AR) rcs $@ $(BUILD_INPUTS)
 
-$(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(LIB) \
-		| $(BUILD) $(HOST_STEP_LIB)
+$(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(LIB) | $(HOST_STEP_LIB)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) \
 		$(ENGINE_LINKFLAGS) -o $@
 
@@ -461,43 +424,24 @@ clean:
 
 -include dev/Makefile
 
-# The dev include defines the test, sanitizer and tool output sets. Check each
-# set in one read-only process; a mismatched output has a real force dependency even within one
-# timestamp tick. Only its successful recipe updates its .config record.
-.PHONY: force-build-config
-force-build-config:
-
 # Removing a wildcard input removes its timestamp dependency too. Record the
 # input names with the affected Metal outputs: header changes recompile AIRs,
 # while source-set changes only relink the production metallib.
-KERNEL_HEADER_NAMES_DIGEST := $(shell printf '%s\0' $(sort $(KERNEL_HEADERS)) \
-	| shasum -a 256 | cut -c1-16)
-KERNEL_SOURCE_NAMES_DIGEST := $(shell printf '%s\0' $(sort $(PRODUCTION_KERNEL_SOURCES)) \
-	| shasum -a 256 | cut -c1-16)
-PRODUCTION_AIR_CONFIG := $(METAL_CONFIG_DIGEST)-$(KERNEL_HEADER_NAMES_DIGEST)
-PRODUCTION_LIB_CONFIG := $(PRODUCTION_AIR_CONFIG)-$(KERNEL_SOURCE_NAMES_DIGEST)
-TEST_KERNEL_CONFIG := $(TEST_CONFIG_DIGEST)-$(KERNEL_HEADER_NAMES_DIGEST)
-
-$(PRODUCTION_CONFIG_TARGETS): BUILD_CONFIG := $(CONFIG_DIGEST)
-$(HOST_STEP_LIB): BUILD_CONFIG := $(METAL_CONFIG_DIGEST)
-$(PRODUCTION_AIRS): BUILD_CONFIG := $(PRODUCTION_AIR_CONFIG)
-$(LIB): BUILD_CONFIG := $(PRODUCTION_LIB_CONFIG)
-$(PRODUCTION_FLAG_TOOLS): BUILD_CONFIG := $(NATIVE_CONFIG_DIGEST)
-$(TEST_CONFIG_TARGETS): BUILD_CONFIG := $(TEST_CONFIG_DIGEST)
-$(SANITIZER_CONFIG_TARGETS): BUILD_CONFIG := $(SANITIZER_CONFIG_DIGEST)
-$(TEST_KERNEL_CONFIG_TARGETS): BUILD_CONFIG := $(TEST_KERNEL_CONFIG)
-# Each output named with the configuration it was built with, all in one call
-# of the tool: every make parses this, the launcher's start three times.
-config-pairs = $(foreach output,$(2),$(1)=$(output))
-STALE_CONFIG_TARGETS := $(shell $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) stale \
-	$(call config-pairs,$(CONFIG_DIGEST),$(PRODUCTION_CONFIG_TARGETS)) \
-	$(call config-pairs,$(METAL_CONFIG_DIGEST),$(HOST_STEP_LIB)) \
-	$(call config-pairs,$(PRODUCTION_AIR_CONFIG),$(PRODUCTION_AIRS)) \
-	$(call config-pairs,$(PRODUCTION_LIB_CONFIG),$(LIB)) \
-	$(call config-pairs,$(NATIVE_CONFIG_DIGEST),$(PRODUCTION_FLAG_TOOLS)) \
-	$(call config-pairs,$(TEST_CONFIG_DIGEST),$(TEST_CONFIG_TARGETS)) \
-	$(call config-pairs,$(SANITIZER_CONFIG_DIGEST),$(SANITIZER_CONFIG_TARGETS)) \
-	$(call config-pairs,$(TEST_KERNEL_CONFIG),$(TEST_KERNEL_CONFIG_TARGETS)))
+PRODUCTION_AIR_CONFIG := $(call digest,$(METAL_CONFIG_DIGEST)|$(KERNEL_HEADERS))
+PRODUCTION_LIB_CONFIG := $(call digest,$(PRODUCTION_AIR_CONFIG)|$(PRODUCTION_KERNEL_SOURCES))
+TEST_KERNEL_CONFIG := $(call digest,$(TEST_CONFIG_DIGEST)|$(PRODUCTION_LIB_CONFIG)|$(TEST_AIRS))
+# The dev include defines the output sets of the tests and tools.
+CONFIGURED := $(addprefix $(CONFIG_DIGEST)=,$(PRODUCTION_CONFIG_TARGETS)) \
+	$(addprefix $(METAL_CONFIG_DIGEST)=,$(HOST_STEP_LIB)) \
+	$(addprefix $(PRODUCTION_AIR_CONFIG)=,$(PRODUCTION_AIRS)) \
+	$(addprefix $(PRODUCTION_LIB_CONFIG)=,$(LIB)) \
+	$(addprefix $(TEST_CONFIG_DIGEST)=,$(TEST_CONFIG_TARGETS)) \
+	$(addprefix $(TEST_KERNEL_CONFIG)=,$(TEST_KERNEL_CONFIG_TARGETS))
+# One read-only process checks them all, as every make parses this. A mismatched output has a real force dependency
+# even within one timestamp tick; only its successful recipe updates its .config record.
+STALE_CONFIG_TARGETS := $(shell $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) stale $(CONFIGURED))
+.PHONY: force-build-config
+force-build-config:
 ifneq ($(strip $(STALE_CONFIG_TARGETS)),)
 $(STALE_CONFIG_TARGETS): force-build-config
 endif

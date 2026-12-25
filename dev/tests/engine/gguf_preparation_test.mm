@@ -1,18 +1,4 @@
-// GGUF weight preparation on the GPU: every format's planes through the
-// production executor against the CPU reference, the images the loader
-// writes from the small dense and MoE targets, their golden hashes, offsets
-// past 4 GiB, a restore of released images, the writer's chunk order, a load
-// that fails mid-image, the target loader's reading of a GGUF, llama.cpp's
-// NVFP4 tensors, the quantized tensors of MLX, Model Optimizer and
-// compressed-tensors and the integer tensors of GPTQ, AWQ and
-// compressed-tensors read from a safetensors checkpoint, Inkling-2-Mini's
-// checkpoints in its release's and its MLX converters' names and layouts,
-// whose images are its GGUF's, and Muse Glimmer's BF16 and NVFP4 checkpoints,
-// whose images are too.
-//   gguf-preparation METALLIB GOLDENS MLX_FIXTURE
-// GOLDENS is dev/tests/fixtures/weight-goldens/goldens.json; its README says
-// how to update it. MLX_FIXTURE is
-// dev/tests/fixtures/mlx-quantization/fixture.json.
+// What the GPU and the loaders write of GGUF and safetensors weights, against the CPU reference and golden hashes.
 #include "GgufFixtures.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "MoeFixture.hpp"
@@ -56,8 +42,7 @@ namespace {
 namespace ops = splash::ops;
 using splash::metal::MetalBackend;
 
-// The source row image row n reads: order's grouped value heads read
-// llama.cpp's tiled ones.
+// The source row image row n reads: order's grouped value heads read llama.cpp's tiled ones.
 uint64_t sourceRow(uint64_t n, const model::gguf::RowOrder &order) {
   if (n < order.from) return n;
   const uint64_t head = (n - order.from) / order.headRows;
@@ -107,8 +92,7 @@ std::vector<std::vector<uint8_t>> bytesOf(const model::WeightImages &images) {
   return result;
 }
 
-// Every byte of each image the loader writes, its 16-bit projections as
-// `weights` says.
+// Every byte of each image the loader writes, its 16-bit projections as `weights` says.
 std::vector<std::vector<uint8_t>>
 preparedImages(MetalBackend &backend, const std::filesystem::path &path, const model::QwenTargetDimensions &geometry,
                model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0) {
@@ -124,9 +108,7 @@ std::vector<model::gguf::Image> planned(const std::filesystem::path &path,
   return model::gguf::planImages(gguf, architecture(geometry), geometry);
 }
 
-// Every image the loader writes from the GGUF at path against the goldens of
-// `name`, and every golden of `name` written; then the same bytes again once
-// the images are released and restored.
+// Again once the images were released and restored.
 void checkGoldenImages(MetalBackend &backend, const std::filesystem::path &path,
                        const model::QwenTargetDimensions &geometry, const std::string &name, const Goldens &hashes) {
   model::WeightImages images(backend, "fixture");
@@ -193,13 +175,7 @@ void checkDense(MetalBackend &backend, const std::filesystem::path &directory, c
   }
 }
 
-// alpha/beta of every GGUF tensor type of a format but BF16 and F16 on either
-// architecture (llama.cpp's NVFP4 as NVFP4's native rows): one tensor of the
-// beta then the alpha rows in grouped head order, then zero rows through the
-// tile, every plane equal to the CPU reference's. Beside an alpha of another type (F32 on
-// the dense target, the next format's on the MoE one), the beta and alpha rows
-// in grouped head order as one F32 tensor of GGML's values, bit for bit. The
-// expected row order is derived from the geometry, not from the plan.
+// A pair of one type as its planes, of two types as F32. The expected row order comes from the geometry.
 void checkQuantizedAlphaBeta(MetalBackend &backend, const std::filesystem::path &directory) {
   std::vector<uint32_t> formats;
   for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
@@ -288,8 +264,7 @@ void checkQuantizedAlphaBeta(MetalBackend &backend, const std::filesystem::path 
     }
 }
 
-// The MoE layer: the F32 alpha/beta tensor, the golden images and tensor
-// offsets past 4 GiB.
+// The MoE layer: the F32 alpha/beta tensor, the golden images and tensor offsets past 4 GiB.
 void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, const Goldens &hashes) {
   SmallTarget target = smallTarget(true);
   const model::QwenTargetDimensions &g = target.geometry;
@@ -314,9 +289,7 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
   check(preparedImages(backend, fusedPath, g) == preparedImages(backend, path, g),
         "llama.cpp's fused ffn_gate_up_exps prepares into the images of the gate and up tensors it holds");
 
-  // A layer may have tensors on opposite sides of the 4 GiB boundary. Keep
-  // the file sparse and zero the old location so a truncated offset cannot
-  // read the right data.
+  // The file is sparse and its old location zeroed, so that a truncated offset cannot read the right data.
   constexpr uint64_t kDisplacement = uint64_t{1} << 32;
   for (const std::string name : {"blk.0.ffn_down_exps.weight", "blk.0.ffn_gate_inp.weight"}) {
     writeGguf(path, target.tensors, g);
@@ -338,12 +311,7 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
   }
 }
 
-// Fused tensors (withFusedLayers: attn_qkv_gate, ssm_beta_alpha,
-// hc_*_down_inject), each a tensor of two parts' rows, prepare into the images
-// of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe
-// with F32 and with BF16 alpha/beta, and of qwen4exp with its down projections
-// and injection weights Q8_0, Q4_K (its up projections, of 64 inputs, Q8_0)
-// and BF16, whose injection rows prepare into GGML's F32 values of them.
+// Each prepares into the images of the tensors it holds.
 void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &directory) {
   // `name` as a tensor of `type` of random values.
   const auto retype = [](std::vector<Tensor> &tensors, const std::string &name, uint32_t type, uint32_t seed) {
@@ -390,10 +358,7 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
     check(prepared == preparedImages(backend, separate, g),
           "llama.cpp's fused tensors prepare into the images of the tensors they hold (" + c.name + ")");
     if (!g.hyperConnected()) continue;
-    // Each mix's injection rows, those after its down projection's, prepare
-    // into GGML's F32 values of them (gguf_reference::rowValues), bit for bit,
-    // where the loader's plan places them (readingValues, under
-    // preparedImages' Q8_0 weights).
+    // Injection rows prepare into their F32 values, bit for bit.
     model::WeightSource source(fused);
     const std::vector<model::gguf::Image> images = model::gguf::planImages(
         model::GgufFile(source), architecture(g), g,
@@ -417,11 +382,7 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
   }
 }
 
-// The MoE layer with its router, shared-expert scalar gate and norms in 16-bit
-// floats, as some GGUFs store them, but the scalar gate in `gate`, BF16 or
-// Q8_0: the BF16 router's rows as stored, which the float projection runs, and
-// the F32 values the scalar gate (widened, or decoded on the GPU) and the F16
-// and BF16 norms hold.
+// The router's rows as stored, the scalar gate and the norms as F32 values.
 void checkSixteenBitFloats(MetalBackend &backend, const std::filesystem::path &directory, Fmt gate) {
   SmallTarget target = smallTarget(true);
   const model::QwenTargetDimensions &g = target.geometry;
@@ -467,9 +428,7 @@ void checkSixteenBitFloats(MetalBackend &backend, const std::filesystem::path &d
   }
 }
 
-// The MoE layer with a router of a quantized type (Q8_0, Q4_K): its native
-// rows as stored, which the float projection decodes, as an MLX checkpoint's
-// quantized router loads.
+// Its native rows as stored, which the float projection decodes.
 void checkQuantizedRouter(MetalBackend &backend, const std::filesystem::path &directory) {
   for (const Fmt f : {Q80, Q4K}) {
     SmallTarget target = smallTarget(true);
@@ -489,14 +448,7 @@ void checkQuantizedRouter(MetalBackend &backend, const std::filesystem::path &di
   }
 }
 
-// The MoE layer's F32 router and alpha/beta, every value a BF16 value (each
-// fixture value's low 16 bits cleared), as a BF16 release's that a conversion
-// writes as F32 (gguf::floatKernelType): planned with the loader's look at the
-// values (readingValues), the router loads as its values' BF16 halves and the
-// pair as one BF16 tensor of the beta then the alpha rows in grouped head
-// order, under either --weights; planned from the header alone, as stored. A
-// router holding one value BF16 does not hold loads as stored, and a pair whose
-// alpha does loads as one F32 tensor, both as stored.
+// Planned with a look at the values they load as BF16; from the header alone, or with one other value, as stored.
 void checkBfloat16Values(MetalBackend &backend, const std::filesystem::path &directory) {
   using model::gguf::Conversion;
   using model::gguf::Float16Weights;
@@ -570,9 +522,7 @@ void checkBfloat16Values(MetalBackend &backend, const std::filesystem::path &dir
         "an F32 alpha/beta pair whose alpha holds one value BF16 does not hold loads as one F32 tensor as stored");
 }
 
-// MXFP8's block of 32 values by a search of every E8M0 exponent, the smallest
-// first, for one at which each value is an E4M3 code's (the reference's
-// e4m3); none when no exponent holds them all.
+// Searches every E8M0 exponent, the smallest first.
 std::optional<std::array<uint8_t, 33>> searchedMxfp8Block(const float *values) {
   std::map<float, uint8_t> codes; // each positive finite E4M3 value's code, 0 among them
   for (uint32_t code = 0; code < 0x7F; ++code) codes.emplace(gguf_reference::e4m3(uint8_t(code)), uint8_t(code));
@@ -589,12 +539,7 @@ std::optional<std::array<uint8_t, 33>> searchedMxfp8Block(const float *values) {
   return std::nullopt;
 }
 
-// gguf::mxfp8Block against the search of every exponent: MXFP8 blocks of
-// random codes at each E8M0 exponent whose values a float holds, half of
-// them of small codes (whose largest the smallest exponents hold below
-// E4M3's range); each also with one value given a fifth significant bit,
-// which no exponent holds, and with one value 2^-10 of its exponent's scale;
-// zeros of either sign, and a block with an infinity or a NaN.
+// Random codes at each exponent, a value one bit too precise or too small for it, zeros, infinities and NaNs.
 void checkMxfp8Blocks() {
   std::mt19937 rng(1420);
   uint32_t blocks = 0, agreed = 0, exact = 0;
@@ -637,17 +582,7 @@ void checkMxfp8Blocks() {
             " of " + std::to_string(blocks) + " exact");
 }
 
-// A MoE layer's routed experts of BF16 values, 320 inputs wide but down's 256,
-// as Unsloth's UD-Q8_K_XL widens a release's MXFP8 experts: of MXFP8's values
-// (the reference's MXFP8 rows), each tensor MXFP8 planes of the blocks a
-// search of every exponent finds, under either --weights; of other values,
-// BF16 or F16, under q8 Q8_0 planes of the reference
-// quantization of the values, and as published their values as stored, in
-// their type's planes where a tensor's rows are whole 256-value blocks (down)
-// and in its form of 64-element blocks where they are not (gate and up, 320
-// inputs). A plan without the loader's look at the values (exactlyMxfp8), as
-// of a header alone, takes the latter for both. Rows that are not whole
-// 64-value blocks are refused.
+// MXFP8's values load as MXFP8, others as Q8_0 or as stored by --weights.
 void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &directory) {
   SmallTarget target = smallTarget(true);
   model::QwenTargetDimensions &g = target.geometry;
@@ -732,7 +667,7 @@ void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &direc
         const Fmt stored =
             q8 ? Q80 : c.type == F16 ? (e.columns == 256 ? F16 : F1664) : (e.columns == 256 ? BF16 : BF1664);
         const Packed &want = expected[e.name];
-        check(planes && planes->format == format && fallback && fallback->format == stored &&
+        check(planes && Fmt(planes->format) == format && fallback && Fmt(fallback->format) == stored &&
                   slice(image, planes->plane0, want.w0.size()) == want.w0 &&
                   slice(image, planes->meta, want.meta.size()) == want.meta,
               std::string(fmtName(c.type)) + " experts of " + (mxfp8 ? "MXFP8's" : "other") + " values prepare into " +
@@ -760,12 +695,7 @@ void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &direc
         "BF16 experts of rows that are not whole 64-value blocks are refused by name and width: " + error);
 }
 
-// The MoE layer with BF16 or F16 alpha/beta: a BF16 pair stays one BF16
-// tensor of their rows as stored, which the float projection reads as it
-// reads their F32 values; preparation decodes an F16 pair on the GPU into
-// one F32 tensor of the values they equal. Both at the target's width and
-// 320 values wide, whole Q8_0 blocks (its projections' format there) but
-// not whole 256-value blocks, which rows as stored need not be.
+// Also 320 values wide, no whole 256-value blocks.
 void checkFloatAlphaBeta(MetalBackend &backend, const std::filesystem::path &directory) {
   for (const uint32_t hidden : {512u, 320u})
     for (const Fmt f : {BF16, F16}) {
@@ -832,13 +762,7 @@ bool blockProjection(const ops::Projection &p, uint32_t n, uint32_t k, std::vect
   return true;
 }
 
-// A qwen35 target read from a GGUF through the production loader: every
-// projection a block projection of the layout's sizes, a fused one a segment
-// per tensor in the layout's padded width, the norms F32 and the GDN output in
-// the GGUF's tiled head order; the head and token table as the GGUF stores them.
-// Its FFN gate is F16, loaded as published, and its up Q4_K, a gate/up pair the
-// target geometry takes. Its norms are of `epsilon`, its layout's, which its
-// GGUF states: the families', or another their kernels are compiled for.
+// `epsilon` is the layout's, which its GGUF states and its norms' kernels are compiled for.
 void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &directory, double epsilon) {
   model::Qwen3_8Layout layout;
   layout.rmsEpsilon = epsilon;
@@ -883,7 +807,7 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
   const model::gguf::Float16Weights published = model::gguf::Float16Weights::Published;
   model::GgufTargetLoader files(backend, images, model::findTargetGgufs(target), model::ggufTargetPlan(layout), {}, {},
                                 published);
-  const model::Qwen3_8Weights weights = model::loadQwen3_8Weights(backend, layout, files);
+  const model::Qwen3_8Weights weights = model::loadTargetWeights(backend, layout, files);
   check(weights.layers.size() == layout.layers, "GGUF target: every layer");
   check(weights.finalNorm.float32 && weights.finalNorm.epsilon == epsilon,
         "GGUF target: F32 final norm of the layout's epsilon");
@@ -898,16 +822,14 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
   const model::QwenTargetGeometry geometry = model::qwenTargetGeometry(weights, captured);
   check(geometry.valid(), "GGUF target: a valid target geometry");
   {
-    // Read over released images, each reserved, the target holds no memory
-    // and has the geometry of its load, from which a start plans its arenas
-    // before loading it (model::plannedTargetGeometry).
+    // It holds no memory and has the geometry of its load, from which a start plans its arenas.
     const uint64_t before = backend.memoryStats().allocatedBytes;
     model::WeightImages reserved(backend, "fixture");
     reserved.release();
     model::GgufTargetLoader planned(backend, reserved, model::findTargetGgufs(target), model::ggufTargetPlan(layout),
                                     {}, {}, published);
     const model::QwenTargetGeometry read =
-        model::qwenTargetGeometry(model::loadQwen3_8Weights(backend, layout, planned), captured);
+        model::qwenTargetGeometry(model::loadTargetWeights(backend, layout, planned), captured);
     check(backend.memoryStats().allocatedBytes == before && read.prefillProjections == geometry.prefillProjections &&
               read.decodeProjections == geometry.decodeProjections &&
               read.gateUpProjections == geometry.gateUpProjections && read.moeRouterFormat == geometry.moeRouterFormat,
@@ -919,13 +841,13 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
     check(layer.inputNorm.float32 && layer.postAttentionNorm.float32 && layer.inputNorm.epsilon == epsilon &&
               layer.postAttentionNorm.epsilon == epsilon,
           at + "F32 input and post-attention norms of the layout's epsilon");
-    check(blockProjection(layer.gateProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              layer.gateProjection.blocks().segments.front().formatId == GGUF_FMT_F16,
+    check(blockProjection(layer.ffn.gate, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
+              layer.ffn.gate.blocks().segments.front().formatId == GGUF_FMT_F16,
           at + "gate F16 block projection");
-    check(blockProjection(layer.upProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              layer.upProjection.blocks().segments.front().formatId == GGUF_FMT_Q4K,
+    check(blockProjection(layer.ffn.up, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
+              layer.ffn.up.blocks().segments.front().formatId == GGUF_FMT_Q4K,
           at + "up Q4_K block projection");
-    check(blockProjection(layer.downProjection, hidden, layout.intermediateSize, {hidden}),
+    check(blockProjection(layer.ffn.down, hidden, layout.intermediateSize, {hidden}),
           at + "down block projection");
     if (const auto *gdn = std::get_if<model::QwenGdnWeights>(&layer.mixer)) {
       check(blockProjection(gdn->inputProjection, layout.packedGdnWidth, hidden,
@@ -949,21 +871,7 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
   }
 }
 
-// A small Muse Glimmer of its family's attention read from a GGUF of its
-// converter's layout through its own plan and loader: each layer's norms F32
-// of the target's epsilon and its attention's and FFN's post norms of theirs,
-// the constants their kernels are compiled for (the header states the
-// epsilon as an F32, which widens to another double and names no kernel),
-// every one its tensor's values, its q and k norms' each beside the row of a
-// head it scales, half split as those rows are (layer 2's k norm F16, its
-// values widened); the queries' projection every head's query rows, half
-// split from the adjacent pairs the GGUF stores, then every head's gate rows,
-// one segment, or two where the GGUF gives the gate another type than the
-// queries (layer 1's Q6_K queries beside a Q4_K gate), and the keys' rows half
-// split, each plane the CPU reference's of those rows; the weights of 1 of
-// the token rows' norm, which no tensor holds, and the final norm its values
-// times the logits' multiplier, each product rounded once, which a restore of
-// the released images writes again.
+// Norms of their stated epsilons, heads and their norms half split, and logits scaled by their multiplier.
 void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &directory) {
   const model::MuseGlimmerLayout layout = museGlimmerLayout(256, 256, 256);
   const uint32_t hidden = layout.hiddenSize, headRows = layout.attentionHeadDimension;
@@ -977,7 +885,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
   writeMuseGlimmerGguf(target / "target.gguf", tensors, layout);
   model::WeightImages images(backend, "fixture");
   model::GgufTargetLoader files(backend, images, model::findTargetGgufs(target), model::ggufTargetPlan(layout));
-  const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, layout, files);
+  const model::MuseGlimmerWeights weights = model::loadTargetWeights(backend, layout, files);
   check(weights.layers.size() == layout.layers, "Muse Glimmer target: every layer");
   const std::array<uint32_t, 2> captured{1, layout.layers - 1};
   check(model::qwenTargetGeometry(weights, captured).valid(), "Muse Glimmer target: a valid target geometry");
@@ -987,9 +895,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
     return read.float32 && read.epsilon == epsilon && read.buffer.sizeBytes() >= values.size() &&
            !std::memcmp(read.buffer.contents(), values.data(), values.size());
   };
-  // A head's rows of a tensor, `stride` bytes each: as stored, or half split
-  // from the adjacent pairs it stores, its pairs' firsts and then their
-  // seconds.
+  // As stored, or half split from adjacent pairs.
   const auto headOf = [&](const Tensor &tensor, uint64_t stride, uint32_t head, bool paired) {
     std::vector<uint8_t> rows;
     for (uint32_t row = 0; row < headRows; ++row) {
@@ -1009,9 +915,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
     }
     return rows;
   };
-  // A q or k norm's F32 weights of the target's epsilon: the values of the
-  // tensor `name`, an F16 one's widened, each an element of a head, half split
-  // from the adjacent pairs the GGUF stores, as the head's rows they scale.
+  // Widened from F16 and half split as the head's rows they scale.
   const auto headNorm = [&](const ops::NormWeights &read, const std::string &name) {
     const Tensor &tensor = tensorNamed(tensors, name);
     const bool f16 = tensor.type == model::ggml::kF16;
@@ -1064,9 +968,9 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
               : std::vector<uint32_t>{2 * layout.attentionWidth, kvRows, kvRows};
     check(blockProjection(attention->inputProjection, layout.packedFullWidth, hidden, inputs) &&
               blockProjection(attention->outputProjection, hidden, layout.attentionWidth, {hidden}) &&
-              blockProjection(layer.gateProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              blockProjection(layer.upProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              blockProjection(layer.downProjection, hidden, layout.intermediateSize, {hidden}),
+              blockProjection(layer.ffn.gate, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
+              blockProjection(layer.ffn.up, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
+              blockProjection(layer.ffn.down, hidden, layout.intermediateSize, {hidden}),
           at + "attention input segments q and gate (or q | gate) | k | v, its output and a dense FFN");
     const std::vector<uint8_t> queries = headsOf(query, layout.attentionQueryHeads, true),
                                gates = headsOf(gate, layout.attentionQueryHeads, false),
@@ -1083,8 +987,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
     check(segments.size() >= 3 && planes(segments[segments.size() - 2], Fmt(GGUF_FMT_Q4K), keys),
           at + "the keys' planes their half-split rows");
   }
-  // The final norm times the multiplier and the token rows' norm of 1s, as
-  // loaded and as a restore writes them again.
+  // The final norm times the multiplier and the token rows' norm of 1s, as loaded and as a restore writes them again.
   const std::vector<uint8_t> &stored = tensorNamed(tensors, "output_norm.weight").data;
   const auto headNorms = [&] {
     const auto *scaled = static_cast<const float *>(weights.finalNorm.buffer.contents());
@@ -1106,27 +1009,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
   check(headNorms(), "Muse Glimmer target: restored images hold the scaled final norm and the token rows' norm");
 }
 
-// Muse Glimmer's checkpoints (model/MuseGlimmerSafetensors.cpp) of seeded
-// values in a small layout of its family's attention, its release's BF16
-// one, its Model Optimizer one of NVFP4 projections, head and token table
-// (with the FFN's activation scales, which a weights-only decode does not
-// read) and its packed INT4 one of fractional_q4 projections, head and token
-// table, each beside a GGUF of the same values in its converter's layout
-// (museGlimmerConverted: its layer norms the F32 1 + w, which Meta's GGUF
-// holds rounded to bf16, each head's query and key
-// pairs adjacent, its q and k norms the queries' scale and 1s, its NVFP4 as
-// llama.cpp's rows beside their .scale, its fractional_q4 as the Q4_K of each
-// group, fractionalQ4K). Under either --weights every image a checkpoint's
-// plan writes is its GGUF's, byte for byte: the norms' F32 1 + w, the q and k
-// norms' values, the queries' rows and then the gate's, the final norm times
-// the logits' multiplier; the BF16 projections, head and token table as
-// stored as published and the reference Q8_0 of their values under auto, the
-// token table as stored; the NVFP4 ones, token table and head too, NVFP4 rows
-// of their tensor scales; the fractional_q4 ones, token table and head too,
-// the Q4_K its GGUF's converter writes. An MLX conversion of seeded values
-// (4-bit affine in groups of 64, by mlx-vlm's names) writes the images of the
-// same tensors by transformers' names. The family's loader reads its target
-// from each checkpoint.
+// Each form loads what the GGUF of the same values does.
 void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::path &directory) {
   using model::gguf::Float16Weights;
   const model::MuseGlimmerLayout g = museGlimmerLayout(256, 256, 256);
@@ -1169,54 +1052,55 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
     }
     model::WeightImages images(backend, "fixture");
     model::SafetensorsTargetLoader files(backend, images, root, model::safetensorsTargetPlan(g));
-    const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, g, files);
-    const auto &head = weights.logitsProjection.blocks().segments.front();
-    check(head.uniformQ4K == (form == MuseGlimmerForm::Int4), "only Muse's INT4 projections have uniform coefficients");
+    const model::MuseGlimmerWeights weights = model::loadTargetWeights(backend, g, files);
+    const auto uniform = [](const ops::Projection &projection) {
+      return projection.blocks().segments.front().codes == ops::QuantizedSegment::Codes::Uniform;
+    };
+    check(uniform(weights.logitsProjection) == (form == MuseGlimmerForm::Int4),
+          "only Muse's INT4 projections have uniform coefficients");
     if (form == MuseGlimmerForm::Int4) {
+      const auto &head = weights.logitsProjection.blocks().segments.front();
+      const std::vector<uint8_t> &scales = checkpointBytes(tensors, "lm_head.weight_scale"),
+                                 &offsets = checkpointBytes(tensors, "lm_head.weight_offset");
+      const auto *meta = static_cast<const uint8_t *>(head.meta.contents());
+      bool own = head.meta.sizeBytes() == scales.size() + offsets.size();
+      for (uint32_t row = 0, blocks = head.inputSize / 256; own && row < head.outputSize; ++row)
+        for (uint32_t block = 0; block < blocks; ++block) {
+          const uint64_t from = 2 * (row * blocks + block), to = 4 * quant_tile_index(row, block, blocks);
+          own &= !std::memcmp(meta + to, scales.data() + from, 2) && !std::memcmp(meta + to + 2, offsets.data() + from, 2);
+        }
+      check(own, "Muse's INT4 keeps its checkpoint's own scales and zero points");
       model::WeightImages converted(backend, "fixture");
       model::GgufTargetLoader input(backend, converted, {path}, model::ggufTargetPlan(g));
-      const auto gguf = model::loadMuseGlimmerWeights(backend, g, input);
-      const auto &other = gguf.logitsProjection.blocks().segments.front();
-      check(other.uniformQ4K && other.meta.sizeBytes() == head.meta.sizeBytes() &&
-                std::memcmp(other.meta.contents(), head.meta.contents(), head.meta.sizeBytes()) == 0,
-            "Muse's GGUF and INT4 use identical compact metadata");
+      const auto gguf = model::loadTargetWeights(backend, g, input);
+      check(bytesOf(images) == bytesOf(converted), "Muse's GGUF and INT4 load alike");
       const auto before = bytesOf(images);
       images.release();
       splash::test::restoreWeights(images);
       check(before == bytesOf(images), "restoring the INT4 images repeats the compact layout");
 
-      // A subgroup different only in the high half of the last block must
-      // keep the ordinary representation of the whole layer, including
-      // earlier tensors that passed their checks.
-      auto mixed = museGlimmerConverted(g, tensors, form);
-      // Negative F16 scale and minimum, times 63 and 37 respectively.
-      // Both six-bit integers use the upper bits of the scale bytes.
-      auto &output = tensorNamed(mixed, "output.weight").data;
-      const uint32_t header[] = {0xb000b400, 0xffffffff, 0xa5a5a5a5, 0x5f5f5f5f};
-      std::memcpy(output.data(), header, sizeof(header));
-      auto &down = tensorNamed(mixed, "blk.0.ffn_down.weight").data;
-      down[down.size() - 129] ^= 1;
-      const auto fallback = directory / "different-subgroup.gguf";
-      writeMuseGlimmerGguf(fallback, mixed, g);
-      model::WeightImages alternate(backend, "fixture");
-      model::GgufTargetLoader mixedFiles(backend, alternate, {fallback}, model::ggufTargetPlan(g));
-      const auto changed = model::loadMuseGlimmerWeights(backend, g, mixedFiles);
-      const auto &signedHead = changed.logitsProjection.blocks().segments.front();
-      const float expected[] = {-15.75f, 4.625f};
-      check(signedHead.uniformQ4K && !std::memcmp(signedHead.meta.contents(), expected, sizeof(expected)),
-            "uniform Q4_K stores signed products of the scale and minimum");
-      check(!changed.layers[0].gateProjection.blocks().segments.front().uniformQ4K &&
-                !changed.layers[0].downProjection.blocks().segments.front().uniformQ4K &&
-                changed.layers[1].gateProjection.blocks().segments.front().uniformQ4K,
-            "one differing Q4_K subgroup falls back for just that image");
-
-      model::WeightImages reserved(backend, "fixture");
-      reserved.release();
-      model::GgufTargetLoader planned(backend, reserved, {path}, model::ggufTargetPlan(g));
-      const auto plain = model::loadMuseGlimmerWeights(backend, g, planned);
-      check(!plain.logitsProjection.blocks().segments.front().uniformQ4K &&
-                plain.manifestFingerprintSha256 == gguf.manifestFingerprintSha256,
-            "a reserved image keeps ordinary Q4_K with the same cache identity");
+      // Blocks that planning does not sample: a subgroup of another scale, and a min beside a scale of 0.
+      for (const bool zero : {false, true}) {
+        auto mixed = museGlimmerConverted(g, tensors, form);
+        uint8_t *block = tensorNamed(mixed, "blk.0.ffn_down.weight").data.data() + g.intermediateSize / 256 * 144;
+        if (zero) block[0] = block[1] = 0;
+        else block[4] ^= 2;
+        const auto fallback = directory / (zero ? "zero-scale.gguf" : "different-subgroup.gguf");
+        writeMuseGlimmerGguf(fallback, mixed, g);
+        const auto load = [&] {
+          model::WeightImages alternate(backend, "fixture");
+          model::GgufTargetLoader files(backend, alternate, {fallback}, model::ggufTargetPlan(g));
+          const auto changed = model::loadTargetWeights(backend, g, files);
+          return uniform(changed.logitsProjection) || uniform(changed.layers[0].ffn.down);
+        };
+        bool refused = false;
+        try {
+          static_cast<void>(load());
+        } catch (const model::MixedQ4K &) {
+          refused = true;
+        }
+        check(refused && !load(), "a block that is not uniform loads the file again with ordinary metadata");
+      }
     }
     const std::array<uint32_t, 2> captured{1, g.layers - 1};
     bool norms = weights.layers.size() == g.layers && weights.finalNorm.float32 && weights.tokenNorm.float32 &&
@@ -1264,7 +1148,7 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
         "Muse Glimmer's F16 norms give the same centered and scaled images as their F32 values");
   model::WeightImages images(backend, "fixture");
   model::SafetensorsTargetLoader files(backend, images, mlxRoot, model::safetensorsTargetPlan(g));
-  const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, g, files);
+  const model::MuseGlimmerWeights weights = model::loadTargetWeights(backend, g, files);
   check(weights.layers.size() == g.layers && weights.finalNorm.float32 &&
             model::qwenTargetGeometry(weights, std::array<uint32_t, 2>{1, g.layers - 1}).valid(),
         "Muse Glimmer's target loads from an MLX conversion, its norms F32");
@@ -1279,39 +1163,24 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
   splash::test::writeSyntheticShard(mixedRoot / "model.safetensors", mixed);
   model::WeightImages mixedImages(backend, "fixture");
   model::SafetensorsTargetLoader mixedFiles(backend, mixedImages, mixedRoot, model::safetensorsTargetPlan(g));
-  const model::MuseGlimmerWeights mixedWeights = model::loadMuseGlimmerWeights(backend, g, mixedFiles);
+  const model::MuseGlimmerWeights mixedWeights = model::loadTargetWeights(backend, g, mixedFiles);
   check(mixedWeights.layers.size() == g.layers &&
             mixedWeights.layers[1].mixer.inputProjection.blocks().segments.size() == 4 &&
             mixedWeights.layers[0].mixer.inputProjection.blocks().segments.size() == 3,
         "Muse Glimmer's target loads an MLX conversion's 8-bit queries and 4-bit gate as two segments");
 }
 
-// The tensor data section's offset in the executor's source file: not zero,
-// so reads must add it.
+// The tensor data section's offset in the executor's source file: not zero, so reads must add it.
 constexpr uint64_t kSourceOffset = 96;
 
-// Row tiles are whole (the planner requires whole plane tiles of rows);
-// the shapes cover several tiles, super-blocks and groups, and a permuted row range.
-// A tensor of `windows` column windows is [rows, windows * K], repacked as the
-// windows' rows in turn (model::gguf::TensorRows::windows).
+// Whole plane tiles of rows; `windows` column windows follow one another.
 struct Shape {
   uint32_t rows, K;
   model::gguf::RowOrder order;
   uint32_t windows = 1;
 };
 
-// The narrowest K whose tile of source rows exceeds the repack staging, so
-// preparation must split the rows by columns.
-uint32_t widerThanStaging(Fmt f) {
-  const uint64_t perBlock = model::ggufRowBytes(kQuantFormats[f], model::kGgufBlockColumns);
-  return uint32_t((model::kGgufRepackStagingBytes / (QUANT_TILE_ROWS * perBlock) + 1) * model::kGgufBlockColumns);
-}
-
-// One quantized tensor through the production executor, from a file whose
-// data section starts at kSourceOffset, against the CPU reference's planes of
-// its rows in image order, window after window. With blockNvfp4 the file
-// holds an NVFP4 tensor as llama.cpp's NVFP4 rows (blockNvfp4Rows), which the
-// reader converts window by window (TensorRows::ggufNvfp4RowBytes).
+// The planes of a tensor's rows against the CPU reference's. blockNvfp4: stored as llama.cpp's NVFP4 rows.
 void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, Fmt f, const Shape &shape,
                  uint32_t seed, bool blockNvfp4 = false) {
   const QuantFormat &layout = kQuantFormats[f];
@@ -1337,12 +1206,15 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
                            (blockNvfp4 ? " from llama.cpp NVFP4" : "");
   const auto inputPath = directory / "repack-source";
   try {
-    std::vector<uint8_t> input(kSourceOffset, 0);
+    // A safetensors file's 16-bit values may start between two words.
+    const bool halves = layout.ggml_type == model::ggml::kBF16 || layout.ggml_type == model::ggml::kF16;
+    const uint64_t dataOffset = kSourceOffset + (halves ? 2 : 0);
+    std::vector<uint8_t> input(dataOffset, 0);
     const std::vector<uint8_t> stored = blockNvfp4 ? blockNvfp4Rows(native, f) : native;
     input.insert(input.end(), stored.begin(), stored.end());
     splash::test::writeFile(inputPath, input);
     model::WeightSource source(inputPath);
-    source.setDataOffset(kSourceOffset);
+    source.setDataOffset(dataOffset);
     model::gguf::Repack step;
     step.format = f;
     step.rows = rows;
@@ -1354,7 +1226,10 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
       model::gguf::TensorRows sources{"fixture", layout.ggml_type, 0, shape.rows, stride, shape.order, &source};
       sources.windows = windows;
       sources.window = window;
-      if (blockNvfp4) sources.ggufNvfp4RowBytes = uint64_t{windows} * K / 64 * kBlockNvfp4Bytes;
+      if (blockNvfp4) {
+        sources.origin = model::gguf::RowOrigin::GgufNvfp4;
+        sources.fileRowBytes = uint64_t{windows} * K / 64 * kBlockNvfp4Bytes;
+      }
       step.sources.push_back(sources);
     }
     model::gguf::Image plan;
@@ -1419,32 +1294,20 @@ void checkExecutor(MetalBackend &backend, const std::filesystem::path &directory
   const Shape shapes[] = {{512, 1024, {}}, {768, 1280, {256, 16, 8, 4}}, {768, 8448, {128, 16, 8, 5}}};
   for (int s = 0; s < 3; ++s)
     for (int f = 0; f < FMT_COUNT; ++f) checkRepack(backend, directory, Fmt(f), shapes[s], 100 + 8 * s + f);
-  // Widths not a whole superblock, in every format whose column unit
-  // (ggufColumnUnit) divides them: 64-column spans, and the 128-column blocks
-  // of PQ2_0 and the MLX groups of 128 at 128, 384 and 640 (Flash-Next's
-  // shared-expert down projection, affine 8 bits in groups of 128); an odd
-  // number of 64-row tiles by an odd number of spans leaves half a threadgroup
-  // of (row, group) items in the last one.
+  // Widths that are no whole superblock, and an odd number of tiles and spans, which half fills the last threadgroup.
   for (int f = 0; f < FMT_COUNT; ++f)
     for (const Shape &shape : {Shape{192, 320, {}}, Shape{64, 64, {}}, Shape{192, 640, {}}, Shape{64, 128, {}},
                                Shape{192, 384, {}}})
       if (shape.K % 256 && shape.K % model::ggufColumnUnit(kQuantFormats[f]) == 0)
         checkRepack(backend, directory, Fmt(f), shape, 300 + f + shape.K);
-  // Several bounded row batches, and rows wider than one staging step.
-  for (Fmt format : {Q3K, Q80}) {
-    checkRepack(backend, directory, format, {8704, 2048, {}}, 741);
-    checkRepack(backend, directory, format, {256, widerThanStaging(format), {}}, 742);
-  }
-  // Column windows, a shared expert's down projection split into its slices
-  // (Flint's 2048 rows of two 512-input windows) in every format whose blocks
-  // a window holds whole, permuted rows too, windows wider than one staging
-  // step, and windows of llama.cpp's NVFP4 rows.
+  // Several bounded row batches.
+  for (Fmt format : {Q3K, Q80}) checkRepack(backend, directory, format, {8704, 2048, {}}, 741);
+  // Column windows, permuted rows too.
   for (int f = 0; f < FMT_COUNT; ++f)
     if (512 % model::ggufColumnUnit(kQuantFormats[f]) == 0) {
       checkRepack(backend, directory, Fmt(f), {2048, 512, {}, 2}, 500 + f);
       checkRepack(backend, directory, Fmt(f), {768, 512, {256, 16, 8, 4}, 3}, 600 + f);
     }
-  checkRepack(backend, directory, Q80, {256, widerThanStaging(Q80), {}, 2}, 743);
   checkRepack(backend, directory, NVFP4, {2048, 512, {}, 2}, 744, true);
   checkRepack(backend, directory, NVFP4, {768, 512, {256, 16, 8, 4}, 3}, 745, true);
   // llama.cpp's NVFP4 rows that are not whole 256-element blocks (an expert down projection of 1152
@@ -1452,11 +1315,7 @@ void checkExecutor(MetalBackend &backend, const std::filesystem::path &directory
   checkRepack(backend, directory, NVFP464, {256, 1152, {}}, 746, true);
 }
 
-// The writer's chunk order (model::pipelineChunks), with tickets that record
-// what happens to them: chunk i is staged while chunk i - 1's command runs,
-// and that command is waited for before chunk i's is submitted, one in
-// flight. A stage that throws leaves the command in flight to its ticket's
-// destruction (a CommandTicket's waits for the GPU) and submits nothing more.
+// Chunk i is staged while chunk i - 1's command runs, and submitted after it. A stage that throws submits nothing more.
 void checkPipelineOrder() {
   std::vector<std::string> events;
   struct Ticket {
@@ -1505,10 +1364,7 @@ void checkPipelineOrder() {
   check(events.empty(), "no chunk, no command");
 }
 
-// A source that ends inside an image's second chunk fails its load while the
-// first chunk's command may still be in flight: the load fails naming the
-// truncation, keeps no image, and gives back the image's memory and both
-// stagings once that command ended.
+// The load names the truncation and gives its memory back once the first chunk's command ended.
 void checkFailedLoad(MetalBackend &backend, const std::filesystem::path &directory) {
   const Fmt f = Q80;
   const uint32_t rows = 32768, K = 2048; // 71 MB of rows: three chunks of the 32 MiB staging
@@ -1658,7 +1514,7 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
   model::SafetensorsTargetLoader loader(backend, images, root, planner, {}, {},
                                         model::gguf::Float16Weights::Published, manifest);
   const model::BlockTargetFormat format{.float32Norms = loader.float32Norms(), .rmsEpsilon = g.rmsEpsilon};
-  const model::MoeExperts experts{.resident = model::residentExpertSlots(backend, g.experts), .experts = g.experts};
+  const model::MoeExperts experts{.resident = model::residentExpertSlots(backend, g.experts)};
   auto firstLayer = loader.layer(0);
   static_cast<void>(format.norm(firstLayer, g.hiddenSize, "input-norm"));
   const auto mixer = model::readQwenMixer(firstLayer, format, g, false);
@@ -1679,8 +1535,7 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
     for (const char *norm : {"q-norm", "k-norm"}) static_cast<void>(format.norm(file, 128, norm));
     static_cast<void>(format.norm(file, g.hiddenSize, "post-attention-norm"));
     const auto ffn = model::readMoeBlock(file, g, experts, 1);
-    file.finish();
-    check(!ffn.chunks.empty() && file.record().formats.find("oqh3/24") != std::string::npos,
+    check(!ffn.chunks.empty() && file.finish().formats.find("oqh3/24") != std::string::npos,
           "oQh binds resident expert chunks and identifies the code in the weight manifest");
     return std::tuple{query, key, ffn};
   };
@@ -1731,13 +1586,7 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
                         "model geometry", "oQh indexer with a different number of heads");
 }
 
-// Each MLX fixture tensor through the production writer, read from a
-// safetensors checkpoint as the planner binds it (model/SafetensorsImage.hpp):
-// its planes in whole plane tiles, the native rows the token gather and the
-// float projection read and, for an affine tensor, the F32 values its
-// dequantization writes (a shared-expert gate's, GDN alpha's or beta's),
-// against the CPU reference's planes of the loader's native rows (mlxNative)
-// and MLX's own values.
+// Against the reference's planes of the native rows and MLX's own values.
 void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directory, const char *fixture) {
   for (const MlxTensor &tensor : mlxFixture(fixture)) {
     const Fmt f = tensor.format();
@@ -1753,7 +1602,8 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
     const model::SourceTensor &codes = checkpoint.require("m.weight");
     const model::gguf::TensorRows source{
         "m", layout.ggml_type, 0, rows, rowBytes(f, K), {}, codes.file,
-        {&codes, &checkpoint.require("m.scales"), tensor.affine() ? &checkpoint.require("m.biases") : nullptr}};
+        {&codes, &checkpoint.require("m.scales"), tensor.affine() ? &checkpoint.require("m.biases") : nullptr},
+        model::gguf::RowOrigin::Safetensors};
     const std::vector<uint8_t> native = tensor.native();
     std::vector<uint8_t> tile = native;
     tile.resize(size_t(QUANT_TILE_ROWS) * rowBytes(f, K), 0);
@@ -1815,9 +1665,7 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
                 windowHolds(windowStep.meta, windowed.meta),
             name + ": planes of its two column windows");
     }
-    // A streamed expert's load reads an affine, mxfp4 or mxfp8 tensor's planes
-    // as the checkpoint stores them (storedPlanes), and builds an nvfp4 one's
-    // native rows; a permuted tensor's rows are built too.
+    // NVFP4 and permuted rows are built, the others read as stored.
     model::gguf::Repack exact = step;
     exact.rows = rows;
     const auto stored = model::storedPlanes(exact);
@@ -1843,20 +1691,7 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
   }
 }
 
-// A block-scaled FP8 tensor as transformers' fine-grained FP8 stores it
-// (Qwen's FP8 releases): F8_E4M3 values [rows, K] beside an F32 or BF16
-// weight_scale_inv [ceil(rows / 128), K / 128], the g of each 128 x 128
-// block, read back into FP8_128's native rows, their planes and their F32
-// values, e4m3 times its block's scale in fp32 bit for bit: row r's value in
-// column c under the scale of block (r / 128, c / 128), as llama.cpp's
-// converter (dequant_simple, which repeats each scale over its block and
-// crops the grid to the tensor) and the block FP8 GEMMs of vLLM and SGLang
-// read a grid, and as transformers' Fp8Dequantize._dequantize_one reads one
-// of whole blocks. Its 192 rows end in a part block of 64; it is read whole,
-// as two column windows of 384 inputs (a shared expert's down projection in
-// slices, gguf::TensorRows::windows), each window's block scales those of its
-// columns, and as its rows from 64 on (a module's second part,
-// TensorRows::first), which take the scales of both block rows.
+// Each 128 x 128 block's own scale, bit for bit.
 void checkBlockFp8Sources(MetalBackend &backend, const std::filesystem::path &directory) {
   std::mt19937 rng(11);
   const QuantFormat &layout = kQuantFormats[FP8128];
@@ -1892,7 +1727,8 @@ void checkBlockFp8Sources(MetalBackend &backend, const std::filesystem::path &di
                                        {"m.weight_scale_inv", bfloat16 ? "BF16" : "F32", {blockRows, blocks}, grid}});
     const model::SafetensorsCheckpoint checkpoint(root);
     const model::SourceTensor &weight = checkpoint.require("m.weight"), &g = checkpoint.require("m.weight_scale_inv");
-    model::gguf::TensorRows source{"m", layout.ggml_type, 0, rows, rowBytes(FP8128, K), {}, weight.file, {&weight}};
+    model::gguf::TensorRows source{"m", layout.ggml_type, 0, rows, rowBytes(FP8128, K), {}, weight.file, {&weight},
+                                   model::gguf::RowOrigin::Safetensors};
     source.scale = {g.file, g.offset, g.bytes, 128, bfloat16, false, 1.0F, blocks};
     std::vector<float> reference;
     const Packed expected = repack(FP8128, native, rows, K, &reference);
@@ -1953,12 +1789,7 @@ void checkBlockFp8Sources(MetalBackend &backend, const std::filesystem::path &di
   }
 }
 
-// An FP8 PLE table as Model Optimizer and fine-grained FP8 store it: E4M3
-// values [rows, width] under one per-tensor weight_scale g, of 128 and of 160
-// values a row (Qwen3.8-Flash-Next-FP8's), as bf16 rows as stored, each value
-// g e4m3 rounded once (TensorRows::float8RowBytes), which a load
-// (--ple-memory off) writes and a stream reads (readRepackRows) alike. A load
-// refused such rows ("not a format the loader builds").
+// Loaded and streamed alike, each value rounded once.
 void checkFloat8Table(MetalBackend &backend, const std::filesystem::path &directory) {
   std::mt19937 rng(13);
   constexpr uint32_t kRows = 6;
@@ -1981,7 +1812,8 @@ void checkFloat8Table(MetalBackend &backend, const std::filesystem::path &direct
     const model::SourceTensor &values = checkpoint.require("t.weight"), &g = checkpoint.require("t.weight_scale");
     model::gguf::TensorRows source{"t", model::ggml::kBF16, values.offset, kRows, uint64_t{width} * 2, {},
                                    values.file};
-    source.float8RowBytes = width;
+    source.origin = model::gguf::RowOrigin::ScaledFloat8;
+    source.fileRowBytes = width;
     source.scale = {g.file, g.offset, g.bytes, kRows, false, false};
     model::gguf::ImageBuilder builder("ple.bin", 0, 0);
     const uint64_t at = builder.section(expected.size());
@@ -2003,16 +1835,7 @@ void checkFloat8Table(MetalBackend &backend, const std::filesystem::path &direct
   }
 }
 
-// The tensors of a reference NVFP4 or FP8 tensor (makeNative) as Model
-// Optimizer and compressed-tensors store them, read back into the reference's
-// native rows, its planes and its F32 values. NVFP4: U8 codes [rows, K / 2]
-// and F8_E4M3 scales [rows, K / 16] with the tensor scale g, Model
-// Optimizer's F32 weight_scale_2 beside its .weight, compressed-tensors' F32
-// weight_global_scale 1 / g beside its .weight_packed; FP8: F8_E4M3 values
-// [rows, K] with Model Optimizer's F32 weight_scale g or compressed-tensors'
-// BF16 weight_scale [rows, 1], each row's g, in FP8's blocks of 256 and, as
-// rows that are not whole 256-element blocks take it, FP8_128's of 128. And
-// a transformers RMSNorm weight w, read as the F32 1 + w.
+// Model Optimizer's scale names and compressed-tensors', which stores NVFP4's inverted.
 void checkFloatSources(MetalBackend &backend, const std::filesystem::path &directory) {
   std::mt19937 rng(7);
   for (const bool compressed : {false, true})
@@ -2070,7 +1893,8 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
                                                         : compressed ? "m.weight_global_scale"
                                                                      : "m.weight_scale_2");
       model::gguf::TensorRows source{"m", layout.ggml_type, 0, rows, rowBytes(f, K), {}, weight.file,
-                                     {&weight, f == NVFP4 ? &checkpoint.require("m.weight_scale") : nullptr}};
+                                     {&weight, f == NVFP4 ? &checkpoint.require("m.weight_scale") : nullptr},
+                                     model::gguf::RowOrigin::Safetensors};
       // compressed-tensors' NVFP4 holds 1 / g, and its FP8 each row's g.
       source.scale = {g.file, g.offset, g.bytes, compressed && fp8(f) ? 1 : rows, g.dtype == "BF16",
                       compressed && f == NVFP4};
@@ -2103,8 +1927,7 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
       std::memcpy(values.data(), actual.data() + valuesAt, values.size() * 4);
       check(values == reference, name + ": dequantized to its F32 values");
     }
-  // RMSNorm weights a transformers checkpoint stores 1 below the norm's: the
-  // F32 1 + w, exact for these bf16 values.
+  // RMSNorm weights a transformers checkpoint stores 1 below the norm's: the F32 1 + w, exact for these bf16 values.
   std::vector<uint8_t> weights(2 * 512);
   for (size_t i = 0; i < weights.size(); i += 2) {
     const uint16_t bits = f2bf(std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng));
@@ -2149,16 +1972,34 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
   model::writeGgufImage(backend, wideImage, widePlan);
   std::memcpy(got.data(), model::contentsOf(wideImage).data() + widePlan.copies.front().destination, got.size() * 4);
   check(got == expected, "an F32 RMSNorm weight read as the F32 1 + w");
+  // A loop adapter's down projection of rank 136, past a load step's bytes.
+  constexpr uint64_t inputs = 16384, rank = 136;
+  static_assert(inputs * rank * 2 > model::kLoadStepBytes);
+  std::vector<uint16_t> stored(inputs * rank);
+  for (size_t i = 0; i < stored.size(); ++i) stored[i] = f2bf(float(i % 251) - float(i / rank % 127));
+  std::vector<uint8_t> storedBytes(2 * stored.size());
+  std::memcpy(storedBytes.data(), stored.data(), storedBytes.size());
+  const auto adapterRoot = directory / "transposed";
+  splash::test::writeSyntheticShard(adapterRoot / "model.safetensors", {{"a_t", "BF16", {inputs, rank}, storedBytes}});
+  const model::SafetensorsCheckpoint adapter(adapterRoot);
+  const model::SourceTensor &down = adapter.require("a_t");
+  model::gguf::ImageBuilder adapterBuilder("adapter.bin", 0, 0);
+  adapterBuilder.copy({"a_t", model::ggml::kBF16, down.offset, inputs, 2 * rank, {}, down.file},
+                      model::gguf::Conversion::TransposeToFloat32);
+  const model::gguf::Image adapterPlan = adapterBuilder.finish();
+  const auto adapterImage =
+      backend.allocateBuffer(adapterPlan.bytes, splash::metal::BufferStorage::Shared, "adapter-image");
+  model::writeGgufImage(backend, adapterImage, adapterPlan);
+  std::vector<float> rows(inputs * rank);
+  std::memcpy(rows.data(), model::contentsOf(adapterImage).data() + adapterPlan.copies.front().destination,
+              rows.size() * 4);
+  bool transposed = true;
+  for (uint64_t r = 0; r < rank; ++r)
+    for (uint64_t i = 0; i < inputs; ++i) transposed &= rows[r * inputs + i] == bf2f(stored[i * rank + r]);
+  check(transposed, "a transposed tensor past a load step's bytes did not load as its F32 output rows");
 }
 
-// An integer tensor in each layout that stores one (model/GgufImage.hpp
-// IntegerLayout: compressed-tensors' codes along its rows, GPTQ's and AWQ's
-// along its columns), its codes and zero points random and its F16 scales a
-// model's, through the production writer: its 96 rows' planes in whole plane
-// tiles, the native rows the token gather reads and the F32 values its
-// dequantization writes, against the CPU reference's of the native rows the
-// loader builds of it (readRepackRows), each weight of which the planner
-// checks is its method's own value (gguf-planner).
+// Along the rows (compressed-tensors) and along the columns (GPTQ, AWQ).
 void checkIntegerSources(MetalBackend &backend, const std::filesystem::path &directory) {
   using model::gguf::IntegerLayout;
   std::mt19937 rng(11);
@@ -2195,7 +2036,7 @@ void checkIntegerSources(MetalBackend &backend, const std::filesystem::path &dir
       const model::SafetensorsCheckpoint checkpoint(root);
       const model::SourceTensor &codes = checkpoint.require("m.codes");
       model::gguf::TensorRows source{"m", kQuantFormats[f].ggml_type, 0, rows, stride, {}, codes.file,
-                                     {&codes, &checkpoint.require("m.scales")}};
+                                     {&codes, &checkpoint.require("m.scales")}, model::gguf::RowOrigin::Integer};
       source.safetensors.zeros = &checkpoint.require("m.zeros");
       source.safetensors.layout = layout;
       source.safetensors.group = group;
@@ -2238,14 +2079,7 @@ void checkIntegerSources(MetalBackend &backend, const std::filesystem::path &dir
     }
 }
 
-// llama.cpp's NVFP4 (ggml type 40) prepares into NVFP4's native rows: a
-// token table of block_nvfp4 whose scales take every byte reads as llama.cpp
-// reads it (blockNvfp4Values), and projections made from reference native
-// rows (blockNvfp4Rows) prepare into those rows' planes with their .scale's g
-// (a dense FFN projection and the GDN's grouped qkv rows, one value each),
-// the MoE's gate experts with a g of 1 and their .scale, one value per
-// expert, in the layer's expert scales beside 1s for up and down. A .scale of
-// another count, or beside a projection of another type, is refused.
+// A .scale with one value goes into the rows' g, one with a value an expert into the expert scales.
 void checkGgufNvfp4(MetalBackend &backend, const std::filesystem::path &directory) {
   std::mt19937 rng(41);
   struct Converted final {
@@ -2349,32 +2183,7 @@ void checkGgufNvfp4(MetalBackend &backend, const std::filesystem::path &director
   }
 }
 
-// Inkling-2-Mini's checkpoints (model/Inkling2LoopSafetensors.cpp) of one
-// model, in its release's names and layouts and in its MLX converters'
-// (oMLX's, mlx-vlm's and mlx-lm's), of seeded values in the engine test's
-// layout (inkling2EngineLayout: its experts' down of 320 inputs takes NVFP4's
-// 64-element form) with four query heads over one KV head: BF16 projections,
-// head and token table, but the output projection, NVFP4 with a tensor scale
-// as each converter stores one; BF16 norms, clips, convolutions, relative
-// bias and router (the relative bias and a full layer's static taps stored
-// transposed, the taps last first); F32 queries, router bias and message
-// gates of BF16 values (mlx-vlm's down projections BF16, a call of both
-// formats as mlx-community's conversions hold them); NVFP4 experts with each
-// expert's amax over a denominator of 2688 (MLX's global_scale the amax,
-// mlx-lm's weight_scale_2 the quotient), MXFP8 ones in the last block. Each
-// checkpoint holds them as its converter does:
-// its convolutions' shapes, oMLX's fused projections and its message gates
-// packed and transposed, the experts' gate and up interleaved a row each
-// (mlx-lm's apart), the release's message queries in two lists of every loop
-// layer's. Under either --weights, every checkpoint's
-// images are the release's bit for bit, and the release's are those of its
-// GGUF of the same values as stored (BF16 projections, head, sinks, tap
-// projections, router and token table, NVFP4 output projections and experts
-// and their .scale, F32 the rest): every source loads its 16-bit projections
-// and head alike, as the reference Q8_0 of their values under q8 and as
-// stored as published, and its other 16-bit weights as stored, but the last
-// block's, whose MXFP8 experts no GGUF type holds. The release's own gates,
-// BF16 in every call, stay BF16, as its GGUF's do.
+// The release's and each MLX converter's names and layouts load what the GGUF of the same values does.
 void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path &directory) {
   model::Inkling2LoopLayout g = inkling2EngineLayout();
   g.attentionWidth = 512;
@@ -2442,9 +2251,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
     for (int naming = 0; naming < kNamings; ++naming) put(Naming(naming), names[naming], dtype, shape, bytes);
     gguf.push_back({ggufName, std::move(dims), model::ggml::kF32, floatBytes(values)});
   };
-  // F32 values; BF16 values of the GGUF's [rows, columns], which the
-  // checkpoints store `transpose`d (the transpose's rows last first with
-  // `reversed`) in `shape`.
+  // BF16 values may be stored transposed, `reversed` with the transpose's rows last first.
   const auto f32 = [&](const Names &names, const std::vector<uint64_t> &shape, const std::string &ggufName,
                        std::vector<uint64_t> dims, float deviation) {
     const std::vector<float> values =
@@ -2460,9 +2267,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
     everywhere(names, "BF16", shape, bfloatBytes(stored), ggufName,
                rows == 1 ? std::vector<uint64_t>{columns} : std::vector<uint64_t>{columns, rows}, values);
   };
-  // A convolution's BF16 taps [channels, taps] of the GGUF's, each
-  // checkpoint's in its converter's shape: the release's [channels, 1, taps],
-  // oMLX's [channels, taps], MLX's [channels, taps, 1].
+  // Each checkpoint in its converter's shape.
   const auto convolution = [&](const Names &names, uint64_t channels, const std::string &ggufName) {
     std::vector<float> values = draw(channels * taps, 0.25f);
     const std::vector<uint8_t> bytes = bfloatBytes(values);
@@ -2509,9 +2314,6 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
         bf16(prefixed(p, {input + "_input_norm.weight", input + "_input_norm.weight", input + "_input_layernorm.weight",
                           input + "_input_layernorm.weight"}),
              {hidden}, gp + "attn_" + input + "_inp_norm.weight", 1, hidden, 1.0f);
-    // A projection of the release and mlx-vlm and mlx-lm (self_attn.<mlx>),
-    // BF16; the GGUF's the same BF16 values, which every source loads as
-    // stored.
     const auto attention = [&](const char *release, const char *mlx, const std::string &ggufName, uint64_t rows,
                                uint64_t columns) {
       const std::vector<uint8_t> bytes = projection(rows, columns).second;
@@ -2527,11 +2329,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                                sinks = attention("attn.attn_sink_proj", "sink_proj", "attn_sink_proj", heads, hidden),
                                k = attention("attn.wk_dv", "k_proj", "attn_k", kv, hidden),
                                v = attention("attn.wv_dv", "v_proj", "attn_v", kv, hidden);
-    // The output projection NVFP4 with a tensor scale g, as each converter
-    // stores one: Model Optimizer's codes, scales and weight_scale_2 (g) by
-    // the release's names, MLX's with its global_scale (g's amax, over the
-    // 6 * 448 MLX's dequantization divides by) or mlx-lm's weight_scale_2;
-    // the GGUF's llama.cpp NVFP4 and its .scale.
+    // The tensor scale g as each converter stores one.
     {
       const std::vector<uint8_t> native = makeNative(NVFP4, uint32_t(hidden), uint32_t(width), rng);
       std::vector<uint8_t> codes, scales;
@@ -2613,9 +2411,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                              "mlp_sconv.conv.weight"}),
                 hidden, gp + "ffn_post_conv.weight");
 
-    // The routed experts: native rows of each expert's gate rows, then its up
-    // rows (the GGUF's fused gate and up), and of its down rows; the
-    // checkpoints' codes and scales of them (MLX's codes in U32 words).
+    // Gate rows then up rows of each expert, and its down rows; MLX's codes in U32 words.
     const bool mxfp8 = layer + g.blockResidualPeriod >= g.weightLayers;
     const uint64_t valuesPerByte = mxfp8 ? 1 : 2, group = mxfp8 ? 32 : 16;
     struct Experts final {
@@ -2674,9 +2470,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
       gguf.push_back({gp + "ffn_down_exps.weight", {expert, hidden, experts}, kQ8_0,
                       fixture(Q80, uint32_t(experts * hidden), uint32_t(expert), layer)});
     } else {
-      // An NVFP4 expert's global scale: the release's amax over its
-      // denominator, MLX's global_scale the amax, mlx-lm's weight_scale_2 and
-      // the GGUF's .scale their quotient.
+      // The release stores amax and its denominator, MLX amax, mlx-lm and the GGUF their quotient.
       std::uniform_real_distribution<float> amax(0.5f, 8.0f);
       std::vector<float> gateUpAmax(experts), downAmax(experts), gateUpScale(experts), downScale(experts);
       for (uint64_t e = 0; e < experts; ++e) {
@@ -2705,11 +2499,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
     }
     if (!g.schedule().isLoopLayer(layer)) continue;
 
-    // A loop layer's message gates of its q, k, v and FFN inputs, oMLX's down
-    // projections transposed in loop_down and its gains and forgets
-    // transposed side by side in loop_gain_forget; and its message queries
-    // (q, k, v, FFN), the release's rows of its two lists of every loop
-    // layer's (q and FFN, k and v), mlx-vlm's and mlx-lm's of one.
+    // oMLX stores the gates transposed; the release keeps two lists of message queries, mlx-vlm and mlx-lm one.
     std::vector<float> loopDown, loopGainForget;
     for (const auto &[input, controller, messageGate] :
          {std::tuple{"q", "attn", "q"}, std::tuple{"k", "k", "k"}, std::tuple{"v", "v", "v"},
@@ -2828,9 +2618,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
           model::makeModelDescriptor("Inkling-2-Mini", g, draft, ops::visionLayout(g.visionTower, g.hiddenSize),
                                      model::TargetSource::Safetensors,
                                      model::VisionSource::None);
-      // Sizing and the load plan alike with the look at the values
-      // (readingValues), which takes the fixture's F32 gates, of BF16's
-      // values, as BF16 rows under either mode.
+      // The fixture's F32 gates hold BF16's values.
       uint64_t planned = model::draftImageBytes(root / "draft", draft), header = planned;
       for (const model::gguf::Image &plan :
            model::safetensorsTargetPlan(g).images(checkpoint, model::readingValues({.weights = weights})).images)
@@ -2883,9 +2671,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
             (image < g.weightLayers && image + g.blockResidualPeriod >= g.weightLayers);
   check(keeps, "an Inkling-2-Mini checkpoint of BF16 gates keeps them, as its GGUF does");
 
-  // A GGUF whose calls of gates mix BF16 and other formats, as some quantized
-  // GGUFs keep BF16 gates beside Q8_0 ones: its BF16 gates widen to F32,
-  // exactly, so it writes the F32 GGUF's images.
+  // Beside gates of other formats, BF16 gates widen to F32, so the images are the F32 GGUF's.
   std::vector<Tensor> mixedGguf = gguf;
   for (Tensor &tensor : mixedGguf)
     if (const auto found = bfloatDowns.find(tensor.name); found != bfloatDowns.end()) {
@@ -2898,13 +2684,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   check(written(model::ggufTargetPlan(g).images(model::GgufFile(mixedSource), {})) == publishedGguf,
         "an Inkling-2-Mini GGUF whose gates mix BF16 and F32 widens them to its F32 GGUF's images");
 
-  // The fixture's F32 gates hold BF16's values, as a GGUF's and
-  // mlx-community's conversions write a BF16 release's: planned with the
-  // loader's look at the values (readingValues) they load as BF16 rows, so
-  // the GGUF and an mlx-vlm checkpoint (forget and gain F32, down BF16) write
-  // the BF16 gates' images, and the plan of the header alone keeps them F32.
-  // A call of gates one of which holds another value loads every gate of the
-  // call F32, as stored.
+  // A look at the values loads them as BF16; one other value keeps its whole call F32.
   const std::vector<Tensor> &exactGguf = gguf;
   model::WeightSource exactSource(path);
   const model::GgufFile exactFile(exactSource);

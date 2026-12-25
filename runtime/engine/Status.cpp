@@ -15,15 +15,16 @@
 namespace splash::engine {
 namespace {
 
-// The RoPE scaling every key of the cache went through: YaRN's factor, to the
-// digits that read back as it, over its original window; null without YaRN.
-// The rest of the document keeps its own precision.
-void writeRopeScaling(json::Writer &w, const model::RopeScaling &rope) {
-  if (!rope.yarn()) {
+// null when absent.
+template <typename Body> void writeOptional(json::Writer &w, bool present, Body &&body) {
+  if (present)
+    w.object(body);
+  else
     w.null();
-    return;
-  }
-  w.object([&] {
+}
+
+void writeRopeScaling(json::Writer &w, const model::RopeScaling &rope) {
+  writeOptional(w, rope.yarn(), [&] {
     w.field("type", "yarn").key("factor").exact(rope.factor);
     w.field("original_context_tokens", rope.originalContextTokens);
   });
@@ -40,8 +41,7 @@ void writeWeights(json::Writer &w, const WeightsSnapshot &weights) {
   });
 }
 
-// reruns: the chunks the GPU ran again alone once the split's work for them
-// failed (model::ModelTelemetry::aneFfnReruns).
+// reruns: the chunks the GPU ran again alone once the split's work for them failed.
 void writeAneFfn(json::Writer &w, const AneFfnSnapshot &split, uint64_t reruns) {
   constexpr std::string_view kStates[] = {"off", "split", "stopped"};
   w.object([&] {
@@ -53,19 +53,6 @@ void writeAneFfn(json::Writer &w, const AneFfnSnapshot &split, uint64_t reruns) 
         .field("reruns", reruns)
         .field("ane_ms", split.aneMilliseconds)
         .field("evaluations", split.evaluations);
-  });
-}
-
-void writeBatch(json::Writer &w, const RuntimeBatchMetricsSnapshot &batch) {
-  w.object([&] {
-    w.field("valid", batch.valid)
-        .field("width", batch.width)
-        .field("input_tokens", batch.inputTokens)
-        .field("output_tokens", batch.outputTokens)
-        .field("drafted_tokens", batch.draftedTokens)
-        .field("accepted_draft_tokens", batch.acceptedDraftTokens)
-        .field("wall_ms", batch.wallMilliseconds)
-        .field("tokens_per_second", batch.tokensPerSecond);
   });
 }
 
@@ -103,20 +90,17 @@ const char *writesGatedName(DiskWritesGate gate) noexcept {
   return "unknown";
 }
 
-// What the streamed stores count by, in the order of their uses
-// (model::SparseRowUse, and model::ExpertStoreStats::uses).
+// By model::SparseRowUse, and model::ExpertStoreStats::uses.
 constexpr std::string_view kStreamedUses[] = {"prefill", "decode"};
 static_assert(std::size(kStreamedUses) == model::kSparseRowUses);
-// The causes of decode gaps past the bound, by GapCause.
+// By GapCause.
 constexpr std::string_view kGapCauseNames[] = {"prefill_unit", "claim_wait",   "ssd_read",
                                                "pool_release", "replan", "other"};
 static_assert(std::size(kGapCauseNames) == kGapCauses);
-// What sized a prefill unit, by UnitCause.
+// By UnitCause.
 constexpr std::string_view kUnitCauseNames[] = {"uncontended", "cut", "floor", "rest", "group_pass"};
 static_assert(std::size(kUnitCauseNames) == kUnitCauses);
 
-// A latency histogram (model::LatencyStats) in milliseconds, as ttft_ms is:
-// its quantiles, maximum and total, and its samples.
 void writeLatency(json::Writer &w, const model::LatencyStats &latency) {
   w.object([&] {
     w.field("p50", latency.p50Milliseconds)
@@ -128,16 +112,8 @@ void writeLatency(json::Writer &w, const model::LatencyStats &latency) {
   });
 }
 
-// A streamed table's store (--ple-memory), or null: its memory, its cache,
-// per use (prefill, decode) its stages, rows and stage latencies and those
-// read through the file cache, its reads and prefetches, its file cache
-// (--ple-file-cache on or auto, else null), and whether a failure poisoned it.
 void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowStats> &table) {
-  if (!table) {
-    w.null();
-    return;
-  }
-  w.object([&] {
+  writeOptional(w, table.has_value(), [&] {
     w.field("table", table->table)
         .field("table_bytes", table->tableBytes)
         .field("cache_bytes", table->cacheBytes)
@@ -169,19 +145,15 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
         .field("prefetch_read_rows", table->prefetchReadRows)
         .field("prefetch_dropped_rows", table->prefetchDroppedRows)
         .key("file_cache");
-    if (const std::optional<model::CachedSpansStats> &spans = table->fileCache)
-      w.object([&] {
-        w.field("bytes", spans->bytes).field("cached", spans->cached);
-        w.field("samples", spans->samples).field("drops", spans->drops);
-      });
-    else
-      w.null();
+    const std::optional<model::CachedSpansStats> &spans = table->fileCache;
+    writeOptional(w, spans.has_value(), [&] {
+      w.field("bytes", spans->bytes).field("cached", spans->cached);
+      w.field("samples", spans->samples).field("drops", spans->drops);
+    });
     w.field("poisoned", table->poisoned).field("failure", table->failure);
   });
 }
 
-// The round trips of a store's host steps, one per round: pickup, work and
-// resume.
 void writeHostSteps(json::Writer &w, const model::LatencyStats &pickup, const model::LatencyStats &work,
                     const model::LatencyStats &resume) {
   w.object([&] {
@@ -194,21 +166,8 @@ void writeHostSteps(json::Writer &w, const model::LatencyStats &pickup, const mo
   });
 }
 
-// Streamed routed experts' store (--expert-memory), or null: its bytes at
-// its cap and at its floor, its live chunks and those at the cap, the
-// chunks it gave back while memory was short and took back after, its live
-// chunks' bytes, its staging, its live slots and the experts resident in
-// them, per use (prefill, decode) its loads: the distinct experts they
-// routed, those not resident (read) and of them those read ahead
-// (prefetched), the experts read ahead whole, the bytes read from the
-// sources and their host steps' round trips; and why a load failed, which
-// fails every later load.
 void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStoreStats> &experts) {
-  if (!experts) {
-    w.null();
-    return;
-  }
-  w.object([&] {
+  writeOptional(w, experts.has_value(), [&] {
     w.field("cap_bytes", experts->capBytes)
         .field("floor_bytes", experts->floorBytes)
         .field("chunks", experts->chunks)
@@ -240,9 +199,6 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
   });
 }
 
-// A windowed layout's KV (kv.window): the pages a row's window and a
-// state's tail read, the blocks states' tails hold, and the blocks that took
-// the page of a writer that computed them again (Cache::snapshot).
 void writeKvWindow(json::Writer &w, const KvWindowSnapshot &window) {
   w.object([&] {
     w.field("window_pages", window.windowPages)
@@ -253,17 +209,7 @@ void writeKvWindow(json::Writer &w, const KvWindowSnapshot &window) {
   });
 }
 
-// A spill-capable target's KV on the SSD cache (kv_spill): the engine's
-// requests by KV mode, conversions, bounds, ends (and of those, the converted
-// lanes' bounds and ends) and refusals, and the starts
-// waiting for the quota; the pages that hold only their index, the pool's
-// pages of that form in use (each a spilled block's, which requests may hold
-// as the cache does), of `indexPageBytes` each, and those spilled; the
-// write-through of Spill requests' pages; the moves between page forms, the
-// releases of lanes' pages and their pages, rewrites and restores; the quota
-// of active KV; the Index runway, the free pages of that form; and the
-// readers' memory and reads. A target that keeps its KV in memory has no
-// kv_spill section.
+// A target that keeps its KV in memory has no kv_spill section.
 void writeKvSpill(json::Writer &w, const StatusSample::KvSpill &spill, uint64_t indexPageBytes,
                   const engine::EngineSnapshot &core, const ResourceWaitSnapshot &resourceWait) {
   const KvSpillSnapshot &cache = spill.cache;
@@ -315,55 +261,44 @@ void writeKvSpill(json::Writer &w, const StatusSample::KvSpill &spill, uint64_t 
           .field("revoked", cache.revokedCommitments);
     });
     w.field("index_runway_bytes", index.pagesFree * indexPageBytes).key("block_cache");
-    if (const std::optional<model::KvBlockCacheStats> &hot = spill.blockCache) {
-      w.object([&] {
-        w.field("bytes", hot->bytes)
-            .field("target_bytes", hot->targetBytes)
-            .field("floor_bytes", hot->floorBytes)
-            .field("slots_per_layer", hot->slotsPerLayer)
-            .field("lanes", hot->lanes);
-        // What the resolves of spilled K/V did (model::KvReadStats): the
-        // entries of their block lists, those of Full pages, the blocks found
-        // cached and those read, as the expert store counts its own
-        // (writeStreamedExperts).
-        const model::KvReadStats &reads = hot->reads;
-        w.field("resolves", reads.resolves)
-            .field("entries", reads.entries)
-            .field("paged", reads.paged)
-            .field("hits", reads.hits)
-            .field("read", reads.misses)
-            .field("hit_rate",
-                   reads.hits + reads.misses ? double(reads.hits) / double(reads.hits + reads.misses) : 0.0)
-            .field("ghost_hits", reads.ghostHits)
-            .field("read_bytes", reads.readBytes)
-            .field("read_failures", reads.readFailures)
-            .key("resolve_ms");
-        writeLatency(w, hot->resolve);
-        w.key("read_ms");
-        writeLatency(w, hot->read);
-        w.key("host_steps");
-        writeHostSteps(w, hot->pickup, hot->work, hot->resume);
-      });
-    } else {
-      w.null();
-    }
+    const std::optional<model::KvBlockCacheStats> &hot = spill.blockCache;
+    writeOptional(w, hot.has_value(), [&] {
+      w.field("bytes", hot->bytes)
+          .field("target_bytes", hot->targetBytes)
+          .field("floor_bytes", hot->floorBytes)
+          .field("slots_per_layer", hot->slotsPerLayer)
+          .field("lanes", hot->lanes);
+      const model::KvReadStats &reads = hot->reads;
+      w.field("resolves", reads.resolves)
+          .field("entries", reads.entries)
+          .field("paged", reads.paged)
+          .field("hits", reads.hits)
+          .field("read", reads.misses)
+          .field("hit_rate", reads.hits + reads.misses ? double(reads.hits) / double(reads.hits + reads.misses) : 0.0)
+          .field("ghost_hits", reads.ghostHits)
+          .field("read_bytes", reads.readBytes)
+          .field("read_failures", reads.readFailures)
+          .key("resolve_ms");
+      writeLatency(w, hot->resolve);
+      w.key("read_ms");
+      writeLatency(w, hot->read);
+      w.key("host_steps");
+      writeHostSteps(w, hot->pickup, hot->work, hot->resume);
+    });
     w.key("history_stream");
-    if (const std::optional<model::KvHistoryStreamStats> &stream = spill.historyStream) {
-      w.object([&] {
-        w.field("commands", stream->commands)
-            .field("layers", stream->layers)
-            .field("pages", stream->pages)
-            .field("bytes", stream->bytes)
-            .field("staging_bytes", stream->stagingBytes)
-            .field("buffers", stream->buffers)
-            .key("read_ms");
-        writeLatency(w, stream->read);
-        w.key("wait_ms");
-        writeLatency(w, stream->wait);
-      });
-    } else {
-      w.null();
-    }
+    const std::optional<model::KvHistoryStreamStats> &stream = spill.historyStream;
+    writeOptional(w, stream.has_value(), [&] {
+      w.field("commands", stream->commands)
+          .field("layers", stream->layers)
+          .field("pages", stream->pages)
+          .field("bytes", stream->bytes)
+          .field("staging_bytes", stream->stagingBytes)
+          .field("buffers", stream->buffers)
+          .key("read_ms");
+      writeLatency(w, stream->read);
+      w.key("wait_ms");
+      writeLatency(w, stream->wait);
+    });
   });
 }
 
@@ -382,20 +317,14 @@ void writeMemoryGovernor(json::Writer &w, const MemoryGovernorSnapshot &governor
         .field("host_spare_reserve_bytes", governor.hostSpareReserveBytes)
         .field("host_headroom_bytes", governor.hostHeadroomBytes)
         .key("host_telemetry");
-    if (const std::optional<HostTelemetry> &host = governor.hostTelemetry) {
-      w.object([&] {
-        w.field("phys_footprint_bytes", host->physFootprintBytes)
-            .field("compressed_bytes", host->compressedBytes)
-            .field("file_backed_bytes", host->fileBackedBytes)
-            .field("inactive_bytes", host->inactiveBytes)
-            .field("filecache_min_bytes", host->fileCacheMinimumBytes);
-      });
-    } else {
-      w.null();
-    }
-    // The memory ledger: each account's floor, current bytes and cap, its
-    // unit, and the units it took and gave back; the bytes transfers will
-    // return; the claims that wait for memory; and its count checks.
+    const std::optional<HostTelemetry> &host = governor.hostTelemetry;
+    writeOptional(w, host.has_value(), [&] {
+      w.field("phys_footprint_bytes", host->physFootprintBytes)
+          .field("compressed_bytes", host->compressedBytes)
+          .field("file_backed_bytes", host->fileBackedBytes)
+          .field("inactive_bytes", host->inactiveBytes)
+          .field("filecache_min_bytes", host->fileCacheMinimumBytes);
+    });
     w.array("accounts", [&] {
       for (const MemoryAccountSnapshot &account : governor.accounts) {
         w.object([&] {
@@ -438,7 +367,7 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
           .field("dtype", kv::storageFormatName(kvFormat, cacheIdentity.kvLayout.valuesTokenMajor))
           .field("block_tokens", kv::kPageTokens)
           .field("cached_states", cacheIdentity.cachedStates)
-          .field("activations", cacheIdentity.activations == ops::Int8Activations::On ? "auto" : "bf16")
+          .field("activations", cacheIdentity.activations == ops::Int8Activations::Off ? "bf16" : "auto")
           .key("rope_scaling");
       writeRopeScaling(w, cacheIdentity.ropeScaling);
     });
@@ -509,9 +438,7 @@ void writeState(json::Writer &w, const CacheSnapshot &resources, const model::Mo
   });
 }
 
-// Of the SSD cache's reads, spilled K/V's; and the streamed weights' reads,
-// which read_bytes does not count: 29 GB in a 50,842-token prompt of
-// Qwen3.6-35B-A3B on a 16 GB M4, where read_bytes stayed 0.
+// read_bytes does not count the streamed weights' reads.
 void writeDisk(json::Writer &w, const engine::EngineSnapshot &core, const StatusSample &sample) {
   const CacheSnapshot &resources = core.resources;
   const auto &tier = resources.kvTier;
@@ -549,23 +476,19 @@ void writeDisk(json::Writer &w, const engine::EngineSnapshot &core, const Status
         .field("kv_copy_failures", tier.copyFailures)
         .field("kv_rewrites", tier.rewrites)
         .field("kv_rewritten_bytes", tier.rewrittenBytes);
-    // What each class of the cache's writes stored (kv_spill has its own).
     w.object("written_by", [&] {
       w.field("states", resources.stateCache.offloadBytes)
           .field("kv_demotions", tier.demotedBytes)
           .field("kv_copies", tier.copiedBytes)
           .field("kv_window_parts", tier.windowPartBytes);
     });
-    // Why the SSD cache the start asked for is off; absent while it is on, or set Off.
+    // Absent while the cache is on, or set Off.
     if (!tier.offReason.empty())
       w.field("off_reason", tier.offReason);
-    // Damage the persistent cache's files showed: copies whose reads failed
-    // their checksums, and records past the end of a file cut short.
     const model::SlotFileDamage &damage = sample.cacheDamage;
     w.object("damage", [&] {
       w.field("checksum_failures", damage.checksumFailures).field("cut_copies", damage.cutCopies);
     });
-    // What the quota gave up for room, by kind (Cache::freeDiskSpace).
     w.object("quota_given_up", [&] {
       const auto &given = tier.quotaGivenUp;
       w.field("window_parts", given[0])
@@ -623,7 +546,6 @@ void writeCache(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("priority_suspensions", core.prioritySuspensions)
         .field("resource_resumptions", core.resourceResumptions)
         .field("resource_replay_tokens", core.resourceReplayTokens);
-    // Starts by why their reuse stopped (ReuseEnd).
     w.object("reuse_ends", [&] {
       w.field("nothing_matched", core.reuseEnds[size_t(ReuseEnd::NothingMatched)])
           .field("prefix_end", core.reuseEnds[size_t(ReuseEnd::PrefixEnd)])
@@ -691,7 +613,6 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
   });
 }
 
-// Where a target's KV may spill (kvModes), where each request's is kept.
 void writeActiveRequests(json::Writer &w, const engine::EngineSnapshot &core, bool kvModes) {
   w.array([&] {
     for (const engine::ActiveRequestSnapshot &request : core.activeRequests) {
@@ -750,15 +671,10 @@ void writeMetrics(json::Writer &w, const RuntimeMetricsSnapshot &metrics, const 
         .field("accepted_draft_tokens", metrics.acceptedDraftTokens)
         .field("draft_acceptance_rate", metrics.draftAcceptanceRate)
         .field("capacity_failures", metrics.capacityFailures)
-        .field("metal_failures", metrics.metalFailures)
-        .key("current_prefill_batch");
-    writeBatch(w, metrics.currentPrefillBatch);
-    w.key("current_decode_batch");
-    writeBatch(w, metrics.currentDecodeBatch);
+        .field("metal_failures", metrics.metalFailures);
   });
 }
 
-// Each warmup step, whether it ran, and those memory limited or prepared.
 void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   std::vector<std::pair<std::string, WarmupStepStatus>> steps{
       {"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget), warmup.maximumPrefill},
@@ -795,8 +711,7 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
   const uint64_t peakBytes = std::max(
       {currentBytes, metalMemory.peakAllocatedBytes,
        metalMemory.devicePeakAllocatedBytes});
-  // Warning pressure sheds cache but permits serving; only the governor's
-  // critical verdict makes host pressure a readiness failure.
+  // Only the governor's critical verdict makes host pressure a readiness failure; the thermal state never does.
   const bool hostSafe = memoryGovernor.pressure != MemoryPressure::Critical;
   const bool ready = sample.metalHealthy && hostSafe &&
                      currentBytes <= (plan ? plan->hardBudgetBytes : memoryGovernor.limitBytes);
@@ -825,8 +740,6 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
           .key("tick_host_ms");
       writeLatency(w, core.tickHostMilliseconds);
     });
-    // The share of the time the loop keeps the GPU at work, which trades
-    // speed for heat, and the time its pauses held commands back.
     w.object("gpu_share", [&] {
       w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
     });
@@ -870,11 +783,9 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
           .field("restore_skipped", executorTelemetry.draftStateRestoreSkipped)
           .field("resets", executorTelemetry.draftStateResets);
     });
-    // The rows decode cycles verify (--verify-rows): auto where the verify
-    // budget chooses them, all where they are every row of a draft's block a
-    // lane up to each lane's retention limit.
+    // auto where the verify budget chooses the rows, all where each lane verifies up to eight.
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
-    // Each measured lane count's residual, null before its first cycle.
+    // null before a lane count's first cycle.
     w.object("step_residual_ms", [&] {
       for (const uint32_t lanes : model::ExecutionLimits::measuredLanes(width)) {
         w.key("b" + std::to_string(lanes));

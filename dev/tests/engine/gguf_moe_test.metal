@@ -1,22 +1,16 @@
-// gguf-moe's two-pass reference (gguf_moe_test.mm): the gate and up passes that the production gate/up pass
-// (moe_expert_gguf_m<rows>_gate_up[_mixed]) runs in one, apart, each on the expert tile of the production down pass
-// (kernels/common/moe_gguf_expert_tile.h), built with the production flags, each sum times its expert's scale: the gate
-// pass writes bf16(gate), and the up pass bf16(bf16(up) * silu(gate)) (gguf_epilogue<EpUpWithGate>) with the gate from
-// `aux`. The production gate/up pass's intermediate is bitwise theirs. A softcapped routing's up pass (Activation,
-// kernels/common/softcapped_swiglu.h) writes bf16(Activation::value(bf16(up), gate)) instead.
+// The gate and up passes that a production gate/up pass runs in one, apart, each on the down pass's expert tile and in
+// production flags: the production intermediate must be bitwise theirs.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/quant_entries.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
 
-// The one format a reference tile decodes, its kernel's choice (moe_gguf_expert_tile's Formats).
 template <class F> struct gguf_moe_test_format {
   template <class Body> void operator()(uint, Body body) const { body(F()); }
 };
 
-// A three-row expert followed immediately by a different one, read as the
-// chained down pass reads its coherent intermediate. Write even the
-// discarded rows of the 8-row matmul to expose any neighbor it read.
+// A three-row expert followed by a different one, read as the chained down pass reads. The discarded rows of the 8-row
+// matmul are written too, to expose any neighbour it read.
 kernel void gguf_moe_test_partial(device coherent(device) bfloat *input [[buffer(0)]],
                                   device uchar *weights [[buffer(1)]], device uchar *meta [[buffer(2)]],
                                   device float *output [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]) {
@@ -30,8 +24,7 @@ kernel void gguf_moe_test_partial(device coherent(device) bfloat *input [[buffer
   gguf_elements(acc, [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
 }
 
-// The 32 values of group `at.x` of row `at.y` of a tensor of p.y groups a row in format p.x, a grid lookup one, by
-// chunk (dequant32_chunks) and by entry (kernels/common/quant_entries.h).
+// A grid lookup format's group by chunk (dequant32_chunks) and by entry (quant_entries.h).
 kernel void gguf_moe_test_entries(device uchar *w0 [[buffer(0)]], device uchar *w1 [[buffer(1)]],
                                   device uchar *meta [[buffer(2)]], device half4 *chunks [[buffer(3)]],
                                   device half4 *entries [[buffer(4)]], constant uint2 &p [[buffer(5)]],
@@ -60,10 +53,7 @@ kernel void gguf_moe_test_entries(device uchar *w0 [[buffer(0)]], device uchar *
   });
 }
 
-// A reference pass's tile in format F, out of line, as the production gate/up pass's tiles are
-// (kernels/shared/moe_gguf.metal's moe_gate_up_staged): inlined, every format's tiles grew the 32-row passes until a
-// 10-core M4 (Apple9) under shader validation computed them wrongly once MXFP8 joined the formats, the same passes
-// right without validation and the production passes right with it.
+// Out of line: inlined, the 32-row passes of every format computed wrongly on Apple9 under shader validation.
 template <class F, ushort Rows, uint Shared, bool Up, class Activation>
 __attribute__((noinline)) void gguf_moe_test_tile(device bfloat *input, device const MoeTileDescriptor *tiles,
                                                   device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -82,7 +72,7 @@ __attribute__((noinline)) void gguf_moe_test_tile(device bfloat *input, device c
       gguf_moe_test_format<F>());
 }
 
-// A reference pass: each tile in the format of its expert, routed or shared, of every format the list holds.
+// Each tile in its expert's format, of every format the list holds.
 template <ushort Rows, uint Shared, bool Up, class Activation = void>
 kernel void gguf_moe_test_pass(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
