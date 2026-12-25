@@ -37,6 +37,7 @@ from dev.tests.installer_fixtures import (
     ISTA_TABLES,
     MODEL,
     MOE,
+    MUSE_GLIMMER,
     PROCESSOR,
     QWEN4,
     RADIXARK_DRAFT,
@@ -2913,8 +2914,9 @@ class UpstreamTest(unittest.TestCase):
             models.ModelError,
             f"draft configuration is incompatible with {MOE.name}: draft config "
             "target_layer_ids 0 must be a number",
-        ):
+        ) as caught:
             self.prepare(selection(self.root))
+        self.assertNotIn("default draft", str(caught.exception))
         self.assertEqual(
             fake.downloads, [f"{MODEL}/config.json", f"{MOE.draft_repo}/config.json"]
         )
@@ -3024,6 +3026,24 @@ class UpstreamTest(unittest.TestCase):
             assembly.verify(chosen.link)["sources"]["draft"]["revision"], DRAFT_COMMIT
         )
         self.assertEqual(list(moved.iterdir()), [])
+
+    def test_incompatible_custom_draft_names_the_family_default(self):
+        fake = fake_hub(self, self.cache, target=MUSE_GLIMMER)
+        other = "someone/older-draft"
+        fake.publish(
+            other,
+            DRAFT_COMMIT,
+            lambda p: draft_dir(
+                p, MUSE_GLIMMER, **{"dflash_config.output_multiplier": 0.196116}
+            ),
+        )
+        with self.assertRaises(models.ModelError) as caught:
+            self.prepare(selection(self.root, draft_model=other))
+        self.assertIn("output_multiplier mismatch", str(caught.exception))
+        self.assertIn(MUSE_GLIMMER.draft_repo, str(caught.exception))
+        self.assertEqual(
+            fake.downloads, [f"{MODEL}/config.json", f"{other}/config.json"]
+        )
 
     def test_an_incompatible_draft_is_an_error_not_a_crash(self):
         fake_hub(self, self.cache)
