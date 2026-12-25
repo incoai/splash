@@ -1745,10 +1745,13 @@ def draft_files(repo, target, following=0):
             draft=config,
         )
     except models.ModelError as error:
-        raise models.ModelError(
+        message = (
             f"{repo.name}'s draft configuration is incompatible with {family.name}: "
             f"{error}"
-        ) from error
+        )
+        if isinstance(error, models.EngineRefusal) and repo.name != family.draft_repo:
+            message += f". The default draft for {family.name} is {family.draft_repo}."
+        raise models.ModelError(message) from error
     mask = {DRAFT_MASK_EMBEDDING} & set(repo.files)
     downloaded = repo.download({"config.json", *weights, *mask}, reserve=following)
     return {"draft/" + name: path for name, path in downloaded.items()}
