@@ -269,7 +269,7 @@ struct ServeSettingsTests {
     }
 
     /// The rotated KV caches go to every family that takes them, as its report's `kv_formats`
-    /// names, and to a model whose family is not known yet: every family takes them.
+    /// names, and not to a model whose family is not known yet: Muse Glimmer refuses them.
     @Test func rotatedKvGoesToEveryFamilyThatTakesIt() {
         var qwen4 = Self.moe, flashNext = Self.moe
         qwen4.kvFormats = ["int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"]
@@ -277,10 +277,10 @@ struct ServeSettingsTests {
         let rotated = ServeSettings(values: ["--kv-format": "rot-k8v4"])
         let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
         #expect(rotated.usable(by: flashNext).serveArguments(model: "a/b") == plain + ["--kv-format", "rot-k8v4"])
-        #expect(rotated.usable(by: .unknown).serveArguments(model: "a/b") == plain + ["--kv-format", "rot-k8v4"])
+        #expect(rotated.usable(by: .unknown).serveArguments(model: "a/b") == plain)
         let option = LaunchOption.all.first { $0.flag == "--kv-format" }
-        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"])
-        #expect(option?.choices(for: flashNext).map(\.value) == ["bf16", "rot8", "rot-k8v4", "rot4"])
+        #expect(option?.choices(for: qwen4).map(\.value) == [nil, "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"])
+        #expect(option?.choices(for: flashNext).map(\.value) == [nil, "bf16", "rot8", "rot-k8v4", "rot4"])
         var older = Self.moe
         older.kvFormats = ["int8", "bf16"]
         #expect(older.refusal("--kv-format", "rot4") == "The model picked does not take this KV cache; it starts on 8-bit.")

@@ -360,12 +360,10 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
-    /// The `--kv-format` values its models take: int8, bf16 and the rotated formats, and a format
-    /// the family was trained with; nil for a family not known, whose models take those every
-    /// family takes (`everyFamilyKvFormats`).
+    /// The `--kv-format` values its models take: int8 and bf16, a format the family was trained
+    /// with, and the rotated ones where it takes them; nil for a family not known, whose models take
+    /// int8 and bf16.
     var kvFormats: [String]?
-    /// The `--kv-format` values every family takes.
-    static let everyFamilyKvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot4"]
 
     // Offer the Loop download and file caches only after identifying a compatible family.
     static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--ple-file-cache"])
@@ -423,8 +421,8 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// other.
     func refusal(_ flag: String, _ value: String) -> String? {
         if flag == "--kv-format" {
-            guard !(kvFormats ?? Self.everyFamilyKvFormats).contains(value) else { return nil }
-            if Self.everyFamilyKvFormats.contains(value) {
+            guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
+            if value.hasPrefix("rot") {
                 return "The model picked does not take this KV cache; it starts on 8-bit."
             }
             return "The model picked was not trained with this KV cache; it starts on 8-bit."

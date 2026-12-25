@@ -1115,6 +1115,10 @@ Mean KL of the next token from BF16 KV, over 2,048 tokens after the first 8K:
 | Qwen3.8-27B | 0.0006 | 0.0005 | 0.0022 | 0.0056 |
 | Inkling-2-Mini | 0.0069 | 0.0049 | 0.0128 | 0.0181 |
 
+Prompts read slower than with `int8` on M5 and later Macs. On a 64-core M5
+Ultra, Qwen3.8-27B's prefill takes 2 to 4% longer at 8K tokens and 6 to 12% at
+32K, `rot4` the most; a decode step takes at most 3% longer.
+
 On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, INT8 KV
 also quantizes the attention queries to INT8 where each split of dense attention
 reads at least 8 pages of 32 tokens. Prefill chunks of about 225 tokens or more

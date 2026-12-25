@@ -106,7 +106,8 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   if (int8FromPages != kNever && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("no relative attention kernel scores INT8 queries in this family's matmul lanes");
   if (!decode && !splits)
-    plan.passPages_ = calibration.chunkPassBytes / (2 * kv::kPageTokens * layout.dataBytesPerTokenHead());
+    plan.passPages_ = calibration.chunkPassBytes /
+                      (kv::kPageTokens * (layout.dataBytesPerTokenHead() + layout.valueBytesPerTokenHead()));
   // What every part of all sequences reads, of which each takes its share of the GPU (chunkSplits).
   uint64_t work = 0, reads = 0;
   for (uint32_t s = 0; s < plan.sequenceCount_; ++s) work += pages[s] * kKvHeads * plan.parts(plan.sequences_[s]);
