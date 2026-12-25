@@ -1,14 +1,10 @@
 #pragma once
-// The fp32 simdgroup tile of the float projections (kernels/shared/gguf_float.metal), in a header so that a fused
-// dispatch (kernels/decode/linear_gguf_column.metal gguf_column_fused_float_*) runs a projection's threadgroups as
-// gguf_float_<w>_<t> runs them, bit for bit. Its includer sets `#pragma clang fp reassociate(off)` first.
+// The simdgroup tile of the float projections. The includer sets `#pragma clang fp reassociate(off)` first.
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_embedding_formats.h"
 #include "metal/kernels/common/sgmatrix.h"
 
-// The weights' rows, one of K values per output column, of type W: float or bfloat, the F32 or BF16 values as stored,
-// or Native<F>, the native blocks of quantized format F (kernels/common/gguf_embedding_formats.h), each value the fp32
-// its decode gives, as the token gathers and the F32 values load-time widening writes have it.
+// W is float or bfloat, the values as stored, or Native<F>, the native blocks of quantized format F.
 template <typename F> struct Native {};
 template <typename W> struct FloatRows {
   static ulong bytes(uint K) { return ulong(K) * sizeof(W); }
@@ -16,20 +12,17 @@ template <typename W> struct FloatRows {
 template <typename F> struct FloatRows<Native<F>> {
   static ulong bytes(uint K) { return ulong(K / F::Weights) * F::Bytes; }
 };
-// The row of output column `column`.
 template <typename W> inline device const uchar *float_row(device const uchar *weights, uint column, uint K) {
   return weights + ulong(column) * FloatRows<W>::bytes(K);
 }
 
-// One projection of a dispatch (GgufFloatParams) and the column tile of a threadgroup within it: a dispatch's column
-// tiles are its projections' in projection order.
+// A dispatch's column tiles are its projections' in projection order.
 template <typename T> struct FloatProjection {
   device const uchar *weights;
   device T *output;
   uint output_size, out_stride, out_offset, tile;
 };
 static_assert(GGUF_FLOAT_PROJECTIONS == 2, "a dispatch binds two projections");
-// The projection of dispatch column tile `tile`, of `columns` columns.
 template <typename T>
 inline FloatProjection<T> float_projection(constant GgufFloatParams &p, uint tile, uint columns,
                                            device const uchar *weights0, device T *output0,
@@ -45,9 +38,7 @@ namespace gguf_float {
 constant constexpr uint kFragments = GGUF_FLOAT_ROWS / 8;   // 8-row fragments per threadgroup
 constant constexpr uint kStep = 64;                         // inputs per step: eight runs of 8
 
-// The eight consecutive values of a row from input k (a multiple of 8): 16 bytes of bf16 or 32 of fp32 as stored,
-// each widened exactly to fp32 where read, or a quantized format's from the one block that holds them; zeros past
-// the row's last run. values() gives them as a step's products read them.
+// Eight consecutive values of a row from input k (a multiple of 8) as fp32; zeros past the row's last run.
 template <typename W> struct Eight;
 template <> struct Eight<bfloat> {
   uint4 pairs;
@@ -66,9 +57,7 @@ template <> struct Eight<float> {
   float operator[](uint i) const { return i < 4 ? low[i] : high[i - 4]; }
   Eight values() const { return *this; }
 };
-// A quantized format's 8 values: each its decode, read from the block as decoded, or, for an MLX affine format, the
-// run's codes, scale and bias, read together and decoded only where the next step uses them (values()), so that
-// the read of a step's weights stays in flight while the step before runs its products.
+// An MLX affine run is decoded only in values(), so that its read stays in flight while the step before runs.
 template <typename F> struct DecodedRun {
   float v[8];
   static DecodedRun fetch(device const uchar *block, uint k) {
@@ -92,25 +81,13 @@ template <typename F> struct Eight<Native<F>> {
     return {inside ? Run::fetch(row + ulong(k / F::Weights) * F::Bytes, k) : Run{}};
   }
   float operator[](uint i) const { return run[i]; }
-  // The fp32 values, decoded once for every product of a step.
   Eight<float> values() const {
     return {float4(run[0], run[1], run[2], run[3]), float4(run[4], run[5], run[6], run[7])};
   }
 };
 
-// One threadgroup: output columns [8 tile, 8 tile + 8) of the projection's rows [32 y, 32 y + 32). K runs in steps of
-// kStep inputs, simdgroup s taking part s of the steps for every fragment; simdgroup f then adds fragment f's parts in
-// order, so a result depends neither on the grid nor on the row count. MMA j of the step from input k multiplies
-// inputs k + 8 i + j over its index i, so each lane's operands are whole runs of 8 inputs: lane (fm, fn) loads
-// W[column fn, fn + 1][k + 8 fm, + 8) as B and x[row fm][k + 8 fn, + 16) as A, a column's runs 128 contiguous bytes
-// of bf16 over its eight lanes, and holds the destination [row fm][column fn, fn + 1] (sgmatrix::lane_map). The
-// weights load a step ahead. Even and odd MMAs accumulate apart, which halves each chain of fp32 sums at no cost in
-// time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
-// K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
-// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and GGUF_FLOAT_SPLITS, or those
-// of a decode step's few rows (gguf_float_few_*). A threadgroup takes rows [8 Fragments y, + 8 Fragments) and
-// Fragments * Splits * 256 bytes of `parts`. One fragment in GGUF_FLOAT_SPLITS parts (gguf_column_fused_float_*) keeps
-// that fragment's sums and their order as gguf_float_<w>_<t> has them.
+// Output columns [8 tile, 8 tile + 8) of rows [32 y, 32 y + 32). Simdgroup s takes part s of the K steps, then
+// simdgroup f adds fragment f's parts in order, so a result depends neither on the grid nor on the row count.
 template <typename W, typename T, uint Fragments = kFragments, uint Splits = GGUF_FLOAT_SPLITS>
 inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
@@ -135,10 +112,8 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
     const auto b0 = next[0].values(), b1 = next[1].values();
     if (step + 1 < last) load(step + 1, next);
     const uint run = step * 8 + l.fn;
-    // Fragments past the live rows are skipped with continue, not ended with break: after a break the later fragments'
-    // MMAs sit under a loop exit the compiler cannot prove uniform (live is the same across the threadgroup, which it
-    // cannot know), and there one of a simdgroup's sums for the last fragment came out zero or another fragment's under
-    // shader validation (gguf-moe float-stress).
+    // `continue`, not `break`: after a loop exit the compiler cannot prove uniform, the last fragment's sums came out
+    // wrong under shader validation.
 #pragma unroll
     for (uint f = 0; f < Fragments; ++f) {
       if (f * 8 >= live) continue;

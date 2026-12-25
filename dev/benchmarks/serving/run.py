@@ -102,20 +102,15 @@ class RunError(RuntimeError):
 SERVER_FAILURES = ("server", "request")
 
 
-def protected_roots() -> list[Path]:
-    return [Path(os.path.realpath(os.path.expanduser("~/.cache/huggingface")))]
-
-
 def refuse_protected(path: Path) -> Path:
     """The real path of an output directory, refused under the Hugging Face
     cache or any install/models directory, whatever symlinks lead there
     (output written through such links once corrupted model blobs)."""
     real = Path(os.path.realpath(path))
-    for root in protected_roots():
-        if real == root or root in real.parents:
-            raise RunError(f"refusing output {path}: it resolves into {root}", "output")
-    parts = real.parts
-    if any(parts[i : i + 2] == ("install", "models") for i in range(len(parts) - 1)):
+    cache = os.path.realpath(os.path.expanduser("~/.cache/huggingface"))
+    if real.is_relative_to(cache):
+        raise RunError(f"refusing output {path}: it resolves into {cache}", "output")
+    if "/install/models/" in f"{real}/":
         raise RunError(
             f"refusing output {path}: it resolves into an install/models directory ({real})",
             "output",
@@ -139,10 +134,10 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def command_output(command: list[str], **kwargs) -> str:
+def command_output(command: list[str]) -> str:
     try:
         return subprocess.run(
-            command, capture_output=True, text=True, timeout=60, **kwargs
+            command, capture_output=True, text=True, timeout=60
         ).stdout
     except (OSError, subprocess.SubprocessError) as error:
         return f"<{command[0]}: {error}>"
@@ -209,7 +204,7 @@ def host_memory() -> dict:
     (kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical),
     the free, inactive and speculative pages in bytes, and memory_pressure's
     free percentage."""
-    page = int(command_output(["sysctl", "-n", "hw.pagesize"]).strip() or 16384)
+    page = os.sysconf("SC_PAGE_SIZE")
     pages = {}
     for line in command_output(["vm_stat"]).splitlines():
         name, _, value = line.partition(":")
@@ -234,9 +229,9 @@ def ps_snapshot(ours: set[int]) -> dict:
     """The top of `ps -r` by CPU, each row marked whether this run started
     the process."""
     rows = []
-    for line in command_output(["ps", "-Ao", "pid,pcpu,pmem,comm", "-r"]).splitlines()[
-        1 : PS_LINES + 1
-    ]:
+    # In a locale of decimal commas ps prints them.
+    listed = command_output(["env", "LC_ALL=C", "ps", "-rAo", "pid,pcpu,pmem,comm"])
+    for line in listed.splitlines()[1 : PS_LINES + 1]:
         fields = line.split(None, 3)
         if len(fields) == 4 and fields[0].isdigit():
             pid = int(fields[0])
@@ -318,6 +313,8 @@ class Server:
             HF_HUB_OFFLINE="1",
             HF_TOKEN_PATH="/nonexistent",
             PYTHONUNBUFFERED="1",
+            # The server stops once this run has ended, however it ended.
+            SPLASH_APP_PID=str(os.getpid()),
             TRANSFORMERS_VERBOSITY="error",
         )
         command = [
@@ -347,11 +344,12 @@ class Server:
             env=environment,
             stdout=self.log,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
 
-    def wait_ready(self, timeout: float = READY_TIMEOUT_SECONDS) -> float:
+    def wait_ready(self) -> float:
         """Seconds from spawn until /ready answered."""
-        deadline = self.spawned + timeout
+        deadline = self.spawned + READY_TIMEOUT_SECONDS
         while time.time() < deadline:
             if self.process.poll() is not None:
                 raise RunError(
@@ -363,24 +361,22 @@ class Server:
                 return round(time.time() - self.spawned, 2)
             except Exception:
                 time.sleep(1)
-        raise RunError(f"the server was not ready within {timeout} s", "server")
+        raise RunError(
+            f"the server was not ready within {READY_TIMEOUT_SECONDS} s", "server"
+        )
 
-    def children(self) -> set[int]:
-        """The processes the server started: its engine, and any document
-        worker."""
-        listed = command_output(["pgrep", "-P", str(self.process.pid)])
+    def processes(self) -> set[int]:
+        """The process group the server leads: itself, its engine and any
+        document worker, also those that outlive it."""
+        listed = command_output(["pgrep", "-g", str(self.process.pid)])
         return {int(pid) for pid in listed.split() if pid.isdigit()}
-
-    def engine_pids(self) -> set[int]:
-        return {self.process.pid, *self.children()}
 
     def stop(self) -> dict:
         """Sends SIGINT, then SIGTERM and SIGKILL to a server that outlasts
-        each, until it exits, and SIGKILL to the processes it started that
-        still run once SIGINT's grace is over. Returns the signals sent, none
-        to a server that had exited, its exit code, None if it outlasted
-        SIGKILL, and the pids of those it started that it left running."""
-        children = self.children()
+        each, until it exits, and SIGKILL to those of its group that still run
+        once SIGINT's grace is over. Returns the signals sent, none to a server
+        that had exited, its exit code, None if it outlasted SIGKILL, and the
+        pids it left running."""
         window = time.monotonic() + STOP_GRACE_SECONDS
         signals = []
         for sent, grace in (
@@ -396,40 +392,25 @@ class Server:
                 self.process.wait(grace)
             except subprocess.TimeoutExpired:
                 pass
-        # Its processes have until SIGINT's grace is over, the same window,
-        # to exit and, once orphaned, be reaped.
-        while True:
-            children = {pid for pid in children if running(pid)}
-            if not children or time.monotonic() >= window:
-                break
+        # The rest of its group has the same window to exit.
+        while (left := self.processes()) and time.monotonic() < window:
             time.sleep(0.1)
-        for pid in children:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+        if left:
+            with contextlib.suppress(OSError):
+                os.killpg(self.process.pid, signal.SIGKILL)
         self.log.close()
         return {
             "signals": signals,
             "exit": self.process.poll(),
-            "left_running": sorted(children),
+            "left_running": sorted(left),
         }
-
-
-def running(pid: int) -> bool:
-    """Whether process pid exists (a zombie not yet reaped among them)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
 
 
 def install(args, out: Path) -> str:
     """The model's installation root: --model-root, or the tree's own
     installer's offline prepare and link."""
     if args.model_root:
-        return str(args.model_root)
+        return str(args.model_root.absolute())
     options = ["--model", args.model]
     if args.revision:
         options += ["--revision", args.revision]
@@ -655,29 +636,16 @@ def parse_args(argv=None):
         parser.error(
             "--persistent-cache in --server-args needs a --cache-dir of its own"
         )
-    # The conversation scenarios' own options: those left out take the
-    # scenario's defaults.
-    args.conversation_options = {
-        name: value
-        for name, value in (
-            ("conversations", args.conversations),
-            ("turns", args.turns),
-            ("turn_tokens", args.turn_tokens),
-            ("gap", args.gap),
-        )
-        if value is not None
-    }
-    # The load scenario's own, likewise.
-    args.load_options = {
-        name: value
-        for name, value in (
-            ("mix", args.mix),
-            ("max_tokens", args.max_tokens),
-            ("release", args.release),
-            ("soak", args.soak),
-        )
-        if value is not None
-    }
+
+    # The options given to the conversation scenarios and to load; those left out
+    # take the scenario's defaults.
+    def given(*names):
+        return {
+            name: value for name in names if (value := getattr(args, name)) is not None
+        }
+
+    args.conversation_options = given("conversations", "turns", "turn_tokens", "gap")
+    args.load_options = given("mix", "max_tokens", "release", "soak")
     return args
 
 
@@ -687,7 +655,7 @@ def main(argv=None) -> int:
     starts = refuse_protected(args.starts or out / "starts")
     out.mkdir(parents=True, exist_ok=True)
     label_out = out / f"{args.label}.out"
-    if any(out.glob(f"{args.label}.*")):
+    if any([*out.glob(f"{args.label}.*"), *out.glob(f"{args.label}-n[0-9]*")]):
         raise RunError(f"label {args.label} already used in {out}", "label")
     tree = args.tree.resolve()
     args.tree = tree
@@ -730,14 +698,13 @@ def main(argv=None) -> int:
                 f"port {args.port} already answers: a stale server would serve this run",
                 "port",
             )
+        meta["build_id"] = tree_build_id(tree)
         binary = tree / "build/splash"
         meta["binary_sha256"] = sha256(binary)
         meta["binary_mtime"] = binary.stat().st_mtime
-        meta["build_id"] = tree_build_id(tree)
         root = install(args, out)
         meta["model_root"] = root
         meta["host_at_start"] = host_memory()
-        meta["first_start"] = first_start(starts, meta["binary_sha256"])
         if args.gpu_idle_percent is not None:
             meta["gpu_idle_check"] = wait_gpu_idle(args.gpu_idle_percent)
         note(
@@ -768,7 +735,7 @@ def main(argv=None) -> int:
             parts.append(record)
             try:
                 ready = server.wait_ready()
-                ours |= server.engine_pids()
+                ours |= server.processes()
                 checks = check_identity(args.port, server, meta["build_id"])
                 note(
                     f"{part} ready=yes spawn_to_ready_s={ready} pid={checks['pid']} build_id=ok"
@@ -777,6 +744,7 @@ def main(argv=None) -> int:
                 # The snapshots are taken while the server serves, so that
                 # its processes are among this run's.
                 if index == 0:
+                    meta["first_start"] = first_start(starts, meta["binary_sha256"])
                     snapshots.append(ps_snapshot(ours))
                 # A timed scenario's snapshot half its window in.
                 middle = threading.Timer(
@@ -785,77 +753,40 @@ def main(argv=None) -> int:
                 middle.daemon = True
                 if args.scenario in TIMED_SCENARIOS:
                     middle.start()
-                if args.scenario == "churn":
-                    clients.run_churn(
-                        args.port,
-                        str(out),
-                        part,
-                        args.minutes,
-                        args.order_list,
-                        base=args.environment.get(
-                            "CHURN_BASE", clients.CHURN_DEFAULT_BASE
-                        ),
-                        step=args.environment.get(
-                            "CHURN_STEP", clients.CHURN_DEFAULT_STEP
-                        ),
-                        timeout=args.request_seconds,
-                    )
-                elif args.scenario == "load":
-                    summary = clients.run_load(
-                        args.port,
-                        str(out),
-                        part,
-                        level,
-                        args.minutes,
-                        timeout=args.request_seconds,
+                # What its client takes, by name, but for the conversations' options.
+                options = {
+                    "churn": {
+                        "minutes": args.minutes,
+                        "order": args.order_list,
+                        **{
+                            key.removeprefix("CHURN_").lower(): value
+                            for key, value in args.environment.items()
+                        },
+                    },
+                    "load": {
+                        "n": level,
+                        "minutes": args.minutes,
                         **args.conversation_options,
                         **args.load_options,
-                    )
+                    },
+                    "ttft": {"n": level, "rounds": args.rounds},
+                    "serve1": {"samples": args.samples, "sizes": args.size_list},
+                    "warm": {"depths": args.size_list, "trial": args.trial},
+                }.get(args.scenario, args.conversation_options)
+                summary = getattr(clients, f"run_{args.scenario}")(
+                    args.port,
+                    str(out),
+                    part,
+                    timeout=args.request_seconds,
+                    **options,
+                )
+                if summary is not None:
                     note(f"{part} summary {json.dumps(summary)}")
-                elif args.scenario == "ttft":
-                    summary = clients.run_ttft(
-                        args.port,
-                        str(out),
-                        part,
-                        level,
-                        rounds=args.rounds,
-                        timeout=args.request_seconds,
-                    )
-                    note(f"{part} summary {json.dumps(summary)}")
-                    if 0 < index < len(levels) - 1 and index == len(levels) // 2:
-                        snapshots.append(ps_snapshot(ours))
-                elif args.scenario == "serve1":
-                    clients.run_serve1(
-                        args.port,
-                        str(out),
-                        part,
-                        samples=args.samples,
-                        sizes=args.size_list,
-                        timeout=args.request_seconds,
-                    )
-                elif args.scenario in CONVERSATION_SCENARIOS:
-                    scenario = {
-                        "agent": clients.run_agent,
-                        "edit": clients.run_edit,
-                        "drift": clients.run_drift,
-                    }[args.scenario]
-                    summary = scenario(
-                        args.port,
-                        str(out),
-                        part,
-                        timeout=args.request_seconds,
-                        **args.conversation_options,
-                    )
-                    note(f"{part} summary {json.dumps(summary)}")
-                else:
-                    clients.run_warm(
-                        args.port,
-                        str(out),
-                        part,
-                        args.size_list,
-                        args.trial,
-                        timeout=args.request_seconds,
-                    )
+                if (
+                    args.scenario == "ttft"
+                    and index == len(levels) // 2 < len(levels) - 1
+                ):
+                    snapshots.append(ps_snapshot(ours))
                 middle.cancel()
                 # A server gone by the scenario's end failed the run, also
                 # where its clients carried on (a churn client stops at the
@@ -892,10 +823,6 @@ def main(argv=None) -> int:
                     f"exit {stop['exit']}, left running "
                     f"{', '.join(map(str, stop['left_running'])) or 'none'}"
                 )
-        meta["first_start_spawn_to_ready_s"] = (
-            parts[0]["spawn_to_ready_s"] if parts else None
-        )
-        note(f"done {args.label}")
         meta["ended"] = time.time()
         meta["complete"] = True
         return 0

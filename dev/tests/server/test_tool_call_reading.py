@@ -1,17 +1,14 @@
-"""Tool calls as they read out of model output.
-
-Each expectation is the content and calls an output reads as, or a value as
-it converts by its declared types. The edge cases at the end say why they
-read as they do.
-"""
+"""Tool calls as they read out of model output, and values as they convert by their
+declared types."""
 
 import json
 import unittest
+from itertools import product
 
 from dev.tests.server_fixtures import FakeRuntime, Harness, anthropic_body
 from dev.tests.tool_output import (
     argument_grammar,
-    project,
+    read_output,
     streamed_arguments,
     streamed_text,
     tool_policy,
@@ -122,12 +119,8 @@ PARSES = {
     ),
 }
 
-# The value a parameter's text converts to by its declared types: the text
-# where the schema gives none, else the JSON the text spells, but a string
-# where one may be the value and the JSON is not of another declared type. A
-# type name reads in any case and a common alias names a JSON type; a type
-# that holds any other name, or anything but a name, constrains none, as one
-# that gives none.
+# The JSON a text spells if a declared type takes it, else the text. An unknown type
+# name constrains nothing.
 CONVERSIONS = (
     ({"type": "string"}, "123", "123"),
     ({"type": "string"}, "true", "true"),
@@ -208,13 +201,12 @@ def unique_keys(pairs):
 
 class ToolCallReadingTests(unittest.TestCase):
     def read(self, text, schemas=None):
-        """The content and calls read from `text`, the same however the text
-        arrives, and streamed as they are reported, each object's keys
-        once."""
+        """The content and calls read from `text`, the same in any pieces and as
+        streamed."""
         policy = tool_policy(SCHEMAS if schemas is None else schemas)
         results = set()
         for size in (None, 1, 5):
-            content, calls, events = project(text, policy, size=size)
+            content, calls, events = read_output(text, policy, size=size)
             self.assertEqual(streamed_text(events), content)
             self.assertEqual(
                 streamed_arguments(events),
@@ -277,7 +269,7 @@ class ToolCallReadingTests(unittest.TestCase):
                 "nested": {"type": "array"},
             }
         }
-        _, calls, _ = project(text, tool_policy({"f": schema}))
+        _, calls, _ = read_output(text, tool_policy({"f": schema}))
         arguments = json.loads(calls[0]["function"]["arguments"])
         self.assertEqual(
             arguments,
@@ -304,7 +296,7 @@ class ToolCallReadingTests(unittest.TestCase):
         # Text that reads as none of the types is the JSON value it spells.
         self.assertEqual(convert(json.dumps(escaped), {"integer"}), escaped)
         # The arguments of a call holding the deepest value read back.
-        _, calls, _ = project(
+        _, calls, _ = read_output(
             "<tool_call>\n<function=f>\n"
             f"<parameter=value>\n{allowed}\n</parameter>\n"
             "</function>\n</tool_call>",
@@ -351,7 +343,7 @@ class ToolCallReadingTests(unittest.TestCase):
         for depth in (MAX_VALUE_DEPTH, MAX_VALUE_DEPTH + 1):
             with self.subTest(depth=depth):
                 value = "[" * depth + "0" + "]" * depth
-                _, calls, _ = project(
+                _, calls, _ = read_output(
                     "<tool_call>\n<function=f>\n"
                     f"<parameter=value>\n{value}\n</parameter>\n"
                     "</function>\n</tool_call>",
@@ -391,7 +383,7 @@ class ToolCallReadingTests(unittest.TestCase):
             "<parameter=count>\n3\n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        _, calls, _ = project(text, tool_policy({"echo": schema}))
+        _, calls, _ = read_output(text, tool_policy({"echo": schema}))
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             {"text": "123", "count": 3},
@@ -408,7 +400,7 @@ class ToolCallReadingTests(unittest.TestCase):
             '<parameter=text>\n "line"\n\n</parameter>\n'
             "</function>\n</tool_call>"
         )
-        _, calls, _ = project(text, tool_policy({"echo": schema}))
+        _, calls, _ = read_output(text, tool_policy({"echo": schema}))
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             {"text": ' "line"\n'},
@@ -435,7 +427,7 @@ class ToolCallReadingTests(unittest.TestCase):
             "<parameter=maybe>\nnull\n</parameter>\n"
             "</function>\n</tool_call> visible suffix"
         )
-        content, calls, _ = project(raw, tool_policy({"echo": schema}), "fuzz")
+        content, calls, _ = read_output(raw, tool_policy({"echo": schema}), "fuzz")
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             {"text": " 3 ", "count": 3, "flags": [True, False], "maybe": None},
@@ -452,7 +444,7 @@ class ToolCallReadingTests(unittest.TestCase):
             "<parameter=text>\n edge \n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        _, calls, _ = project(text, tool_policy({"echo": schema}))
+        _, calls, _ = read_output(text, tool_policy({"echo": schema}))
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]), {"text": " edge "}
         )
@@ -481,7 +473,7 @@ class ToolCallReadingTests(unittest.TestCase):
             "</function>\n</tool_call>world\n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        content, calls, _ = project(text, tool_policy({"echo": {}}))
+        content, calls, _ = read_output(text, tool_policy({"echo": {}}))
         self.assertEqual(content, "")
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
@@ -489,9 +481,7 @@ class ToolCallReadingTests(unittest.TestCase):
         )
 
     def test_a_call_that_names_no_function_reads_as_its_text(self):
-        # Nothing of a call has streamed by the time its name is read, so an
-        # opening without a name, or with one too long to be a name, is the
-        # text the model wrote (#626), and a call after it still reads.
+        # Nothing of a call has streamed by the time its name is read.
         for name in ("", "  ", "x" * (MAX_NAME_LENGTH + 1)):
             nameless = call(name, ("item", "x"))
             with self.subTest(name=name[:8]):
@@ -512,12 +502,32 @@ class ToolCallReadingTests(unittest.TestCase):
         # GLM's layout reads the same.
         nameless = "<tool_call>\n<arg_key>item</arg_key>\n<arg_value>x</arg_value>\n</tool_call>"
         for size in (None, 1, 5):
-            content, calls, events = project(
+            content, calls, events = read_output(
                 nameless, tool_policy(SCHEMAS), size=size, syntax=GLM_ARGS
             )
             self.assertEqual(
                 (content, calls, streamed_text(events)), (nameless, [], nameless)
             )
+
+    def test_a_parameter_s_name_left_open_takes_nothing_past_its_call(self):
+        close = "\n</function>\n</tool_call>"
+        shift = "<parameter=shift>\n1\n</parameter>"
+        for name, (rest, arguments) in product(
+            ("", "item", "x" * (MAX_NAME_LENGTH + 1)),
+            (
+                ("</tool_call>", {}),
+                (close, {}),
+                ("\ns1\n</parameter>" + close, {}),
+                ("\n" + shift + close, {"shift": 1}),
+                ("\ns1\n</parameter>\n" + shift + close, {"shift": 1}),
+            ),
+        ):
+            with self.subTest(name=name[:8], rest=rest):
+                text = "<tool_call>\n<function=roll_cut>\n<parameter=" + name + rest
+                self.assertEqual(
+                    self.read(text + "\nThen.\n" + call("note", ("text", "x"))),
+                    ("\nThen.\n", [("roll_cut", arguments), ("note", {"text": "x"})]),
+                )
 
     def test_edge_cases(self):
         # Calls open only where the template writes them: the tags in prose,
@@ -555,9 +565,7 @@ class ToolCallReadingTests(unittest.TestCase):
         ):
             with self.subTest(closed=closed):
                 self.assertEqual(self.read(closed + "\nDone.")[0].strip(), "Done.")
-        # A call the token limit cuts is no call, and has streamed nothing,
-        # whatever its values: one typed a string, and one its schema gives
-        # no type, as a parameter a tool does not declare, closed or not.
+        # Whatever its values: a string, or one its schema gives no type.
         for function, name in (
             ("roll_cut", "cut_at"),
             ("roll_cut", "count"),
@@ -568,7 +576,7 @@ class ToolCallReadingTests(unittest.TestCase):
                     f"<tool_call>\n<function={function}>\n<parameter=item>\ns1\n"
                     f"</parameter>\n<parameter={name}>\n12:"
                 )
-                content, calls, events = project(
+                content, calls, events = read_output(
                     cut, tool_policy(SCHEMAS), incomplete=True
                 )
                 self.assertEqual((content, calls), ("", []))
@@ -696,7 +704,7 @@ class ToolCallReadingTests(unittest.TestCase):
     def test_a_call_the_token_limit_cuts_is_no_call(self):
         # No client can run a cut command as if it were whole: the call is
         # dropped, and the text before it stays.
-        content, calls, events = project(
+        content, calls, events = read_output(
             "Deleting.\n<tool_call>\n<function=note>\n<parameter=text>\nrm -rf /",
             tool_policy(SCHEMAS),
             incomplete=True,

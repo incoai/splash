@@ -1,10 +1,6 @@
 #pragma once
 
-// Proposals a request's own tokens make (prompt lookup): where its latest
-// tokens occurred before, the tokens that followed them there are a guess at
-// what follows now, which a decode cycle can verify beside the draft's.
-// LookupIndex finds that earlier occurrence; LookupAcceptance estimates how
-// likely the target accepts each token copied from it.
+// Prompt lookup: what followed an earlier occurrence of a request's latest tokens is proposed beside the draft's.
 #include "ops/LaneRows.hpp"
 
 #include <array>
@@ -14,32 +10,15 @@
 
 namespace splash::model {
 
-// A request's tokens, its prompt and then every token its decode selects (an
-// anchor included), and for the latest of them the match: the earlier
-// occurrence of the longest suffix of the tokens, its length counted up to
-// kLongestMatch, the most recent among those of that length, and none shorter
-// than kMinimumMatch. A compressed trie stores the last kLongestMatch
-// tokens at each end, in reverse order. Each path's latest end supplies
-// both the tokens along that path and the tie-break for a match. A token
-// walks at most kLongestMatch nodes and adds at most one node or table
-// entry: a 128K-token prompt of this repository's sources took 6 ms to
-// append on an M5 Pro, and 24 bytes a token, within kLookupIndexTokenBytes.
+// The latest earlier occurrence of the tokens' longest suffix, in a compressed trie of the reversed last tokens.
 class LookupIndex final {
 public:
-  // In decode traces, the target chose a 2-token match's first token 34%
-  // (27B) and 39% (35B) of the time, a 3-token match's 55% and 61%; with the
-  // draft's own proposals beside it, minimums of 2, 3 and 4 differed by under
-  // 1% in the tokens a cycle gained.
   static constexpr uint32_t kMinimumMatch = 3;
-  // Counting up to 64 tokens chose the same occurrence as counting up to
-  // 4096 at all 17,419 traced decode cycles; up to 32 chose another at 25 of
-  // them and lost 0.2% of the lookup tokens the target accepted. It bounds the
-  // depth even on a run of one token.
+  // Bounds the trie's depth even on a run of one token.
   static constexpr uint32_t kLongestMatch = 64;
 
   struct Match final {
-    // From kMinimumMatch to kLongestMatch tokens; 0 when the latest tokens
-    // occurred nowhere before.
+    // 0 without a match.
     uint32_t length = 0;
     // The index of the earlier occurrence's last token.
     uint32_t end = 0;
@@ -52,16 +31,11 @@ public:
   void append(std::span<const uint32_t> tokens);
   [[nodiscard]] std::span<const uint32_t> tokens() const noexcept { return tokens_; }
   [[nodiscard]] Match match() const noexcept { return match_; }
-  // The lookup proposals after the latest token: up to `count` tokens that
-  // followed the match's occurrence, at most as far as the latest token.
-  // Empty without a match.
+  // Up to `count` tokens that followed the match's occurrence; empty without a match.
   [[nodiscard]] std::span<const uint32_t> proposals(uint32_t count) const noexcept;
 
 private:
-  // An edge leads to a branch or directly to a token position. A leaf
-  // needs no node: the position gives its depth, up to kLongestMatch. Its
-  // bit 31 marks it, as a request holds far fewer than 2^31 tokens (append
-  // refuses more).
+  // Bit 31 of a child marks a leaf, which is a token position; append refuses 2^31 tokens.
   static constexpr uint32_t kLeaf = uint32_t{1} << 31;
   struct Branch final {
     uint32_t token, child;
@@ -73,8 +47,7 @@ private:
   struct Edge final {
     uint32_t parent, child;
   };
-  // A split always supplies two branches. Only additional branches
-  // and the root's 3-token keys go in the table.
+  // Only a node's branches past its two and the root's 3-token keys go in the table.
   [[nodiscard]] uint32_t latest(uint32_t child) const noexcept {
     return child & kLeaf ? child ^ kLeaf : nodes_[child].end;
   }
@@ -89,54 +62,26 @@ private:
   Match match_;
 };
 
-// How a lookup token compares with the draft's candidates at its depth (the
-// selector's most likely tokens at that proposal position).
+// How a lookup token compares with the draft's candidates at its depth.
 enum class LookupAgreement : uint8_t {
-  // The draft's most likely token there.
   Top,
-  // Another of its candidates.
   Candidate,
-  // None of them.
   Absent,
-  // Not known: the draft proposes no token at that depth, or has not run.
+  // The draft proposes no token at that depth, or did not run.
   Unknown,
 };
 
-// The probability that the target accepts a lookup token given that it
-// accepted the token's parent, from the match's length, the token's depth
-// (0 for the first proposal after the anchor) and its agreement with the
-// draft: a table fitted on decode traces, and on top of it decayed counts of
-// what the engine's own cycles accepted, greedy lanes' and sampled lanes'
-// apart. A sampled lane accepts a copied token as often as it draws it: one
-// the target ranks first at 0.6, every time on a greedy lane, 60% of the
-// time at temperature 1. Both start from the table, which greedy traces
-// fitted. One serves every request: replaying the traced sessions, counts
-// over a session predicted better than each request's own (0.074 against
-// 0.079 bits a label on the 27B).
+// The probability that the target accepts a lookup token whose parent it accepted: a fitted table,
+// then decayed counts of the engine's own cycles, greedy and sampled lanes' apart.
 class LookupAcceptance final {
 public:
-  // Lengths 3, 4-7, 8-15, 16-31, 32-63 and 64 tokens; depths 0, 1, 2-3, 4-7,
-  // 8-15 and 16 or more.
+  // Lengths 3, 4-7, 8-15, 16-31, 32-63 and 64; depths 0, 1, 2-3, 4-7, 8-15 and 16 or more.
   static constexpr uint32_t kLengthBuckets = 6;
   static constexpr uint32_t kDepthBuckets = 6;
   static constexpr uint32_t kAgreements = 4;
   using Table = std::array<std::array<std::array<float, kAgreements>, kDepthBuckets>, kLengthBuckets>;
 
-  // [length][depth][agreement], fitted on 161,360 labels: each token of a
-  // lookup chain of up to 31 tokens, to its first rejection, at the 8,670 of
-  // 17,419 decode cycles traced at temperature 0 whose anchor had a match, on
-  // Qwen3.8-27B (67,268 labels) and Qwen3.6-35B-A3B (94,092) with their
-  // DFlash2 drafts, over file rewrites, short and 8K-token benchmark
-  // prompts, agent and edit sessions of the serving benchmark and three
-  // coding agents. A logistic regression on the one-hot length, depth and
-  // agreement and the length-agreement and depth-agreement products (L2
-  // penalty 10) gives every cell; Unknown's fit every label. Cross-validated
-  // by workload (each predicted by a fit on the others), in bits a label on
-  // the 27B / 35B: one rate per agreement 0.214 / 0.222; length and depth
-  // alone 0.124 / 0.133; this table 0.090 / 0.118, or 0.091 / 0.146 fitted
-  // on the other model alone; finer length or depth buckets moved it by
-  // 0.0003 at most. Cells of a known agreement past depth 6 hold no label,
-  // as the draft proposes 7 tokens: the fit extends its trends there.
+  // [length][depth][agreement], fitted on greedy decode traces; known agreements past depth 6 are extrapolated.
   static constexpr Table kPrior{{
       {{{0.966F, 0.214F, 0.125F, 0.648F},
         {0.973F, 0.307F, 0.232F, 0.709F},
@@ -175,29 +120,23 @@ public:
         {1.000F, 0.990F, 0.981F, 0.998F},
         {1.000F, 0.993F, 0.986F, 0.999F}}},
   }};
-  // The table weighs as kPriorLabels labels of its cell, and a label weighs
-  // half as much kHalfLife labels later. Replaying each traced workload in
-  // order with the table fitted without it, they cut the loss from 0.090 /
-  // 0.118 to 0.074 / 0.101 bits, and with the other model's table (a model
-  // pair it never saw) from 0.091 / 0.146 to 0.075 / 0.106; the table
-  // weighing 16 or 64 labels did worse (0.076 and 0.080 on the 27B). Running
-  // every workload of a model in one session, with the other model's table,
-  // the half-life beat none (0.071 against 0.076 bits on the 27B) and 1024
-  // labels (0.073).
+  // In labels: the table's weight per cell, and the age at which a label weighs half.
   static constexpr double kPriorLabels = 4.0;
   static constexpr double kHalfLife = 4096.0;
+  // A copy that fills a cycle at this chance runs without the draft, whose step costs more than it adds.
+  static constexpr float kSure = 0.9F;
 
   [[nodiscard]] static uint32_t lengthBucket(uint32_t length);
   [[nodiscard]] static uint32_t depthBucket(uint32_t depth) noexcept;
 
-  // The estimate for a token `depth` past the anchor, copied from a match of
-  // `length` tokens, on a lane that samples or a greedy one.
+  // For a token `depth` past the anchor, copied from a match of `length` tokens.
   [[nodiscard]] float rate(bool samples, uint32_t length, uint32_t depth, LookupAgreement agreement) const;
-  // A cycle's outcome for one lookup chain of a lane that samples or a
-  // greedy one: the agreements of the tokens it verified, in depth order,
-  // and how many of them the target accepted before its first rejection.
-  // Each accepted token and the rejected one is a label (those past the
-  // rejection are none); a label of a known agreement teaches Unknown too.
+  // That it accepts each of such a copy's first `tokens` tokens and those before it, before the draft ran.
+  [[nodiscard]] std::vector<float> chances(bool samples, uint32_t length, uint32_t tokens) const;
+  // Whether a lane that may retain `rows` rows needs the draft beside a chain of `chances`. Its anchor alone needs it
+  // too, unless a sure token follows: the draft's chances size the next step.
+  [[nodiscard]] static bool needsDraft(std::span<const float> chances, uint32_t rows);
+  // `verified` in depth order; `accepted`: how many before the first rejection, past which tokens are no labels.
   void observe(bool samples, uint32_t length, std::span<const LookupAgreement> verified, uint32_t accepted);
 
 private:
@@ -206,33 +145,20 @@ private:
     double labels = 0.0;
   };
   using Counts = std::array<std::array<std::array<Count, kAgreements>, kDepthBuckets>, kLengthBuckets>;
-  // The greedy lanes' counts and the sampled lanes', each decaying by its
-  // own labels.
+  // The greedy lanes', then the sampled lanes'.
   std::array<Counts, 2> counts_{};
 };
 
-// A lookup token's agreement with the draft's candidates at its depth: the
-// lane's candidates at each proposal position, SPLASH_DRAFT_CANDIDATES a
-// position, most likely first (ops::DraftSelectorBuffers::candidates).
+// `candidates` holds SPLASH_DRAFT_CANDIDATES per proposal position, most likely first.
 [[nodiscard]] LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates);
 
-// What a decode cycle tells of the lookup chain beside its lane's draft tree
-// (LookupAcceptance::observe): the agreements of the chain's tokens it
-// verified, in depth order, and how many of them the target accepted before
-// its first rejection.
+// The agreements of a chain's verified tokens, in depth order, and how many were accepted.
 struct LookupOutcome final {
   std::vector<LookupAgreement> verified;
   uint32_t accepted = 0;
 };
 
-// A cycle's lookup outcome from its lane's tree as the selector grew it
-// (each row's token and tree row, metal/abi/VerifyTree.h, in the order it
-// took them, of which the first verifyRows were verified), the tokens the lane
-// retained (the target's selections along its accepted path, none past where
-// its output limit or a stop token cut it) and the draft's candidates
-// (lookupAgreement). A chain token's row is the child of its predecessor's
-// row with its token; the target accepted it where the lane retained it at
-// its depth.
+// The tree's first verifyRows rows were verified; `retained` holds the target's selections along its accepted path.
 [[nodiscard]] LookupOutcome lookupOutcome(std::span<const uint32_t> chain, std::span<const uint32_t> treeTokens,
                                           std::span<const ops::TreeRow> tree, uint32_t verifyRows,
                                           std::span<const uint32_t> retained, std::span<const uint32_t> candidates);

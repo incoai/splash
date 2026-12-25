@@ -5,14 +5,10 @@ import Testing
 
 @testable import Splash
 
-/// The Chat's motion, frame by frame: what its window draws as its composer, its transcript and its
-/// list change.
+/// The Chat's motion, frame by frame, in the pictures its window draws.
 @MainActor
 @Suite(.serialized)
 struct ChatScreenTests {
-    /// The composer's words for the server change in place as a stop changes them, as a control's
-    /// title does: no frame drawn through the stop has them fading, as a cross-fade of the words
-    /// before and after drew them over each other.
     @Test func theComposersWordsChangeInPlaceAsTheServerStops() async throws {
         let fake = try FakeRuntime("splash-chat-words", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -37,10 +33,6 @@ struct ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// The composer's mark moves with its words as a switch of models moves them, its pose alone
-    /// changing on an animation of its own: in every frame the slot's ink, from the mark's start to
-    /// the chevron's end, spans what it does once settled. With its look's animation moving it
-    /// too, the mark trailed the words and drew over their first letter.
     @Test func theComposersMarkMovesWithItsWords() async throws {
         let fake = try FakeRuntime("splash-chat-mark", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -51,7 +43,6 @@ extension ChatScreenTests {
         for step in steps { FileManager.default.createFile(atPath: step.path, contents: nil) }
         state.start("mlx-community/Qwen3.8-27B-4bit")
         try await waitFor(state.server.phase == .ready, "ready")
-        // The next model stays starting.
         for step in steps { try FileManager.default.removeItem(at: step) }
         state.section = .chat
         let window = await Snapshot.window(MainView().environment(state), size: ServerPictures.size, appearance: .aqua)
@@ -60,7 +51,7 @@ extension ChatScreenTests {
         let field = try Self.field(in: window)
         // The row under the text, from Attach Images to well short of the controls at its end.
         let row = CGRect(x: field.minX - 10, y: window.frame.height - field.minY + 8, width: 330, height: 30)
-        /// How wide the ink in the row is, in points: whatever is not the composer's white.
+        /// The width in points of the row's ink: whatever is not the composer's white.
         func span(_ picture: NSBitmapImageRep) -> CGFloat {
             let scale = CGFloat(picture.pixelsHigh) / window.frame.height, color = Self.colors(of: picture)
             let inked = (Int(row.minX * scale)..<Int(row.maxX * scale)).filter { x in
@@ -79,10 +70,6 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// The first message of a new chat, as the server takes it, moves the composer to the foot
-    /// with its button, Stop since Send: in every frame the button keeps its place in the composer's
-    /// row of controls, level with the mark at its start, as the change of its glyph moved it on a
-    /// shorter animation of its own, ahead of the composer.
     @Test func sendMovesWithTheComposer() async throws {
         let fake = try FakeRuntime("splash-chat-send", launcher: "chat_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -96,16 +83,12 @@ extension ChatScreenTests {
         defer { window.orderOut(nil) }
         state.draft.text = "Plan a trip to Kyoto in spring"
         pump(0.5)
-        /// How far below the mark at the start of the button's row its middle is, in the window's
-        /// points: both in the mark's color, the button the composer's one solid element; nil where
-        /// either is not drawn.
+        /// How far, in points, the middle of the button is below the mark at its row's start, both in the mark's color.
         func button() async throws -> CGFloat? {
             let field = try Self.field(in: window)
             let picture = try #require(await Snapshot.picture(of: window))
             let scale = CGFloat(picture.pixelsHigh) / window.frame.height
             let color = Self.colors(of: picture)
-            /// The middle row of what is drawn in the mark's color between `minX` and `maxX`, under
-            /// the toolbar.
             func middle(_ minX: CGFloat, _ maxX: CGFloat) -> CGFloat? {
                 var rows: [Int] = []
                 for y in Int(60 * scale)..<picture.pixelsHigh {
@@ -121,14 +104,11 @@ extension ChatScreenTests {
             return button - mark
         }
         let start = try Self.field(in: window).minY
-        // The reply waits while the frames are drawn: on a loaded Mac they took long enough for
-        // its first words to change the mark, which then matched no color.
+        // The reply waits, as its first words change the mark.
         let wait = fake.root.appending(path: "wait")
         FileManager.default.createFile(atPath: wait.path, contents: nil)
         defer { try? FileManager.default.removeItem(at: wait) }
         state.sendDraft()
-        // The server takes the message in a turn of the app's own on the main actor, which a
-        // test's frames leave no room for; the window draws nothing of it until the frames.
         try await waitFor(state.chats.selection != nil, "the server to take the message")
         var places: [CGFloat?] = []
         for _ in 0..<10 {
@@ -143,12 +123,6 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// A new chat's first message leaves the window as it was until the server takes it. While the
-    /// server holds the message, every frame is the window before Send but for the button, Stop
-    /// since; and as the server refuses it, the list and the toolbar stay as they were and the
-    /// composer stays in the middle, saying why over its text. With the chat opened and listed at
-    /// Send, the composer went to the foot, a row came into the list and a title into the toolbar,
-    /// and a refusal took them all back.
     @Test func aFirstMessageTheServerRefusesLeavesTheWindowAsItWas() async throws {
         let fake = try FakeRuntime("splash-chat-refused", launcher: "chat_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -162,7 +136,6 @@ extension ChatScreenTests {
         pump(0.5)
         let field = try Self.field(in: window)
         let size = window.frame.size
-        // The button's square, at the end of the row of controls under the text.
         let button = CGRect(x: field.maxX - 40, y: size.height - field.minY, width: 48, height: 50)
         let sidebar = CGRect(x: 0, y: 60, width: sidebarWidth, height: size.height - 60)
         let toolbar = CGRect(x: 0, y: 0, width: size.width, height: 50)
@@ -171,14 +144,11 @@ extension ChatScreenTests {
         for step in ["hold", "refuse"] { FileManager.default.createFile(atPath: fake.root.appending(path: step).path, contents: nil) }
         state.sendDraft()
         pump(0.03)
-        // Held as it was sent: what is typed meanwhile, or composed by an input method, would be
-        // lost as the chat takes the message.
         let text = try #require(window.contentView?.firstTextView)
         text.insertText(" And more.", replacementRange: NSRange(location: NSNotFound, length: 0))
         text.setMarkedText("zai", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         #expect(text.string == FirstMessagePictures.draft && !text.hasMarkedText() && state.draft.text == FirstMessagePictures.draft)
-        // Each frame after a turn of the app's own on the main actor, where it takes in what the
-        // server says.
+        // The app takes in what the server says in a turn of its own on the main actor.
         var held: [Int] = []
         for _ in 0..<8 {
             pump(0.03)
@@ -190,8 +160,7 @@ extension ChatScreenTests {
         #expect(Self.unlike(try await picture(), before, in: button, window) > 0, "Stop, since Send")
 
         try FileManager.default.removeItem(at: fake.root.appending(path: "hold"))
-        // The frames through the refusal, and 8 from when the app has it, each with how many of
-        // its pixels have the yellow of the mark of the line that says why, at the text's start.
+        // `mark` counts the yellow pixels of the refusal line's mark.
         var refused: [(list: Int, toolbar: Int, composer: CGFloat, mark: Int?)] = []
         let deadline = ContinuousClock.now + .seconds(10)
         var since = 0
@@ -212,28 +181,16 @@ extension ChatScreenTests {
         }
         #expect(state.draft.notice == "This message is longer than the model’s context." && state.draft.text == FirstMessagePictures.draft)
         #expect(!state.chats.answering && state.canSendDraft)
-        // The message is the user's to edit again.
         text.insertText(" And more.", replacementRange: NSRange(location: NSNotFound, length: 0))
         #expect(state.draft.text == FirstMessagePictures.draft + " And more." && state.draft.notice == nil)
         #expect(refused.allSatisfy { $0.list == 0 && $0.toolbar == 0 }, "the list and the toolbar through the refusal: \(refused)")
-        // The line that says why comes over the text, which stays.
         #expect(refused.allSatisfy { $0.composer == 0 }, "the composer's text against where it was, per frame: \(refused.map(\.composer))")
-        // There from the first frame the refusal draws, whole: nothing moves that it would wait for.
         let marks = refused.compactMap(\.mark)
         #expect(marks.count == 8 && marks.allSatisfy { $0 > 20 && $0 == marks.last }, "its mark's pixels, per frame from the refusal: \(marks)")
     }
 }
 
 extension ChatScreenTests {
-    /// A new chat's composer keeps its text in its place as what is over its text comes and goes:
-    /// a picture and a PDF attached, the line that says why the server refused the message, gone
-    /// as the text changes, back, a picture attached under it, and gone with an attachment taken
-    /// off, the last ones taken off. In every frame drawn through each, the text starts where it
-    /// did; what comes grows the composer up. Split a third over and two thirds under with the
-    /// room the window leaves, the line that says why moved the text 17 points down and the mark 8
-    /// up. A click on the text reaches it, in the middle and at a conversation's foot. A draft as
-    /// tall as the composer takes, with all of that over it, still fits the least window, the
-    /// mark under the toolbar and the button over the window's foot.
     @Test func aNewChatsTextKeepsItsPlaceAsWhatIsOverItComesAndGoes() async throws {
         let fake = try FakeRuntime("splash-chat-over-text", launcher: "chat_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -283,7 +240,6 @@ extension ChatScreenTests {
             let tops = try await tops(change, until: done)
             #expect(tops.allSatisfy { $0 == start.maxY }, "\(what): the text's top per frame \(tops), before \(start.maxY)")
         }
-        // A click on the text reaches it, the composer in the middle and at a conversation's foot.
         #expect(try Self.clicksReachTheText(in: window), "in the middle")
         state.chats.selection = try #require(state.chats.conversations.first { $0.title == "Kyoto in spring" }).id
         pump(1)
@@ -291,7 +247,6 @@ extension ChatScreenTests {
         state.chats.newChat()
         pump(1)
 
-        // The least window, a draft taller than the composer takes, all of it over the text.
         window.setContentSize(CGSize(width: 800, height: 560))
         state.draft.text = Array(repeating: "Another line of the plan, to see what fits.", count: 20).joined(separator: "\n")
         state.draft.attach([try #require(NSImage(data: Showcase.picture))])
@@ -310,22 +265,16 @@ extension ChatScreenTests {
                 return g - r > 0.3 && b > 0.4
             }.map { CGFloat($0) / scale }
         }
-        // The mark's middle, over the text's middle; the button's, 14 points in from the text's end.
+        // The button's middle is 14 points in from the text's end.
         let mark = teal(at: field.midX).filter { $0 < window.frame.height - field.maxY }, button = teal(at: field.maxX - 14)
         #expect(mark.count > 5 && mark.allSatisfy { $0 >= 52 }, "the mark, under the toolbar: \(mark.first ?? -1)")
-        // Over the room the composer keeps under it at the foot: its inset and margin, 36 points.
+        // The composer keeps an inset and margin of 36 points under it at the foot.
         #expect(button.count > 5 && (button.last ?? .infinity) <= window.frame.height - 36, "the button, over the foot: \(button.last ?? -1)")
     }
 
-    /// What the composer held goes at once as its chat opens: from the first frame the window
-    /// draws once the server has taken a new chat's first message, nothing of the picture
-    /// attached, nor of the line that said why the server had refused the message before, is
-    /// left where the composer was, while the composer travels to the foot. On the travel's
-    /// animation they faded there, over the transcript, behind the composer moving away.
     @Test func whatTheComposerHeldGoesAtOnceAsItsChatOpens() async throws {
         let opening = try await Self.opening("splash-chat-held")
-        // The picture, by its blues, and the mark of the line that says why, by its yellow, however
-        // faint: nothing else there, the composer's ground, its edge or the window's, has a tint.
+        // The picture by its blues, the refusal line's mark by its yellow: nothing else there has a tint.
         func left(_ picture: NSBitmapImageRep) -> (picture: Int, mark: Int) {
             let color = Self.colors(of: picture)
             var blue = 0, yellow = 0
@@ -345,12 +294,6 @@ extension ChatScreenTests {
         #expect(opening.foot < opening.field.minY - 100, "the composer travelled to the foot")
     }
 
-    /// The line that says why the server refused a new chat's first message comes back with the
-    /// composer as the new chat opens again from another chat: in every frame that shows its
-    /// mark, the mark is over the composer's text, as far from it as once still, the composer in
-    /// the middle. Coming on the travel's animation, it faded in at its place in the middle, over
-    /// nothing, ahead of the composer coming up under it; once the composer had moved, the
-    /// composer travelled with an empty row for it.
     @Test func theReasonComesBackWithTheComposer() async throws {
         let fake = try FakeRuntime("splash-chat-reason", launcher: "chat_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -367,8 +310,7 @@ extension ChatScreenTests {
         let middle = try Self.field(in: window), size = window.frame.size
         // Down the window under the toolbar, across the line's mark, at the text's start.
         let strip = CGRect(x: middle.minX - 2, y: 60, width: 24, height: size.height - 60)
-        /// How many of the strip's pixels have the mark's yellow, however faint, as the window draws now, and how
-        /// far over the composer's text their middle row is, in points.
+        /// The strip's pixels of the mark's yellow, and how far in points their middle row is over the composer's text.
         func mark() throws -> (pixels: Int, over: CGFloat) {
             let frame = try #require(window.contentView?.superview)
             let area = frame.convert(CGRect(x: strip.minX, y: size.height - strip.maxY, width: strip.width, height: strip.height), from: nil)
@@ -388,8 +330,6 @@ extension ChatScreenTests {
         }
         let resting = try mark()
         #expect(resting.pixels > 20, "the line's mark, before")
-        /// Waits until the composer's text has stopped moving, however long a slow Mac takes to
-        /// draw its travel.
         func still() async throws -> CGFloat {
             var last = try Self.field(in: window).minY
             for _ in 0..<100 {
@@ -421,11 +361,6 @@ extension ChatScreenTests {
                 "the mark's pixels, how far over the text, \(resting.over) once still, and how far the composer is short of the middle, per frame: \(frames)")
     }
 
-    /// The chat's title fades in at its place as its chat opens: every frame the window draws
-    /// once the server has taken a new chat's first message has ink in the toolbar only where the
-    /// title, its separator and its chevron are once still, after the sidebar's divider. Fading in
-    /// on one animation with the room the toolbar gives it, it came some points from its place and
-    /// cut short, its chevron over its words, and slid to its place as it showed.
     @Test func theTitleFadesInAtItsPlaceAsItsChatOpens() async throws {
         let opening = try await Self.opening("splash-chat-title-place")
         let before = Self.colors(of: opening.before.toolbar), still = Self.colors(of: opening.still.toolbar)
@@ -439,11 +374,10 @@ extension ChatScreenTests {
                 for (dx, dy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] { place.insert((y + dy) * wide + x + dx) }
             }
         }
-        // Its separator in line with the sidebar's divider, within the point the toolbar rounds to.
+        // Within the point the toolbar rounds to.
         let scale = CGFloat(wide) / Self.toolbarPart.width, from = CGFloat(first) / scale
         let divider = sidebarWidth - Self.toolbarPart.minX
         #expect(place.count > 500 && abs(from - divider) <= 1, "the title, once still, from \(from), the divider at \(divider)")
-        /// The pixels `picture` inks that are none of the title's once still.
         func astray(_ picture: NSBitmapImageRep) -> Int {
             let color = Self.colors(of: picture)
             return (0..<high).reduce(0) { count, y in
@@ -454,18 +388,12 @@ extension ChatScreenTests {
         #expect(frames.allSatisfy { $0.astray == 0 }, "pixels inked where the title is not once still, per frame: \(frames)")
     }
 
-    /// The composer's card is as tall as what it holds as its chat opens: in every frame the window
-    /// draws once the server has taken a new chat's first message, the card is as tall as it is
-    /// once still at the foot, empty, and its row of controls, its button, only ever moves down,
-    /// from where it was. Moving and changing its height on one animation, the card drew empty and
-    /// tall, 240 points shrinking to 110 over the first 60 ms of its travel.
     @Test func theComposerIsAsTallAsWhatItHoldsAsItsChatOpens() async throws {
         let opening = try await Self.opening("splash-chat-card")
         let before = try #require(Self.card(in: opening.before.card), "the card before")
         let still = try #require(Self.card(in: opening.still.card), "the card once still")
         #expect(before.height > still.height + 100, "the card before, \(before), and once still, \(still)")
         let frames = opening.drawn.map { (ms: $0.ms, card: Self.card(in: $0.card)) }
-        // A frame with no card found is kept, to tell a card not drawn from one drawn otherwise.
         let kept = zip(opening.drawn, frames).filter { $1.card == nil }.map { drawn, _ in
             let file = FileManager.default.temporaryDirectory.appending(path: "composer-card-\(drawn.ms)ms-\(UUID().uuidString).png")
             try? drawn.card.representation(using: .png, properties: [:])?.write(to: file)
@@ -477,10 +405,7 @@ extension ChatScreenTests {
         #expect(zip(buttons, buttons.dropFirst()).allSatisfy { $1 >= $0 - 1 }, "its button per frame from before: \(buttons)")
     }
 
-    /// Where the composer's card is in `strip`, a picture of the window's column at the card's
-    /// end (`Parts.card`): its height, between the rows of its hairline over and under its button,
-    /// in the room at its end, and its button's middle, the row of the mark's color, in the
-    /// window's points from its top; nil where no card is drawn.
+    /// The card's height, between its hairlines, and its button's middle, in the window's points from its top.
     static func card(in strip: NSBitmapImageRep) -> (height: CGFloat, button: CGFloat)? {
         let scale = CGFloat(strip.pixelsWide) / cardEnd.width, color = colors(of: strip)
         let rows = 0..<strip.pixelsHigh
@@ -489,8 +414,7 @@ extension ChatScreenTests {
             return g - r > 0.3 && b > 0.4
         }
         guard let first = teal.first, let last = teal.last else { return nil }
-        // Sample the separator across the empty margin beyond the button. At 1x a single
-        // column on a rounded corner can lose the stroke to antialiasing between rows.
+        // Sampled across the empty margin: at 1x a rounded corner can lose the stroke to antialiasing.
         let margin = Int((cardEnd.width - 15) * scale)..<Int((cardEnd.width - 10) * scale)
         func ink(_ x: Int, _ y: Int) -> Double {
             guard rows.contains(y) else { return 0 }
@@ -505,39 +429,25 @@ extension ChatScreenTests {
         return (CGFloat(bottom - top) / scale, cardEnd.minY + CGFloat(first + last) / 2 / scale)
     }
 
-    /// The column at the end of the composer's card in a window of `FirstMessagePictures.size`, the
-    /// sidebar shown, from under the toolbar down, in the window's points from its top left: its
-    /// button, 30 points in from the card's end, and the room past it, 10 points in.
+    /// The column at the card's end, the sidebar shown, in the window's points from its top left.
     static let cardEnd = CGRect(x: 1000, y: 52, width: 40, height: FirstMessagePictures.size.height - 52)
 
-    /// What a window draws as the server takes a new chat's first message, where the change
-    /// shows apart from the composer's travel: over the composer's text at its start, where the
-    /// picture attached and the line that says why are, and in the toolbar from the Chat's switch
-    /// to past the title at its widest, where the chat's title comes (`toolbarPart`); and the
-    /// column at the composer's end (`cardEnd`).
+    /// The parts of the window where a chat's opening shows: over the composer's text, the toolbar and the card's end.
     struct Parts {
         let held: NSBitmapImageRep
         let toolbar: NSBitmapImageRep
         let card: NSBitmapImageRep
     }
 
-    /// The toolbar from the Chat's switch, where the toolbar first puts a title, to past the
-    /// title at its widest, 360 points from the sidebar's divider, in the window's points from its
-    /// top left.
+    /// From the Chat's switch to past the title at its widest, in the window's points from its top left.
     static let toolbarPart = CGRect(x: 150, y: 0, width: sidebarWidth - 150 + 420, height: 52)
 
-    /// A window on a new chat whose first message, a text of several lines with a picture and a
-    /// PDF, the server refused, so that the composer says why, and what it draws as the server
-    /// takes the message sent again: its parts before, each frame of them from the first the
-    /// window draws of the chat, some 0, 25, 50, 75, 100, 150, 240 and 480 ms after, with how long
-    /// after it was, and its parts once still, the reply waiting.
+    /// What a window draws as the server takes a new chat's first message, which it refused before.
     struct Opening {
         let before: Parts
-        /// Where the composer's text was before.
         let field: CGRect
         var drawn: [(ms: Int, held: NSBitmapImageRep, toolbar: NSBitmapImageRep, card: NSBitmapImageRep)] = []
         var still: Parts
-        /// How high the composer's text is once still.
         var foot: CGFloat
     }
 
@@ -557,17 +467,14 @@ extension ChatScreenTests {
         state.sendDraft()
         try await waitFor(state.chats.streaming == nil && state.draft.notice != nil, "the refusal")
         try FileManager.default.removeItem(at: refuse)
-        // The reply waits, so that the frames are of the chat opening alone.
         FileManager.default.createFile(atPath: wait.path, contents: nil)
         defer { try? FileManager.default.removeItem(at: wait) }
         pump(0.5)
         let field = try field(in: window), size = window.frame.size
-        // In the window's points from its top left: 110 points over the text, 64 from its start,
-        // short of the transcript's messages.
+        // In the window's points from its top left, short of the transcript's messages.
         let held = CGRect(x: field.minX - 2, y: size.height - field.maxY - 110, width: 64, height: 110)
         let toolbar = toolbarPart
-        /// The window's `rect` as it draws now. Each part alone, as drawing the whole window
-        /// takes some 70 ms, longer than the frames are apart.
+        /// Drawing the whole window takes longer than the frames are apart.
         func picture(_ rect: CGRect) throws -> NSBitmapImageRep {
             let frame = try #require(window.contentView?.superview)
             let area = frame.convert(CGRect(x: rect.minX, y: size.height - rect.maxY, width: rect.width, height: rect.height), from: nil)
@@ -575,26 +482,22 @@ extension ChatScreenTests {
             frame.cacheDisplay(in: area, to: bitmap)
             return bitmap
         }
-        // The field ends 16 points inside the card. Anchor the crop to the actual layout.
+        // The field ends 16 points inside the card.
         let end = cardEnd.offsetBy(dx: (field.maxX + 16 - cardEnd.maxX).rounded(), dy: 0)
         func parts() throws -> Parts { Parts(held: try picture(held), toolbar: try picture(toolbar), card: try picture(end)) }
         var opening = Opening(before: try parts(), field: field, still: try parts(), foot: field.minY)
         state.sendDraft()
-        // The server takes the message in a turn of the app's own on the main actor; the window
-        // draws nothing of it until the frames.
         try await waitFor(state.chats.selection != nil, "the server to take the message")
         let start = ContinuousClock.now
         for ms in [0, 25, 50, 75, 100, 150, 240, 480] {
             while ContinuousClock.now < start + .milliseconds(ms) { pump(0.005) }
-            // What the window's own views queue for the main actor, as the title's place.
+            // What the window's own views queue for the main actor.
             await Task.yield()
             let elapsed = (ContinuousClock.now - start).components
             let drawn = try parts()
             opening.drawn.append((Int(elapsed.seconds) * 1000 + Int(elapsed.attoseconds / 1_000_000_000_000_000), drawn.held, drawn.toolbar,
                                   drawn.card))
         }
-        // Still once two pictures 0.3 s apart are alike, however long a slow Mac takes to draw the
-        // travel and the title's fade.
         func bytes(_ picture: NSBitmapImageRep) -> Data { Data(bytes: picture.bitmapData!, count: picture.bytesPerRow * picture.pixelsHigh) }
         for _ in 0..<100 {
             pump(0.3)
@@ -609,8 +512,7 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// An app on `fake`, a `chat_server`, with a model running and chats of several days in its
-    /// list, one pinned, its window to open on a new chat.
+    /// An app on `fake`, a `chat_server`, with a model running and chats of several days, one pinned.
     static func chatting(_ fake: FakeRuntime) async throws -> AppState {
         let chats = [("Kyoto in spring", 0), ("Why is the sea salty?", 0), ("Bread recipe", 1), ("Explain KV cache paging", 3),
                      ("Release notes", 9), ("Tax questions", 40)]
@@ -620,7 +522,7 @@ extension ChatScreenTests {
                                             pinned: title == "Release notes" ? .now : nil)
             try JSONEncoder().encode(conversation).write(to: fake.chats.appending(path: "\(conversation.id.uuidString).json"))
         }
-        // Installed, as a model that runs is, so that its name opens the models' menu.
+        // Installed, so that its name opens the models' menu.
         try fake.install("example/Model")
         let state = fake.state()
         await state.launch()
@@ -630,8 +532,7 @@ extension ChatScreenTests {
         return state
     }
 
-    /// How many pixels of `picture` in `rect`, in `window`'s points from its top left, are unlike
-    /// those of `other`, those in `hole` apart.
+    /// How many pixels of `picture` differ from `other` in `rect` but `hole`, in `window`'s points from its top left.
     static func unlike(_ picture: NSBitmapImageRep, _ other: NSBitmapImageRep, in rect: CGRect, but hole: CGRect = .null,
                        _ window: NSWindow) -> Int {
         let scale = CGFloat(picture.pixelsHigh) / window.frame.height, size = picture.bitsPerPixel / 8
@@ -653,18 +554,10 @@ extension ChatScreenTests {
     }
 }
 
-/// A new chat's first message drawn to `first-message-*.png` in `SPLASH_APP_SNAPSHOTS`, light and
-/// dark, for people to review its motion, with chats in the list and a draft of several lines, a
-/// picture and a PDF attached to it: Send while the server holds the message, its refusal, another
-/// chat opened and the new chat again, Send again and Stop, Send once more, the server taking it
-/// and the reply, then a new chat with a picture attached and taken off and a draft as tall as the
-/// composer takes, each at 0, 25, 50, 75 and 100% of `settle`,
-/// at twice that, once what comes has faded in, and at five times that, 1.2 s, by when a window
-/// drawn off screen shows the button's new glyph too.
+/// Draws a new chat's first message to `first-message-*.png` in `SPLASH_APP_SNAPSHOTS`, to review its motion.
 @MainActor
 @Suite(.serialized, .enabled(if: Snapshot.directory != nil))
 struct FirstMessagePictures {
-    /// The app's window as it first opens.
     static let size = CGSize(width: 1120, height: 780)
     static let draft = """
         Plan a week in Kyoto in early April for the two of us.
@@ -696,7 +589,6 @@ struct FirstMessagePictures {
                         .write(to: directory.appending(path: "first-message-\(name)-\(percent)-\(suffix).png"))
                 }
             }
-            /// Waits for `condition`, letting the app's own work on the main actor run meanwhile.
             func until(_ condition: () -> Bool, _ what: String) async throws {
                 let deadline = ContinuousClock.now + .seconds(30)
                 while !condition() {
@@ -719,7 +611,6 @@ struct FirstMessagePictures {
             try clear("hold")
             try await until({ state.chats.streaming == nil }, "the refusal")
             await frames("2-refused")
-            // Another chat opened and the new chat again, as their rows in the list open them.
             state.chats.selection = state.chats.conversations.first { $0.title == "Kyoto in spring" }?.id
             await frames("2a-other-chat")
             state.chats.newChat()
@@ -740,8 +631,6 @@ struct FirstMessagePictures {
             try clear("wait")
             try await until({ state.chats.streaming == nil && state.chats.current?.title == "A Title" }, "the reply and its title")
             await frames("7-answered", at: [500])
-            // A new chat again, a picture attached and taken off, and a draft as tall as the
-            // composer takes with a picture and a PDF, in the window and in the least one.
             state.chats.newChat()
             await frames("8-new-chat")
             state.draft.attach([try #require(NSImage(data: Showcase.picture))])
@@ -761,10 +650,6 @@ struct FirstMessagePictures {
 }
 
 extension ChatScreenTests {
-    /// A new chat opened from a conversation takes its transcript away at once, as the composer
-    /// moves to the middle, rather than fading it out under the composer moving over it; a
-    /// conversation opened from a new chat fades it in once the composer has reached the foot,
-    /// rather than under the composer moving away.
     @Test func aNewChatTakesTheTranscriptAwayAtOnce() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-swap-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -791,7 +676,6 @@ extension ChatScreenTests {
             }
             return opacity
         }
-        // Each frame: how much of the transcript shows, and where the composer is.
         func frames() throws -> [(shown: Double, composer: CGFloat)] {
             try (0..<16).map { _ in
                 pump(0.03)
@@ -819,13 +703,6 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// The list takes each change at once, its rows never drawn over each other: a chat pinned or unpinned shows
-    /// at once in its new place, one deleted goes at once, and the rows around them take their places. Pinned, a
-    /// chat slid to its new place over the rows it passed; deleted, it faded out under the row moving into its
-    /// place; with the list scrolled, a row put aside above the screen flew from the list's foot to its top over
-    /// every row; and with the rows snapping, one that came left its new place empty for a quarter of a second
-    /// before it faded in. Every frame drawn after a change shows the list as it ends, each line of ink one title
-    /// tall.
     @Test func theListsRowsNeverDrawOverEachOther() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-list-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -848,10 +725,8 @@ extension ChatScreenTests {
         let window = await Snapshot.window(ChatScreen().environment(state), size: CGSize(width: 900, height: 600), appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.5)
-        // The list under the search field, across the rows' titles.
         let list = CGRect(x: 18, y: 140, width: 240, height: 440)
-        /// The tallest line of ink in the list in `picture`, in points: dark gray pixels, titles
-        /// and the groups' names, which the open row's highlight is lighter than.
+        /// The tallest line of dark ink in the list, in points; the open row's highlight is lighter.
         func tallest(_ picture: NSBitmapImageRep) -> CGFloat {
             let scale = CGFloat(picture.pixelsHigh) / window.frame.height, color = Self.colors(of: picture)
             var run = 0, longest = 0
@@ -885,7 +760,6 @@ extension ChatScreenTests {
         try await check("pinning a chat of yesterday") { state.chats.pin(try id("Bread recipe"), true) }
         try await check("unpinning it") { state.chats.pin(try id("Bread recipe"), false) }
         try await check("deleting a chat") { state.chats.delete([try id("Birthday ideas")]) }
-        // Scrolled so that the pinned and today's chats are above the screen.
         func scrollViews(in view: NSView) -> [NSScrollView] {
             view.subviews.flatMap { ($0 as? NSScrollView).map { [$0] + scrollViews(in: $0) } ?? scrollViews(in: $0) }
         }
@@ -898,9 +772,6 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// The open chat's title shows in the toolbar, after the sidebar's divider, as the Chat shows in a window
-    /// open on the Server, as it does in a window opened on the Chat: it showed faint, 36 points to the left,
-    /// over the sidebar.
     @Test func theTitleShowsAsTheChatShowsInAnOpenWindow() async throws {
         let fake = try FakeRuntime("splash-chat-title", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -911,11 +782,9 @@ extension ChatScreenTests {
         let state = try await ServerScreenTests.launchedWithModels(fake)
         defer { state.quit() }
         state.chats.selection = conversation.id
-        /// The title's ink in the toolbar past the Chat's switch, its dark pixels, and where the first of them
-        /// is, in points from the window's leading edge, once the window has laid out what changed, as one on
-        /// the screen does as it draws.
+        /// The title's dark pixels in the toolbar past the Chat's switch, and where they start, in points.
         func title(in window: NSWindow) async throws -> (ink: Int, start: CGFloat) {
-            // Waiting, so that the main actor runs what the probe queues for it, as an app's does between events.
+            // Waiting lets the main actor run what the probe queues for it.
             for _ in 0..<10 {
                 try await Task.sleep(for: .milliseconds(100))
                 window.layoutIfNeeded()
@@ -952,9 +821,6 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// At the window's least width, a long chat title truncates to the room the toolbar has before its buttons at
-    /// the end at their widest, the Server's naming a model of a long name, sidebar shown or hidden: the title took
-    /// up to 360 points past the sidebar and pushed the Server's button into the toolbar's overflow menu.
     @Test func aLongTitleLeavesTheToolbarsButtons() async throws {
         let fake = try FakeRuntime("splash-chat-long-title", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -974,8 +840,7 @@ extension ChatScreenTests {
         state.section = .chat
         let window = await Snapshot.window(MainView().environment(state), size: CGSize(width: 800, height: 600), appearance: .aqua)
         defer { window.orderOut(nil) }
-        /// The toolbar's items with a view, each in the toolbar and inside the window, or not, once the window has laid
-        /// out what changed, waiting so that the main actor runs what the title's probe queues for it.
+        /// Whether each toolbar item with a view is in the toolbar and inside the window.
         func shown() async throws -> [Bool] {
             for _ in 0..<10 {
                 try await Task.sleep(for: .milliseconds(100))
@@ -998,22 +863,19 @@ extension ChatScreenTests {
 }
 
 extension ChatScreenTests {
-    /// The text view of the composer in `window`, where it lies in the window.
+    /// The composer's text view, in `window`'s coordinates.
     static func field(in window: NSWindow) throws -> CGRect {
         let text = try #require(window.contentView?.firstTextView?.enclosingScrollView)
         return text.convert(text.bounds, to: nil)
     }
 
-    /// Whether a click in the middle of the composer's text in `window` goes to its text view.
     static func clicksReachTheText(in window: NSWindow) throws -> Bool {
         let content = try #require(window.contentView), field = try field(in: window)
         let point = try #require(content.superview).convert(NSPoint(x: field.midX, y: field.midY), from: nil)
         return content.hitTest(point) === content.firstTextView
     }
 
-    /// The frames `window` draws through `change`: the one before it, `count` drawn some 30 ms
-    /// apart after it, and the one once it has stopped changing, which a slow Mac, as a virtual
-    /// one is, reaches long after the animations' length.
+    /// The frame before `change`, `count` drawn some 30 ms apart after it, and the one once still.
     static func frames(of window: NSWindow, count: Int = 8, _ change: () -> Void) async throws
         -> (before: NSBitmapImageRep, drawn: [NSBitmapImageRep], after: NSBitmapImageRep) {
         func picture() async throws -> NSBitmapImageRep { try #require(await Snapshot.picture(of: window)) }
@@ -1035,10 +897,7 @@ extension ChatScreenTests {
         return (before, drawn, after)
     }
 
-    /// How faint the gray ink of `picture` in `rect`, in `window`'s points from its top left, is
-    /// against the ink at full strength: the ratio of the pixels of text fading, or at a glyph's
-    /// edge, to those of text drawn whole, on a light ground. Text cross-fading or fading out
-    /// raises it well past what the same text drawn whole has.
+    /// How faint the gray ink in `rect` is: the ratio of faint pixels to those at full strength, on a light ground.
     static func fading(_ picture: NSBitmapImageRep, _ rect: CGRect, _ window: NSWindow) -> Double {
         let scale = CGFloat(picture.pixelsHigh) / window.frame.height
         let color = colors(of: picture)
@@ -1054,8 +913,7 @@ extension ChatScreenTests {
         return Double(faint) / Double(max(full, 1))
     }
 
-    /// The color of each pixel of `picture`, by column and row from its top left, from 0 to 1 a
-    /// component: read from its bytes, as the tests read thousands of pixels a frame.
+    /// The color of each pixel of `picture`, by column and row from its top left, from 0 to 1 a component.
     static func colors(of picture: NSBitmapImageRep) -> (Int, Int) -> (Double, Double, Double) {
         let data = picture.bitmapData!, row = picture.bytesPerRow, size = picture.bitsPerPixel / 8
         let first = picture.bitmapFormat.contains(.alphaFirst) ? 1 : 0

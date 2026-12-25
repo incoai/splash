@@ -1,12 +1,11 @@
 #pragma once
 
-// What a prefill command may hold (CommandLimits) and what a command or pass does in the model's units
-// (CommandWork: expected from PrefillWorkSource::prefillWork, realized in CommandSample). Data only: the
-// formulas behind the counts are the model's own (model/WorkFormulas.hpp), and no value is a time the model
-// guesses.
+// What a prefill command may hold and what a command or a pass of it does, in the model's units. No value is a time the
+// model guesses.
 
 #include "metal/abi/ExecutionGeometry.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -17,78 +16,79 @@ struct LayerRange final {
   uint32_t first = 0, end = 0;
   bool operator==(const LayerRange &) const = default;
 };
-// The layers a pass from layer `first` runs with `passesLeft` passes left, itself included: an even share of the
-// layers left, as Runtime::Impl::passLayers splits them.
+// The layers a pass from layer `first` runs with `passesLeft` passes left, itself included: an even share.
 [[nodiscard]] constexpr LayerRange passLayers(uint32_t first, uint32_t passesLeft, uint32_t layers) noexcept {
   return {first, first + (layers - first) / passesLeft};
 }
+// The first rows of a lone prompt's command, which in its first pass run the layers before `end` alone while the SSD
+// reads the streamed table's rows of the others.
+struct PrefillLead final {
+  uint32_t rows = 0;  // none without a lead
+  uint32_t end = 0;
+  // A lead and the rows behind it in its chunk each hold more, so that they take the kernels of a chunk.
+  static constexpr uint32_t kFewRows = 64;
+  explicit operator bool() const noexcept { return rows != 0; }
+  bool operator==(const PrefillLead &) const = default;
+};
 
-// The capabilities of one prefill command that differ between models, fixed when the model is built.
-// The constant ones stay in ExecutionLimits (maximumBatchWidth, prefillTokenBudget).
+// The capabilities of one prefill command that differ between models; the scheduler takes them anew between commands.
 struct CommandLimits final {
-  uint32_t commandRows = 0;      // rows of one command, all lanes: prefillTokenBudget * RuntimeGeometry::prefillChunks
-  uint32_t layers = 1;           // the target's layers, over which passes run (BatchPlan::layer, passLayers)
-  uint32_t maximumPasses = 1;    // the most passes of one command: a layer each, so `layers`; 1 with the Neural
-                                 // Engine FFN split, which takes a chunk's layers whole (QwenTarget::requirePrefill)
-  uint32_t minimumUnitRows = 1;  // the fewest rows of a command its faster path takes: with the Neural Engine FFN
-                                 // split the least rows of a chunk it takes (ops::AneFfn::minimumRows), as fewer
-                                 // run the FFN on the GPU alone at another cost a row; else 1. Planning prices
-                                 // commands below it and from it by lines of their own (Scheduler::lineOf), and
-                                 // cuts a contended prompt by it (Scheduler::cutRows)
-  uint32_t lanesPastChunk = 1;   // lanes whose rows may run past a chunk as the lanes fill the chunks in order: 1
-                                 // with GDN state, whose prefill group has one scratch cell for the state between a
-                                 // lane's parts (ExecutionLimits::prefillTokenBudget), else every lane
-  uint32_t lanes = SPLASH_DEFAULT_LANES;  // the most requests the runtime runs at once, the lanes its start chose
-                                 // and its arenas hold (QwenTargetGeometry::lanes)
-  uint32_t indexPageLanes = 0;   // lanes of one prefill command whose history may hold Index pages while it runs:
-                                 // 1 with the readers (KvHistoryStream), 0 for K/V that does not spill
-  bool streamsWeights = false;   // the target's weights stream from the SSD (ExpertStore): its commands run in
-                                 // layer passes, as a pass reads only its layers' weights
-  // CommandWork::layerAttentionPairs one attention layer of a command, or of one pass of it, may compute:
-  // denseAttentionPairs(nativeContextTokens - prefillTokenBudget, prefillTokenBudget), the pairs of a full chunk
-  // at the end of the native window, the bound Bootstrap sets in EngineConfig::maximumPrefillAttentionPairs. A layer
-  // whose reach is bounded saturates below it. Passes do not lower a layer's pairs, as a pass does not split a layer
-  // and the GPU's wait limit binds each layer; fewer rows do. A planning bound; the runtime does not refuse it.
+  uint32_t commandRows = 0;      // of one command, all lanes together
+  uint32_t layers = 1;           // the target's, and the most passes
+  uint32_t tableLayer = 0;       // the layer that reads a streamed table's rows, where a prompt may lead; else 0
+  // The fewest rows the command's faster path takes; commands below it are priced apart.
+  uint32_t minimumUnitRows = 1;
+  uint32_t lanes = SPLASH_DEFAULT_LANES;  // the most requests the runtime runs at once
+  // Lanes whose history may hold pages of only an index while the command runs; 0 for K/V that does not spill.
+  uint32_t indexPageLanes = 0;
+  bool streamsWeights = false;   // commands then run in layer passes, each reading only its layers' weights
+  uint32_t expertLoads = 0;      // the most a pass may hold (ExpertStore::commandLoads), 0 where none load
+  // The most query-key pairs of one attention layer, which the GPU's wait limit binds and only fewer rows lower.
+  // Planning keeps to it; the runtime does not refuse more.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
   bool operator==(const CommandLimits &) const = default;
 };
 
+// The most layers before the end of a lead in a command of `rows` rows: the first pass's, never the last, whose output
+// rows its chunks share. The lead, the rest of its chunk and each further chunk load a led layer's experts in turn.
+[[nodiscard]] constexpr uint32_t leadLayers(uint32_t passes, const CommandLimits &limits, uint32_t rows) noexcept {
+  const uint32_t pass = passLayers(0, passes, limits.layers).end, most = passes > 1 ? pass : pass - 1;
+  if (!limits.expertLoads) return most;
+  const uint32_t chunks = (rows + SPLASH_PREFILL_TOKEN_BUDGET - 1) / SPLASH_PREFILL_TOKEN_BUDGET;
+  return std::min(most, limits.expertLoads > pass ? (limits.expertLoads - pass) / chunks : 0);
+}
+
 // One lane of a prefill command as the engine would run it.
 struct PrefillLane final {
-  uint32_t position = 0;    // rows already in its KV (BatchItem::promptOffset)
-  uint32_t rows = 0;        // rows this command adds
-  uint32_t indexPages = 0;  // pages before the command's end holding only their index when it runs
+  uint32_t position = 0;  // rows already in its K/V
+  uint32_t rows = 0;      // rows this command adds
   bool operator==(const PrefillLane &) const = default;
 };
 
-// What a command or one pass of it does, as planning and the decode gap's attribution read it.
+// What a command or one pass of it does.
 struct CommandWork final {
-  uint64_t attentionPairs = 0;      // query-key pairs over the attention layers run, each within its reach
-  uint64_t layerAttentionPairs = 0; // the lanes' query-key pairs in the heaviest attention layer of the target, each
-                                    // layer at its reach, over all its layers whatever the pass (a pass does not
-                                    // split a layer); compared with CommandLimits::attentionPairs
-  uint64_t weightReadBytes = 0;     // weights read from the SSD on demand (streamed experts)
-  uint64_t spilledKvReadBytes = 0;  // spilled K/V read from the SSD: a streaming lane's history, a decode's hot-block
-                                    // misses
+  uint64_t attentionPairs = 0;      // query-key pairs over the attention layers run
+  // The pairs of the target's heaviest attention layer, whatever the pass.
+  uint64_t layerAttentionPairs = 0;
+  uint64_t weightReadBytes = 0;     // weights read from the SSD on demand
+  uint64_t spilledKvReadBytes = 0;  // spilled K/V read from the SSD
   bool operator==(const CommandWork &) const = default;
 };
 
-// One completed command or pass (ModelBatchTicket::sample, valid once wait() returned).
+// One completed command or pass.
 struct CommandSample final {
-  CommandWork work;                       // realized: bytes as the store's and the readers' counters moved
+  CommandWork work;                       // realized, not expected
   double wallMilliseconds = 0.0;
-  double imageEncodeMilliseconds = 0.0;   // the encode command ahead of a prefill (Runtime::prefillAsync)
-  bool representative = true;             // false when the completion added work (the Neural Engine FFN's rerun)
+  double imageEncodeMilliseconds = 0.0;   // the encode command ahead of a prefill
+  bool representative = true;             // false when the completion added work of its own
 };
 
-// What planning asks a model. Engine thread, no command in flight; no allocation beyond the result.
+// What planning asks a model, on the engine thread with no command in flight.
 class PrefillWorkSource {
 public:
   virtual ~PrefillWorkSource() = default;
-  // Expected work of a pass from layer `first` with `passesLeft` passes left (passLayers) of a prefill command
-  // whose lanes fill its chunks in order, with the residency now; (0, 1) is the whole command.
-  [[nodiscard]] virtual CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t first,
-                                                uint32_t passesLeft) const = 0;
+  // Expected work of a whole command. The lanes fill its chunks in order.
+  [[nodiscard]] virtual CommandWork prefillWork(std::span<const PrefillLane> lanes) const = 0;
 };
 
 } // namespace splash::model
