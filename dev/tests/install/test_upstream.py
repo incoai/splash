@@ -2784,7 +2784,7 @@ class UpstreamTest(unittest.TestCase):
         with self.assertRaisesRegex(
             models.ModelError,
             f"draft configuration is incompatible with {MOE.name}: draft config "
-            "target_layer_ids 0 must be a number",
+            "target_layer_ids 0 must be a number$",
         ):
             self.prepare(selection(self.root))
         self.assertEqual(
@@ -2897,13 +2897,14 @@ class UpstreamTest(unittest.TestCase):
         )
         self.assertEqual(list(moved.iterdir()), [])
 
-    def test_an_incompatible_draft_is_an_error_not_a_crash(self):
+    def test_an_incompatible_draft_is_refused_with_the_right_one_named(self):
         fake_hub(self, self.cache)
         local = draft_dir(self.root / "draft", DENSE, hidden_size=2048)
         with self.assertRaisesRegex(
             models.ModelError,
             "draft configuration is incompatible with Qwen3.8-27B: draft config "
-            "hidden_size mismatch: checkpoint 2048, runtime 5120",
+            "hidden_size mismatch: checkpoint 2048, runtime 5120; with no draft "
+            f"chosen, Splash uses {DENSE.draft_repo}$",
         ):
             self.prepare(selection(self.root, draft_model=str(local)))
 
