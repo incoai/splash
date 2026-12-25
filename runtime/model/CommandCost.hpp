@@ -50,6 +50,8 @@ struct CommandLimits final {
   // whose reach is bounded saturates below it. Passes do not lower a layer's pairs, as a pass does not split a layer
   // and the GPU's wait limit binds each layer; fewer rows do. A planning bound; the runtime does not refuse it.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // A resident model can process a larger ungrouped chunk within its command's existing allocation.
+  uint32_t residentRows = SPLASH_PREFILL_TOKEN_BUDGET;
   bool operator==(const CommandLimits &) const = default;
 };
 

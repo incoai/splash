@@ -625,7 +625,8 @@ CommandLimits ResidentDecoder::commandLimits() const noexcept {
   return {.commandRows = commandRows_,
           .lanesPastChunk = lanes_,
           .lanes = lanes_,
-          .streamsWeights = model_.streamsExperts()};
+          .streamsWeights = model_.streamsExperts(),
+          .residentRows = commandRows_};
 }
 
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
