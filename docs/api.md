@@ -1176,11 +1176,14 @@ to `self` and the opening of its answer,
 row it takes `model`, `timeout`,
 `priority` and `cache_salt` as the generation APIs do ([request
 fields](#request-fields)); other generation controls return errors rather than
-silently changing the scoring protocol. To compare scores, send one judgment at a
-time to an idle server, each with a fresh `cache_salt`: prompts that share a batch
-move each other's logits slightly for the same prompt hash. A row's text is text to the model, as a
+silently changing the scoring protocol. A row's text is text to the model, as a
 message's is: evidence that spells `<|im_end|>` ends no turn. SemIf-derived code
 retains its MIT notice in `server/dialects/scoring.py`.
+
+To compare scores, send one judgment at a time to an idle server, each with a
+fresh `cache_salt`. On Qwen4, changing another prompt in the same batch can
+change `option_logits` even when the batch size, `prompt_sha256` and
+`answer_token_ids` stay the same.
 
 `POST /v1/systemone` requires the served `model`, a string/object/array `state`,
 and a nonempty `questions` map, and takes `timeout`, `priority` and `cache_salt`
