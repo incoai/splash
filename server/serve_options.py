@@ -214,6 +214,24 @@ def _duration_seconds(value):
     return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
+MIN_CACHE_IDLE_SECONDS = 60
+MAX_CACHE_IDLE_SECONDS = 604800
+
+
+def parse_cache_idle(value):
+    """The persistent cache's idle horizon, in whole seconds."""
+    seconds = _duration_seconds(value)
+    if (
+        seconds is None
+        or not seconds.is_integer()
+        or not MIN_CACHE_IDLE_SECONDS <= seconds <= MAX_CACHE_IDLE_SECONDS
+    ):
+        raise argparse.ArgumentTypeError(
+            "must resolve to whole seconds from 60 to 604800, e.g. 15m or 6h"
+        )
+    return int(seconds)
+
+
 def parse_request_timeout(value):
     if (seconds := _duration_seconds(value)) is None:
         raise argparse.ArgumentTypeError(
@@ -760,6 +778,19 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
+        "--cache-idle",
+        "cache",
+        dict(
+            type=parse_cache_idle,
+            default=None,
+            metavar="DURATION",
+            help="when a full persistent cache may replace a disk-only restore "
+            "point last used this long ago: 60 to 604800 whole seconds, or "
+            "with s, m or h (default: 6h); needs --persistent-cache",
+        ),
+        engine=EngineArgument("--cache-idle-seconds"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(
@@ -1162,6 +1193,8 @@ def check_serve_arguments(parser, args):
                 parser.error(
                     f"{option.flag} needs the SSD cache --max-cache-disk 0 turns off"
                 )
+    if args.cache_idle is not None and not args.persistent_cache:
+        parser.error("--cache-idle needs --persistent-cache")
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
     if args.recalibrate_ane and args.disable_ane:

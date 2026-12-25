@@ -241,6 +241,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | How far apart, in tokens, the SSD cache writes the points of a conversation's earlier turns once it goes on, from `4K`. A turn regenerated or edited there recomputes from the nearest one: a smaller spacing recomputes less and writes more to the SSD. Needs the SSD cache. |
+| `--cache-idle` | `6h` | Minimum time since last use before a full persistent cache may replace a disk-only, unprotected latest restore point with a newer point: whole seconds from 60 to 604800, or s/m/h (e.g. `1h`). Requires `--persistent-cache`. It changes neither idle model release nor the age of data merely kept on SSD. |
 | `--persistent-cache` | Off | Keep the SSD cache across restarts. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
@@ -1343,7 +1344,8 @@ budget when one is set, and that `--max-cache-disk 0` turns the cache off.
 given with `--persistent-cache`, for `splash-replies`), what the volume leaves
 of it now (`limit_bytes`), what its copies count of it (`used_bytes`, of which
 the KV pages' `kv_bytes` over `kv_blocks` pages), what the files keep on the
-volume by the same count (`file_bytes`), `volume_available_bytes`, what holds
+volume by the same count (`file_bytes`), `volume_available_bytes`, the persistent write-ahead idle horizon in seconds
+(`cache_idle_seconds`, 0 without an active persistent cache), what holds
 writes back (`writes_gated`: `no`, `budget`, or `closed` once a file stopped
 taking writes), `write_budget_bytes`, the bytes the cache's next writes may take
 now (while `writes_gated` is `budget`, negative by what the budget lacks of the
@@ -1452,8 +1454,8 @@ which is due at once, a crash loses that conversation. The newest point short of
 a stride waits for a clean stop (up to 6 s), so a crash after a pause loses up
 to 2,048 tokens. At a full quota ([what it gives up first](#ssd-cache)) a
 point's copies take room only from copies no state needs, from history, and then
-from the conversation unused longest that memory has let go, once that is six
-hours. A quota that holds no such conversation refuses a newer point
+from the conversation unused longest that memory has let go, once that is the configured idle horizon
+(`--cache-idle`, six hours by default). A quota that holds no such conversation refuses a newer point
 (`write_behind.refused`) rather than take that of another conversation memory
 holds, which the other's next point would write again whole, and so on in turn
 (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes). A point's chain is
@@ -1470,13 +1472,13 @@ What a crash takes back depends on which of three states the cache is in:
   is on the SSD, and the crash bound above holds.
 - Once the quota is full, a new point takes the room of the conversation unused
   longest that memory has let go, and the crash bound still holds for the
-  conversations memory has. Where none is unused for six hours, as in a quota
+  conversations memory has. Where none is unused for the idle horizon, as in a quota
   that fills sooner, or while memory holds every conversation that fills it, new
   points are refused: each conversation keeps the last point it had copied, or
   none, and a crash loses everything past it, more than a stride, up to the
   whole conversation. The log says so when a copy ahead first finds no room, and
   again each time one does after another found room. What a restart takes back
-  counts as unused for six hours until a request uses it, as nothing records
+  counts as already idle until a request uses it, as nothing records
   when it last was, and goes in the order it was last used, or after a crash in
   the order its points were written.
 - Once memory has let go more than the quota holds, the SSD holds what memory

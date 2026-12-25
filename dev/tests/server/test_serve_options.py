@@ -261,6 +261,23 @@ OPTIONS = {
             ["--cache-history-spacing=auto"],
         ],
     ),
+    "--cache-idle": (
+        [
+            (["--persistent-cache", "--cache-idle=60"], 60),
+            (["--persistent-cache", "--cache-idle=15m"], 900),
+            (["--persistent-cache", "--cache-idle=6h"], 21600),
+            (["--persistent-cache", "--cache-idle=168h"], 604800),
+            (["--persistent-cache", "--cache-idle=1h"], 3600),
+        ],
+        [
+            ["--cache-idle=1h"],
+            ["--persistent-cache", "--cache-idle=6h", "--max-cache-disk=0"],
+            *(
+                ["--persistent-cache", f"--cache-idle={value}"]
+                for value in ("0", "59s", "169h", "60.5", "-1", "nan", "inf", "off", "auto", "bad", "")
+            ),
+        ],
+    ),
     "--persistent-cache": (
         [
             (["--persistent-cache"], True),
@@ -470,6 +487,24 @@ class ServeOptionsTests(unittest.TestCase):
             r'flag: "--decode-gap", title: "[^"]*",\s*help: "([^"]*)"', app
         ).group(1)
         self.assertEqual(re.findall(r"(\d+) tokens", text), [floor])
+
+    def test_cache_idle_bounds_match_native_and_default_is_not_forwarded(self):
+        source = (ROOT / "runtime/engine/CacheRecency.hpp").read_text()
+        engine = {
+            name: int(value)
+            for name, value in re.findall(
+                r"(k(?:Default|Minimum|Maximum)IdleSeconds) = (\d+);", source
+            )
+        }
+        self.assertEqual(engine["kDefaultIdleSeconds"], 21600)
+        self.assertEqual(engine["kMinimumIdleSeconds"], serve_options.MIN_CACHE_IDLE_SECONDS)
+        self.assertEqual(engine["kMaximumIdleSeconds"], serve_options.MAX_CACHE_IDLE_SECONDS)
+        args = launcher.parse_args([*LAUNCHER_ARGS, "--persistent-cache"])
+        self.assertIsNone(args.cache_idle)
+        self.assertNotIn("--cache-idle-seconds", serve_options.engine_argv(args))
+        args = launcher.parse_args([*LAUNCHER_ARGS, "--persistent-cache", "--cache-idle=1h"])
+        self.assertIn("--cache-idle=3600", serve_options.serve_argv(args))
+        self.assertEqual(serve_options.engine_argv(args)[2:4], ["--cache-idle-seconds", "3600"])
 
     def test_queue_size_follows_the_lanes(self):
         # Auto admits twice the lanes, at least 32; a size set stays, and one

@@ -118,6 +118,11 @@ void testServerCommandLines(const char *path) {
       {"disk_writes", [](NativeArguments &read) { read.resources.cacheDiskWritesPerDay = 200 * kGiB; }},
       {"history_spacing", [](NativeArguments &read) { read.resources.cacheHistorySpacingTokens = 16384; }},
       {"persistent_auto", [](NativeArguments &read) { read.resources.persistentCache = true; }},
+      {"cache_idle", [](NativeArguments &read) {
+         read.resources.persistentCache = true;
+         read.resources.cacheIdleSeconds = 3600;
+       }},
+      {"cache_idle_default", [](NativeArguments &read) { read.resources.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
          read.resources.cacheDisk = {.bytes = 5 * kGiB};
@@ -226,13 +231,13 @@ void testServerCommandLines(const char *path) {
     const engine::RuntimeResourcesConfig &a = read.resources, &b = meant.resources;
     return read.maxContext == meant.maxContext && read.gpuSharePercent == meant.gpuSharePercent &&
            read.scheduling.decodeShare == meant.scheduling.decodeShare &&
-           read.scheduling.decodeGapMilliseconds == meant.scheduling.decodeGapMilliseconds &&
-           read.preventIdleSleep == meant.preventIdleSleep &&
+           read.scheduling.decodeGapMilliseconds == meant.scheduling.decodeGapMilliseconds &&           read.preventIdleSleep == meant.preventIdleSleep &&
            a.modelRoot == b.modelRoot && a.model.ropeScaling == b.model.ropeScaling &&
            a.relaunchContext == b.relaunchContext && a.maximumMemoryBytes == b.maximumMemoryBytes &&
            a.cacheDisk.automatic == b.cacheDisk.automatic && a.cacheDisk.bytes == b.cacheDisk.bytes &&
            a.cacheDiskWritesPerDay == b.cacheDiskWritesPerDay &&
            a.cacheHistorySpacingTokens == b.cacheHistorySpacingTokens &&
+           a.cacheIdleSeconds == b.cacheIdleSeconds &&
            a.persistentCache == b.persistentCache && a.cacheRoot == b.cacheRoot &&
            a.kvFormat == b.kvFormat && a.stateFormat == b.stateFormat &&
            a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
@@ -418,6 +423,17 @@ void testRefusals() {
           "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).resources.cacheHistorySpacingTokens == 4096,
           "--cache-history-spacing did not take its floor");
+  for (const char *seconds : {"0", "59", "604801", "60.5", "-1", "nan", "inf", "1h", ""})
+    refuses({"auto", "auto", "--persistent-cache", "on", "--cache-idle-seconds", seconds},
+            "--cache-idle-seconds requires whole seconds in [60, 604800]");
+  refuses({"auto", "auto", "--cache-idle-seconds", "21600"},
+          "--cache-idle-seconds requires --persistent-cache on");
+  refuses({"auto", "auto", "0", "--persistent-cache", "on", "--cache-idle-seconds", "3600"},
+          "--persistent-cache requires an SSD cache");
+  for (const auto seconds : {60U, 900U, 3600U, 21600U, 604800U})
+    require(parse(model, {"auto", "auto", "--cache-idle-seconds", std::to_string(seconds),
+                          "--persistent-cache", "on"}).resources.cacheIdleSeconds == seconds,
+            "--cache-idle-seconds did not take its validated value");
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
   for (const char *memory : {"0", "32G", "-1"})

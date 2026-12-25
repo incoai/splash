@@ -156,6 +156,7 @@ struct ServeSettingsTests {
         #expect(LaunchOption.all.filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
             ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--cache-history-spacing", ssd],
             ["--persistent-cache", ssd],
+            ["--cache-idle", "Turn on “Keep after stopping”. \(ssd)"],
             ["--cache-dir", "Turn on “Keep after stopping”. \(ssd)"],
             ["--recalibrate-ane", "Turn on “Neural Engine for long prompts”."],
             ["--announce-served-name", "Add a model alias first."],
@@ -311,6 +312,31 @@ struct ServeSettingsTests {
         let source = try String(contentsOf: protocolSource, encoding: .utf8)
         let least = try #require(source.firstMatch(of: /(?m)^LEAST_GPU_SHARE_PERCENT = (\d+)$/))
         #expect(Int(least.1) == GpuShare.least)
+    }
+
+    @Test func theAppTakesTheCacheIdleHorizonSplashServeTakes() throws {
+        let source = URL(filePath: #filePath).deletingLastPathComponent()
+        let options = try String(contentsOf: source.appending(path: "../../../server/serve_options.py"), encoding: .utf8)
+        let minimum = try #require(options.firstMatch(of: /(?m)^MIN_CACHE_IDLE_SECONDS = (\d+)$/))
+        let maximum = try #require(options.firstMatch(of: /(?m)^MAX_CACHE_IDLE_SECONDS = (\d+)$/))
+        #expect(Int(minimum.1) == CacheIdleHorizon.floor)
+        #expect(Int(maximum.1) == CacheIdleHorizon.ceiling)
+        #expect(CacheIdleHorizon.standard == 21_600)
+        let option = try #require(LaunchOption.all.first { $0.flag == "--cache-idle" })
+        #expect(option.choices(for: .unknown).first?.title == "6 Hours")
+        #expect(["60", "900", "21600", "604800"].allSatisfy(option.accepts))
+        #expect(CacheIdleHorizon.parse("1h") == "3600")
+        #expect(CacheIdleHorizon.parse("1.5h") == "5400")
+        #expect(CacheIdleHorizon.parse("168h") == "604800")
+        #expect(["0", "59s", "169h", "60.5", "-1", "nan", "inf", "off", "auto", ""].allSatisfy {
+            CacheIdleHorizon.parse($0) == nil
+        })
+        var settings = ServeSettings(values: ["--cache-idle": "3600"])
+        #expect(!settings.serveArguments(model: "a/b").contains("--cache-idle"))
+        settings["--persistent-cache"] = "true"
+        #expect(settings.serveArguments(model: "a/b").suffix(2) == ["--cache-idle", "3600"])
+        settings["--max-cache-disk"] = "0"
+        #expect(!settings.serveArguments(model: "a/b").contains("--cache-idle"))
     }
 
     /// The app takes the decode gaps `splash serve` takes: whole milliseconds up to the server's

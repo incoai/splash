@@ -37,10 +37,11 @@ uint32_t completedExtents(uint32_t free, uint32_t pages, uint32_t extentPages, b
 } // namespace
 
 Cache::Cache(KvPool &pool, KvTier *kvTier, std::shared_ptr<model::DiskBudget> diskBudget,
-             std::optional<CacheSpillPolicy> spill, std::optional<CacheWindowPolicy> window)
+             std::optional<CacheSpillPolicy> spill, std::optional<CacheWindowPolicy> window,
+             uint32_t cacheIdleSeconds)
     : pool_(pool), tier_(kvTier), parts_(kvTier ? kvTier->components() : 0), spill_(spill),
       persistent_(kvTier && kvTier->persistent()),
-      window_(window), diskBudget_(std::move(diskBudget)),
+      cacheIdleSeconds_(RecencyTimeline::checkedIdleSeconds(cacheIdleSeconds)), window_(window), diskBudget_(std::move(diskBudget)),
       kv_(pool, recency_, spill.has_value(), persistent_, window ? window->windowPages : 0,
           window ? window->unitPages : 0),
       states_(kv_, recency_, [this](uint64_t block, bool inUse, bool ahead, uint64_t pointsBefore) {
@@ -3731,7 +3732,7 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   // Warn once each time the quota turns out full for copies written ahead.
   if (!next && ahead && !std::exchange(quotaFullAhead_, true))
     logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for ",
-            RecencyTimeline::kIdleMilliseconds / 3'600'000.0,
+            cacheIdleSeconds_ / 3600.0,
             " hours; new restore points of the conversations in memory are not written until it has room, and a crash "
             "loses what lies past each one's last point on the SSD (a larger --max-cache-disk gives room).");
   if (!next)
@@ -4473,6 +4474,7 @@ bool Cache::pointFits(const PersistCursor &point) const {
 
 CacheSnapshot Cache::snapshot() const {
   KvTierSnapshot tier = kvTier_;
+  tier.cacheIdleSeconds = persistent_ ? cacheIdleSeconds_ : 0;
   tier.pendingPages = pendingPages(kv::PageForm::Full);
   tier.diskBlocks = kv_.diskBlocks();
   if (diskBudget_) {

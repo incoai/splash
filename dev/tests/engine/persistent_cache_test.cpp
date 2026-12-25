@@ -138,9 +138,10 @@ struct Process final {
   // Room for a conversation a few strides of write-behind deep
   // (WriteBehind::kMinimumTokens), in memory and on the tier.
   Process(bool persistent, uint32_t pages, std::shared_ptr<model::DiskBudget> budget = nullptr,
-          std::optional<CacheWindowPolicy> window = std::nullopt)
+          std::optional<CacheWindowPolicy> window = std::nullopt,
+          uint32_t cacheIdleSeconds = RecencyTimeline::kDefaultIdleSeconds)
       : storage(pages, 100, 1, 10), tier(persistent, window ? 100 * window->unitPages : 0),
-        windowed(window.has_value()), cache(pool, &tier, std::move(budget), std::nullopt, window) {
+        windowed(window.has_value()), cache(pool, &tier, std::move(budget), std::nullopt, window, cacheIdleSeconds) {
     storage.budgetPages = pages;
     tier.capacity = pages;
     tier.transferLimit = 64;
@@ -1875,9 +1876,13 @@ void tick(Process &process, WriteBehind &writes, double from, double to) {
     land(process, writes, now);
 }
 
-// Idle for six hours and out of memory. What a restart takes back is idle from the start.
-void testAnIdleConversationGivesItsRoom(bool resident) {
-  Process process(true, 8 * kStridePages);
+// A full quota turns over: a new point takes the room of the conversation used longest ago that
+// memory has let go, once no request has used it for six hours, and of nothing used since; one
+// memory still holds keeps its room: three conversations a stride deep, the quota two of them. What
+// a restart takes back is idle from the start.
+void testAnIdleConversationGivesItsRoom(bool resident, uint32_t idleSeconds = RecencyTimeline::kDefaultIdleSeconds) {
+  const double unit = 1000.0 * idleSeconds / 6;
+  Process process(true, 8 * kStridePages, nullptr, std::nullopt, idleSeconds);
   process.tier.capacity = 2 * kStridePages;
   process.shelf->capacity = 2;
   WriteBehind writes(process.cache);
@@ -1897,24 +1902,26 @@ void testAnIdleConversationGivesItsRoom(bool resident) {
     return whole;
   };
   const std::string layout = resident ? "in memory: " : "on the SSD alone: ";
-  // The first conversation's last turn is at 0, the second's at four hours.
+  // The first conversation's last turn is at 0, the second's at two thirds of the horizon.
   turn(process, writes, request, prompts[0], 1, 0.0);
-  tick(process, writes, 0.0, 4 * kHour);
-  turn(process, writes, request, prompts[1], 2, 4 * kHour);
+  tick(process, writes, 0.0, 4 * unit);
+  turn(process, writes, request, prompts[1], 2, 4 * unit);
   if (!resident) {
     process.writeEverything();
     require(process.tier.demotions == 2 * kStridePages && !process.cache.snapshot().pool.pagesPrefix,
             "the durable conversations did not leave memory without a write");
   }
-  tick(process, writes, 4 * kHour, 5 * kHour);
-  turn(process, writes, request, prompts[2], 3, 5 * kHour);
+  tick(process, writes, 4 * unit, 5 * unit);
+  turn(process, writes, request, prompts[2], 3, 5 * unit);
   require(kept(process) == std::vector<bool>({true, true, false, false}) && writes.snapshot().refused == 1 &&
               process.tier.demotions == 2 * kStridePages,
-          layout + "a new point took the room of a conversation used within six hours");
-  // The first has been idle for six hours, the second has not.
-  tick(process, writes, 5 * kHour, 7 * kHour);
+          layout + "a new point took the room of a conversation used within the horizon");
+  // Past the horizon the first is idle and the second is not:
+  // another conversation's point takes the first's room, once memory holds
+  // that no more.
+  tick(process, writes, 5 * unit, 7 * unit);
   prompts[2].clear();
-  turn(process, writes, request, prompts[2], 4, 7 * kHour);
+  turn(process, writes, request, prompts[2], 4, 7 * unit);
   if (resident) {
     require(kept(process) == std::vector<bool>({true, true, false, false}) && writes.snapshot().refused == 2 &&
                 process.tier.demotions == 2 * kStridePages,
@@ -1923,15 +1930,17 @@ void testAnIdleConversationGivesItsRoom(bool resident) {
     return;
   }
   require(kept(process) == std::vector<bool>({false, true, true, false}) && writes.snapshot().durable == 3,
-          "a new point did not take the room of the conversation idle for six hours alone");
-  // Nothing is idle for the next one: the second was used three hours ago.
+          "a new point did not take the room of the conversation idle for the horizon alone");
+  // Nothing is idle for the next one: the second was used within the horizon.
   std::vector<uint32_t> another;
-  turn(process, writes, request, another, 8, 7 * kHour + kMinute);
+  turn(process, writes, request, another, 8, 7 * unit + kMinute);
   require(kept(process) == std::vector<bool>({false, true, true, false}) && writes.snapshot().refused == 2,
-          "a new point took the room of a conversation used three hours before");
+          "a new point took the room of a conversation used within the horizon");
   process.cache.checkInvariants();
-  // A new point takes the oldest's room at once, never that of one used since.
-  Process next(true, 8 * kStridePages);
+  // A restart takes both back, idle until a request uses them, as nothing
+  // says how long ago they were used: a new point takes the oldest's room at
+  // once, and never that of one a request has used since.
+  Process next(true, 8 * kStridePages, nullptr, std::nullopt, idleSeconds);
   next.tier.capacity = 2 * kStridePages;
   next.shelf->capacity = 2;
   static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
@@ -1955,6 +1964,112 @@ void testAnIdleConversationGivesItsRoom(bool resident) {
   require(behind.snapshot().refused == 2 && givenUp() == before,
           "a new point took the room of a conversation used since the restart");
   next.cache.checkInvariants();
+}
+
+// Full quota: one long session and four one-shot agents. The long session
+// returns after 70 minutes and needs a third stride. The original horizon
+// refuses its new checkpoint; the shorter horizon makes the oldest abandoned
+// session eligible. Use a small synthetic quota, the actual Cache/WriteBehind,
+// and a fresh restore from the tier, not a model or a real SSD.
+void testMixedIdleHorizon(uint32_t seconds, bool churn) {
+  Process process(true, 12 * kStridePages, nullptr, std::nullopt, seconds);
+  process.tier.capacity = 6 * kStridePages;
+  process.shelf->capacity = 8;
+  WriteBehind writes(process.cache);
+  uint64_t id = 0;
+  auto turn = [&](std::vector<uint32_t> &prompt, uint32_t pages, double now) {
+    const auto more = promptOf(100000 * static_cast<uint32_t>(++id), pages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    writes.published(converse(process, id, prompt), static_cast<uint32_t>(prompt.size()), now);
+    land(process, writes, now);
+  };
+  std::vector<uint32_t> longSession, shortSessions[4];
+  turn(longSession, 2 * kStridePages, 0.0);
+  for (uint32_t i = 0; churn && i < 4; ++i) {
+    tick(process, writes, i ? (4 + i) * kMinute : 0.0, (5 + i) * kMinute);
+    turn(shortSessions[i], kStridePages, (5 + i) * kMinute);
+  }
+  process.writeEverything();
+  require((process.tier.slots == process.tier.capacity) == churn, "mixed workload quota did not follow churn scenario");
+  const auto beforeResume = resumedAfterRestart(process, longSession);
+  require(beforeResume == longSession.size(), "long session lacked its initial checkpoint");
+  tick(process, writes, churn ? 8 * kMinute : 0.0, 70 * kMinute);
+  const auto oldLongTokens = longSession.size();
+  turn(longSession, kStridePages, 70 * kMinute);
+  const auto restored = resumedAfterRestart(process, longSession);
+  const bool oldestKept = churn && resumedAfterRestart(process, shortSessions[0]) == shortSessions[0].size();
+  const bool youngestKept = churn && resumedAfterRestart(process, shortSessions[3]) == shortSessions[3].size();
+  auto asked = longSession;
+  asked.push_back(7);
+  const uint32_t warm = process.cache.lookup(asked, {}).resumeBoundary();
+  const auto snapshot = process.cache.snapshot().kvTier;
+  require(snapshot.cacheIdleSeconds == seconds, "runtime snapshot lost configured horizon");
+  const bool refused = churn && seconds != 3600;
+  require(warm == longSession.size(), "a skipped write-ahead incorrectly lost the live warm state");
+  require(restored == (refused ? oldLongTokens : longSession.size()),
+          "full-quota checkpoint did not follow configured idle horizon");
+  require(!churn || (oldestKept == refused && youngestKept), "full quota did not choose the oldest idle session");
+  require(writes.snapshot().refused == (refused ? 1U : 0U),
+          "full-quota refusal counter did not follow the idle horizon");
+  std::cout << "mixed cache-idle=" << seconds << " churn=" << churn << " reused_before=" << beforeResume
+            << " warm=" << warm << " restored_after_restart=" << restored << " input=" << longSession.size()
+            << " refused=" << writes.snapshot().refused << " kv_written_bytes="
+            << snapshot.demotedBytes + snapshot.copiedBytes
+            << " quota_given_up_states=" << snapshot.quotaGivenUp[3] << '\n';
+  process.cache.checkInvariants();
+}
+
+// Even an oldest disk-only point with shared prefix pages is not a victim
+// while a request holds its state. The younger idle branch must give its
+// private pages, not the shared prefix of the two remaining conversations.
+void testIdleHorizonKeepsPinnedSharedPrefix() {
+  Process process(true, 10 * kStridePages, nullptr, std::nullopt, 3600);
+  process.tier.capacity = 4 * kStridePages;
+  process.shelf->capacity = 8;
+  WriteBehind writes(process.cache);
+  const auto shared = promptOf(10000, kStridePages);
+  std::vector<uint32_t> prompts[3];
+  uint64_t id = 0;
+  for (uint32_t i = 0; i < 3; ++i) {
+    prompts[i] = shared;
+    const auto tail = promptOf(100000 * (i + 1), kStridePages);
+    prompts[i].insert(prompts[i].end(), tail.begin(), tail.end());
+    writes.published(converse(process, ++id, prompts[i]), static_cast<uint32_t>(prompts[i].size()), i * kMinute);
+    land(process, writes, i * kMinute);
+  }
+  process.writeEverything();
+  require(process.tier.slots == process.tier.capacity, "shared prefix workload did not fill quota");
+  tick(process, writes, 2 * kMinute, 70 * kMinute);
+  auto asked = prompts[0];
+  asked.push_back(7);
+  const CacheLookup pinned = process.cache.lookup(asked, {});
+  require(pinned.state && pinned.resumeBoundary() == prompts[0].size(), "oldest shared prefix was not pinned");
+  const auto next = promptOf(500000, kStridePages);
+  writes.published(converse(process, ++id, next), static_cast<uint32_t>(next.size()), 70 * kMinute);
+  land(process, writes, 70 * kMinute);
+  require(resumedAfterRestart(process, prompts[0]) == prompts[0].size() &&
+              !resumedAfterRestart(process, prompts[1]) &&
+              resumedAfterRestart(process, prompts[2]) == prompts[2].size() &&
+              resumedAfterRestart(process, next) == next.size(),
+          "short idle horizon evicted a pinned state/shared prefix or failed to take the oldest eligible branch");
+  process.cache.checkInvariants();
+}
+
+void testRecencyTimelineIdleBounds() {
+  RecencyTimeline timeline(60);
+  require(!timeline.follow(0.0, 1) && !timeline.follow(59999.0, 2),
+          "a point became idle before the configured horizon");
+  require(timeline.follow(60000.0, 3) == 1, "the oldest recorded use did not become idle");
+  require(timeline.follow(120000.0, 4) == 3, "a newer use did not refresh the idle boundary");
+  for (uint32_t seconds : {0U, 59U, 604801U}) {
+    bool rejected = false;
+    try {
+      RecencyTimeline bad(seconds);
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    require(rejected, "invalid idle horizon was accepted");
+  }
 }
 
 // A copy ahead takes history before an idle conversation, though that was used longer ago: history
@@ -3033,6 +3148,14 @@ int main() {
     testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
     testAnIdleConversationGivesItsRoom(false);
     testAnIdleConversationGivesItsRoom(true);
+    testAnIdleConversationGivesItsRoom(false, 3600);
+    testAnIdleConversationGivesItsRoom(true, 3600);
+    testRecencyTimelineIdleBounds();
+    testMixedIdleHorizon(21600, false);
+    testMixedIdleHorizon(3600, false);
+    testMixedIdleHorizon(21600, true);
+    testMixedIdleHorizon(3600, true);
+    testIdleHorizonKeepsPinnedSharedPrefix();
     testACopyAheadTakesHistoryBeforeAnIdlePoint();
     testConversationsInMemoryKeepTheirRoom();
     testAPointTakesNoRoomFromItsOwnChain();
