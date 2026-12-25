@@ -1680,7 +1680,7 @@ std::vector<FamilyFacts> familyFacts() {
   });
   facts.push_back({.family = NemoChonk::family, .experts = true, .recurrentState = true,
                    .sparseKv = true, .denseFfn = true, .contextTokens = NemoChonk::maximumContext,
-                   .maximumContextTokens = NemoChonk::maximumContext, .activations = "bf16",
+                   .maximumContextTokens = NemoChonk::maximumContext, .activations = "auto",
                    .kvFormats = kv::formatBit(kv::Format::BFloat16)});
   return facts;
 }

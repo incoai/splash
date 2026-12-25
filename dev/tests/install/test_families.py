@@ -18,7 +18,6 @@ UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
         "--max-cache-disk",
         "--kv-format",
-        "--activations",
         "--verify-rows",
         "--chat-template-file",
         "--persistent-cache",
@@ -156,7 +155,6 @@ class OptionReportTests(unittest.TestCase):
                     "Inkling-2-Mini",
                     "Qwen4-35B-A3B",
                     "Muse-Glimmer-1.5-30B",
-                    "NemoChonk-Nano-95B-A7B",
                 }
                 else "auto"
                 for name in UNUSABLE
