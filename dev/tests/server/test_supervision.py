@@ -20,9 +20,8 @@ def start_failure(kind):
 
 class ThresholdTests(unittest.TestCase):
     def test_every_threshold_derives_from_the_engines_budgets(self):
-        """A frame write may wait as long as a status answer: the engine's
-        loop takes input between steps, and a step may last the loop-stall
-        budget (5 s before, which fenced an engine in a legitimate step)."""
+        """The engine's loop takes input between steps, and a step may last the
+        loop-stall budget."""
         thresholds = supervision.Thresholds.of(wire.SUPERVISION)
         self.assertEqual(
             (
@@ -42,9 +41,7 @@ class ThresholdTests(unittest.TestCase):
 
 class RestartPolicyTests(unittest.TestCase):
     def test_the_sixth_short_lived_failure_in_a_row_stops(self):
-        """Short-lived failures in a row double the backoff, and the sixth,
-        whose wait would have reached the 60 s cap, stops the relaunches
-        (they went on every 60 s for good, each loading the weights again)."""
+        """Its wait would have reached the 60 s cap."""
         self.assertEqual(supervision.CRASH_LOOP_FAILURES, 6)
         policy = supervision.RestartPolicy()
         failure = supervision.EngineFailure("engine_unhealthy", "crashed", 1.0)
@@ -67,10 +64,7 @@ class RestartPolicyTests(unittest.TestCase):
         )
 
     def test_the_backoff_stays_at_the_cap_however_long_failures_go_on(self):
-        """However long a relaunch waits for memory, the backoff stays at the
-        cap (from the 1026th in a row, at least 17 h of relaunches in, it no
-        longer fit a float, and the policy raised: the server relaunched with
-        no backoff, or never again)."""
+        """The power would overflow a float from the 1026th in a row."""
         policy = supervision.RestartPolicy()
         failure = start_failure(wire.StartFailureKind.HOST_MEMORY)
         delays = [policy.after(failure) for _ in range(2000)]
@@ -80,9 +74,7 @@ class RestartPolicyTests(unittest.TestCase):
         self.assertEqual(policy.after(failure), 5.0)
 
     def test_a_start_that_waited_for_memory_neither_counts_nor_clears(self):
-        """A relaunch refused memory is retried, every 60 s once the backoff
-        reached its cap, for as long as it is refused: it says nothing about
-        the engine, and the short-lived failures around it stay in a row."""
+        """It says nothing about the engine."""
         for kind in (
             wire.StartFailureKind.HOST_MEMORY,
             wire.StartFailureKind.DRIVER_ALLOCATION,
@@ -170,9 +162,7 @@ class QuarantineTests(unittest.TestCase):
         self.assertTrue(quarantine.refuses(b"x"))
 
     def test_a_request_let_back_once_no_longer_a_suspect_costs_two_failures(self):
-        """A failure it was not started at replaces the suspects: let back,
-        a request is refused again only at the second failure in a row it is
-        started at, as at first."""
+        """A failure it was not started at replaces the suspects."""
         now = self.patch_clock()
         quarantine = supervision.Quarantine()
         quarantine.after(frozenset({b"x"}))
@@ -186,11 +176,8 @@ class QuarantineTests(unittest.TestCase):
         self.assertTrue(quarantine.refuses(b"x"))
 
     def test_only_a_failure_a_request_may_have_caused_counts(self):
-        """How the engine exited decides first: a fault signal counts, a kill
-        never does, whatever its output showed, nor does an engine that had
-        not exited. Only an engine that exited on its own (EX_SOFTWARE after
-        an engine failure, EX_OK after the server's SIGTERM) is judged by its
-        code."""
+        """A fault signal counts and a kill never does; only an engine that exited on
+        its own is judged by its code."""
         for code in (
             "engine_execution_failed",
             "metal_execution_failed",

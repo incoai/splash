@@ -1,8 +1,8 @@
-"""Incremental model-output parsing, output blocks and final answer
-validation."""
+"""Incremental model-output parsing, output blocks and final answer validation."""
 
 import bisect
 import functools
+import math
 import re
 import threading
 from dataclasses import dataclass
@@ -11,7 +11,6 @@ from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
 
 from . import json_codec
-from .chat_format import THINK_END, THINK_START
 from .errors import APIError
 from .schema_validation import SchemaEvaluationError
 from .tool_schema import (
@@ -19,34 +18,27 @@ from .tool_schema import (
     MAX_NAME_LENGTH,
     NAME_SPACE,
     ParameterTypes,
-    ToolPolicy,
     is_tag_name,
+    offers_calls,
 )
 
 TOOL_ARGUMENT_DELTA_CHARS = 16 * 1024
-# The deepest a call's arguments nest as an object the server writes, so that
-# they read back within json_codec.MAX_DEPTH where a request carries them
-# deepest: as a tool_use block's input in a Messages history, inside the body,
-# its messages, a message, the message's content and the block. Chat and
-# Responses carry arguments as strings, read on their own.
+# A tool_use input in a Messages history is the deepest place: five levels into a request.
 MAX_ARGUMENTS_DEPTH = json_codec.MAX_DEPTH - 5
 _SURROGATE = re.compile("[\ud800-\udfff]")
-# The longest stop sequence a request may carry: StopSearch keeps a table entry
-# of about 40 bytes and a match step for every character of each stop, so
-# four stops this long hold about 3 MB.
+# StopSearch holds state for every character of every stop, which this bounds.
 MAX_STOP_CHARACTERS = 16 * 1024
 
 
 @functools.cache
 def _marker_prefixes(markers):
-    # The chat format's fixed markers, longest proper prefix first.
+    # Longest first, so that hold_partial holds the longest one.
     prefixes = {m[:n] for m in markers for n in range(1, len(m))}
     return tuple(sorted(prefixes, key=len, reverse=True))
 
 
 def hold_partial(text, *markers):
-    """`text` split before its longest end that begins one of `markers`, which
-    more text may complete."""
+    """`text` split before its longest end that begins one of `markers`."""
     prefixes = _marker_prefixes(markers)
     if text.endswith(prefixes):
         for prefix in prefixes:
@@ -55,14 +47,13 @@ def hold_partial(text, *markers):
     return text, ""
 
 
-# The character set inside a chat format's tag that the model spelled with
-# tokens other than the tag's own, after the tag's first character, so that
-# the readers of the output (ReasoningSplitter, StreamingToolCallProjector)
-# take a tag only where the model wrote its token and read a spelled one as
-# text, as a request's text that spells a tag stays text; collect removes it
-# from all it returns (unmark). U+FDD0 is a Unicode noncharacter, which no
-# text a client is sent holds.
+# Set after the first character of a tag spelled without the tag's own token, so that
+# readers take it as text. A noncharacter, which no text sent to a client holds.
 SPELLED_TAG_MARK = "﷐"
+
+
+def _marked(text):
+    return text[0] + SPELLED_TAG_MARK + text[1:]
 
 
 @functools.cache
@@ -70,89 +61,47 @@ def _spelling(tags):
     return re.compile("|".join(map(re.escape, sorted(tags, key=len, reverse=True))))
 
 
-def _with_marks(text, marks):
-    """`text` with SPELLED_TAG_MARK before each of the offsets `marks`, in
-    order."""
-    pieces, at = [], 0
-    for mark in marks:
-        pieces += [text[at:mark], SPELLED_TAG_MARK]
-        at = mark
-    return "".join([*pieces, text[at:]])
-
-
 class TagMarker:
-    """The output's text as its readers take it, as it arrives in pieces:
-    each of `tags` that the model spelled with tokens other than the tag's
-    own marked (SPELLED_TAG_MARK after the tag's first character). An end
-    that may begin a tag is held for the text that decides it; a tag's own
-    token lets it out marked, as text after the tag, which a reader may join
-    to it where it drops the tag (a frame of the answer's text), cannot
-    complete it. It keeps where it set each mark, so that a span of the text
-    reads as the readers read it (marked)."""
+    """Marks each tag that the model spelled with other tokens than the tag's own, as text
+    arrives in pieces. An end that may begin a tag is held until more text decides it."""
 
     def __init__(self, tags):
         self.tags = tuple(tags)
         self.held = ""
-        # The text let out, unmarked, and the offsets into it each mark was
-        # set before, in order.
-        self.length = 0
-        self.marks = []
 
     def put(self, text, tag=False):
-        """What the output's next piece lets out, marked: `text`, the text of
-        a tag's own token where `tag`, after the end held before it."""
+        """What the next piece lets out, marked. `tag`: `text` is that of a tag's own token."""
         held, self.held = self.held, ""
-        text = held + text
         if tag or not self.tags:
-            marks = [1] if held else []
-        else:
-            marks = [match.start() + 1 for match in _spelling(self.tags).finditer(text)]
-            text, self.held = hold_partial(text, *self.tags)
-        return self._let_out(text, marks)
+            return (held and _marked(held)) + text
+        text, self.held = hold_partial(
+            _spelling(self.tags).sub(lambda match: _marked(match[0]), held + text),
+            *self.tags,
+        )
+        return text
 
     def flush(self):
         """The end held at the output's end, as it is."""
         text, self.held = self.held, ""
-        return self._let_out(text, [])
-
-    def _let_out(self, text, marks):
-        start = self.length
-        self.length += len(text)
-        if not marks:
-            return text
-        self.marks += [start + mark for mark in marks]
-        return _with_marks(text, marks)
-
-    def marked(self, text, start, stop):
-        """The span from `start` to `stop` of `text`, the text let out, as it
-        was let out: with the marks set between its characters or after its
-        last one."""
-        first = bisect.bisect_right(self.marks, start)
-        last = bisect.bisect_right(self.marks, stop)
-        return _with_marks(
-            text[start:stop], [mark - start for mark in self.marks[first:last]]
-        )
+        return text
 
 
 def unmark(value):
-    """`value` without the marks TagMarker sets: a text, or the texts of a
-    tool call or of one of its deltas."""
+    """`value`, a text or a call's delta, without the marks TagMarker sets."""
     if isinstance(value, str):
         return value.replace(SPELLED_TAG_MARK, "")
     if isinstance(value, dict):
         return {key: unmark(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [unmark(item) for item in value]
     return value
 
 
+def _unmarked(events):
+    return [(kind, text) for kind, value in events if (text := unmark(value))]
+
+
 class StopSearch:
-    """The first of a request's stop sequences that the output contains, as
-    the output arrives, and how much of its end may begin one. Each stop
-    keeps the length of the output's longest end that begins it (a
-    Knuth-Morris-Pratt state), so a character costs the same however long
-    the stops are: rescanning every length of a 50,000-character stop on
-    every token would copy about a gigabyte per token."""
+    """Finds the first stop sequence in output that arrives in pieces. A Knuth-Morris-Pratt
+    state for each stop makes a character's cost independent of the stop's length."""
 
     def __init__(self, stops):
         self.stops = tuple(stops)
@@ -160,9 +109,8 @@ class StopSearch:
         self._states = [0] * len(self.stops)
 
     def search(self, text):
-        """The stop that the output, `text` appended, contains first, and how
-        many characters before the end of `text` it begins (more than
-        `text` holds where it began earlier); None where it contains none."""
+        """The stop the output contains first and how many characters before the end of
+        `text` it begins, which may be more than `text` holds; None without one."""
         first = None
         for index, (stop, fallback) in enumerate(zip(self.stops, self._fallbacks)):
             state = self._states[index]
@@ -185,14 +133,12 @@ class StopSearch:
         return max(self._states)
 
     def reset(self):
-        """Forget the stops the output's end began: text follows that is not
-        searched, and no stop begins before it and ends after it."""
+        """Forget the stops the output's end began, as the text that follows is not searched."""
         self._states = [0] * len(self.stops)
 
 
 def _prefix_function(text):
-    """For each prefix of `text`, the length of its longest proper end that
-    is also a prefix of `text`."""
+    """For each prefix of `text`, the length of its longest proper end that also begins `text`."""
     lengths = [0] * len(text)
     length = 0
     for index in range(1, len(text)):
@@ -204,267 +150,14 @@ def _prefix_function(text):
     return lengths
 
 
-class ReasoningSplitter:
-    """The output's reasoning and its answer, as the output arrives, in the
-    blocks of its chat format. The reasoning starts the output where the
-    generation prompt opened it (thinking), and where the model opens its
-    reasoning itself (chat_format.think_start_ids), it follows the format's
-    think_open that starts the output, which is dropped; where the format's
-    reasoning returns after text (reasoning_returns), each think_open in the
-    answer starts it again. It ends at the format's think_close, which is
-    dropped too. Where a call may follow (tool_calls) and the model may open
-    one in its reasoning (chat_format.calls_in_reasoning), a call's opening
-    interrupts it (interrupted): the rest of the output, from the call on, is
-    the answer's, in which the projector reads the call and the reasoning
-    that goes on after it. The tags that frame the answer's text
-    (text_frames, text_close) are dropped from it, and where they are, a
-    call, from its call_tag through its call_close, is the answer's as it is
-    written, for the projector to read. Where the frames and think_open
-    begin with the call_tag, which opens each of the model's messages
-    (Inkling 2's), the model may name a message between its call_tag and its
-    kind, as the format's own parser reads it: a name, text without "<" as
-    long as a tool's at most, is dropped with the frame or think_open its
-    kind completes, and a message of any other kind is a call. Where a
-    frame holds text between its tags, that text is its kind, and a message
-    is the frame it spells whole or a call. Where the generation prompt
-    wrote the start of the model's first message (chat_format.prompt_opens),
-    the output is read as going on from it, so that each message is a whole
-    frame, unless the prompt opened the reasoning; where it opened the
-    answer (answering, chat_format.answer_opening), as going on in the
-    answer's text. A text completion, which has no chat format, reasons only
-    where thinking says so, and calls no tool."""
-
-    def __init__(self, thinking, tool_calls=False, chat_format=None, answering=False):
-        self.reasoning = thinking
-        self.think_open = THINK_START if chat_format is None else chat_format.think_open
-        self.think_close = THINK_END if chat_format is None else chat_format.think_close
-        # Whether the output may yet open its reasoning: until it shows
-        # whether it starts with think_open. A format whose reasoning returns
-        # opens it wherever its answer holds think_open (content_tags).
-        self.opening = (
-            not thinking
-            and chat_format is not None
-            and bool(chat_format.think_start_ids)
-            and not chat_format.reasoning_returns
-        )
-        self.pending = ""
-        # Whether the newlines after the reasoning's close, which set the
-        # answer apart in the chat template's layout of a turn, are still to
-        # be dropped.
-        self.separator = False
-        self.ends = (
-            (self.think_close, chat_format.call_syntax.call_open)
-            if tool_calls and chat_format.calls_in_reasoning
-            else (self.think_close,)
-        )
-        # Whether the last put() met a call's opening in the reasoning, with
-        # which the content it returned begins.
-        self.interrupted = False
-        # The tags the answer holds that are not its text: those that frame
-        # its text, think_open where reasoning returns after text, and a
-        # call's call_tag where the answer's text is framed, whose call stays
-        # whole through its call_close (call_close), which may be a frame's
-        # close too.
-        self.content_tags = ()
-        # What sets the texts of two messages apart in the answer's text
-        # (ChatFormat.text_break), whether a message's text has been sent,
-        # and whether the break is owed before the next: a text frame opened
-        # after it.
-        self.text_frames, self.text_break = (), ""
-        self.texted = self.owes_break = False
-        self.call_tag = self.call_close = None
-        # What a call's opening holds between its call_tag and its name.
-        self.name_open = ""
-        self.in_call = False
-        # The kinds after the call_tag of the tags it begins, which a message
-        # the model names holds after its name.
-        self.kinds = ()
-        if chat_format is not None:
-            self.content_tags = (
-                chat_format.text_frames
-                + tuple(tag for tag in (chat_format.text_close,) if tag)
-                + ((self.think_open,) if chat_format.reasoning_returns else ())
-            )
-            self.text_frames = chat_format.text_frames
-            self.text_break = chat_format.text_break
-            if chat_format.text_frames:
-                syntax = chat_format.call_syntax
-                self.call_tag, self.call_close = syntax.call_tag, syntax.call_close
-                self.name_open = syntax.name_open
-                self.kinds = tuple(
-                    tag[len(self.call_tag) :]
-                    for tag in self.content_tags
-                    if tag.startswith(self.call_tag)
-                )
-                self.content_tags += (self.call_tag,)
-            if not thinking:
-                # The start of the first message, which the prompt wrote: the
-                # answer's whole frame where it opened the answer.
-                self.pending = (
-                    chat_format.text_frames[0]
-                    if answering
-                    else chat_format.prompt_opens
-                )
-
-    def put(self, text):
-        self.interrupted = False
-        if self.opening:
-            self.pending += text
-            if len(self.pending) < len(self.think_open) and self.think_open.startswith(
-                self.pending
-            ):
-                return []
-            self.opening = False
-            text, self.pending = self.pending, ""
-            if text.startswith(self.think_open):
-                self.reasoning = True
-                text = text[len(self.think_open) :]
-        if not self.reasoning:
-            return self._content(text)
-        return self._reasoning(text)
-
-    def _reasoning(self, text):
-        self.pending += text
-        ends = [
-            (index, marker)
-            for marker in self.ends
-            if (index := self.pending.find(marker)) >= 0
-        ]
-        if ends:
-            end, marker = min(ends)
-            reasoning = self.pending[:end]
-            content = self.pending[end:]
-            if marker == self.think_close:
-                content = content[len(self.think_close) :]
-            self.pending = ""
-            self.reasoning = False
-            self.separator = marker == self.think_close
-            self.interrupted = not self.separator
-            output = [("reasoning_content", reasoning)] if reasoning else []
-            return output + self._content(content)
-        ready, self.pending = hold_partial(self.pending, *self.ends)
-        return [("reasoning_content", ready)] if ready else []
-
-    def _content(self, text):
-        if self.separator:
-            text = text.lstrip("\n")
-            if not text:
-                return []
-            self.separator = False
-        if not self.content_tags:
-            return [("content", text)]
-        # The answer without its tags: at each position the longest tag the
-        # text holds whole, and an end that may begin one held for the text
-        # after it.
-        self.pending += text
-        output = []
-        while True:
-            if self.in_call:
-                end = self.pending.find(self.call_close)
-                if end < 0:
-                    ready, self.pending = hold_partial(self.pending, self.call_close)
-                    return output + ([("content", ready)] if ready else [])
-                end += len(self.call_close)
-                output.append(("content", self.pending[:end]))
-                self.pending = self.pending[end:]
-                self.in_call = False
-                continue
-            found = [
-                (index, -len(tag), tag)
-                for tag in self.content_tags
-                if (index := self.pending.find(tag)) >= 0
-            ]
-            if not found:
-                ready, self.pending = hold_partial(self.pending, *self.content_tags)
-                return output + ([self._said(ready)] if ready else [])
-            index, _, tag = min(found)
-            if index:
-                output.append(self._said(self.pending[:index]))
-            self.pending = self.pending[index:]
-            if tag == self.call_tag:
-                # The message's name, up to its kind: a name that may go on,
-                # or that the start of a frame's or think_open's kind follows,
-                # waits for the rest, and one their kind follows is dropped.
-                end = self.pending.find("<", len(tag), len(tag) + MAX_NAME_LENGTH + 1)
-                if end < 0:
-                    if len(self.pending) <= len(tag) + MAX_NAME_LENGTH:
-                        return output
-                else:
-                    rest = self.pending[end:]
-                    if any(
-                        len(rest) < len(kind) and kind.startswith(rest)
-                        for kind in self.kinds
-                    ):
-                        return output
-                    if any(rest.startswith(kind) for kind in self.kinds):
-                        self.pending = tag + rest
-                        continue
-            # A tag that a longer one begins, at the text's end, waits for
-            # the text that tells them apart.
-            if any(
-                len(longer) > len(tag) and longer.startswith(self.pending)
-                for longer in self.content_tags
-            ):
-                return output
-            self.pending = self.pending[len(tag) :]
-            if tag == self.think_open:
-                self.reasoning = True
-                text, self.pending = self.pending, ""
-                return output + self._reasoning(text)
-            if tag == self.call_tag:
-                # A call, its tag and its text, as it is written.
-                output.append(("content", tag))
-                self.in_call = True
-            elif tag in self.text_frames:
-                # A message of text after one whose text was sent.
-                self.owes_break = self.texted and bool(self.text_break)
-
-    def _said(self, text):
-        """A part of the answer's text `text`: after the break where its
-        message opened after another's text was sent, so that two messages'
-        texts do not run together in the one text a client reads."""
-        if self.owes_break:
-            text, self.owes_break = self.text_break + text, False
-        self.texted = True
-        return ("content", text)
-
-    def finish(self):
-        if not self.pending:
-            return []
-        kind = "reasoning_content" if self.reasoning else "content"
-        text, self.pending = self.pending, ""
-        # A message the output ends in before its kind, held at its call_tag
-        # (_content): one that names nothing, in a name of space alone or
-        # where a frame or a call's name may yet begin, is neither text nor
-        # a call, and one that names something goes on as a call's opening,
-        # which the projector reads as a call cut or closed at its name, or
-        # as text where a call is one only by its block.
-        if self.call_tag and text.startswith(self.call_tag):
-            header = text[len(self.call_tag) :]
-            name = header.removeprefix(self.name_open).split("<", 1)[0]
-            openings = (*self.content_tags, self.call_tag + self.name_open)
-            if not name.strip(NAME_SPACE) or any(
-                opening.startswith(text) for opening in openings
-            ):
-                return []
-        elif kind == "content" and not self.in_call:
-            # Text held for the tag it might have begun.
-            return [self._said(text)]
-        return [(kind, text)]
-
-
 _NOT_JSON = object()
-# A template that writes a value through Jinja's string filter, as Nex's and
-# some of Qwen's do, spells a boolean or null as Python does.
+# Templates that write values through Jinja's string filter spell these as Python does.
 _PYTHON_LITERALS = {"True": True, "False": False, "None": None}
 
 
 def _json_value(text, depth=2):
-    """The JSON value `text` spells, if it can be written back as JSON in its
-    call's arguments: its numbers finite, its strings Unicode and its
-    containers, in the arguments object, nested at most MAX_ARGUMENTS_DEPTH
-    deep. Otherwise _NOT_JSON. `depth` is the value's level: 2 for a value
-    in the arguments object, 1 for the object."""
+    """The JSON value `text` spells, or _NOT_JSON if it is not finite, not Unicode or
+    nested too deep to send back. `depth` is its level, 1 for the arguments object."""
     try:
         value = json_codec.loads(text)
     except ValueError:
@@ -484,20 +177,12 @@ def _json_value(text, depth=2):
 
 
 def _arguments_object(text):
-    """Whether `text`, a closed call's arguments, is the JSON object every
-    dialect returns a call's arguments as, within the bounds _json_value
-    reads a value in it by."""
     return isinstance(_json_value(text, depth=1), dict)
 
 
 def convert_value(text, types):
-    """A parameter's text as the JSON types its schema gives for it read it,
-    `types` holding at least one; a value of none is its text, which
-    StreamingToolCallProjector streams as it is written. A string reads as
-    the text, and another value as the JSON the text spells when that is of
-    a declared type or when no declared type is a string. A boolean or null
-    declared without a string may also be spelled as Python spells it.
-    Otherwise the text."""
+    """A parameter's text as the JSON it spells, if that is of a declared type or no
+    declared type is a string; otherwise the text. `types` must hold at least one."""
     value = _json_value(text)
     if value is _NOT_JSON:
         value = _PYTHON_LITERALS.get(text.strip(), _NOT_JSON)
@@ -515,129 +200,99 @@ def convert_value(text, types):
 
 
 def _call_name(value):
-    """The function a call's name as the model wrote it, `value`, names: the
-    name without the space around it, where a tool could be declared under
-    it (tool_schema.is_tag_name), as each tool a request declares is; None
-    for any other value. A call's header and Inkling's object are read by
-    this one rule, so a client is never returned a name it could not
-    declare, such as 10 KB of text or a line break."""
+    """The function name in a call's `value`, without the space around it; None where no
+    tool could be declared under it."""
     name = value.strip(NAME_SPACE) if isinstance(value, str) else None
     return name if is_tag_name(name) else None
 
 
-class StreamingToolCallProjector:
-    """Parse the tool calls a model writes in its chat template's layout
-    (syntax, a ToolCallSyntax) out of the output as it arrives into OpenAI
-    JSON argument deltas, for streamed and complete responses alike.
-
-    A call opens at the syntax's call_open and names its function up to its
-    name_end. Each parameter is key_open, a name up to key_close, and a
-    value, without the template's value_open, that ends at value_close where
-    the next parameter's opening, the arguments' close or the call's close
-    follows (value_ends), so a value may hold the tags in any other order.
-    The arguments' close or the call's close ends the call; the call's close
-    after an arguments' close (Qwen's </function>) may be left out. A call
-    whose arguments are one JSON object (the "json" kind) streams them as
-    written after the object's name and ends at the call's close; one whose
-    header names no function, its name's close straight after the call's
-    opening, is held until it closes and named by its object, as a header
-    names one. Names lose the space around them, a parameter's also the
-    escapes its tag holds it with (syntax.read_name), and a call's name,
-    from its header or its object, is one a tool could be declared under
-    (_call_name); any other opening that names no function reads as text,
-    as does a call whose object names none; other text inside a call is
-    dropped, and a repeated parameter keeps its first value. Where the
-    arguments stand in a block inside a message (syntax.block_open), a
-    message to a tool the request declares is its call whatever it holds,
-    as a name opens a call in any syntax, and one that writes its
-    arguments some other way is the call without them; a message to any
-    other name is a call only where the block opens after it
-    (header_close): one that goes on otherwise is text, its header with it,
-    and its header streams only once its block has opened. A call in a
-    block ends at its arguments' close, with or without the block's. A
-    value ends at its close, and also at it without the layout's space
-    after it where the syntax's model may leave that out
-    (syntax.layout_space_optional, value_closes). A value typed as string
-    alone, or untyped, streams as written; any other converts at its end
-    (convert_value). Text outside calls streams as it arrives, and the
-    reasoning's close there (think_close) is dropped: a model may write one
-    again after its reasoning has ended, or with thinking off. Text after a
-    call the model opened in its reasoning (reasoning) is the reasoning's, as
-    ("reasoning_content", text) events, until that close.
-
-    Without a tool policy the output has no calls: a call's opening is text,
-    and the projector only drops the reasoning's closes, so that every
-    answer reads its text the same way. A structured answer's JSON is left as
-    it is.
-    """
+class OutputReader:
+    """Reads the model's output, which arrives in pieces, into its reasoning, its text and its
+    calls, those as OpenAI argument deltas, and drops the tags that frame them. Reasoning ends
+    only at its close: it goes on after a call inside it. Without tools, a call is text."""
 
     def __init__(
         self,
+        chat_format,
         policy,
         request_id,
+        thinking=False,
+        answering=False,
         structured=False,
-        syntax=None,
-        think_close=THINK_END,
         streaming=False,
     ):
-        # The types of the tools its calls name, read as they name them.
-        self.tool_types = ParameterTypes(policy) if policy is not None else None
-        # The request's tools, under whose names its calls are returned where
-        # they name one (ToolPolicy.declared_name).
+        self.format = chat_format
+        syntax = self.syntax = chat_format.call_syntax
         self.policy = policy
-        # The output from the open call on (put), and where in it the call's
-        # opening begins: a call that is not returned is the text the model
-        # wrote.
-        self.text = ""
-        self.call_start = None
-        # A closed call returned as text, until the text after its close
-        # shows where the call ends; and why each call that was not returned
-        # was not (REJECTED_CALL_REASONS).
-        self.rejected_call = None
-        self.rejections = []
-        # Whether the output streams: a call then streams once its arguments
-        # begin as an object (_start_call), as OpenAI and Anthropic stream
-        # them; otherwise a call is held until it closes. The open call
-        # streams (call_streams), whether its JSON arguments' start has been
-        # read (arguments_read), and the id of a streamed call the output
-        # cut, which ends incomplete.
+        offers = offers_calls(policy)
+        self.tool_types = ParameterTypes(policy) if offers else None
+        self.request_id = request_id
+        # The length of the output so far, and what of it is not yet read, after what the prompt
+        # wrote of the first message.
+        self.length = 0
+        self.pending = ""
+        if chat_format.text_frames and not thinking:
+            self.pending = (
+                chat_format.text_frames[0] if answering else chat_format.prompt_opens
+            )
+        # "opening" while the output may yet start with think_open, which opens its reasoning.
+        self.state = (
+            "opening"
+            if chat_format.think_start_ids
+            and not (thinking or chat_format.reasoning_returns)
+            else "text"
+        )
+        self.reasoning = thinking
+        # Where the reasoning begins, breaks off for a call or its end, begins again and so on.
+        self.reasoning_bounds = [0] if thinking else []
+        # Its last whitespace after a call, sent with more of its text and dropped before its close.
+        self.reasoning_space = []
+        # Whether the newlines after its close are still to be dropped.
+        self.separator = False
+        # The tags that text may meet in the reasoning, in the answer and, where the answer
+        # is messages, between and in those that are no calls.
+        call_open = (syntax.call_open,) if offers else ()
+        close = (chat_format.think_close,)
+        self.reasoning_tags = close + (
+            call_open if chat_format.calls_in_reasoning else ()
+        )
+        self.answer_tags = close + call_open
+        self.message_tags = ()
+        if chat_format.text_frames:
+            self.message_tags = (
+                *chat_format.frames,
+                chat_format.text_close,
+                syntax.call_tag,
+            )
+        # What follows call_tag in the frames; the model may write a name in between.
+        self.kinds = tuple(
+            frame.removeprefix(syntax.call_tag) for frame in chat_format.frames
+        )
+        # Whether the output is in a message that opened as a call, which is text if it is none.
+        self.in_call_message = False
+        # text_break sets two messages' texts apart: owed once a frame opens after text.
+        self.texted = self.owes_break = False
+        # Whether the answer may yet be one JSON value, whose strings may hold any tag.
+        self.structured = structured
+        # Whitespace that starts the answer or follows a call waits for visible text: between two
+        # texts it goes out with the later one, elsewhere it only frames calls and is dropped.
+        self.space = []
+        self.text_visible = not offers
+        self.text_sent = False
+        # A call streams once its arguments begin as an object, or else is held until it closes.
         self.streaming = streaming
         self.call_streams = False
-        self.arguments_read = False
-        self.cut_call = None
-        self.request_id = request_id
-        # The layout its calls are read in, which a tool policy needs.
-        self.syntax = syntax
-        # The close of the chat format's reasoning, dropped where text holds it.
-        self.think_close = think_close
-        # Whether the text outside calls is reasoning: the model opened a call
-        # in a think block it has not closed (put). A call that is not
-        # returned, and an opening that names no function, end it: they read
-        # as content, and so does what follows them, so that no output without
-        # a call hides its answer in its reasoning.
-        self.reasoning = False
-        # Its last whitespace, in the pieces it came in, sent with more of its
-        # text and dropped before its close, as whitespace around calls is.
-        self.reasoning_space = []
-        # Whether the newlines after its close are still to be dropped
-        # (ReasoningSplitter.separator).
-        self.separator = False
-        self.text_tags = (
-            (syntax.call_open, think_close) if policy is not None else (think_close,)
-        )
-        self.pending = ""
-        self.state = "output" if structured else "content"
-        self.call_index = 0
-        # The open call, None while the text names none: the declared tool it
-        # names (ToolPolicy.declared_name), else its name as written, and its
-        # name as written.
+        # The open call's text from its opening on: one that is not returned is text as written.
+        self.call_text = []
+        self.rejected = False
+        self.rejections = []
+        self.calls = []
+        # The open call: function_name is the declared tool it names, else its name as written.
         self.call_id = None
         self.function_name = None
         self.written_name = None
-        # Its header's name as the text holds it, while the block that makes
-        # the message a call may yet open (syntax.header_close).
-        self.header_name = ""
-        # The types by which its declared parameters and any others convert.
+        self.arguments_read = False
+        # The types of its declared parameters, and those of any other.
         self.parameter_types = {}
         self.other_types = None
         self.parameter_names = set()
@@ -649,138 +304,149 @@ class StreamingToolCallProjector:
         self.value_streams = False
         self.value_started = False
         self.value_parts = []
-        self.content_fragments = []
-        # How many content fragments the stream has published (the rest are
-        # whitespace it holds), and whether the text since the start of the
-        # output or the last call has shown a visible character yet. Without
-        # calls, no whitespace frames them.
-        self.streamed_count = 0
-        self.text_visible = policy is None
-        self.closed_calls = []
 
-    def _emit_text(self, value, events):
+    def reasoning_tokens(self, text_starts):
+        """How many tokens began in the reasoning, by where in the output each one's text starts."""
+        # Reasoning that is still open ends with the output.
+        bounds = [*self.reasoning_bounds, math.inf]
+        return sum(
+            bisect.bisect_left(text_starts, end)
+            - bisect.bisect_left(text_starts, begin)
+            for begin, end in zip(bounds[::2], bounds[1::2])
+        )
+
+    def _note_reasoning_bound(self):
+        """Note that the reasoning begins or breaks off where the pending text starts."""
+        self.reasoning_bounds.append(self.length - len(unmark(self.pending)))
+
+    def _emit_text(self, text, events):
         """Text outside calls, as the reasoning's or the answer's."""
         if self.reasoning:
-            text = value.rstrip()
-            if text:
-                said = "".join([*self.reasoning_space, text])
-                events.append(("reasoning_content", said))
+            after_call = self.format.calls_in_reasoning and self.calls
+            said = text.rstrip() if after_call else text
+            if said:
+                shown = "".join([*self.reasoning_space, said])
+                events.append(("reasoning_content", shown))
                 self.reasoning_space = []
-            if len(text) < len(value):
-                self.reasoning_space.append(value[len(text) :])
+            if len(said) < len(text):
+                self.reasoning_space.append(text[len(said) :])
             return
         if self.separator:
-            value = value.lstrip("\n")
-            self.separator = not value
-        self._emit_content(value, events)
-
-    def _emit_content(self, value, events):
-        if not value:
+            text = text.lstrip("\n")
+            self.separator = not text
+        if not text:
             return
-        self.content_fragments.append(value)
-        # The chat template sets calls apart from text with whitespace. Hold
-        # whitespace that starts the output or follows a call until visible
-        # text arrives. Before the first text or after the last, it only
-        # frames the calls and is dropped; between two texts it separates
-        # them and streams with the later one.
-        if not self.text_visible:
-            if not value.strip():
-                return
-            self.text_visible = True
-        unsent = self.content_fragments[self.streamed_count :]
-        self.streamed_count = len(self.content_fragments)
-        events.append(("content", "".join(unsent)))
+        if not self.in_call_message:
+            if self.owes_break:
+                text, self.owes_break = self.format.text_break + text, False
+            self.texted = True
+        self.space.append(text)
+        self.text_visible = self.text_visible or bool(text.strip())
+        if self.text_visible:
+            self._emit_space(events)
 
-    def _streamed_content(self):
-        return "".join(self.content_fragments[: self.streamed_count])
+    def _emit_space(self, events):
+        if self.space:
+            events.append(("content", "".join(self.space)))
+            self.space = []
+            self.text_sent = True
 
     def _emit_argument(self, fragment, events):
-        # A held call streams once it has closed and been read as one
-        # (_finish_call): one the output cuts, or that is not returned, has
-        # sent nothing. A started one streams each fragment.
+        # A held call sends nothing until it has closed and been read as one.
         self.argument_fragments.append(fragment)
         if self.call_streams:
-            events.extend(
-                ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
-                for chunk in argument_deltas(fragment)
-            )
+            self._stream_arguments(fragment, events)
 
     def _start_call(self, events):
-        """Stream the open call from here on: its header, then the arguments
-        read so far and each fragment after them."""
-        if not self.streamed_count:
+        """Stream the open call from here on, starting with the arguments read so far."""
+        if not self.text_sent:
             # Whitespace before the first text only framed the calls.
-            self.content_fragments.clear()
-        events.append(self._header())
-        events.extend(
-            ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
-            for chunk in argument_deltas("".join(self.argument_fragments))
-            if chunk
-        )
+            self.space = []
+        header = {
+            "index": len(self.calls),
+            "id": self.call_id,
+            "type": "function",
+            "function": {"name": self.function_name},
+        }
+        events.append(("tool", header))
         self.call_streams = True
+        self._stream_arguments("".join(self.argument_fragments), events)
 
-    def _header(self):
-        return (
-            "tool",
-            {
-                "index": self.call_index,
-                "id": self.call_id,
-                "type": "function",
-                "function": {"name": self.function_name},
-            },
-        )
+    def _stream_arguments(self, text, events):
+        """Send `text` in deltas short enough for one SSE frame each."""
+        for start in range(0, len(text), TOOL_ARGUMENT_DELTA_CHARS):
+            function = {"arguments": text[start : start + TOOL_ARGUMENT_DELTA_CHARS]}
+            events.append(("tool", {"index": len(self.calls), "function": function}))
 
-    def _consumed(self):
-        """Where in the output the text put() has read ends."""
-        return len(self.text) - len(self.pending)
+    def _open_call(self):
+        """Take the call's opening that begins the pending text."""
+        if self.reasoning:
+            self._note_reasoning_bound()
+        self.call_text = [self.pending]
+        self.pending = self.pending[len(self.syntax.call_open) :]
+        self.call_streams = False
+        self.argument_fragments = []
+        self.structured = False
+        self.state = "name"
 
-    def _not_a_call(self, name, events):
-        """An opening that names no function, and the text after it, as
-        content: nothing of a call has streamed yet."""
-        self.state = "content"
-        self.reasoning = False
-        self.call_start = None
-        self.call_id = self.function_name = self.written_name = None
-        self._emit_content(self.syntax.call_open + name, events)
+    def _not_a_call(self, events):
+        """Read an opening that began no call as text, and what follows it again."""
+        opening = self.syntax.call_open
+        self.pending = "".join(self.call_text)[len(opening) :]
+        self.call_text = []
+        self.state = "text"
+        if self.reasoning:
+            self.reasoning_bounds.pop()
+        self._emit_text(opening, events)
+
+    def _function(self, name):
+        """The declared tool that `name` names, else the name as written."""
+        return self.policy.declared_name(name, self.syntax.namespaces) or name
 
     def _begin_call(self, name, events):
-        # A header names its function by the one rule (_call_name): an
-        # opening whose header holds no such name is text, but for a call of
-        # the "json" kind whose header is space alone, which its object may
-        # name once the header closes (body_open, _end_body).
+        # An opening without a usable name is text, except a blank header that a call's
+        # JSON object may name once it closes.
+        syntax = self.syntax
         written = _call_name(name)
-        if written is None and (
-            name.strip(NAME_SPACE) or self.syntax.arguments != "json"
-        ):
-            self._not_a_call(name, events)
+        if written is None and (name.strip(NAME_SPACE) or syntax.arguments != "json"):
+            self._not_a_call(events)
             return
-        self.state = "arguments"
-        self.argument_fragments = []
         self.parameter_count = 0
         self.parameter_names = set()
         self.written_name = written or ""
-        declared = self.policy.declared_name(self.written_name)
-        name = declared or self.written_name
-        self.function_name = name
-        self.call_id = f"call_{self.request_id}_{self.call_index}"
-        self.parameter_types, self.other_types = self.tool_types.of(name)
+        self._name_call(self.written_name)
+        self.call_id = f"call_{self.request_id}_{len(self.calls)}"
         self.arguments_read = False
-        if self.syntax.arguments == "json":
-            # The name's close, then the call's JSON object.
+        if syntax.arguments == "json":
             self.state = "body_open"
-        elif self.syntax.header_close and declared is None:
-            # A message to a name the request declares no tool under is a
-            # call's only where its block opens after the name, as written.
-            self.header_name = name
-            self.state = "header"
-        else:
+        elif not syntax.block_open:
+            self.state = "opened"
+        elif self.written_name in self.policy.names:
             self._open_arguments(events)
+        else:
+            # A message to a declared tool's own name is a call; one to any other name
+            # only if its block opens after the name.
+            self.state = "header"
+
+    def _name_call(self, name):
+        self.function_name = self._function(name)
+        self.parameter_types, self.other_types = self.tool_types.of(self.function_name)
+
+    def _invoked_name(self):
+        """The name in the block's invoke tag: "" if none is whole, None while it may yet be."""
+        tag, close = self.syntax.invoke_open, self.syntax.invoke_close.rstrip()
+        text = self.pending.lstrip(NAME_SPACE)
+        if tag.startswith(text):
+            return None
+        name, closed, _ = text.removeprefix(tag).partition(close)
+        if "<" in name or len(name) >= MAX_NAME_LENGTH + len(close):
+            return ""
+        return self.syntax.read_name(name.strip(NAME_SPACE)) if closed else None
 
     def _open_arguments(self, events):
-        """The arguments of a call of the "tags" kind from their start."""
         self.state = "arguments"
         if self.streaming:
-            # Arguments the projector writes are an object from their start.
+            # Arguments written here are an object from their start.
             self._start_call(events)
         self._emit_argument("{", events)
 
@@ -791,15 +457,12 @@ class StreamingToolCallProjector:
 
     def _begin_parameter(self, name, events):
         name = self.syntax.read_name(name.strip(NAME_SPACE))
-        # A repeated parameter keeps its first value, which may have streamed;
-        # a parameter without a name keeps none.
+        # A repeated parameter keeps its first value; one without a name keeps none.
         kept = name and name not in self.parameter_names
         self.parameter_names.add(name)
         self.parameter_name = name if kept else None
         self.value_types = self.parameter_types.get(name, self.other_types)
-        # A value whose schema gives it no type, or the type string alone, is
-        # its text and streams as it is written; any other waits for its end
-        # to convert.
+        # An untyped value or a string streams as its text; any other converts at its end.
         self.value_streams = not self.value_types or self.value_types == {"string"}
         self.value_started = False
         self.value_parts = []
@@ -840,12 +503,8 @@ class StreamingToolCallProjector:
         self.state = "arguments"
 
     def _end_body(self, text, events):
-        """End a call of the "json" kind at its close, `text` the rest of its
-        object. Its arguments streamed as written, after the object's name
-        (body_arguments), end at the object's own close; an object laid out
-        otherwise is read whole: its arguments, under the syntax's
-        json_arguments_key, or its text as written where it holds none, as a
-        cut call keeps its text."""
+        """End a call of the "json" kind, `text` the rest of its object. An object laid out
+        unlike the template's is read whole, and kept as written where it holds no arguments."""
         if self.state == "body_arguments":
             text = text.rstrip()
             self._emit_argument(text.removesuffix("}"), events)
@@ -858,421 +517,416 @@ class StreamingToolCallProjector:
             arguments = value.get(key) if isinstance(value, dict) else None
             if isinstance(arguments, dict):
                 text = json_codec.dumps(arguments)
-            # A call whose header names no function is the call of the
-            # function its object names, under the rule a header's name
-            # follows (_call_name); one whose object names none is its text.
+            # A call whose header names no function is named by its object.
             named = (
                 _call_name(value.get(self.syntax.json_name_key))
                 if isinstance(value, dict)
                 else None
             )
             if not self.written_name and named is not None:
-                self.function_name = self.policy.declared_name(named) or named
+                self.function_name = self._function(named)
             self._emit_argument(text.strip() or "{}", events)
         self._finish_call(events)
 
     def _finish_call(self, events):
-        """Close the open call. One that has streamed (_start_call) ends as
-        sent. A held one is returned, and streamed whole, where it names a
-        function and its arguments read as a JSON object; otherwise it is the
-        text the model wrote, once the text after it shows where the call
-        ends (_settle_rejected): a call of the "json" kind whose header and
-        object name no function is no call, as an opening that names none is
-        not (_not_a_call). Arguments that are not a JSON object are
-        counted."""
+        """Close the open call. One that was held is returned if it names a function and
+        its arguments are a JSON object; otherwise it is text."""
         if self.syntax.arguments != "json":
             self._emit_argument("}", events)
         arguments = "".join(self.argument_fragments)
         readable = _arguments_object(arguments)
         if not readable:
             self.rejections.append("invalid_arguments")
-        returned = self.call_streams or (readable and bool(self.function_name))
-        if returned and not self.call_streams:
-            if not self.streamed_count:
-                # Whitespace before the first text only framed the calls.
-                self.content_fragments.clear()
-            events.append(self._header())
-            events.extend(
-                ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
-                for chunk in argument_deltas(arguments)
-            )
-        if returned:
-            self.closed_calls.append(
-                {
-                    "id": self.call_id,
-                    "type": "function",
-                    "function": {"name": self.function_name, "arguments": arguments},
-                }
-            )
-            self.call_index += 1
+        self.rejected = not (self.call_streams or (readable and self.function_name))
+        if not self.rejected:
+            if not self.call_streams:
+                self._start_call(events)
+            self._keep_call(arguments)
             self.text_visible = False
-            self.call_start = None
-        else:
-            self.rejected_call = self.call_start
-            self.reasoning = False
-        self.call_id = None
-        self.function_name = None
-        self.written_name = None
-        self.call_streams = False
-        self.argument_fragments = []
-        # A call of the "json" kind ended at its call_close.
-        self.state = "content" if self.syntax.arguments == "json" else "closing"
+        self.state = "closing"
 
-    def _settle_rejected(self, events):
-        """The text of the call _finish_call did not return, as content, once
-        put() has read past the call's close."""
-        start, self.rejected_call, self.call_start = self.rejected_call, None, None
-        self._emit_content(self.text[start : self._consumed()], events)
+    def _keep_call(self, arguments):
+        function = {"name": self.function_name, "arguments": unmark(arguments)}
+        self.calls.append(
+            {"id": self.call_id, "type": "function", "function": function}
+        )
+
+    def _leave_call(self, events):
+        """Go on with the text after a call that has closed. A rejected call is text itself."""
+        self.state = "text"
+        if self.reasoning:
+            self._note_reasoning_bound()
+        if self.rejected:
+            text = "".join(self.call_text)
+            self._emit_text(text[: len(text) - len(self.pending)], events)
+        self.call_text = []
 
     def _next_tag(self, *tags):
-        """The tag of `tags` that the pending text spells first, and where."""
-        found = [(index, tag) for tag in tags if (index := self.pending.find(tag)) >= 0]
-        return min(found) if found else (-1, None)
+        """The tag of `tags` that the pending text spells first, the longest one there, and where."""
+        found = [
+            (index, -len(tag), tag)
+            for tag in tags
+            if (index := self.pending.find(tag)) >= 0
+        ]
+        index, _, tag = min(found) if found else (-1, 0, None)
+        return index, tag
 
-    def _name(self, end, keep=False):
-        """The name the pending text spells up to `end`, taken off the text
-        with `end` unless `end` is kept; "" for a longer one, and None while
-        it may yet end."""
-        index = self.pending.find(end, 0, MAX_NAME_LENGTH + len(end))
-        if index < 0:
-            return None if len(self.pending) < MAX_NAME_LENGTH + len(end) else ""
-        name = self.pending[:index]
-        self.pending = self.pending[index if keep else index + len(end) :]
-        return name
+    @property
+    def _reads_messages(self):
+        """Whether a message may open or close here: in the answer's and between messages, not
+        in the reasoning or a call's."""
+        return bool(self.message_tags) and not (self.reasoning or self.in_call_message)
 
-    def put(self, text, interrupted=False):
-        """The events of `text`, which begins with a call the model opened in
-        its reasoning where `interrupted` (ReasoningSplitter.interrupted)."""
-        self.reasoning = self.reasoning or interrupted
-        if self.call_start is None and self.rejected_call is None:
-            # Outside a call only the text not yet read is kept.
-            self.text = self.pending
+    def _text_tags(self):
+        """The tags that the text here may meet; one of any other kind is text."""
+        if self.reasoning:
+            return self.reasoning_tags
+        return self.message_tags if self._reads_messages else self.answer_tags
+
+    def _read_text(self, events):
+        """Read the text outside calls through its next tag; False if that is yet to come."""
+        tags = self._text_tags()
+        start, tag = self._next_tag(*tags)
+        if tag is None:
+            text, rest = hold_partial(self.pending, *tags)
+        else:
+            text, rest = self.pending[:start], self.pending[start:]
+        if self.structured and not self.reasoning and text.strip():
+            # An answer that starts with text and not with a call is one JSON value.
+            self.structured, self.answer_tags = False, ()
+            return True
+        self._emit_text(text, events)
+        self.pending = rest
+        if tag is None:
+            return False
+        self.separator = False
+        if self._reads_messages:
+            return self._read_message_tag(tag)
+        if tag == self.syntax.call_open:
+            self._open_call()
+            return True
+        # The reasoning's close, or a stray one, which is dropped.
+        if self.reasoning:
+            self._note_reasoning_bound()
+            self.separator = True
+        self.reasoning = self.in_call_message = False
+        self.pending = rest[len(tag) :]
+        return True
+
+    def _read_message_tag(self, tag):
+        """Take `tag`, which begins the pending text between messages or in the answer's; False
+        if the text that tells which tag it is must come first."""
+        call_tag = self.syntax.call_tag
+        if tag == call_tag:
+            # A name before a frame's kind is dropped, once it is whole.
+            end = self.pending.find("<", len(tag), len(tag) + MAX_NAME_LENGTH + 1)
+            if end < 0:
+                if len(self.pending) <= len(tag) + MAX_NAME_LENGTH:
+                    return False
+            else:
+                rest = self.pending[end:]
+                if any(
+                    len(rest) < len(kind) and kind.startswith(rest)
+                    for kind in self.kinds
+                ):
+                    return False
+                if any(rest.startswith(kind) for kind in self.kinds):
+                    self.pending = tag + rest
+                    return True
+        # A tag that begins a longer one waits for the text that tells them apart.
+        if any(
+            len(longer) > len(tag) and longer.startswith(self.pending)
+            for longer in self.message_tags
+        ):
+            return False
+        if tag == call_tag:
+            self.in_call_message = True
+            return True
+        self.pending = self.pending[len(tag) :]
+        if tag == self.format.think_open:
+            self.reasoning = True
+            self._note_reasoning_bound()
+        elif tag in self.format.text_frames:
+            self.owes_break = self.texted
+        return True
+
+    def put(self, text):
+        """The events of the next piece of output."""
         self.pending += text
-        self.text += text
+        self.length += len(text) - text.count(SPELLED_TAG_MARK)
+        if self.call_text:
+            self.call_text.append(text)
         events = []
+        self._read(events)
+        return _unmarked(events)
+
+    def _read(self, events):
+        """Read the pending text as far as it can be told apart: the method of each state takes
+        one step, or returns False where the text that decides it is yet to come."""
+        while self.pending and getattr(self, f"_read_{self.state}")(events):
+            pass
+
+    def _read_opening(self, events):
+        think_open = self.format.think_open
+        if self.pending.startswith(think_open):
+            self.pending = self.pending[len(think_open) :]
+            self.reasoning = True
+            self._note_reasoning_bound()
+        elif think_open.startswith(self.pending):
+            return False
+        self.state = "text"
+        return True
+
+    def _read_name(self, events):
+        # The character that ends the name stays, as it may begin a tag. One too long is none.
+        end = self.pending.find(self.syntax.name_end, 0, MAX_NAME_LENGTH + 1)
+        if end < 0 and len(self.pending) <= MAX_NAME_LENGTH:
+            return False
+        name = self.pending[: max(end, 0)]
+        self.pending = self.pending[len(name) :]
+        self._begin_call(name, events)
+        return True
+
+    def _read_opened(self, events):
+        """An opening was only quoted if the reasoning ends or another call opens before its
+        first argument or its close."""
+        arguments = self.syntax.argument_tags
+        tags = (*arguments, *self._text_tags())
+        start, tag = self._next_tag(*tags)
+        if tag is None:
+            self.pending = hold_partial(self.pending, *tags)[1]
+            return False
+        if tag in arguments:
+            self.pending = self.pending[start:]
+            self._open_arguments(events)
+        else:
+            self._not_a_call(events)
+        return True
+
+    def _read_header(self, events):
+        """The name's close and the block's opening make the message a call. Otherwise it is
+        text, header included, and nothing of a call has streamed."""
+        close = self.syntax.header_close
+        if not self.pending.startswith(close):
+            if close.startswith(self.pending):
+                return False
+            self._not_a_call(events)
+            return True
+        self.pending = self.pending[len(close) :]
+        if self.syntax.invoke_open:
+            self.state = "invoke"
+        else:
+            self._open_arguments(events)
+        return True
+
+    def _read_invoke(self, events):
+        if (name := self._invoked_name()) is None:
+            return False
+        if self.policy.declared_name(name, self.syntax.namespaces) is not None:
+            self._name_call(name)
+        self._open_arguments(events)
+        return True
+
+    def _read_body_open(self, events):
+        # A header that names no function must close; the call's object then names it.
+        close = self.syntax.name_close
+        if len(self.pending) < len(close) and close.startswith(self.pending):
+            return False
+        if not self.written_name and not self.pending.startswith(close):
+            self._not_a_call(events)
+            return True
+        self.pending = self.pending.removeprefix(close)
+        self.state = "body_prefix"
+        return True
+
+    def _read_body_prefix(self, events):
+        """Arguments stream if the object is laid out as the template writes it; any other is
+        read whole at the call's close."""
+        prefix = self.syntax.json_prefix(self.written_name)
+        if self.pending.startswith(prefix):
+            self.pending = self.pending[len(prefix) :]
+            self.state = "body_arguments"
+        elif prefix.startswith(self.pending):
+            return False
+        else:
+            self.state = "body"
+        return True
+
+    def _read_body_arguments(self, events):
+        if self.streaming and self.function_name and not self.arguments_read:
+            # A streaming call starts once its arguments begin as an object, else it is held.
+            first = self.pending.lstrip()
+            if not first:
+                return False
+            self.arguments_read = True
+            if first.startswith("{"):
+                self._start_call(events)
+        if self._read_body(events):
+            return True
+        # A last "}" may be the object's own close, so it waits for the text after it.
+        ready, held = hold_partial(self.pending, self.syntax.call_close)
+        close = len(ready.rstrip()) - 1
+        if close >= 0 and ready[close] == "}":
+            ready, held = ready[:close], ready[close:] + held
+        if ready:
+            self._emit_argument(ready, events)
+        self.pending = held
+        return False
+
+    def _read_body(self, events):
+        end = self.pending.find(self.syntax.call_close)
+        if end < 0:
+            return False
+        self._end_body(self.pending[:end], events)
+        self.pending = self.pending[end:]
+        return True
+
+    def _read_arguments(self, events):
+        # Text between parameters is dropped, but for a tag it may begin.
+        tags = self.syntax.argument_tags
+        start, tag = self._next_tag(*tags)
+        if tag is None:
+            self.pending = hold_partial(self.pending, *tags)[1]
+            return False
+        if tag != self.syntax.call_close:
+            start += len(tag)
+        self.pending = self.pending[start:]
+        if tag == self.syntax.key_open:
+            self.state = "parameter"
+        else:
+            self._finish_call(events)
+        return True
+
+    def _read_parameter(self, events):
+        # A name that meets another tag of the call before its close is dropped.
         syntax = self.syntax
-        while self.pending:
-            if self.rejected_call is not None and self.state == "content":
-                self._settle_rejected(events)
-            if self.state == "output":
-                first = self.pending.lstrip()
-                if not first:
-                    break
-                # A structured answer is one JSON value or tool calls. Once
-                # JSON starts, XML spellings inside its strings are just data.
-                self.state = "content" if first.startswith("<") else "json"
-            if self.state == "json":
-                self._emit_content(self.pending, events)
-                self.pending = ""
-                break
-            if self.state == "content":
-                start, tag = self._next_tag(*self.text_tags)
-                if tag is None:
-                    ready, self.pending = hold_partial(self.pending, *self.text_tags)
-                    self._emit_text(ready, events)
-                    break
-                self._emit_text(self.pending[:start], events)
-                if tag != self.think_close:
-                    # A call's opening, the other tag.
-                    self.call_start = self._consumed() + start
-                    self.state = "name"
-                    self.separator = False
-                elif self.reasoning:
-                    self.reasoning, self.separator = False, True
-                self.pending = self.pending[start + len(tag) :]
-                continue
-            if self.state == "name":
-                # The character that ends the name stays: the arguments drop
-                # it, or read the tag it begins.
-                if (name := self._name(syntax.name_end, keep=True)) is None:
-                    break
-                self._begin_call(name, events)
-                continue
-            if self.state == "header":
-                # What makes the message a call, which the name left in the
-                # text: its name's close and its block's opening. A message
-                # that goes on otherwise is text, its header with it, and
-                # nothing of a call has streamed.
-                close = syntax.header_close
-                if self.pending.startswith(close):
-                    self.pending = self.pending[len(close) :]
-                    self._open_arguments(events)
-                elif close.startswith(self.pending):
-                    break
-                else:
-                    self._not_a_call(self.header_name, events)
-                continue
-            if self.state == "body_open":
-                # The name's close, which the name left in the text. A header
-                # that names no function is a call's only where it closes:
-                # the call is then held until its object names it.
-                close = syntax.name_close
-                if len(self.pending) < len(close) and close.startswith(self.pending):
-                    break
-                if not self.written_name and not self.pending.startswith(close):
-                    self._not_a_call("", events)
-                    continue
-                self.pending = self.pending.removeprefix(close)
-                self.state = "body_prefix"
-                continue
-            if self.state == "body_prefix":
-                # The object's name, as the template writes it, before the
-                # arguments, which then stream as written; an object laid out
-                # otherwise is read whole at the call's close.
-                prefix = syntax.json_prefix(self.written_name)
-                if self.pending.startswith(prefix):
-                    self.pending = self.pending[len(prefix) :]
-                    self.state = "body_arguments"
-                elif prefix.startswith(self.pending):
-                    break
-                else:
-                    self.state = "body"
-                continue
-            if (
-                self.state == "body_arguments"
-                and self.streaming
-                and not self.arguments_read
-                and self.function_name
-            ):
-                # A streaming call starts once its arguments begin as an
-                # object; any other is held, and is text once it closes, as
-                # one that names no function is.
-                first = self.pending.lstrip()
-                if not first:
-                    break
-                self.arguments_read = True
-                if first.startswith("{"):
-                    self._start_call(events)
-            if self.state in ("body_arguments", "body"):
-                end = self.pending.find(syntax.call_close)
-                if end >= 0:
-                    self._end_body(self.pending[:end], events)
-                    self.pending = self.pending[end + len(syntax.call_close) :]
-                    continue
-                if self.state == "body_arguments":
-                    # The object's own close, the last character before the
-                    # call's but for whitespace, waits with that whitespace
-                    # for the text after it.
-                    ready, held = hold_partial(self.pending, syntax.call_close)
-                    close = len(ready.rstrip()) - 1
-                    if close >= 0 and ready[close] == "}":
-                        ready, held = ready[:close], ready[close:] + held
-                    if ready:
-                        self._emit_argument(ready, events)
-                    self.pending = held
-                break
-            if self.state == "arguments":
-                # Text between parameters is dropped, but for a tag it may
-                # begin.
-                tags = syntax.argument_tags
-                start, tag = self._next_tag(*tags)
-                if tag is None:
-                    self.pending = hold_partial(self.pending, *tags)[1]
-                    break
-                self.pending = self.pending[start + len(tag) :]
-                if tag == syntax.key_open:
-                    self.state = "parameter"
-                else:
-                    self._finish_call(events)
-                    if tag == syntax.call_close:
-                        self.state = "content"
-                continue
-            if self.state == "parameter":
-                if (name := self._name(syntax.key_close)) is None:
-                    break
-                self._begin_parameter(name, events)
-                continue
-            if self.state == "value":
-                # Before the value starts, the start of the value_open the
-                # template sets before it waits for the rest.
-                if (
-                    not self.value_started
-                    and len(self.pending) < len(syntax.value_open)
-                    and syntax.value_open.startswith(self.pending)
-                ):
-                    break
-                start, tag = self._next_tag(*syntax.value_ends)
-                if tag is None:
-                    held = hold_partial(self.pending, *syntax.value_ends)[1]
-                    self._put_value(
-                        self.pending[: len(self.pending) - len(held)], events
-                    )
-                    self.pending = held
-                    break
-                self._end_parameter(self.pending[:start], events)
-                # The tag after the close stays for the arguments to read.
-                close = next(
-                    close for close in syntax.value_closes if tag.startswith(close)
-                )
-                self.pending = self.pending[start + len(close) :]
-                continue
-            if self.state == "closing":
-                # After </function>, the template closes the call's block:
-                # with the close of the block the arguments stand in, where
-                # they stand in one, and then the call's.
-                rest = self.pending.lstrip(NAME_SPACE)
-                block = syntax.block_close
-                if block and rest.startswith(block):
-                    self.pending = rest[len(block) :]
-                    continue
-                if rest.startswith(syntax.call_close):
-                    self.pending = rest[len(syntax.call_close) :]
-                elif syntax.call_close.startswith(rest) or (
-                    block and block.startswith(rest)
-                ):
-                    break
-                self.state = "content"
-        if self.rejected_call is not None and self.state == "content":
-            self._settle_rejected(events)
-        return events
+        end, tag = self._next_tag(
+            syntax.key_close, syntax.value_close.strip(), *syntax.argument_tags
+        )
+        if tag is None:
+            # The end of a name too long is enough to drop it.
+            self.pending = self.pending[-MAX_NAME_LENGTH - len(syntax.key_close) :]
+            return False
+        if tag != syntax.key_close:
+            self.state = "arguments"
+            return True
+        name = self.pending[:end] if end <= MAX_NAME_LENGTH else ""
+        self.pending = self.pending[end + len(tag) :]
+        self._begin_parameter(name, events)
+        return True
+
+    def _read_value(self, events):
+        syntax = self.syntax
+        if (
+            not self.value_started
+            and len(self.pending) < len(syntax.value_open)
+            and syntax.value_open.startswith(self.pending)
+        ):
+            return False
+        start, tag = self._next_tag(*syntax.value_ends)
+        if tag is None:
+            text, self.pending = hold_partial(self.pending, *syntax.value_ends)
+            self._put_value(text, events)
+            return False
+        self._end_parameter(self.pending[:start], events)
+        # The tag after the close, if any, stays for the arguments to read.
+        closes = (each for each in syntax.value_closes if tag.startswith(each))
+        self.pending = self.pending[start + len(next(closes, "")) :]
+        return True
+
+    def _read_closing(self, events):
+        # The close of the arguments' block, if any, and the call's own close may follow.
+        rest = self.pending.lstrip(NAME_SPACE)
+        block, close = self.syntax.block_close, self.syntax.call_close
+        if block and rest.startswith(block):
+            self.pending = rest[len(block) :]
+            return True
+        if rest.startswith(close):
+            self.pending = rest[len(close) :]
+            self.in_call_message = False
+        elif close.startswith(rest) or (block and block.startswith(rest)):
+            return False
+        self._leave_call(events)
+        return True
 
     @property
     def in_call(self):
         """Whether the output so far ends inside a call, past its opening."""
-        return self.state in (
-            "name",
-            "header",
-            "arguments",
-            "parameter",
-            "value",
-            "body_open",
-            "body_prefix",
-            "body_arguments",
-            "body",
-        )
+        return self.state not in ("opening", "text", "closing")
 
-    def finish(self, incomplete):
-        """The content and calls of the output, and the events the stream
-        still owes for what put() held back.
+    def _end_in_call(self, events):
+        """Take one step to the close of the call that the output ended in."""
+        if self.state == "name":
+            name, self.pending = self.pending, ""
+            self._begin_call(name, events)
+        elif self.state == "header" or (
+            self.state == "body_open" and not self.written_name
+        ):
+            self._not_a_call(events)
+        elif self.state in ("opened", "invoke"):
+            self._open_arguments(events)
+        elif self.state == "value":
+            self.pending = ""
+            self._end_parameter("", events)
+        elif self.state in ("arguments", "parameter"):
+            self.pending = ""
+            self._finish_call(events)
+        else:
+            text = self.pending if self.state in ("body_arguments", "body") else ""
+            self.pending = ""
+            self._end_body(text, events)
 
-        Output cut short, by the token limit or a stop sequence inside a
-        call, drops the call it cut where it was held, having streamed
-        nothing: a call that did not close is not a call. A call that had
-        started streaming ends with the arguments it streamed (cut_call). Other output that ends inside a call
-        closes the call, what it held back after a value being the start of
-        the value's close. Cut output with a call, made or cut, has the
-        content the stream published, which leaves out whitespace that no
-        visible text has followed since the start or the last call.
-        Otherwise the content is the text outside calls without whitespace
-        that only frames them and, when cut, a trailing partial tag."""
+    def finish(self, at_length=False, stopped=False):
+        """The events still owed. Output cut `at_length` or `stopped` by a stop sequence drops
+        a held call and ends a streamed one incomplete, and in_call stays true; other output
+        closes its open call."""
         events = []
-        cut_call = incomplete and self.in_call
-        streamed_cut = None
-        if cut_call:
+        cut = at_length or stopped
+        if self.state == "opening":
+            self.state = "text"
+        elif self._reads_messages and self.pending.startswith(self.syntax.call_tag):
+            # Output that ends in a message's header: one that names nothing is dropped, and
+            # one that names something is a call's opening.
+            self.in_call_message = self._names_something(self.pending)
+            if not self.in_call_message:
+                self.pending = ""
+        elif self.state == "opened" and self.reasoning and cut:
+            self._not_a_call(events)
+        self._read(events)
+        while self.in_call and not cut:
+            self._end_in_call(events)
+            self._read(events)
+        if self.in_call:
+            self.pending = ""
             self.rejections.append("cut")
             if self.call_streams:
-                # Nothing is retracted: the call ends incomplete, with the
-                # arguments it streamed.
-                streamed_cut = {
-                    "id": self.call_id,
-                    "type": "function",
-                    "function": {
-                        "name": self.function_name,
-                        "arguments": "".join(self.argument_fragments),
-                    },
-                }
-                self.cut_call = self.call_id
+                # What was streamed cannot be retracted: the call ends incomplete.
+                self._keep_call("".join(self.argument_fragments))
+        elif self.state == "closing":
             self.pending = ""
-            self.state = "content"
-            self.call_id = self.function_name = self.written_name = self.call_start = (
-                None
-            )
-            self.call_streams = False
-            self.argument_fragments = []
-        if not incomplete:
-            if self.state == "name":
-                # Output that ends in a call's name ends the name there.
-                name, self.pending = self.pending, ""
-                self._begin_call(name, events)
-            if self.state == "header":
-                # Output that ends before the call's block opens holds none.
-                self._not_a_call(self.header_name, events)
-            if self.state == "value":
-                self.pending = ""
-                self._end_parameter("", events)
-            if self.state in ("arguments", "parameter"):
-                self.pending = ""
-                self._finish_call(events)
-            if self.state == "body_open" and not self.written_name:
-                self._not_a_call("", events)
-            if self.state in ("body_open", "body_prefix", "body_arguments", "body"):
-                text, self.pending = self.pending, ""
-                if self.state in ("body_open", "body_prefix"):
-                    text = ""
-                self._end_body(text, events)
-        if self.state == "closing":
-            self.pending = ""
-            self.state = "content"
-        if self.rejected_call is not None:
-            self._settle_rejected(events)
-        if (
-            self.state in ("content", "output", "json")
-            and self.pending
-            and not (
-                incomplete
-                and any(tag.startswith(self.pending) for tag in self.text_tags)
-            )
-        ):
-            if self.reasoning:
-                self._emit_text(self.pending, events)
-            else:
-                self.content_fragments.append(self.pending)
-        elif self.closed_calls or cut_call:
-            # Whitespace held after the last text only framed the calls.
-            del self.content_fragments[self.streamed_count :]
-        self.pending = ""
-        calls = list(self.closed_calls)
-        if streamed_cut is not None:
-            calls.append(streamed_cut)
-        streamed = self._streamed_content()
-        content = (
-            streamed
-            if (calls or cut_call) and incomplete
-            else "".join(self.content_fragments)
+            self._leave_call(events)
+        # The limit drops a tag of the answer that it cut.
+        cut_tag = at_length and any(
+            tag.startswith(self.pending) for tag in self._text_tags()
         )
-        if unsent := content[len(streamed) :]:
-            events.append(("content", unsent))
-        return content, calls, events
+        if self.reasoning or not cut_tag:
+            self._emit_text(self.pending, events)
+        if not (self.calls or self.in_call):
+            self._emit_space(events)
+        return _unmarked(events)
+
+    def _names_something(self, header):
+        """Whether `header`, the start of a message, holds more than a frame's or a call's does."""
+        opening = self.syntax.call_open
+        name = header.removeprefix(self.syntax.call_tag)
+        name = name.removeprefix(self.syntax.name_open).split("<", 1)[0]
+        return bool(name.strip(NAME_SPACE)) and not any(
+            tag.startswith(header) for tag in (*self.message_tags, opening)
+        )
 
 
-# The policy of a request that offers no tool: where a call ends does not
-# depend on the tools it may name (read_call).
-_NO_TOOLS = ToolPolicy(
-    schemas={}, required=False, parallel=True, strict=frozenset(), constrained=False
-)
-
-
-def read_call(texts, syntax, think_close):
-    """How many of `texts`, each the text of a token of an output from a
-    call's opening in its reasoning on, are the call's, and whether the
-    reasoning goes on after it, as the projector reads them: an opening that
-    names no function ends the reasoning, and a call may hold its close's
-    text in a value or leave its close out."""
-    projector = StreamingToolCallProjector(
-        _NO_TOOLS, "", syntax=syntax, think_close=think_close
-    )
-    projector.reasoning = True
-    count, closed = 0, None
-    for count, text in enumerate(texts, 1):
-        projector.put(text)
-        if projector.state == "closing":
-            # Its arguments' close, after which its own may follow.
-            closed = closed or count
-        elif projector.state == "content" and (
-            projector.closed_calls or not projector.reasoning
-        ):
-            if closed and text != syntax.call_close:
-                count = closed
-            return count, projector.reasoning
-    return count, True
-
-
-# Why a call the model wrote was not returned whole: its arguments are not a
-# JSON object (as text where it was held, as sent where it had streamed), or
-# the output ended before it closed (dropped where it was held, ended
-# incomplete where it had streamed). A call is returned whatever tool it
-# names: a client answers one it does not have, as it answers any call that
-# fails, and the model goes on, where text in its place ends the turn.
+# Why a call was not returned whole. Naming an unknown tool is no reason: a client answers
+# such a call with an error and the model goes on, while text in its place ends the turn.
 REJECTED_CALL_REASONS = ("invalid_arguments", "cut")
 _REJECTED_CALL_WORDS = {
     "invalid_arguments": "arguments not a JSON object",
@@ -1280,37 +934,17 @@ _REJECTED_CALL_WORDS = {
 }
 
 
-class RejectedCalls:
-    """How many calls the server has not returned, by reason, for /status
-    and Prometheus."""
+class Counts:
+    """Counts by name, from several threads; `names` are reported from 0 on."""
 
-    def __init__(self):
+    def __init__(self, names=()):
         self._lock = threading.Lock()
-        self._counts = dict.fromkeys(REJECTED_CALL_REASONS, 0)
+        self._counts = dict.fromkeys(names, 0)
 
-    def add(self, reasons):
+    def add(self, names):
         with self._lock:
-            for reason in reasons:
-                self._counts[reason] += 1
-
-    def stats(self):
-        with self._lock:
-            return dict(self._counts)
-
-
-class KeywordCounts:
-    """How many times the server has generated a best-effort answer without
-    each schema keyword its grammar does not enforce, for /status and
-    Prometheus."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._counts = {}
-
-    def add(self, keywords):
-        with self._lock:
-            for keyword in keywords:
-                self._counts[keyword] = self._counts.get(keyword, 0) + 1
+            for name in names:
+                self._counts[name] = self._counts.get(name, 0) + 1
 
     def stats(self):
         with self._lock:
@@ -1327,18 +961,11 @@ def rejected_calls_line(reasons):
     )
 
 
-def argument_deltas(arguments):
-    # Keep individual SSE frames bounded even when a tool has a large string
-    # argument. Callers preserve fragment order.
-    for offset in range(0, len(arguments), TOOL_ARGUMENT_DELTA_CHARS):
-        yield arguments[offset : offset + TOOL_ARGUMENT_DELTA_CHARS]
-
-
 @dataclass(slots=True)
 class Block:
     """One block of output: the reasoning, a run of text or a tool call."""
 
-    kind: str  # "reasoning", "text" or "tool"
+    kind: str  # "reasoning", "text", "tool" or, in Responses alone, "compaction"
     # The text streamed into the block, or a call's argument fragments.
     parts: list[str]
     call_id: str | None = None
@@ -1352,13 +979,8 @@ class Block:
 
 
 class BlockSequencer:
-    """Output in order as blocks, one open at a time: the reasoning, each run
-    of text, each tool call. A new kind or a tool header closes the open
-    block. Messages and Responses render the same sequence, streamed or not;
-    each callback receives a block with its position. What sets the texts
-    of two of the model's messages apart in one text (text_break of the
-    request's chat_format) stands inside a block and begins none: two texts
-    in two blocks are apart already."""
+    """Output as blocks in order, one open at a time; each callback receives a block and
+    its position. The break between two messages' texts begins no block."""
 
     def __init__(self, on_open=None, on_delta=None, on_close=None, chat_format=None):
         self.on_open = on_open
@@ -1399,7 +1021,7 @@ class BlockSequencer:
             self._append(text)
 
     def tool(self, delta):
-        """A projected tool delta: a call's header or its arguments."""
+        """A call's delta: its header or a part of its arguments."""
         function = delta["function"]
         if "name" in function:
             self._start(Block("tool", [], call_id=delta["id"], name=function["name"]))
@@ -1407,8 +1029,7 @@ class BlockSequencer:
             self._append(arguments)
 
     def finish(self, incomplete, reasoning_open):
-        """Close the open block, cut if the output was cut inside it, and end
-        with an empty text block when there is neither text nor a call."""
+        """Close the open block, and add an empty text block if there is no text and no call."""
         if self.open is not None:
             cut = incomplete and (self.open.kind != "reasoning" or reasoning_open)
             self._close("incomplete" if cut else "completed")
@@ -1422,8 +1043,7 @@ def _validate(validator, value):
     try:
         validator.validate(value)
     except AttributeError as error:
-        # referencing's draft 3 crawls the keys of an extends object as schemas
-        # whenever a reference lookup scans the document for identifiers.
+        # Where only a $ref leads, no meta-schema has checked an $id to be a string.
         raise SchemaEvaluationError(
             "schema reference could not be evaluated"
         ) from error

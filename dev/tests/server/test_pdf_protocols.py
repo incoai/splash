@@ -85,7 +85,6 @@ class PdfProtocolTests(unittest.TestCase):
                         runtime,
                         tokenizer=ImagePadTokenizer(),
                         max_context=65536,
-                        timeout=10,
                     )
                     try:
                         body = {"model": "test-model", "stream": stream}
@@ -132,7 +131,6 @@ class PdfProtocolTests(unittest.TestCase):
             runtime,
             tokenizer=ImagePadTokenizer(),
             max_context=65536,
-            timeout=10,
         )
         self.addCleanup(harness.close)
         body = {
