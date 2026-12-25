@@ -132,6 +132,8 @@ class DefaultReasoningTests(unittest.TestCase):
             ("qwen4", "low", "off", False),
             ("qwen4", "none", "high", True),
             ("qwen38", "none", "none", False),
+            ("qwen38", "none", "medium", True),
+            ("qwen38", "low", "none", False),
         ):
             for name in (family, f"{family}_gguf"):
                 with self.subTest(template=name, default=default, effort=effort):
@@ -166,10 +168,7 @@ class DefaultReasoningTests(unittest.TestCase):
         self.assertIn(b"Unexpected preserve_thinking yes", payload)
 
     def test_an_effort_the_template_rejects_is_served_as_its_alias_said_once(self):
-        # Qwen4's template takes low, high, xhigh and off alone: medium is
-        # served as high and max as xhigh, from any API or a request's
-        # chat_template_kwargs. The log says each once, and /status lists
-        # them.
+        # Qwen4's template takes low, high, xhigh and off alone.
         templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
         harness = self.harness(
             tokenizer=fixtures.TemplateTokenizer(
@@ -479,9 +478,7 @@ class ServerReasoningEffortTests(unittest.TestCase):
         self.assertEqual(forced.backend.runtime.requests, [])
 
     def test_models_and_status_report_the_effort_in_force(self):
-        # A request's effort decides nothing, so /v1/models lists none for a
-        # client to offer, as for a model that decides itself; /status names
-        # the effort every request gets.
+        # /v1/models lists none, as a request's effort decides nothing.
         for effort in (None, "none", "high"):
             with self.subTest(effort=effort):
                 harness = self.harness(effort)

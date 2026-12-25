@@ -12,11 +12,7 @@
 
 namespace splash::metal {
 
-// A vector that keeps up to Capacity elements in its own storage and moves to
-// the heap only past that. Dispatch bindings use it so a dispatch with the
-// production binding count costs no allocation. Iterators, pointers and
-// references are invalidated by growth, as with std::vector, and also by
-// moving an inline vector, since its elements live inside the object.
+// A vector that keeps up to Capacity elements in its own storage; moving an inline one invalidates references.
 template <class T, size_t Capacity>
 class InlineVector final {
   static_assert(Capacity > 0 && Capacity <= UINT32_MAX,
@@ -66,8 +62,6 @@ public:
 
   [[nodiscard]] size_t size() const noexcept { return size_; }
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-  [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
-  // True while the elements live in this object's own storage.
   [[nodiscard]] bool isInline() const noexcept { return data_ == inlineData(); }
 
   [[nodiscard]] T *data() noexcept { return data_; }
@@ -103,8 +97,7 @@ public:
   void push_back(const T &value) { emplace_back(value); }
   void push_back(T &&value) { emplace_back(std::move(value)); }
 
-  // Inserts [first, last) before position; appending is the common case. The
-  // range must not refer into this vector.
+  // The range must not refer into this vector.
   template <class Iterator>
   iterator insert(const_iterator position, Iterator first, Iterator last) {
     const size_t offset = static_cast<size_t>(position - data_);
@@ -123,8 +116,8 @@ public:
     size_ = 0;
   }
 
-  // Drops the elements past count, or appends value-initialized ones up to it.
-  void resize(size_t count) {
+  // `value` must not refer into this vector.
+  void resize(size_t count, const T &value = T()) {
     if (count <= size_) {
       std::destroy(data_ + count, data_ + size_);
       size_ = static_cast<decltype(size_)>(count);
@@ -132,7 +125,7 @@ public:
     }
     reserve(count);
     while (size_ < count)
-      place();
+      place(value);
   }
 
 private:
@@ -157,7 +150,6 @@ private:
       emplace_back(*first);
   }
 
-  // Moves the elements into heap storage of at least count elements.
   void grow(size_t count) {
     if (count > UINT32_MAX)
       throw std::length_error("inline vector capacity exceeds 32 bits");
@@ -171,7 +163,7 @@ private:
     capacity_ = static_cast<uint32_t>(count);
   }
 
-  // Leaves other empty and inline; steals heap storage, moves inline elements.
+  // Leaves other empty and inline.
   void take(InlineVector &&other) noexcept {
     if (!other.isInline()) {
       data_ = std::exchange(other.data_, other.inlineData());
@@ -184,7 +176,6 @@ private:
     other.clear();
   }
 
-  // Destroys the elements and returns to empty inline storage.
   void release() noexcept {
     clear();
     if (!isInline())

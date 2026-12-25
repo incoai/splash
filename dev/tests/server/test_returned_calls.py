@@ -1,13 +1,5 @@
-"""Which calls the model writes are returned as calls, in every dialect,
-streamed or not: a call is returned under the declared tool its name names,
-whatever its case, and one whose name matches no declared tool, or several,
-under the name the model wrote; a call named as no tool could be, and a held
-call whose arguments are not a JSON object, are the text the model wrote,
-while one that streamed ends as it was sent. A call the output cuts, by the
-token limit or a stop sequence, is dropped where it was held and ends with
-the arguments it sent where it streamed, the text before it kept and the
-finish reason the true one; the server counts each call it does not return
-and says so in one line."""
+"""Which calls the model writes are returned as calls, in every dialect, streamed or
+not, and which are text or counted as cut."""
 
 import json
 import unittest
@@ -19,13 +11,13 @@ from unittest import mock
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server import test_partial_tool_output as partial
 from dev.tests.tool_output import (
-    project,
+    Reader,
     put,
+    read_output,
     streamed_arguments,
     streamed_text,
     tool_policy,
 )
-from server import output as output_module
 from server import server as api
 from server.chat_format import GLM_ARGS, INKLING2, INKLING2_JSON, QWEN_XML
 from server.tool_schema import MAX_NAME_LENGTH
@@ -41,9 +33,8 @@ MODEL, THINKING, TEXT, END, JSON_CALL = (
     "<|end_message|>",
     "<|content_invoke_tool_json|>",
 )
-# The output of Inkling 2 asked to print its own call syntax, as the probe
-# saw it (serving-probe-api.md, K2): the model's message named "then", whose
-# body is another call's header and object, not a JSON object.
+# Inkling 2 asked to print its own call syntax: a message named "then" that holds
+# another call's header and object.
 THEN_CALL = (
     MODEL
     + " then "
@@ -106,9 +97,8 @@ def calls_of(items):
 
 
 class InklingHarness:
-    """A server whose chat format is Inkling 2's, with the weather tool, its
-    tags each a token of the fake vocabulary and the model's output the
-    text of a plan's tokens."""
+    """A server of Inkling 2's format with the weather tool, whose tags are tokens of
+    the fake vocabulary."""
 
     TAGS = (MODEL, THINKING, TEXT, END, JSON_CALL)
 
@@ -165,11 +155,8 @@ def _pieces(text, tags):
 
 class RejectedCallTests(unittest.TestCase):
     def test_a_call_of_an_undeclared_tool_is_returned_in_every_dialect(self):
-        # #899: after its reasoning, Qwen3.8-Flash-Next called a tool the
-        # request does not declare (only weather), without parameters. The
-        # call comes back as the call it is, which a client answers as it
-        # answers a call of any tool it does not have, where its text in the
-        # answer ended the agent's turn.
+        # A client answers it as any tool it does not have; its text in the answer would
+        # end the agent's turn.
         call = (
             "<tool_call>\n<function=davinci-resolve_timeline_list>\n</function>\n"
             "</tool_call>"
@@ -214,9 +201,7 @@ class RejectedCallTests(unittest.TestCase):
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
     def test_inkling_s_call_whose_body_is_no_object_is_text_not_a_500(self):
-        # The probe's K2: a call to "then" whose arguments are not JSON came
-        # back as a call, and as a 500 from a complete Messages response. Its
-        # body is another call's header and object: no arguments.
+        # Its body is another call's header and object: no arguments.
         for path in PATHS:
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
@@ -317,11 +302,11 @@ class RejectedCallTests(unittest.TestCase):
             )
             for streaming in (False, True):
                 with self.subTest(name=name, streaming=streaming):
-                    projector = output_module.StreamingToolCallProjector(
+                    reader = Reader(
                         policy, "test", syntax=QWEN_XML, streaming=streaming
                     )
-                    events = put(projector, call, 1)
-                    content, calls, owed = projector.finish(False)
+                    events = put(reader, call, 1)
+                    content, calls, owed = reader.finish(False)
                     self.assertEqual(
                         [value["function"]["name"] for value in calls], [name]
                     )
@@ -350,10 +335,7 @@ class RejectedCallTests(unittest.TestCase):
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
     def test_inkling_s_named_message_is_the_block_its_kind_opens(self):
-        # The model may name its message before the kind, as its template
-        # names a tool's: named reasoning and text are reasoning and text, as
-        # the vendor's response_template reads them, not a call whose
-        # arguments are no object, returned as its tags and counted.
+        # As the vendor's response_template reads them.
         written = (
             MODEL
             + "weather"
@@ -398,10 +380,7 @@ class RejectedCallTests(unittest.TestCase):
                         )
 
     def test_inkling_s_output_cut_at_a_message_s_opening_ends_before_it(self):
-        # Inkling opens its every message with <|message_model|>, so
-        # max_tokens 1 cuts its answer there, as a limit may after any
-        # block: the answer holds no tag, and no call is counted cut, with
-        # tools or without.
+        # Every message opens with <|message_model|>, where max_tokens 1 cuts.
         cases = list(product(PATHS, (False, True), (True, False)))
         for written, text in (
             (MODEL, ""),
@@ -422,12 +401,8 @@ class RejectedCallTests(unittest.TestCase):
             self.assertEqual(status["tool_calls"]["rejected"]["cut"], 0)
 
     def test_a_call_named_as_no_tool_could_be_is_its_text_in_every_dialect(self):
-        # A name a tool could not be declared under is no name, whether a
-        # header or Inkling's object gives it: its call is the text the model
-        # wrote, as an opening that names no function is, and no client is
-        # sent the name. Qwen's header that misses its close reads up to the
-        # parameter's, a line break and a tag in it; Inkling's object names
-        # its call with a name one character too long, or with a line break.
+        # Qwen's header that misses its close reads up to the parameter's; Inkling's
+        # object gives a name too long or with a line break.
         qwen = (
             "<tool_call>\n<function=weather\n<parameter=city>\nParis\n"
             "</parameter>\n</function>\n</tool_call>"
@@ -458,11 +433,8 @@ class RejectedCallTests(unittest.TestCase):
                         self.assertIn(end, ("stop", "end_turn", "completed"))
 
     def test_a_call_s_name_follows_one_rule_from_any_header_or_object(self):
-        # Each syntax's header, and Inkling's object where its header names
-        # none, name a function by the rule a tool's name follows: 256
-        # characters name one, and 257, 10 KB, a line break, a tag's bracket
-        # or a name not in NFC name none, so the call is the text the model
-        # wrote, held or streamed, read whole or in pieces.
+        # A tool's own: at most 256 characters, NFC, without a line break or a tag's
+        # bracket.
         policy = tool_policy({"weather": partial.SCHEMA})
 
         def inkling(header, name):
@@ -506,11 +478,11 @@ class RejectedCallTests(unittest.TestCase):
                 text = layout(name)
                 for size, streaming in product((1, 5, None), (False, True)):
                     with self.subTest(text=text[:48], size=size, streaming=streaming):
-                        projector = output_module.StreamingToolCallProjector(
+                        reader = Reader(
                             policy, "test", syntax=syntax, streaming=streaming
                         )
-                        events = put(projector, text, size)
-                        content, calls, owed = projector.finish(False)
+                        events = put(reader, text, size)
+                        content, calls, owed = reader.finish(False)
                         events += owed
                         if name == longest:
                             self.assertEqual(content, "")
@@ -525,11 +497,15 @@ class RejectedCallTests(unittest.TestCase):
                                 [(longest, '{"city":"Paris"}')],
                             )
                         else:
-                            self.assertEqual((content, calls), (text, []))
-                            self.assertEqual(streamed_text(events), text)
+                            # The close of a message that opened no call is dropped; a call
+                            # that its object does not name either is its text, close and all.
+                            nameless = text.startswith(MODEL + JSON_CALL)
+                            written = text if nameless else text.removesuffix(END)
+                            self.assertEqual((content, calls), (written, []))
+                            self.assertEqual(streamed_text(events), content)
                             self.assertNotIn("tool", [kind for kind, _ in events])
 
-    def test_the_projector_returns_an_undeclared_call_however_it_arrives(self):
+    def test_the_reader_returns_an_undeclared_call_however_it_arrives(self):
         policy = tool_policy({"weather": partial.SCHEMA})
         call = (
             "<tool_call>\n<function=search>\n<parameter=q>\nx\n</parameter>\n"
@@ -537,7 +513,9 @@ class RejectedCallTests(unittest.TestCase):
         )
         for size in (None, 1, 3, 7):
             with self.subTest(size=size):
-                content, calls, events = project("A " + call + " B", policy, size=size)
+                content, calls, events = read_output(
+                    "A " + call + " B", policy, size=size
+                )
                 self.assertEqual(content, "A  B")
                 self.assertEqual(
                     [
@@ -646,11 +624,8 @@ class CutCallTests(unittest.TestCase):
                     self.assertEqual(calls_of(items), ['{"city":"' + value + '"}'])
 
     def test_a_call_a_stop_sequence_cuts_ends_as_each_mode_ends_one(self):
-        # Dropped from a complete response; a stream, which sent the call,
-        # ends it incomplete. The finish reason is the stop in both, and
-        # Responses' end_turn holds: no call counts as made.
-        # The probe: stop ["Paris"] inside the call returned finish "stop"
-        # with arguments {"city":".
+        # Dropped from a complete response, incomplete in a stream; no call counts as
+        # made.
         text = "Checking.\n" + partial.PARIS
         tokenizer, token_ids = partial.character_tokenizer(text)
         for path in PATHS:

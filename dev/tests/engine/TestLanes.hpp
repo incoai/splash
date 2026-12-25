@@ -17,7 +17,7 @@ namespace splash::test {
 // lanes the tests' patterns were written for; 9, whose step of a verify block
 // a lane (model::ExecutionLimits::stepRows) passes the decode tiles' 128 rows,
 // onto the prefill tile where that takes it (ops::prefillTakes,
-// ops::kMaximumFineStagedRows); each side of 16 and 24, where it passes
+// ops::kMaximumStagedRows); each side of 16 and 24, where it passes
 // another 128 rows; each side of 32, where it reaches a step's most rows and a
 // lane passes a word of lanes; and `most`.
 [[nodiscard]] inline std::vector<uint32_t> checkedLanes(uint32_t most) {

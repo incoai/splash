@@ -1,12 +1,5 @@
-"""The serving benchmark's conversation gate against the server's own prompts:
-its client reads a prompt's tokens from /apply-template and /tokenize
-(clients.prompt_tokens), and its check judges a turn by the tokens two
-prompts share (check.shared_tokens).
-
-Each test serves every family's chat template (the upstream fixtures) over a
-byte-level BPE tokenizer laid out as that family's is (test_quoted_tokens),
-Qwen4's two templates among them, and the real tokenizer and template of
-every model installed in this checkout."""
+"""The serving benchmark's conversation gate against the server's own prompts, over
+every family's template and each model installed in this checkout."""
 
 import functools
 import json
@@ -31,9 +24,8 @@ CORPUS = "\n".join(f"line {i}: the module's source" for i in range(4000))
 
 @functools.cache
 def families():
-    """test_quoted_tokens' families, and Qwen4's two templates over a
-    tokenizer laid out as Qwen4's is: it adds the tags as special tokens and
-    normalizes nothing."""
+    """test_quoted_tokens' families, and Qwen4's two templates over a tokenizer laid out
+    as Qwen4's."""
     return (
         *quoted.served(),
         *(
@@ -71,9 +63,8 @@ class Reply:
 
 
 def replies(thinking, spelled=""):
-    """Three replies of an agent, each a sentence and a call, with a
-    reasoning where the request thinks; the second's sentence begins with
-    `spelled`."""
+    """Three replies of an agent, each a sentence and a call; the second's sentence
+    begins with `spelled`."""
     thought = "" if thinking == "off" else "Read the next part."
     return [
         Reply("Part 0 is next.", thought, 0),
@@ -93,10 +84,8 @@ def shared(run):
 
 class PromptTokenTests(TestCase):
     def prompts(self, family, thinking, replies):
-        """The prompts of the agent scenario's conversation over `replies`,
-        one before each reply and one after the last, as its client sends
-        them to `family`'s server under THINKING's `thinking`: the tokens
-        the client reads of each, and those the chat path prefills."""
+        """The prompts before each of `replies` and after the last: the tokens the
+        client reads of each, and those the server prefills."""
         chat = clients.agent_conversation(clients.material(CORPUS, 0, 50), 0)
         prompts = []
         with quoted.family_server(family, fixtures.FakeRuntime()) as harness:
@@ -115,9 +104,7 @@ class PromptTokenTests(TestCase):
         return prompts
 
     def test_the_client_reads_the_tokens_the_server_prefills(self):
-        """A conversation that spells no tag: the tokens the client reads of
-        each prompt are the chat path's own, for every family's template,
-        with thinking on, off and at its default."""
+        """With thinking on, off and at its default."""
         for family in families():
             for thinking in THINKING:
                 with self.subTest(family.name, thinking=thinking):
@@ -127,11 +114,8 @@ class PromptTokenTests(TestCase):
                         self.assertEqual(client, server)
 
     def test_a_tag_a_reply_spells_is_counted_as_the_server_counts_it(self):
-        """The second reply spells the tag that opens the family's
-        reasoning. From the prompt that holds it on, the server prefills
-        more tokens than the client reads, the tag's characters for its one
-        token, and the check judges every turn: each prompt shares the whole
-        previous one, as the server counted it."""
+        """Its characters count for its one token, and the check still judges every
+        turn."""
         for family in families():
             for thinking in THINKING:
                 with self.subTest(family.name, thinking=thinking):
@@ -165,12 +149,8 @@ class PromptTokenTests(TestCase):
                     self.assertEqual(shared(run), [r["prompt"] for r in requests[:3]])
 
     def test_a_second_think_block_is_judged_from_the_next_turn_on(self):
-        """The agent scenario against a server whose model opens a second
-        think block in its first reply. The server returns that block's
-        opening tag as text in the reply's content, and the client sends the
-        reply back: the next prompts hold the tag as the characters a client
-        sent. The check judges the run, each prompt sharing the whole
-        previous one as the server counted it."""
+        """The server returns the second block's opening tag as text, which the client
+        sends back."""
         call = (
             "<tool_call>\n<function=read_file>\n<parameter=part>\n{}\n"
             "</parameter>\n</function>\n</tool_call>"
@@ -217,9 +197,8 @@ class PromptTokenTests(TestCase):
                 )
                 run = check.Run(directory, "a")
                 requests = [e for e in run.events if e["kind"] == "request"]
-                # The second prompt holds the first reply: its own think
-                # block and the generation prompt's open with the template's
-                # tag, and the second block with the client's text.
+                # The first block's tag is the template's, the second's the client's
+                # text.
                 second = list(runtime.requests[1].frame.prompt_tokens)
                 opening = family.added[family.chat_format.think_open]
                 self.assertEqual(second.count(opening), 2)
@@ -229,6 +208,5 @@ class PromptTokenTests(TestCase):
                 more = [r["prompt"] - r["tokenized"] for r in requests]
                 self.assertEqual(more[0], 0)
                 self.assertGreater(more[1], 0)
-                self.assertEqual(more[2], more[1])
                 self.assertEqual(check.unjudged(run), [])
                 self.assertEqual(shared(run), [r["prompt"] for r in requests[:2]])

@@ -7,21 +7,14 @@
 namespace splash::model {
 namespace {
 
-// Attaches a Prism ML GGUF's input rotation, which gguf::planImages checked
-// names every quantized tensor of the target and its token table: every block
-// projection multiplies H (D x) (ops::InputRotation), the token table gathers
-// D (H r), and the GDN writes its value heads grouped, the order of the
-// rotated output projection's inputs. One signs buffer per input width; the
-// manifest fingerprint covers the signs.
+// Attaches a Prism ML GGUF's input rotation, which gguf::planImages checked: block projections multiply H (D x), the
+// token table gathers D (H r), and the GDN writes its value heads grouped.
 void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const GgufRotation &rotation) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   std::map<uint32_t, metal::MetalBuffer> signs;
-  std::string identity = weights.manifestFingerprintSha256 + " input rotation";
   for (const auto &[width, values] : rotation.signs) {
     metal::MetalBuffer buffer = backend.allocateBuffer(width, metal::BufferStorage::Shared, "rotation-signs");
     std::memcpy(buffer.contents(), values.data(), width);
-    identity += " " + std::to_string(width) + ":" +
-                weightDigest(std::span(reinterpret_cast<const uint8_t *>(values.data()), values.size()));
     signs.emplace(width, std::move(buffer));
   }
   const auto signsOf = [&](uint32_t width) {
@@ -36,36 +29,25 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
       rotate(mixer.outputProjection);
     }, layer.mixer);
     if (auto *gdn = std::get_if<QwenGdnWeights>(&layer.mixer)) gdn->outputHeadOrder = ops::GdnHeadOrder::Grouped;
-    rotate(layer.gateProjection);
-    rotate(layer.upProjection);
-    rotate(layer.downProjection);
+    rotate(layer.ffn.gate);
+    rotate(layer.ffn.up);
+    rotate(layer.ffn.down);
   }
   rotate(weights.logitsProjection);
   weights.tokenEmbedding.rotation.signs = signsOf(weights.tokenEmbedding.inputSize);
-  weights.manifestFingerprintSha256 = weightDigest(identity);
   weights.actualAllocatedBytes += metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
 }
 
 } // namespace
 
-const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &) noexcept { return nullptr; }
-std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept {
-  return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
-}
-
-Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                                  const QwenTargetFiles &files) {
-  const auto readFfn = [&](WeightFile &file, Qwen3_8LayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
-    layer.gateProjection =
-        format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
-    layer.upProjection =
-        format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
-    layer.downProjection =
-        format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
-  };
+Qwen3_8Weights loadTargetWeights(metal::MetalBackend &backend, Qwen3_8Layout layout, const QwenTargetFiles &files) {
   Qwen3_8Weights weights = loadQwenTarget<Qwen3_8Weights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
-        return readQwenTargetWeights<Qwen3_8Weights>(layout, loader, format, readFfn);
+        return readQwenTargetWeights<Qwen3_8Weights>(
+            layout, loader, format,
+            [&](WeightFile &file, Qwen3_8LayerWeights &layer, uint32_t) {
+              layer.ffn = readDenseFfn(file, format, layout);
+            });
       });
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);

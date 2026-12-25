@@ -25,6 +25,7 @@ def run_brew(config_home, *args, capture=False, **kwargs):
         check=True,
         text=True,
         stdout=subprocess.PIPE if capture else None,
+        umask=0o022,  # The bottle keeps the modes brew unpacks, for every account.
         env={
             **os.environ,
             "XDG_CONFIG_HOME": config_home,
@@ -36,7 +37,7 @@ def run_brew(config_home, *args, capture=False, **kwargs):
 
 
 def seed_cache(brew, formula, artifact, option):
-    # Keep published URLs intact; Homebrew still verifies the cached checksum.
+    # Homebrew still verifies the cached file's checksum.
     cache = Path(brew("--cache", option, formula, capture=True).strip())
     cache.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(artifact, cache)
@@ -48,7 +49,6 @@ def main(argv=None):
     release.add_argument("--version", required=True)
     release.add_argument("--dist", type=Path, default=ROOT / "dist")
     actions = parser.add_subparsers(dest="action", required=True)
-    # Only a build reads the runtime archive, whose name holds the macOS minimum.
     build = actions.add_parser("build", parents=[release])
     build.add_argument("--macos-min", required=True, help="minimum macOS, e.g. 26.4")
     actions.add_parser("check", parents=[release])
@@ -122,8 +122,7 @@ def run(parser, args, dist, formula_file, brew):
             bottles = info.get("bottle", {}).get("stable", {}).get("files", {})
             if not bottles:
                 parser.error("formula has no bottle; run make package-bottle first")
-            # Cache each supplied platform so Homebrew can choose normally,
-            # including an older compatible bottle on a newer macOS release.
+            # Homebrew may pick an older compatible bottle on a newer macOS.
             for tag, details in bottles.items():
                 artifact = dist / unquote(Path(urlsplit(details["url"]).path).name)
                 if artifact.is_file():
@@ -140,8 +139,7 @@ def run(parser, args, dist, formula_file, brew):
             receipt = json.loads((installed / "INSTALL_RECEIPT.json").read_text())
             if not receipt.get("poured_from_bottle"):
                 raise RuntimeError("Homebrew fell back to a source installation")
-            # brew test sets up a developer build environment. Validate the
-            # user's entry point directly so this check needs no toolchain.
+            # Not `brew test`, which needs a toolchain.
             help_text = subprocess.check_output(
                 [prefix / "bin/splash", "--help"], text=True
             )
@@ -151,7 +149,6 @@ def run(parser, args, dist, formula_file, brew):
                 "Package check passed: Homebrew poured the bottle and the bundled launcher works."
             )
     finally:
-        # The preflight above ensures these can only be our installation.
         try:
             if (cellar / "splash").exists():
                 brew("uninstall", "--formula", name)

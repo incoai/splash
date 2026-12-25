@@ -265,8 +265,7 @@ void MlxLoraFiles::apply(Weights &weights) {
     update->parts.push_back({down.plane0, up.plane0, info_.rank, module.outputs, module.outputOffset, 1, info_.scale});
     projection.lowRank = std::move(update);
   }
-  file.finish();
-  weights.files.push_back(file.record());
+  weights.files.push_back(file.finish());
 }
 
 template void MlxLoraFiles::apply(Inkling2LoopWeights &);

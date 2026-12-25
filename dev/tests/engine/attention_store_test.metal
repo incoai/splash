@@ -1,16 +1,8 @@
 #include "metal/kernels/common/attention_sequence.h"
 #include "metal/kernels/common/attention_store.h"
 
-// The attention tests' store of K/V they stage themselves, for attention
-// tests whose K/V are no q/k projection's: each row of a dispatch's sequences
-// (SplashAttentionParams) from staging, keys [KV head][row][dimension] and
-// values [KV head][dimension][row] at each sequence's staging rows, into its
-// page slot through the production store routine (splash_store_kv_slot), as
-// the q/k projection stores the rows it makes. Group (KV head, row, sequence)
-// stores both of the head's tensors; a row past its sequence's rows (its
-// layout entry's) stores nothing. Bindings: the command's layout, the staged
-// keys and values, the parameters, then the command's page tables
-// (splash_attention_page_table).
+// Stores staged keys [KV head][row][dimension] and values [KV head][dimension][row] as the q/k projection stores its
+// own. Group (KV head, row, sequence) stores both of a head's tensors.
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
 inline void splash_test_staged_store(device const SplashLaneRows *layout, device const bfloat *keys,
                                      device const bfloat *values, device const SplashKvPage *page_table,
@@ -43,7 +35,6 @@ inline void splash_test_staged_store(device const SplashLaneRows *layout, device
         layout, keys, values, splash_attention_page_table(page_tables, params, group.z),                         \
         params, maxima, group, thread_index, simd_lane, simd_group);                                             \
   }
-// By page format and the pages' KV heads, head dimension and value order.
 TEST_STAGED_KV_STORE(test_staged_kv_store_q8, 4, 256, int8_t, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_q8_kv2_g8, 2, 256, int8_t, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_bf16, 4, 256, bfloat, false)

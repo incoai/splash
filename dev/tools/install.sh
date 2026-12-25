@@ -112,7 +112,8 @@ if [ "$candidate" != "$APP/$name" ] && [ ! -f "$APP/$name/release.json" ]; then
     mv "$candidate" "$APP/$name"
 fi
 # Stage the wrapper before switching current; restore the old link if the
-# final rename fails. Remove older versions only after both changes succeed.
+# final rename fails. Remove older versions, and what killed installers
+# unpacked, only after both changes succeed.
 # -s keeps the user's site-packages, which the bundled Python reads ahead of
 # its own, from the launcher, as the app's -I does (launcher.serve).
 mkdir -p "$dir"
@@ -129,7 +130,7 @@ if ! mv -f "$wrapper.tmp" "$wrapper"; then
     rm -f "$wrapper.tmp"
     fail "could not write $wrapper; Splash $name was not installed."
 fi
-for old in "$APP"/splash-*-arm64-macos*; do
+for old in "$APP"/splash-*-arm64-macos* "$APP"/.extract.*; do
     [ -d "$old" ] && [ "$old" != "$APP/$name" ] && rm -rf "$old"
 done
 exit 0

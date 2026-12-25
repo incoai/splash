@@ -62,7 +62,6 @@ void PassCommand::nextPass(std::vector<ModelBatchItem> &items,
 }
 
 std::vector<uint64_t> PassCommand::passCompleted(const BatchPlan &plan) {
-  // Every pass of a command runs its items, so its pass and layer name it.
   if (!command_ || plan.pass != command_->progress.plan.pass || plan.layer != command_->progress.plan.layer)
     throw std::logic_error("a pass completed that is not its command's next");
   if (plan.pass + 1 >= plan.passes) {
@@ -87,8 +86,6 @@ std::vector<uint64_t> PassCommand::yield(bool superseded) {
   for (const ModelBatchItem &item : command_->items)
     if (ended_(item.requestId))
       ended.push_back(item.requestId);
-  // Its items go with it, and with them the buffers of the states they would
-  // capture.
   command_.reset();
   return ended;
 }

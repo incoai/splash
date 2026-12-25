@@ -1,8 +1,5 @@
-"""Launch installed coding clients against one ready local server.
-
-Connection/model configuration and safe launch defaults belong here. Tool
-inventories, prompts and permission enforcement remain the client's responsibility.
-"""
+"""Launch installed coding clients against one ready local server: connection and model
+settings alone, never their tools, prompts or permissions."""
 
 import fcntl
 import json
@@ -26,14 +23,11 @@ INSTALL_URLS = {
     "hermes": "https://hermes-agent.nousresearch.com/docs/getting-started/installation/",
     "pi": "https://pi.dev/",
 }
-# The output one response may use in the OpenCode, Pi and Hermes
-# configurations the launchers write: Qwen's recommendation for most queries
-# (the 131,072 on the Qwen3.8-27B card is for the answer alone, beside a
-# separate reasoning limit). OpenCode sends at most 32,000 of it unless
-# OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX raises that; Pi, given none, asks
-# for 16,384. OpenCode and Hermes get a quarter of a window smaller than four
-# times this instead (_Server.response_tokens).
+# The output of one response for OpenCode, Pi and Hermes, as Qwen recommends for most
+# queries; in a smaller window, at most a quarter of it (_Server.response_tokens).
 CLIENT_RESPONSE_TOKENS = 32768
+# From this context on Codex keeps 64,000 tokens of the user's messages, not 20,000.
+CODEX_COMPACTION_CONTEXT = 200_000
 OPENCODE_AGENTS = ("build", "plan", "general", "explore", "title", "compaction")
 OPENCODE_EFFORTS = ("none", "low", "medium", "high", "xhigh")
 OPENCODE_CONFIG_ERROR = "OPENCODE_CONFIG_CONTENT must be a JSON object"
@@ -69,10 +63,8 @@ class _Server:
 
     @property
     def response_tokens(self):
-        """The output allowance of a client that reserves it out of the
-        input it compacts at, OpenCode and Hermes: CLIENT_RESPONSE_TOKENS,
-        or a quarter of the window when that is less, so a small window
-        keeps room for the conversation."""
+        """CLIENT_RESPONSE_TOKENS, or a quarter of a smaller window: OpenCode and Hermes
+        reserve it out of the input they compact at."""
         return min(CLIENT_RESPONSE_TOKENS, max(1, self.context // 4))
 
     @property
@@ -103,10 +95,7 @@ def major_version(text):
 
 
 def probe_major_version(path):
-    """Best-effort major version of an installed client; None if probing fails.
-
-    Callers treat None as 'unknown' and keep the launch they already had.
-    """
+    """The major version of an installed client; None if probing fails."""
     try:
         result = subprocess.run(
             [path, "--version"],
@@ -137,12 +126,8 @@ def command(
     later_system=False,
     reasoning=None,
 ):
-    """Return argv and a private environment; never mutate the caller's env.
-    input_modalities is what the served model accepts, as /v1/models
-    reports it. reasoning is the server's reasoning metadata, as /v1/models
-    reports it. hermes_profile names the Hermes profile to configure, by
-    default the server's name. later_system is whether the server renders a
-    later system message in place."""
+    """Return argv and a private environment, never the caller's own; later_system: the
+    server renders a later system message in place."""
     if not isinstance(model, str) or not model:
         raise ClientError("The server did not report a model name")
     if type(context) is not int or context <= 0:
@@ -185,21 +170,8 @@ def command(
 
 
 def _reach_loopback_directly(environment):
-    """Where the environment names a proxy (http_proxy, https_proxy or
-    all_proxy, in either case), add the loopback hosts it does not exempt
-    yet to NO_PROXY and no_proxy, so no proxy receives the server's key. A
-    client there takes its proxies from the environment alone, so the hosts
-    added change nothing else. A client reads NO_PROXY or no_proxy, and the
-    other where its own is unset or empty: each keeps the hosts a client
-    found there,
-    and one that exempts loopback already, or every host as "*" does, stays
-    as it is.
-
-    An environment that names no proxy is left as it is: a client then
-    takes the macOS system proxy, whose own exceptions decide whether
-    loopback goes through it, and a NO_PROXY added there would make Python's
-    urllib, which takes the system proxy only where the environment names
-    none, drop it."""
+    """Where the environment names a proxy, exempt loopback in NO_PROXY and no_proxy.
+    Without one a NO_PROXY would make urllib drop the system proxy."""
     if not any(
         value and name.lower() in PROXY_VARIABLES for name, value in environment.items()
     ):
@@ -235,11 +207,7 @@ def _claude(path, server, environment, arguments):
         CLAUDE_CODE_USE_VERTEX="0",
         CLAUDE_CODE_USE_FOUNDRY="0",
     )
-    # Splash gives no verdict on a tool call, so auto mode's review stays with
-    # the client: its own classifier requests, which the served model answers
-    # (a prompt of about 30K tokens, prefilled once). Asked, a server that
-    # returns none costs the first request; Claude Code 2.1.269 and 2.1.277,
-    # which read no such variable, ask on every request and deny the calls.
+    # Splash gives no verdict on a tool call: the client's own classifier requests do.
     environment["CLAUDE_CODE_AUTO_MODE_SERVER"] = "0"
     # Auto mode adds classifier inference to tool approval. Start in the
     # normal approval mode, even if the user's global default is auto.
@@ -264,9 +232,7 @@ def _opencode(path, server, environment, arguments, version):
         raise ClientError(OPENCODE_CONFIG_ERROR)
     served = f"splash/{server.model}"
     config.update(model=served, small_model=served)
-    # A user's global config may pin a model per agent, and an agent-level
-    # model outranks the top-level one; point the built-in agents at the
-    # served model too, leaving their other settings.
+    # An agent's own model outranks the top-level one.
     agents = config["agent"] = _opencode_object(config, "agent")
     for agent in OPENCODE_AGENTS:
         agents[agent] = {**_opencode_object(agents, agent), "model": served}
@@ -286,9 +252,7 @@ def _opencode(path, server, environment, arguments, version):
                 # Attachments are images and PDFs.
                 "attachment": server.input_modalities != ["text"],
                 "modalities": {"input": server.input_modalities, "output": ["text"]},
-                # The shared window includes the output allowance. An explicit
-                # input budget also lets OpenCode retain its normal compaction
-                # reserve for the next turn.
+                # An explicit input budget lets OpenCode keep its compaction reserve.
                 "limit": {
                     "context": server.context,
                     "input": max(1, server.context - output),
@@ -299,10 +263,8 @@ def _opencode(path, server, environment, arguments, version):
     }
     environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     argv = [path, *arguments]
-    # OpenCode 2 loads configuration inside its persistent background
-    # service, which this process's environment never reaches; a private
-    # server keeps the inline configuration authoritative. OpenCode 1
-    # reads the environment directly and rejects the flag.
+    # This environment never reaches OpenCode 2's background service, which loads the
+    # configuration, but does reach a private server. OpenCode 1 rejects the flag.
     if (
         type(version) is int
         and version >= 2
@@ -337,25 +299,25 @@ def _selects_opencode_server(arguments):
 
 def _codex(path, server, environment, arguments):
     environment["SPLASH_API_KEY"] = server.api_key
+    roomy = server.context >= CODEX_COMPACTION_CONTEXT
+    capabilities = ',capabilities={remote_compaction="v2"}' if roomy else ""
     settings = {
         "model": json.dumps(server.model),
         "web_search": json.dumps("disabled"),
         "model_provider": json.dumps("splash"),
         "model_providers.splash": (
             f'{{name="Splash",base_url={json.dumps(server.endpoint)},'
-            'env_key="SPLASH_API_KEY",wire_api="responses"}'
+            f'env_key="SPLASH_API_KEY",wire_api="responses"{capabilities}}}'
         ),
         "model_context_window": str(server.context),
-        # Override a possible threshold from the user's other model. The
-        # remaining 10% is room for completion and compaction itself.
+        # Not the user's threshold for another model. The last 10% is for answers.
         "model_auto_compact_token_limit": str(server.context * 9 // 10),
     }
     argv = [path]
     for key, value in settings.items():
         argv += ["-c", f"{key}={value}"]
-    # User overrides retain their order and take precedence over defaults.
-    # Config is global in Codex. Keep its complete list at the root so a
-    # subcommand's overrides cannot replace the connection settings.
+    # At the root, as a subcommand's list would replace the connection settings, and
+    # after the defaults, which they win over.
     overrides, arguments = _codex_config_args(arguments)
     return [*argv, *overrides, *arguments]
 
@@ -383,12 +345,8 @@ def _codex_config_args(arguments):
 
 
 def _hermes(path, server, environment, arguments, profile):
-    # Hermes keeps its managed tools, and the launchers of the user's hermes
-    # command that run them, in its root, and each profile's configuration
-    # and sessions in <root>/profiles/<name>. Any other HERMES_HOME is a root
-    # of its own: Hermes would install its tools there and point the user's
-    # hermes command at them. So run in a profile of the user's root, with
-    # the complete default tool surface, and leave the root's config.yaml.
+    # A profile of the user's own root: Hermes would install its tools into any other
+    # HERMES_HOME and point the user's hermes command at them.
     home = hermes_profile_home(environment, profile or server.name)
     created = not (home / "config.yaml").exists() and _create_hermes_profile(
         path, home, environment
@@ -406,10 +364,8 @@ def _hermes(path, server, environment, arguments, profile):
 
 
 def hermes_profile_home(environment, name):
-    """The home of profile name in the Hermes root of environment's
-    HERMES_HOME, by Hermes's own rule (hermes_constants.get_default_hermes_root):
-    ~/.hermes for a home inside it, <root> for <root>/profiles/<another>, and
-    otherwise that home itself."""
+    """The home of profile name by Hermes's own rule
+    (hermes_constants.get_default_hermes_root)."""
     root = Path.home() / ".hermes"
     if value := environment.get("HERMES_HOME", "").strip():
         home = Path(os.path.expandvars(value)).expanduser()
@@ -419,10 +375,8 @@ def hermes_profile_home(environment, name):
 
 
 def _create_hermes_profile(path, home, environment):
-    """Create the profile with Hermes, as a user would, and say whether this
-    call created it. Hermes seeds its files and lifts the mark that `hermes
-    profile delete` leaves, without which Hermes refuses the profile. No
-    alias: Hermes would add a command named after the profile."""
+    """Create the profile with Hermes, which seeds it and lifts the mark of `hermes
+    profile delete`, and say whether this call did."""
     try:
         result = subprocess.run(
             [path, "profile", "create", home.name, "--no-alias"],
@@ -473,10 +427,8 @@ def _write_hermes_profile(home, server, environment, created=False):
         api_mode="chat_completions",
         supports_vision="image" in server.input_modalities,
         context_length=server.context,
-        # Hermes before 2026.9.7 asks for this output limit on every request
-        # and compacts at 75% of the window less it; left unset, it asks a
-        # custom endpoint for 65,536, which its compaction does not reserve.
-        # Later versions ignore it and leave the limit to the server.
+        # Unset, Hermes before 2026.9.7 asks for 65,536, which its compaction does not
+        # reserve.
         max_tokens=server.response_tokens,
     )
     # The rewrite keeps every value, and non-ASCII text unescaped, as Hermes
@@ -485,10 +437,7 @@ def _write_hermes_profile(home, server, environment, created=False):
 
 
 def _pi(path, server, environment, arguments):
-    # Pi reads custom providers only from models.json in its agent directory,
-    # beside the user's sessions, settings and extensions. Replace this
-    # server's provider there, named for the server, and leave everything
-    # else as it is.
+    # Pi reads custom providers only from models.json in its agent directory.
     provider = server.name
     _write_pi_provider(_pi_models_path(environment), provider, server, environment)
     return [path, "--provider", provider, "--model", server.model, *arguments]
@@ -501,9 +450,8 @@ def _pi_models_path(environment):
 
 
 def _pi_thinking_level_map(reasoning):
-    """The thinkingLevelMap of a server's reasoning metadata: "off" maps to
-    "none" (thinking off), and each effort /v1/models lists maps to itself.
-    Pi offers xhigh and max only where they are mapped."""
+    """The thinkingLevelMap of a server's reasoning metadata: Pi offers xhigh and max
+    only where they are mapped."""
     efforts = reasoning.get("efforts", []) if reasoning else []
     return {"off": "none", **{effort: effort for effort in efforts}}
 
@@ -512,9 +460,7 @@ def _write_pi_provider(path, provider, server, environment):
     # Write through a symlinked models.json, as dotfile managers link it.
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Launches for servers on other ports add their providers to the same
-    # file: each reads and replaces it under the lock, so none replaces it
-    # with a copy that lacks another's provider.
+    # Launches for servers on other ports add their providers to the same file.
     with _locked(path.parent):
         try:
             config = json.loads(path.read_text()) if path.exists() else {}
@@ -528,10 +474,8 @@ def _write_pi_provider(path, provider, server, environment):
         providers = config.get("providers", {}) if isinstance(config, dict) else None
         if not isinstance(providers, dict):
             raise ClientError(f"Invalid Pi models.json: {path}")
-        # Pi reads the key from its environment for each request; the server's
-        # key is never saved. Pi before 0.77 reads only a bare variable name,
-        # Pi 0.79.4 and later only "$NAME"; every version runs a value that
-        # begins with "!" in the shell and sends its output.
+        # Pi reads the key from its environment for each request, so it is never saved.
+        # Pi before 0.77 reads only a bare variable name, 0.79.4 and later only "$NAME".
         api_key = (
             "!printenv SPLASH_API_KEY" if environment.get("SPLASH_API_KEY") else "local"
         )
@@ -551,9 +495,8 @@ def _write_pi_provider(path, provider, server, environment):
             "maxTokens": CLIENT_RESPONSE_TOKENS,
         }
         if server.later_system:
-            # Pi otherwise folds the system messages it adds as a session goes
-            # on, as tools change, into the first one, which changes the
-            # prompt from its start and makes the server read it all again.
+            # Pi otherwise folds later system messages into the first one, and the server
+            # reads the whole prompt again.
             model["compat"] = {"supportsMidConvoSystemMessages": True}
         config["providers"] = {
             **providers,
@@ -580,9 +523,8 @@ def _locked(directory):
 
 
 def _replace_file(path, text):
-    """Replace path only once text is complete, keeping its mode; a new file
-    is private. Two launching shells never expose a partially written
-    configuration to the client."""
+    """Replace path only once text is complete, keeping its mode; a new file is
+    private."""
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
