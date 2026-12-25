@@ -665,6 +665,9 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            # The desktop app does not offer --starvation-ms yet; drop this
+            # exclusion when it gains a LaunchOption.
+            "--starvation-ms",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

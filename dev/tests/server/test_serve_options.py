@@ -295,6 +295,29 @@ OPTIONS = {
         {"1": 1, "250": 250, "30000": 30000},
         ("0", "-250", "250ms", "37.5", "30001", "1e300", "1e-300", "5e-324", ""),
     ),
+    "--starvation-ms": values(
+        "--starvation-ms",
+        # ASCII decimal digits alone, as the native parser's std::from_chars
+        # reads them: no sign, spaces, underscores or other digits.
+        {"1": 1, "3000": 3000, "030": 30, "4294967295": 4294967295},
+        (
+            "0",
+            "-3000",
+            "250ms",
+            "3000.5",
+            "4294967296",
+            "nan",
+            "inf",
+            "-inf",
+            "1e300",
+            "",
+            "+30",
+            " 30",
+            "30 ",
+            "3_0",
+            "３０",
+        ),
+    ),
     "--gpu-share": values(
         "--gpu-share",
         {"50": 50, "75": 75, "100": 100, "60": 60},
@@ -455,6 +478,18 @@ class ServeOptionsTests(unittest.TestCase):
             with self.subTest(parser=parse.__module__):
                 self.assertEqual(parse(required).decode_gap, engine)
 
+    def test_the_starvation_interval_is_the_engines(self):
+        # Both parsers give --starvation-ms at its default, which must be the
+        # engine's own (kDefaultStarvationMilliseconds, runtime/engine/Scheduler.hpp),
+        # so that a server left at its default runs the engine at its own.
+        source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
+        engine = float(
+            re.search(r"kDefaultStarvationMilliseconds = ([\d.]+);", source).group(1)
+        )
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__):
+                self.assertEqual(parse(required).starvation_ms, engine)
+
     def test_the_decode_gaps_floor_is_the_engines(self):
         # The help, here and in the app, names Scheduler::kFloorRows.
         source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
@@ -510,6 +545,13 @@ class ServeOptionsTests(unittest.TestCase):
             ):
                 with self.subTest(parser=parse.__module__, arguments=arguments):
                     self.refuse(parse, [*required, *arguments])
+
+    def test_both_parsers_refuse_the_flag_without_its_value(self):
+        # The flag with no value at all, beside the empty-string value the
+        # matrix covers: each parser demands its one argument and exits 2.
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__, arguments=["--starvation-ms"]):
+                self.refuse(parse, [*required, "--starvation-ms"])
 
     def test_both_parsers_check_defaults_from_the_environment(self):
         for name, value, parsed, flag in (

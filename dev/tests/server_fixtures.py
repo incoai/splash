@@ -1045,6 +1045,7 @@ def main_args(**overrides):
             "cache_dir": None,
             "decode_share": None,
             "decode_gap": serve_options.DEFAULT_DECODE_GAP_MS,
+            "starvation_ms": serve_options.DEFAULT_STARVATION_MS,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,

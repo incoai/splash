@@ -3793,6 +3793,10 @@ decoding or waiting for its token mask. Waiting among peers preserves the
 accumulated wait. Each 10 s of accumulated wait raises the scheduling
 priority by one level, up to Foreground (`Scheduler::promoteStarved`), until
 a command commits the request's prompt rows or a decode step for it. The
+span is `SchedulerConfig::starvationMilliseconds`, which `--starvation-ms`
+sets in whole milliseconds from 1 to 4,294,967,295; its default of 10 s is
+what the guarantees below name, and a smaller span promotes on the same
+mechanism sooner. The
 threshold does not bound first-token time. Strict priority starved Normal and
 Background requests behind steady Foreground traffic for minutes with lanes
 free; beside steady Foreground work that leaves it a lane and memory, a
@@ -3857,11 +3861,26 @@ Each promotion buys one command of the work above, the time it takes: a lane
 more in its decode, a prefill unit cut to G or its floor's rows, or a
 command in passes whole, a chunk of it while a request of a higher own
 priority waits. Beside a Foreground lane that decodes without end and a
-Foreground prompt every 8 s, a starved Normal and Background request cost
-the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's 35B at
-18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B with its Neural
-Engine split off and 17% on the M6's Flash-Next, whose commands in passes
-take seconds (engine-sim).
+Foreground prompt every 8 s, starved Normal and Background requests took
+0.4% of the Foreground lane's decode on Flint over the whole 120 s of that
+scenario, 1.1% on the Studio's 35B at 18G, 6% on the Studio's Flash-Next,
+10% on the M6's 27B with its Neural Engine split off and 17% on the M6's
+Flash-Next, whose commands in passes take seconds (engine-sim): whole-scenario
+shares beside the starved requests on those models' own timings, not the
+price of one promotion, and no promise for another host.
+A smaller `--starvation-ms` promotes more often, and each promotion spends
+the command's work above on the starved request out of the resources the
+foreground work runs on, so the interval trades how soon starved work moves
+against how much the promotions take from the foreground, and which way the
+net falls depends on the workload. Where the model leaves capacity beside
+the foreground work, the promoted work adds output without taking much from
+it; where the foreground already takes the machine, each promotion's command
+cuts into it, and at very small intervals the promotions' commands can
+outweigh the movement the shorter span buys. The span is the threshold of
+accumulated waiting a promotion runs on, weighed at the scheduler's ticks:
+it is no bound on first-token time or any other service level, and a
+request's progress after its promotion depends on free lanes, memory, other
+requests and command duration.
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
 Where memory does not hold the requests together, a promoted lane, or a

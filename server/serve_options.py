@@ -307,6 +307,25 @@ def parse_decode_gap(value):
     return _whole(value, 1, MAX_DECODE_GAP_MS, wanted)
 
 
+# The starvation interval --starvation-ms takes unless set, in milliseconds:
+# the engine's own (kDefaultStarvationMilliseconds), which
+# dev/tests/server/test_serve_options.py holds it to.
+DEFAULT_STARVATION_MS = 10000
+
+
+def parse_starvation_ms(value):
+    # The most is the parser's own width, a whole number of uint32
+    # milliseconds, some 49.7 days; there is no policy ceiling above it.
+    # ASCII decimal digits alone, as the native parser reads them with
+    # std::from_chars: no sign, spaces, underscores or other digits.
+    milliseconds = int(value) if value.isascii() and value.isdecimal() else 0
+    if not 1 <= milliseconds <= 4294967295:
+        raise argparse.ArgumentTypeError(
+            "must be whole milliseconds from 1 to 4294967295"
+        )
+    return milliseconds
+
+
 def parse_gpu_share(value):
     wanted = f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
     return _whole(value, LEAST_GPU_SHARE_PERCENT, 100, wanted)
@@ -1025,6 +1044,30 @@ SERVE_OPTIONS = (
             f"(default: {DEFAULT_DECODE_GAP_MS})",
         ),
         engine=EngineArgument("--decode-gap"),
+    ),
+    ServeOption(
+        "--starvation-ms",
+        "requests",
+        dict(
+            type=parse_starvation_ms,
+            default=DEFAULT_STARVATION_MS,
+            metavar="MS",
+            help="how long a request waits behind work of a higher priority "
+            "before it is scheduled one priority up, in whole milliseconds "
+            f"from 1 to 4294967295: with steady foreground work a normal "
+            "request is eligible for promotion after 10 s of accumulated "
+            "starvation at the default and a background one after 20 s, "
+            "weighed only at scheduler ticks; its progress then depends on "
+            "free lanes, memory, other requests and command duration, so "
+            "this is no wall-clock service or first-token bound. Lower "
+            "moves them sooner, but each promotion spends the decode of a "
+            "command on the starved request out of the resources the "
+            "foreground work runs on: where capacity is spare the promoted "
+            "work adds output beside it, where the foreground already takes "
+            "the machine very small intervals can slow the work they help "
+            f"(default: {DEFAULT_STARVATION_MS})",
+        ),
+        engine=EngineArgument("--starvation-ms"),
     ),
     ServeOption(
         "--gpu-share",
