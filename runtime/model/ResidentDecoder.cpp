@@ -563,16 +563,16 @@ struct ResidentDecoder::Sequence final {
   }
 };
 
-uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
+uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, NemoLayout layout,
                                         uint64_t expertMemoryBytes, bool externalDraft, uint32_t imagePatches) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, imagePatches);
+  return NemoChonk::requiredBytes(context, lanes, layout, expertMemoryBytes, externalDraft, imagePatches);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory,
-                                 metal::AllocationAdmission admit)
+                                 metal::AllocationAdmission admit, bool int8Activations)
     : lanes_(lanes),
       commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
@@ -581,7 +581,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       admit_(std::move(admit)),
       model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
-             prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
+             prefillGroupChunks(context, expertStreaming.memoryBytes != 0), int8Activations),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }

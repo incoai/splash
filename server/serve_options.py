@@ -1357,7 +1357,6 @@ def check_serve_arguments(parser, args):
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-cache-disk": 0,
     "--kv-format": "bf16",
-    "--activations": "bf16",
     "--verify-rows": "all",
     "--loop-adapter": None,
     "--chat-template-file": None,

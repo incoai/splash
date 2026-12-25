@@ -328,7 +328,7 @@ void groupedExperts(MetalBackend &backend) {
 
 // A long projection and two shorter ones must round the same non-power-of-two
 // scales identically. The last row tile is partial and delta's output is live.
-void q8Prefill(MetalBackend &backend) {
+void q8Prefill(MetalBackend &backend, bool int8Activations) {
   constexpr uint32_t rows = 2079, inputs = GDP_OUTPUT, outputs = 384, split = 1024;
   const auto padded = splash::ops::DenseLinear::paddedRows(rows);
   const auto codes = sharedBuffer(backend, outputs * inputs);
@@ -356,7 +356,7 @@ void q8Prefill(MetalBackend &backend) {
 
   // A larger context leaves the score tile using the expansion's scratch.
   for (uint32_t context : {8192u, 458752u}) {
-    splash::ops::HybridText text(backend, rows, context);
+    splash::ops::HybridText text(backend, rows, context, int8Activations);
     auto *x = bits(text.delta.output);
     for (uint32_t i = 0; i < padded * inputs; ++i)
       x[i] = roundBfloat16(float(int(rng() % 2048) - 1024) / 1024);
@@ -2669,10 +2669,11 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
 void sizingAndStepScratch(MetalBackend &backend) {
   using splash::model::NemoChonk;
   using splash::ops::Pixtral;
+  constexpr splash::model::NemoLayout q8{.q8Trunk = true};
   // Vision sizing must account for both Pixtral weights (~3.2 GiB) and patch arena.
-  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 0u);
-  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 4096u);
-  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 12100u);
+  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, q8, false, 0u);
+  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, q8, false, 4096u);
+  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, q8, false, 12100u);
   require(smallVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(4096u),
           "nonExpertBytes small-vision delta mismatch");
   require(fullVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(12100u),
@@ -2680,24 +2681,24 @@ void sizingAndStepScratch(MetalBackend &backend) {
   require(fullVision > smallVision && fullVision - noVision > (3700ULL << 20),
           "nonExpertBytes vision budget undercounts Pixtral weights or arena");
   // Resident requiredBytes must use the same nonExpertBytes formula (including long-context scratch).
-  require(NemoChonk::requiredBytes(1048576u, 1u, false, 0u, false, 12100u) ==
-              NemoChonk::nonExpertBytes(1048576u, 1u, false, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
+  require(NemoChonk::requiredBytes(1048576u, 1u, {}, 0u, false, 12100u) ==
+              NemoChonk::nonExpertBytes(1048576u, 1u, {}, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
           "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
   // Streamed prefill groups reserve (groupChunks - 1) extra FP32 wide-stream chunks.
   constexpr uint64_t kStreamChunkBytes = 4096ULL * 3ULL * WIDE_WIDTH * 4ULL;
-  require(NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, true) ==
-              NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, false),
+  require(NemoChonk::nonExpertBytes(4096u, 1u, q8, false, 0u, true) ==
+              NemoChonk::nonExpertBytes(4096u, 1u, q8, false, 0u, false),
           "4K context should reserve no extra streamed prefill chunk");
-  require(NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(8192u, 1u, q8, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(8192u, 1u, q8, false, 0u, false) ==
               kStreamChunkBytes,
           "8K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(131072u, 1u, q8, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(131072u, 1u, q8, false, 0u, false) ==
               3ULL * kStreamChunkBytes,
           "128K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::requiredBytes(131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(), false, 0u) ==
-              NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
+  require(NemoChonk::requiredBytes(131072u, 1u, q8, NemoChonk::minimumExpertMemoryBytes(), false, 0u) ==
+              NemoChonk::nonExpertBytes(131072u, 1u, q8, false, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
           "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
@@ -3095,7 +3096,8 @@ int main(int argc, char **argv) {
     pagedAttention(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);
-    q8Prefill(backend);
+    q8Prefill(backend, false);
+    if (backend.capabilities().gpuClass() >= splash::GpuClass::Apple10) q8Prefill(backend, true);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
     proxyDraftHeadAndFusedRoutes(backend);

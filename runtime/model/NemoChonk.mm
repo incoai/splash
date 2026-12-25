@@ -1,5 +1,6 @@
 #include "model/NemoChonk.hpp"
 
+#include "StderrLine.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Sampling.h"
@@ -27,12 +28,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -81,6 +84,112 @@ struct Weights final {
   TextMatrix output;
   ops::PredictionWeights predictor;
 };
+
+constexpr uint32_t kExpandChannels = LATENT_EXPERTS * LATENT_HIDDEN;
+constexpr uint32_t kContractChannels = LATENT_EXPERTS * LATENT_WIDTH;
+constexpr uint64_t kExpertInt8BaseBytes = kExpandChannels + kContractChannels;
+// All target layers share the correction allowance reserved at admission.
+constexpr uint64_t kMaxExpertInt8CorrectionBytes = 8ULL << 20;
+
+struct ExpertInt8Image {
+  std::vector<uint8_t> bases;
+  std::vector<LatentInt8Correction> corrections;
+  std::vector<uint8_t> blocks;
+
+  size_t bytes() const {
+    return bases.size() + corrections.size() * sizeof(LatentInt8Correction) + blocks.size();
+  }
+};
+
+// Both checkpoint loaders leave the same contiguous UE8M0 banks. Never
+// unpack or copy the MXFP4 weights: each base covers one output channel.
+ExpertInt8Image expertInt8Image(const uint8_t *expand, const uint8_t *contract, std::atomic<int64_t> &remaining) {
+  ExpertInt8Image image;
+  image.bases.resize(kExpertInt8BaseBytes);
+  auto scan = [&]<uint32_t Inputs>(const uint8_t *exponents, uint32_t channels, uint8_t *bases) {
+    constexpr uint32_t blocks = Inputs / 32;
+    for (uint32_t c = 0; c < channels; ++c, exponents += blocks) {
+      uint8_t lo = 255, hi = 0;
+      for (uint32_t b = 0; b < blocks; ++b) {
+        lo = std::min(lo, exponents[b]);
+        hi = std::max(hi, exponents[b]);
+      }
+      if (lo < 2 || hi > 252) return false;
+      bases[c] = lo;
+      if (hi - lo <= 3) continue;
+      if constexpr (Inputs == LATENT_WIDTH) return false;
+      // On wide W2 channels keep the highest four exponents together.
+      // The sparse tail consists of the blocks below that window.
+      bases[c] = hi - 3;
+      const int64_t bytes = sizeof(LatentInt8Correction) +
+                            std::count_if(exponents, exponents + blocks, [&](uint8_t e) { return e < bases[c]; });
+      if (remaining.fetch_sub(bytes, std::memory_order_relaxed) < bytes) return false;
+      const auto begin = static_cast<uint32_t>(image.blocks.size());
+      for (uint32_t b = 0; b < blocks; ++b)
+        if (exponents[b] < bases[c]) image.blocks.push_back(static_cast<uint8_t>(b));
+      image.corrections.push_back({c, begin, static_cast<uint32_t>(image.blocks.size())});
+    }
+    return true;
+  };
+  if (!scan.operator()<LATENT_WIDTH>(expand, kExpandChannels, image.bases.data())) return {};
+  if (!scan.operator()<LATENT_HIDDEN>(contract, kContractChannels, image.bases.data() + kExpandChannels))
+    return {};
+  return image;
+}
+
+void prepareExpertInt8(MetalBackend &backend, WeightImages &storage, Weights &weights) {
+  std::vector<ops::LatentWeights *> layers;
+  for (auto &layer : weights.layers)
+    if (layer.ffn && layer.ffn->shortcut) layers.push_back(&layer.ffn->shortcut->weights);
+  std::vector<ExpertInt8Image> images(layers.size());
+  auto build = [](const MetalBuffer &expand, const MetalBuffer &contract, std::atomic<int64_t> &remaining) {
+    return expertInt8Image(static_cast<const uint8_t *>(expand.contents()),
+                           static_cast<const uint8_t *>(contract.contents()), remaining);
+  };
+  std::atomic<int64_t> remaining{kMaxExpertInt8CorrectionBytes};
+  parallelFor(layers.size(), [&](size_t i, unsigned) {
+    images[i] = build(layers[i]->expand.scales, layers[i]->contract.scales, remaining);
+  });
+  // Validate the whole target before publishing any layer. The predictor
+  // never prefills through this path and needs no metadata.
+  for (const auto &image : images) {
+    if (!image.bases.empty()) continue;
+    logWarning(remaining < 0 ? "Nano expert INT8 disabled: W2 corrections exceed the memory budget"
+                             : "Nano expert INT8 disabled: unsupported MXFP4 exponent range or W1 span above 3");
+    return;
+  }
+  for (size_t i = 0; i < layers.size(); ++i) {
+    auto &w = *layers[i];
+    const auto baseBytes = images[i].bases.size(), blockBytes = images[i].blocks.size();
+    const auto jobBytes = images[i].corrections.size() * sizeof(LatentInt8Correction);
+    // Keep the image in normal weight release/restore order. Consume the
+    // initial scan once; a later restore rebuilds from the restored banks.
+    auto buffer = storage.loadBuffer(
+        "expert INT8 " + std::to_string(i), baseBytes + jobBytes + blockBytes,
+        [initial = std::move(images[i]), expand = w.expand.scales, contract = w.contract.scales,
+         build](std::span<uint8_t> dst, const MetalBuffer &) mutable {
+          auto image = std::exchange(initial, {});
+          if (image.bases.empty()) {
+            std::atomic<int64_t> budget{static_cast<int64_t>(dst.size() - kExpertInt8BaseBytes)};
+            image = build(expand, contract, budget);
+          }
+          if (image.bytes() != dst.size()) throw WeightStoreError("Nano expert INT8 metadata changed");
+          std::memcpy(dst.data(), image.bases.data(), image.bases.size());
+          if (image.blocks.empty()) return;
+          std::memcpy(dst.data() + image.bases.size(), image.corrections.data(),
+                      image.corrections.size() * sizeof(LatentInt8Correction));
+          std::memcpy(dst.data() + dst.size() - image.blocks.size(), image.blocks.data(), image.blocks.size());
+        });
+    auto metadata = std::make_shared<ops::LatentInt8>();
+    metadata->expandBase = backend.view(buffer, 0, kExpandChannels);
+    metadata->contractBase = backend.view(buffer, kExpandChannels, kContractChannels);
+    if (jobBytes) {
+      metadata->corrections = backend.view(buffer, baseBytes, jobBytes);
+      metadata->blocks = backend.view(buffer, baseBytes + jobBytes, blockBytes);
+    }
+    w.int8 = std::move(metadata);
+  }
+}
 
 void checkParameters(const std::filesystem::path &directory, bool vision) {
   @autoreleasepool {
@@ -1634,13 +1743,13 @@ uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertSto
 
 uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
 
-uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, bool externalDraft,
+uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, NemoLayout layout, bool externalDraft,
                                    uint32_t imagePatches, bool streamedExperts) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
   const uint64_t visionBytes =
       imagePatches ? ((3200ULL << 20) + ops::Pixtral::plannedArenaBytes(imagePatches)) : 0ULL;
-  const uint64_t base = (quantizeTrunk ? (6272ULL << 20) : (11520ULL << 20)) + visionBytes;
+  const uint64_t base = (layout.q8Trunk ? (6272ULL << 20) : (11520ULL << 20)) + visionBytes;
   const uint64_t scoresBytes = uint64_t{64} * context * 4;
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
   // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
@@ -1662,15 +1771,18 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quanti
       (externalDraft && capturedRows > chunkRows)
           ? uint64_t{capturedRows - chunkRows} * uint64_t{draftTapLayers.size()} * WIDE_WIDTH * 2u
           : 0ULL;
+  const uint64_t expertMetadata = layout.int8Activations && !streamedExperts && chunkRows >= 128
+                                      ? (expertLayers - 1) * kExpertInt8BaseBytes + kMaxExpertInt8CorrectionBytes
+                                      : 0;
   return base + longContextScratch + extraLanes + draftExtra + prefillGroupScratch + draftGroupScratch +
-         uint64_t{poolPageCount(context, lanes)} * pageBytes();
+         expertMetadata + uint64_t{poolPageCount(context, lanes)} * pageBytes();
 }
 
-uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, uint64_t expertMemoryBytes,
+uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, NemoLayout layout, uint64_t expertMemoryBytes,
                                   bool externalDraft, uint32_t imagePatches) {
   const uint64_t experts =
       expertMemoryBytes > 0 ? std::min(expertMemoryBytes, totalExpertMemoryBytes()) : totalExpertMemoryBytes();
-  return nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, expertMemoryBytes > 0) + experts;
+  return nonExpertBytes(context, lanes, layout, externalDraft, imagePatches, expertMemoryBytes > 0) + experts;
 }
 
 struct NemoChonk::Impl final {
@@ -1764,11 +1876,11 @@ struct NemoChonk::Impl final {
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks)
+       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, bool int8Activations)
       : backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
-        text(backend, rows, window) {
+        text(backend, rows, window, int8Activations) {
     chunkStreams.reserve(prefillChunks);
     chunkStreams.push_back(text.streams);
     for (uint32_t c = 1; c < prefillChunks; ++c) {
@@ -1865,6 +1977,9 @@ struct NemoChonk::Impl final {
             GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk).load(&hasPredictor, hasExternalDraft);
       }
     }
+
+    if (int8Activations && !expertStore && rows >= 128)
+      prepareExpertInt8(backend, storage, weights);
 
     uint32_t dflashHeadStorageRows = numLanes * verifyRows;
     if (hasExternalDraft) {
@@ -2473,7 +2588,7 @@ struct NemoChonk::Impl final {
       }
     };
     auto noteRouted = [&](const ops::LatentWeights &r) {
-      if (!sampleRouted) sampleRouted = &r;
+      if (!sampleRouted || (r.int8 && r.int8->corrections)) sampleRouted = &r;
       noteMatrix(r.gate);
       noteMatrix(r.down);
       if (r.gateDown.values && !gateDownMat) gateDownMat = &r.gateDown;
@@ -2532,6 +2647,7 @@ struct NemoChonk::Impl final {
         text.project(graph, m, text.input, text.delta.packed, 16u, true);
       }
       if (capacity >= 32u) text.project(graph, m, text.input, text.delta.packed, 32u, false);
+      if (m.isQ8() && capacity >= 64u) text.project(graph, m, text.input, text.delta.packed, 64u, false);
       if (tryUnpack && capacity >= 2048u) text.project(graph, m, text.input, text.delta.packed, 2048u, false);
     };
     if (bf16Wide) prepareProjectMatrix(*bf16Wide, false);
@@ -2575,8 +2691,8 @@ struct NemoChonk::Impl final {
     if (sampleRouted) {
       for (const uint32_t r : {1u, 2u, 17u, 128u}) {
         if (r > capacity) break;
-        text.routedPrepare(graph, *sampleRouted, r);
-        text.routedExecute(graph, *sampleRouted, r);
+        text.routedPrepare(graph, *sampleRouted, r, true);
+        text.routedExecute(graph, *sampleRouted, r, true);
       }
     }
 
@@ -3605,9 +3721,10 @@ struct NemoChonk::Impl final {
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-                     std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks)
+                     std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
+                     bool int8Activations)
     : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
-                                   expertStreaming, std::move(draftDirectory), prefillChunks)) {}
+                                   expertStreaming, std::move(draftDirectory), prefillChunks, int8Activations)) {}
 
 NemoChonk::~NemoChonk() = default;
 std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {

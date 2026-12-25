@@ -46,6 +46,11 @@ struct NemoProposalDist final {
   std::span<const float> probs;
 };
 
+struct NemoLayout final {
+  bool q8Trunk = false;
+  bool int8Activations = false;
+};
+
 struct NemoExpertStreaming final {
   // 0 disables streaming (all routed experts stay resident).
   uint64_t memoryBytes = 0;
@@ -91,16 +96,17 @@ public:
   static void inspectDraft(const std::filesystem::path &configPath);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false);
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
+            bool int8Activations = false);
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;
