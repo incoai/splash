@@ -75,12 +75,21 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   const QuantizedSegment &lead = first.blocks().segments.front();
   BlockWeights weights;
   uint32_t columns = 0;
+  std::shared_ptr<LowRankUpdate> combinedLowRank;
   for (const Projection *p : projections) {
     const QuantizedSegment &tensor = p->blocks().segments.front();
     if (p->outputSize != first.outputSize || p->inputSize != first.inputSize || tensor.outputSize != p->outputSize ||
         tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || p->destination != first.destination ||
-        p->rotation || p->planeInputs_ || p->planOutputs_ || p->lowRank)
+        p->rotation || p->planeInputs_ || p->planOutputs_)
       return std::nullopt;
+    if (p->lowRank) {
+      if (first.destination != FloatOutput::BFloat16) return std::nullopt;
+      if (!combinedLowRank) combinedLowRank = std::make_shared<LowRankUpdate>();
+      for (LowRankPart part : p->lowRank->parts) {
+        part.outputOffset += columns;
+        combinedLowRank->parts.push_back(std::move(part));
+      }
+    }
     QuantizedSegment segment = tensor;
     segment.columnOffset = columns;
     columns += segment.outputSize;
@@ -89,6 +98,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   Projection result(columns, first.inputSize, std::move(weights));
   result.destination = first.destination;
   result.planOutputs_ = first.outputSize;
+  result.lowRank = std::move(combinedLowRank);
   return result;
 }
 
@@ -100,6 +110,7 @@ Projection Projection::segmentView(size_t first, size_t count) const {
   result.weights_.segments.assign(segments.begin() + first,
                                   segments.begin() + std::min(segments.size(), first + count));
   result.lora = {};
+  result.lowRank = {};
   return result;
 }
 

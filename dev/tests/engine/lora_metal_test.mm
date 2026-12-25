@@ -276,6 +276,67 @@ void benchmark(metal::MetalBackend &backend) {
 }
 }
 
+void checkSideBySideLowRank(metal::MetalBackend &backend) {
+  constexpr uint32_t rows = 8, input = 64, cols = 32, rank = 8;
+  std::vector<uint16_t> x(uint64_t{rows} * input), baseK(uint64_t{rows} * cols), baseV(uint64_t{rows} * cols);
+  std::vector<float> downK(uint64_t{rank} * input), upK(uint64_t{cols} * rank);
+  std::vector<float> downV(uint64_t{rank} * input), upV(uint64_t{cols} * rank);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = floatToBf16(float(int(i % 11) - 5) * 0.125F);
+  for (size_t i = 0; i < baseK.size(); ++i) {
+    baseK[i] = floatToBf16(float(int(i % 7) - 3) * 0.25F);
+    baseV[i] = floatToBf16(float(int((i + 3) % 7) - 3) * 0.25F);
+  }
+  for (size_t i = 0; i < downK.size(); ++i) {
+    downK[i] = float(int(i % 9) - 4) * 0.03125F;
+    downV[i] = float(int((i + 2) % 9) - 4) * 0.03125F;
+  }
+  for (size_t i = 0; i < upK.size(); ++i) {
+    upK[i] = float(int(i % 5) - 2) * 0.0625F;
+    upV[i] = float(int((i + 1) % 5) - 2) * 0.0625F;
+  }
+  auto makeProj = [&](const std::vector<float> &down, const std::vector<float> &up, float scale) {
+    auto update = std::make_shared<ops::LowRankUpdate>();
+    update->parts.push_back({buffer(backend, down.data(), down.size() * 4),
+                             buffer(backend, up.data(), up.size() * 4), rank, cols, 0, 1, scale});
+    ops::Projection p(cols, input, ops::BlockWeights{{ops::QuantizedSegment::floats(cols, input, {})}});
+    p.lowRank = std::move(update);
+    return p;
+  };
+  const ops::Projection key = makeProj(downK, upK, 0.75F), value = makeProj(downV, upV, 1.25F);
+  const std::array<const ops::Projection *, 2> pair{&key, &value};
+  const std::optional<ops::Projection> fused = ops::Projection::sideBySide(pair);
+  require(fused && fused->lowRank && fused->lowRank->parts.size() == 2 &&
+              fused->lowRank->parts[0].outputOffset == 0 && fused->lowRank->parts[1].outputOffset == cols &&
+              !fused->segmentView(0, 1).lowRank,
+          "sideBySide must fuse lowRank parts with shifted outputOffset and clear segmentView lowRank");
+  std::vector<uint16_t> baseKV(uint64_t{rows} * 2 * cols);
+  for (uint32_t r = 0; r < rows; ++r) {
+    std::memcpy(&baseKV[uint64_t{r} * 2 * cols], &baseK[uint64_t{r} * cols], cols * 2);
+    std::memcpy(&baseKV[uint64_t{r} * 2 * cols + cols], &baseV[uint64_t{r} * cols], cols * 2);
+  }
+  const auto xb = buffer(backend, x.data(), x.size() * 2);
+  const auto yk = buffer(backend, baseK.data(), baseK.size() * 2);
+  const auto yv = buffer(backend, baseV.data(), baseV.size() * 2);
+  const auto ykv = buffer(backend, baseKV.data(), baseKV.size() * 2);
+  const auto scratch = test::sharedBuffer(backend, uint64_t{rows} * rank * 4);
+  metal::CommandGraph graph;
+  ops::addLowRank(graph, xb, yk, scratch, key, rows);
+  ops::addLowRank(graph, xb, yv, scratch, value, rows);
+  ops::addLowRank(graph, xb, ykv, scratch, *fused, rows);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *rk = static_cast<const uint16_t *>(yk.contents());
+  const auto *rv = static_cast<const uint16_t *>(yv.contents());
+  const auto *rkv = static_cast<const uint16_t *>(ykv.contents());
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t c = 0; c < cols; ++c) {
+      require(rkv[uint64_t{r} * 2 * cols + c] == rk[uint64_t{r} * cols + c],
+              "sideBySide fused LoRA key slice differed from separate key projection");
+      require(rkv[uint64_t{r} * 2 * cols + cols + c] == rv[uint64_t{r} * cols + c],
+              "sideBySide fused LoRA value slice differed from separate value projection");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   const bool timings = argc == 3 && std::string(argv[2]) == "--benchmark";
   if (argc != 2 && !timings) {
@@ -321,7 +382,8 @@ int main(int argc, char **argv) {
         check(backend, rows, 64, exact, {72, 128, 128, 0, 1});
     for (const bool exact : {true, false})
       check(backend, 32, 3, exact, {256, 128, 128, 0, 1});
-    std::cout << "factorized_lora=PASS F32_factors F32_rank BF16_delta strided_columns guarded_rows\n";
+    checkSideBySideLowRank(backend);
+    std::cout << "factorized_lora=PASS F32_factors F32_rank BF16_delta strided_columns guarded_rows side_by_side\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "factorized_lora=FAIL " << error.what() << '\n';
