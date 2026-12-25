@@ -74,22 +74,19 @@ bool sameBytes(const metal::MetalBuffer &buffer, const std::vector<uint8_t> &ima
          std::memcmp(buffer.contents(), image.data(), image.size()) == 0;
 }
 
-// Every byte of a lane's current state, in the order its disk copy holds
-// them: its current GDN cell and its context window.
+// A lane's current GDN cell and context window, in the order its disk copy holds them.
 std::vector<std::vector<uint8_t>> stateImage(const model::QwenStateStorage &storage,
                                              uint32_t lane) {
   return {bytesOf(storage.current(lane).stateBase), bytesOf(storage.window(lane))};
 }
 
-// The lengths of a lane at `tokens` whose rings and window hold the last
-// draft window, as a published state's are.
+// A published state's lengths at `tokens`.
 model::QwenLogicalLengths published(uint64_t tokens) {
   const uint32_t window = static_cast<uint32_t>(std::min<uint64_t>(tokens, 2048));
   return {tokens, tokens - window, window, tokens};
 }
 
-// Every pooled buffer the storage returns to macOS, one reclaim step at a
-// time, as the engine releases them.
+// One reclaim step at a time, as the engine releases them.
 uint64_t releaseAllIdle(model::QwenStateStorage &storage, bool keepLane) {
   uint64_t released = 0;
   while (const uint64_t buffer = storage.releaseOneIdle(keepLane))
@@ -97,9 +94,7 @@ uint64_t releaseAllIdle(model::QwenStateStorage &storage, bool keepLane) {
   return released;
 }
 
-// Fills a lane's cell: arbitrary bytes, but for its recurrent layers, which
-// hold finite values in [-1, 1), in the layout's format, for a cached state to
-// code.
+// Recurrent layers hold finite values in [-1, 1), for a cached state to code.
 void fillState(const model::GdnParityBuffers &cell, const model::GdnStateLayout &layout, uint64_t seed) {
   fill(cell.stateBase, seed);
   uint64_t x = seed * 2 + 1;
@@ -116,8 +111,7 @@ void fillState(const model::GdnParityBuffers &cell, const model::GdnStateLayout 
   }
 }
 
-// A recurrent layer's `count` values at `at`, widened where the layout runs
-// them in bf16.
+// Widened where the layout runs them in bf16.
 std::vector<float> recurrentValues(const uint8_t *at, uint64_t count, const model::GdnStateLayout &layout) {
   std::vector<float> values(count);
   for (uint64_t i = 0; i < count; ++i)
@@ -127,8 +121,7 @@ std::vector<float> recurrentValues(const uint8_t *at, uint64_t count, const mode
   return values;
 }
 
-// The values of a lane's recurrent layers, decoded from the codes a cached
-// state stores of them (ops::StateCodec), in the layout's format.
+// From the codes a cached state stores (ops::StateCodec).
 void decodeRecurrent(std::vector<uint8_t> &cell, const model::GdnStateLayout &layout) {
   const uint32_t rows = layout.recurrentGroups * layout.recurrentRows, columns = layout.recurrentColumns;
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
@@ -147,17 +140,13 @@ void decodeRecurrent(std::vector<uint8_t> &cell, const model::GdnStateLayout &la
   }
 }
 
-// What a restore of a lane's current state reproduces, in stateImage's
-// order: its cell with its recurrent layers decoded from their codes, and its
-// window.
+// What a restore reproduces, in stateImage's order: the recurrent layers decoded from their codes.
 std::vector<std::vector<uint8_t>> restoredImage(const model::QwenStateStorage &storage, uint32_t lane) {
   std::vector<std::vector<uint8_t>> image = stateImage(storage, lane);
   decodeRecurrent(image[0], storage.layout().target);
   return image;
 }
 
-// The cached cell a lane's current state stores: its convolution rows, each
-// recurrent layer's codes and its auxiliary state.
 std::vector<uint8_t> cachedImage(const model::QwenStateStorage &storage, uint32_t lane) {
   const model::GdnStateLayout layout = storage.layout().target;
   const std::vector<uint8_t> cell = bytesOf(storage.current(lane).stateBase);
@@ -175,9 +164,7 @@ std::vector<uint8_t> cachedImage(const model::QwenStateStorage &storage, uint32_
   return image;
 }
 
-// Whether a cached cell holds `image` (cachedImage) where a state is stored:
-// its convolution rows, each layer's codes and scales and its auxiliary
-// state, not the pages' padding after a layer's scales.
+// The pages' padding after a layer's scales is not compared.
 bool holdsCached(const metal::MetalBuffer &cell, const std::vector<uint8_t> &image, const model::GdnStateLayout &layout) {
   const auto *bytes = static_cast<const uint8_t *>(cell.contents());
   const auto same = [&](uint64_t offset, uint64_t count) {
@@ -191,9 +178,7 @@ bool holdsCached(const metal::MetalBuffer &cell, const std::vector<uint8_t> &ima
   return held;
 }
 
-// A block of a recurrent layer's first values that its codes hold exactly:
-// multiples of 2^-10 up to 127 of them, which a block's scale of 2^-10
-// codes as the multiples.
+// Multiples of 2^-10 up to 127 of them, which a block's codes hold exactly.
 void markBlock(const metal::MetalBuffer &layer, int32_t seed) {
   auto *values = static_cast<float *>(layer.contents());
   for (int32_t i = 0; i < static_cast<int32_t>(SPLASH_STATE_CODEC_BLOCK); ++i)
@@ -222,9 +207,8 @@ void testLayoutFormulas() {
           "GDN recurrent layer formula is wrong");
   require(kTargetState.recurrentBytes() == 150'994'944,
           "GDN recurrent parity formula is wrong");
-  // A layer's decode tape holds 16 rows of 10,240 convolution inputs and
-  // 8,192 k and v values in bf16, 48 fp32 decays and 48 bf16 betas; a lane's
-  // cell holds every layer's after its state, in whole host pages.
+  // 16 rows of convolution inputs, k and v in bf16, and the decays and betas; a cell holds every layer's after its
+  // state, in whole host pages.
   require(kTargetState.tapeLayerBytes() == 594'432 && kTargetState.tapeBytes() == 28'540'928 &&
               kTargetState.runningCellBytes() == kTargetState.cellBytes() + 28'540'928,
           "GDN decode tape formula is wrong");
@@ -239,22 +223,19 @@ void testLayoutFormulas() {
           "per-lane byte formula is wrong");
   require(uint64_t{4} * kStateLayout.laneBytes() == 1'652'817'920,
           "four-lane byte formula is wrong");
-  // A cached state's recurrent layer: a byte of code per value and a bf16
-  // scale per 32 of them.
+  // A byte of code per value and a bf16 scale per 32 of them.
   require(kTargetState.cachedRecurrentLayerBytes() == 835'584 &&
               kTargetState.cachedCellBytes() == 43'253'760,
           "cached recurrent layer formula is wrong");
   require(kStateLayout.cachedBytes() == 49'152'000,
           "prefix byte formula is wrong");
-  // A bf16 recurrent state takes half the bytes; the convolution rows and
-  // the tape keep theirs, and a cached state its codes.
+  // Bf16 halves the recurrent state alone.
   model::CompositeStateLayout bfloat = kStateLayout;
   bfloat.target.format = ops::GdnStateFormat::BFloat16;
   require(bfloat.target.recurrentLayerBytes() == 1'572'864 &&
               bfloat.target.convolutionBytes() == 3'145'728 && bfloat.target.tapeBytes() == 28'540'928 &&
               bfloat.laneBytes() == 262'209'536 && bfloat.cachedBytes() == 49'152'000,
           "bf16 state byte formula is wrong");
-  // A target without GDN layers holds no tape, its auxiliary state alone.
   constexpr model::GdnStateLayout auxiliaryOnly{.auxiliaryBytes = 1'916'928};
   static_assert(auxiliaryOnly.valid() && !auxiliaryOnly.tapeLayerBytes() && !auxiliaryOnly.tapeBytes() &&
                 auxiliaryOnly.runningCellBytes() == auxiliaryOnly.cellBytes() &&
@@ -264,8 +245,7 @@ void testLayoutFormulas() {
 void testOffloadAllocationFailure(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
-  // What a case's storage allocates through the governor is a start's, in
-  // its Floor claim (design/M.md L7).
+  // What a case's storage allocates is a start's, in its Floor claim.
   const test::ClaimScope start(governor, ClaimClass::Floor);
   constexpr model::CompositeStateLayout layout{{1, 3, 128, 1, 128, 128},
                                                {1, 1, 4, 128}};
@@ -276,15 +256,14 @@ void testOffloadAllocationFailure(metal::MetalBackend &backend) {
   require(static_cast<bool>(storage.tryActivateLane(0, 1)), "fault source activation failed");
   storage.updateLengths(0, published(4096));
   auto source = storage.snapshot(0);
-  auto held = file->acquire(layout.cachedBytes());
+  auto held = file->acquire();
   std::vector<std::byte> bytes(layout.cachedBytes());
   struct Result {
     bool failed;
     std::unique_ptr<StateOffload> transfer;
   };
   for (int failure = 0; failure < 64; ++failure) {
-    // Keep the worker behind a barrier so a submitted write cannot finish
-    // before the failure path has either drained it or returned unsafely.
+    // Keep the worker behind a barrier so a submitted write cannot finish before the failure path has drained it.
     auto reached = std::make_shared<std::promise<void>>();
     std::promise<void> release;
     auto released = release.get_future().share();
@@ -335,8 +314,7 @@ void testDiskRestore(metal::MetalBackend &backend) {
   const model::GdnParityBuffers &gdn = storage.current(0);
   const metal::MetalBuffer &window = storage.window(0);
   const metal::MetalBuffer &keys = storage.draft(0)[0].keys;
-  // Every byte of the state travels through the file, its recurrent layers'
-  // as codes; markers alone would not notice a misplaced or truncated span.
+  // Markers alone would not notice a misplaced or truncated span.
   fillState(gdn, kTargetState, 1);
   word(gdn.stateBase) = 0x12345678;
   fill(window, 2);
@@ -344,14 +322,13 @@ void testDiskRestore(metal::MetalBackend &backend) {
   const auto images = restoredImage(storage, 0);
   storage.updateLengths(0, published(4096));
   auto source = storage.snapshot(0);
-  // The lane goes on from the state as cached, its codes decoded, as a
-  // restore from it does.
+  // The lane goes on from the state as cached, its codes decoded, as a restore from it does.
   require(stateImage(storage, 0) == images, "a snapshot left the lane's state apart from its codes");
   auto write = source->offload({});
   require(write != nullptr, "disk offload not admitted");
   auto disk = write->state();
   require(disk && !disk->residentBytes(), "disk state retained resident allocation");
-  // The write owns its copy: the source buffers are free before it finishes.
+  // The write owns its copy.
   source.reset();
   require(storage.idleCachedCells() == 1 && storage.idleWindows() == 1 && storage.idleRings() == 0,
           "demotion did not return the source buffers at once");
@@ -360,8 +337,7 @@ void testDiskRestore(metal::MetalBackend &backend) {
   write.reset();
   const auto beforeRestore = storage.actualAllocatedBytes();
   word(gdn.stateBase) = 0;
-  // The rings are the runtime's to compute from the window again, and the
-  // cells' tapes hold no part of a state.
+  // The rings are recomputed from the window, and the tapes hold no part of a state.
   word(keys) = 0x5a5a5a5a;
   const uint64_t tapeTail = kTargetState.tapeBytes() - sizeof(uint32_t);
   word(storage.current(0).tape) = 0x6b6b6b6b;
@@ -411,10 +387,7 @@ void testDiskRestore(metal::MetalBackend &backend) {
   storage.releaseLane(0, 123);
 }
 
-// With --cached-states exact a cached state keeps the running format: its
-// cell is a lane's, and a restore from its RAM copy or from the disk
-// reproduces every byte of the lane's state, NaN patterns and all, in fp32
-// and in bf16, where codes reproduce the values to half a step.
+// --cached-states exact restores every byte, NaN patterns and all.
 void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
@@ -457,9 +430,7 @@ void testExactCachedStatesRestoreEveryByte(metal::MetalBackend &backend) {
   }
 }
 
-// A lane whose state no cache slot can hold writes it from its own cells: no
-// cache buffer is taken, the disk copy restores every byte of the active
-// parity, and a full quota refuses until a disk copy is dropped.
+// A state no cache slot can hold is written from the lane's own cells; a full quota refuses until a copy goes.
 void testDirectDiskSnapshot(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
@@ -506,8 +477,7 @@ void testDirectDiskSnapshot(metal::MetalBackend &backend) {
               word(current.stateBase) == 0x0badf00d &&
               storage.metadata(0).lengths.targetTokens == 4096,
           "the disk copy did not reproduce the lane's active state");
-  // The read lands in the inactive parity, which the lane's next
-  // transition writes before it reads it.
+  // The read lands in the inactive parity, which the lane's next transition writes before it reads it.
   require(std::memcmp(next.stateBase.contents(), current.stateBase.contents(), kTargetState.convolutionBytes()) == 0,
           "the read did not land in the lane's other cell");
   disk.reset();
@@ -518,16 +488,13 @@ void testDirectDiskSnapshot(metal::MetalBackend &backend) {
   storage.releaseLane(0, 321);
 }
 
-// A state's write, from a lane or from a cached copy, takes its slot from
-// the write budget. Overdrawn, the budget holds back every state write
-// until it refills.
+// An overdrawn write budget holds back every state write until it refills.
 void testStateWritesDrawOnTheWriteBudget(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
   const test::ClaimScope start(governor, ClaimClass::Floor);
   double now = 0.0;
   auto budget = std::make_shared<model::DiskBudget>(4 * kStateSlotBytes, [&now] { return now; });
-  // Two slots a day, half a slot at once.
   budget->setWriteBudget(2 * kStateSlotBytes);
   model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout,
                                   std::make_shared<model::SlotFile>(kStateSlotBytes, budget));
@@ -549,14 +516,11 @@ void testStateWritesDrawOnTheWriteBudget(metal::MetalBackend &backend) {
   storage.releaseLane(0, 456);
 }
 
-// The staging is held only while the tier takes cache writes. A spent write budget gives it back, once no write
-// reads it, as memory a state's buffers take where it held them; nothing staged starts meanwhile, and a write in
-// place does. Reopened, it comes back under the admission, refused while memory holds none and with no state given
-// up for it, and once memory frees the staged writes go on.
-void testTheStagingIsHeldWhileTheTierTakesWrites(metal::MetalBackend &backend) {
+// A spent write budget gives the staging's memory back; reopened, it comes back under the admission, with no state
+// given up for it.
+void testASpentWriteBudgetGivesTheStagingBack(metal::MetalBackend &backend) {
   double now = 0.0;
   auto budget = std::make_shared<model::DiskBudget>(16 * kStateSlotBytes, [&now] { return now; });
-  // Two slots a day, half a slot at once.
   budget->setWriteBudget(2 * kStateSlotBytes);
   // Admits what fits under `limit` beside what the backend holds.
   uint64_t limit = std::numeric_limits<uint64_t>::max();
@@ -573,6 +537,10 @@ void testTheStagingIsHeldWhileTheTierTakesWrites(metal::MetalBackend &backend) {
   require(staging.state().floorBytes == bytes && staging.state().capBytes == bytes && !staging.release(bytes) &&
               storage.stagingBytes() == bytes,
           "the staging was not held while the tier takes writes");
+  budget->setLimitBytes(0);
+  require(!storage.canSnapshotToDisk() && staging.state().floorBytes == bytes && staging.state().capBytes == bytes,
+          "a limit that holds no slot gave the staging back");
+  budget->setLimitBytes(16 * kStateSlotBytes);
   require(static_cast<bool>(storage.tryActivateLane(0, 9)), "lane activation failed");
   fillState(storage.current(0), kTargetState, 70);
   fill(storage.window(0), 71);
@@ -585,15 +553,14 @@ void testTheStagingIsHeldWhileTheTierTakesWrites(metal::MetalBackend &backend) {
   require(!staging.state().capBytes && !staging.release(bytes), "the staging went while a write read it");
   require(finishWhenReady(*write), "the lane's state was not written");
   write.reset();
-  // Memory holds two host pages more, the most a state's two buffers round up past the staging's one: the staging
-  // is the room a state's buffers take.
+  // A state's two buffers round up at most two host pages past the staging's one, so the staging is the room they take.
   limit = backend.memoryStats().allocatedBytes + 2 * kHostPageBytes;
   require(!storage.snapshot(0), "a state's buffers were admitted past the limit");
   require(staging.release(bytes) == bytes && !storage.stagingBytes() && !staging.state().currentBytes,
           "a spent budget kept the staging");
   auto second = storage.snapshot(0);
   require(second != nullptr, "the staging's memory did not take a state's buffers");
-  // Reopened, with the staging's room in use: refused, nothing given up, nothing staged; a write in place goes on.
+  // Reopened with the staging's room in use: nothing is given up or staged, and a write in place goes on.
   now = 9 * 86'400'000.0 / 32 + 1.0;
   require(staging.state().growUnitBytes == bytes && !staging.grow(admit) && !storage.stagingBytes(),
           "the staging came back past the limit");
@@ -601,8 +568,7 @@ void testTheStagingIsHeldWhileTheTierTakesWrites(metal::MetalBackend &backend) {
           "a staged write could start without the staging, or a write in place could not");
   auto kept = second->persist({});
   require(kept && finishWhenReady(*kept), "the state's write in place failed");
-  // The written state leaves RAM, its buffers go back to macOS, and once the budget has refilled again the staging
-  // comes back.
+  // The written state leaves RAM, and once the budget has refilled the staging comes back.
   second.reset();
   now += 86'400'000.0;
   while (storage.releaseOneIdle(false)) {
@@ -623,10 +589,7 @@ void testTheStagingIsHeldWhileTheTierTakesWrites(metal::MetalBackend &backend) {
   storage.releaseLane(0, 9);
 }
 
-// A state need not fill its slot: it comes back exactly from a slot one host
-// page larger than an aligned state and from the rounded-up slot of a state
-// that is not aligned. slot_file_test checks that a write stores only the
-// pages its state reaches.
+// A state need not fill its slot; slot_file_test checks the pages written.
 void testStateSmallerThanSlot(metal::MetalBackend &backend) {
   constexpr model::GdnStateLayout target{1, 3, 128, 1, 128, 128};
   constexpr model::CompositeStateLayout aligned{target, {1, 1, 4, 128}};
@@ -665,10 +628,7 @@ void testStateSmallerThanSlot(metal::MetalBackend &backend) {
   }
 }
 
-// A persistent tier keeps a written state's slot and label for the next
-// process, whose storage takes the state back from its boundary alone: it
-// restores every byte, with the lengths of a cached state's complete draft
-// window, and a state whose slot changed after its record fails its
+// A persistent tier's state comes back in the next process from its boundary alone; one whose slot changed fails its
 // restore.
 void testPersistentStateComesBack(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
@@ -699,7 +659,7 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
       kept.back()->label(std::vector<std::byte>(8, std::byte{static_cast<uint8_t>(seed)}));
       require(finishWhenReady(*write), "a state write failed");
     }
-    require(file->synchronize({})->wait(), "the state file did not synchronize");
+    require(file->synchronize()->wait(), "the state file did not synchronize");
     file->seal();
     storage.releaseLane(0, 5);
   }
@@ -736,9 +696,7 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
   std::filesystem::remove_all(directory, ignored);
 }
 
-// A persistent tier's copy of a state that stays in RAM is written from the
-// RAM copy's own buffers: no staging, and the RAM copy keeps them. The disk
-// copy restores every byte.
+// A resident state is written from its RAM copy's own buffers, without staging.
 void testPersistKeepsTheRamCopy(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
@@ -770,15 +728,7 @@ void testPersistKeepsTheRamCopy(metal::MetalBackend &backend) {
   storage.releaseLane(0, 7);
 }
 
-// A state a prefill command captures takes its cache slot before the command
-// runs: the pool's buffers, one admission for what the pool lacks, nothing
-// on a refusal, whose cause it reports. copyWindow() fills the slot's window
-// alone, copyBeside() its convolution rows and auxiliary state too, and
-// storeState() the lane's whole state, its recurrent layers as their codes.
-// Sealing moves the slot into the cached state, which carries the tier's
-// file and staging as a snapshot does, and leaves the reservation empty: a
-// dropped reservation returns what it still holds, so each buffer goes back
-// to the pool once, and nothing once its storage is gone.
+// A capture takes its cache slot before its command runs, under one admission; a refusal takes nothing.
 void testReservations(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
@@ -894,13 +844,7 @@ void testReservations(metal::MetalBackend &backend) {
           "a reservation that outlived its storage kept its buffers");
 }
 
-// A target without GDN layers (attention alone) keeps no GDN state: its
-// layout has no GDN dimensions, its cells no bytes, and a lane and a state
-// hold the draft's buffers alone. Every lane and state shares one empty cell,
-// which Metal allocates nothing for and the pool never holds, so no idle
-// cell is counted, a start lacks no cell a state could give and a reclaim
-// releases rings and windows. A state copies, writes, reads and restores
-// its window alone.
+// Without GDN layers, lanes and states share one empty cell, which is neither pooled, counted nor asked for.
 void testAttentionOnlyTarget(metal::MetalBackend &backend) {
   constexpr model::CompositeStateLayout layout{{}, kDraftState};
   static_assert(layout.valid() && layout.target.cellBytes() == 0 &&
@@ -939,7 +883,6 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
     storage.updateLengths(0, published(4096));
     storage.swapParity(0);
 
-    // A state takes a window alone, and gives it back alone.
     auto state = storage.snapshot(0);
     require(state && state->bytes() == layout.cachedBytes() && admissions == 2,
             "an attention-only state did not take a window alone");
@@ -993,13 +936,8 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
           "an attention-only storage's buffers outlived it");
 }
 
-// A lane's cells hold their decode tapes after their states
-// (GdnStateLayout::runningCellBytes), in views of their own, and the pool
-// keeps, counts and releases a cell with its tape. A lane taken from the pool
-// holds no pending rows, so no step reads a row of a tape its own steps did
-// not write: an activation and a cold start leave the tapes as they were. A
-// reply's state releases a pooled lane's cell, its tape with it, to fund its
-// cached cell.
+// A cell is pooled, counted and released with its tape, and an activation leaves the tapes as they were: no step reads
+// rows it did not write.
 void testTapesRideWithTheirCells(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
@@ -1038,19 +976,13 @@ void testTapesRideWithTheirCells(metal::MetalBackend &backend) {
                            window = backend.allocateBuffer(kDraftState.windowBytes(), metal::BufferStorage::Shared,
                                                            "reply window");
   fill(cell, 41);
-  uint64_t funded = 0;
-  const auto reply = storage.saveReply(cell, window, published(4096), [&](uint64_t bytes) { funded += bytes; });
-  require(reply && reply->bytes() == kStateLayout.cachedBytes() && funded >= kTargetState.runningCellBytes() &&
-              storage.idleCells() == 1,
+  const auto reply = storage.saveReply(cell, window, published(4096));
+  require(reply && reply->bytes() == kStateLayout.cachedBytes() && storage.idleCells() == 1,
           "a reply did not exchange a pooled cell and its tape for its cached cell");
 }
 
-// A lane's start allocates startBytes, the lane's buffers the pool lacks,
-// and the states its claims then evict leave idleBytes after the start to
-// release: they refill the lane's buffers the start took from the pool
-// first. From an empty pool and from pools holding none to two lanes'
-// buffers and none to two states' cells and windows, with none to three
-// states evicted.
+// A start allocates startBytes, and the states its claims evict leave idleBytes, from every pool of up to two lanes'
+// and two states' buffers.
 void testStartBytes(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
@@ -1091,13 +1023,7 @@ void testStartBytes(metal::MetalBackend &backend) {
   }
 }
 
-// The pool keeps the buffers the next lane starts from only while no lane
-// holds its own: beside a lane in service, a released lane's cells, rings and
-// window are idle bytes that keepLane releases, since the lane in service
-// returns its own for the next start; with no lane in service, keepLane keeps
-// one lane's again. A lane's cells serve no cached state, so kept beside a
-// lane in service they would stay past every cached unit a KV admission
-// evicts.
+// keepLane keeps the buffers of a next lane only while no lane in service will return its own.
 void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
   const test::ClaimScope start(governor, ClaimClass::Floor);
@@ -1120,14 +1046,8 @@ void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
           "the kept lane's buffers were not reclaimed");
 }
 
-// Captures, demotions, direct writes, RAM and SSD restores, promotions and
-// drops interleaved on four lanes. Every restore reproduces the codes of the
-// state it came from; at every step the storage tracks the lanes', the
-// resident states' and the idle pool's bytes and nothing else; idleBytes()
-// predicts what dropping the states leaves idle, releasing the pool frees
-// exactly that, and every buffer returns once lanes and states are gone. Over
-// a running state in fp32 and in bf16, and a cell whose auxiliary state no
-// page divides.
+// Captures, writes, restores and drops interleaved on four lanes: the storage tracks its bytes at every step, and
+// idleBytes() predicts what dropping the states frees.
 void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
   constexpr model::GdnStateLayout kBf16State{48, 3, 10'240, 48, 128, 128, ops::GdnStateFormat::BFloat16};
   constexpr model::GdnStateLayout kAuxiliaryState{36, 3, 8192, 32, 128, 128, ops::GdnStateFormat::Float32,
@@ -1227,8 +1147,7 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
   }
 }
 
-// Let the command end, holding its tail behind an event until the host
-// tries to clear a failed lane. The tail must still read the old ring.
+// A command's tail is held until the host tries to clear a failed lane: it must still read the old ring.
 id<MTLSharedEvent> ringGate = nil;
 IMP makeRingBuffer = nullptr;
 id holdRingRead(id queue, SEL selector) {
@@ -1284,7 +1203,7 @@ void run(const std::string &metallib) {
   testExactCachedStatesRestoreEveryByte(backend);
   testDirectDiskSnapshot(backend);
   testStateWritesDrawOnTheWriteBudget(backend);
-  testTheStagingIsHeldWhileTheTierTakesWrites(backend);
+  testASpentWriteBudgetGivesTheStagingBack(backend);
   testStateSmallerThanSlot(backend);
   testPersistentStateComesBack(backend);
   testPersistKeepsTheRamCopy(backend);
@@ -1298,8 +1217,7 @@ void run(const std::string &metallib) {
       backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
       queryHostMemory, 0);
   const test::ClaimScope start(governor, ClaimClass::Floor);
-  // Switched off to prove that a pooled cache slot needs no new admission;
-  // the count is of the admissions granted.
+  // Switched off to prove that a pooled cache slot needs no new admission.
   bool admitNewAllocations = true;
   uint32_t admissions = 0;
   auto admitState = [admit = governor.allocationAdmission(), &admitNewAllocations,
@@ -1339,8 +1257,7 @@ void run(const std::string &metallib) {
             "activated lane accounting is not incremental");
     observedStorageActual = storage.actualAllocatedBytes();
 
-    // A lane's accessors read the cells it holds now: at parity p, current()
-    // is its cell p and next() its cell p ^ 1.
+    // At parity p, current() is the lane's cell p and next() its cell p ^ 1.
     void *stableGdnBase = storage.current(0).stateBase.contents();
     void *stableDraftBase = storage.draft(0)[0].keys.contents();
     require(stableGdnBase && stableDraftBase,
@@ -1393,10 +1310,7 @@ void run(const std::string &metallib) {
                 word(storage.current(0).convolutionLayers[0]) == 0x21212121,
             "parity swap copied hot state or kept the current cell");
 
-    // Publication stores the lane's active-parity GDN cell, its recurrent
-    // layers as codes, and its context window into a cache slot the governor
-    // admits. The lane keeps its own cells: no address changes, no aliasing,
-    // no parity handoff.
+    // Publication copies into a slot the governor admits; the lane keeps its own cells.
     const uint64_t beforePrefix = backend.memoryStats().allocatedBytes;
     const uint64_t storageBeforePrefix = storage.actualAllocatedBytes();
     void *laneActiveGdnBase = storage.current(0).stateBase.contents();
@@ -1417,9 +1331,7 @@ void run(const std::string &metallib) {
                 storage.metadata(0).lengths == lengths,
             "snapshot changed the lane's metadata");
 
-    // The cached copy is independent of the lane: writes to the lane's
-    // active cell or window after publication never reach a restore, which
-    // leaves the rings to the runtime.
+    // Writes to the lane after publication never reach a restore, which leaves the rings to the runtime.
     word(storage.current(0).convolutionLayers[0]) = 0xa1a1a1a1;
     markBlock(storage.current(0).recurrentLayers[0], 0xa2);
     word(storage.window(0)) = 0xa3a3a3a3;
@@ -1453,8 +1365,7 @@ void run(const std::string &metallib) {
                 word(storage.window(0)) == 0xa3a3a3a3,
             "restore wrote back into the source lane");
 
-    // A suffix that will capture a full 2048-token window restores only GDN:
-    // the window is not copied to be overwritten by the next prefill.
+    // A suffix that will capture a full window restores only GDN.
     storage.swapParity(1);
     word(storage.window(1)) = 0xd2d2d2d2;
     require(!storage.beginRestore(1, *prefix, false, {}, [] {}),
@@ -1468,10 +1379,7 @@ void run(const std::string &metallib) {
                 storage.metadata(1).lengths.draftBase == 2048 &&
                 storage.metadata(1).lengths.windowEnd == 2048,
             "GDN-only restore exposed stale draft metadata");
-    // Cancellation releases ownership and returns the lane's buffers to the
-    // pool. Reactivation takes them back in the same order and as they are:
-    // only a cold start clears the current cell, which a restore would
-    // overwrite instead.
+    // Only a cold start clears the current cell; a reactivation takes the lane's buffers back as they are.
     const uint64_t tailWord = kTargetState.cellBytes() - sizeof(uint32_t);
     void *reusableGdnBase = storage.next(0).stateBase.contents();
     void *reusableDraftBase = storage.draft(0)[0].keys.contents();
@@ -1505,8 +1413,7 @@ void run(const std::string &metallib) {
                 word(storage.current(0).recurrentLayers[0]) == 0 &&
                 word(storage.current(0).stateBase, tailWord) == 0,
             "a cold start left readable state in the current cell");
-    // A lane whose request found a row that is not finite clears every
-    // layer's ring keys and values before its release.
+    // A lane whose request found a row that is not finite clears every ring before its release.
     const model::DFlashDraftRingLayer &lastRing = storage.draft(0).back();
     const uint64_t ringTail = lastRing.values.sizeBytes() - sizeof(uint32_t);
     word(storage.draft(0)[0].keys) = 0xe1e1e1e1;
@@ -1546,9 +1453,8 @@ void run(const std::string &metallib) {
     require(storage.actualAllocatedBytes() == beforeRejected,
             "rejected snapshot allocated or consumed a cache slot");
 
-    // A decode step leaves the rows it retained pending on the lane's tape:
-    // until the lane's next decode step folds them in, its cell does not hold
-    // its state, which neither a snapshot, a restore nor a prefill step reads.
+    // Until the next decode step folds the pending rows in, the cell does not hold the lane's state, which a snapshot,
+    // a restore or a prefill would read.
     storage.updateLengths(0, {2'048, 0, 2'048, 2'048});
     const uint32_t parity = storage.metadata(0).activeParity;
     // A path holds its anchor's row and rows of a block.
@@ -1586,10 +1492,7 @@ void run(const std::string &metallib) {
                 !storage.metadata(0).pendingPath,
             "recomputation did not start from a fresh empty state");
 
-    // Dropping a cached state returns its buffers to the storage's pool rather
-    // than freeing them: accounting stays flat, and the next publication takes
-    // the pooled buffers without a governor admission. Only releasing idle
-    // buffers returns pooled bytes to macOS.
+    // A dropped state's buffers go to the pool, from which the next publication takes them without an admission.
     const uint64_t beforeDrop = storage.actualAllocatedBytes();
     const uint64_t backendBeforeDrop = backend.memoryStats().allocatedBytes;
     prefix.reset();
@@ -1633,8 +1536,7 @@ void run(const std::string &metallib) {
                 storage.actualAllocatedBytes() == 2 * observedLaneActual,
             "pool reclaim touched active lane cells");
 
-    // A live cached state survives its lane's release and reclaim; only its
-    // drop plus a later reclaim frees the slot together with idle cells.
+    // A cached state survives its lane's release and reclaim.
     std::shared_ptr<const QwenCompositeState> retained = storage.snapshot(1);
     require(retained != nullptr, "retained snapshot could not admit a slot");
     require(storage.actualAllocatedBytes() ==
@@ -1645,9 +1547,6 @@ void run(const std::string &metallib) {
     require(storage.idleCells() == 4 && storage.idleRings() == 2 &&
                 storage.idleWindows() == 2,
             "released lane buffers are missing from the pool");
-    // What releasing down to one lane's worth frees once the cached state is
-    // dropped, counted before at the layout's sizes: a lane's buffers and the
-    // state's cell and window.
     const uint64_t idle = storage.idleBytes(1, false, true);
     require(idle == kStateLayout.laneBytes() + kStateLayout.cachedBytes(),
             "the idle bytes a dropped state would leave are not the layout's");
@@ -1655,8 +1554,7 @@ void run(const std::string &metallib) {
     require(storage.idleCells() == 4 && storage.idleCachedCells() == 1 && storage.idleRings() == 2 &&
                 storage.idleWindows() == 3 && storage.idleBytes(0, false, true) == idle,
             "dropped cached state did not return its cell and window to the pool");
-    // Releasing down to one lane's worth keeps two cells, the rings and a
-    // window warm, and frees no less than was counted.
+    // Two cells, the rings and a window stay warm.
     const uint64_t released = releaseAllIdle(storage, true);
     require(released == observedLaneActual + observedPrefixActual && released >= idle &&
                 storage.idleCells() == 2 && storage.idleCachedCells() == 0 && storage.idleRings() == 1 &&
@@ -1667,14 +1565,12 @@ void run(const std::string &metallib) {
     require(storage.idleCells() == 0 && storage.idleRings() == 0 &&
                 storage.idleWindows() == 0,
             "reclaimed buffers remain pooled");
-    // No cached state holds rings: without idle rings no number of states
-    // makes up a lane.
+    // No cached state holds rings: without idle rings no number of states makes up a lane.
     require(storage.actualAllocatedBytes() == 0 &&
                 !storage.statesToActivate(),
             "reclaimed state cells remain accounted");
 
-    // An activation asks the governor once for everything the pool lacks:
-    // a refusal allocates nothing and leaves the pool as it was.
+    // One admission for everything the pool lacks: a refusal leaves the pool as it was.
     admitNewAllocations = false;
     require(!storage.tryActivateLane(0, 505) && !storage.metadata(0).assigned() &&
                 storage.actualAllocatedBytes() == 0 &&
@@ -1686,9 +1582,7 @@ void run(const std::string &metallib) {
                 admissions == admitted + 1 &&
                 storage.actualAllocatedBytes() == observedLaneActual,
             "an activation asked the governor for its buffers one by one");
-    // With one cell, the rings and a window in the pool the lane lacks a
-    // cell, which no cached state holds: a refusal leaves them pooled, and
-    // the retry is admitted that cell alone.
+    // The lane lacks one cell, which no cached state holds; the retry is admitted that cell alone.
     storage.releaseLane(0, 505);
     require(storage.releaseOneIdle(false) != 0 && storage.idleCells() == 1 &&
                 storage.idleRings() == 1 && storage.idleWindows() == 1 &&
@@ -1711,8 +1605,7 @@ void run(const std::string &metallib) {
     require(releaseAllIdle(storage, false) == observedLaneActual &&
                 storage.actualAllocatedBytes() == 0,
             "the lane's buffers were not reclaimed");
-    // What else a request's start allocates joins the lane's admission: one
-    // call for both, and a refusal builds neither.
+    // What else a request's start allocates joins the lane's admission, and a refusal builds neither.
     bool extraBuilt = false;
     const auto buildExtra = [&] { extraBuilt = true; };
     admitNewAllocations = false;

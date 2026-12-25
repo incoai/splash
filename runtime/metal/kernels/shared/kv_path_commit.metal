@@ -2,9 +2,6 @@
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_path_commit.h"
 
-// The path commit (kernels/common/kv_path_commit.h) of the pages of each
-// layout the paged attention stores; in the rotated formats too (kv_paging.h
-// SPLASH_KV_ROTATED_FORMATS), below.
 PAGED_ATTENTION_PATH_COMMIT(attention_q8_commit, 4, 256, int8_t, false)
 PAGED_ATTENTION_PATH_COMMIT(attention_q8_commit_kv2_g8, 2, 256, int8_t, false)
 PAGED_ATTENTION_PATH_COMMIT(attention_bf16_commit, 4, 256, bfloat, false)

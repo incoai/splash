@@ -84,10 +84,6 @@ void testUnifiedElasticBudget() {
           "memory status did not name the working-set margin");
 }
 
-// Arenas that gave sharded selection's scratch back serve 128K
-// (model::ModelMemoryPlan::contextCapTokens): of a budget that holds more of
-// the model's window of 262,144 tokens, memory bounds that context, not the
-// window, and the memory plan in /status says so with that window.
 void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
   ModelMemoryProfile profile = model();
   const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
@@ -107,11 +103,6 @@ void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
           "the memory plan in /status does not name memory as the bound of a context capped for the scratch: " + json);
 }
 
-// A start asked for less context than its plan holds (--max-context) serves
-// that, and its plan says so (#1201): the context asked for is its most,
-// which its bound names beside the bounds of what it holds, in the breakdown
-// a failed start prints and in the memory plan in /status. Asked for more
-// than memory holds, memory bounds it, as the start's refusal says.
 void testAnAskedContextBoundsThePlan() {
   ModelMemoryProfile profile = model();
   const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
@@ -136,9 +127,6 @@ void testAnAskedContextBoundsThePlan() {
           "a plan asked for more than memory holds was not bound by memory");
 }
 
-// What the budget holds a lone request beside more than its lane's state is
-// its KV capacity less the speculative scratch beside nothing, and an extent's
-// tokens less beside an extent's bytes, windowed or not.
 void testTheContextBesideMoreIsTheCapacityLessWhatItTakes() {
   ModelMemoryProfile windowed = model();
   windowed.targetKvLayout = {49, 4, 128, kv::Format::Int8, 0, false, 512, 0xffffull};
@@ -158,10 +146,6 @@ void testTheContextBesideMoreIsTheCapacityLessWhatItTakes() {
   }
 }
 
-// The requests a budget runs at once beside one of its served context are the
-// lanes whose states fit beside that request's KV: all of them beside a short
-// context; fewer beside a tight budget's whole context, with the most context
-// and the fewest bytes more that hold one more, each just enough.
 void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
   const EngineMemoryPlan roomy = test::requireMemoryPlan(device(), model());
   const EngineMemoryBreakdown &automatic = roomy.breakdown();
@@ -193,11 +177,6 @@ void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
   }
 }
 
-// At typical contexts each request holds its own tokens' KV: n requests
-// where one fits beside n - 1 others and, short of every lane, not beside n,
-// as /status reports them. Beside the automatic plan's whole context, which
-// takes its memory, one runs at a time, and at 4K more. Past the context
-// served none count: at 16K, 32K's.
 void testTypicalContextsRunTheRequestsThatFit() {
   EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
   const EngineMemoryBreakdown &budget = plan.breakdown();
@@ -321,9 +300,7 @@ void testUserCeilingAndFailure() {
           "budget smaller than B1 plus one extent was accepted");
 }
 
-// A state's write to the disk tier stages through one state-sized buffer the
-// plan sets aside beside the weights, so one lone request still reaches the
-// advertised context.
+// So that a lone request still reaches the advertised context.
 void testDiskTierStateStagingIsBudgeted() {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
   ModelMemoryProfile tiered = model();
@@ -364,9 +341,6 @@ void testDiskTierStateStagingIsBudgeted() {
           "a plan without the disk tier reported state staging");
 }
 
-// The prefill FFN's Neural Engine split is fixed runtime memory of its own
-// category, which the KV cache gives up, so the context it leaves is the
-// plan's to state; the status and description report it.
 void testNeuralEngineSplitIsBudgeted() {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
   ModelMemoryProfile split = model();
@@ -387,9 +361,7 @@ void testNeuralEngineSplitIsBudgeted() {
           "the split is missing from the memory plan status");
 }
 
-// A streamed table's host memory (--ple-memory) is fixed runtime memory
-// of its own category, which the KV cache gives up; the status and the
-// description report it.
+// Host memory, which the KV cache gives up.
 void testStreamedTableIsBudgeted() {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
   ModelMemoryProfile streamed = model();
@@ -441,10 +413,7 @@ void testHardBudgetBoundaries() {
           "maximum working set overflowed the preflight ceiling");
 }
 
-// A recommendation raised past 90% of the Mac's memory (iogpu.wired_limit_mb, #735's 124,518 MiB on a 128 GB M5 Max)
-// leaves the automatic budget at the Mac's memory less a tenth; an explicit --max-memory is the user's, capped by the
-// recommendation alone. On the Macs measured (recommendations as Metal reports them, no raised limit), nothing
-// changes: the budget is the recommendation less its margin.
+// iogpu.wired_limit_mb can raise the recommendation past 90% of the Mac's memory; an explicit --max-memory may use it.
 void testTheAutomaticBudgetLeavesATenthUnwired() {
   constexpr uint64_t memory = 128 * kGiB, raised = 124'518ULL << 20;
   const uint64_t recommended = raised - EngineMemoryPolicy::workingSetMarginBytes(raised);
@@ -487,12 +456,7 @@ void testModelProvidedKvGeometry() {
           "model-provided Q8 geometry is missing from status");
 }
 
-// A windowed layout's request holds whole only its lane's floor of blocks, its window's 16, a prefill chunk's 64
-// and one more, 81 blocks of a base page and a window unit, and past them each block's base page: Flint's 49
-// layers of 4 heads of 128, 35 of them windowed over 512 keys, take pages of its 14 layers no window bounds, a
-// window unit of 3 pages (7 slots unused). One request's KV is priced so in whole extents, with each block's
-// tokens' lookup index; it holds more than three times the tokens of pages of every layer, the status names the
-// floor in window pages, and a streamed group's 256 pages make the floor's command.
+// Flint: 81 blocks whole (a window of 16, a chunk of 64 and one), then base pages alone of its 14 unwindowed layers.
 void testWindowedKvCostsItsFloorWhole() {
   constexpr uint64_t windowedLayers = [] {
     uint64_t layers = (uint64_t{1} << 48) - 4;
@@ -547,13 +511,7 @@ void testWindowedKvCostsItsFloorWhole() {
           "the mixed KV plan did not charge BF16 windows and Q4 history separately");
 }
 
-// The pool's extents leave the fewest of the budget's pages unused, the size
-// nearest the 128 MiB target on a tie, never a multiple of a smaller size,
-// and a budget below the smallest extent holds no pool. Qwen4-35B's BF16
-// extents hold 128 to 288 pages: 1,568 pages take 224, which leave none;
-// 1,120 take 224, nearer the target than 160, which leave none either; 1,024
-// take 128, never 256, which leave none either but twice 128 pages. The
-// 35B's INT8 pools take extents of 256 pages, never 512.
+// The size that leaves the fewest pages over, the nearest to 128 MiB on a tie, never a multiple of a smaller one.
 void testExtentSizeFollowsThePool() {
   ModelMemoryProfile compact = model();
   compact.targetKvLayout = {10, 2, 256};
@@ -589,9 +547,7 @@ void testExtentSizeFollowsThePool() {
           "a budget below the smallest extent was accepted");
 }
 
-// The Macs the planner is pinned on: their memory and working sets as Metal
-// reports them, and the room for active KV of an SSD cache on volumes with
-// 16 GiB free (the M6's) and with plenty (the automatic quota's 32 GiB).
+// Memory and working set as Metal reports them, and the room for active KV of the SSD cache's volume.
 struct Mac final {
   const char *name;
   uint64_t memory;
@@ -626,9 +582,7 @@ uint64_t budgetPagesHolding(const kv::Layout &layout, uint64_t pages) {
   return budget;
 }
 
-// A target as it loads: its images with the streamable parts out, its
-// draft and vision, its arenas with one prefill chunk and a group's, its
-// lane state, a state's staging, its KV and the parts that can stream.
+// A target as it loads, its streamable parts apart; arenas with one prefill chunk and with a group.
 struct Target final {
   const char *name;
   uint64_t loadedBytes, draftBytes, visionBytes;
@@ -642,9 +596,7 @@ struct Target final {
   // (model::StreamableWeights::tableShareBytes).
   uint64_t tableShareBytes = 0;
 
-  // What main loads: everything, its arenas of one chunk; or the parts
-  // through stores of expertBytes and tableBytes, prefill groups where the
-  // experts stream.
+  // Everything loaded, or the parts through stores of expertBytes and tableBytes.
   [[nodiscard]] ModelMemoryProfile profile(uint64_t expertBytes = 0, uint64_t tableBytes = 0,
                                            const KvSpillPlan &spill = {}) const {
     return {name,
@@ -702,13 +654,9 @@ const Target k35BQ4 = [] {
 // What four lanes more of the 35B add to its decode arena: eight lanes' less
 // four's (model::plannedDecodeBytes, Apple10).
 constexpr uint64_t k35BFourLanesDecode = 80'805'888;
-// Qwen3.8-Flash-Next's automatic row cache: the 2M rows of 90 bytes of
-// every id a 128K-token prompt stages, with their ids, recency links and
-// index, beside the working memory of its stages and prefetches.
+// Every row of 90 bytes a 128K-token prompt stages, with ids, links, index and working memory.
 constexpr uint64_t kFlashNextTableShare = 248'840'192;
-// Qwen3.8-Flash-Next as /status reports it with --expert-memory 12G and
-// --ple-memory 2G: 3.1 GB of images beside 34 GB of routed experts and a PLE
-// table of 28.8 GB, the YaRN window, int8 KV that can spill.
+// As /status reports it with --expert-memory 12G and --ple-memory 2G.
 const Target kFlashNext{"Qwen3.8-Flash-Next",
                         3'076'735'760,
                         523'436'032,
@@ -729,10 +677,7 @@ StreamedMemoryPlan requirePlan(const StreamedMemoryInputs &inputs) {
   return *result.plan;
 }
 
-// One definition of the hot block cache: its floor holds requiredSlots(1)
-// slots a layer, a verify block's 16 rows x 512 blocks and a spare of 8
-// rows', in whole extents: six of Flash-Next's 256-page extents of K/V
-// without the index, 585 MiB.
+// A verify block's 16 rows x 512 blocks and 8 rows' spare a layer, in whole extents: 585 MiB.
 void testHotBlockCacheIsDefinedOnce() {
   const model::SparseKvShape shape = test::sparseKvShape();
   require(shape.laneSlots() == 8'192 && shape.requiredSlots(0) == 0 && shape.requiredSlots(1) == 12'288 &&
@@ -753,15 +698,8 @@ void testHotBlockCacheIsDefinedOnce() {
           "the spill floors' pages are not the shape's");
 }
 
-// The priorities on the three Macs: the floors, then Flash-Next's experts
-// take all that the KV allowance (the first 64K tokens, resident) and the
-// PLE table's share leave, all of them on the M5 Pro; the table its share,
-// the rows of every id a 128K-token prompt stages (it took 512 MiB before
-// that share, whose rows hit no more often); the hot cache stays at its
-// floor. The context spilling serves is the window where memory and the SSD
-// cache's room hold it, the room's on the M6. A prefill stages its history in
-// two buffers on the M5 Pro alone, where the experts load whole and leave the
-// second its room: elsewhere the expert store takes it.
+// The floors first, then the table's share and the KV of 64K tokens; the experts take the rest. Only the M5 Pro, whose
+// experts load whole, has room for a second staging buffer.
 void testFlashNextOnTheThreeMacs() {
   const uint64_t page = test::sparseKvLayout().bytesPerModelPage();
   for (const Mac &mac : kMacs) {
@@ -770,10 +708,7 @@ void testFlashNextOnTheThreeMacs() {
     const KvSpillPlan &spill = plan.spill;
     require(spill.enabled && plan.tableBytes == kFlashNextTableShare,
             std::string("Flash-Next's table on the ") + mac.name + " does not stream through its share");
-    // The floors, the arenas, the stores and the KV of the first 64K tokens
-    // and their speculative rows (2,049 pages) with their lookup index, in the fewest pages whose
-    // extents hold them as one request's capacity, the runway among them,
-    // fill the budget, or leave the KV more where the experts load whole.
+    // Together they fill the budget, or leave the KV more where the experts load whole.
     const uint64_t charged = inputs.fixedBytes + inputs.arenaBytes[plan.expertBytes != 0][1] + inputs.laneStateBytes +
                              spill.floorBytes +
                              (plan.expertBytes ? plan.expertBytes : kFlashNext.experts.allBytes) + plan.tableBytes +
@@ -782,8 +717,7 @@ void testFlashNextOnTheThreeMacs() {
     if (mac.workingSet == kM5Pro.workingSet)
       require(!plan.expertBytes && charged < hardBudget(mac), "the M5 Pro does not load Flash-Next's experts whole");
     else
-      require(plan.expertBytes > kFlashNext.experts.minimumBytes && !plan.expertFloorBytes &&
-                  charged == hardBudget(mac),
+      require(plan.expertBytes > kFlashNext.experts.minimumBytes && charged == hardBudget(mac),
               std::string("Flash-Next's experts on the ") + mac.name + " do not take what the floors leave");
     const uint32_t disk = static_cast<uint32_t>(
         std::min<uint64_t>(1'010'000, (mac.activeLimit - 4 * inputs.stateSlotBytes) / inputs.kvSlotBytes * 32));
@@ -801,9 +735,7 @@ void testFlashNextOnTheThreeMacs() {
   require(requirePlan(kFlashNext.inputs(kM6)).expertBytes <
               requirePlan(kFlashNext.inputs(kStudio)).expertBytes,
           "a larger Mac did not stream more experts");
-  // The floors hold the larger of the hot cache's floor and the staging,
-  // both buffers where there are two, and the readers' tables: beside them
-  // the M5 Max's and the M5 Pro's floors of one context are the same.
+  // The larger of the hot cache's floor and the staging, beside the page tables.
   const KvSpillPlan max = requirePlan(kFlashNext.inputs(kStudio)).spill, pro = requirePlan(kFlashNext.inputs(kM5Pro)).spill;
   require(max.floorTokens == pro.floorTokens && max.stagingBuffers == 1 && pro.stagingBuffers == 2 &&
               max.floorBytes - max.tableBytes - std::max(max.stagingBytes, max.hotFloorBytes) ==
@@ -811,11 +743,27 @@ void testFlashNextOnTheThreeMacs() {
           "the floors did not hold both staging buffers and their tables where there are two");
 }
 
-// --ple-memory auto streams Flash-Next's table through its share however
-// much the budget holds: a budget of 192 GiB loads every routed expert and
-// would hold the table's 28.8 GB too, which off loads. A table no larger
-// than its share loads whole where the budget holds it
-// (testArenasFollowWhatStreams).
+// The rows of a table that streams leave the room of one cached state, where they hold it above the smallest store.
+void testARowCacheLeavesOneCachedStatesRoom() {
+  StreamedMemoryInputs in = kFlashNext.inputs(kM5Pro);
+  in.tierWritable = false;
+  in.requestedContextTokens = 8'000;
+  in.hardBudgetBytes = 16 * kGiB;
+  const StreamedMemoryPlan full = requirePlan(in);
+  const uint64_t experts = in.experts.minimumBytes, table = in.table.minimumBytes, state = 96 * kMiB;
+  in.hardBudgetBytes -= (full.expertBytes - experts) + (full.tableBytes - table);
+  in.cachedStateBytes = state;
+  const uint64_t floors = in.hardBudgetBytes;
+  for (const auto &[room, rows, states] :
+       {std::tuple{state - 1, state - 1, uint64_t{0}}, {state, uint64_t{0}, state}, {state + 1, uint64_t{1}, state}}) {
+    in.hardBudgetBytes = floors + room;
+    const StreamedMemoryPlan plan = requirePlan(in);
+    require(plan.expertBytes == experts && plan.tableBytes == table + rows && plan.cachedStatesBytes == states,
+            std::to_string(room) + " bytes past the allowance left the states " + std::to_string(plan.cachedStatesBytes));
+  }
+}
+
+// testArenasFollowWhatStreams has a table no larger than its share, which loads whole.
 void testAutoStreamsTheTableWhereMemoryHoldsIt() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kM5Pro);
   inputs.hardBudgetBytes = 192 * kGiB;
@@ -826,10 +774,6 @@ void testAutoStreamsTheTableWhereMemoryHoldsIt() {
   require(!requirePlan(inputs).tableBytes, "--ple-memory off streamed Flash-Next's table");
 }
 
-// A spill-capable target keeps resident the requested context where that is
-// less than 64K: Flash-Next with --max-context 16K on the M6 leaves the KV of
-// 16K tokens and their speculative rows (513 pages) beside the experts, which
-// take the rest.
 void testSpillAllowanceFollowsASmallerRequestedContext() {
   const uint64_t page = test::sparseKvLayout().bytesPerModelPage();
   StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
@@ -843,9 +787,6 @@ void testSpillAllowanceFollowsASmallerRequestedContext() {
           "Flash-Next with a 16K context kept more than 16K tokens resident beside its experts");
 }
 
-// Main's plan for the 35B on the three Macs: every routed expert loads with
-// its layer, and the KV holds main's context, pinned: the M6 237,553 tokens
-// beside the whole Q2_K_XL, the others the 256K window of UD-Q4_K_M.
 void testDense35BKeepsMainsPlan() {
   const std::tuple<Mac, Target, uint32_t, uint64_t> pinned[] = {
       {kM6, k35BQ2, 237'553, 237'568}, {kStudio, k35BQ4, 262'144, 352'256}, {kM5Pro, k35BQ4, 262'144, 2'785'280}};
@@ -861,10 +802,7 @@ void testDense35BKeepsMainsPlan() {
   }
 }
 
-// KV beside another charge always uses the extents of the actual pool.
-// With vision and a choice of 256 or 512 pages giving the same capacity,
-// growing from 1,023 to 1,024 affordable pages must not double the first
-// allocation. The image budget left for a small prompt cannot drop.
+// From 1,023 to 1,024 pages, 256 and 512 give the same capacity: the first allocation must not double.
 void testVisionRetainsTheSmallerAllocationAtATie() {
   ModelMemoryProfile profile = model();
   profile.targetKvLayout = {10, 2, 256};
@@ -879,16 +817,7 @@ void testVisionRetainsTheSmallerAllocationAtATie() {
           "one more byte of memory made an image prompt stop fitting");
 }
 
-// A pool takes the extent size that leaves the fewest of its budget's pages
-// over, and a larger budget may take one that leaves more of what an image
-// leaves: Qwen4-35B's BF16 pool of 1,119 affordable pages takes extents of
-// 128, whose whole extents hold 1,024 pages beside 56 MiB of images, and one
-// of 1,120 takes extents of 224, which hold 896 there. A lone request holds
-// the whole extents of its own pool beside its images, and no more than any
-// larger budget's pool holds, so that, in INT8, BF16 and NVFP4, indexed or
-// windowed, with vision or without, more memory never holds less beside the
-// same images, every pool keeps extents of the ordinary sizes, and its text
-// capacity stays the best fit of its pages.
+// A larger budget's pool may take extents that leave more over beside an image, yet no request may hold less for it.
 void testCapacityBesideImagesNeverFallsWithMoreMemory() {
   kv::Layout indexed = test::sparseKvLayout();
   indexed.attentionLayers = 10;
@@ -926,9 +855,7 @@ void testCapacityBesideImagesNeverFallsWithMoreMemory() {
       const std::array<uint64_t, 2> images{56 * kMiB, uint64_t{layout.minimumExtentPages()} * page + 1};
       std::array<uint64_t, 2> least{};
       uint64_t capacity = 0;
-      // Budgets a page and a seventh apart, so that a budget's pages and
-      // those beside an image grow in either order, from the smallest pool
-      // to one of every extent size beyond 56 MiB of pages twice over.
+      // A page and a seventh apart, so that a budget's pages and those beside an image grow in either order.
       const uint64_t first = fixed + uint64_t{layout.minimumExtentPages()} * page;
       for (uint64_t limit = first; limit < first + 56 * kMiB + 2 * uint64_t{layout.maximumExtentPages()} * page;
            limit += page + page / 7) {
@@ -964,19 +891,7 @@ void testCapacityBesideImagesNeverFallsWithMoreMemory() {
     }
 }
 
-// What one request holds beside more than its lane's state, a lone one's
-// claims beside its images (Engine::imagesFit) and one beside the states of
-// the requests the plan runs at once (noteConcurrentRequests), is counted in
-// the extents the pool allocates, the most whole ones the room holds: the
-// 35B's pool on the M6 took extents of 512 pages, of the 256 and 512 its
-// layout allows, and an extent size of the smaller room's own, 256 pages
-// beside 56 MiB of images, counted 229,361 tokens where the pool held
-// 221,169, so an image prompt between the two took its images' memory, made
-// the governor reclaim every cached prefix and failed for its KV. Its pool,
-// with vision or without, now takes the 256 pages that leave as few of its
-// budget over as 512 (kv::Layout::extentPagesFor), whose whole extents hold
-// those 229,361. A store of streamed experts gives a lone request's claims
-// what it holds above its floor.
+// Not in those a pool of the smaller room would take, which would admit an image prompt whose KV then fails.
 void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
   const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
   const EngineMemoryBreakdown &budget = plan.breakdown();
@@ -1005,9 +920,6 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
               "beside " + std::to_string(beside / kMiB) + " MiB more " + (lone ? "a lone" : "one") +
                   " request holds " + std::to_string(plan.residentTokensBeside(beside, lone)) + " tokens, not the " +
                   std::to_string(held(beside)) + " the pool's extents hold");
-  // With 2 GiB of a store above the floor it starts at, the plan's context
-  // is less, and a lone request holds its pool's extents of the room with
-  // those 2 GiB beside its images.
   ModelMemoryProfile streamed = k35BQ2.profile();
   streamed.footprint.hostHeldBackBytes = 2 * kGiB;
   const EngineMemoryPlan store = test::requireMemoryPlan(deviceOf(kM6), streamed);
@@ -1028,13 +940,7 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
               std::to_string(lone));
 }
 
-// A runtime of eight lanes is planned as eight: its arenas, which hold
-// 80.8 MB more decode and 1.0 MB more prefill than four lanes' on the 35B
-// (model::plannedDecodeBytes, Apple10), and their KV runway are in the plan
-// and its minimum. Where memory bounds the context, the 35B's on a 24 GB M6, the
-// plan offers less than four lanes' and carries what four would leave
-// (EngineMemoryPlan::compareDefaultLanes); where it holds the window beside
-// them, a 36 GB M5 Max's, it carries nothing.
+// Where memory bounds the context, the plan also names what four lanes would leave.
 void testEightLanesArePlannedAsEight() {
   constexpr uint64_t kDecode = k35BFourLanesDecode, kPrefill = 1'015'808;
   for (const auto &[mac, target, costs] : {std::tuple{kM6, k35BQ2, true}, {kStudio, k35BQ4, false}}) {
@@ -1067,16 +973,7 @@ void testEightLanesArePlannedAsEight() {
   }
 }
 
-// A lane's GDN decode tape lives in its running cells, each rounded to whole
-// host pages with its tape (model::GdnStateLayout::runningCellBytes), not in
-// the decode arena's two slots of every configured lane: the 35B's tape is
-// 461,824 B a layer of its 30 GDN layers. Against a plan whose arena held the
-// slots and whose lane state left them out, charged the two host pages a
-// lane each cell's rounding may take more, a start of 4 to 64 lanes on the M6
-// and the M5 Max serves at least the context, and beside one request of that
-// context and at each typical context runs at least the requests; where the
-// arena's slots leave no start (64 lanes on the M6) the cells' plan starts.
-// Both take the eight lanes' decode arena a lane more past four lanes.
+// Against a plan that charges the GDN decode tape in the arena, two slots a lane, none may serve less.
 void testRunningCellsHoldWhatTheArenaHeld() {
   constexpr uint64_t kSlot = 30 * 461'824;
   for (const auto &[mac, target] : {std::pair{kM6, k35BQ2}, {kStudio, k35BQ4}})
@@ -1108,12 +1005,7 @@ void testRunningCellsHoldWhatTheArenaHeld() {
     }
 }
 
-// An explicit context loads every expert of the 35B where main holds it so
-// on the M6, beside the SSD cache's state staging up to main's 237,553
-// tokens, and without it up to main's context then (the automatic SSD cache
-// gives its staging up for them, RuntimeResources::create); a token more
-// streams them. 233,000 tokens load them beside the staging, and 241,000
-// without it.
+// Up to the context at which the experts just load whole; a token more streams them.
 void testDenseExplicitContextKeepsMainsExperts() {
   ModelMemoryProfile withoutStaging = k35BQ2.profile();
   withoutStaging.footprint.stateStagingBytes = 0;
@@ -1161,9 +1053,6 @@ void testDenseExplicitContextStreamsExperts() {
           "streaming experts did not keep exactly the first 64K tokens resident");
 }
 
-// A windowed target whose experts stream gets the KV its request asked for, in the layout's own extents, and the
-// experts take the rest: its capacity holds the requested context with its speculative rows, and less than one
-// extent of pages more.
 void testAWindowedRequestGetsItsKvAndTheExpertsTheRest() {
   constexpr uint64_t windowedLayers = [] {
     uint64_t layers = (uint64_t{1} << 48) - 4;
@@ -1196,9 +1085,7 @@ void testAWindowedRequestGetsItsKvAndTheExpertsTheRest() {
 // The 48 GB Mac the harness checks Flint and Inkling-2-Mini on, capped.
 constexpr Mac k48g{"M5 Pro 48 GB", 48 * kGiB, 40'200'896'512, 32 * kGiB};
 
-// A windowed target at the cap and context its capped harness checks run with, one lane, as /status reports it
-// at 85015a6d: its images without the routed experts, its arenas, lane state and KV layout, its experts in their
-// slots, a cached state's bytes and the expert store's slot.
+// A capped harness setting, one lane, as /status reports it.
 struct CappedTarget final {
   Target target;
   uint64_t capMiB;
@@ -1250,13 +1137,7 @@ const CappedTarget kInkling2Mini{
      {.allBytes = 3'072 * 5'016'907ull, .minimumBytes = 2 * kGiB}, {}, std::nullopt},
     19'222, 8'192, 4'571'136, 5'016'907};
 
-// A windowed target whose experts stream keeps room for cached states beside its exact K/V: as many as its
-// capacity holds the tails of (a tail is the window units of a state's window of blocks), taken from the
-// experts, so that the pool's last extent lands with them held. Without the room the plan left 1,537,008 bytes
-// past Flint's lane state and K/V at 18674M, less than one state of 2,359,296: the K/V reached its capacity
-// only with no cached state held, and a held state kept its third extent of 121,110,528 bytes out
-// (conv:left+nossd@on). The K/V capacity, the context and the floors do not move; the experts give the room.
-// Flint's 768 pages hold 16 tails of 16 blocks' 3 window pages, Inkling's 1,600 pages 10 of 32 blocks' 5.
+// Else the K/V reaches its capacity only with no cached state held. The experts give the room.
 void testCachedStatesKeepTheirRoomBesideAnExactKv() {
   for (const auto &[capped, states, capacityPages] : {std::tuple{kFlint, 16u, 768u}, {kInkling2Mini, 10u, 1'600u}}) {
     const Target &target = capped.target;
@@ -1283,14 +1164,7 @@ void testCachedStatesKeepTheirRoomBesideAnExactKv() {
   require(!kvCachedStates(k35BQ2.layout, 4'096), "a layout without a window kept room for cached states");
 }
 
-// A streamed request's allowance buys the capacity its requested context needs as the engine's plan finds it,
-// its lookup index priced as that plan prices it (kvPagesCost): the context served is at least the one
-// requested by construction, with no slack from the store's rounding to its slots. Priced for the blocks of
-// its budget pages instead, Inkling-2-Mini's allowance at 19222M fell a share of a block's index short of the
-// 1,600 pages it was to buy: the engine's plan found 1,599, whose largest whole extents are 1,536 pages, 8,192
-// tokens, a context of 8,177 against the 8,192 requested. At every cap a store's slot apart from 300 MiB below
-// to 300 MiB above each target's capped setting, the plan either refuses, saying what fits, or serves at least
-// the requested context.
+// At caps a slot of the store apart, 300 MiB either way.
 void testAStreamedRequestIsServedTheContextItAsked() {
   for (const CappedTarget &capped : {kFlint, kInkling2Mini}) {
     const uint64_t setting = capped.capMiB * kMiB;
@@ -1314,11 +1188,7 @@ void testAStreamedRequestIsServedTheContextItAsked() {
   }
 }
 
-// The 35B's context never shrinks as the budget grows: its experts load
-// whole only where that leaves the first 64K tokens, and otherwise stream
-// and keep them. Budgets from 12 GiB to the M6's with UD-Q2_K_XL, and from
-// 20 GiB to the Studio's with UD-Q4_K_M, in steps of 16 MiB, cross from
-// streamed experts to whole ones.
+// Across the budgets where the experts turn from streamed to whole.
 void testDense35BContextGrowsWithTheBudget() {
   const std::tuple<Mac, Target, uint64_t> sweeps[] = {{kM6, k35BQ2, 12 * kGiB}, {kStudio, k35BQ4, 20 * kGiB}};
   for (const auto &[mac, target, lowest] : sweeps) {
@@ -1341,13 +1211,7 @@ void testDense35BContextGrowsWithTheBudget() {
   }
 }
 
-// The arenas are those of the parts that stream: each plan is the one made
-// with the arenas of what it streams, the routed experts' prefill groups and
-// the table's staging. Beside Flash-Next's experts loaded through a store of
-// 12 GiB, a table no larger than its share, 200 MiB, from a budget that
-// streams it to one that loads it whole, with a staging of 512 MiB; and
-// Flash-Next with experts the plan sizes from one that loads them whole to
-// one that streams them.
+// Each plan is the one made with the arenas of what it streams.
 void testArenasFollowWhatStreams() {
   const auto same = [](const StreamedMemoryPlan &plan, const StreamedMemoryPlan &other) {
     return plan.expertBytes == other.expertBytes && plan.tableBytes == other.tableBytes &&
@@ -1380,27 +1244,14 @@ void testArenasFollowWhatStreams() {
   require(whole && streams && expertsWhole && expertsStream, "the budgets did not span both plans of each part");
 }
 
-// An explicit size of the routed experts is their store, exactly, which the
-// floors charge: its cap and its floor both, whether or not memory holds
-// every expert (12 GiB of Flash-Next's on the Studio), and a size beyond
-// what the floors leave is refused as floors the budget cannot hold. A size
-// that holds every expert loads them, as off does, and one below their
-// smallest store is refused by name. A loaded store is exactly its size.
-// --sparse-kv-memory raises the hot cache's target, and takes from the
-// experts only what it adds to the readers, which hold the larger of it and
-// the history staging (a buffer of 0.98 GiB on the Studio), and to their
-// tables: the hot cache's, an entry for each page of its target, and that of
-// the second staging buffer a target past two buffers holds; it is refused
-// below its floor and past what the floors leave. An automatic part whose
-// smallest store takes all it would loads whole.
+// An explicit size is the store's cap and floor both; the hot cache's target comes out of the experts.
 void testOverridesAndRefusals() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   const StreamedMemoryPlan automaticExperts = requirePlan(inputs);
-  require(automaticExperts.expertBytes > 12 * kGiB && !automaticExperts.expertFloorBytes,
-          "Flash-Next's automatic store on the Studio is not above 12 GiB with the store's own floor");
+  require(automaticExperts.expertBytes > 12 * kGiB, "Flash-Next's automatic store on the Studio is not above 12 GiB");
   inputs.experts.setting = {StreamedSetting::Mode::Size, 12 * kGiB};
   const StreamedMemoryPlan explicitExperts = requirePlan(inputs);
-  require(explicitExperts.expertBytes == 12 * kGiB && explicitExperts.expertFloorBytes == 12 * kGiB &&
+  require(explicitExperts.expertBytes == 12 * kGiB && explicitExperts.expertFloorShare == 1.0 &&
               explicitExperts.tableBytes == kFlashNextTableShare,
           "an explicit --expert-memory below the automatic store was not the store's cap and floor");
   inputs.experts.setting = {StreamedSetting::Mode::Size, 24 * kGiB};
@@ -1409,7 +1260,7 @@ void testOverridesAndRefusals() {
           "an --expert-memory beyond what the floors leave was planned");
   inputs.experts.setting = {StreamedSetting::Mode::Loaded, 12 * kGiB};
   const StreamedMemoryPlan loaded = requirePlan(inputs);
-  require(loaded.expertBytes == 12 * kGiB && !loaded.expertFloorBytes, "a loaded store was not exactly its size");
+  require(loaded.expertBytes == 12 * kGiB && !loaded.expertLentBytes, "a loaded store was not exactly its size");
   inputs.experts.setting = {StreamedSetting::Mode::Size, kFlashNext.experts.allBytes};
   require(!planStreamedMemory(inputs).plan, "experts that do not fit loaded whole");
   inputs.experts.setting = {StreamedSetting::Mode::Size, kGiB};
@@ -1426,11 +1277,11 @@ void testOverridesAndRefusals() {
   }
   dense.experts.setting = {StreamedSetting::Mode::Size, 4 * kGiB};
   const StreamedMemoryPlan sized = requirePlan(dense);
-  require(sized.expertBytes == 4 * kGiB && sized.expertFloorBytes == 4 * kGiB,
+  require(sized.expertBytes == 4 * kGiB && sized.expertFloorShare == 1.0,
           "a size did not stream the experts memory holds every one of through a store of that size");
   dense.hardBudgetBytes = 10 * kGiB;
   const StreamedMemoryPlan smaller = requirePlan(dense);
-  require(smaller.expertBytes == 4 * kGiB && smaller.expertFloorBytes == 4 * kGiB,
+  require(smaller.expertBytes == 4 * kGiB && smaller.expertFloorShare == 1.0,
           "a size did not stream the experts a smaller budget cannot hold through a store of that size");
   StreamedMemoryInputs tight = k35BQ2.inputs(kM6);
   tight.hardBudgetBytes = 12 * kGiB;
@@ -1479,9 +1330,6 @@ void testOverridesAndRefusals() {
           "floors beyond the budget were planned");
 }
 
-// A target spills only with a spillable layout that declares its sparse
-// attention and an SSD cache that takes writes, and only where its floors
-// hold an empty Spill request; otherwise it plans as a dense target.
 void testSpillNeedsATierAndRoom() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   inputs.tierWritable = false;
@@ -1501,20 +1349,13 @@ void testSpillNeedsATierAndRoom() {
   require(!requirePlan(inputs).spill.enabled, "spilling was planned without room for its floors");
 }
 
-// A plan that spills holds the arenas of a runtime whose K/V spills, which
-// runs prefill groups and holds where its verifies' blocks are, those of
-// what the plan streams: beside streamed experts what they add comes out of
-// the experts' store, and where the floors hold an empty Spill request only
-// beside the arenas of a runtime whose K/V stays in memory, the plan does
-// not spill.
+// The added arenas come out of the experts; where the floors no longer fit beside them, the plan does not spill.
 void testSpillHoldsTheArenasOfASpillingRuntime() {
   constexpr uint64_t kExtra = 256 * kMiB;
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   const StreamedMemoryPlan resident = requirePlan(inputs);
   const uint64_t group = arenaBytes(kFlashNext.group);
-  // The arenas of a spilling runtime whose experts stream, which Flash-Next's
-  // plan streams on the Studio, hold more; those of one whose experts load
-  // whole do not count.
+  // Only the arenas of a runtime whose experts stream hold more.
   inputs.spillArenaBytes = {{{group, group}, {group + kExtra, group + kExtra}}};
   const StreamedMemoryPlan spilling = requirePlan(inputs);
   require(resident.spill.enabled && spilling.spill.enabled && resident.expertBytes - spilling.expertBytes == kExtra,
@@ -1538,9 +1379,7 @@ void testSpillHoldsTheArenasOfASpillingRuntime() {
   require(requirePlan(inputs).spill.enabled, "the spilling runtime's arenas took more than they add");
 }
 
-// The SSD cache's room bounds the context spilling serves at a first start,
-// beside every lane's state: none leaves the resident context. A relaunch
-// keeps its first engine's context.
+// A relaunch keeps its first engine's context.
 void testDiskBoundsTheSpilledContext() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   inputs.activeLimitBytes = 4 * inputs.stateSlotBytes + 1'000 * inputs.kvSlotBytes;
@@ -1565,16 +1404,7 @@ void testDiskBoundsTheSpilledContext() {
   require(requirePlan(inputs).spill.diskTokens == 640'000, "a relaunch did not take the SSD's room past its context");
 }
 
-// A second staging buffer goes where the readers' memory holds it already,
-// and costs the plan only its page table then: on a tight M6 with a
-// 128K-token context, whose two buffers the hot cache's floor holds, also
-// where the limit holds the stores at their smallest, and beside a hot cache
-// target that holds them. Otherwise one buffer where a store binds, which
-// keeps the second's room, also where the table's share above its smallest
-// would hold it (the M6 at a 384K-token context, whose two buffers exceed the
-// hot block cache's floor), and two where none does, the second taking its
-// room from the KV kept resident beyond the first 64K tokens: on the M5 Pro
-// under --max-memory 44G, which loads the experts whole.
+// Where the hot cache's floor or target holds it already, or no store binds, and it comes out of resident KV.
 void testSecondStagingBufferOnlyWhereFree() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
   inputs.hardBudgetBytes = 14 * kGiB;
@@ -1608,9 +1438,6 @@ void testSecondStagingBufferOnlyWhereFree() {
           "Flash-Next on the M5 Pro under --max-memory 44G, its experts whole, did not stage in two buffers");
 }
 
-// The plan that serves charges the stores at what they hold: deciding its
-// staging beside them, it decides as the plan that sized them did on each
-// Mac.
 void testServedPlanStagesAsTheSizedPlan() {
   const auto servedOf = [](const StreamedMemoryInputs &inputs, const StreamedMemoryPlan &sized) {
     StreamedMemoryInputs served = inputs;
@@ -1628,37 +1455,36 @@ void testServedPlanStagesAsTheSizedPlan() {
   }
 }
 
-// The floor of the routed experts' store: every slot when the run can
-// spill, else kExpertFloorShare of its slots, and all of a store
-// --expert-memory sizes, which is its cap too, spilling or not. The engine's
-// plan holds the store at its cap, the chunks above its floor it starts
-// without among the fixed bytes, so that the context, one request's KV
-// capacity and the KV admission keeps resident are the limit's. Flash-Next
-// on the M6, with and without an SSD cache that takes writes
-// (--max-cache-disk 0).
+// The chunks above the floor are among the fixed bytes, so that context and KV are the limit's.
 void testPlanSetsTheStoresFloor() {
   const StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
   const StreamedMemoryPlan spilling = requirePlan(inputs);
-  require(spilling.spill.enabled && spilling.expertBytes && !spilling.expertFloorBytes &&
-              spilling.expertFloorShare == 1.0,
-          "a store that can spill does not keep every slot as its floor");
+  require(spilling.spill.enabled && spilling.expertBytes && spilling.expertFloorShare == 1.0 &&
+              spilling.expertLentBytes == spilling.spill.floorBytes - spilling.spill.heldBytes(),
+          "a store that can spill does not keep what the plan charges it, lent the idle spill floors");
+  StreamedMemoryInputs nearly = inputs;
+  nearly.hardBudgetBytes += inputs.experts.allBytes - spilling.expertBytes - 800 * kMiB;
+  nearly.experts.storeBytes = inputs.experts.allBytes + 256 * kMiB;
+  const StreamedMemoryPlan most = requirePlan(nearly);
+  require(most.expertBytes + most.expertLentBytes == nearly.experts.storeBytes,
+          "the idle spill floors do not lend a store its staging beside every expert");
   StreamedMemoryInputs unwritable = inputs;
   unwritable.tierWritable = false;
   const StreamedMemoryPlan limit = requirePlan(unwritable);
-  require(!limit.spill.enabled && limit.expertBytes && !limit.expertFloorBytes &&
-              limit.expertFloorShare == model::kExpertFloorShare,
-          "a store that cannot spill does not keep kExpertFloorShare of its slots");
+  require(!limit.spill.enabled && limit.expertBytes && limit.expertFloorShare == kExpertFloorShare &&
+              !limit.expertLentBytes,
+          "a store that cannot spill does not keep a share of its slots");
   for (StreamedMemoryInputs sized : {inputs, unwritable}) {
     sized.experts.setting = {StreamedSetting::Mode::Size, 8 * kGiB};
     const StreamedMemoryPlan exact = requirePlan(sized);
-    require(exact.expertBytes == 8 * kGiB && exact.expertFloorBytes == 8 * kGiB && exact.expertFloorShare == 1.0,
+    require(exact.expertBytes == 8 * kGiB && exact.expertFloorShare == 1.0 && !exact.expertLentBytes,
             std::string("--expert-memory did not set the store's cap and floor ") +
                 (sized.tierWritable ? "where the run can spill" : "without an SSD cache that takes writes"));
   }
 
   const EngineMemoryPlan mains = test::requireMemoryPlan(
       deviceOf(kM6), kFlashNext.profile(limit.expertBytes, limit.tableBytes, limit.spill));
-  const uint64_t floor = static_cast<uint64_t>(model::kExpertFloorShare * double(limit.expertBytes));
+  const uint64_t floor = static_cast<uint64_t>(kExpertFloorShare * double(limit.expertBytes));
   const uint64_t heldBack = limit.expertBytes - floor;
   ModelMemoryProfile profile = kFlashNext.profile(floor, limit.tableBytes, limit.spill);
   profile.footprint.hostHeldBackBytes = heldBack;
@@ -1675,10 +1501,6 @@ void testPlanSetsTheStoresFloor() {
           "the store's chunks above its floor moved the context or the KV the plan holds");
 }
 
-// What spilling serves is capped at 128K too where the arenas gave sharded
-// selection's scratch back: Flash-Next on the M6, whose spilling serves
-// 400,864 tokens of its window, the SSD cache's room, serves 128K bound by
-// memory.
 void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
   const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(kM6));
   ModelMemoryProfile profile = kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
@@ -1695,10 +1517,6 @@ void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
               ", disk " + std::to_string(bounds.disk) + ", window " + std::to_string(bounds.window) + ")");
 }
 
-// The plan serves what spilling serves, the window where memory and the SSD
-// cache's room hold it, and admission's geometry follows the plan. The M5
-// Pro, whose experts load whole, holds one request's KV of the whole window
-// in memory too, since the table takes its share rather than 512 MiB.
 void testEnginePlanServesTheSpilledContext() {
   for (const Mac &mac : kMacs) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
@@ -1727,25 +1545,8 @@ void testEnginePlanServesTheSpilledContext() {
           "a request's KV is not its pages, Full or Index");
 }
 
-// At typical contexts a target whose KV spills places each request as
-// admission does (Engine::placement): Flash-Next's 4K, 16K and 32K pass its
-// 64 pages of history read whole, so a request whose KV no longer fits beside
-// those before it spills where its floor, its tokens' lookup index and its
-// readers hold less than its KV in memory, and else waits. Its readers, the
-// hot block cache of the 512 blocks its rows select, hold more than any of
-// them saves: on each Mac as many run as with every request's KV in memory. At
-// --max-context 64K and --expert-memory 8G on the M6 the dynamic budget is
-// 2,202,688,368 B. A 32K request's 32,783 tokens with a cycle's scratch hold
-// 713,949,984 B in memory: its lane's 276,496,384 B state and 1,025 pages of
-// 423,936 B, each with its 32 tokens' lookup index of 89 B. Beside two such,
-// the budget less a lane's state and what a spilling target holds from its
-// start leaves four 256-page extents, 32,753 tokens past the scratch, so no
-// third fits in memory. Spilled it holds its lane's state, 640 Full pages (64
-// of dense history, 64 of window, two groups of 256), the Index pages of its
-// other 385 at 24,576 B, its tokens' lookup index and the readers:
-// Flash-Next's 613,416,960 B, more than spilling saves, and two run; where its
-// rows select 64 blocks, 153,354,240 B, 713,549,111 B in all, which fits
-// beside the two, and three run.
+// Resident while its KV fits, else spilled where that takes less memory, else it waits. Flash-Next's readers take more
+// than spilling saves; with rows that select 64 blocks a third request runs.
 void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
   for (const Mac &mac : kMacs) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
@@ -1796,22 +1597,8 @@ void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
   }
 }
 
-// A target whose KV spills runs a request of a served context past its
-// resident one with that KV on the SSD cache, since no start holds it in
-// memory (Engine::placement), so the requests its plan runs at once beside one
-// are the lanes whose states fit beside what that request holds in memory: its
-// floor, its tokens' lookup index and its readers. Flash-Next runs its four so
-// on the M6 and the M5 Max. On the M5 Pro its served context is its resident
-// one, the whole window, whose KV a lone start keeps in memory, and beside
-// that KV no second lane's state fits: it runs one, and names 1,007,601
-// tokens for a second. In budgets 200 and 400 MiB below the M6's, its stores
-// as the M6's own budget plans them, it runs three, and the context and the
-// bytes named for a fourth each hold it, just. 200 MiB below, the context is
-// past the resident one, where spilling holds it (335,633 tokens); 400 MiB
-// below, spilling holds none past it beside the fourth lane's state, and the
-// context is what the Resident KV holds there (65,521), not the 90,929 the
-// Spill memory would hold, whose KV a lone start keeps in memory and at which
-// the plan runs two.
+// No start holds such a KV in memory, so beside its floor, index and readers the lanes whose states fit run. The
+// context and the bytes named for one more each just hold it.
 void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
   const auto profileOn = [](const Mac &mac) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
@@ -1854,16 +1641,40 @@ void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
   }
 }
 
-// The resident context is the one a lone start takes: one request's KV in
-// whole extents beside its lane's state and what a target that spills holds
-// from its start whatever its requests, the Index runway and the readers'
-// page tables (KvSpillPlan::heldBytes), which runtime-resources finds as the
-// start allocates them. Across the budgets that leave the room past eight
-// extents beside the state anything from nothing to an extent less a byte,
-// Flash-Next keeps its eighth extent exactly where that room holds what it
-// holds: beside the state alone, the plan advertised the extent there too,
-// which no lone start could take, wherever the room was short of the
-// 6,881,280 bytes it holds with two staging buffers.
+// Each plan counts beside its own whole context.
+void testAPlanWithMoreScratchRunsAsManyOrFewer() {
+  Target target = kFlashNext;
+  target.window = 262'144;
+  target.stagingBytes = 35'586'048;
+  target.chunk.laneStatePlannedAllocatedBytes = target.group.laneStatePlannedAllocatedBytes = 319'324'160;
+  for (const Mac &mac : {kM6, kStudio, k48g, kM5Pro}) {
+    const StreamedMemoryPlan streamed = requirePlan(target.inputs(mac));
+    ModelMemoryProfile profile = target.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
+    EngineMemoryPlan apart = test::requireMemoryPlan(deviceOf(mac), profile);
+    profile.footprint.runtime.sharedPrefillPlannedAllocatedBytes += 173'817'856;
+    EngineMemoryPlan joined = test::requireMemoryPlan(deviceOf(mac), profile);
+    const bool holdsExperts = !streamed.expertBytes;
+    require(joined.runsAsMany(apart) == holdsExperts && apart.runsAsMany(joined) && apart.runsAsMany(apart),
+            std::string("Joined experts' scratch on the ") + mac.name + " did not run fewer requests where the experts stream alone");
+    apart.noteConcurrentRequests(apart.maximumContextTokens());
+    joined.noteConcurrentRequests(joined.maximumContextTokens());
+    const auto counts = [](uint32_t at4K, uint32_t at16K, uint32_t at32K) { return std::array{at4K, at16K, at32K}; };
+    require(apart.breakdown().typicalRequests == (holdsExperts ? counts(4, 4, 4) : counts(4, 4, 3)) &&
+                joined.breakdown().typicalRequests == (holdsExperts ? counts(4, 4, 4) : counts(4, 3, 2)),
+            std::string("Flash-Next's requests at once on the ") + mac.name + " are not those its starts report");
+  }
+  ModelMemoryProfile profile = model();
+  profile.footprint.runtime.laneStatePlannedAllocatedBytes = 170 * kMiB;
+  EngineMemoryPlan roomier = test::requireMemoryPlan(device(), profile);
+  profile.footprint.runtime.sharedPrefillPlannedAllocatedBytes += 256 * kMiB;
+  const EngineMemoryPlan other = test::requireMemoryPlan(device(), profile);
+  require(other.maximumContextTokens() < roomier.maximumContextTokens() && other.runsAsMany(roomier) &&
+              roomier.noteConcurrentRequests(roomier.maximumContextTokens()) == 1 &&
+              roomier.noteConcurrentRequests(other.maximumContextTokens()) == 2,
+          "a plan was not counted beside its own whole context");
+}
+
+// In whole extents beside the state and what a spilling target holds from its start (KvSpillPlan::heldBytes).
 void testResidentContextIsWhatALoneStartTakes() {
   const kv::Layout layout = test::sparseKvLayout();
   for (const Mac &mac : {kStudio, kM5Pro}) {
@@ -1887,10 +1698,7 @@ void testResidentContextIsWhatALoneStartTakes() {
   }
 }
 
-// A disk bound below the resident context leaves the resident context, and
-// names what bounds the maximum: a context asked for that the plan holds
-// names the ask, one it does not hold the plan's bound, and no context, where
-// none is asked for, memory.
+// "asked" only for a context that the plan holds.
 void testContextBoundNames() {
   const ContextBounds asked{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 1'010'000,
                             .asked = 262'144};
@@ -1993,6 +1801,7 @@ int main() {
     testExtentSizeFollowsThePool();
     testHotBlockCacheIsDefinedOnce();
     testFlashNextOnTheThreeMacs();
+    testARowCacheLeavesOneCachedStatesRoom();
     testAutoStreamsTheTableWhereMemoryHoldsIt();
     testSpillAllowanceFollowsASmallerRequestedContext();
     testDense35BKeepsMainsPlan();
@@ -2017,6 +1826,7 @@ int main() {
     testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem();
     testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
     testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
+    testAPlanWithMoreScratchRunsAsManyOrFewer();
     testResidentContextIsWhatALoneStartTakes();
     testContextBoundNames();
     testDeviceValidationNamesTheMacosFloor();

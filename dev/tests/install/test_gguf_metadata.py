@@ -1,6 +1,8 @@
 import contextlib
 import dataclasses
+import hashlib
 import io
+import os
 import shutil
 import struct
 import tempfile
@@ -15,6 +17,12 @@ from transformers import AutoTokenizer
 
 from dev.tests import fixture_files
 from dev.tests.fixture_files import GGUF_TYPE_ARRAY, GGUF_TYPE_STRING
+from dev.tests.install import (
+    test_gguf_flint,
+    test_gguf_inkling2,
+    test_gguf_muse_glimmer,
+    test_gguf_muse_glimmer_vision,
+)
 from dev.tests.installer_fixtures import (
     BYTE,
     DRAFT_COMMIT,
@@ -169,9 +177,7 @@ class GgufMetadataTests(unittest.TestCase):
             gguf.Metadata(path, tensors=True)
 
     def test_a_real_is_its_float32_s_shortest_decimal_or_a_float64_as_it_is(self):
-        """gguf.real: a float32's shortest decimal that is the same float32,
-        the largest float32's too, whose shorter decimals round up past it;
-        a float64 no float32 holds, beyond float32's range too, as it is."""
+        """The largest float32's shorter decimals round up past it."""
         largest = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
         key = "general.value"
         for kind, value, real in (
@@ -263,10 +269,7 @@ class GgufMetadataTests(unittest.TestCase):
                     gguf.tokenizer_files(self.metadata(values))
 
     def test_the_qwen4_profile_neither_normalizes_nor_merges_a_whole_piece(self):
-        """Qwen4's GGUFs (tokenizer.ggml.pre qwen4) split text as Qwen3.5's
-        do, but as its tiktoken tokenizer and tokenizer-compat tokenizer.json
-        encode it: without NFC, and taking a piece its vocabulary holds whole
-        as that token before any merge."""
+        """As its tiktoken tokenizer and its tokenizer-compat tokenizer.json encode."""
         values = fixture()
         values["tokenizer.ggml.tokens"] = values["tokenizer.ggml.tokens"] + ["xyz"]
         values["tokenizer.ggml.token_type"] = values["tokenizer.ggml.token_type"] + [
@@ -293,11 +296,7 @@ class GgufMetadataTests(unittest.TestCase):
             )
 
     def test_a_split_gguf_s_later_parts_are_read_for_their_tensors_alone(self):
-        # The engine reads a later part's metadata past but for split.no. The
-        # inspection reads it past too, and keeps nothing of a later part once
-        # its header is written whole for the engine: a split GGUF of nine
-        # parts takes no more memory to inspect than one of three, though each
-        # later part repeats the first's metadata and adds an array of 65,536
+        # Each later part repeats the first's metadata and adds an array of 65,536
         # values.
         table = tensor_table()
 
@@ -350,10 +349,8 @@ class GgufMetadataTests(unittest.TestCase):
                 derive(metadata)
 
     def test_the_engine_checks_a_gguf_by_its_config_and_headers(self):
-        # The derived config holds the sizes the engine reads in it and a MoE's
-        # routed experts, fewer than its family's in a pruned release; the rest
-        # of what the planner checks in the GGUF at every start, the engine
-        # checks in the copy of its header.
+        # The engine checks the sizes in the config, and the rest in the copy of the
+        # header.
         values = fixture(native=True)
         config = gguf.model_config(self.metadata(values))
         self.assertEqual(
@@ -571,6 +568,43 @@ class GgufMetadataTests(unittest.TestCase):
         with self.assertRaisesRegex(models.ModelError, "no GGUF named mmproj"):
             upstream.select_vision(projectors(), qwen)
 
+    def test_the_adapter_names_what_it_derives(self):
+        """Where this digest changes for the same tokenizers version, change ADAPTER too:
+        installed models keep what was derived under the old one."""
+        inkling2, muse = test_gguf_inkling2, test_gguf_muse_glimmer
+        muse_vision = test_gguf_muse_glimmer_vision
+        dense = {k.replace("qwen35moe", "qwen35"): v for k, v in fixture().items()}
+        headers = (
+            (fixture(), vision_fixture()),
+            (dense | {"general.architecture": "qwen35"},),
+            (fixture(family=QWEN4) | {"tokenizer.ggml.pre": "qwen4"},),
+            (test_gguf_flint.header_values(),),
+            (inkling2.header_values(), *inkling2.projector_header()),
+            (inkling2.header_values(inkling2.UNSLOTH_METADATA),),
+            (muse.header_values(), muse_vision.metadata(), muse_vision.tensors()),
+            (muse.changed("tokenizer.ggml.pre", "llama4"),),
+        )
+        for key, known in (
+            ("general.architecture", gguf.ARCHITECTURES),
+            ("tokenizer.ggml.pre", gguf.TOKENIZER_PROFILES),
+        ):
+            self.assertEqual({target[key] for target, *_ in headers}, set(known))
+        derived = hashlib.sha256()
+        for target, *vision in headers:
+            paths = [write_gguf(self.root / "model.gguf", target)]
+            if vision:
+                file = self.root / "mmproj.gguf"
+                paths.append(fixture_files.write_gguf(file, *vision))
+            for name, data in sorted(gguf.derived_files(*paths).items()):
+                derived.update(name.encode() + data)
+        self.assertEqual(
+            (gguf.ADAPTER[:8], derived.hexdigest()),
+            (
+                "5a8c1411",
+                "84c5a6a5b80d01899977760dbd29cddb297651fbaaa470642d472beeca048e45",
+            ),
+        )
+
     def test_metadata_cache_hit_integrity_and_atomic_failure(self):
         path = write_gguf(self.root / "model.gguf", fixture())
         cache = self.root / "models"
@@ -627,9 +661,8 @@ class GgufMetadataTests(unittest.TestCase):
         )
 
     def gguf_repository(self, *, vision=True):
-        """unsloth/Qwen3.6-35B-A3B-GGUF on a FakeHub, with the drafts'
-        repository: a loadable target GGUF, an F32 projector and conflicting
-        sidecars, which must not override the selected GGUF's metadata."""
+        """unsloth/Qwen3.6-35B-A3B-GGUF on a FakeHub, with sidecars that must not
+        override the GGUF's metadata."""
 
         def build(root):
             root.mkdir(parents=True)
@@ -697,9 +730,8 @@ class GgufMetadataTests(unittest.TestCase):
         )
 
     def qwen4exp_repository(self, repo, family):
-        """A GGUF of family's (one of the qwen4exp architecture's) in repo on a
-        FakeHub, of a real file's tensors (tensor_table), with the family's
-        DFlash2 draft repository, of the fixture's made-up sizes."""
+        """A GGUF of family's in repo on a FakeHub, of a real file's tensors, with the
+        family's draft."""
 
         def build(root):
             root.mkdir(parents=True)
@@ -745,10 +777,8 @@ class GgufMetadataTests(unittest.TestCase):
                 )
                 record = assembly.verify(chosen.link, full=True)
                 self.assertEqual(record["family"], family.name)
-                # Flash-Next's file holds no 16-bit tensor, so --weights auto
-                # loads it as the default does; Qwen4-35B-A3B's keeps its PLE
-                # projections BF16, which auto loads as Q8_0, as the engine's
-                # check of its headers says.
+                # Only Qwen4-35B-A3B's file holds 16-bit projections, which auto loads
+                # as Q8_0.
                 self.assertIs(record["quantizable_weights"], family is QWEN4)
                 self.assertEqual(
                     record["sources"]["draft"],
@@ -805,10 +835,7 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(fake.downloads, [])
 
     def test_a_header_splash_refuses_is_refused_before_any_download(self):
-        # A GGUF whose header states what the planner refuses at every start,
-        # with its projector: the header is checked before the projector is
-        # chosen, and neither a weight file nor the draft is downloaded. An
-        # F32 projection is a type the planes do not load.
+        # An F32 projection is a type the planes do not load.
         fake = FakeHub(self, self.root / "hub")
         fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
 
@@ -866,10 +893,6 @@ class GgufMetadataTests(unittest.TestCase):
                 self.assertEqual(fake.downloads, [])
 
     def test_a_whole_bf16_or_f16_gguf_installs_as_a_quantized_one_does(self):
-        # unsloth's BF16 variants: every tensor a quantized file quantizes in
-        # BF16 or F16, its F32 ones F32, split as theirs are. The engine plans
-        # them from their headers before any download, and its check of the
-        # files says --weights auto loads them in another format (Q8_0).
         fake = FakeHub(self, self.root / "hub")
         fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
         for kind in ("BF16", "F16"):
@@ -933,11 +956,8 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(fake.downloads, [])
 
     def install_while_its_family_served_text_only(self, fake, revision=None):
-        """A selection that asks for images, installed by a release in which
-        its target's family served text only (Inkling-2-Mini's before
-        1.7.3), with the requests and downloads it made forgotten; from here
-        on the family serves images, falling back to text as Inkling 2's
-        does (ModelFamily.text_fallback)."""
+        """As a release installed it whose family served text only; from here on it
+        serves images."""
         chosen = selection(
             self.root, GGUF_REPO + ":Q4_K_M", language_only=False, revision=revision
         )
@@ -998,9 +1018,8 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(assembly.verify(chosen.link)["vision_format"], "gguf")
 
     def test_offline_the_newest_cached_snapshot_holding_the_variant_installs(self):
-        """The cache's record of the default branch names a newer commit an
-        interrupted download left with the projector alone: offline, the
-        older snapshot that holds the GGUF installs, named in the log."""
+        """The branch's commit holds the projector alone, as an interrupted download
+        leaves it."""
         fake = self.gguf_repository()
         self.prepare(selection(self.root / "first", GGUF_REPO + ":Q4_K_M"))
         repository = self.root / "hub" / hub.folder_name(GGUF_REPO)
@@ -1038,9 +1057,6 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(fake.requests, [])
 
     def test_offline_a_snapshot_holds_the_variant_only_with_its_tower(self):
-        """The record's snapshot holds the GGUF without its projector, an
-        older one both: offline, a selection with vision installs the older
-        one; a text-only selection the record's."""
         fake = self.gguf_repository()
         self.prepare(
             selection(self.root / "first", GGUF_REPO + ":Q4_K_M", language_only=False)
@@ -1066,19 +1082,31 @@ class GgufMetadataTests(unittest.TestCase):
                     self.assertEqual(
                         record["vision_format"] != "none", not language_only
                     )
+            # With no tower in the cache, the refusal is of the snapshot that
+            # holds the text, not of the branch's.
+            (moved / "model-Q4_K_M.gguf").rename(moved / "model-Q8_0.gguf")
+            (older / "mmproj-F32.gguf").unlink()
+            with self.assertRaisesRegex(
+                models.VisionError, "no GGUF named mmproj.*use --language-only"
+            ):
+                self.prepare(
+                    selection(
+                        self.root / "towerless",
+                        GGUF_REPO + ":Q4_K_M",
+                        language_only=False,
+                    )
+                )
         self.assertEqual(fake.requests, [])
 
     def test_offline_an_installation_without_its_tower_serves_text_quietly(self):
         fake = self.gguf_repository()
         chosen = self.install_while_its_family_served_text_only(fake)
-        adapter = self.root / "gguf.py"
-        adapter.write_text("a new adapter\n")
         with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
             output, warnings = self.prepare_warned(chosen)
             self.assertIn("is already installed", output)
             # A new metadata adapter assembles it again, text only, from the
             # snapshots it links, which hold no projector.
-            with mock.patch.object(gguf, "__file__", str(adapter)):
+            with mock.patch.object(gguf, "ADAPTER", "new"):
                 output, rebuilt = self.prepare_warned(chosen)
         self.assertIn("the GGUF metadata adapter changed", output)
         self.assertEqual(warnings + rebuilt, "")
@@ -1115,9 +1143,7 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(len(fake.requests), 2)  # the target's and the draft's
         # An update that assembles it again from the snapshots it links, where
         # nothing lists the commit, keeps what the listing said of it.
-        adapter = self.root / "gguf.py"
-        adapter.write_text("a new adapter\n")
-        with mock.patch.object(gguf, "__file__", str(adapter)):
+        with mock.patch.object(gguf, "ADAPTER", "new"):
             output, warnings = self.prepare_warned(chosen)
             self.assertIn("the GGUF metadata adapter changed", output)
             self.assertEqual(
@@ -1130,9 +1156,7 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual((warnings + again, fake.downloads), ("", []))
 
     def test_a_fresh_installation_without_a_projector_serves_text(self):
-        # Of a family that falls back to text: online, the listing's lack is
-        # recorded; from the Hub cache alone, it is not, and the Hub is asked
-        # once it answers.
+        # The Hub's listing is recorded; what the Hub cache alone lacks is not.
         fake = self.gguf_repository(vision=False)
         self.as_family(text_fallback=True)
         chosen = selection(self.root, GGUF_REPO + ":Q4_K_M", language_only=False)
@@ -1213,9 +1237,7 @@ class GgufMetadataTests(unittest.TestCase):
         upstream.check_vision.assert_not_called()
         # Assembled again from the snapshots it links, which hold the
         # projector, it stays text: the engine is not asked again.
-        adapter = self.root / "gguf.py"
-        adapter.write_text("a new adapter\n")
-        with mock.patch.object(gguf, "__file__", str(adapter)):
+        with mock.patch.object(gguf, "ADAPTER", "new"):
             output, warnings = self.prepare_warned(chosen)
             self.assertIn("the GGUF metadata adapter changed", output)
             self.assertEqual(
@@ -1226,6 +1248,24 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertNotIn("serves images now", output)
         self.assertEqual(warnings + again, "")
         upstream.check_vision.assert_not_called()
+
+    def test_a_tower_an_earlier_release_refused_is_asked_for_again_once(self):
+        self.gguf_repository()
+        self.as_family(text_fallback=True)
+        upstream.check_vision.side_effect = models.VisionError("its vision tower")
+        chosen = selection(self.root, GGUF_REPO + ":Q4_K_M", language_only=False)
+        with mock.patch.object(families, "TOWER_SOURCES", 1):
+            self.prepare_warned(chosen)
+        for asked in (True, False):
+            upstream.check_vision.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()):
+                # Refused again, it is not reported as updated.
+                self.assertEqual(upstream.prepare(chosen), upstream.UP_TO_DATE)
+            self.assertEqual(upstream.check_vision.called, asked)
+        upstream.check_vision.side_effect = None
+        with mock.patch.object(families, "TOWER_SOURCES", families.TOWER_SOURCES + 1):
+            self.prepare_warned(chosen)
+        self.assertEqual(assembly.verify(chosen.link)["vision_format"], "gguf")
 
     def test_the_engine_prepares_a_tower_before_it_is_installed(self):
         # The engine's own check (its vision-check command) refuses the
@@ -1275,16 +1315,21 @@ class GgufMetadataTests(unittest.TestCase):
     def test_a_tower_s_refusal_names_the_target_s_file(self):
         # The engine names the file it read, a link in the check's scratch
         # directory: the refusal, which a record keeps, names the target's.
+        # The link holds the file of a relative Hub cache too.
         self.gguf_repository()
         repo = hub.Repository.resolve(GGUF_REPO)
         scratch = self.root / "scratch"
         scratch.mkdir()
         target = upstream.inspect_target(repo, "Q4_K_M", False, scratch)
-        paths = repo.download(set(target.files.values()))
+        paths = {
+            name: Path(os.path.relpath(path))
+            for name, path in repo.download(set(target.files.values())).items()
+        }
         engine = self.root / "engine" / "splash"
         engine.parent.mkdir()
         engine.write_text(
             "#!/bin/sh\n"
+            f'[ -f "$5/{assembly.GGUF_VISION}" ] || exit 74\n'
             f'echo "error: the vision tower is quantized (in $5/{assembly.GGUF_VISION})" >&2\n'
             "exit 70\n"
         )
@@ -1300,9 +1345,7 @@ class GgufMetadataTests(unittest.TestCase):
             CHECK_VISION(target, paths, scratch)
 
     def test_an_engine_that_cannot_check_a_tower_s_configuration_fails(self):
-        # Only the engine's refusal of a projector's configuration refuses
-        # the tower, for a family that then serves text too: an engine that
-        # ends otherwise fails the inspection, and nothing is recorded of it.
+        # Only the engine's refusal refuses a tower, not an engine that ends otherwise.
         self.gguf_repository()
         self.as_family(text_fallback=True)
         repo = hub.Repository.resolve(GGUF_REPO)
@@ -1325,10 +1368,8 @@ class GgufMetadataTests(unittest.TestCase):
         fake = self.gguf_repository()
         chosen = self.install_while_its_family_served_text_only(fake)
         installed = assembly.verify(chosen.link)["metadata"]
-        adapter = self.root / "gguf.py"
-        adapter.write_text("a new adapter\n")
         fake.download_failure = OSError(28, "No space left on device")
-        with mock.patch.object(gguf, "__file__", str(adapter)):
+        with mock.patch.object(gguf, "ADAPTER", "new"):
             output, warnings = self.prepare_warned(chosen)
         self.assertIn("cannot take in its vision tower", warnings)
         self.assertIn("the GGUF metadata adapter changed", output)
@@ -1376,11 +1417,9 @@ class GgufMetadataTests(unittest.TestCase):
         chosen = selection(self.root, GGUF_REPO + ":Q4_K_M")
         self.prepare(chosen)
         installed = assembly.verify(chosen.link)["metadata"]
-        adapter = self.root / "gguf.py"
-        adapter.write_text("a new adapter\n")
         fake.requests.clear(), fake.downloads.clear()
         with (
-            mock.patch.object(gguf, "__file__", str(adapter)),
+            mock.patch.object(gguf, "ADAPTER", "new"),
             mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", offline),
         ):
             output = self.prepare(chosen)

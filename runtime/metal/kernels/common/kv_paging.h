@@ -6,29 +6,11 @@
 
 using namespace metal;
 
-// KV page geometry of every format, shared by the attention and store
-// kernels. A page holds SplashKvPageTokens tokens of every KV head of HeadDim
-// dimensions, a value each kernel is compiled for: keys token-major, values
-// dimension-major, or token-major like the keys where a layout's are
-// (ValuesTokenMajor, kv::Layout::valuesTokenMajor): a block of a head's
-// tokens then holds its values contiguously. A format's scales sit in the
-// planes of their own beside its keys and values, [head][token] like them.
+// Keys lie token-major, values dimension-major unless ValuesTokenMajor (INT8 in blocks).
 constant uint SplashKvPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 
-// A page format as the kernels take it (kv::Format, kv::FormatFacts on the
-// host), named by the CacheElement its kernels are compiled for: int8_t
-// (INT8), bfloat (BF16), SplashKvNvfp4, SplashKvQ4 or a rotated format's
-// SplashKvRotated (below). Its trait states the
-// element its keys' and values' planes store (Stored) and the one an
-// attention stages them as (Staged), the bits a dimension takes (DataBits),
-// and its scales: one fp32 per (KV head, token) of each tensor that the
-// softmax applies (TokenScales, INT8's), or one Scale per ScaleBlock
-// dimensions that a read applies as it expands the values (E4M3 for
-// NVFP4, two FP16s for Q4), or none (BF16). splash_kv_data_bytes and
-// splash_kv_scale_bytes give a (KV head, token)'s bytes of each, from which
-// every kernel addresses a page (SplashKvAddressing). The element index
-// functions below take a head's width in stored elements, half its
-// dimensions for packed pairs.
+// A page format (kv::Format), named by its CacheElement: Stored is the planes' element, Staged the attention's.
+// Scales are one a token that the softmax applies (TokenScales), or one a ScaleBlock dimensions applied on read.
 struct SplashKvNvfp4 {};
 struct SplashKvQ4 {};
 template <typename CacheElement> struct SplashKvFormat;
@@ -57,14 +39,8 @@ template <> struct SplashKvFormat<SplashKvNvfp4> {
   static constexpr constant uint ScaleBlock = 16;
 };
 
-// The rotated formats (kv::FormatFacts::rotated), SplashKvRotated<KeyBits,
-// ValueBits>: each head turned by one fixed rotation (kv_rotation.h), whose
-// keys and values a plane each stores as INT8 codes (8 bits) or as 4-bit
-// codes with an int8 factor of the row's scale per SplashKvCodeGroup
-// dimensions (kv_packed.h), each with INT8's fp32 scale per (KV head, token),
-// and staged as INT8's codes, so that an attention runs INT8's arithmetic.
-// Its trait's Stored and DataBits are its keys'; SplashKvPlanes states each
-// plane's.
+// Heads turned by a fixed rotation (kv_rotation.h), keys and values each as INT8 codes or as 4-bit ones (kv_packed.h).
+// Stored and DataBits are the keys'; SplashKvPlanes has both.
 template <uint KeyBits, uint ValueBits> struct SplashKvRotated {};
 using SplashKvR8 = SplashKvRotated<8, 8>;
 using SplashKvRK8V4 = SplashKvRotated<8, 4>;
@@ -79,15 +55,9 @@ template <uint K, uint V> struct SplashKvFormat<SplashKvRotated<K, V>> {
   static constexpr constant uint ScaleBlock = 0;
 };
 
-// The dimensions of a group whose factor a rotated plane of 4-bit codes
-// holds (kv::FormatFacts::codeGroup, kv_packed.h).
+// The dimensions that share a factor in a rotated format's plane of 4-bit codes.
 constant uint SplashKvCodeGroup = 32;
 
-// A format's two planes: the element each stores and the bits a dimension
-// takes there, the trait's Stored and DataBits for keys and values alike but
-// in a rotated format, which stores each at its own width (Rotated). A plane
-// of fewer than 8 bits of a rotated format (Grouped) holds two codes' low
-// four bits a byte, and its group factors past them.
 template <typename CacheElement> struct SplashKvPlanes {
   using Key = typename SplashKvFormat<CacheElement>::Stored;
   using Value = typename SplashKvFormat<CacheElement>::Stored;
@@ -102,6 +72,7 @@ template <uint K, uint V> struct SplashKvPlanes<SplashKvRotated<K, V>> {
   static constexpr constant uint ValueBits = V;
   static constexpr constant bool Rotated = true;
 };
+// Whether the keys or Values are 4-bit codes that readers expand to INT8 levels.
 template <typename CacheElement, bool Values> constexpr bool splash_kv_grouped() {
   using Planes = SplashKvPlanes<CacheElement>;
   return Planes::Rotated && (Values ? Planes::ValueBits : Planes::KeyBits) < 8;
@@ -116,15 +87,12 @@ template <> struct SplashKvFormat<SplashKvQ4> {
   static constexpr constant uint ScaleBlock = 32;
 };
 
-// Whether a format stores each dimension as one element of its own.
 template <typename CacheElement>
 constexpr bool splash_kv_element_per_dimension() {
   using Planes = SplashKvPlanes<CacheElement>;
   return Planes::KeyBits == 8 * sizeof(typename Planes::Key) && Planes::ValueBits == 8 * sizeof(typename Planes::Value);
 }
 
-// The bytes one (KV head, token) takes of keys (or Values, values), and of
-// their scales.
 template <typename CacheElement, uint HeadDim, bool Values = false> constexpr uint splash_kv_data_bytes() {
   constexpr uint Bits = Values ? SplashKvPlanes<CacheElement>::ValueBits : SplashKvPlanes<CacheElement>::KeyBits;
   static_assert(HeadDim * Bits % 8 == 0, "a token's row is whole bytes");
@@ -137,37 +105,23 @@ template <typename CacheElement, uint HeadDim> constexpr uint splash_kv_scale_by
                              : Format::ScaleBlock ? HeadDim / Format::ScaleBlock * sizeof(typename Format::Scale) : 0;
 }
 
-// The rotated formats' kernels of an attention geometry, as X(name,
-// CacheElement, ...): each kernel list instantiates every geometry for them
-// beside its INT8 and BF16 lines (ops::CompiledAttention::formats), the name
-// the planner selects (kv::FormatFacts::kernelPrefix) and its trait above.
+// X(kernel prefix, CacheElement, ...) for each rotated format.
 #define SPLASH_KV_ROTATED_FORMATS(X, ...)                                                                   \
   X(r8, SplashKvR8, __VA_ARGS__)                                                                            \
   X(rk8v4, SplashKvRK8V4, __VA_ARGS__)                                                                      \
   X(r4, SplashKvR4, __VA_ARGS__)
 
-// An element's index in a layer's region of one tensor: its page's
-// slab, then its place in the slab
-// (abi/KvExtent.h).
-template <uint KVHeads, uint HeadDim>
-inline ulong splash_kv_key_index(uint page, uint head, uint token,
-                                   uint dimension) {
-  constexpr ulong ElementsPerPage = ulong(KVHeads) * SplashKvPageTokens * HeadDim;
-  return ulong(page) * ElementsPerPage +
-         splash_kv_key_element(head, token, dimension, HeadDim);
+template <typename CacheElement, bool ValuesTokenMajor> constexpr bool splash_kv_in_blocks() {
+  return ValuesTokenMajor && is_same<CacheElement, int8_t>::value;
 }
 
-template <uint KVHeads, uint HeadDim, bool ValuesTokenMajor = false>
-inline ulong splash_kv_value_index(uint page, uint head, uint token,
-                                     uint dimension) {
-  constexpr ulong ElementsPerPage = ulong(KVHeads) * SplashKvPageTokens * HeadDim;
-  return ulong(page) * ElementsPerPage +
-         (ValuesTokenMajor ? splash_kv_key_element(head, token, dimension, HeadDim)
-                           : splash_kv_value_element(head, token, dimension, HeadDim));
+// Within a KV head's slab of a page.
+template <uint HeadDim, bool InBlocks = false> inline ulong splash_kv_key_index(uint token, uint dimension) {
+  return InBlocks ? splash_kv_block_element(0, token, dimension, HeadDim)
+                  : splash_kv_key_element(0, token, dimension, HeadDim);
 }
-
-template <uint KVHeads>
-inline ulong splash_q8_scale_index(uint page, uint head, uint token) {
-  constexpr ulong ScalesPerPage = ulong(KVHeads) * SplashKvPageTokens;
-  return ulong(page) * ScalesPerPage + splash_kv_scale_element(head, token);
+template <uint HeadDim, bool ValuesTokenMajor = false, bool InBlocks = false>
+inline ulong splash_kv_value_index(uint token, uint dimension) {
+  return ValuesTokenMajor ? splash_kv_key_index<HeadDim, InBlocks>(token, dimension)
+                          : splash_kv_value_element(0, token, dimension, HeadDim);
 }

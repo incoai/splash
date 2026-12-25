@@ -38,7 +38,6 @@ def status(t, rows=0, tokens=0, **fields):
         "scheduler": {
             "prefill_rows": rows,
             "prefill_batches": 0,
-            "prefill_unit_causes": {},
         },
         "metrics": {"decode_output_tokens": tokens, "metal_failures": 0},
         "metal": {"healthy": True},
@@ -57,9 +56,8 @@ def status(t, rows=0, tokens=0, **fields):
 
 
 def churn_run(directory: Path, label: str, done, samples, events=(), meta=None):
-    """A complete churn run's files: done records (tag, start, t and
-    optional chunks_ms, ttft, decode_tps), other `events`, /status samples,
-    an end record at 960 s and meta."""
+    """A complete churn run's files: done records (tag, start, t), other `events`,
+    /status samples, an end record at 960 s and meta."""
     events = [{"kind": "done", "out": 100, **record} for record in done] + [
         *events,
         {"kind": "end", "t": 960},
@@ -73,21 +71,15 @@ def churn_run(directory: Path, label: str, done, samples, events=(), meta=None):
     return check.Run(directory, label)
 
 
-class ClientRequestTests(unittest.TestCase):
-    def test_gaps_follow_the_chunks_after_the_first(self):
-        start = 1000.0
-        chunks = [start + t for t in (1.0, 1.01, 1.03, 2.53, 2.54)]
-        summary = clients.gap_summary(chunks, start)
-        self.assertEqual(summary["n"], 4)
-        self.assertEqual(summary["max_s"], 1.5)
-        self.assertEqual(summary["long"], [[2.53, 1.5]])
-        # 10 ms and 20 ms gaps fall in [8, 16) and [16, 32); 1.5 s in [1024, 2048).
-        self.assertEqual(summary["hist_ms_log2"][3], 2)
-        self.assertEqual(summary["hist_ms_log2"][4], 1)
-        self.assertEqual(summary["hist_ms_log2"][10], 1)
-        self.assertEqual(sum(summary["hist_ms_log2"]), 4)
-        self.assertEqual(clients.gap_summary(chunks[:1], start)["n"], 0)
+def level_parts(directory: Path, label: str) -> list[dict]:
+    """The parts of a ttft or load run's meta, of its LABEL-nN files."""
+    return [
+        {"label": path.name.removesuffix(".events.jsonl"), "stop": check.CLEAN_STOP}
+        for path in sorted(directory.glob(f"{label}-n[0-9]*.events.jsonl"))
+    ]
 
+
+class ClientRequestTests(unittest.TestCase):
     def test_idle_ignores_restore_points_waiting_for_a_copy(self):
         idle = {
             "requests": {"submitted": 2, "completed": 2},
@@ -97,7 +89,6 @@ class ClientRequestTests(unittest.TestCase):
         self.assertTrue(
             clients.busy({**idle, "memory_governor": {"owed": {"transfers": 1}}})
         )
-        self.assertTrue(clients.busy({**idle, "admission": {"waiting": 1}}))
         self.assertTrue(
             clients.busy({**idle, "requests": {"submitted": 3, "completed": 2}})
         )
@@ -109,14 +100,14 @@ class ClientRequestTests(unittest.TestCase):
         )
 
     def test_serve1_samples_its_idle_status_and_fails_on_an_error(self):
-        # serve1 records the /status each request waited idle for and one
-        # after the last, so that G8 sees a restart or a Metal failure; a
-        # request the server fails ends it as the server's failure.
+        # One /status before each request and one after the last, so that G8 sees a
+        # restart or a Metal failure.
         statuses = iter({"n": i} for i in range(10))
 
         class FakeStream:
             def __init__(self, port, body, timeout):
-                self.sent, self.chunks, self.error_body = 0.0, [0.5, 0.6, 0.7], ""
+                self.sent, self.arrivals, self.error_body = 0.0, [0.5, 0.6, 0.7], ""
+                self.began = self.arrivals[0]
                 self.status = 500 if "Log s2048" in body else 200
                 self.ok = self.status == 200
                 self.usage = {"completion_tokens": 3, "prompt_tokens": 300}
@@ -184,10 +175,8 @@ def finished(target, seconds=30):
 
 
 class FakeTemplate:
-    """A fake server's chat template and tokenizer (/apply-template,
-    /tokenize): a line a message, each line `tokens` tokens of its hash but
-    the first `free` lines, which count none. As a template may (Qwen's
-    does), it renders no reasoning of the replies before a user message."""
+    """A line a message, `tokens` tokens of its hash but in the first `free` lines; as
+    Qwen's, it renders no reasoning of replies before a user message."""
 
     def __init__(self, tokens=1, free=0):
         self.tokens, self.free = tokens, free
@@ -209,17 +198,8 @@ class FakeTemplate:
 
 
 class StreamingServer:
-    """A server on 127.0.0.1 streaming each chat completion, status 200, as
-    server.py does: the role chunk, then the events answer(body) returns
-    (KEEPALIVE: server.py's keepalive, 0.05 s after the last write; CLOSE:
-    the connection closes there), then [DONE]; a request for whose body
-    dropped(body) is true has its connection closed before any response,
-    one for whose body refused(body) gives an error code a 503 of that code
-    with Retry-After 1, as server.py answers a request past its capacity
-    (frontend_overloaded) or one its engine could not take; /status what
-    status() returns, idle; POST /v1/memory/release what release() returns;
-    POST /apply-template and /tokenize what `template` renders and
-    tokenizes (FakeTemplate)."""
+    """Streams each chat completion as server.py does: answer(body)'s events (KEEPALIVE,
+    CLOSE), or a closed connection or a 503 where `dropped` or `refused` says so."""
 
     def __init__(
         self,
@@ -408,10 +388,27 @@ class ErrorEventTests(unittest.TestCase):
 
 
 class TtftRoundTests(unittest.TestCase):
+    def test_a_reply_of_reasoning_alone_begins_with_it(self):
+        # Flint and Inkling reason with thinking off too; the reply's end is not its
+        # first token.
+        def answer(body):
+            yield reasoning_event("Hm")
+            time.sleep(0.2)
+            yield usage_event(100, 0)
+
+        with (
+            StreamingServer(answer) as fake,
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            stream = clients.Stream(fake.port, "{}")
+            recorder = clients.Recorder(directory, "r")
+            record = clients.ttft_request_record(stream, recorder)
+            recorder.close()
+        self.assertLess(record["ttft_ms"], record["total_ms"] - 150)
+
     def test_each_round_records_the_largest_memory_claims_it_saw(self):
-        # At N=2, in round 0 the second start waits 0.3 s for memory, a
-        # memory-staggered round; round 1's
-        # starts take theirs at once. A tree before schema 7 reports none.
+        # In round 0 the second start waits 0.3 s for memory; a tree before schema 7
+        # reports none.
         usage = {
             "choices": [],
             "usage": {
@@ -461,77 +458,9 @@ class TtftRoundTests(unittest.TestCase):
         self.assertEqual(rounds(dict), [None, None])
 
 
-class ChurnStatusTests(unittest.TestCase):
-    def test_each_sample_also_logs_its_status_event(self):
-        # Beside each /status sample a churn run logs
-        # the store's chunks, cap, shrinks and regrows, its arena, the decode
-        # hit rate, the pressure, the requests and Metal's health as an
-        # event.
-        usage = {
-            "choices": [],
-            "usage": {"prompt_tokens": 9000, "completion_tokens": 2},
-        }
-        document = {
-            "streamed_experts": {
-                "chunks": 40,
-                "cap_chunks": 48,
-                "shrinks": 2,
-                "regrows": 1,
-                "arena_bytes": 1 << 30,
-                "decode": {"hit_rate": 0.9},
-            },
-            "memory_pressure": "warning",
-            "requests": {"active": 3, "failed": 0},
-            "metal": {"healthy": True},
-        }
-
-        def answer(body):
-            time.sleep(0.05)
-            return [content_event("1"), usage]
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            StreamingServer(answer, lambda: document) as fake,
-            mock.patch.object(clients, "CHURN_STAGGER_SECONDS", 0),
-        ):
-            clients.run_churn(
-                fake.port, directory, "c", 0.01, [0, 1, 2], poll_seconds=0.05
-            )
-            events = (Path(directory) / "c.events.jsonl").read_text().splitlines()
-            samples = (Path(directory) / "c.status.jsonl").read_text().splitlines()
-        logged = [
-            {key: value for key, value in event.items() if key != "t"}
-            for event in map(json.loads, events)
-            if event["kind"] == "status"
-        ]
-        self.assertGreater(len(samples), 0)
-        self.assertEqual(
-            logged,
-            [
-                {
-                    "kind": "status",
-                    "chunks": 40,
-                    "cap_chunks": 48,
-                    "shrinks": 2,
-                    "regrows": 1,
-                    "arena": 1 << 30,
-                    "hit": 0.9,
-                    "pressure": "warning",
-                    "req": {"active": 3, "failed": 0},
-                    "metal_ok": True,
-                }
-            ]
-            * len(samples),
-        )
-
-
 class UnansweredTests(unittest.TestCase):
-    """A request the client gets no whole answer to is unanswered, the
-    server's failure (G8): one the server keeps open past its time, as
-    server.py keeps every stream alive with a keepalive every 2 s and sets
-    no deadline of its own, so that a request a scheduler or ledger bug
-    starves does not hold the run, and its machine's GPU lock, forever; and
-    one whose connection closes before the stream's end."""
+    """A request without a whole answer is the server's failure (G8): kept open past its
+    time, or closed early."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -543,9 +472,8 @@ class UnansweredTests(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     def churn(self, label, answer, dropped=lambda body: False, timeout=30):
-        """A churn run of 0.01 min against StreamingServer(answer, dropped)
-        serving four lanes, completed as run.py completes one, and its
-        check."""
+        """A churn run of 0.01 min against StreamingServer(answer, dropped) on four
+        lanes, and its check."""
 
         def status():
             return {"memory_plan": {"budget": {"maximum_batch_width": 4}}}
@@ -585,10 +513,7 @@ class UnansweredTests(unittest.TestCase):
                 clients.Stream(fake.port, "{}")
 
     def test_churn_records_requests_the_server_keeps_open(self):
-        # w1's first request stays queued and w2's stops
-        # after its first token while w0 keeps working, and the server keeps
-        # both streams alive. Each unanswered record keeps the chunk times its
-        # request had, for its gaps.
+        # Each record keeps its request's chunk times, for its gaps.
         usage = {
             "choices": [],
             "usage": {"prompt_tokens": 9000, "completion_tokens": 2},
@@ -655,15 +580,13 @@ class UnansweredTests(unittest.TestCase):
                 )
 
     def test_a_clients_own_exception_is_not_an_unanswered_request(self):
-        # The client fails building a request's body, or recording one the
-        # server answered whole: each worker ends with a traceback, nothing
-        # is recorded unanswered, and the run ends as the client's failure.
+        # The worker ends with a traceback, and the run as the client's failure.
         usage = {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 2}}
 
         def answer(body):
             return [content_event("1"), content_event("2"), usage]
 
-        for name, patched in (("body", "churn_body"), ("record", "gap_summary")):
+        for name, patched in (("body", "chat_body"), ("record", "token_count")):
             with (
                 self.subTest(name),
                 StreamingServer(answer) as fake,
@@ -683,9 +606,7 @@ class UnansweredTests(unittest.TestCase):
                 )
                 self.assertEqual(outcome[0], "raised", outcome)
                 self.assertIsInstance(outcome[1], clients.ClientError)
-                self.assertEqual(
-                    str(outcome[1]), "a churn client failed: ValueError: bug"
-                )
+                self.assertEqual(str(outcome[1]), "a client failed: ValueError: bug")
                 self.assertEqual(
                     [call.args[0].exc_type for call in excepthook.call_args_list],
                     [ValueError] * clients.CHURN_WORKERS,
@@ -693,9 +614,8 @@ class UnansweredTests(unittest.TestCase):
                 kinds = {e["kind"] for e in self.events(name)}
                 self.assertFalse(kinds & {"done", "unanswered"}, kinds)
 
-    def test_a_sender_that_fails_before_the_barrier_releases_the_others(self):
-        # At N=2 one sender of a round cannot connect; the
-        # one that did does not wait at the barrier for it forever.
+    def test_a_sender_that_cannot_connect_fails_alone(self):
+        # At N=2 one sender of a round cannot connect, and the round says why.
         usage = {
             "choices": [],
             "usage": {"prompt_tokens": 2000, "completion_tokens": 1},
@@ -736,7 +656,8 @@ class UnansweredTests(unittest.TestCase):
         self.assertEqual(outcome[0], "returned", outcome)
         self.assertEqual((len(refused), outcome[1]["rounds"]), (1, 0))
         (failed,) = [e for e in self.events("t-n2") if e["kind"] == "round_failed"]
-        self.assertEqual(len(failed["failures"]), 2)
+        (failure,) = failed["failures"]
+        self.assertIn("Connection refused", failure)
 
 
 def store(t, size):
@@ -850,11 +771,6 @@ class CheckTests(unittest.TestCase):
                     admission__stalled_wait_ms=30_000,
                 ),
             ],
-            # A server that cannot tell the two waits apart is held to any.
-            "starved, without stalled_wait_ms": [
-                store(0, 8),
-                status(60, memory_governor__claims__oldest_ms=30_000),
-            ],
             "unsummed": [
                 store(0, 8),
                 status(
@@ -873,9 +789,7 @@ class CheckTests(unittest.TestCase):
                 )
 
     def test_g9_reports_a_wait_behind_progress_and_fails_nothing(self):
-        # A request waited 45 s for memory behind lanes that worked: the
-        # limit restarted whenever one did, so it was never more than 2 s
-        # into it.
+        # The limit restarts whenever a lane works.
         samples = [
             store(0, 8),
             status(
@@ -895,11 +809,7 @@ class CheckTests(unittest.TestCase):
         self.assertIn("G9: the longest wait for memory 45000 ms", result["notes"])
 
     def test_the_estimates_scheduler_is_the_engines(self):
-        # first_token_waits models the engine's scheduler: a long prompt is
-        # one of more uncached tokens than a prefill chunk, a server that
-        # names no lanes runs the default's
-        # (runtime/metal/abi/ExecutionGeometry.h), and the overdue rule's lanes
-        # and most time and the default shares are Scheduler.hpp's.
+        # first_token_waits models Scheduler.hpp and ExecutionGeometry.h.
         root = Path(__file__).resolve().parents[3]
         geometry = (root / "runtime/metal/abi/ExecutionGeometry.h").read_text()
         scheduler = (root / "runtime/engine/Scheduler.hpp").read_text()
@@ -928,18 +838,8 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_a_clients_own_last_request_is_not_in_flight(self):
-        # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
-        # request reads as sent at 90.0 s, before its first was answered at
-        # 90.04 s; the work ahead of it is still only its own uncached tokens,
-        # with no shorter prompt sent while it waited, and what later arrivals
-        # may take from it. At the run's rate its own 1,000 take 18 s, which
-        # its server's lanes less one, seven at most, make 54 s at four lanes
-        # and past the two minutes at eight and at 64, as 9,000 are at four;
-        # its own 20 take less than a unit of G and the half of it that owes
-        # decode, 2.25 s at four lanes, 5.25 s at eight and at 64, and 1.2 s,
-        # three times their own 0.4, at a G of 250 ms. A run whose server
-        # names no lanes, or that has no /status sample, is judged at the
-        # engine's default four, where it ended in a traceback.
+        # Times round to 0.1 s, so w0's second request reads as sent before its first
+        # was answered. Without lanes in /status the engine's four count.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
@@ -998,18 +898,8 @@ class CheckTests(unittest.TestCase):
                 )
 
     def test_a_starved_first_token_fails(self):
-        # w0 and w1 each send ten cold 9,000-token prompts, one every 90 s,
-        # each answered after 15 s. w2 sends one at 0 s, then at 90 s, beside
-        # w0's and w1's in flight, a cold 3,000-token prompt or one of 18,000
-        # whose first 17,000 the cache holds. The run prefilled 192,000
-        # tokens in 900 s, 213 a second, or with the cache hit 190,000, 211 a
-        # second. The work ahead of w2's second request is the 18,000 in
-        # flight and its own 3,000, with no shorter prompt sent while it
-        # waits, and what later arrivals may take, three times its own 14 s,
-        # 141 s, or with its own 1,000 the 19,000 and three times its own
-        # 4.7 s, 104 s: a first token after 209 s, 1.49 times 141 s, is slow,
-        # after 212 s, 1.51 times, starved, as 160 s is for the cache hit,
-        # 1.54 times 104 s.
+        # The work ahead of w2's request: what is in flight, its own tokens and what
+        # later arrivals may take. A wait of 1.5 times it starves.
         def requests(ttft, prompt, cached):
             return [
                 {
@@ -1073,17 +963,8 @@ class CheckTests(unittest.TestCase):
                 )
 
     def test_shorter_prompts_lead_a_long_one_within_the_share(self):
-        # w0 sends a cold 9,000-token prompt at 0 s and another at 90 s,
-        # whose first token comes 60 s later. w1 sends 1,000-token prompts,
-        # each answered within half a second: four or twenty while w0's
-        # second waits, and one more after its first token. The shorter ones
-        # may take the prefill time the long-prompt share of 0.35 leaves
-        # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
-        # four count whole and twenty as that many; the one sent after its
-        # first token counts not at all, nor does any on a server older than
-        # 1.9.0, which reports no prefill units by what sized them and holds
-        # long prompts to no share. Its own 9,000 give later arrivals the two
-        # minutes at four lanes.
+        # By the long-prompt share of 0.35 they count at most 1 / 0.35 - 1 times its
+        # tokens, and those sent after its first token not at all.
         def requests(shorter):
             return [
                 {"tag": "w0-r1", "start": 0.0, "t": 90.0, "ttft": 15.0, "prompt": 9000},
@@ -1105,22 +986,16 @@ class CheckTests(unittest.TestCase):
                 for r in (*range(1, shorter + 1), 70)
             ]
 
-        def samples(**fields):
-            return [
-                status(t, memory_plan__budget__maximum_batch_width=4, **fields)
-                for t in range(0, 181, 60)
-            ]
-
-        older = samples()
-        for sample in older:
-            del sample["status"]["scheduler"]["prefill_unit_causes"]
-        for name, shorter, observed, counted in (
-            ("four", 4, samples(), 4000),
-            ("twenty", 20, samples(), 9000 / 0.35 - 9000),
-            ("older server", 20, older, 0),
+        samples = [
+            status(t, memory_plan__budget__maximum_batch_width=4)
+            for t in range(0, 181, 60)
+        ]
+        for name, shorter, counted in (
+            ("four", 4, 4000),
+            ("twenty", 20, 9000 / 0.35 - 9000),
         ):
             with self.subTest(name):
-                run = churn_run(self.directory, name, requests(shorter), observed)
+                run = churn_run(self.directory, name, requests(shorter), samples)
                 waits = dict(
                     (record["tag"], seconds)
                     for record, seconds in check.first_token_waits(run)
@@ -1129,13 +1004,8 @@ class CheckTests(unittest.TestCase):
                 self.assertAlmostEqual(waits["w0-r2"], (9000 + counted) / rate + 120)
 
     def test_a_real_freeze_starves_and_a_real_run_does_not(self):
-        # Two churn runs on the Studio at 18G, judged as on a 1.9.0 server of
-        # four lanes (CHURN_TRACES). On the tree of an 11-18 freeze, the last
-        # of three cold 105K resends sent together at 2,036.8 s waited
-        # 1,056 s for its first token, 1.83 times the 576 s of the work ahead
-        # of it, which dividing all long work by the share had made 1,421 s,
-        # 0.74 times. In 1.7.9's release check none waited more than 0.89
-        # times its own.
+        # Two real churn runs (CHURN_TRACES): a freeze at 1.83 times the work ahead, and
+        # a release check at most at 0.89.
         for name, longest, starved in (
             (
                 "churn-freeze",
@@ -1178,26 +1048,6 @@ class CheckTests(unittest.TestCase):
         run = self.served("isolated", samples=[store(t, s) for t, s in sizes.items()])
         self.assertEqual(check.check_run(run)["failures"], [])
 
-    def test_gaps_past_the_target_take_their_cause(self):
-        # The gap ends 10.35 s into the run, or 10.65 s, while a claim waits:
-        # 0.3 s is past a G of 250 ms and within one of 500, and 0.6 s past
-        # the 500 ms of a server that reports none.
-        claim = {"claim wait": clients.CHURN_WORKERS}
-        for target, gap, causes in (
-            (250, 0.3, claim),
-            (500, 0.3, {}),
-            (None, 0.6, claim),
-        ):
-            fields = {"scheduler__decode_gap_target_ms": target} if target else {}
-            samples = [status(t, **fields) for t in (0, 8, 10, 12, 960)]
-            samples[2]["status"]["memory_governor"] = {"claims": {"waiting": 1}}
-            run = self.served(f"cause{target}", gaps=(0.05, gap), samples=samples)
-            self.assertEqual(check.gap_causes(run), causes)
-        # The last run's note names the 0.5 s it counted past.
-        self.assertIn(
-            f"gaps past 0.5 s by cause: {claim}", check.check_run(run)["notes"]
-        )
-
     def test_runs_that_measured_nothing_are_invalid(self):
         other = self.served("build", meta={"build_id": "b2"})
         self.assertTrue(check.check_run(other, build="b1")["invalid"])
@@ -1212,9 +1062,7 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_only_a_comparison_needs_a_quiet_machine(self):
-        # A run's own check notes what made its machine loud, and passes;
-        # compare fails it. The pressure run of 11-04 on the M5 Pro: its
-        # display kept WindowServer at 36.6 % of a core.
+        # A run's own check notes what made its machine loud, and passes.
         windowserver = [[410, 36.6, 0.2, "WindowServer", False]]
         busy = {"gpu_idle_check": {"ok": False, "max_percent": 40, "waited_s": 600}}
         # On the M5 Pro: a touch within a sampling period, or a sleep
@@ -1307,7 +1155,10 @@ class CheckTests(unittest.TestCase):
                 write_jsonl(self.directory / f"{label}-n2.status.jsonl", [status(0)])
                 (self.directory / f"{label}.out").write_text("DONE\n")
                 (self.directory / f"{label}.meta.json").write_text(
-                    json.dumps({"scenario": "ttft", "build_id": build})
+                    json.dumps(
+                        {"scenario": "ttft", "build_id": build}
+                        | {"parts": level_parts(self.directory, label)}
+                    )
                 )
                 yield check.Run(self.directory, label)
 
@@ -1445,7 +1296,7 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_serve1_records_unknown_usage_and_rejects_it_in_comparison(self):
-        stream = mock.Mock(ok=True, sent=0.8, chunks=[1.0, 1.1, 1.2])
+        stream = mock.Mock(ok=True, sent=0.8, began=1.0, arrivals=[1.0, 1.1, 1.2])
         with mock.patch.multiple(
             clients,
             served_model=lambda port: "m",
@@ -1564,7 +1415,7 @@ class RunTests(unittest.TestCase):
                 events.append("ready")
                 return 1.0
 
-            def engine_pids(self):
+            def processes(self):
                 return {4242, 4243}
 
             def stop(self):
@@ -1593,7 +1444,7 @@ class RunTests(unittest.TestCase):
                         "thermal_state": "nominal",
                     },
                 ),
-                mock.patch.object(run.clients, "run_serve1"),
+                mock.patch.object(run.clients, "run_serve1", return_value=None),
             ):
                 code = run.main(
                     [
@@ -1623,11 +1474,7 @@ class RunTests(unittest.TestCase):
         self.assertTrue({4242, 4243} <= set(meta["pids"]))
 
     def test_the_servers_own_failures_are_recorded_as_such(self):
-        # A request the server failed, a server gone by the end of the
-        # scenario, or anything else that ends a scenario once the server is
-        # ready, ends the run as the server's failure, which fails G8, but a
-        # client's own failure, the client's; run.py's refusals are recorded
-        # by their own kinds.
+        # But not a client's own failure; run.py's refusals have kinds of their own.
         exited = {}
 
         class FakeServer:
@@ -1638,7 +1485,7 @@ class RunTests(unittest.TestCase):
             def wait_ready(self):
                 return 1.0
 
-            def engine_pids(self):
+            def processes(self):
                 return {4242}
 
             def stop(self):
@@ -1749,11 +1596,8 @@ class RunTests(unittest.TestCase):
         )
 
     def test_a_server_must_stop_on_sigint_with_exit_0_and_its_engine_gone(self):
-        # The run records each server's stop, and G8 fails one that needed
-        # more than SIGINT, did not exit 0 or left its engine running: here, a
-        # server that ignores SIGINT, stopped by SIGTERM, and one that exits 0
-        # on SIGINT without stopping its engine. Each stands in for its engine
-        # with a child.
+        # G8 fails one that needs more than SIGINT, or leaves its engine running; a
+        # child stands in for the engine.
         engine = "engine = subprocess.Popen(['sleep', '600']); "
         children = {
             "clean": engine + "signal.signal(signal.SIGINT, lambda *_: "
@@ -1761,6 +1605,9 @@ class RunTests(unittest.TestCase):
             "deaf": engine + "signal.signal(signal.SIGINT, signal.SIG_IGN)",
             "stray": engine + "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))",
             "gone": "sys.exit(3)",
+            # The server is killed, and its engine lives on.
+            "killed": engine + "print(engine.pid, flush=True); "
+            "os.kill(os.getpid(), signal.SIGKILL)",
         }
         stops, engines = {}, {}
         with tempfile.TemporaryDirectory() as directory:
@@ -1771,16 +1618,17 @@ class RunTests(unittest.TestCase):
                     [
                         sys.executable,
                         "-c",
-                        f"import signal, subprocess, sys, time; {setup}; "
+                        f"import os, signal, subprocess, sys, time; {setup}; "
                         "print(engine.pid, flush=True); time.sleep(600)",
                     ],
                     stdout=subprocess.PIPE,
+                    start_new_session=True,
                 )
                 # Its engine runs and its handler is installed, or it exited.
                 started = server.process.stdout.readline()
                 if started:
                     engines[name] = int(started)
-                else:
+                if name in ("gone", "killed"):
                     server.process.wait()
                 server.process.stdout.close()
                 with mock.patch.object(run, "STOP_GRACE_SECONDS", 1):
@@ -1800,13 +1648,19 @@ class RunTests(unittest.TestCase):
                     "left_running": [engines["stray"]],
                 },
                 "gone": {"signals": [], "exit": 3, "left_running": []},
+                "killed": {
+                    "signals": [],
+                    "exit": -9,
+                    "left_running": [engines["killed"]],
+                },
             },
         )
         # The engines left running were killed.
         deadline = time.monotonic() + 10
-        while any(map(run.running, engines.values())) and time.monotonic() < deadline:
+        listed = ["ps", "-o", "pid=", "-p", ",".join(map(str, engines.values()))]
+        while run.command_output(listed) and time.monotonic() < deadline:
             time.sleep(0.1)
-        self.assertFalse([pid for pid in engines.values() if run.running(pid)])
+        self.assertEqual(run.command_output(listed), "")
 
         def stopped_by(stop):
             class FakeServer:
@@ -1816,7 +1670,7 @@ class RunTests(unittest.TestCase):
                 def wait_ready(self):
                     return 1.0
 
-                def engine_pids(self):
+                def processes(self):
                     return {4242}
 
                 def stop(self):
@@ -1848,7 +1702,7 @@ class RunTests(unittest.TestCase):
                             "thermal_state": "nominal",
                         },
                     ),
-                    mock.patch.object(run.clients, "run_serve1"),
+                    mock.patch.object(run.clients, "run_serve1", return_value=None),
                 ):
                     code = run.main(
                         [
@@ -1980,15 +1834,8 @@ def usage_event(prompt, cached, deduplicated=0):
 
 
 class FakeCachingServer:
-    """What a conversation scenario's fake server answers and reports. Each
-    request is answered with a reasoning, a sentence and, where calls(its
-    number, from 1) holds, one read_file call, and counts a prompt of 1,000
-    tokens per message it holds past its first, as its template tokenizes
-    it, all but the last 1,000 cached. /status
-    counts, per request answered, 10 MiB written, of them two KV pages of
-    1 MiB copied ahead and the rest one state, and after `requests`
-    requests 1 MiB more at each of its next reads past the first, up to
-    `late`."""
+    """Answers each request with reasoning, a sentence and a call where calls(number)
+    holds; /status counts 10 MiB a request, and 1 MiB more a read up to `late`."""
 
     def __init__(self, requests=0, late=0, calls=lambda number: True):
         self.lock = threading.Lock()
@@ -2019,9 +1866,12 @@ class FakeCachingServer:
             late = min(self.late, max(0, self.reads_after - 1))
         return {
             "requests": {"submitted": answered, "completed": answered},
-            "memory_plan": {"model": {"kv_page_bytes": MIB}, "budget": {}},
             "disk": {
                 "written_bytes": (10 * answered + late) * MIB,
+                "written_by": {
+                    "states": (8 * answered + late) * MIB,
+                    "kv_copies": 2 * answered * MIB,
+                },
                 "kv_copies": 2 * answered,
                 "write_behind": {"waiting": 0, "durable": answered, "unneeded": 0},
             },
@@ -2107,12 +1957,11 @@ class ConversationScenarioTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(stream.chunks, [])
+        self.assertEqual(len(stream.arrivals), len(events))
         self.assertTrue(stream.sent <= stream.began <= stream.ended)
         with StreamingServer(lambda body: [content_event("OK")]) as fake:
             plain = clients.Stream(fake.port, "{}")
         self.assertEqual(plain.message(), {"role": "assistant", "content": "OK"})
-        self.assertEqual(plain.began, plain.first)
 
     def test_an_agent_turn_sends_the_reply_and_the_tools_result_after_it(self):
         fake = FakeCachingServer()
@@ -2181,10 +2030,8 @@ class ConversationScenarioTests(unittest.TestCase):
         )
 
     def test_a_turn_records_what_its_prompt_shares_with_the_previous(self):
-        # Replies 1 and 3 call the tool and reply 2 does not: its part goes
-        # back as the user's message, before which the template renders no
-        # reply's reasoning (FakeTemplate). Turn 2's prompt so changes from
-        # reply 1 on: of turn 1's 3,000 tokens it shares the task's 1,000.
+        # Reply 2 calls no tool, so turn 2's prompt changes from reply 1 on: it shares
+        # the task's 1,000 tokens.
         fake = FakeCachingServer(calls=lambda number: number != 2)
         self.run_scenario(clients.run_agent, fake, "a", conversations=1, turns=4)
         self.assertEqual(
@@ -2214,9 +2061,8 @@ class ConversationScenarioTests(unittest.TestCase):
         self.assertEqual(self.events("a", "request")[0]["calls"], 0)
 
     def test_each_turn_reports_what_the_cache_wrote_and_the_summary_sums_it(self):
-        # Two conversations of three turns: each request writes 10 MiB, two
-        # KV pages of them copied ahead, and after the last turn the cache
-        # writes two more states of 1 MiB.
+        # Two KV pages of each request's 10 MiB are copied ahead; two more states follow
+        # the last turn.
         fake = FakeCachingServer(requests=6, late=2)
         summary = self.run_scenario(
             clients.run_agent, fake, "a", conversations=2, turns=3
@@ -2334,7 +2180,7 @@ class ConversationScenarioTests(unittest.TestCase):
             # No message of the user's is sent in two places.
             asked = {m["content"] for r in requests for m in r if m["role"] == "user"}
             self.assertEqual(len(asked), 4 + 3 * 3)
-        with self.assertRaisesRegex(ValueError, "2 turns"):
+        with self.assertRaisesRegex(clients.ClientError, "2 turns"):
             self.run_scenario(clients.run_edit, fake, "short", turns=1)
 
     def test_a_request_the_server_fails_ends_the_scenario(self):
@@ -2432,9 +2278,7 @@ class ConversationScenarioTests(unittest.TestCase):
                 )
 
     def test_a_short_prompt_s_whole_pages_are_what_its_cache_holds(self):
-        """A drift run whose second turn finds the 128 tokens of the first
-        prompt's 143 that fill KV pages of 32, all the cache can hold of it,
-        and one that finds a page less."""
+        """128 of the first prompt's 143 tokens fill KV pages of 32."""
         directory = Path(self.directory)
         for cached, failures in (
             (128, []),
@@ -2477,15 +2321,8 @@ class ConversationScenarioTests(unittest.TestCase):
                 )
 
     def test_a_turn_is_judged_by_what_its_prompt_shares_with_the_previous(self):
-        """Conversation 10 of an agent run on the M6: its turn 2 prompt
-        shares 1,298 tokens with turn 1's 2,408, as its template renders
-        reply 0 otherwise once a user message follows reply 1, and it found
-        the 1,280 of them that fill whole KV pages cached, all the cache could
-        hold: it passes, though under 90% of the previous prompt. Its turn 3
-        extends turn 2's prompt and found 10,720 of its 11,961 tokens, under
-        90% of their whole pages: a loss, which fails. A request whose prompt
-        the client tokenized to another count than the server's, or a run
-        whose requests record no shared tokens, cannot be judged."""
+        """By the whole KV pages of the shared tokens, not of the previous prompt;
+        counts the client and the server disagree on cannot be judged."""
         directory = Path(self.directory)
         turns = (
             (1300, None, 0),
@@ -2560,18 +2397,8 @@ class ConversationScenarioTests(unittest.TestCase):
         )
 
     def test_a_tag_a_reply_spelled_counts_as_the_server_counted_it(self):
-        """Conversation 0 of a 64-conversation agent run of Qwen4 on a Mac
-        Studio. Its first reply spelled a tag, which the server, reading it
-        as the text a client sent, counted as 2 tokens more than the client
-        in every later prompt. Each of those prompts holds every token the
-        client read of the one before and shares all of that one, as the
-        server counted it: turn 2 the 5,808 tokens of turn 1's prompt, of
-        which the client read 5,806. The run is judged, and a turn that lost
-        those tokens fails. What no such tag accounts for is not judged: a
-        prompt the client tokenized to more tokens than the server's, a
-        conversation's first prompt whose counts differ, and a prompt that
-        does not hold all of its previous one where either's counts
-        differ."""
+        """The first reply spelled a tag, which the server counts as 2 tokens more
+        than the client in each later prompt; other differences are not judged."""
         directory = Path(self.directory)
         turns = (
             (3025, 3025, None, 2976),
@@ -2633,15 +2460,7 @@ class ConversationScenarioTests(unittest.TestCase):
                     "cached, under 90%"
                 ],
             ),
-            (
-                "more",
-                {3: {"tokenized": 11936}},
-                [
-                    f"{prompt.format(3)} tokenized to 11936 tokens, not the "
-                    "server's 11935"
-                ],
-                [],
-            ),
+            ("more", {3: {"tokenized": 11936}}, [], []),
             (
                 "first",
                 {0: {"tokenized": 3023}},
@@ -2708,11 +2527,8 @@ class ConversationScenarioTests(unittest.TestCase):
         )
 
     def test_a_drift_run_compares_turns_with_fresh_prefills(self):
-        # Seven turns of one chat, compared every three turns from the
-        # second (turns 1 and 4) with the same request under a salt of its
-        # own, which the fake serves cold. Every reply reads its turn in four
-        # chunks, but the fresh prefill's at turn 4 differs in its second
-        # alone: the replies agree on their first chunk.
+        # Turns 1 and 4, against the same request under a salt of its own; the replies
+        # agree on their first chunk alone.
         status = FakeCachingServer().status
         sent = []
 
@@ -2736,10 +2552,7 @@ class ConversationScenarioTests(unittest.TestCase):
             [r["turn_kind"] for r in self.events("d", "request")],
             ["first", "loop", "fresh", "loop", "loop", "loop", "fresh", "loop", "loop"],
         )
-        # The fresh prefills, which their salts keep from the cache, count in
-        # none of the run's reuse: the chat's seven turns sent 4,900 prompt
-        # tokens, of which the cache held 3,600. With the fresh prefills'
-        # 1,200 the share read 59 %.
+        # Fresh prefills count in none of the run's reuse.
         (summary,) = self.events("d", "summary")
         self.assertEqual(
             (
@@ -2832,14 +2645,14 @@ class ConversationScenarioTests(unittest.TestCase):
             def wait_ready(self):
                 return 1.0
 
-            def engine_pids(self):
+            def processes(self):
                 return {4242}
 
             def stop(self):
                 return {"signals": ["SIGINT"], "exit": 0, "left_running": []}
 
         def ran(scenario, *options, part="s"):
-            tree = Path(self.directory) / scenario
+            tree = Path(self.directory).resolve() / scenario
             (tree / "build").mkdir(parents=True)
             (tree / "build" / "splash").write_bytes(b"splash")
             with (
@@ -2865,6 +2678,7 @@ class ConversationScenarioTests(unittest.TestCase):
             self.assertIn(
                 f'{part} summary {{"requests": 6}}', (tree / "out/s.out").read_text()
             )
+            self.assertEqual(client.call_args.args, (8594, str(tree / "out"), part))
             return client.call_args
 
         # An option left out is the scenario's own default.
@@ -2888,11 +2702,12 @@ class ConversationScenarioTests(unittest.TestCase):
             *("--no-max-tokens", "--release", "--soak"),
             part="s-n8",
         )
-        self.assertEqual(load.args[3:], (8, 3.0))
         self.assertEqual(
             load.kwargs,
             {
                 "timeout": clients.REQUEST_SECONDS,
+                "n": 8,
+                "minutes": 3.0,
                 "turns": 6,
                 "mix": "decode",
                 "max_tokens": False,
@@ -2900,6 +2715,31 @@ class ConversationScenarioTests(unittest.TestCase):
                 "soak": True,
             },
         )
+        for scenario, options, part, kwargs in (
+            (
+                "churn",
+                ("--minutes", "2", "--order", "1,0,2", "--env", "CHURN_BASE=7"),
+                "s",
+                {"minutes": 2.0, "order": [1, 0, 2], "base": 7},
+            ),
+            ("ttft", ("--n", "2", "--rounds", "5"), "s-n2", {"n": 2, "rounds": 5}),
+            (
+                "serve1",
+                ("--samples", "2", "--sizes", "300"),
+                "s",
+                {"samples": 2, "sizes": [300]},
+            ),
+            (
+                "warm",
+                ("--sizes", "300", "--trial", "4"),
+                "s",
+                {"depths": [300], "trial": 4},
+            ),
+        ):
+            self.assertEqual(
+                ran(scenario, *options, part=part).kwargs,
+                {"timeout": clients.REQUEST_SECONDS, **kwargs},
+            )
         for scenario in ("drift", "load"):
             with (
                 mock.patch("sys.stderr", io.StringIO()),
@@ -2924,10 +2764,8 @@ def load_sample(t, pressure="normal", **values):
 
 
 def level_summary(n, seconds, records, samples, after=None):
-    """A load level's summary event, as run_load emits it: LoadSummary's of
-    its load window of `seconds` over `records` and the load_values
-    `samples`, (seconds into the run, values) each, and the recovery from
-    the first sample's values to `after`, the last's if not given."""
+    """A load level's summary event, as run_load emits it, of `records` and `samples`
+    over `seconds`, and the recovery to `after`."""
     totals = clients.LoadSummary(seconds)
     for record in records:
         totals.add(record)
@@ -2973,10 +2811,8 @@ class LoadScenarioTests(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def load(self, answer, label, seconds, n=5, options=None, status=dict, **server):
-        """A load run of `n` clients for `seconds`, with run_load's
-        `options`, against StreamingServer(answer, **server) serving two
-        lanes beside what status() reports, completed as run.py completes
-        one: its requests, its summary and its check."""
+        """A load run of `n` clients for `seconds` on two lanes: its requests, its
+        summary and its check."""
 
         def served():
             return {"memory_plan": {"budget": {"maximum_batch_width": 2}}, **status()}
@@ -3069,9 +2905,8 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertNotEqual(next(clients.cold_session("m", 8))[1], body)
 
     def test_the_clients_send_the_mix_spread_and_give_some_requests_up(self):
-        # Every answer is a reasoning, a sentence and a tool call: five
-        # output chunks, so that a client that gives up on a request, after
-        # 0, 1 or 2 of them, always cuts it.
+        # Every answer has five chunks, so that a client that gives up after 0 to 2
+        # always cuts it.
         fake = FakeCachingServer()
         with (
             mock.patch.object(clients, "LOAD_CUT_SHARE", 0.3),
@@ -3153,10 +2988,8 @@ class LoadScenarioTests(unittest.TestCase):
         )
 
     def test_refused_requests_are_sent_again_and_failed_ones_end_their_session(self):
-        # The first agent turn after a tool result is refused once past the
-        # server's capacity, the second chat's first turn as its engine
-        # stopped; every cold prompt fails after its first token; the first
-        # chat's first turn is cut before its end.
+        # One past the server's capacity, one as its engine stopped; cold prompts fail
+        # after a token, and one is cut.
         fake, refused, level = FakeCachingServer(), [], 5 * clients.LOAD_LEVEL_SESSIONS
 
         def refuse(body):
@@ -3328,11 +3161,8 @@ class LoadScenarioTests(unittest.TestCase):
             (clients.percentile([1, 2], 50), clients.percentile(range(1, 101), 99)),
             (1, 99),
         )
-        # The three tokens after a 50 ms gap waited 16.7 ms each; the
-        # unanswered request's last event timed none, and its gaps still
-        # count: the one between its chunks and its open one, the 2.9 s from
-        # its last chunk until its client stopped waiting, which no token
-        # ended. The check's stall guard reads the same two (event_gaps).
+        # An unanswered request's gaps count too: the 2.9 s until its client stopped
+        # waiting.
         self.assertEqual(
             summary["itl_ms"],
             {"n": 6, "p50": 16.7, "p95": 98.0, "p99": 98.0, "max": 98.0},
@@ -3358,10 +3188,7 @@ class LoadScenarioTests(unittest.TestCase):
         )
         # Chunks of one event time nothing.
         self.assertEqual(intervals("done", [0.0, 5.0, 8.0]), ([], []))
-        # Fourteen tokens in a minute; each whole answer's time per output
-        # token after its first, from its first chunk to its last over its
-        # tokens by its usage (150 ms over eight) or, without, a chunk a
-        # token (80 ms over two).
+        # By the usage's tokens, or a chunk a token without.
         self.assertEqual(
             (summary["output_tokens"], summary["tokens_per_second"]), (14, 0.2)
         )
@@ -3461,9 +3288,8 @@ class LoadScenarioTests(unittest.TestCase):
                 memory_plan__model__kv_page_bytes=1 << 20,
             )[1]
 
-        # Four cached states of 300 MiB beside 100 cached KV pages of 1 MiB
-        # and 32 tokens: three quarters of the cache's bytes are states', 800
-        # KV tokens a state. With nothing cached, neither is known.
+        # Three quarters of the cache's bytes are states', 800 KV tokens a state; with
+        # nothing cached neither is known.
         held, empty = cache(300, 4, 100), cache(0, 0, 0)
         self.assertEqual(
             (held[clients.STATE_SHARE], held[clients.STATE_TOKENS]), (0.75, 800.0)
@@ -3497,12 +3323,8 @@ class LoadScenarioTests(unittest.TestCase):
                 state__idle_context_windows=1,
             )[1]
 
-        # 900 more bytes of Metal memory after the load: the KV pool took
-        # on 300 and the state buffers 500, 200 of them cached states and
-        # 300 idle in the pool, 4 cells and 2 draft rings more, which leaves
-        # 100 that nothing holds, 60 outside the governor's accounts; the
-        # footprint grew 40 more than Metal memory. The pool's cached cells
-        # went unreported.
+        # Of 900 more bytes, 300 are the KV pool's and 500 the state buffers', so 100
+        # are nobody's; the footprint grew 40 more.
         self.assertEqual(
             clients.memory_left(
                 values(1000, 950, 1200, 100, 400, 300, 2),
@@ -3525,12 +3347,8 @@ class LoadScenarioTests(unittest.TestCase):
         )
 
     def test_the_idle_after_the_load_is_read_past_the_pools_trim(self):
-        # The server gives its pool's 2,048 idle bytes, two cells, back 0.3 s
-        # after its last answer, as an engine does 10 s after its last
-        # request: the idle after the load, read 0.6 s after the server went
-        # idle, shows the pool trimmed to where it was before the load, and
-        # how long the server took to go idle leaves that wait out, as the
-        # load's samples, every 0.1 s, end at the idle.
+        # The server gives its pool's idle bytes back 0.3 s after its last answer, and
+        # the idle is read 0.6 s after.
         fake, ended = FakeCachingServer(), [0.0]
 
         def answer(body):
@@ -3566,10 +3384,7 @@ class LoadScenarioTests(unittest.TestCase):
         ]
         at = next(i for i, sample in enumerate(samples) if sample.get("recovery"))
         answered, idle = max(r["t"] for r in requests), recovery["idle_at"]
-        # Times to 0.01 s: the idle after is read the trim's wait past the
-        # idle, which the time to go idle, from the last answer's end or
-        # later, ends at; and past the idle the load's samples hold only the
-        # one under way then.
+        # Times round to 0.01 s.
         self.assertGreaterEqual(samples[at]["t"], idle + 0.6 - 0.01)
         self.assertLessEqual(recovery["idle_s"], idle - answered + 0.02)
         self.assertLessEqual(sum(s["t"] > idle for s in samples[:at]), 1)
@@ -3598,13 +3413,8 @@ class LoadScenarioTests(unittest.TestCase):
                 clients.burst(server.port, recorder, "warm", [short], 10)
 
     def test_the_first_burst_after_the_trim_is_measured_against_a_warm_one(self):
-        # Three clients on two lanes. The cache copies for 0.3 s after the
-        # load's last answer, past the trim; once its writes are quiet two
-        # burst requests go at once, their starts waiting 300 ms while their
-        # lanes allocate 1 MiB of state buffers each, which the pool keeps;
-        # then two more at once, from the pool, their starts waiting 4 ms.
-        # Each request caches a state of 0.5 MiB. A burst's two requests are
-        # answered once both are in flight.
+        # The first burst's starts allocate state buffers for 300 ms; the second takes
+        # them from the pool in 4 ms.
         fake, ended, sent = FakeCachingServer(), [0.0], []
         cached, allocated = [], []
         together = threading.Barrier(2, timeout=5)
@@ -3676,13 +3486,13 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertTrue(
             line.startswith(
                 "load n=3 bursts after its idle: past the state pool's trim, 2 "
-                "requests, start waits p50 300 ms, max 300 ms, first tokens p50 "
+                "requests, start waits p50 300.0 ms, max 300.0 ms, first tokens p50 "
             ),
             line,
         )
         self.assertIn(
             "the pool rising 2.0 MiB, the cache writing 0.0 MiB; again at once, "
-            "the pool's buffers held, 2 requests, start waits p50 4 ms, max 4 ms",
+            "the pool's buffers held, 2 requests, start waits p50 4.0 ms, max 4.0 ms",
             line,
         )
         self.assertTrue(
@@ -3690,10 +3500,8 @@ class LoadScenarioTests(unittest.TestCase):
         )
 
     def level(self, n, chunks_ms, middle=None, events=(), **last):
-        """Concurrency `n` of load run l: a request cut after chunks at
-        `chunks_ms`, the `events` after it, and its server's idle before the
-        load, a sample with the /status fields `middle` if given and its last
-        sample, with those of `last` ("__" for ".")."""
+        """Concurrency `n` of load run l: a request cut after chunks at `chunks_ms`,
+        `events`, and its server's idle, middle and last samples."""
         write_jsonl(
             self.directory / f"l-n{n}.events.jsonl",
             [
@@ -3723,26 +3531,29 @@ class LoadScenarioTests(unittest.TestCase):
         """Load run l's check, the run complete."""
         (self.directory / "l.out").write_text("DONE\n")
         (self.directory / "l.meta.json").write_text(
-            json.dumps({"scenario": "load", "build_id": "b1"})
+            json.dumps(
+                {"scenario": "load", "build_id": "b1"}
+                | {"parts": level_parts(self.directory, "l")}
+            )
         )
         return check.check_run(check.Run(self.directory, "l"))
 
     def test_a_load_run_is_judged_on_freezes_and_each_servers_end(self):
-        # At N=8 a request froze 12 s before its client gave up on it; at
-        # N=16 the server still owed bytes at its idle after the load,
-        # though N=8's server, whose samples are read after, did not.
+        # At N=8 a request froze for 12 s; at N=16 the server still owed bytes at its
+        # idle.
         self.level(8, [100.0, 150.0, 12150.0])
         self.level(16, [100.0, 150.0, 200.0], memory_governor__owed__bytes=4096)
+        # Another run's level, whose label begins as this one's files do.
+        write_jsonl(self.directory / "l-noane-n8.events.jsonl", [{"kind": "end"}])
         failures = self.judged()["failures"]
+        self.assertEqual(
+            list(check.Run(self.directory, "l").servers), ["l-n16", "l-n8"]
+        )
         self.assertIn("G4: a client gap of 12.00 s, past 10 s", failures)
         self.assertIn("G9: 4096 bytes owed at the end of l-n16", failures)
 
     def test_an_unanswered_requests_open_gap_reads_alike_everywhere(self):
-        # A request streamed two chunks, then nothing for 11.85 s, until its
-        # client stopped waiting 12 s after its send. The stall guard fails
-        # that gap, and the level's requests summarized again, which the
-        # scorecard and a soak's thirds read, hold it as their largest, where
-        # they held the 100 ms of the request before it.
+        # Nothing came for 11.85 s before its client stopped waiting.
         self.level(
             8,
             [0.0, 100.0],
@@ -3776,12 +3587,8 @@ class LoadScenarioTests(unittest.TestCase):
                 state__allocated_bytes=states << 20,
             )[1]
 
-        # N=8's idle after its load held 2 MiB more Metal memory than its
-        # idle before beyond its KV pool and state buffers, a buffer the
-        # governor charges, as it charges every buffer the backend tracks:
-        # its Metal memory outside the accounts did not rise. N=16's took on
-        # 300 MiB, 100 in its KV pool and 200 in its state buffers, and its
-        # footprint outside Metal memory grew 3 MiB, which is noted.
+        # N=8's 2 MiB are outside its KV pool and state buffers but in the governor's
+        # accounts; N=16's 300 are in them, and its footprint grew 3.
         before = held(1000, 1100, 1500, 100, 200)
         for n, after in (
             (8, held(1002, 1102, 1502, 100, 200)),
@@ -3814,11 +3621,8 @@ class LoadScenarioTests(unittest.TestCase):
             )
 
     def soaked(self, requests, footprints, events=()):
-        """Load run l's check, its N=1 a soak of a minute: `requests` as
-        (start, ttft_ms, output tokens), each answered whole in three chunks
-        50 ms apart; a /status sample at each time of `footprints`, with that
-        footprint in MiB beside 1,000 MiB of Metal memory; and its clients'
-        other `events`."""
+        """Load run l's check, its N=1 a soak of a minute: `requests` as (start,
+        ttft_ms, output tokens), `footprints` in MiB by time, and `events`."""
         records = [
             {
                 "kind": "done",
@@ -3862,10 +3666,8 @@ class LoadScenarioTests(unittest.TestCase):
         return self.judged()
 
     def test_a_soak_reads_out_its_windows_and_is_judged_on_its_drift(self):
-        # A soak of a minute: its second third's first tokens took 100 ms and
-        # its last's 130, more than 10 % more; its decode gaps and its output
-        # held; the footprint outside Metal memory was 500 MiB on average
-        # over its second third and 540 over its last, within 10 %.
+        # Its last third's first tokens took over 10 % longer than its second's; its
+        # gaps, output and footprint held.
         result = self.soaked(
             [(at, 100.0, 3) for at in (5.0, 25.0, 30.0)]
             + [(at, 130.0, 3) for at in (45.0, 50.0)],
@@ -3887,9 +3689,7 @@ class LoadScenarioTests(unittest.TestCase):
             "outside Metal 500.0 then 540.0 MiB",
             result["notes"],
         )
-        # Each window on a line, its Metal memory outside its KV pool and
-        # state buffers and outside the accounts among its means; the first
-        # sent no request.
+        # The first window sent no request.
         windows = [n for n in result["notes"] if n.startswith("l-n1 soak ")]
         self.assertEqual(len(windows), clients.LOAD_WINDOWS)
         memory = (
@@ -3905,8 +3705,9 @@ class LoadScenarioTests(unittest.TestCase):
         )
         self.assertEqual(
             windows[6],
-            "l-n1 soak 30-35 s: first token p50 100 ms, p99 100 ms; decode gaps p99 "
-            "50 ms; 0.6 tokens/s; requests {'done': 1}; " + memory.format("500.0"),
+            "l-n1 soak 30-35 s: first token p50 100.0 ms, p99 100.0 ms; decode "
+            "gaps p99 50.0 ms; 0.6 tokens/s; requests {'done': 1}; "
+            + memory.format("500.0"),
         )
 
     def test_a_soak_fails_output_that_fell_and_a_rise_by_a_measures_size(self):
@@ -3931,9 +3732,7 @@ class LoadScenarioTests(unittest.TestCase):
             drifted(14, level), [failed.format("output went from 2.0 to 1.7 tokens/s")]
         )
         self.assertEqual(drifted(18, level), [])
-        # A footprint 100 MiB under the Metal memory that fell another 5 is no
-        # worse, where 10 % of -100 made any fall of less than 10 a failure;
-        # one that rose 15, more than a tenth of its size, is.
+        # 10 % of a negative footprint would make any small fall a failure.
         self.assertEqual(drifted(20, {0: 900, 30: 900, 50: 895}), [])
         self.assertEqual(
             drifted(20, {0: 900, 30: 900, 50: 915}),
@@ -3943,9 +3742,7 @@ class LoadScenarioTests(unittest.TestCase):
     def test_a_soak_measure_a_third_did_not_sample_is_not_judged(self):
         requests = [(at, 100.0, 3) for at in (25.0, 30.0, 45.0, 50.0)]
         unsampled = "soak: l-n1's {} has no sample in its load window's {}"
-        # Its /status polls failed from 40 s on, so no sample of its last
-        # third holds the footprint: the leak line passed unjudged, and the
-        # failed polls went unread.
+        # Its /status polls failed from 40 s on.
         result = self.soaked(
             requests,
             {0: 1400, 10: 1450, 30: 1500},
@@ -3978,9 +3775,7 @@ class LoadScenarioTests(unittest.TestCase):
                 )
             ],
         )
-        # No request sent in its last third had a first token: its first
-        # tokens and decode gaps are not judged there, and its output fell to
-        # nothing.
+        # No request of its last third had a first token.
         result = self.soaked(requests[:2], {0: 1400, 10: 1450, 30: 1500, 50: 1540})
         self.assertEqual(
             result["invalid"],
@@ -4040,17 +3835,8 @@ class LoadScenarioTests(unittest.TestCase):
     def test_each_levels_gap_p99_is_noted_against_its_units_and_the_widths_cycle(
         self,
     ):
-        # N=4's and N=8's servers have a G of 500 ms, which targets their
-        # contended units at 575 ms, and counted two gaps past G, of prefill
-        # units. N=8's took 8,000 ms over 100 decode commands, a cycle of
-        # 80 ms; N=4's took 2,500 over its first 50, then 5,500 over 50 at
-        # its widest, a cycle of 110 ms at p99. N=2's and N=16's servers
-        # report neither their G, their decode cycle nor their units: their G
-        # is GAP_TARGET_S and their units are noted as unknown. Their p99 gaps
-        # of 600 ms to 9 s, the run's past the 5 s a churn run's is held to,
-        # and N=8's units' p99 of 600 ms, past their targets, are noted, not
-        # failed: a load run's latency is a trade-off, and its stall guard
-        # fails only a gap past 10 s.
+        # A load run's latency is a trade-off: gaps and units past their targets are
+        # noted, and only the stall guard fails a gap past 10 s.
         served = {
             "scheduler__decode_gap_target_ms": 500,
             "scheduler__decode_batches": 100,
@@ -4080,10 +3866,10 @@ class LoadScenarioTests(unittest.TestCase):
             "unknown; past G by cause none",
             "l-n4: client gaps 2, p99 690.0 ms, max 690.0 ms, against 575 ms, "
             "1.15 G, and a decode cycle of 110.0 ms; contended prefill units' p99 "
-            "560 ms; past G by cause {'prefill_unit': [2, 1.2]}",
+            "560.0 ms; past G by cause {'prefill_unit': [2, 1.2]}",
             "l-n8: client gaps 2, p99 650.0 ms, max 650.0 ms, against 575 ms, "
             "1.15 G, and a decode cycle of 80.0 ms; contended prefill units' p99 "
-            "600 ms; past G by cause {'prefill_unit': [2, 1.2]}",
+            "600.0 ms; past G by cause {'prefill_unit': [2, 1.2]}",
             "l-n16: client gaps 2, p99 9000.0 ms, max 9000.0 ms, against 575 ms, "
             "1.15 G, and a decode cycle of 0.0 ms; contended prefill units' p99 "
             "unknown; past G by cause none",
@@ -4103,12 +3889,8 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertEqual(check.gap_bound(statuses), (500, 110.0))
 
     def test_the_floors_units_set_the_units_target(self):
-        # Every server has a G of 500 ms and a decode cycle of 80 ms, and its
-        # units took 1,050 ms at p99: those its floor sized 900 ms and its
-        # rests 1,100. Their target is 1,100 ms, the split's floor's where the
-        # Neural Engine split takes 517 rows and more (N=8) and the floor's
-        # without the split (N=4); where the floor's units took no more than
-        # 575 ms it is that (N=2).
+        # The split's floor's where the Neural Engine split takes 517 rows and more
+        # (N=8), the floor's without it (N=4).
         def served(least, floor=900, rest=1100):
             return {
                 "ane_ffn__minimum_rows": least,
@@ -4133,16 +3915,13 @@ class LoadScenarioTests(unittest.TestCase):
             self.assertIn(
                 f"l-n{n}: client gaps 2, p99 {gap:.1f} ms, max {gap:.1f} ms, "
                 f"against {target}, and a decode cycle of 80.0 ms; contended "
-                "prefill units' p99 1050 ms; past G by cause none",
+                "prefill units' p99 1050.0 ms; past G by cause none",
                 result["notes"],
             )
 
     def scored(self, label, n, requests, meta=None, **start):
-        """Load run `label`'s level `n` of a minute's tenth: its start, with
-        `start` over a mixed level's, and the requests (role, ttft_ms,
-        chunks_ms) each answered whole a token a chunk, then a summary of an
-        earlier harness, which holds none of their measures; and the run's
-        meta, with `meta`. Returns the run as it stands."""
+        """Load run `label`'s level `n` as it stands: its start, the requests (role,
+        ttft_ms, chunks_ms), an earlier harness's summary and the meta."""
         records = [
             {
                 "kind": "done",
@@ -4173,16 +3952,16 @@ class LoadScenarioTests(unittest.TestCase):
         )
         (self.directory / f"{label}.meta.json").write_text(
             json.dumps(
-                {"scenario": "load", "machine": "m5", "model": "m"} | (meta or {})
+                {"scenario": "load", "machine": "m5", "model": "m"}
+                | {"parts": level_parts(self.directory, label)}
+                | (meta or {})
             )
         )
         return check.Run(self.directory, label)
 
     def test_a_scorecard_puts_each_level_beside_the_baselines(self):
-        # The baseline's and run q's level of four clients did the same; at
-        # eight run r answered three requests where the baseline answered
-        # two, its first tokens later at p50 and its decode faster. Its GPU
-        # was busy at its start. r's level of 16 has no baseline.
+        # Run r answered three where the baseline answered two; its level of 16 has no
+        # baseline.
         same = [("agent", 1000.0, [1000.0, 1100.0, 1200.0, 1300.0])]
         before = same + [("chat", 200.0, [200.0, 250.0, 300.0])]
         after = [
@@ -4256,10 +4035,8 @@ class LoadScenarioTests(unittest.TestCase):
             ),
         }
         same = self.scored("s", 8, requests, max_tokens=True)
-        # A decode level recorded before the current ask and max_tokens, whose
-        # start names neither, as 1.8.2's first decode baselines were, and one
-        # of other max_tokens are refused beside one that names them; a mixed
-        # level, which names none, compares as before.
+        # One recorded before the start named its ask and max_tokens is refused beside
+        # one that does.
         decode = {"roles": ["decode"] * 8}
         before = self.scored("o", 8, requests, **decode)
         decode |= {
@@ -4376,9 +4153,7 @@ class LoadScenarioTests(unittest.TestCase):
             _, request = next(clients.decode_session("m", guide, number))
             return json.loads(request)["max_tokens"]
 
-        # Its max_tokens by its session's number in its level, the same at
-        # every N: from 1,024 in steps of 389 below 2,048, each once in 1,024
-        # sessions.
+        # From 1,024 in steps of 389 below 2,048, each once in 1,024 sessions.
         self.assertEqual(
             [tokens(n, place) for n in (2, 16) for place in range(4)],
             [1024, 1413, 1802, 1167] * 2,

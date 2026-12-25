@@ -96,13 +96,9 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
-      // A rotated format a family's attention kernels do not read (Muse
-      // Glimmer's): refused as such.
       if (kv::rotated(facts.format)) {
-        require(refusal == "--kv-format " + std::string(facts.name) +
-                               " takes KV heads a power of two of at least 32 dimensions wide and attention kernels "
-                               "that read them rotated; " +
-                               std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
+        require(refusal == "--kv-format " + std::string(facts.name) + " has no attention kernels for " +
+                               std::string(family.family) + ", which takes " + kv::formatChoices(own.kvFormats),
                 std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " +
                     refusal.value_or("none"));
         continue;

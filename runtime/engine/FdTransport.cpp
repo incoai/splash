@@ -32,17 +32,8 @@ namespace {
 }
 
 int pollTimeout(const NativeRuntime &loop) {
-  auto delay = loop.millisecondsUntilNextWakeup();
-  int timeout = -1;
-  if (delay) {
-    if (*delay <= 0.0)
-      timeout = 0;
-    else if (*delay >= double(INT_MAX))
-      timeout = INT_MAX;
-    else
-      timeout = static_cast<int>(std::ceil(*delay));
-  }
-  return timeout;
+  const std::optional<double> delay = loop.millisecondsUntilNextWakeup();
+  return delay ? static_cast<int>(std::min(std::ceil(*delay), double(INT_MAX))) : -1;
 }
 
 } // namespace
@@ -52,7 +43,7 @@ struct FdTransport::LoopWake {
   int writeFd;
   std::atomic<bool> controlPending{false};
   std::atomic<bool> shutdownRequested{false};
-  // Set once run() takes the input, which then hands its end to the loop.
+  // Once set, the input's end goes to the loop; before, it requests a shutdown.
   std::atomic<bool> inputTaken{false};
 
   LoopWake() {
@@ -80,17 +71,10 @@ struct FdTransport::LoopWake {
     close(writeFd);
   }
 
+  // A full pipe wakes the loop as well.
   void notify() const noexcept {
     constexpr uint8_t byte = 1;
-    while (true) {
-      ssize_t written = write(writeFd, &byte, sizeof(byte));
-      if (written > 0 ||
-          (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-        return;
-      }
-      if (written < 0 && errno == EINTR)
-        continue;
-      return;
+    while (write(writeFd, &byte, sizeof(byte)) < 0 && errno == EINTR) {
     }
   }
 
@@ -100,8 +84,6 @@ struct FdTransport::LoopWake {
     notify();
   }
 
-  // The input ended (EOF). Once run() takes the input it hands that to the
-  // loop; before, the server has gone, and it is a shutdown request.
   void inputEnded() noexcept {
     if (!inputTaken.load(std::memory_order_acquire))
       requestShutdown();
@@ -119,29 +101,20 @@ struct FdTransport::LoopWake {
   }
 
   void drain() const noexcept {
-    std::array<uint8_t, 64> bytes{};
-    while (true) {
-      ssize_t count = read(readFd, bytes.data(), bytes.size());
-      if (count > 0)
-        continue;
-      if (count < 0 && errno == EINTR)
-        continue;
-      return;
-    }
+    std::array<uint8_t, 64> bytes;
+    ssize_t count;
+    do
+      count = read(readFd, bytes.data(), bytes.size());
+    while (count > 0 || (count < 0 && errno == EINTR));
   }
 };
 
-// Reads the input on a thread of its own and queues it for the loop, which
-// takes it between ticks. The bytes, then the input's end or a read error,
-// reach the loop in the order they were read. Destruction stops the thread,
-// whether it waits for input or for room in the queue, and joins it.
+// Reads the input on a thread of its own and queues it for the loop in read order.
 class FdTransport::InputReader final {
 public:
   struct Input final {
-    // What each read returned, in order.
     std::deque<std::vector<uint8_t>> chunks;
-    // Set once the input has ended after these chunks: 0 at its end,
-    // otherwise the error that ended reading.
+    // Set once the input has ended after these chunks: 0, or the errno that ended reading.
     std::optional<int> end;
   };
 
@@ -178,8 +151,6 @@ public:
   InputReader(const InputReader &) = delete;
   InputReader &operator=(const InputReader &) = delete;
 
-  // Everything read since the last call, with the input's end once nothing
-  // read before it is left.
   [[nodiscard]] Input take() {
     Input input;
     {
@@ -218,8 +189,7 @@ private:
           return finish(EBADF);
         if (!descriptors[0].revents)
           continue;
-        // Only take() changes the room meanwhile, and only to more, so the
-        // queue never passes its bound.
+        // Only take() changes the room meanwhile, and only to more.
         const ssize_t count =
             ::read(fd_, buffer.data(), std::min(buffer.size(), room));
         if (count > 0) {
@@ -273,9 +243,7 @@ FdTransport::FdTransport(int inputFd, int outputFd, size_t inputQueueBytes)
     throw std::invalid_argument(
         "native transport requires valid fds and room for input");
   }
-  // Nonblocking so that a read after a spurious readiness returns EAGAIN and
-  // the reader goes back to poll, where its stop pipe can end it; without it
-  // ~InputReader could wait forever in read().
+  // Nonblocking: a read after a spurious readiness must return, so that the stop pipe can end the thread.
   inputFlags_ = fcntl(inputFd_, F_GETFL);
   if (inputFlags_ < 0)
     throwIo("fcntl(F_GETFL)");
@@ -310,7 +278,6 @@ void FdTransport::setControlHandler(ControlHandler handler) {
 NativeProcessExit FdTransport::run(NativeRuntime &loop) {
   std::shared_ptr<LoopWake> wake = wake_;
   loop.setCompletionNotifier([wake] { wake->notify(); });
-  // From here the loop takes the input's end (LoopWake::inputEnded).
   wake->inputTaken.store(true, std::memory_order_release);
   bool deferredControl = false;
 
@@ -344,16 +311,11 @@ NativeProcessExit FdTransport::run(NativeRuntime &loop) {
     }
 
     const bool progressed = loop.tick();
-    const double tickMilliseconds = millisecondsSince(stepStarted);
-    if (tickMilliseconds > maxTickMilliseconds_)
-      maxTickMilliseconds_ = tickMilliseconds;
-    if (progressed)
+    maxTickMilliseconds_ = std::max(maxTickMilliseconds_, millisecondsSince(stepStarted));
+    if (progressed || loop.connectionMustClose())
       continue;
-    if (loop.connectionMustClose())
-      return loopEnded(loop);
 
-    // Input, completions, control notifications and shutdown all wake the
-    // loop through this pipe.
+    // Input, completions, control notifications and shutdown all wake the loop through this pipe.
     pollfd descriptor{wake->readFd, POLLIN, 0};
     int result;
     do {
@@ -365,8 +327,6 @@ NativeProcessExit FdTransport::run(NativeRuntime &loop) {
     }
     if (descriptor.revents & POLLIN)
       wake->drain();
-    // A zero result is a deadline, health-check or admission-retry wake; the
-    // next iteration takes input, runs control and ticks.
   }
   return loopEnded(loop);
 }
@@ -380,10 +340,8 @@ bool FdTransport::runFlush(NativeRuntime &loop, std::chrono::milliseconds budget
       return false;
     pollfd descriptor{wake_->readFd, POLLIN, 0};
     const int result = poll(&descriptor, 1, static_cast<int>(left.count()));
-    if (result < 0 && errno != EINTR) {
-      failure_ = "poll(loop wake): " + std::string(std::strerror(errno));
+    if (result < 0 && errno != EINTR)
       return false;
-    }
     if (result > 0 && (descriptor.revents & POLLIN))
       wake_->drain();
   }
@@ -407,8 +365,7 @@ NativeProcessExit FdTransport::loopEnded(const NativeRuntime &loop) {
     return NativeProcessExit::EngineFailure;
   if (!outputError_)
     return NativeProcessExit::ProtocolFailure;
-  // A server that closed its end or is stopping the engine ends it as a
-  // shutdown, which still flushes a persistent cache.
+  // A server that closed its end asks for a shutdown, which still flushes a persistent cache.
   if (outputError_ == EPIPE || shutdownRequested())
     return NativeProcessExit::CleanEof;
   failure_ = "write(native output): " + std::string(std::strerror(outputError_));
@@ -418,9 +375,7 @@ NativeProcessExit FdTransport::loopEnded(const NativeRuntime &loop) {
 void FdTransport::writeAll(std::span<const uint8_t> bytes) {
   size_t offset = 0;
   while (offset < bytes.size()) {
-    // Once a shutdown is requested no write starts or resumes: the server
-    // may have stopped draining the pipe, and its one stop signal has
-    // already been spent, so nothing would end a blocked write.
+    // The server may have stopped draining the pipe, and nothing more would end a blocked write.
     if (shutdownRequested())
       outputFailed(EINTR);
     const ssize_t count =
@@ -443,8 +398,7 @@ void FdTransport::outputFailed(int error) {
 namespace {
 
 std::atomic<FdTransport *> gStoppingTransport{nullptr};
-// The Splash server that started this engine, while it was alive when the
-// signals were installed; zero for none.
+// The Splash server that started this engine; zero for none.
 pid_t gStoppingParent = 0;
 
 void requestShutdownFromSignal(int number, siginfo_t *info, void *) {

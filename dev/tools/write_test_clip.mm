@@ -1,8 +1,4 @@
-// Writes a clip of drawn frames (TestClip.hpp) to ask a model about a video:
-// a red circle crossing from left to right and the seconds (or frames)
-// counted in large digits, by default 8 seconds of 640 x 360 at 10 frames a
-// second in H.264; or played backwards (--direction backward), the circle
-// crossing from right to left and the digits counting down.
+// Writes a clip of drawn frames (TestClip.hpp) to ask a model about a video.
 //
 //   write-test-clip OUTPUT.mp4|OUTPUT.mov [--codec h264|hevc] [--size WIDTHxHEIGHT]
 //       [--fps FPS] [--seconds SECONDS] [--count seconds|frames] [--turns QUARTER_TURNS]

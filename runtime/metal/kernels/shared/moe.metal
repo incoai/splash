@@ -4,50 +4,26 @@
 #include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/short_convolution_row.h"
 
-// Routes group rows by expert so each tile streams its weights once. Each row
-// carries top_k routed experts plus the Shared slices of the shared expert
-// (ids `experts` on, moe_shared_slice), weighted by the sigmoid of the
-// block's scalar gate (SharedGate) or by 1.
-//
-// One row per threadgroup: thread e holds expert e's score, the threadgroup
-// reduces the shared expert's F32 scalar gate with a fixed partial-sum order,
-// and simdgroup 0 orders the experts, descending score then ascending id,
-// which is the order the shape's routing and tie-break contract requires.
-// Scores and routing weights are fp32: on real 35B router rows, top-8 sets
-// chosen from bf16-rounded scores differ from the fp64 choice on 12-15% of
-// rows (fp32: at most 0.0024%), and bf16 weights round a fifth of the
-// combine's outputs away from bf16 of its exact sum. The router
-// (ops::MoeRouter) then weights the top_k experts by the softmax of their
-// scores, or by each one's sigmoid over the sum of theirs
-// (SigmoidNormalized), summed in rank order. A biased selection
-// (ops::MoeShape::selectionBias) of a sigmoid router without a shared expert
-// ranks expert e by sigmoid(score) + bias[e] instead, and weights the top_k
-// by their sigmoids, which its biases only ranked, times its routing's scale.
+// Selects each row's top_k experts, by descending score then ascending id, and their fp32 weights, one row per
+// threadgroup. A biased selection ranks by sigmoid(score) + bias but weighs by the sigmoid alone.
 enum class MoeRouter : uint { Softmax, SigmoidNormalized };
-// A selection's rows, top_k and weights' scale, of its parameters:
-// MoeRouteParams, or a biased selection's MoeBiasedRouteParams.
 inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows; }
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
 inline uint moe_route_top_k(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
 inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
-// Row `group`'s selection of Slots expert slots, one per thread, biased with
-// MoeBiasedRouteParams (Params). Each kernel runs it out of line, through
-// moe_route_select or moe_route_select_biased.
 template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params>
-__attribute__((always_inline)) inline void
-moe_route_selection(device const float *scores, device const float *bias, device bfloat *input,
-                    device const float *shared_gate, device uint *selected, device float *routing_weights,
-                    constant Params &params, uint group, uint thread_index, uint simd_lane, uint simd_group,
-                    threadgroup float *row_scores, threadgroup float *ordered, threadgroup float *scalar_partials) {
+inline void moe_route_selection(device const float *scores, device const float *bias, device bfloat *input,
+                                device const float *shared_gate, device uint *selected, device float *routing_weights,
+                                constant Params &params, uint row, uint thread_index, uint simd_lane, uint simd_group,
+                                threadgroup float *row_scores, threadgroup float *ordered,
+                                threadgroup float *scalar_partials) {
   constexpr bool Biased = is_same<Params, MoeBiasedRouteParams>::value;
   constexpr uint Simdgroups = Slots / 32;
   constexpr uint ExpertsPerLane = Slots / 32;
-  const uint row = group;
   if (row >= moe_route_rows(params))
     return;
-  // A biased selection's logits, whose sigmoids weigh its experts.
   device const float *row_logits = Biased ? scores + ulong(row) * Slots : nullptr;
   if constexpr (Biased)
     row_scores[thread_index] = thread_index < params.route.experts
@@ -72,7 +48,6 @@ moe_route_selection(device const float *scores, device const float *bias, device
       scalar_partials[simd_group] = scalar;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The row's first route: the shared slices' threads route theirs first.
   ulong row_routes;
   if constexpr (Shared > 0) {
     row_routes = ulong(row) * (params.top_k + Shared);
@@ -91,8 +66,7 @@ moe_route_selection(device const float *scores, device const float *bias, device
     return;
   if constexpr (Shared == 0)
     row_routes = ulong(row) * moe_route_top_k(params);
-  // Lane l holds experts l, l + 32, ... Each rank takes the highest remaining
-  // score and the lowest expert id among ties.
+  // Lane l holds experts l, l + 32, ...
   float lane_scores[ExpertsPerLane];
   for (uint slot = 0; slot < ExpertsPerLane; ++slot)
     lane_scores[slot] = row_scores[simd_lane + 32 * slot];
@@ -112,7 +86,7 @@ moe_route_selection(device const float *scores, device const float *bias, device
     if (candidate == winner)
       lane_scores[best_slot] = -numeric_limits<float>::infinity();
     if (simd_lane == 0) {
-      // A biased selection's winner's sigmoid weighs it; its bias only ranked it.
+      // The bias only ranked it.
       ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;
       selected[row_routes + rank] = winner;
     }
@@ -129,7 +103,7 @@ moe_route_selection(device const float *scores, device const float *bias, device
           fast::exp2((ordered[rank] - ordered[0]) * 1.44269504089f) /
           denominator;
     } else {
-      // A biased selection's ordered holds the sigmoids.
+      // A biased selection's `ordered` holds the sigmoids.
       for (uint other = 0; other < moe_route_top_k(params); ++other)
         denominator += Biased ? ordered[other] : splash_sigmoid(ordered[other]);
       routing_weights[row_routes + rank] = (Biased ? ordered[rank] : splash_sigmoid(ordered[rank])) /
@@ -137,44 +111,16 @@ moe_route_selection(device const float *scores, device const float *bias, device
     }
   }
 }
-template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate>
-inline void moe_route_select(device const float *scores, device bfloat *input,
-                             device const float *shared_gate, device uint *selected,
-                             device float *routing_weights,
-                             constant MoeRouteParams &params, uint group,
-                             uint thread_index, uint simd_lane,
-                             uint simd_group, threadgroup float *row_scores,
-                             threadgroup float *ordered,
-                             threadgroup float *scalar_partials) {
-  moe_route_selection<Slots, Router, Shared, SharedGate>(scores, nullptr, input, shared_gate, selected,
-                                                         routing_weights, params, group, thread_index, simd_lane,
-                                                         simd_group, row_scores, ordered, scalar_partials);
-}
-template <uint Slots>
-inline void moe_route_select_biased(device const float *scores, device const float *bias, device uint *selected,
-                                    device float *routing_weights, constant MoeBiasedRouteParams &p, uint row,
-                                    uint thread_index, uint simd_lane, uint simd_group,
-                                    threadgroup float *row_scores, threadgroup float *ordered) {
-  moe_route_selection<Slots, MoeRouter::SigmoidNormalized, 0, false>(scores, bias, nullptr, nullptr, selected,
-                                                                     routing_weights, p, row, thread_index,
-                                                                     simd_lane, simd_group, row_scores, ordered,
-                                                                     nullptr);
-}
 
-// The router's fp32 scores (kernels/shared/gguf_float.metal) in rows of
-// Slots expert slots and, with a gated shared expert, the F32 shared-expert
-// scalar gate, each routing a compiled routing (ops::kCompiledMoeRoutings)
-// under its select suffix: the softmax one on SPLASH_MOE_EXPERT_SLOTS slots
-// or (_e512) SPLASH_MOE_WIDE_EXPERT_SLOTS, Qwen3.8-Flash-Next's 512 experts,
-// and Flint's on SPLASH_MOE_EXPERT_SLOTS, its 256.
+// One kernel per compiled routing (ops::kCompiledMoeRoutings), named by its select suffix.
 #define MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, SharedGate, input, shared_gate) \
     threadgroup float row_scores[Slots];                                       \
     threadgroup float ordered[Slots];                                          \
     threadgroup float scalar_partials[Slots / 32];                             \
-    moe_route_select<Slots, Router, Shared, SharedGate>(                       \
-        scores, input, shared_gate, selected, routing_weights, params, group,  \
-        thread_index, simd_lane, simd_group, row_scores, ordered,              \
-        scalar_partials);
+    moe_route_selection<Slots, Router, Shared, SharedGate>(                    \
+        scores, nullptr, input, shared_gate, selected, routing_weights,        \
+        params, group, thread_index, simd_lane, simd_group, row_scores,        \
+        ordered, scalar_partials);
 #define MOE_ROUTE_SELECT_ENTRY(Name, Slots, Router, Shared)                    \
   kernel void Name(                                                            \
       device const float *scores [[buffer(0)]],                                \
@@ -189,7 +135,6 @@ inline void moe_route_select_biased(device const float *scores, device const flo
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
     MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, true, input, shared_gate)     \
   }
-// A shared expert without the gate, which reads neither the input nor a gate.
 #define MOE_ROUTE_SELECT_UNGATED_ENTRY(Name, Slots, Router, Shared)            \
   kernel void Name(                                                            \
       device const float *scores [[buffer(0)]],                                \
@@ -210,7 +155,6 @@ MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPER
 #undef MOE_ROUTE_SELECT_ENTRY
 #undef MOE_ROUTE_SELECT_BODY
 
-// The biased selection on SPLASH_MOE_EXPERT_SLOTS slots.
 kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[buffer(0)]],
                                                    device const float *bias [[buffer(1)]],
                                                    device uint *selected [[buffer(2)]],
@@ -222,13 +166,12 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
                                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup float row_scores[SPLASH_MOE_EXPERT_SLOTS];
   threadgroup float ordered[SPLASH_MOE_EXPERT_SLOTS];
-  moe_route_select_biased<SPLASH_MOE_EXPERT_SLOTS>(scores, bias, selected, routing_weights, p, group, thread_index,
-                                                   simd_lane, simd_group, row_scores, ordered);
+  moe_route_selection<SPLASH_MOE_EXPERT_SLOTS, MoeRouter::SigmoidNormalized, 0, false>(
+      scores, bias, nullptr, nullptr, selected, routing_weights, p, group, thread_index, simd_lane, simd_group,
+      row_scores, ordered, nullptr);
 }
 
-// Whether a verified grouping leaves routed route `route` out: its row lies
-// past the last lane's rows, so in no lane's, which no lane verifies
-// (MoeGroupParams).
+// Whether the route's row lies past the last lane's rows, which no lane verifies.
 template <uint Shared, bool Verified>
 inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constant MoeGroupParams &params,
                                  uint route) {
@@ -238,40 +181,32 @@ inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constan
   return route / (params.top_k + Shared) >= last.first + last.rows;
 }
 
-// Sorts one command's routes by expert into tiles of at most tile_rows routes
-// of one expert, a grouped row per route, each tile's rows following the tile
-// before it's (MoeTileDescriptor). One threadgroup covers all routes and
-// thread e owns expert e's count, tiles and first grouped row. The tiles of
-// experts the slot table holds come first, then the shared slices', slice
-// after slice, each slice's holding every row in order, then those of
-// experts it marks MOE_SLOT_ABSENT. It writes the tile count with the expert
-// passes' grids (MoeTileCount), for chained passes zeroes their counters, and
-// copies a streamed block's slot table into expert_slots
-// (ops::MoeScratch::expertSlots). Slots threads, one per expert slot. A
-// Verified grouping routes its lanes' rows alone (MoeGroupParams).
-template <uint Slots, uint Shared, bool Verified, bool LastOnly>
+// Sorts a command's routes by expert into tiles of at most tile_rows: resident experts, then the shared slices, then
+// experts marked MOE_SLOT_ABSENT. One threadgroup, whose first threads take an expert slot each.
+template <uint Slots, uint Shared, bool Verified>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
     device uint *grouped_routes, device uint *route_rows, device const uint *slots, device uint *expert_slots,
     device const SplashLaneRows *lane_rows,
-    constant MoeGroupParams &params, uint thread_index, uint simd_lane, uint simd_group,
+    constant MoeGroupParams &params, uint thread_index, uint threads, uint simd_lane, uint simd_group,
     threadgroup atomic_uint *counts, threadgroup atomic_uint *cursors, threadgroup uint *first_rows,
     threadgroup uint4 *simd_totals) {
+  const bool slot_thread = Verified || thread_index < Slots;   // uniform per simdgroup
   const uint routes_per_row = params.top_k + Shared;
   const uint routes = params.rows * routes_per_row;
-  // A streamed grouping's slot, loaded before the counting: copied for the
-  // passes beside the load, its absent bit parked in first_rows until the
-  // counts are in.
+  // Loaded before the counting; its absent bit waits in first_rows until the counts are in.
   uint slot = 0;
   if (params.streamed && thread_index < params.experts) {
     slot = slots[thread_index];
     expert_slots[thread_index] = slot;
   }
-  first_rows[thread_index] = slot & MOE_SLOT_ABSENT;
-  atomic_store_explicit(&counts[thread_index], 0u, memory_order_relaxed);
-  atomic_store_explicit(&cursors[thread_index], 0u, memory_order_relaxed);
+  if (slot_thread) {
+    first_rows[thread_index] = slot & MOE_SLOT_ABSENT;
+    atomic_store_explicit(&counts[thread_index], 0u, memory_order_relaxed);
+    atomic_store_explicit(&cursors[thread_index], 0u, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint route = thread_index; route < routes; route += Slots) {
+  for (uint route = thread_index; route < routes; route += threads) {
     if (moe_shared_slice(route % routes_per_row, params.top_k) >= Shared &&
         !moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
       atomic_fetch_add_explicit(&counts[selected[route]], 1u,
@@ -280,22 +215,13 @@ inline void moe_group_routes_phase(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  uint count = atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
-  if constexpr (LastOnly) {
-    // Keep the whole group of each expert the last row reads: reducing
-    // its count can change moe_column_tile and the rounding of its sum.
-    bool keep = false;
-    for (uint i = 0; i < params.top_k; ++i)
-      keep |= selected[routes - routes_per_row + i] == thread_index;
-    if (!keep) count = 0;
-  }
+  const uint count = slot_thread ? atomic_load_explicit(&counts[thread_index], memory_order_relaxed) : 0;
   const uint expert_tiles = (count + params.tile_rows - 1) / params.tile_rows;
-  const bool absent = first_rows[thread_index];
-  // The tiles and rows of the experts before this one: the resident
-  // experts' (x, z) and the absent ones' (y, w).
+  const bool absent = slot_thread && first_rows[thread_index];
+  // Tiles and rows of the experts before this one: (x, z) resident, (y, w) absent.
   const uint4 own = absent ? uint4(0, expert_tiles, 0, count) : uint4(expert_tiles, 0, count, 0);
   uint4 prefix = simd_prefix_exclusive_sum(own);
-  if (simd_lane == 31)
+  if (simd_lane == 31 && slot_thread)
     simd_totals[simd_group] = prefix + own;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint4 total = 0;
@@ -307,19 +233,18 @@ inline void moe_group_routes_phase(
   const uint shared_tiles =
       (params.rows + params.tile_rows - 1) / params.tile_rows;
   const uint resident = total.x + Shared * shared_tiles;
-  // The shared slices' rows follow the resident experts', and the absent
-  // experts' theirs.
   const uint shared_first_row = total.z;
   const uint tile_offset = absent ? resident + prefix.y : prefix.x;
   const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
-  first_rows[thread_index] = LastOnly && !count ? ~0u : first_row;
+  if (slot_thread)
+    first_rows[thread_index] = first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
     tiles[tile_offset + tile] = MoeTileDescriptor{
         thread_index, min(params.tile_rows, count - tile * params.tile_rows),
         first_row + tile * params.tile_rows};
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint route = thread_index; route < routes; route += Slots) {
+  for (uint route = thread_index; route < routes; route += threads) {
     if (moe_shared_slice(route % routes_per_row, params.top_k) < Shared)
       continue;
     if (moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
@@ -327,25 +252,20 @@ inline void moe_group_routes_phase(
       continue;
     }
     const uint expert = selected[route];
-    if (LastOnly && first_rows[expert] == ~0u) {
-      route_rows[route] = ~0u;
-      continue;
-    }
     const uint row = first_rows[expert] +
                      atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
     grouped_routes[row] = route;
     route_rows[route] = row;
   }
 
-  // Slice s's tiles and grouped rows follow slice s - 1's.
-  for (uint tile = thread_index; tile < shared_tiles; tile += Slots) {
+  for (uint tile = thread_index; tile < shared_tiles; tile += threads) {
     for (uint slice = 0; slice < Shared; ++slice)
       tiles[total.x + slice * shared_tiles + tile] = MoeTileDescriptor{
           params.experts + slice,
           min(params.tile_rows, params.rows - tile * params.tile_rows),
           shared_first_row + slice * params.rows + tile * params.tile_rows};
   }
-  for (uint row = thread_index; row < params.rows; row += Slots) {
+  for (uint row = thread_index; row < params.rows; row += threads) {
     for (uint slice = 0; slice < Shared; ++slice) {
       const uint route = row * routes_per_row + params.top_k + slice;
       const uint grouped = shared_first_row + slice * params.rows + row;
@@ -353,33 +273,33 @@ inline void moe_group_routes_phase(
       route_rows[route] = grouped;
     }
   }
-  const uint live = resident + total.y;
+  const uint live = resident + total.y, apart = params.shared_apart ? Shared * shared_tiles : 0;
   if (thread_index == 0) {
     *tile_count = MoeTileCount{live, resident,
-                               {params.gate_up_columns, live, 1}, {params.down_columns, live, 1},
-                               {params.gate_up_columns, resident, 1}, {params.down_columns, resident, 1},
+                               {params.gate_up_columns, live, 1}, {params.down_columns, live - apart, 1},
+                               {params.gate_up_columns, resident, 1}, {params.down_columns, resident - apart, 1},
                                {params.gate_up_columns, total.y, 1},
                                {params.down_columns, total.y, 1},
                                {live * (params.gate_up_columns + params.down_columns), 1, 1}};
   }
   if (params.chained) {
     device uint *counters = reinterpret_cast<device uint *>(tile_count + 1);
-    for (uint word = thread_index; word < live * moe_chained_tile_words(params.down_columns); word += Slots)
+    for (uint word = thread_index; word < live * moe_chained_tile_words(params.down_columns); word += threads)
       counters[word] = 0;
   }
 }
 
-#define MOE_GROUP_ROUTES_BODY(Slots, Shared, Verified, lane_rows, LastOnly)    \
+#define MOE_GROUP_ROUTES_BODY(Slots, Shared, Verified, lane_rows)              \
     threadgroup atomic_uint counts[Slots];                                     \
     threadgroup atomic_uint cursors[Slots];                                    \
     threadgroup uint first_rows[Slots];                                        \
     threadgroup uint4 simd_totals[Slots / 32];                                 \
-    moe_group_routes_phase<Slots, Shared, Verified, LastOnly>(                 \
+    moe_group_routes_phase<Slots, Shared, Verified>(                           \
         selected, tiles, tile_count, grouped_routes, route_rows, slots,        \
-        expert_slots, lane_rows, params, thread_index, simd_lane, simd_group,  \
-        counts, cursors, first_rows, simd_totals);
-#define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared, LastOnly)                  \
-  kernel void Name(                                                            \
+        expert_slots, lane_rows, params, thread_index, threads, simd_lane,     \
+        simd_group, counts, cursors, first_rows, simd_totals);
+#define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared)                            \
+  [[max_total_threads_per_threadgroup(MOE_GROUP_THREADS)]] kernel void Name(   \
       device const uint *selected [[buffer(0)]],                               \
       device MoeTileDescriptor *tiles [[buffer(1)]],                           \
       device MoeTileCount *tile_count [[buffer(2)]],                           \
@@ -389,12 +309,11 @@ inline void moe_group_routes_phase(
       device uint *expert_slots [[buffer(6)]],                                 \
       constant MoeGroupParams &params [[buffer(7)]],                           \
       uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint threads [[threads_per_threadgroup]],                                \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_GROUP_ROUTES_BODY(Slots, Shared, false, nullptr, LastOnly)             \
+    MOE_GROUP_ROUTES_BODY(Slots, Shared, false, nullptr)                       \
   }
-// A grouping of a decode step, which routes its lanes' rows alone
-// (MoeGroupParams), as the draft selector laid them out.
 #define MOE_GROUP_ROUTES_VERIFIED_ENTRY(Name, Slots, Shared)                   \
   kernel void Name(                                                            \
       device const uint *selected [[buffer(0)]],                               \
@@ -409,28 +328,22 @@ inline void moe_group_routes_phase(
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_GROUP_ROUTES_BODY(Slots, Shared, true, lane_rows, false)                      \
+    constexpr uint threads = Slots;                                            \
+    MOE_GROUP_ROUTES_BODY(Slots, Shared, true, lane_rows)                      \
   }
-// Each for the shared slices of a compiled routing, under its slices suffix
-// (ops::kCompiledMoeRoutings), on the expert slots of its selection.
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes, SPLASH_MOE_EXPERT_SLOTS, 1, false)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_last, SPLASH_MOE_EXPERT_SLOTS, 1, true)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_last_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, true)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, false)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes, SPLASH_MOE_EXPERT_SLOTS, 1)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified, SPLASH_MOE_EXPERT_SLOTS, 1)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2, false)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0, false)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY
 
-// Copies each grouped row's input so every expert tile is a dense matrix of
-// its live rows. Threadgroup (tile, part) copies the part's 256 columns of
-// the tile's rows, eight rows at once, each thread eight columns (16 bytes,
-// rows of whole 256 columns starting 16-byte aligned) of one row.
+// Copies each grouped row's input so every expert tile is dense. Threadgroup (tile, part) copies 256 columns.
 kernel void moe_gather_rows(device const bfloat *input [[buffer(0)]],
                             device const uint *grouped_routes [[buffer(1)]],
                             device const MoeTileDescriptor *tiles [[buffer(2)]],
@@ -451,15 +364,14 @@ kernel void moe_gather_rows(device const bfloat *input [[buffer(0)]],
   }
 }
 
-// Row `row`'s combined value at `dimension`: its residual plus each route's
-// expert output times its routing weight, in route order, in fp32.
+// The residual plus the weighted expert outputs, in route order, in fp32.
 inline float moe_combine_value(device const bfloat *expert_output, device const uint *route_rows,
                                device const float *routing_weights, device const bfloat *residual,
                                constant MoeCombineParams &params, uint row, uint dimension) {
-  float value = float(residual[ulong(row) * params.hidden_size + dimension]);
+  float value = params.residual ? float(residual[ulong(row) * params.hidden_size + dimension]) : 0.0f;
   ulong route = ulong(row) * params.routes_per_row;
   for (uint slot = 0; slot < params.routes_per_row; ++slot) {
-    // A route a verified grouping left out (MoeGroupParams) adds nothing.
+    // A route the verified grouping left out.
     const uint grouped = route_rows[route + slot];
     if (grouped == ~0u)
       continue;
@@ -487,10 +399,7 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
-// Vectorized MoE combine for 256-aligned hidden widths: one 32-thread
-// simdgroup per 256-element tile (8 bf16 values = 16 bytes per thread),
-// broadcasting each route's row and weight across the simdgroup while keeping
-// the exact per-element fp32 route accumulation order of moe_combine.
+// moe_combine on one simdgroup per 256 values, with the same accumulation order.
 kernel void moe_combine_vec(
     device const bfloat *expert_output [[buffer(0)]],
     device const uint *route_rows [[buffer(1)]],
@@ -505,7 +414,7 @@ kernel void moe_combine_vec(
   if (row >= params.rows || dimension >= params.hidden_size)
     return;
   const ulong base = ulong(row) * params.hidden_size + dimension;
-  const uint4 res = *reinterpret_cast<device const uint4 *>(residual + base);
+  const uint4 res = params.residual ? *reinterpret_cast<device const uint4 *>(residual + base) : uint4(0);
   float4 lo = float4(as_type<bfloat4>(res.xy));
   float4 hi = float4(as_type<bfloat4>(res.zw));
   const ulong route = ulong(row) * params.routes_per_row;
@@ -523,17 +432,8 @@ kernel void moe_combine_vec(
       uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
 }
 
-// A verify step's combine and the short convolution of its rows
-// (MoeCombineConvolutionParams, ops::MoE::addCombineConvolution), what
-// moe_combine and then short_convolution's RoundedSum (ops::ShortConvOutput)
-// of its rows write, in one dispatch: threadgroup (channel group, lane) runs
-// the lane's rows of MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y)
-// the lane's row y at the group's channel x. Each combines its row's channel
-// as moe_combine does into the threadgroup's rows and the tape; then each
-// convolves it along its row's path from those rows (and before the lane's
-// anchor its state, its entry of `lanes`) onto the residual. No combined row
-// reaches memory but the tape. A lane whose rows run past the step's writes
-// nothing.
+// moe_combine and then short_convolution of a verify step's rows in one dispatch; only the tape gets the
+// combined rows. Threadgroup (channel group, lane).
 kernel void moe_combine_convolution(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *combine_residual [[buffer(3)]],
@@ -568,7 +468,6 @@ kernel void moe_combine_convolution(
   const int depth = int(tree[packed].depth);
   const auto back = [&](int k) { return at(short_convolution_back(path, depth, k)); };
   const bfloat own = combined[row][position.x];
-  // The convolution's taps are static (p.heads 0): no dynamic tap.
   const float y = short_convolution_y(ShortConvolutionTaps<float>(taps, c), float4(0.0f), own, back(1), back(2),
                                       back(3), p.divisor);
   const ulong i = ulong(packed) * p.channels + c;

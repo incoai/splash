@@ -250,9 +250,8 @@ class CompletionTests(unittest.TestCase):
                 self.assertEqual(self.run_helper(directory, "["), [])
 
     def paths_data_directory(self, value, cwd):
-        """The data directory install/paths.py takes SPLASH_DATA_DIR `value`
-        for, run as the helper runs (this test's HOME, in `cwd`); None where
-        paths.py refuses it."""
+        """What install/paths.py makes of SPLASH_DATA_DIR `value`, run in `cwd`; None
+        where it refuses it."""
         result = subprocess.run(
             [
                 sys.executable,
@@ -272,10 +271,6 @@ class CompletionTests(unittest.TestCase):
         return Path(result.stdout.strip()) if result.returncode == 0 else None
 
     def test_model_helper_lists_the_models_of_the_data_directory(self):
-        # SPLASH_DATA_DIR as install/paths.py reads it, which the expected
-        # listings come from: ~ and ~USER expanded, and only an absolute path.
-        # A value paths.py refuses lists no model, neither one of the working
-        # directory's nor of a directory the shell's own tilde forms name.
         data = self.root / "data"
         working = self.root / "working"
         for root in (data, self.home / "data", working / "data"):

@@ -1,7 +1,5 @@
-"""The same tool reaches the chat template as the same object through Chat,
-Messages and Responses, so a template that prints a tool's JSON as it is,
-as Qwen's does, renders the same prompt and one dialect's cached prompt
-serves the others (serving-probe-cache.md, group I)."""
+"""The same tool reaches the chat template as the same object through Chat, Messages and
+Responses, so that they share a cached prompt."""
 
 import json
 import unittest
