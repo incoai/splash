@@ -1074,12 +1074,41 @@ void storeSizes() {
               mib(alone.whole), mib(drafting.minimum), mib(drafting.whole));
 }
 
+// --row-bits 4: blocks narrowed from Q5_K read back close to what they held.
+void narrowedRows() {
+  using splash::model::NemoChonk;
+  constexpr uint32_t blocks = 64, q4k = 12, q5k = 13;
+  std::vector<uint8_t> wide(blocks * 176u), narrow(blocks * 144u);
+  uint32_t state = 1;
+  auto next = [&] { return state = state * 1664525u + 1013904223u; };
+  for (auto &byte : wide) byte = uint8_t(next() >> 24);
+  for (uint32_t b = 0; b < blocks; ++b) {
+    const __fp16 d = __fp16(0.001f * float(1 + b % 7)), dmin = __fp16(0.01f * float(1 + b % 5));
+    std::memcpy(wide.data() + b * 176u, &d, 2);
+    std::memcpy(wide.data() + b * 176u + 2, &dmin, 2);
+  }
+  NemoChonk::narrowQ5Blocks(wide, narrow);
+  double error = 0, norm = 0;
+  float from[256], to[256];
+  for (uint32_t b = 0; b < blocks; ++b) {
+    NemoChonk::dequantBlock(q5k, wide.data() + b * 176u, from);
+    NemoChonk::dequantBlock(q4k, narrow.data() + b * 144u, to);
+    for (uint32_t i = 0; i < 256; ++i) {
+      error += double(from[i] - to[i]) * double(from[i] - to[i]);
+      norm += double(from[i]) * double(from[i]);
+    }
+  }
+  std::printf("Q5_K rows narrowed to Q4_K, relative error %.4f\n", std::sqrt(error / norm));
+  require(error < 0.12 * 0.12 * norm, "narrowed rows read back far from what they held");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: nano-formats METALLIB");
     storeSizes();
+    narrowedRows();
     MetalBackend backend(argv[1]);
     servedRoutes(backend);
     routerLogits(backend);

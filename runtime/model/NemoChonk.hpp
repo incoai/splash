@@ -165,8 +165,12 @@ public:
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
             const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {},
-            bool aneDelta = false);
+            bool aneDelta = false, uint32_t rowBits = 0);
   ~NemoChonk();
+  // --row-bits 4: Q5_K blocks of 176 bytes as Q4_K blocks of 144 with scales fitted
+  // anew, and the values of one block of either format.
+  static void narrowQ5Blocks(std::span<const uint8_t> from, std::span<uint8_t> to);
+  static void dequantBlock(uint32_t type, const uint8_t *block, float *out);
   // --ane-delta: the Neural Engine's evaluations in commands found sound, and
   // the test seam that fails the next one.
   [[nodiscard]] uint64_t aneDeltaEvaluations() const noexcept;

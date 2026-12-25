@@ -207,6 +207,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--ane-delta") {
       result.aneDelta = enabled();
+    } else if (option == "--row-bits") {
+      // ponytail: Q4_K is the one narrower row format with kernels; more values with more kernels.
+      if (std::string_view(value) != "4") throw UsageError("--row-bits takes 4");
+      result.rowBits = 4;
     } else if (option == "--expert-file-cache") {
       result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
@@ -283,6 +287,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--mtp-keep-list requires a NemoChonk target");
   } else if (result.aneDelta) {
     throw UsageError("--ane-delta requires a NemoChonk target");
+  } else if (result.rowBits) {
+    throw UsageError("--row-bits requires a NemoChonk target");
   } else {
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);

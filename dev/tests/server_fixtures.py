@@ -1096,6 +1096,7 @@ def main_args(**overrides):
             "output_keep_list": None,
             "mtp_keep_list": None,
             "ane_delta": False,
+            "row_bits": None,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

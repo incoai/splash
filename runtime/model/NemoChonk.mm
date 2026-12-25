@@ -608,6 +608,42 @@ void readGgufRaw(const GgufFile &file, const GgufTensor &t, std::span<uint8_t> d
 
 constexpr uint32_t kGgmlQ4K = 12, kGgmlQ5K = 13, kGgmlQ6K = 14, kGgmlIQ2XXS = 16, kGgmlIQ4XS = 23;
 
+// 256 floats as one Q4_K block, each 32 of them on its own 16 levels: what dequantGgmlBlock reads back.
+void encodeQ4K(const float *x, uint8_t *b) {
+  float step[8], least[8], maxStep = 0.f, maxLeast = 0.f;
+  for (uint32_t j = 0; j < 8; ++j) {
+    float low = 0.f, high = 0.f;
+    for (uint32_t i = 0; i < 32; ++i) low = std::min(low, x[j * 32u + i]), high = std::max(high, x[j * 32u + i]);
+    step[j] = (high - low) / 15.f;
+    least[j] = -low;
+    maxStep = std::max(maxStep, step[j]);
+    maxLeast = std::max(maxLeast, least[j]);
+  }
+  const __fp16 d = __fp16(maxStep / 63.f), dmin = __fp16(maxLeast / 63.f);
+  std::memcpy(b, &d, 2);
+  std::memcpy(b + 2, &dmin, 2);
+  uint32_t s[8], m[8];
+  for (uint32_t j = 0; j < 8; ++j) {
+    s[j] = float(d) > 0.f ? std::min(63u, uint32_t(std::lround(step[j] / float(d)))) : 0u;
+    m[j] = float(dmin) > 0.f ? std::min(63u, uint32_t(std::lround(least[j] / float(dmin)))) : 0u;
+  }
+  uint8_t *sc = b + 4;
+  for (uint32_t j = 0; j < 4; ++j) {
+    sc[j] = uint8_t(s[j] | (s[j + 4] >> 4) << 6);
+    sc[j + 4] = uint8_t(m[j] | (m[j + 4] >> 4) << 6);
+    sc[j + 8] = uint8_t((s[j + 4] & 15u) | (m[j + 4] & 15u) << 4);
+  }
+  for (uint32_t j = 0; j < 8; ++j) {
+    uint8_t *codes = b + 16 + (j >> 1) * 32u;
+    const float unit = float(d) * float(s[j]), zero = float(dmin) * float(m[j]);
+    for (uint32_t i = 0; i < 32; ++i) {
+      const long code = unit > 0.f ? std::clamp(std::lround((x[j * 32u + i] + zero) / unit), 0l, 15l) : 0l;
+      if (j & 1u) codes[i] = uint8_t(codes[i] | code << 4);
+      else codes[i] = uint8_t(code);
+    }
+  }
+}
+
 // One block of 256 weights of ggml's Q4_K, Q5_K, Q6_K, IQ4_XS or IQ2_XXS.
 void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
   auto half = [](const uint8_t *p) {
@@ -808,9 +844,9 @@ class GgufLoader final {
 public:
   GgufLoader(const GgufFile &target, const GgufFile *mtp, WeightImages *storage, MetalBackend *backend = nullptr,
              bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr,
-             std::span<const uint32_t> headRows = {})
+             std::span<const uint32_t> headRows = {}, uint32_t rowBits = 0)
       : target_(target), mtp_(mtp), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
-        streamSources_(streamSources), headRows_(headRows) {}
+        streamSources_(streamSources), headRows_(headRows), rowBits_(rowBits) {}
 
   [[nodiscard]] gguf::WeightModes weightModes() const noexcept {
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
@@ -904,6 +940,8 @@ private:
   bool quantizeTrunk_;
   std::vector<std::vector<LatentExpertSource>> *streamSources_;
   std::span<const uint32_t> headRows_;
+  // --row-bits: the bits a weight of the narrowed rows (narrows) is loaded with; 0 as stored.
+  uint32_t rowBits_;
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
 
@@ -1119,27 +1157,39 @@ private:
                       uint32_t in) {
     TextMatrix m{{}, totalRows, in};
     m.trunkFormat = parts.front().tensor.type == kGgmlQ4K ? "q4k" : "q5k";
+    const uint64_t stored = m.trunkRowBytes();
+    const bool narrow = narrows(label, parts.front().tensor.type);
+    if (narrow) m.trunkFormat = "q4k";
     const uint64_t rowBytes = m.trunkRowBytes();
     countFixed(rowBytes * totalRows);
     if (!storage_) return m;
     m.values = storage_->loadBuffer(
         label, rowBytes * totalRows,
-        [&file, parts = std::move(parts), rowBytes](std::span<uint8_t> dst, const MetalBuffer &) {
+        [&file, parts = std::move(parts), rowBytes, stored, narrow](std::span<uint8_t> dst, const MetalBuffer &) {
           uint64_t at = 0;
           for (const auto &part : parts) {
             auto to = dst.subspan(at, part.rows * rowBytes);
+            std::vector<uint8_t> wide(narrow ? part.rows * stored : 0u);
+            const std::span<uint8_t> out = narrow ? std::span<uint8_t>(wide) : to;
             if (part.gdpPermuteDim) {
-              std::vector<uint8_t> raw(to.size());
+              std::vector<uint8_t> raw(out.size());
               readGgufRaw(file, part.tensor, raw);
-              permuteGdpRows(raw.data(), to.data(), part.gdpPermuteDim, rowBytes);
+              permuteGdpRows(raw.data(), out.data(), part.gdpPermuteDim, stored);
             } else {
-              readGgufRaw(file, part.tensor, to);
+              readGgufRaw(file, part.tensor, out);
             }
+            if (narrow) NemoChonk::narrowQ5Blocks(wide, to);
             at += to.size();
           }
           std::memset(dst.data() + at, 0, dst.size() - at);
         });
     return m;
+  }
+
+  // The parts --row-bits 4 loads narrower: those whose predictions move least (measured on UD-IQ2_XXS).
+  [[nodiscard]] bool narrows(std::string_view label, uint32_t type) const noexcept {
+    return rowBits_ == 4 && type == kGgmlQ5K &&
+           (label.starts_with("output.weight") || label.ends_with(".in_q.rows") || label.ends_with(".in_v.rows"));
   }
 
   // The rows of an output keep-list's tokens, as output.weight stores them.
@@ -1150,16 +1200,21 @@ private:
     if (!keepsRows(t.type)) throw WeightStoreError("--output-keep-list takes a Q4_K or Q5_K output.weight");
     TextMatrix m{{}, static_cast<uint32_t>(headRows_.size()), WIDE_WIDTH};
     m.trunkFormat = t.type == kGgmlQ4K ? "q4k" : "q5k";
+    const uint64_t stored = m.trunkRowBytes();
+    const bool narrow = narrows("output.weight", t.type);
+    if (narrow) m.trunkFormat = "q4k";
     const uint64_t rowBytes = m.trunkRowBytes();
     countFixed(rowBytes * m.outputs);
     if (!storage_) return m;
     m.values = storage_->loadBuffer(
         "output.weight.kept", rowBytes * m.outputs,
-        [&file, t, rowBytes, keep = std::vector<uint32_t>(headRows_.begin(), headRows_.end())](
-            std::span<uint8_t> dst, const MetalBuffer &) {
+        [&file, t, stored, narrow, outputs = m.outputs,
+         keep = std::vector<uint32_t>(headRows_.begin(), headRows_.end())](std::span<uint8_t> dst, const MetalBuffer &) {
           const WeightSource &src = file.source(t.file);
-          readKeptRows(keep, rowBytes, dst,
+          std::vector<uint8_t> wide(narrow ? outputs * stored : 0u);
+          readKeptRows(keep, stored, narrow ? std::span<uint8_t>(wide) : dst,
                        [&](uint64_t at, std::span<uint8_t> to) { src.readData(t.offset + at, to); });
+          if (narrow) NemoChonk::narrowQ5Blocks(wide, dst);
           src.checkUnchanged();
         });
     return m;
@@ -2160,7 +2215,7 @@ struct NemoChonk::Impl final {
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
        std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep,
-       std::vector<uint32_t> drafts, bool useAneDelta)
+       std::vector<uint32_t> drafts, bool useAneDelta, uint32_t rowBits)
       : keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
@@ -2251,7 +2306,7 @@ struct NemoChonk::Impl final {
         std::vector<std::vector<LatentExpertSource>> streamSources;
         streamSources.reserve(expertLayers);
         weights =
-            GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources, keptTokens)
+            GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources, keptTokens, rowBits)
                 .load(&hasPredictor, hasExternalDraft);
         uint32_t targetMoELayers = 0;
         for (const auto &l : weights.layers)
@@ -2280,7 +2335,7 @@ struct NemoChonk::Impl final {
         expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
         elasticPools.push_back(expertPool.get());
       } else {
-        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, nullptr, keptTokens)
+        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, nullptr, keptTokens, rowBits)
                       .load(&hasPredictor, hasExternalDraft);
       }
     }
@@ -4118,12 +4173,24 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
                      std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
                      const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList,
-                     bool aneDelta)
+                     bool aneDelta, uint32_t rowBits)
     : impl_(std::make_unique<Impl>(
           backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk, expertStreaming,
           std::move(draftDirectory), prefillChunks,
           outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
-          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta)) {}
+          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta, rowBits)) {}
+
+void NemoChonk::dequantBlock(uint32_t type, const uint8_t *block, float *out) { dequantGgmlBlock(type, block, out); }
+
+void NemoChonk::narrowQ5Blocks(std::span<const uint8_t> from, std::span<uint8_t> to) {
+  if (from.size() % 176u || to.size() < from.size() / 176u * 144u)
+    throw std::invalid_argument("invalid Q5_K blocks to narrow");
+  float x[256];
+  for (uint64_t b = 0; b < from.size() / 176u; ++b) {
+    dequantGgmlBlock(kGgmlQ5K, from.data() + b * 176u, x);
+    encodeQ4K(x, to.data() + b * 144u);
+  }
+}
 
 NemoChonk::~NemoChonk() = default;
 std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {

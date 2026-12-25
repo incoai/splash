@@ -107,6 +107,8 @@ struct NativeArguments final {
   std::filesystem::path mtpKeepList;
   // --ane-delta on|off (RuntimeResourcesConfig::aneDelta).
   bool aneDelta = false;
+  // --row-bits 4 (RuntimeResourcesConfig::rowBits).
+  uint32_t rowBits = 0;
   // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
   bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).

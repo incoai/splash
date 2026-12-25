@@ -896,6 +896,21 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--ane-delta", text=_spelled("on")),
     ),
     ServeOption(
+        "--row-bits",
+        "requests",
+        dict(
+            type=int,
+            choices=(4,),
+            default=None,
+            metavar="BITS",
+            help="NemoChonk Nano: the bits a weight the Q5_K rows of the output "
+            "head and of the delta layers' Q and V inputs are loaded with, their "
+            "scales fitted anew: a decode pass reads less and the predictions "
+            "move a little; 4 (default: as the file stores them)",
+        ),
+        engine=EngineArgument("--row-bits"),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(

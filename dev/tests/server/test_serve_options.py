@@ -159,6 +159,7 @@ OPTIONS = {
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
     ),
     "--ane-delta": ([(["--ane-delta"], True)], []),
+    "--row-bits": values("--row-bits", {"4": 4}, ("", "3", "5", "8", "four")),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],

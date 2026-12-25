@@ -230,6 +230,9 @@ struct RuntimeResourcesConfig {
   // --ane-delta: the resident target's delta input projections of a prompt on
   // the Neural Engine (ops/AneDelta.hpp).
   bool aneDelta = false;
+  // --row-bits: the bits the resident target's Q5_K rows of the output head and
+  // of the delta Q and V inputs are loaded with; 0 as stored.
+  uint32_t rowBits = 0;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block
