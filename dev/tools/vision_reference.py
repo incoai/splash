@@ -746,8 +746,11 @@ def encode_hy4(weights: dict, pixels: np.ndarray) -> np.ndarray:
                 values, weights[p + name + ".weight"], weights[p + name + ".bias"]
             )
 
-        normalized = inkling_layer_norm(
-            hidden, weights[p + "ln1.weight"], weights[p + "ln1.bias"]
+        normalized = layer_norm(
+            hidden,
+            weights[p + "ln1.weight"],
+            weights[p + "ln1.bias"],
+            INKLING_NORM_EPS,
         )
         heads = (tokens, layout.heads, head_dim)
         queries = project(normalized, "attn_q").reshape(heads)
@@ -763,8 +766,11 @@ def encode_hy4(weights: dict, pixels: np.ndarray) -> np.ndarray:
             probabilities /= probabilities.sum(axis=-1, keepdims=True)
             context[:, head] = probabilities @ values[:, head]
         hidden = hidden + project(context.reshape(tokens, -1), "attn_out")
-        normalized = inkling_layer_norm(
-            hidden, weights[p + "ln2.weight"], weights[p + "ln2.bias"]
+        normalized = layer_norm(
+            hidden,
+            weights[p + "ln2.weight"],
+            weights[p + "ln2.bias"],
+            INKLING_NORM_EPS,
         )
         hidden = hidden + project(gelu_tanh(project(normalized, "ffn_up")), "ffn_down")
     normalized = (
