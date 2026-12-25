@@ -155,6 +155,12 @@ struct GgufPrefillParams {
   uint32_t plane_input_size;  // inputs a row of the planes holds: K, or more for a view of leading inputs
 };
 static_assert(sizeof(GgufPrefillParams) == 48, "GGUF prefill parameters are 48 bytes on both sides");
+// The same over `splits` partitions of K (gguf_prefill_split_<format>).
+struct GgufPrefillSplitParams {
+  GgufPrefillParams plan;
+  uint32_t splits;
+};
+static_assert(sizeof(GgufPrefillSplitParams) == 52, "GGUF split prefill parameters are 52 bytes on both sides");
 struct GgufPrefillFusedParams {
   uint32_t input_size;
   uint32_t rows;

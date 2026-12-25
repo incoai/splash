@@ -260,7 +260,10 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("a gate/up pair past the decode tiles' rows runs only on the int8 prefill tile");
   if (c.tile == LinearTile::GgufPrefill || c.tile == LinearTile::GgufPrefillInt8 ||
       c.tile == LinearTile::GgufMatrixInt8) {
-    if (!c.validSplits() || c.splits > (c.tile == LinearTile::GgufPrefillInt8 ? GGUF_PREFILL_INT8_PARTS : 1) ||
+    // The bf16 prefill tile splits K only of a plain projection, in whole pairs of steps as the staged tile.
+    const bool splits = c.tile == LinearTile::GgufPrefill && workload_.epilogue == LinearEpilogue::None;
+    if (!c.validSplits() || (splits && !stagedTakesSplits(k, c.splits)) ||
+        (!splits && c.splits > (c.tile == LinearTile::GgufPrefillInt8 ? GGUF_PREFILL_INT8_PARTS : 1)) ||
         (c.tile == LinearTile::GgufMatrixInt8 && workload_.rows > kMatrixGroupRows))
       throw std::invalid_argument("invalid block prefill configuration");
     return;
@@ -322,6 +325,12 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   if (config_.tile == LinearTile::GgufPrefillInt8 || config_.tile == LinearTile::GgufMatrixInt8)
     return {gguf_prefill_int8_table_bytes(k, storageRows()), gguf_int8_tiles_sums_bytes(k, storageRows()), 0, 0};
   // Split: [split][row][column] fp32 partials, one row group after another, and a counter per column tile of each.
+  if (config_.tile == LinearTile::GgufPrefill)
+    return config_.splits > 1
+               ? LinearScratchSize{0, 0, uint64_t{config_.splits} * storageRows() * n * sizeof(float),
+                                   uint64_t{storageRows() / GGUF_PREFILL_SHORT_ROWS} * (n / GGUF_TILE_COLUMNS) *
+                                       sizeof(uint32_t)}
+               : LinearScratchSize{};
   const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
   return config_.splits > 1
       ? LinearScratchSize{0, 0, uint64_t{config_.splits} * storageRows() * columns * sizeof(float),
@@ -524,8 +533,11 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   const auto shares = [&](const PrefillSegments &d) {
     return prefillSharesStage(calibration_, d.kernelFormat, w.rows, d.columns, k);
   };
+  // A view of leading inputs and fp32 rows run unsplit.
+  const uint32_t splits =
+      p.planeInputs() || plan.destination() != FloatOutput::BFloat16 ? 1 : plan.configuration().splits;
   // A graph that only prepares pipelines names every kernel that fewer rows could choose.
-  const bool several = calibration_.projection.prefillFused && dispatches.size() > 1 &&
+  const bool several = splits == 1 && calibration_.projection.prefillFused && dispatches.size() > 1 &&
                        w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
   const bool fused = several && std::none_of(dispatches.begin(), dispatches.end(), shares);
   if (fused || (several && graph.preparesAlternates())) {
@@ -549,6 +561,14 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const uint32_t wholeGroups = prefillWholeGroups(calibration_, w.rows, d.columns);
     const GgufPrefillParams params{d.params, wholeGroups, walk(d.kernelFormat, wholeGroups),
                                    p.planeInputs() ? p.planeInputs() : k};
+    if (splits > 1) {
+      const auto [partials, counters] = splitScratch(b, splits);
+      bindings.back() = partials;
+      bindings.push_back(counters);
+      graph.add(std::string("gguf_prefill_split_") + d.format, std::move(bindings), GgufPrefillSplitParams{params, splits},
+                {grid(d.columns, wholeGroups).x, splits, 1}, {GGUF_STAGED_THREADS, 1, 1});
+      continue;
+    }
     const char epilogue = epilogueSuffix(w.epilogue);
     const std::string own = kernelInstance(prefillKernel(d.format, epilogue), plan.destination());
     if (!shares(d)) {

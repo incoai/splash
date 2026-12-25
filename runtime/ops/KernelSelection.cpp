@@ -97,7 +97,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const bool matrix = calibration.matmulLanes == MatmulLanes::Quads;
   const bool keepMatrix = step == StepKind::Decode && unit.keepDecodeMatrix;
   if (matrix ? !keepMatrix && prefillTakes(calibration, w.rows, w.matrix, unit) : w.rows > kMaximumStagedRows)
-    return {.tile = LinearTile::GgufPrefill};
+    return {.tile = LinearTile::GgufPrefill,
+            .splits = w.epilogue == LinearEpilogue::None ? prefillSplits(calibration, w.matrix) : 1};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // The column tile's only gate/up form is one format in one pass, and it reads no split planes.
   if (w.rows <= GGUF_COLUMN_ROWS && !unit.segments.split && w.epilogue != LinearEpilogue::UpWithGate &&
@@ -303,6 +304,17 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
                               .oneGateUpPass = true});
   if (registers(calibration, named.segments, w.rows)) configurations.push_back(stagedProjection(calibration, w));
   return configurations;
+}
+
+uint32_t prefillSplits(const KernelCalibration &calibration, LinearMatrix matrix) noexcept {
+  const uint32_t inputs = calibration.projection.prefillSplitInputs, tiles = matrix.outputSize / GGUF_TILE_COLUMNS;
+  if (inputs == kNever || !tiles) return 1;
+  uint32_t splits = 1;
+  while (2 * splits <= LinearConfig::kMaximumSplits && matrix.inputSize / (2 * splits) >= inputs &&
+         uint64_t{kPrefillSplitCoresPerThreadgroup} * tiles * 2 * splits <= calibration.cores &&
+         stagedTakesSplits(matrix.inputSize, 2 * splits))
+    splits *= 2;
+  return splits;
 }
 
 // Whole groups compute no padding rows; short ones give more threadgroups where whole ones would leave cores idle.

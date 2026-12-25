@@ -1009,7 +1009,12 @@ The rules:
    those fill the cores (`ops::prefillSharesStage`, `SharedStageLaw`).
 
    On Apple9 a plan of more than 192 rows (`ops::kMaximumStagedRows`) runs the
-   prefill tile, unsplit. Apple9 runs a chunk of up to 192 rows as
+   prefill tile, unsplit but for a plain projection of few columns and a long K,
+   whose row groups run over partitions of K (`gguf_prefill_split_<format>`,
+   `ops::prefillSplits`), as many whatever the plan's rows, so that a row keeps
+   its bits in every chunk of the prefill tile's: on an 80-core M3 Ultra a
+   hyper-connection's down projection in four took 11-15% off a chunk of 256
+   tokens of Flash-Next and Qwen4-35B-A3B. Apple9 runs a chunk of up to 192 rows as
    a decode step of its rows does, on the staged tile's row groups, split along
    K where their grid leaves cores short: a split row's outputs differ from the
    prefill tile's as a decode step's do (the order of accumulation), and the

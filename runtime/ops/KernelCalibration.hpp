@@ -80,6 +80,8 @@ struct ProjectionCalibration final {
   SharedStageLaw prefillSharedStage;
   // One bf16 prefill dispatch may hold several weight formats.
   bool prefillFused;
+  // A plain projection of few columns splits K on the bf16 prefill tile into parts of at least this many inputs.
+  uint32_t prefillSplitInputs = kNever;
   // Where codes lie in the planes, the int8 prefill tile walks 32 row tiles down a column, not 8, two a threadgroup.
   bool int8PairsRowTiles = false;
   // Whether the int8 prefill tile of looked-up codes loads the next product's rows beside a product. On Apple11 shader
@@ -227,6 +229,10 @@ inline constexpr uint32_t kInt8StackWaves = 12, kInt8WholeStackWeights = 4 << 20
 // Where the simdgroups of a team split its K, counted in simdgroups a core.
 inline constexpr SplitTier kInt8TeamTiers[] = {{26, 512, GGUF_PREFILL_INT8_PARTS}, {44, 8192, 2}};
 
+// K splits while a row group's threadgroups stay within a core in this many. On an 80-core M3 Ultra a [320 x 10240] Q8_0
+// projection took 0.51 ms at 256 rows as at 1024, in four partitions 0.13-0.34. Smaller GPUs are unmeasured.
+inline constexpr uint32_t kPrefillSplitCoresPerThreadgroup = 4;
+
 // Not fused: under shader validation a dispatch of several formats gives wrong sums on Apple9.
 inline constexpr ProjectionCalibration kApple9Projection{
     .operationsPerSecond = 400'000'000'000,
@@ -235,6 +241,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .matrixSplits = kMatrixLaw,
     .prefillSharedStage = {.ownGroups = kNever, .cachedRowBytes = kNever, .fromThreadgroups = 0},
     .prefillFused = false,
+    .prefillSplitInputs = 2048,
 };
 inline constexpr SharedStageLaw kApple10SharedStage{
     .ownGroups = 4, .cachedRowBytes = kNever, .fromThreadgroups = 4};

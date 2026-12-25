@@ -55,6 +55,9 @@ struct UnitFormats final {
                                                              Int8Activations int8Activations, StepKind step,
                                                              LinearWorkload workload, const UnitFormats &unit);
 
+// The K partitions of a plain projection on the bf16 prefill tile: by the matrix and the device alone, never the rows, so
+// that a row keeps its bits in every chunk.
+[[nodiscard]] uint32_t prefillSplits(const KernelCalibration &calibration, LinearMatrix matrix) noexcept;
 // A bf16 prefill dispatch's, past which its rows run in short groups. Every split of the rows writes the same bits.
 [[nodiscard]] uint32_t prefillWholeGroups(const KernelCalibration &calibration, uint32_t rows,
                                           uint32_t columns) noexcept;
