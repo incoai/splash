@@ -572,6 +572,12 @@ matched past the state it resumed from (the tokens of that KV, read again), or
 resuming from less (the tokens the read would have restored). The server's
 `Started` line gives the same reason.
 
+When resending tools, keep the same order for fields in their schemas. A Qwen4
+template can render `properties` in the order the client sends them. Swapping
+two properties then changes the prompt tokens at that point, even if the
+`Done` line shows the same tools signature. That signature ignores object key
+order. Check `prefix_tokens` to see how much of the prompt actually matched.
+
 Every API keeps a response's state where its generation ended: at the last
 32-token page boundary, counted from the start of the prompt, that the prompt
 and its generated tokens reach, beside the state before its generation prompt.
