@@ -121,7 +121,7 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--max-context 100K` | Set the context limit. |
 | `--max-concurrent-requests 16` | Answer up to 16 requests at once. Default: 4, at most 64. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format` | INT8 (default), BF16, or [4-bit](docs/server.md#kv-cache-precision). |
+| `--kv-format` | INT8 (default), BF16, [4-bit](docs/server.md#kv-cache-precision), or a [rotated format](docs/server.md#kv-cache-precision): `rot8` at INT8's size, `rot-k8v4` and `rot4` in 77% or 54% of INT8's memory, at more loss. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |

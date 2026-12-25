@@ -1380,6 +1380,9 @@ std::vector<FamilyFacts> familyFacts() {
 
 std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
   if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  if (kv::rotated(format))
+    return "--kv-format " + std::string(kv::formatName(format)) + " has no attention kernels for " +
+           std::string(model.family()) + ", which takes " + kv::formatChoices(model.kvFormats());
   std::string trained;
   forEachFamily([&](const auto &family) {
     if (family.kvFormats & ~kv::kElementFormats & kv::formatBit(format))

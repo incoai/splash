@@ -662,13 +662,22 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16", "nvfp4", "q4_gs32_zpf16"),
+            choices=(
+                "int8",
+                "bf16",
+                "nvfp4",
+                "q4_gs32_zpf16",
+                "rot8",
+                "rot-k8v4",
+                "rot4",
+            ),
             default="int8",
             help="target KV cache storage (default: int8); bf16 uses about "
             "twice the memory; nvfp4, for Qwen4-35B-A3B alone, and "
             "q4_gs32_zpf16, for Muse Glimmer alone, store the 4-bit KV the "
             "model was trained with, Muse Glimmer's sliding windows staying "
-            "bf16",
+            "bf16; rot8, rot-k8v4 and rot4 rotate each head and store keys "
+            "and values in 8 bits, keys in 8 and values in 4, or both in 4",
         ),
         engine=EngineArgument("--kv-format"),
     ),

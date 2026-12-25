@@ -14,4 +14,11 @@ PAGED_ATTENTION_PATH_COMMIT(attention_q4_commit_kv2_d128, 2, 128, SplashKvQ4, fa
 PAGED_ATTENTION_PATH_COMMIT(attention_q8_commit_kv2_vt, 2, 256, int8_t, true)
 PAGED_ATTENTION_PATH_COMMIT(attention_bf16_commit_kv2_vt, 2, 256, bfloat, true)
 PAGED_ATTENTION_PATH_COMMIT(attention_nvfp4_commit_kv2_vt, 2, 256, SplashKvNvfp4, true)
+#define PAGED_ATTENTION_ROTATED_COMMIT(Format, CacheElement, Suffix, KVHeads, HeadDim, ValuesTokenMajor)         \
+  PAGED_ATTENTION_PATH_COMMIT(attention_##Format##_commit##Suffix, KVHeads, HeadDim, CacheElement, ValuesTokenMajor)
+SPLASH_KV_ROTATED_FORMATS(PAGED_ATTENTION_ROTATED_COMMIT, , 4, 256, false)
+SPLASH_KV_ROTATED_FORMATS(PAGED_ATTENTION_ROTATED_COMMIT, _kv2_g8, 2, 256, false)
+SPLASH_KV_ROTATED_FORMATS(PAGED_ATTENTION_ROTATED_COMMIT, _kv4_d128, 4, 128, false)
+SPLASH_KV_ROTATED_FORMATS(PAGED_ATTENTION_ROTATED_COMMIT, _kv2_vt, 2, 256, true)
+#undef PAGED_ATTENTION_ROTATED_COMMIT
 #undef PAGED_ATTENTION_PATH_COMMIT

@@ -5,8 +5,10 @@
 #include "metal/kernels/common/attention_sequence.h"
 #include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/kv_packed.h"
 #include "metal/kernels/common/kv_paging.h"
 #include "metal/kernels/common/kv_q4.h"
+#include "metal/kernels/common/kv_rotation.h"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 
@@ -281,6 +283,14 @@ inline float splash_attention_query_codes(device const bfloat *queries, device i
   return as_type<float>(int8_activation_bits(block.scale, finite != 0));
 }
 
+// The bf16 elements of a tile's stage: Q4's bf16 K or V, or the INT8 levels of a rotated format's 4-bit K and V.
+template <typename CacheElement, uint D> constexpr uint splash_kv_stage_elements() {
+  constexpr uint Page = SplashKvPageTokens * D;
+  constexpr uint Planes =
+      uint(splash_kv_grouped<CacheElement, false>()) + uint(splash_kv_grouped<CacheElement, true>());
+  return is_same<CacheElement, SplashKvQ4>::value ? Page : Planes ? Planes * Page / 2 : 1;
+}
+
 // Each thread expands 16 consecutive dimensions of one token.
 template <uint D>
 inline void splash_q4_stage_keys(SplashKvPageTensors<SplashKvQ4> page, threadgroup bfloat *stage, uint thread_index) {
@@ -340,8 +350,14 @@ inline void splash_paged_attention_tile(
     SplashAttentionTree tree, uint thread_index, threadgroup bfloat *stage) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr bool Packed = is_same<CacheElement, SplashKvQ4>::value;
-  static_assert(Packed || splash_kv_element_per_dimension<CacheElement>());
-  using Operand = conditional_t<Packed, threadgroup bfloat *, device CacheElement *>;
+  using Planes = SplashKvPlanes<CacheElement>;
+  constexpr bool KeyLevels = splash_kv_grouped<CacheElement, false>();
+  constexpr bool ValueLevels = splash_kv_grouped<CacheElement, true>();
+  static_assert(Packed || Planes::Rotated || splash_kv_element_per_dimension<CacheElement>());
+  using KeyOperand = conditional_t<Packed, threadgroup bfloat *,
+                                   conditional_t<KeyLevels, threadgroup int8_t *, device typename Planes::Key *>>;
+  using ValueOperand = conditional_t<Packed, threadgroup bfloat *,
+                                     conditional_t<ValueLevels, threadgroup int8_t *, device typename Planes::Value *>>;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
@@ -389,6 +405,10 @@ inline void splash_paged_attention_tile(
     tensors = addressing.page(page_table[page_begin]);
     splash_q4_stage_keys<D>(tensors, stage, thread_index);
   }
+  threadgroup int8_t *key_levels = reinterpret_cast<threadgroup int8_t *>(stage);
+  threadgroup int8_t *value_levels = key_levels + (KeyLevels ? N * D : 0);
+  if constexpr (KeyLevels)
+    splash_kv_expand_keys<D>(addressing.page(page_table[page_begin]).keys, key_levels, thread_index);
   // Share staged keys and, for INT8 queries, the codes written to device memory.
   threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device
                                   : mem_flags::mem_threadgroup);
@@ -397,9 +417,9 @@ inline void splash_paged_attention_tile(
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
   auto pt = tensor(probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto p0 = pt.slice<N, M>(0, 0);
-  auto key_type = tensor(static_cast<Operand>(nullptr),
+  auto key_type = tensor(static_cast<KeyOperand>(nullptr),
                          dextents<int, 2>{D, N}, array<int, 2>{1, D});
-  auto value_type = tensor(static_cast<Operand>(nullptr),
+  auto value_type = tensor(static_cast<ValueOperand>(nullptr),
                            dextents<int, 2>{N, D}, array<int, 2>{1, N});
   auto q0 = qt.template slice<D, M>(0, 0);
   auto k0 = key_type.template slice<D, N>(0, 0);
@@ -428,15 +448,16 @@ inline void splash_paged_attention_tile(
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
   for (uint page = page_begin; page < page_end; ++page) {
     uint token_start = page * N;
-    Operand keys, values;
+    KeyOperand keys;
+    ValueOperand values;
     device const float *key_scales = nullptr, *value_scales = nullptr;
     if constexpr (Packed) {
       keys = stage;
       values = stage;
     } else {
       tensors = addressing.page(page_table[page]);
-      keys = tensors.keys;
-      values = tensors.values;
+      keys = splash_kv_operand<KeyLevels>(tensors.keys, key_levels);
+      values = splash_kv_operand<ValueLevels>(tensors.values, value_levels);
       key_scales = tensors.key_scales;
       value_scales = tensors.value_scales;
     }
@@ -470,6 +491,8 @@ inline void splash_paged_attention_tile(
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
     if constexpr (Packed)
       pending.store(stage);
+    if constexpr (ValueLevels)
+      splash_kv_expand_values<D>(tensors.values, value_levels, thread_index);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Packed) {
       // The softmax no longer needs the scores: stage the next K there. The current V stays in vt until the PV barrier.
@@ -492,6 +515,9 @@ inline void splash_paged_attention_tile(
     }
     auto vs = vt.template slice<N, D>(0, 0);
     pv.run(p0, vs, running);
+    if constexpr (KeyLevels)
+      if (page + 1 < page_end)
+        splash_kv_expand_keys<D>(addressing.page(page_table[page + 1]).keys, key_levels, thread_index);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
@@ -512,8 +538,8 @@ inline float splash_row_sink(uint fused_row, device const float *group_sinks) {
 }
 
 // In split order, one thread for each output dimension. Partials are [slot][fused row][dimension] and statistics
-// [slot][fused row]{max, sum}; a sink is one more key without a value.
-template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, class... GroupSinks>
+// [slot][fused row]{max, sum}; a sink is one more key without a value. Rotated turns the row back before it is rounded.
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, bool Rotated = false, class... GroupSinks>
 inline bfloat splash_attention_combine_splits(
     device const float *partials, device const float *statistics, uint active_rows, uint written,
     ulong head_slot, uint fused_row, uint thread_index,
@@ -525,12 +551,20 @@ inline bfloat splash_attention_combine_splits(
   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
   if (fused_row / QueryHeadsPerKVHead >= active_rows)
     return bfloat(0.0f);
+  const auto output = [&](float value) __attribute__((always_inline)) {
+    if constexpr (Rotated) {
+      static_assert(2 * SplashAttentionMaximumSplits >= D, "the weights hold a head's floats");
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      value = splash_kv_unrotate<D>(value, reinterpret_cast<threadgroup float *>(weights), thread_index);
+    }
+    return bfloat(value);
+  };
   device const float2 *split_statistics = reinterpret_cast<device const float2 *>(statistics);
   // A lone split without sinks has weight exp(0), exactly one.
   if (written == 1 && !Sinks) {
     const ulong row = head_slot * M + fused_row;
     const float denominator = split_statistics[row].y;
-    return bfloat(denominator > 0.0f ? partials[row * D + thread_index] / denominator : 0.0f);
+    return output(denominator > 0.0f ? partials[row * D + thread_index] / denominator : 0.0f);
   }
   const uint lane = thread_index % 32, sg = thread_index / 32;
   const float2 statistic =
@@ -554,7 +588,7 @@ inline bfloat splash_attention_combine_splits(
   }
   if constexpr (Sinks)
     denominator += fast::exp(sink - row_maximum);
-  return bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
+  return output(denominator > 0.0f ? numerator / denominator : 0.0f);
 }
 
 template <uint QueryHeadsPerKVHead>
@@ -564,7 +598,7 @@ inline device const float *splash_group_sinks(uint kv_head, device const float *
 
 // Recomputes the split's partition, so Window and anchor must be the same. A row past the tile's active rows is zero.
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
-          uint Window, class... GroupSinks>
+          uint Window, bool Rotated = false, class... GroupSinks>
 inline bfloat splash_attention_reduce_row(
     device const float *partials, device const float *statistics, SplashAttentionTile whole, uint slot_stride,
     bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float2 *weights,
@@ -581,7 +615,7 @@ inline bfloat splash_attention_reduce_row(
     pages -= splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, tile.first_position));
   const uint per_split = splash_attention_pages_per_split(pages, tile.splits);
   const uint written = (pages + per_split - 1) / per_split;
-  return splash_attention_combine_splits<QueryHeadsPerKVHead, PartRows, HeadDim>(
+  return splash_attention_combine_splits<QueryHeadsPerKVHead, PartRows, HeadDim, Rotated>(
       partials, statistics, tile.active_rows, written, tile.first_slot, fused_row % PartM, thread_index, weights,
       group_values, group_sinks...);
 }

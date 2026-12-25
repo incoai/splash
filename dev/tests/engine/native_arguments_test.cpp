@@ -32,17 +32,18 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX Qwen3.8-27B.
+// the assembly's record and configurations of an MLX model, Qwen3.8-27B or
+// another of the fixtures (`family`, `model`, its MLX `config`).
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(const char *family = "qwen3.8-27b", const char *model = "mlx-community/Qwen3.8-27B-4bit",
+                          const char *config = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
-    test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
-                    R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    test::writeFile(path() / "model.json", std::string(R"({"version":1,"model":")") + model +
+                                               R"(","target_format":"mlx-affine","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / family;
+    std::filesystem::copy_file(configs / config, path() / "config.json");
     std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
@@ -132,6 +133,9 @@ void testServerCommandLines(const char *path) {
       {"bf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::BFloat16; }},
       {"nvfp4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Nvfp4; }},
       {"q4_gs32_zpf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Q4; }},
+      {"rot8", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Rotated8; }},
+      {"rot_k8v4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::RotatedK8V4; }},
+      {"rot4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Rotated4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.resources.cacheDisk = {.bytes = 5 * kGiB};
@@ -340,13 +344,31 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+          "--kv-format requires int8, bf16, nvfp4, q4_gs32_zpf16, rot8, rot-k8v4 or rot4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, q4_gs32_zpf16, rot8, rot-k8v4 or rot4");
+  require(parse(model, {"auto", "auto", "--kv-format", "rot4"}).resources.kvFormat == kv::Format::Rotated4,
+          "Qwen3.8-27B's attention did not take a rotated KV format");
+  const ModelDirectory selecting("qwen3.8-flash-next", "mlx-community/Qwen3.8-Flash-Next-4bit", "mlx-config.json");
+  require(parse(selecting, {"auto", "auto", "--kv-format", "rot8"}).resources.kvFormat == kv::Format::Rotated8,
+          "Qwen3.8-Flash-Next's attention did not take a rotated KV format");
+  const ModelDirectory relative("inkling-2-mini", "ddalcu/Inkling-2-Mini-MLX-8bit");
+  require(parse(relative, {"auto", "auto", "--kv-format", "rot-k8v4"}).resources.kvFormat == kv::Format::RotatedK8V4,
+          "Inkling-2-Mini's attention did not take a rotated KV format");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--cached-states", "fp32"}, "--cached-states requires int8 or exact");
+  const ModelDirectory muse("muse-glimmer-1.5-30b", "mlx-community/Muse-Glimmer-1.5-30B-4bit");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    for (const ModelDirectory *family : {&model, &selecting, &relative})
+      require(!model::kvFormatRefusal(parse(*family, {"auto", "auto"}).resources.model, facts.format),
+              "a family refused a rotated KV format");
+    const auto refusal = model::kvFormatRefusal(parse(muse, {"auto", "auto"}).resources.model, facts.format);
+    require(refusal && refusal->find("no attention kernels for Muse-Glimmer-1.5-30B") != std::string::npos,
+            "Muse Glimmer's attention took a rotated KV format");
+  }
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");

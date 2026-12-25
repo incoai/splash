@@ -96,6 +96,13 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
+      if (kv::rotated(facts.format)) {
+        require(refusal == "--kv-format " + std::string(facts.name) + " has no attention kernels for " +
+                               std::string(family.family) + ", which takes " + kv::formatChoices(own.kvFormats),
+                std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " +
+                    refusal.value_or("none"));
+        continue;
+      }
       const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B";
       require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format " + trained +
                              " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),

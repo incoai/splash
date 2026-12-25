@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/kernels/common/kv_nvfp4.h"
+#include "metal/kernels/common/kv_packed.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
 // A part of a tile attends only to the blocks its list names. A step gathers several blocks' keys into threadgroup
@@ -106,6 +107,28 @@ struct SplashSparseScratch<SplashKvNvfp4, QueryHeadsPerKVHead, RowsPerTile, Head
   atomic_uint rescale;
 };
 
+// Pages and places in them, as the keys and values of a rotated format can differ in width.
+template <uint KeyBits, uint ValueBits, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
+struct SplashSparseScratch<SplashKvRotated<KeyBits, ValueBits>, QueryHeadsPerKVHead, RowsPerTile, HeadDim> {
+  using CacheElement = SplashKvRotated<KeyBits, ValueBits>;
+  static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
+  static constexpr constant uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Tokens;
+  uint entries[Blocks];
+  SplashKvPage pages[Blocks];
+  uint places[Blocks];
+  device const float *key_scale_rows[Blocks];
+  alignas(16) int8_t stage[Tokens * HeadDim];
+  alignas(16) float key_scales[Tokens];
+  alignas(16) float value_scales[Tokens];
+  alignas(16) float scores[M * Tokens];
+  alignas(16) bfloat probabilities[M * Tokens];
+  float row_max[M];
+  float row_sum[M];
+  float previous_scale[M];
+  atomic_uint rescale;
+};
+
 // A 16-byte code pair (32 dimensions) a thread.
 template <uint KVHeads, uint HeadDim, uint Tokens>
 inline void splash_sparse_gather_nvfp4(
@@ -138,6 +161,37 @@ inline void splash_sparse_gather_nvfp4(
     target[1] = high0;
     target[2] = low1;
     target[3] = high1;
+  }
+}
+
+// 32 dimensions of a token a thread at a time, as INT8 levels.
+template <bool Values, uint Tokens, uint KVHeads, uint HeadDim, typename CacheElement, class Scratch>
+inline void splash_sparse_gather_rotated(threadgroup Scratch &scratch,
+                                         const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing,
+                                         uint thread_index) {
+  constexpr uint RowChunks = HeadDim / 32;
+  for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
+    const uint token = chunk / RowChunks, slot = token / SplashSparseBlockTokens;
+    threadgroup char4 *target = reinterpret_cast<threadgroup char4 *>(scratch.stage) + 8 * chunk;
+    if (scratch.entries[slot] == SplashSparseNoEntry) {
+#pragma unroll
+      for (uint i = 0; i < 8; ++i)
+        target[i] = char4(0);
+      continue;
+    }
+    const uint row = scratch.places[slot] * SplashSparseBlockTokens + token % SplashSparseBlockTokens;
+    const uint row_chunk = row * RowChunks + chunk % RowChunks;
+    const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot]);
+    device const uchar *slab = Values ? reinterpret_cast<device const uchar *>(tensors.values)
+                                      : reinterpret_cast<device const uchar *>(tensors.keys);
+    if constexpr (splash_kv_grouped<CacheElement, Values>()) {
+      splash_kv_expand_token_chunk<HeadDim>(slab, row_chunk, reinterpret_cast<device const uint4 *>(slab)[row_chunk],
+                                            target);
+    } else {
+      device const uint4 *codes = reinterpret_cast<device const uint4 *>(slab) + 2 * row_chunk;
+      reinterpret_cast<threadgroup uint4 *>(target)[0] = codes[0];
+      reinterpret_cast<threadgroup uint4 *>(target)[1] = codes[1];
+    }
   }
 }
 
@@ -278,6 +332,7 @@ inline void splash_sparse_attention_tile(
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr bool Nvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
   constexpr bool InBlocks = splash_kv_in_blocks<CacheElement, true>();
+  constexpr bool Rotated = SplashKvPlanes<CacheElement>::Rotated;
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
   // A slot holds the whole tile's fused rows.
   constexpr uint SlotM = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
@@ -334,7 +389,8 @@ inline void splash_sparse_attention_tile(
       const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
       scratch.entries[thread_index] = entry;
       if (entry == SplashSparseNoEntry) {
-        scratch.key_rows[thread_index] = nullptr;
+        if constexpr (!Rotated)
+          scratch.key_rows[thread_index] = nullptr;
         if constexpr (Quantized || Nvfp4)
           scratch.key_scale_rows[thread_index] = nullptr;
       } else {
@@ -353,7 +409,11 @@ inline void splash_sparse_attention_tile(
         }
         const SplashKvPageTensors<CacheElement> tensors = addressing.page(page);
         const uint block_token = place * SplashSparseBlockTokens;
-        if constexpr (Nvfp4) {
+        if constexpr (Rotated) {
+          scratch.pages[thread_index] = page;
+          scratch.places[thread_index] = place;
+          scratch.key_scale_rows[thread_index] = tensors.key_scales + block_token;
+        } else if constexpr (Nvfp4) {
           scratch.key_rows[thread_index] = tensors.keys + ulong(block_token) * Bytes::TokenData;
           scratch.key_scale_rows[thread_index] = tensors.key_scales + ulong(block_token) * Bytes::TokenScale;
         } else {
@@ -364,9 +424,14 @@ inline void splash_sparse_attention_tile(
       }
     }
   };
-  // Offsets in bytes from the step's keys and their scales.
-  const auto gather = [&](ulong data, ulong scales) __attribute__((always_inline)) {
-    if constexpr (Nvfp4)
+  const auto gather = [&](auto of_values) __attribute__((always_inline)) {
+    constexpr bool Values = decltype(of_values)::value;
+    // Offsets in bytes from the step's keys and their scales.
+    const ulong data = Values ? addressing.values_offset : 0;
+    const ulong scales = Values ? addressing.value_scales_offset - addressing.key_scales_offset : 0;
+    if constexpr (Rotated)
+      splash_sparse_gather_rotated<Values, N>(scratch, addressing, thread_index);
+    else if constexpr (Nvfp4)
       splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(scratch.stage, scratch.key_rows, scratch.key_scale_rows, data,
                                                       scales, thread_index);
     else if constexpr (InBlocks)
@@ -381,7 +446,7 @@ inline void splash_sparse_attention_tile(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint step = begin; step < end; step += Blocks) {
-    gather(0, 0);
+    gather(false_type());
     if constexpr (Quantized) {
       if (thread_index < N) {
         const uint slot_index = thread_index / SplashSparseBlockTokens;
@@ -408,7 +473,7 @@ inline void splash_sparse_attention_tile(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // The softmax reads only the scores and scales, so the values may already replace the keys.
-    gather(addressing.values_offset, addressing.value_scales_offset - addressing.key_scales_offset);
+    gather(true_type());
     threadgroup const float *k_scales = nullptr;
     threadgroup const float *v_scales = nullptr;
     if constexpr (Quantized) {

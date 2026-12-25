@@ -71,7 +71,7 @@ struct CompiledAttention final {
   uint32_t windowTokens;
   std::string_view suffix;
   std::string_view commitSuffix;
-  kv::Formats formats = kv::kElementFormats;
+  kv::Formats formats = kv::kElementFormats | kv::kRotatedFormats;
   // Gates follow all heads' queries, not each its own head's.
   bool gatesAfterQueries = false;
   double normEpsilon = SPLASH_RMS_EPSILON;
@@ -84,8 +84,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
-                      kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4), false, SPLASH_RMS_EPSILON,
-                      kv::formatBit(kv::Format::Int8)},
+                      kv::kElementFormats | kv::kRotatedFormats | kv::formatBit(kv::Format::Nvfp4), false,
+                      SPLASH_RMS_EPSILON, kv::formatBit(kv::Format::Int8)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
                       kv::kElementFormats | kv::formatBit(kv::Format::Q4), true, SPLASH_RMS_EPSILON_E5},
@@ -308,12 +308,16 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   // The parts are compiled for the quads layout alone.
   const std::optional<ChunkPartCosts> &costs = sparse ? calibration.chunkListPart : calibration.chunkPart;
-  const bool inParts = step == StepKind::Prefill && costs;
+  // Rotated formats run in tiles alone: a part has no room for a page's expanded codes, nor turns its rows back.
+  const bool parts = !kv::rotated(layout.format);
+  const bool inParts = parts && step == StepKind::Prefill && costs;
   if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
   const bool mayPair = inParts && variant.selectedBlocks && (kernel.pairFormats & kv::formatBit(layout.format));
-  const bool mayInt8 = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8;
+  // A rotated format's keys reach the scores as INT8 codes.
+  const bool mayInt8 = int8Activations == Int8Activations::On &&
+                       (layout.format == kv::Format::Int8 || kv::rotated(layout.format));
   const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
   const uint64_t slots = std::min(capacity.partialsBytes / slot.partialsBytes,
@@ -407,22 +411,24 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const uint32_t firstPlaces = tiles * SPLASH_ATTENTION_LANE_PARTS(headGroup);
   const bool crowded = 4 * firstPlaces > 3 * SPLASH_ATTENTION_LISTED_SPLITS &&
                        longestPages * firstPlaces * layout.kvHeads > 4 * lanePages;
-  plan.laneParts_ = stepSplits && calibration.chunkPart && kernel.laneParts() && !crowded &&
+  const bool mayLaneParts = parts && stepSplits && calibration.chunkPart && kernel.laneParts();
+  plan.laneParts_ = mayLaneParts && !crowded &&
                     lanePages >= uint64_t{calibration.lanePartPages} * calibration.cores;
   const std::string suffix = splitSuffix(kernel, variant);
   const bool int8Queries = mayInt8 && !sparse && splitReads >= calibration.int8QueriesFromPages;
   const std::string_view form = inParts ? "_chunk" : plan.laneParts_ ? "_lanes" : sparse ? "" : "_split";
   plan.splitPipeline_ = kernelName(
-      (int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "") + std::string(form), suffix);
+      kernelFormat(layout) + (int8Queries ? "q" : "") + (sparse ? "_sparse" : "") + std::string(form), suffix);
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
-  if (stepSplits && calibration.chunkPart && kernel.laneParts())
+  if (mayLaneParts)
     for (const std::string &queries : mayInt8 ? std::vector<std::string>{kernelFormat(layout), "q8q"}
                                               : std::vector<std::string>{kernelFormat(layout)})
       for (const char *other : {"_split", "_lanes"})
         if (std::string name = kernelName(queries + other, suffix); name != plan.splitPipeline_)
           plan.otherStepSplits_.push_back(std::move(name));
-  plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
+  plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (parts ? "" : "rotated_") +
+                                        (inParts ? "chunk_reduce" : "reduce"),
                                     suffix + (kernel.sinks ? "_sinks" : ""));
   if (mayPair) {
     plan.pairSplitPipeline_ =
@@ -848,6 +854,14 @@ void PagedAttention::addStageLayer(metal::CommandGraph &graph, SplashKvLayer poo
   const uint64_t tableBytes = (uint64_t{firstPage} + pages) * sizeof(SplashKvPage);
   requireBytes(poolTable, tableBytes, "KV stage pool table");
   requireBytes(stagedTable, tableBytes, "KV stage staged table");
+  if (layout.valueBytesPerLayerPage() != layout.dataBytesPerLayerPage()) {
+    const SplashKvPlanesStageParams params{poolLayer, stagedLayer, firstPage,
+                                           static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
+                                           static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
+                                           static_cast<uint32_t>(layout.scaleBytesPerLayerPage())};
+    graph.add("paged_kv_stage_layer_planes", {std::move(poolTable), std::move(stagedTable)}, params, {pages, 1, 1});
+    return;
+  }
   const SplashKvStageParams params{poolLayer, stagedLayer, firstPage,
                                    static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
                                    static_cast<uint32_t>(layout.scaleBytesPerLayerPage())};

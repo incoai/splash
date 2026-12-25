@@ -2,6 +2,7 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/kv_packed.h"
 #include "metal/kernels/common/lane_table.h"
 
 // Moves each accepted row's K/V from the slot of its row to that of its depth, in
@@ -11,6 +12,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
                                      SplashKvLayer kv, uint head, uint dimension) {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
   using Format = SplashKvFormat<CacheElement>;
+  using Planes = SplashKvPlanes<CacheElement>;
   constexpr uint Width = Bytes::TokenData / sizeof(typename Format::Stored);
   constexpr uint Scales = Bytes::TokenScale / sizeof(typename Format::Scale);
   constexpr bool InBlocks = splash_kv_in_blocks<CacheElement, ValuesTokenMajor>();
@@ -23,7 +25,25 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     const uint source_place = from % SplashKvPageTokens, target_place = to % SplashKvPageTokens;
     const SplashKvPageTensors<CacheElement> source = addressing.page(page_table[from / SplashKvPageTokens]);
     const SplashKvPageTensors<CacheElement> target = addressing.page(page_table[to / SplashKvPageTokens]);
-    if (dimension < Width) {
+    if constexpr (Planes::Rotated) {
+      constexpr uint KeyWidth = HeadDim * Planes::KeyBits / 8, ValueWidth = HeadDim * Planes::ValueBits / 8;
+      if (dimension < KeyWidth)
+        target.keys[splash_kv_key_index<KeyWidth>(target_place, dimension)] =
+            source.keys[splash_kv_key_index<KeyWidth>(source_place, dimension)];
+      if (dimension < ValueWidth)
+        target.values[splash_kv_value_index<ValueWidth, ValuesTokenMajor>(target_place, dimension)] =
+            source.values[splash_kv_value_index<ValueWidth, ValuesTokenMajor>(source_place, dimension)];
+      if (dimension < HeadDim / SplashKvCodeGroup) {
+        if constexpr (splash_kv_grouped<CacheElement, false>())
+          splash_kv_factors<HeadDim>(target.keys)[splash_kv_factor_index<HeadDim, true>(target_place, dimension)] =
+              splash_kv_factors<HeadDim>(source.keys)[splash_kv_factor_index<HeadDim, true>(source_place, dimension)];
+        if constexpr (splash_kv_grouped<CacheElement, true>())
+          splash_kv_factors<HeadDim>(
+              target.values)[splash_kv_factor_index<HeadDim, ValuesTokenMajor>(target_place, dimension)] =
+              splash_kv_factors<HeadDim>(
+                  source.values)[splash_kv_factor_index<HeadDim, ValuesTokenMajor>(source_place, dimension)];
+      }
+    } else if (dimension < Width) {
       target.keys[splash_kv_key_index<Width, InBlocks>(target_place, dimension)] =
           source.keys[splash_kv_key_index<Width, InBlocks>(source_place, dimension)];
       target.values[splash_kv_value_index<Width, ValuesTokenMajor, InBlocks>(target_place, dimension)] =
@@ -48,6 +68,6 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     splash_path_commit_phase<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
         splash_lane_buffer<const SplashKvPage>(page_tables, lane), paths[lane],                                  \
         params.committed_tokens[lane],                                                                           \
-        splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,       \
+        splash_kv_layer_of<Bytes>(params.extent_pages, group.x / Heads), group.x % Heads,                        \
         thread_index);                                                                                           \
   }

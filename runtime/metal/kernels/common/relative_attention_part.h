@@ -48,20 +48,33 @@ template <ushort M, ushort StepPages> struct RelativeAttentionForm {
 
 // Weights are [page][row][token], rows SplashRelativeSpan apart as the biases before them are; `raised` holds one bit
 // per row whose reference a step raises.
-template <ushort PageRows, typename Query> struct RelativeAttentionScratch {
-  static constexpr constant ushort Rows = SPLASH_RELATIVE_ATTENTION_PART_ROWS;
-  using QueryElement = Query;
-  static_assert(Rows <= 32, "the raised rows are a word's bits");
-  alignas(16) Query queries[Rows * SplashRelativeHeadDim];
-  alignas(16) bfloat states[Rows * SPLASH_RELATIVE_ATTENTION_STATES];
-  alignas(16) half weights[PageRows * SplashRelativeSpan];
-  float scales[Rows];
-  float references[Rows];
-  float totals[Rows];
-  float reduced[PageRows];
-  atomic_uint raised;
+#define RELATIVE_ATTENTION_SCRATCH_FIELDS(PageRows, Query)                      \
+  static constexpr constant ushort Rows = SPLASH_RELATIVE_ATTENTION_PART_ROWS;  \
+  using QueryElement = Query;                                                   \
+  static_assert(Rows <= 32, "the raised rows are a word's bits");               \
+  alignas(16) Query queries[Rows * SplashRelativeHeadDim];                      \
+  alignas(16) bfloat states[Rows * SPLASH_RELATIVE_ATTENTION_STATES];           \
+  alignas(16) half weights[PageRows * SplashRelativeSpan];                      \
+  float scales[Rows];                                                           \
+  float references[Rows];                                                       \
+  float totals[Rows];                                                           \
+  float reduced[PageRows];                                                      \
+  atomic_uint raised;                                                           \
   uint arrival;
+template <ushort PageRows, typename Query> struct RelativeAttentionScratch {
+  RELATIVE_ATTENTION_SCRATCH_FIELDS(PageRows, Query)
 };
+// With the INT8 levels of one step's 4-bit keys, then of its 4-bit values.
+template <ushort PageRows, typename Query, ushort Pages> struct RelativeAttentionLevelScratch {
+  RELATIVE_ATTENTION_SCRATCH_FIELDS(PageRows, Query)
+  static constexpr constant uint PageLevels = SplashKvPageTokens * SplashRelativeHeadDim;
+  alignas(16) int8_t levels[Pages * PageLevels];
+};
+#undef RELATIVE_ATTENTION_SCRATCH_FIELDS
+template <typename CacheElement, ushort PageRows, typename Query, ushort Pages>
+using RelativeAttentionScratchOf =
+    conditional_t<splash_kv_grouped<CacheElement, false>() || splash_kv_grouped<CacheElement, true>(),
+                  RelativeAttentionLevelScratch<PageRows, Query, Pages>, RelativeAttentionScratch<PageRows, Query>>;
 
 // Fused rows `first` to first + active - 1 of a sequence whose row 0 is at `origin`. With `tree` each row sits at
 // its own slot from origin on and attends only its path.
@@ -113,8 +126,15 @@ RELATIVE_INLINE inline void relative_attention_pages(
   static_assert(Scored * Bands == M && OwnRows * 8 == Scored, "the simdgroups share a step's rows out evenly");
   static_assert(Bands * Pages == SplashRelativeSimdgroups, "the simdgroups share a step's pages out evenly");
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
-  static_assert(splash_kv_element_per_dimension<CacheElement>(), "a part reads one element a dimension");
+  using Planes = SplashKvPlanes<CacheElement>;
+  constexpr bool KeyLevels = splash_kv_grouped<CacheElement, false>();
+  constexpr bool ValueLevels = splash_kv_grouped<CacheElement, true>();
+  using KeyOperand = conditional_t<KeyLevels, threadgroup int8_t *, device typename Planes::Key *>;
+  using ValueOperand = conditional_t<ValueLevels, threadgroup int8_t *, device typename Planes::Value *>;
+  static_assert(splash_kv_element_per_dimension<CacheElement>() || Planes::Rotated,
+                "a part reads one element a dimension");
   static_assert(Quantized || is_same_v<QueryElement, bfloat>, "INT8 queries take INT8 keys");
+  static_assert(!Planes::Rotated || is_same_v<QueryElement, bfloat>, "a rotated format's keys take bf16 queries");
   using Score = conditional_t<is_same_v<QueryElement, int8_t>, int, float>;
   using Few = vec<float, Run>;
   using FewHalf = vec<half, Run>;
@@ -150,7 +170,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
   matmul2d<pv_descriptor, execution_simdgroup> pv;
   auto query_rows = tensor(scratch.queries + band * Scored * D, extents<int, D, Scored>(), array<int, 2>{1, D});
   auto state_rows = tensor(scratch.states + band * Scored * S, extents<int, S, Scored>(), array<int, 2>{1, S});
-  const auto key_tokens = [](device CacheElement *keys) RELATIVE_INLINE {
+  const auto key_tokens = [](KeyOperand keys) RELATIVE_INLINE {
     return tensor(keys, extents<int, D, N>(), array<int, 2>{1, D});
   };
   const auto table_rows = [](device bfloat *from) RELATIVE_INLINE {
@@ -159,7 +179,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
   const auto page_weights = [](threadgroup half *weights) RELATIVE_INLINE {
     return tensor(weights, extents<int, N, M>(), array<int, 2>{1, Span});
   };
-  const auto value_columns = [](device CacheElement *values) RELATIVE_INLINE {
+  const auto value_columns = [](ValueOperand values) RELATIVE_INLINE {
     return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
   };
   auto running = pv.template get_destination_cooperative_tensor<decltype(page_weights(nullptr)),
@@ -196,6 +216,23 @@ RELATIVE_INLINE inline void relative_attention_pages(
   threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
   const SplashKvAddressing<SplashRelativeKvHeads, D, CacheElement> addressing(kv, kv_head);
+  const auto levels_of = [&](ushort p) RELATIVE_INLINE -> threadgroup int8_t * {
+    if constexpr (KeyLevels || ValueLevels) return scratch.levels + p * Scratch::PageLevels;
+    else return nullptr;
+  };
+  // Expands the 4-bit keys or Values of a step's pages, of which those past the run's end repeat its last.
+  const auto expand = [&](uint first, auto of_values) RELATIVE_INLINE {
+#pragma unroll
+    for (ushort p = 0; p < Pages; ++p) {
+      const SplashKvPageTensors<CacheElement> page = addressing.page(page_table[min(first + p, page_end - 1)]);
+      if constexpr (ValueLevels)
+        if constexpr (decltype(of_values)::value)
+          splash_kv_expand_values<D>(page.values, levels_of(p), sg * 32 + lane);
+      if constexpr (KeyLevels)
+        if constexpr (!decltype(of_values)::value)
+          splash_kv_expand_keys<D>(page.keys, levels_of(p), sg * 32 + lane);
+    }
+  };
   // Returns false, adding nothing, if a weight passed the limit; the step then runs again with `raise`.
   // A plain step takes whole pages seen by every row; one without biases lies past every row's extent.
   const auto step = [&](uint first, bool raise, auto general, auto biased) RELATIVE_INLINE {
@@ -205,6 +242,10 @@ RELATIVE_INLINE inline void relative_attention_pages(
     const bool held = !General || page < page_end;
     const uint token_start = held ? page * N : SplashRelativeUnseen;
     const SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[held ? page : page_end - 1]);
+    if constexpr (KeyLevels) {
+      expand(first, false_type());
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     // The distance of the page's first column of biases; in a tree, at least that of the longest path.
     const int top = max(int(least) - int(token_start), 0) + SplashRelativeSlack;
     threadgroup half *own = scratch.weights + (slot * M + band * Scored) * Span;
@@ -224,11 +265,13 @@ RELATIVE_INLINE inline void relative_attention_pages(
 #pragma unroll
       for (ushort e = 0; e < Lanes::elements(OwnRows, SpanRuns); ++e) kept[e] = half(mixed[e]);
     }
-    auto keys = key_tokens(tensors.keys);
+    auto keys = key_tokens(splash_kv_operand<KeyLevels>(tensors.keys, levels_of(slot)));
     qk.run(query_rows, keys, scores);
     // Not redundant: without it macOS 26.5's driver miscomputes a step whose products read threadgroup memory and
     // whose lanes then write other threadgroup memory. A General part's first step follows the staging's barrier.
-    if (!General || !opening) threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Values take their keys' place once every simdgroup has read those.
+    if (!General || !opening || KeyLevels) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (ValueLevels) expand(first, true_type());
     // Run j of the lane's scores of its row r, biased, in powers of two.
     Few score[OwnRows * Runs];
     if constexpr (Biased) {
@@ -372,7 +415,9 @@ RELATIVE_INLINE inline void relative_attention_pages(
     for (ushort p = 0; p < Pages; ++p) {
       if (General && first + p >= page_end) break;
       auto weights = page_weights(scratch.weights + p * M * Span);
-      auto values = value_columns(addressing.page(page_table[first + p]).values + sg * 32 * N);
+      const ValueOperand plane =
+          splash_kv_operand<ValueLevels>(addressing.page(page_table[first + p]).values, levels_of(p));
+      auto values = value_columns(plane + sg * 32 * N);
       pv.run(weights, values, running);
     }
     // A barrier must follow the products before the lanes go on, into the finish too.
@@ -410,8 +455,8 @@ struct RelativeAttentionOutput {
 };
 
 // The last split to arrive combines all of them with the sink, one more key with no value. A row whose sums are not
-// finite writes zeros. A part that pauses only saves its state.
-template <ushort M, ushort Pages, class Lanes, class Running, class Scratch>
+// finite writes zeros. A part that pauses only saves its state. Rotated turns the rows back before they are rounded.
+template <ushort M, ushort Pages, class Lanes, bool Rotated, class Running, class Scratch>
 RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, thread const float *sums,
                                                       thread const float *references, RelativeAttentionPart part,
                                                       uint kv_head, RelativeAttentionSplits splits,
@@ -517,6 +562,44 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
         numerators[r * Runs + j] +=
             weight * (of == splits.split ? held(r, j) : live ? Few(*kept(of, r, j)) : Few(0.0f));
     }
+  if constexpr (Rotated) {
+    // A simdgroup a row, Batch rows at a time through the queries' memory; the numerators then hold the quotients.
+    constexpr ushort Batch = sizeof(scratch.queries) / (D * sizeof(float));
+    static_assert(Batch % 8 == 0, "a batch holds whole rows of every lane");
+    threadgroup float *rows = reinterpret_cast<threadgroup float *>(scratch.queries);
+#pragma unroll
+    for (ushort from = 0; from < M; from += Batch) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (ushort r = 0; r < HeldRows; ++r) {
+        const ushort row = y + 8 * r;
+        if (row < from || row >= from + Batch) continue;
+        const float denominator = denominators[row];
+#pragma unroll
+        for (ushort j = 0; j < Runs; ++j)
+          *reinterpret_cast<threadgroup Few *>(rows + (row - from) * D + sg * 32 + x + Stride * j) =
+              denominator > 0.0f ? numerators[r * Runs + j] / denominator : Few(0.0f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (ushort row = sg; row < Batch; row += SplashRelativeSimdgroups) {
+        threadgroup float4 *own = reinterpret_cast<threadgroup float4 *>(rows + row * D) + lane;
+        const float4 read = *own;
+        float turned[4] = {read.x, read.y, read.z, read.w};
+        splash_kv_simd_unrotate<D, true>(turned, lane);
+        *own = float4(turned[0], turned[1], turned[2], turned[3]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (ushort r = 0; r < HeldRows; ++r) {
+        const ushort row = y + 8 * r;
+        if (row < from || row >= from + Batch) continue;
+#pragma unroll
+        for (ushort j = 0; j < Runs; ++j)
+          numerators[r * Runs + j] =
+              *reinterpret_cast<threadgroup const Few *>(rows + (row - from) * D + sg * 32 + x + Stride * j);
+      }
+    }
+  }
 #pragma unroll
   for (ushort r = 0; r < HeldRows; ++r) {
     const uint row = y + 8u * r;
@@ -530,7 +613,9 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
       const uint column = head * D + sg * 32 + x + Stride * j;
       const vec<bfloat, Run> gates = *reinterpret_cast<device const vec<bfloat, Run> *>(
           output.projection + packed * Row::Stride + Row::GateOffset + column);
-      const Few quotient = denominator > 0.0f ? numerators[r * Runs + j] / denominator : Few(0.0f);
+      Few quotient;
+      if constexpr (Rotated) quotient = numerators[r * Runs + j];
+      else quotient = denominator > 0.0f ? numerators[r * Runs + j] / denominator : Few(0.0f);
       vec<bfloat, Run> value;
 #pragma unroll
       for (ushort i = 0; i < Run; ++i)
@@ -572,7 +657,7 @@ inline float relative_attention_log_scale(uint position) {
 
 // M fused rows, a row a simdgroup: scaled, clipped and rounded to bf16 as the source model does, queries also to INT8
 // codes where the scratch holds those. Rows past the part's get scale 0 and score nothing.
-template <ushort M, class Scratch>
+template <ushort M, bool Rotated, class Scratch>
 RELATIVE_INLINE inline void relative_attention_stage(device const bfloat *projection, ulong packed,
                                                      device const float *query_scale,
                                                      device const float *relative_scale, bool position_scaled,
@@ -612,6 +697,12 @@ RELATIVE_INLINE inline void relative_attention_stage(device const bfloat *projec
       if (position_scaled) {
         rounded = bfloat4(float4(rounded) * log_scale[i]);
         clipped = bfloat4(float4(clipped) * log_scale[i]);
+      }
+      if constexpr (Rotated) {
+        const float4 read = float4(rounded);
+        float turned[4] = {read.x, read.y, read.z, read.w};
+        splash_kv_simd_rotate<D, true>(turned, lane);
+        rounded = bfloat4(float4(turned[0], turned[1], turned[2], turned[3]));
       }
       if (lane < States / 4) reinterpret_cast<threadgroup bfloat4 *>(scratch.states + row * States)[lane] = clipped;
       float scale = ScoreScale;

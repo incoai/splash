@@ -150,8 +150,19 @@ OPTIONS = {
     ),
     "--kv-format": values(
         "--kv-format",
-        {name: name for name in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16")},
-        ("fp16", "fp4"),
+        {
+            name: name
+            for name in (
+                "int8",
+                "bf16",
+                "nvfp4",
+                "q4_gs32_zpf16",
+                "rot8",
+                "rot-k8v4",
+                "rot4",
+            )
+        },
+        ("fp16", "fp4", "q4"),
     ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
