@@ -26,7 +26,7 @@ uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
 }
 
 const LatentInt8 *prefillInt8(const LatentWeights &w, uint32_t rows, bool isPrefill) {
-  return isPrefill && rows >= 128 && !w.stream ? w.int8.get() : nullptr;
+  return isPrefill && rows >= 128 && !w.stream && w.expand.encoding == ExpertEncoding::Mxfp4 ? w.int8.get() : nullptr;
 }
 
 // Two signed half-unit E2M1 values per packed byte, low nibble first.
@@ -478,7 +478,8 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     uint32_t expandGridX;
     uint32_t contractGridX;
   };
-  if (rows >= 2 && rows <= 16) {
+  const bool affine = !w.stream && w.expand.encoding == ExpertEncoding::Affine2G64;
+  if (!affine && rows >= 2 && rows <= 16) {
     graph.add("latent_routes_group", {logits_, w.bias, routes_, scales_, grouped_, tileDescs_},
               GroupParams{rows, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     return;
@@ -495,7 +496,7 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     } else {
       graph.add("latent_group", {routes_, grouped_, tileDescs_}, params, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     }
-  } else if (rows >= 2) {
+  } else if (rows >= 2 && !affine) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   }
@@ -536,9 +537,11 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     }
   } else {
     constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
+    const bool affine = w.expand.encoding == ExpertEncoding::Affine2G64;
+    if (w.expand.encoding != w.contract.encoding) throw std::invalid_argument("mixed latent expert encodings");
     for (const auto *m : {&w.expand, &w.contract}) {
-      requireBytes(m->codes, elements / 2, "expert weights");
-      requireBytes(m->scales, elements / 32, "expert scales");
+      requireBytes(m->codes, elements / (affine ? 4 : 2), "expert weights");
+      requireBytes(m->scales, elements / (affine ? 16 : 32), "expert parameters");
     }
     if (rows >= 128) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
@@ -568,16 +571,16 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                      int8->corrections, int8->blocks, xs},
                     kExpertPairs, {int8->corrections.sizeBytes() / sizeof(LatentInt8Correction), 1, 1}, {32, 1, 1});
       } else {
-        graph.add("latent_expand_batch",
+        graph.add(affine ? "latent_expand_batch_af2g64" : "latent_expand_batch",
                   {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
                   {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
                   {LATENT_EXPAND_TILE, 1, 1});
-        graph.add("latent_contract_batch",
+        graph.add(affine ? "latent_contract_batch_af2g64" : "latent_contract_batch",
                   {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
                   {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
                   {LATENT_CONTRACT_TILE, 1, 1});
       }
-    } else if (rows >= 2) {
+    } else if (!affine && rows >= 2) {
       graph.add("latent_expand_dedup",
                 {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
                 {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
@@ -585,9 +588,11 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                 {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
                 {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
     } else {
-      graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
+      graph.add(affine ? "latent_expand_af2g64" : "latent_expand",
+                {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
                 {LATENT_HIDDEN / 16, count, 1});
-      graph.add("latent_contract", {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
+      graph.add(affine ? "latent_contract_af2g64" : "latent_contract",
+                {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
                 {LATENT_WIDTH / 16, count, 1});
     }
   }

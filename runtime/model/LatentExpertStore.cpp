@@ -28,7 +28,7 @@ bool isScan(bool isPrefill, uint32_t rows) {
 }
 
 constexpr uint64_t kHostPageBytes = 16384;
-constexpr uint32_t kInvalidSlot = UINT32_MAX;
+constexpr uint32_t kInvalidSlot = LATENT_EXPERT_INVALID_SLOT;
 constexpr uint64_t kGgufMxfp4BlockBytes = 17u;
 constexpr uint64_t kGgufExpertBlocks = LATENT_W1_SCALES_BYTES; // 4096 * (768/32) = 768 * (4096/32) = 98,304
 // Each decode miss loads both matrices. Keep the slices block aligned so

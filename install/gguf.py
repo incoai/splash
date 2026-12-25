@@ -291,9 +291,14 @@ def tekken_files(metadata):
         or metadata.values.get("tokenizer.ggml.add_eos_token", False) is not False
     ):
         raise ModelError("unsupported Tekken GGUF special token settings")
+    return {"tokenizer/tekken.json": tekken_bytes(tokens)}
+
+
+def tekken_bytes(tokens):
+    """Build the v15 tokenizer from a byte-level BPE vocabulary in ID order."""
     for index, expected in TEKKEN_REQUIRED_CONTROLS.items():
         if tokens[index] != expected:
-            raise ModelError(f"unexpected Tekken GGUF control token at {index}")
+            raise ModelError(f"unexpected Tekken control token at {index}")
     special = [
         {
             "rank": index,
@@ -319,7 +324,7 @@ def tekken_files(metadata):
                 }
             )
     except KeyError as error:
-        raise ModelError("GGUF Tekken token is not valid GPT-2 byte-level BPE") from error
+        raise ModelError("Tekken token is not valid GPT-2 byte-level BPE") from error
     tekken = {
         "config": {
             "pattern": TEKKEN_NUM3_PATTERN,
@@ -349,7 +354,7 @@ def tekken_files(metadata):
             },
         },
     }
-    return {"tokenizer/tekken.json": models.json_bytes(tekken)}
+    return models.json_bytes(tekken)
 
 
 def tokenizer_files(metadata):

@@ -285,6 +285,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
+      if (layout.mlxExperts) throw UsageError("Nano MLX experts are resident; use --expert-memory off");
       if (resources.expertMemory.bytes < minExperts)
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
@@ -294,7 +295,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                            .fileCache = resources.expertFileCache};
       break;
     case StreamedSetting::Mode::Auto:
-      if (residentBytes > budget) {
+      if (!layout.mlxExperts && residentBytes > budget) {
         const uint64_t nonExpert =
             ResidentModel::nonExpertBytes(context, lanes, layout, externalDraft, core.maxImagePatches, true);
         if (budget < nonExpert + minExperts)

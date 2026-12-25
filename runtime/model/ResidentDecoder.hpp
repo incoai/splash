@@ -23,6 +23,9 @@ public:
   static NemoLayout weightLayout(const std::filesystem::path &directory) {
     return NemoChonk::weightLayout(directory);
   }
+  static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft) {
+    return NemoChonk::packedExpertBytes(directory, externalDraft);
+  }
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},

@@ -50,6 +50,7 @@ struct NemoLayout final {
   bool q8Trunk = false;
   bool hasPredictor = true;
   bool int8Activations = false;
+  bool mlxExperts = false;
 };
 
 struct NemoExpertStreaming final {
@@ -90,6 +91,8 @@ public:
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
   static NemoLayout weightLayout(const std::filesystem::path &directory);
+  // Resident MLX banks, including the embedded predictor only when loaded.
+  static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft);
   static void inspect(const std::filesystem::path &directory, bool vision);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);

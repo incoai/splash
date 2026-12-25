@@ -138,6 +138,9 @@ struct SourceTensor final {
   std::vector<uint64_t> shape;
   uint64_t offset = 0;
   uint64_t bytes = 0;
+  // A logical tensor may be a view of several records, such as an affine
+  // matrix and its group parameters. Its byte range is still checked here.
+  std::function<void(uint64_t, std::span<uint8_t>)> unpack{};
   void read(uint64_t at, std::span<uint8_t> destination, SourceRead read = SourceRead::Plain) const;
 };
 

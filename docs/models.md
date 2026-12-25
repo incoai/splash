@@ -194,6 +194,26 @@ Pixtral vision projectors (`BF16` preferred over `F16`).
 ./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
 ```
 
+For a local Nano MLX checkpoint such as oQ2e, point `--model-dir` at the directory
+containing `config.json`, `tokenizer.json`, `tokenizer_config.json` and the
+original MLX shards. To serve a local copy of the oQ2e MTP release, run
+
+```sh
+./splash serve --model local/NemoChonk-Nano-95B-A7B-oQ2e \
+  --model-dir "$NANO_MLX" --offline --language-only --weights auto \
+  --max-concurrent-requests 1 --max-context 8192
+```
+
+This text-only layout uses `mistral_large5` with 40 blocks. Its 28 routed
+banks use group-64 affine 2-bit weights and its embedded predictor uses
+group-32 MXFP4. Splash checks the configuration and shard headers regardless
+of the directory name. The expert codes stay packed. Dense projections
+can be BF16 or group-64 affine 8-bit. The latter are read as BF16 views
+when preparing weights, so `--weights auto` can then pack them as Q8_0. No separate converted checkpoint is written.
+The server uses the tokenizer's byte-level BPE IDs to reconstruct Tekken
+v15. MLX experts stay resident with `--expert-memory auto` or `off`.
+A fixed streaming budget is only available for native and GGUF checkpoints.
+
 By default NemoChonk uses its built-in MTP predictor (`mtp_layers.0` or
 companion `mtp-*.gguf`). To draft with an external DFlash2 checkpoint instead
 (either `block_readout` 40-block `24Q/8KV` 16-row 4-tap drafts such as
@@ -206,7 +226,7 @@ or `[5, 21, 39, 57, 72]` 8-row 2-tap drafts), pass `--draft-model`:
 ```
 
 The Metal engine keeps the weights and KV in unified memory. At full
-context the startup reservation is about 67 GiB, plus the memory macOS and
+context the original checkpoint reserves about 67 GiB, plus the memory macOS and
 other applications need. A smaller `--max-context` reduces the KV store.
 `--language-only` skips the vision encoder. Up to eight requests can decode
 concurrently via `--max-concurrent-requests` (default 4); each lane keeps
@@ -214,14 +234,14 @@ its own recurrent state while sharing batched weight passes and the in-memory
 KV page pool. Additional requests queue. Hybrid in-memory prefix caching
 snapshots the recurrent GDP states, target/predictor KV pages and last readout
 at shared system-prompt and turn boundaries so follow-up turns and shared
-prompts skip re-prefilling matched prefixes. There is no SSD spill, external
-draft or LoRA adapter for this target.
+prompts skip re-prefilling matched prefixes. There is no SSD KV spill or
+LoRA adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
 its entire causal history. Target KV and index caches store block-scaled
 FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
-stays BF16. The routed experts use the original MXFP4 codes. By default
+stays BF16. The original and GGUF checkpoints use MXFP4 routed experts. By default
 (`--weights original`), the linear trunk stays in unquantized BF16; pass
 `--weights auto` to load the dense/GDP/attention/FFN trunk projections and
 target LM head as symmetric block-32 Q8_0 (~3.7 GiB lower memory and faster
