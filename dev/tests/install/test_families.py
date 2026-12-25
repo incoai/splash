@@ -175,15 +175,19 @@ class OptionReportTests(unittest.TestCase):
         # app's sampling fields show.
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
-            {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
         )
         self.assertEqual(
             report["Qwen3.6-35B-A3B"]["sampling"],
-            {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
         )
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
-            {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+            {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+        )
+        self.assertEqual(
+            report["NemoChonk-Nano-95B-A7B"]["sampling"],
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(

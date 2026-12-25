@@ -47,6 +47,7 @@ class SamplingDefaults:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float = 0.0
 
 
 # What Qwen publishes with every model of its families here but
@@ -66,6 +67,11 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
+# What Mistral publishes on NemoChonk-Nano-95B-A7B-Preview's model card:
+# temperature 1.0, top_p 1.0 and min_p 0.005, with no top_k limit.
+NEMOCHONK_SAMPLING = SamplingDefaults(
+    temperature=1.0, top_p=1.0, top_k=0, min_p=0.005
+)
 
 
 @dataclass(frozen=True)
@@ -230,7 +236,7 @@ FAMILIES = (
         "NemoChonk-Nano-95B-A7B",
         None,
         TEKKEN,
-        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        NEMOCHONK_SAMPLING,
         image_format=PIXTRAL_IMAGES,
         projectors=("BF16", "F16"),
         projector_type=gguf.PIXTRAL_PROJECTOR,
@@ -310,6 +316,7 @@ def option_report(engine_facts):
                 "temperature": family.sampling.temperature,
                 "top_p": family.sampling.top_p,
                 "top_k": family.sampling.top_k,
+                "min_p": family.sampling.min_p,
             },
         }
     return report

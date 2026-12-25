@@ -528,8 +528,13 @@ struct ServeSettingsTests {
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
         // Qwen3.5-122B-A10B's temperature of 0.6, as its family's record writes it, shows as written.
-        let large = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}"#.utf8))
+        let large = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}}"#.utf8))
         #expect(Sampling.main.map { Sampling.placeholder($0, large) } == ["0.6", "0.95", "20"])
+        #expect(Sampling.placeholder(minP, large) == "0")
+        // NemoChonk-Nano-95B-A7B publishes min_p 0.005 alongside temperature 1.0, top_p 1.0 and no top_k limit.
+        let nemochonk = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}}"#.utf8))
+        #expect(Sampling.main.map { Sampling.placeholder($0, nemochonk) } == ["1", "1", "Off"])
+        #expect(Sampling.placeholder(minP, nemochonk) == "0.005")
     }
 
     /// The context menu offers the lengths the model picked serves, 1M tokens where YaRN stretches

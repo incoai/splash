@@ -1286,7 +1286,7 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(relaunch(runtime.capabilities)[2], str(served))
         self.assertEqual(
             frontend.call_args.kwargs["sampling_defaults"],
-            {"temperature": 0.7, "top_p": 0.8, "top_k": 40},
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 40, "min_p": 0.0},
         )
 
     def test_main_refuses_a_directory_that_names_no_prepared_model(self):
