@@ -1,13 +1,5 @@
-# A server on the port it prints that answers each streamed request as the next of the actions
-# its command line lists after a folder (ChatStoreTests). "answer" streams a short reply at once.
-# The others hold the request first: they make the file "holding" in the folder and wait until
-# the test has made "release" there, then take both away. Then "refuse" refuses the request, as
-# one over the server's limits, and makes "refused"; "take" streams the reply; "drop" closes the
-# connection without a byte; "fail" starts the response and ends it with an error, as the server
-# does once it has taken a request; and "wait" starts the response with a keepalive, as the
-# server does for a request that waits for its engine, and holds it again before the reply. A
-# request for a title, which streams nothing, gets "A Title". It ends once the tests that
-# started it are gone.
+# Answers each streamed request as the next action its command line lists after a folder. All but
+# "answer" first make "holding" in the folder and wait for the test to make "release".
 import json
 import runpy
 import socket
@@ -44,7 +36,6 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def stream(self, *events):
-        """Starts the response, or goes on with it, with `events`."""
         if not self.started:
             self.started = True
             self.send_response(200)

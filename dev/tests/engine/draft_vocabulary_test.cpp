@@ -1,9 +1,4 @@
-// The vocabulary a lane of a DFlash draft step proposes from
-// (model::DFlashDraft::proposesFrom, ops::DraftVocabulary), on the CPU: a
-// subset while the lane's last kVocabularyWindow tokens, its anchor the last,
-// lie in it, its trailing tokens too, and not from a token outside it until
-// that token has left the window; the whole vocabulary always. The draft's
-// heads over its vocabularies hold each token once, in whole tiles of rows.
+// The vocabulary a lane proposes from (model::DFlashDraft::proposesFrom, ops::DraftVocabulary).
 #include "TestChecks.hpp"
 #include "metal/abi/QuantFormat.h"
 #include "model/DFlashDraft.hpp"
@@ -36,8 +31,7 @@ void laneVocabulary() {
           "a lane whose window lies in the subset does not propose from it");
   require(!from(subset, oldest, 7) && !from(subset, inside, 600),
           "a lane whose window holds a token outside the subset proposes from it");
-  // The subset's edges: its last leading token and its first trailing one lie
-  // in it, the tokens next to them between its parts do not.
+  // The subset's edges are its last leading and its first trailing token.
   require(from(subset, inside, 511) && from(subset, inside, 960),
           "a lane whose anchor is an edge token of the subset does not propose from it");
   require(!from(subset, inside, 512) && !from(subset, inside, 959),
@@ -46,11 +40,7 @@ void laneVocabulary() {
   require(from(whole, oldest, 600), "a lane does not propose from the whole vocabulary");
 }
 
-// The head's rows of a subset (DraftVocabulary::rows) and those a wider
-// vocabulary adds to it (rowsPast), the views DFlashDraft runs
-// (Projection::rows), are whole QUANT_TILE_ROWS tiles, which the view takes,
-// and hold each token of the vocabulary once: the Qwen families' two subsets
-// and the whole vocabulary, and subsets with and without either part.
+// The views DFlashDraft runs are whole QUANT_TILE_ROWS tiles that hold each token once.
 void headRowsHoldEachToken() {
   const auto check = [](std::vector<DraftVocabulary> vocabularies, uint32_t vocabulary, const std::string &name) {
     std::vector<uint32_t> held(vocabulary);

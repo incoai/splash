@@ -1,9 +1,5 @@
-// What a MoE plan takes from its blocks' formats (ops/KernelSelection.hpp):
-// the routers' format, whether the experts take the int8 passes and whether
-// most of them decode by grid lookups, over blocks that hold segments no
-// GGUF_FMT_* format names: an oQh block's, whose formatId is GGUF_FMT_COUNT,
-// and unset ones, whose formatId is F32 rows'. Under the sanitizers no rule
-// may index the formats' table by either.
+// What a MoE plan takes from its blocks' formats (ops/KernelSelection.hpp). An oQh or unset segment's formatId is past
+// the formats' table, which the sanitizers see a rule index.
 #include "TestChecks.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -12,9 +8,10 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <utility>
 #include <vector>
 
-// The buffer views' members the sources use: these blocks' planes are none.
+// These blocks' planes are none.
 namespace splash::metal {
 struct MetalBuffer::Impl {};
 MetalBuffer::MetalBuffer() = default;
@@ -40,7 +37,6 @@ ops::QuantizedSegment experts(uint32_t format) {
   return segment;
 }
 
-// A block whose gate and up experts are in one format and down's in another.
 ops::BlockMoeWeights block(uint32_t gateUp, uint32_t down, uint32_t router = ops::QuantizedSegment::kFloat32) {
   ops::BlockMoeWeights weights;
   weights.router.formatId = router;
@@ -55,8 +51,7 @@ std::vector<const ops::BlockMoeWeights *> pointers(const std::vector<ops::BlockM
   return result;
 }
 
-// Most routed expert tensors in the grid lookup formats, whatever the others
-// are in: Q2_K, which the register tile's laws class with them, is none.
+// Q2_K, which the register tile's laws class with the grid lookup formats, is none.
 void gridLookups() {
   constexpr uint32_t oqh = GGUF_FMT_COUNT, unset = ops::QuantizedSegment::kFloat32;
   const auto lookups = [](const std::vector<ops::BlockMoeWeights> &blocks) {
@@ -80,25 +75,22 @@ void gridLookups() {
           "experts of no GGUF format are taken for grid lookups");
 }
 
-// The int8 passes' experts and the routers' format over the same blocks.
 void otherRules() {
   constexpr uint32_t oqh = GGUF_FMT_COUNT, unset = ops::QuantizedSegment::kFloat32;
-  const ops::MoeShape shape{2048, 256, 8, 512};
-  const auto takes = [&](const std::vector<ops::BlockMoeWeights> &blocks) {
-    return ops::moeInt8Experts(shape, pointers(blocks));
-  };
-  require(takes({block(GGUF_FMT_AF4G64, GGUF_FMT_AF5G64)}) &&
-              !takes({block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64), block(oqh, oqh)}) && !takes({block(unset, unset)}),
-          "the int8 passes take experts of no format of theirs");
-  // Their gate/up pass decodes the gate and the up in one format: a block whose up is in another, as an MLX
-  // target's bits a module may make it, keeps the bf16 passes, its routed and shared experts alike.
-  for (const bool sharedToo : {false, true}) {
-    ops::BlockMoeWeights mixed = block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64);
-    mixed.up.routed = experts(GGUF_FMT_AF5G64);
-    if (sharedToo) mixed.up.shared = experts(GGUF_FMT_AF5G64);
-    require(!takes({mixed}) && !takes({block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64), mixed}),
-            "the int8 passes take a block whose gate and up are in other formats");
-  }
+  constexpr uint32_t whole = ops::kInt8PassRoutesPerExpert, gateUp = ops::kInt8GateUpRoutesPerExpert;
+  ops::BlockMoeWeights shared = block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64);
+  shared.up.shared.outputSize = shared.down.shared.outputSize = 512;
+  ops::BlockMoeWeights sharedQ80 = shared, sharedQ6K = shared;
+  sharedQ80.up.shared.formatId = sharedQ80.down.shared.formatId = GGUF_FMT_Q80;
+  sharedQ6K.up.shared.formatId = GGUF_FMT_Q6K;
+  const std::vector<std::pair<std::vector<ops::BlockMoeWeights>, uint32_t>> cases{
+      {{block(GGUF_FMT_AF4G64, GGUF_FMT_AF5G64), shared}, whole},
+      {{block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64), block(oqh, oqh)}, gateUp},
+      {{block(GGUF_FMT_Q4K, GGUF_FMT_Q5K)}, gateUp}, {{block(GGUF_FMT_IQ3XXS, GGUF_FMT_Q6K)}, gateUp},
+      {{sharedQ80}, gateUp}, {{sharedQ6K}, 0}, {{block(GGUF_FMT_Q6K, GGUF_FMT_Q4K)}, 0},
+      {{block(oqh, oqh), block(unset, unset)}, 0}, {{}, 0}};
+  for (const auto &[blocks, routes] : cases)
+    require(ops::moeInt8Routes(pointers(blocks)) == routes, "the int8 passes take other experts than their formats'");
   const std::vector<ops::BlockMoeWeights> routed{block(oqh, oqh, GGUF_FMT_BF16), block(oqh, oqh, GGUF_FMT_BF16),
                                                  block(unset, unset)};
   require(ops::moeRouterFormat(pointers(routed)) == GGUF_FMT_BF16 &&

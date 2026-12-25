@@ -79,8 +79,10 @@ ACCEPTANCE_TOLERANCE = 0.02
 BENCHMARK = Path("build/engine-tests/backend-benchmark")
 METALLIB = Path("build/splash.metallib")
 PARTIAL = ("partial_4k_cold", "partial_4k_seed", "partial_4k_hit")
-# The rows of the short scenario's cold prefills, one chunk each.
-SHORT = (480, 512, 544, 640, 672, 1024, 1536, 2016)
+# The short scenario's cold prefills, by the rows of their one chunk.
+SHORT = tuple(
+    f"short_{rows}_rows" for rows in (480, 512, 544, 640, 672, 1024, 1536, 2016)
+)
 # The transcripts scenario's requests, one per case of the benchmark's.
 TRANSCRIPTS = tuple(f"transcript_{case}" for case in range(8))
 # The memory plan a load served, as the benchmark reports it.
@@ -117,7 +119,7 @@ def split_options(args) -> list[str]:
     """The benchmark options of the split every round runs: the given or the
     calibrated share and least chunk rows. None where the calibration ran no
     split: --ane-ffn-share 0 would plan another context, so every round runs
-    as it starts and must report no split."""
+    as it starts, and all must report the same."""
     if args.ane_ffn_share is None:
         return []
     options = ["--ane-ffn-share", repr(args.ane_ffn_share)]
@@ -265,13 +267,11 @@ def run_round(tree: Path, model_root: Path, round_index: int, version: str, args
 
 
 def round_record(version: str, document: dict, samples: int) -> dict:
-    """What one round measured: decode samples per width, partial and
-    transcript requests per scenario and short requests per chunk, with the
-    identity and memory plan its load reported."""
+    """What one round measured: decode samples per width and the other
+    scenarios' requests by name, with the identity and memory plan its load
+    reported."""
     decode = {width: [] for width in WIDTHS}
-    partial = {scenario: [] for scenario in PARTIAL}
-    short = {rows: [] for rows in SHORT}
-    transcripts = {name: [] for name in TRANSCRIPTS}
+    requests = {name: [] for name in (*PARTIAL, *SHORT, *TRANSCRIPTS)}
     for sample in document["decode_throughput"]["samples"]:
         decode[sample["width"]].append(
             {
@@ -287,26 +287,23 @@ def round_record(version: str, document: dict, samples: int) -> dict:
             }
         )
     for measurement in document["measurements"]:
-        request = {
-            "sample": measurement["sample"],
-            "output_tokens": measurement["output_tokens"],
-            "prefill_gpu_ms": measurement["prefill_gpu_ms"],
-            "ttft_ms": measurement["ttft_ms"],
-            "wall_ms": measurement["wall_ms"],
-        }
-        if measurement["scenario"] in partial:
-            partial[measurement["scenario"]].append(request)
-        elif measurement["scenario"] in transcripts:
-            transcripts[measurement["scenario"]].append(request)
-        elif measurement["scenario"] == "short":
-            if measurement["prompt_tokens"] in short:
-                short[measurement["prompt_tokens"]].append(request)
-    measured = {
-        "decode": decode,
-        "partial": partial,
-        "short": short,
-        "transcripts": transcripts,
-    }
+        name = measurement["scenario"]
+        if name == "short":
+            name = f"short_{measurement['prompt_tokens']}_rows"
+        if name in requests:
+            requests[name].append(
+                {
+                    key: measurement[key]
+                    for key in (
+                        "sample",
+                        "output_tokens",
+                        "prefill_gpu_ms",
+                        "ttft_ms",
+                        "wall_ms",
+                    )
+                }
+            )
+    measured = {"decode": decode, "requests": requests}
     expected = list(range(samples))
     for scenario, groups in measured.items():
         for key, records in groups.items():
@@ -331,38 +328,28 @@ def round_record(version: str, document: dict, samples: int) -> dict:
 
 def metrics(rounds: list[dict]) -> dict:
     """Each speed metric's samples per round, in ABBA order."""
-    result = {}
-    for width in WIDTHS:
-        result[f"decode_B{width}_gpu_ms_per_step"] = [
-            [sample["gpu_ms_per_step"] for sample in record["decode"][width]]
-            for record in rounds
-        ]
-        result[f"decode_B{width}_wall_ms_per_token"] = [
-            [sample["wall_ms_per_token"] for sample in record["decode"][width]]
-            for record in rounds
-        ]
-    result["partial_4k_cold_prefill_gpu_ms"] = [
-        [request["prefill_gpu_ms"] for request in record["partial"]["partial_4k_cold"]]
-        for record in rounds
+    fields = [
+        (f"decode_B{width}_{field}", "decode", width, field)
+        for width in WIDTHS
+        for field in ("gpu_ms_per_step", "wall_ms_per_token")
     ]
-    result["partial_4k_cold_wall_ms"] = [
-        [request["wall_ms"] for request in record["partial"]["partial_4k_cold"]]
-        for record in rounds
+    fields += [
+        (f"{name}_{field}", "requests", name, field)
+        for name, field in (
+            ("partial_4k_cold", "prefill_gpu_ms"),
+            ("partial_4k_cold", "wall_ms"),
+            ("partial_4k_hit", "ttft_ms"),
+            *(
+                (name, field)
+                for name in SHORT
+                for field in ("prefill_gpu_ms", "ttft_ms")
+            ),
+        )
     ]
-    result["partial_4k_hit_ttft_ms"] = [
-        [request["ttft_ms"] for request in record["partial"]["partial_4k_hit"]]
-        for record in rounds
-    ]
-    for rows in rounds[0]["short"]:
-        result[f"short_{rows}_rows_prefill_gpu_ms"] = [
-            [request["prefill_gpu_ms"] for request in record["short"][rows]]
-            for record in rounds
-        ]
-        result[f"short_{rows}_rows_ttft_ms"] = [
-            [request["ttft_ms"] for request in record["short"][rows]]
-            for record in rounds
-        ]
-    return result
+    return {
+        metric: [[sample[field] for sample in record[group][key]] for record in rounds]
+        for metric, group, key, field in fields
+    }
 
 
 def outputs(record: dict) -> dict:
@@ -376,17 +363,7 @@ def outputs(record: dict) -> dict:
                 sample["accepted_draft_tokens"],
                 sample["drafted_tokens"],
             )
-    for scenario, requests in record["partial"].items():
-        for request in requests:
-            result[f"{scenario} sample {request['sample']}"] = tuple(
-                request["output_tokens"]
-            )
-    for rows, requests in record["short"].items():
-        for request in requests:
-            result[f"short {rows} rows sample {request['sample']}"] = tuple(
-                request["output_tokens"]
-            )
-    for name, requests in record["transcripts"].items():
+    for name, requests in record["requests"].items():
         for request in requests:
             result[f"{name} sample {request['sample']}"] = tuple(
                 request["output_tokens"]
@@ -447,15 +424,6 @@ def summarize(rounds: list[dict], expect_output_change: bool) -> dict:
         failures.append(
             f"the baseline has the candidate's build_id {builds['baseline']}"
         )
-    splits = {
-        (record["ane_ffn"]["share"], record["ane_ffn"]["minimum_rows"])
-        for record in rounds
-    }
-    if len(splits) != 1:
-        failures.append(
-            f"rounds ran different Neural Engine splits (share, least rows): "
-            f"{sorted(splits)}"
-        )
     places = {
         (record["identity"].get("model_root"), record["identity"].get("device"))
         for record in rounds
@@ -490,9 +458,7 @@ def summarize(rounds: list[dict], expect_output_change: bool) -> dict:
         {f for record in candidate for f in record["performance_failures"]}
     ):
         failures.append(f"candidate benchmark invariants failed: {invariants}")
-    speed = {
-        name: abba.compare_samples(samples) for name, samples in metrics(rounds).items()
-    }
+    speed = {name: abba.compare(samples) for name, samples in metrics(rounds).items()}
     for name, result in speed.items():
         if not result["pass"]:
             failures.append(f"{name}: {abba.describe(result)}")
@@ -555,7 +521,8 @@ def parse_args(argv=None):
         type=ane_ffn_share,
         metavar="SHARE",
         help="the prefill FFN's Neural Engine share in [0, 1) every round runs "
-        "(0: the GPU alone; default: the first share a round reports)",
+        "(0: the GPU alone; default: the split a start of the candidate "
+        "calibrates)",
     )
     parser.add_argument(
         "--expert-memory",
@@ -572,12 +539,11 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.samples < 1:
         parser.error("--samples must be positive")
-    for name, tree in (("baseline", args.baseline), ("candidate", args.candidate)):
-        for path in (tree / BENCHMARK, tree / METALLIB):
+    for tree in (args.baseline, args.candidate):
+        digests = tree / "build" / weights.WEIGHT_DIGESTS
+        for path in (tree / BENCHMARK, tree / METALLIB, digests):
             if not path.is_file():
-                parser.error(f"missing retained benchmark or library: {path}")
-        if not weights.loads_in_memory(tree / "build"):
-            parser.error(f"the {name} build has no {weights.WEIGHT_DIGESTS}")
+                parser.error(f"missing retained benchmark, library or tool: {path}")
     args.weight_digest_options = [
         word
         for option, value in (
@@ -611,7 +577,7 @@ def compare_builds(args) -> int:
     args.ane_ffn_split = None
     args.prompt_options = []
     document = {
-        "schema_version": 2,
+        "schema_version": 3,
         "timing": "native GPU time and TTFT; ABBA rule of dev/benchmarks/abba.py",
         "model_root": str(args.model_root),
         "trees": {name: str(tree) for name, tree in trees.items()},

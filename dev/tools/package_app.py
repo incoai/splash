@@ -2,9 +2,11 @@
 """Build Splash.app around the packaged runtime, sign it, and wrap it in a DMG."""
 
 import argparse
+import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,17 +24,12 @@ RELEASES = f"https://github.com/{package.REPOSITORY}/releases"
 # The appcast the app checks for updates, the latest release's. Every app
 # shipped keeps this URL, so it never changes.
 APPCAST_URL = f"{RELEASES}/latest/download/appcast.xml"
-# The release key's public half, as Sparkle's generate_keys prints it
-# (docs/package.md, Updates): the app takes an update whose disk image the
-# private half signed or, to replace a lost key, one signed with the app's
-# Developer ID. Without it, the app checks for no update.
+# The release key's public half, which every app shipped keeps.
 SPARKLE_PUBLIC_KEY = "QAOqAR9iWlOPmkqq0XgbaAPjP8Y/X0lJwfd+W4a9kSc="
 # The code Sparkle.framework holds besides its library, which installs an
 # update: the installer and the app that shows its progress.
 SPARKLE_HELPERS = ("Versions/B/Autoupdate", "Versions/B/Updater.app")
-# The first four bytes of a Mach-O file: a 64- or 32-bit image in either byte
-# order, or a universal one. The runtime's interpreter and engine have no
-# extension, so its Mach-O files are found by content, not by name.
+# The runtime's Mach-O files are found by their first four bytes.
 MACH_O_MAGICS = frozenset(
     bytes.fromhex(magic)
     for magic in (
@@ -44,9 +41,7 @@ MACH_O_MAGICS = frozenset(
         "cafebabf",
     )
 )
-# The app's own resources, the Chat's transcript page among them: the bundle
-# SwiftPM builds beside the executable, which the app reads from
-# Contents/Resources (Bundle.resources, app/Sources/Splash/WebPage.swift).
+# SwiftPM builds it beside the executable; the app reads it as Bundle.resources.
 RESOURCE_BUNDLE = "Splash_Splash.bundle"
 # Signing identifiers of the runtime's two programs, by their paths in the
 # runtime; codesign names every other file after itself.
@@ -60,44 +55,25 @@ IMAGE_IDENTIFIER = f"{BUNDLE_ID}.dmg"
 
 
 def short_version(version):
-    """CFBundleShortVersionString for a release version: its x.y.z, which
-    `git describe` suffixes (1.4.1-36-g6e9dfe3f), or None for a version that
-    does not start with one."""
+    """The x.y.z that a release version or `git describe` starts with, else None."""
     match = re.fullmatch(r"(\d+\.\d+\.\d+)(-[A-Za-z0-9._-]+)?", version)
     return match and match[1]
 
 
 def build_number(commit="HEAD"):
-    """CFBundleVersion of a build of commit: the number of commits it has. It
-    grows with every commit on main, so builds of one release version, as
-    `git describe` names them, differ, and a later build has the larger number
-    macOS and Sparkle prefer. A shallow clone counts only the commits it
-    holds, a number below the releases', which Sparkle would never offer as
-    an update, so it builds nothing."""
-
-    def git(*arguments):
-        return subprocess.run(
-            ["git", *arguments], cwd=ROOT, check=True, capture_output=True, text=True
-        ).stdout.strip()
-
-    if git("rev-parse", "--is-shallow-repository") == "true":
+    """The number of commits of commit, which grows on main, as Sparkle needs. A shallow
+    clone would count too few, so it builds nothing."""
+    if package.git("rev-parse", "--is-shallow-repository").strip() == "true":
         raise RuntimeError(
             "the checkout is a shallow clone, whose commit count, the app's build "
             "number (CFBundleVersion), is below the releases': git fetch --unshallow"
         )
-    return git("rev-list", "--count", commit)
+    return package.git("rev-list", "--count", commit).strip()
 
 
 def info_plist(version, build, macos_min):
-    """The app's Info.plist. Sparkle reads its keys: the appcast; once there is
-    a release key, its public half and SUVerifyUpdateBeforeExtraction, for
-    Sparkle to check a download's signature before it mounts the disk image,
-    not after; and, left out, SUEnableAutomaticChecks, for Sparkle to ask on
-    the second launch whether to check by itself."""
-    sparkle = {"SUFeedURL": APPCAST_URL}
-    if SPARKLE_PUBLIC_KEY:
-        sparkle["SUPublicEDKey"] = SPARKLE_PUBLIC_KEY
-        sparkle["SUVerifyUpdateBeforeExtraction"] = True
+    """The app's Info.plist, without SUEnableAutomaticChecks, so that Sparkle asks on
+    the second launch."""
     return {
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleName": "Splash",
@@ -115,7 +91,9 @@ def info_plist(version, build, macos_min):
         # over plain HTTP on 127.0.0.1.
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
         "NSHumanReadableCopyright": "Copyright © Inco AI",
-        **sparkle,
+        "SUFeedURL": APPCAST_URL,
+        "SUPublicEDKey": SPARKLE_PUBLIC_KEY,
+        "SUVerifyUpdateBeforeExtraction": True,
     }
 
 
@@ -153,12 +131,8 @@ def build_products():
 
 
 def compile_icon(resources, macos_min):
-    """Compile app/AppIcon.icon, an Icon Composer icon, into resources: the
-    Assets.car macOS 26 draws it from, with its dark, tinted and clear
-    appearances, and AppIcon.icns for older readers of CFBundleIconFile.
-    actool prints its errors only on stdout, in a property list, and can
-    exit 0 having written neither file, as when --app-icon does not name
-    the .icon."""
+    """Compile app/AppIcon.icon into Assets.car and AppIcon.icns. actool prints its
+    errors on stdout alone, and can exit 0 having written neither."""
     with tempfile.TemporaryDirectory() as temporary:
         compiled = subprocess.run(
             ["xcrun", "actool", str(ROOT / "app/AppIcon.icon")]
@@ -188,9 +162,8 @@ def copy_resources(products, resources):
 
 
 def add_sparkle(frameworks, framework):
-    """Copy Sparkle.framework into frameworks with ditto, which keeps the links
-    a framework's layout is made of, without its XPC services: only a
-    sandboxed app needs them, and Splash is not one."""
+    """Copy Sparkle.framework with ditto, which keeps its links, without its XPC
+    services, which only a sandboxed app needs."""
     frameworks.mkdir()
     copy = frameworks / framework.name
     subprocess.run(["ditto", str(framework), str(copy)], check=True)
@@ -199,10 +172,8 @@ def add_sparkle(frameworks, framework):
 
 
 def assemble(app, products, version, macos_min):
-    """Lay out app: the executable, Sparkle.framework in Frameworks, where the
-    executable's rpath finds it (app/Package.swift), Info.plist, the icon, the
-    app's resource bundle and, in Resources/splash, the runtime build_runtime
-    builds, whose layout install/paths.py resolves."""
+    """Lay out app, with the runtime build_runtime builds in Resources/splash, where
+    install/paths.py finds it."""
     contents = app / "Contents"
     (contents / "MacOS").mkdir(parents=True)
     shutil.copy2(products / "Splash", contents / "MacOS/Splash")
@@ -214,6 +185,15 @@ def assemble(app, products, version, macos_min):
     copy_resources(products, contents / "Resources")
     compile_icon(contents / "Resources", macos_min)
     package.build_runtime(runtime, version)
+    # Any account of a Mac may run the app; links keep what they name.
+    for directory, _, files in os.walk(app):
+        folder = Path(directory)
+        folder.chmod(0o755)
+        for name in files:
+            path = folder / name
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                path.chmod(package.file_mode(mode))
 
 
 def codesign_command(path, identity, *options):
@@ -228,14 +208,9 @@ def codesign(path, identity, *options):
 
 
 def sign(app, identity):
-    """Sign every Mach-O file of app's runtime, Sparkle's code from the inside
-    out, then app, and verify them; return the number of runtime files signed.
-
-    codesign --deep signs and checks only the code a bundle nests where code
-    belongs, not the runtime's files in Resources, so each is signed on its
-    own. The hardened runtime's library validation loads only libraries signed
-    by the process's own team, and an ad-hoc signature names none, so an
-    ad-hoc build signs without it."""
+    """Sign each Mach-O file of the runtime, which --deep skips, then Sparkle from the
+    inside out, then app; return the number of runtime files."""
+    # An ad hoc signature names no team, by which the hardened runtime loads libraries.
     hardened = () if identity == "-" else ("--options", "runtime")
     runtime = app / "Contents/Resources/splash"
     identifiers = {
@@ -262,10 +237,8 @@ def sign(app, identity):
 
 
 def check_signed(app):
-    """Run the signed runtime as the app does, its libraries loading under
-    their new signatures, then check that it left the bundle sealed: a
-    bytecode file written into it, beside the runtime's own, would break the
-    seal."""
+    """Run the signed runtime as the app does, then check the seal, which bytecode
+    written into the bundle would break."""
     runtime = app / "Contents/Resources/splash"
     bytecode = set(app.rglob("*.pyc"))
     subprocess.run(
@@ -280,9 +253,8 @@ def check_signed(app):
 
 
 def build_image(app, image, identity):
-    """Write image, a DMG of app beside a link to /Applications, compressed
-    with LZFSE (ULFO), as Sparkle recommends, rather than LZMA (ULMO), which
-    is slower to open, and signed with identity unless that is ad hoc."""
+    """Write image, a DMG of app beside a link to /Applications, in LZFSE, which opens
+    faster than LZMA."""
     with tempfile.TemporaryDirectory(
         prefix=".package-app-", dir=image.parent
     ) as temporary:
@@ -303,6 +275,8 @@ def build_image(app, image, identity):
 
 def build_app(dist, version, macos_min, identity):
     """Build dist/Splash.app, signed with identity, and return it."""
+    # codesign's seal and build_image's folder come after assemble's modes.
+    os.umask(0o022)
     products = build_products()
     app = dist / "Splash.app"
     with tempfile.TemporaryDirectory(prefix=".package-app-", dir=dist) as temporary:

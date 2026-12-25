@@ -11,15 +11,12 @@ namespace {
 
 constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 
-// The bytes from a buffer's start to the end of `rows` rows of `width`
-// values of `region`, which the copy reads or writes.
+// The bytes from a buffer's start to the end of `region`'s rows.
 uint64_t regionBytes(RowRegion region, uint32_t rows, uint32_t width) {
   return rowBytes(uint64_t{region.row} + rows, region.stride, uint64_t{region.column} + width,
                   elementBytes(region.element));
 }
 
-// The kernel of a copy between `from`'s elements and `to`'s
-// (kernels/shared/row_copy.metal).
 const char *copyKernel(FloatOutput from, FloatOutput to) {
   constexpr FloatOutput bf16 = FloatOutput::BFloat16;
   if (from == to) return from == bf16 ? "copy_rows_bf16" : "copy_rows_f32";

@@ -3,9 +3,9 @@
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -17,46 +17,35 @@
 namespace splash::ane {
 namespace {
 
-// Where a job of the current command stands: queued until the event reaches
-// its `ready`, started from then until it reports, then succeeded or failed.
 enum class Phase : uint8_t { Queued, Started, Succeeded, Failed };
-// A job of the current command: its phase, when the handoff learned that the
-// event reached its `ready`, and once it succeeded, how long after that it
-// reported.
+// `started`: when the event was seen to reach `ready`; `ran`: from then, or the last job's report if later, to its own.
 struct Job final {
   Phase phase = Phase::Queued;
   AwakeClock::time_point started{};
   AwakeClock::duration ran{};
 };
 
-std::string seconds(AwakeClock::duration duration) {
-  char text[32];
-  std::snprintf(text, sizeof text, "%g", std::chrono::duration<double>(duration).count());
-  return text;
-}
-
 } // namespace
 
 struct Handoff::State final {
-  State(metal::SharedEvent event, AwakeClock::duration bound) : event(std::move(event)), bound(bound) {}
+  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
+      : events(std::move(events)), bound(bound) {}
 
-  // Retires with `why` unless already retired, and raises the event to the
-  // highest value allocated. Under `mutex`.
+  // Keeps the first reason and raises the events to the highest values allocated. Under `mutex`.
   void retire(std::string why) {
     if (!retired) {
       retired = true;
       reason = std::move(why);
     }
-    event.signal(value);
+    for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
     changed.notify_all();
   }
-  // Fails the job of `phase` with `why`. Under `mutex`.
+  // Under `mutex`.
   void fail(Phase &phase, std::string why) {
     phase = Phase::Failed;
     retire(std::move(why));
   }
 
-  // The event reached the `ready` of job `id`: its bound starts.
   static void reached(std::shared_ptr<State> state, uint64_t id) noexcept {
     {
       std::lock_guard lock(state->mutex);
@@ -65,25 +54,23 @@ struct Handoff::State final {
       job->second.phase = Phase::Started;
       job->second.started = AwakeClock::now();
     }
-    // dispatch_time(DISPATCH_TIME_NOW, ...) counts mach absolute time, which
-    // stops while the Mac sleeps, as AwakeClock's CLOCK_UPTIME_RAW does.
+    // dispatch_time counts mach absolute time, which stops while the Mac sleeps, as AwakeClock does.
     const auto bound = std::chrono::duration_cast<std::chrono::nanoseconds>(state->bound).count();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, bound), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                    ^{
                      expired(state, id);
                    });
   }
-  // Job `id`'s bound passed.
   static void expired(const std::shared_ptr<State> &state, uint64_t id) noexcept {
     try {
       std::lock_guard lock(state->mutex);
       const auto job = state->jobs.find(id);
       if (job != state->jobs.end() && job->second.phase == Phase::Started)
-        state->fail(job->second.phase, "an evaluation did not complete within " + seconds(state->bound) + " s");
+        state->fail(job->second.phase, "an evaluation did not complete within " + secondsText(state->bound) + " s");
     } catch (...) {
     }
   }
-  // The agent's report of job `id`; only its first counts.
+  // Only a job's first report counts.
   static void reported(const std::shared_ptr<State> &state, uint64_t id, bool success) noexcept {
     try {
       std::lock_guard lock(state->mutex);
@@ -92,12 +79,14 @@ struct Handoff::State final {
       const auto found = state->jobs.find(id);
       if (found == state->jobs.end()) return;
       Job &job = found->second;
-      if (job.phase == Phase::Succeeded || job.phase == Phase::Failed) return;
+      if (job.phase == Phase::Failed) return;
       if (!success) {
         state->fail(job.phase, "an evaluation failed");
         return;
       }
-      if (job.phase == Phase::Started) job.ran = AwakeClock::now() - job.started;
+      const AwakeClock::time_point now = AwakeClock::now();
+      if (job.phase == Phase::Started) job.ran = now - std::max(job.started, state->lastReport);
+      state->lastReport = now;
       job.phase = Phase::Succeeded;
     } catch (...) {
     }
@@ -105,13 +94,14 @@ struct Handoff::State final {
 
   std::mutex mutex;
   std::condition_variable changed;
-  const metal::SharedEvent event;
+  const std::array<metal::SharedEvent, kLanes> events;
   const AwakeClock::duration bound;
-  // The highest value of the event allocated.
-  uint64_t value = 0;
-  // The jobs of the command queued last, by id, until finish() or cancel().
+  // The highest value of each event allocated.
+  std::array<uint64_t, kLanes> values{};
+  AwakeClock::time_point lastReport{};
+  // The jobs of the command queued last, until finish() or cancel().
   std::unordered_map<uint64_t, Job> jobs;
-  // The jobs of any command the agent started and has not reported.
+  // Started and not reported, of any command.
   std::unordered_set<uint64_t> outstanding;
   uint64_t lastJob = 0;
   bool retired = false;
@@ -119,7 +109,7 @@ struct Handoff::State final {
 };
 
 Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(backend.newSharedEvent(), bound)) {}
+    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound)) {}
 
 Handoff::~Handoff() {
   try {
@@ -128,16 +118,17 @@ Handoff::~Handoff() {
   }
 }
 
-const metal::SharedEvent &Handoff::event() const noexcept { return state_->event; }
+const metal::SharedEvent &Handoff::event(uint32_t lane) const { return state_->events.at(lane); }
 
-uint64_t Handoff::next() {
+uint64_t Handoff::next(uint32_t lane) {
   std::lock_guard lock(state_->mutex);
-  ++state_->value;
-  if (state_->retired) state_->event.signal(state_->value);
-  return state_->value;
+  const uint64_t value = ++state_->values.at(lane);
+  if (state_->retired) state_->events[lane].signal(value);
+  return value;
 }
 
-void Handoff::queue(uint64_t ready, uint64_t done, const Start &start) {
+void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t lane) {
+  const metal::SharedEvent &event = state_->events.at(lane);
   uint64_t id = 0;
   {
     std::lock_guard lock(state_->mutex);
@@ -151,9 +142,8 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start) {
   }
   std::string failure;
   try {
-    start(state_->event, ready, done,
-          [state = state_, id](bool success) { State::reported(state, id, success); });
-    state_->event.notify(ready, [state = state_, id] { State::reached(state, id); });
+    start(event, ready, done, [state = state_, id](bool success) { State::reported(state, id, success); });
+    event.notify(ready, [state = state_, id] { State::reached(state, id); });
     return;
   } catch (const std::exception &error) {
     failure = std::string("an evaluation could not start: ") + error.what();
@@ -179,7 +169,7 @@ std::optional<Handoff::Ran> Handoff::finish() {
   if (!state.changed.wait_until(lock, AwakeClock::now() + state.bound, settled))
     for (auto &[id, job] : state.jobs)
       if (job.phase != Phase::Succeeded)
-        state.fail(job.phase, "an evaluation did not report within " + seconds(state.bound) + " s of its command");
+        state.fail(job.phase, "an evaluation did not report within " + secondsText(state.bound) + " s of its command");
   std::optional<Ran> ran = Ran{};
   for (const auto &[id, job] : state.jobs) {
     if (job.phase != Phase::Succeeded) {

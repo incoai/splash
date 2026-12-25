@@ -12,18 +12,16 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
   }
 
   uint32_t previousMaterialization = 0;
-  bool havePreviousMaterialization = false;
   for (uint32_t boundary : materializationBoundaries) {
     if (boundary <= replayBegin || boundary > replayEnd) {
       throw std::invalid_argument(
           "draft materialization boundary is outside replay range");
     }
-    if (havePreviousMaterialization && boundary <= previousMaterialization) {
+    if (boundary <= previousMaterialization) {
       throw std::invalid_argument(
           "draft materialization boundaries are not sorted and unique");
     }
     previousMaterialization = boundary;
-    havePreviousMaterialization = true;
   }
 
   DraftContextPlan result;
@@ -31,59 +29,34 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
   result.replayEnd = replayEnd;
 
   constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
-  uint32_t stateBoundary = replayBegin;
-  bool haveState = replayBegin != 0;
-
-  const auto addBoundary = [&](uint32_t boundary,
-                               DraftBoundaryPurpose purpose) {
-    const uint32_t distance = boundary - stateBoundary;
-    const bool useRestored = haveState && distance == 0;
-    uint32_t captureBegin = boundary;
-
-    if (!useRestored) {
-      const bool continueState = haveState && distance < window;
-      captureBegin =
-          continueState ? stateBoundary : boundary - std::min(boundary, window);
-      const uint32_t rows = boundary - captureBegin;
-
-      if (rows != 0 && !result.captureSpans.empty() && continueState &&
-          result.captureSpans.back().end ==
-              captureBegin) {
+  const auto addBoundary = [&](uint32_t boundary) {
+    // The state before this one, 0 for none. Within a window of it the draft goes on; past one it starts anew.
+    const uint32_t state = result.boundaries.empty() ? replayBegin : result.boundaries.back().boundary;
+    const bool continues = state && boundary - state < window;
+    const uint32_t captureBegin = continues ? state : boundary - std::min(boundary, window);
+    if (captureBegin < boundary) {
+      if (continues && !result.captureSpans.empty())
         result.captureSpans.back().end = boundary;
-      } else if (rows != 0) {
-        result.captureSpans.push_back({captureBegin, boundary, !continueState});
-      }
+      else
+        result.captureSpans.push_back({captureBegin, boundary, !continues});
     }
-
-    result.boundaries.push_back({boundary, purpose, captureBegin});
-    stateBoundary = boundary;
-    haveState = true;
+    result.boundaries.push_back({boundary, captureBegin});
   };
 
-  // A cache state at prompt end is the active state itself; do not describe or
-  // build the same physical state twice.
+  // A cache state at prompt end is the active state itself: do not build it twice.
   for (uint32_t boundary : materializationBoundaries) {
     if (boundary < replayEnd)
-      addBoundary(boundary, DraftBoundaryPurpose::Materialization);
+      addBoundary(boundary);
   }
-  addBoundary(replayEnd, DraftBoundaryPurpose::Active);
+  addBoundary(replayEnd);
 
-  const uint32_t firstBoundary =
-      !materializationBoundaries.empty() &&
-              materializationBoundaries.front() < replayEnd
-          ? materializationBoundaries.front()
-          : replayEnd;
   result.restoresDraftState =
-      replayBegin != 0 && firstBoundary - replayBegin < window;
+      replayBegin != 0 &&
+      result.boundaries.front().boundary - replayBegin < window;
   return result;
 }
 
-// A dispatch holds at most two capture spans (DispatchDraftCapturePlan):
-// every span after the first is at least draftContextTokens long, so a third
-// would need a dispatch of more rows than the window, 2048.
-static_assert(model::ExecutionLimits::prefillTokenBudget <= model::ExecutionLimits::draftContextTokens);
-
-DispatchDraftCapturePlan
+std::vector<DispatchDraftCaptureSpan>
 draftCaptureSpansForDispatch(const DraftContextPlan &plan,
                              uint32_t dispatchBegin, uint32_t dispatchEnd) {
   if (dispatchEnd < dispatchBegin || dispatchBegin < plan.replayBegin ||
@@ -93,34 +66,17 @@ draftCaptureSpansForDispatch(const DraftContextPlan &plan,
     throw std::invalid_argument("invalid target-prefill dispatch range");
   }
 
-  DispatchDraftCapturePlan result;
+  std::vector<DispatchDraftCaptureSpan> result;
   uint32_t compactRow = 0;
   for (const DraftCaptureSpan &span : plan.captureSpans) {
     const uint32_t begin = std::max(span.begin, dispatchBegin);
     const uint32_t end = std::min(span.end, dispatchEnd);
     if (begin >= end)
       continue;
-    if (result.count == result.values.size()) {
-      throw std::logic_error(
-          "more than two draft capture spans intersect one dispatch");
-    }
-    DispatchDraftCaptureSpan capture{
-        begin, end, compactRow, span.resetDraftState && begin == span.begin,
-        0,     0};
-    for (const DraftBoundaryPlan &boundary : plan.boundaries) {
-      const uint32_t segmentBegin = std::max(begin, boundary.captureBegin);
-      const uint32_t segmentEnd = std::min(end, boundary.boundary);
-      if (segmentBegin >= segmentEnd)
-        continue;
-      uint32_t &rows = boundary.purpose == DraftBoundaryPurpose::Active
-                           ? capture.activeRows
-                           : capture.materializationRows;
-      rows += segmentEnd - segmentBegin;
-    }
-    if (capture.activeRows + capture.materializationRows != end - begin) {
-      throw std::logic_error("draft capture accounting is incomplete");
-    }
-    result.values[result.count++] = capture;
+    // The rows before the prompt's end's captures are those of cached states.
+    const uint32_t activeRows = end - std::clamp(plan.boundaries.back().captureBegin, begin, end);
+    result.push_back({begin, end, compactRow, span.resetDraftState && begin == span.begin, activeRows,
+                      end - begin - activeRows});
     compactRow += end - begin;
   }
   return result;

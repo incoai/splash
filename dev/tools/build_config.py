@@ -20,8 +20,8 @@ def matches(output, config):
 
 def run_configured(output, config, command):
     record = record_path(output)
-    # An interrupted or failed compiler must not leave a partial output with
-    # an old configuration record that would make a retry look unnecessary.
+    record.parent.mkdir(parents=True, exist_ok=True)
+    # A failed compiler must not leave an old record that makes a retry look unnecessary.
     record.unlink(missing_ok=True)
     result = subprocess.run(command)
     if result.returncode:
@@ -43,10 +43,7 @@ def run_configured(output, config, command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    # Every output with the configuration it must have been built with, one
-    # Python start for all of them: every make invocation runs this as it
-    # parses the Makefile, and a start for each of its eight groups made a
-    # parse take 0.38-0.45 s against 0.19-0.26 s (M5 Max).
+    # One Python start for every output: each make invocation runs this as it parses the Makefile.
     stale = modes.add_parser("stale")
     stale.add_argument("pairs", nargs="*", metavar="CONFIG=OUTPUT")
     record = modes.add_parser("record")
