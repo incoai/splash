@@ -1869,7 +1869,8 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
     const auto *page = pool.slab<std::byte>(0, tensor, id);
     if (tensor == SPLASH_KV_KEY_SCALES || tensor == SPLASH_KV_VALUE_SCALES)
       return page + splash_kv_scale_element(head, slot) * sizeof(float);
-    return page + test::elementByte(layout, tensor, head, slot, d);
+    const uint64_t index = tensor == SPLASH_KV_KEYS ? pool.keyElement(head, slot, d) : pool.valueElement(head, slot, d);
+    return page + index * (int8 ? 1 : 2);
   };
   const auto nvfp4Row = [&](size_t s, uint32_t token, uint32_t tensor, uint32_t head) {
     return pool.row<uint8_t>(0, tensor, pageIds[s][token / 32], head, token % 32);
@@ -3253,7 +3254,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     if (!sampled(format)) checkPackedLanes(backend, heads, layout, step);
     if (format == kv::Format::Int8) checkPackedGate(backend, heads, layout, step);
   }
-  if (!selectsBlocks(layout) && heads / layout.kvHeads % 8 == 0 &&
+  if (!selectsBlocks(layout) && !kv::rotated(format) && heads / layout.kvHeads % 8 == 0 &&
       backend.capabilities().gpuClass() != GpuClass::Apple9)
     checkPackedLanes(backend, heads, layout, ops::StepKind::Decode, true);
   if (selectsBlocks(layout)) {

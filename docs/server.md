@@ -1108,14 +1108,12 @@ INT8 keys and 4-bit values, `rot4` both at 4 bits. Every family but Muse Glimmer
 takes them. On Qwen3.8-27B a token's KV takes 32.5 KB with `int8` and `rot8`,
 25 KB with `rot-k8v4` and 17.5 KB with `rot4`.
 
-Mean KL of the next token from BF16 KV, after 8K and 32K tokens:
+Mean KL of the next token from BF16 KV, over 2,048 tokens after the first 8K:
 
 | Model | `int8` | `rot8` | `rot-k8v4` | `rot4` |
 | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | 0.00047 / 0.00053 | 0.00039 / 0.00042 | 0.00205 / 0.00227 | 0.00537 / 0.00570 |
-| Inkling-2-Mini | 0.0069 / 0.0071 | 0.0061 / 0.0053 | 0.0127 / 0.0123 | 0.0180 / 0.0162 |
-| Qwen3.8-Flash-Next | 0.0122 / 0.0142 | 0.0118 / 0.0144 | 0.0250 / 0.0281 | 0.0343 / 0.0336 |
-| Qwen4-35B-A3B | 0.0146 / 0.0144 | 0.0145 / 0.0139 | 0.0239 / 0.0216 | 0.0310 / 0.0258 |
+| Qwen3.8-27B | 0.0006 | 0.0005 | 0.0022 | 0.0056 |
+| Inkling-2-Mini | 0.0069 | 0.0049 | 0.0128 | 0.0181 |
 
 On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, INT8 KV
 also quantizes the attention queries to INT8 where each split of dense attention
