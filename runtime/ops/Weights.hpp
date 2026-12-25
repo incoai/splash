@@ -56,6 +56,7 @@ struct SegmentFormats final {
   // The fewest inputs one scale covers on the int8 prefill tile; 0 for none or if the tile does not take a segment.
   uint32_t prefillInt8Inputs = 0;
   bool prefillLookups = false;  // the int8 prefill tile looks up the codes of one at least
+  bool prefillScaled = false;   // quant_prefill_int8_scaled_format of one at least
   bool matrixInt8Takes = false, int8Teams = false;
   bool split = false;           // a vocabulary head's split planes
   // Bits per weight in sixteenths, a pair's mean; 0 if unknown, which counts as the most a format stores.

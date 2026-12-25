@@ -1637,12 +1637,20 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     };
     const std::vector<uint32_t> fp32 = epilogue == LinearEpilogue::None ? sums(linear, name) : std::vector<uint32_t>{};
     // The chunk's row tiles stacked in their threadgroups and one a threadgroup, whatever this GPU's cores pick.
+    std::optional<Outcome> apart;  // where Apple11's folds round otherwise, the first of them; the others match its bits
     onEachShape(rows, K, [&](const Linear &shaped, const std::string &gpu) {
       const std::string label = name + gpu;
       const Outcome got = run(backend, shaped, plan, p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonNaN,
                               covered, label);
       checkShapes(got, shaped, rows, K, label);
-      if (got.output != out.output) fail(label + ": its bits differ");
+      // Apple10 alone folds two scales of 16 inputs, or a group of uniform Q4_K, at once, whose fp32 sums round otherwise.
+      const bool folds = shaped.calibration().projection.int8ReadsAhead != linear.calibration().projection.int8ReadsAhead &&
+                         std::ranges::any_of(formats, [](uint32_t f) {
+                           return quant_prefill_int8_inputs(f) < 32 || quant_prefill_int8_team_format(f);
+                         });
+      if (folds && !apart) apart = got;
+      if (got.output != (folds ? *apart : out).output)
+        fail(label + ": its bits differ");
       if (epilogue == LinearEpilogue::None && sums(shaped, label) != fp32) fail(label + ": its fp32 bits differ");
     });
     // One quantization a layout, then one GEMM a format, each segment's columns bitwise its own projection's.
@@ -1682,7 +1690,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                                           FloatOutput::BFloat16),
                              p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonNaN, covered,
                              name + ", K split " + std::to_string(splits)), 0.0});
-    if (!split.empty() && split.front().first.output != out.output) fail(name + ": a last half tile changed bits");
+    if (!split.empty() && linear.calibration().projection.int8ReadsAhead && split.front().first.output != out.output)
+      fail(name + ": a last half tile changed bits");
+    if (apart) split.push_back({std::move(*apart), 0.0});
     double err2 = 0, base2 = 0, ref2 = 0, rounded2 = 0;
     uint64_t nonfinite = 0;
     for (uint32_t r = 0; r < rows; ++r)
@@ -1716,7 +1726,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       fail(name + ": rows past the chunk written");
     for (const auto &[outcome, error] : split)
       if (!(std::sqrt(error / std::max(base2, 1e-30)) <= kRoundedBound))
-        fail(name + ": K split among simdgroups strays from the products of its rounded inputs");
+        fail(name + ": K split among simdgroups, or Apple11's folds, stray from the products of its rounded inputs");
     for (const uint32_t last : {1u, 4u}) {
       if (last > rows) break;
       const LinearPlan part =

@@ -1184,18 +1184,18 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkLaneScratch(loadedModel<model::MuseGlimmerWeights>());
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'297'920, 120'406'016},
-                              {464'764'928, 490'356'736, 490'356'736});
+                              {464'764'928, 492'584'960, 492'584'960});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {108'920'832, 101'777'408},
-                              {299'270'144, 240'599'040, 240'599'040});
+                              {299'270'144, 241'123'328, 241'123'328});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'888'064, 101'744'640},
-                              {320'536'576, 312'983'552, 312'983'552});
+                              {320'536'576, 313'507'840, 313'507'840});
     // PLE and the mixer share their row buffers with the block scores.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'249'344, 127'664'128}, {464'683'008, 398'671'872, 398'671'872});
+                              {136'249'344, 127'664'128}, {464'683'008, 399'458'304, 399'458'304});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {147'800'064, 143'425'536}, {460'718'080, 380'895'232, 380'895'232});
+                              {147'800'064, 143'425'536}, {460'718'080, 381'288'448, 381'288'448});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
-                              {123'863'040, 104'251'392}, {481'427'456, 510'410'752, 510'410'752});
+                              {123'863'040, 104'251'392}, {481'427'456, 512'966'656, 512'966'656});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

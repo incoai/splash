@@ -258,18 +258,23 @@ inline constexpr bool quant_register_format(uint32_t format) {
 // PQ2_0's two-bit codes q stand for q - 1, exact in int8, with one scale per 128-input block.
 inline constexpr bool quant_decode_int8_format(uint32_t format) { return format == GGUF_FMT_PQ20; }
 // X(format, name token, inputs one scale covers) of the int8 prefill tile: codes that a simdgroup reads from the
-// planes, those of them that are whole bytes, and codes that a threadgroup shares among its row tiles.
+// planes, those of them that are whole bytes, and codes that a threadgroup shares among its row tiles. Q3_K's and Q2_K's
+// shared codes hold the scale of their 16 inputs, which leaves the superblock's.
 #define QUANT_PREFILL_INT8_PLANE_FORMATS(X)                                                                         \
   X(GGUF_FMT_AF4G64, af4g64, 64) X(GGUF_FMT_AF5G64, af5g64, 64) X(GGUF_FMT_Q4K_UNIFORM, q4ku, 256)
 #define QUANT_PREFILL_INT8_BYTE_FORMATS(X) X(GGUF_FMT_AF8G64, af8g64, 64) X(GGUF_FMT_Q80, q80, 32)
 #define QUANT_PREFILL_INT8_STAGE_FORMATS(X)                                                                         \
   X(GGUF_FMT_IQ3XXS, iq3xxs, 32) X(GGUF_FMT_IQ3S, iq3s, 32) X(GGUF_FMT_IQ2XXS, iq2xxs, 32)                          \
   X(GGUF_FMT_IQ4XS, iq4xs, 32) X(GGUF_FMT_IQ4NL, iq4nl, 32) X(GGUF_FMT_Q4K, q4k, 32) X(GGUF_FMT_Q5K, q5k, 32)        \
-  X(GGUF_FMT_IQ2XS, iq2xs, 16) X(GGUF_FMT_IQ2S, iq2s, 16) X(GGUF_FMT_NVFP4, nvfp4, 16)
+  X(GGUF_FMT_IQ2XS, iq2xs, 16) X(GGUF_FMT_IQ2S, iq2s, 16) X(GGUF_FMT_NVFP4, nvfp4, 16)                              \
+  X(GGUF_FMT_Q3K, q3k, 256) X(GGUF_FMT_Q2K, q2k, 256)
 #define QUANT_PREFILL_INT8_IS(F, f, inputs) || format == (F)
 #define QUANT_PREFILL_INT8_INPUTS(F, f, inputs) format == (F) ? inputs##u :
 // Those whose tiles simdgroups of a threadgroup share (GGUF_CONSTANT_PREFILL_INT8_PARTS).
 inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return format == GGUF_FMT_Q4K_UNIFORM; }
+inline constexpr bool quant_prefill_int8_scaled_format(uint32_t format) {
+  return format == GGUF_FMT_Q3K || format == GGUF_FMT_Q2K;
+}
 inline constexpr bool quant_prefill_int8_plane_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_PLANE_FORMATS(QUANT_PREFILL_INT8_IS);
 }

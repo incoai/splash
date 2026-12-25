@@ -208,8 +208,12 @@ struct FmtQ3K {
     return scales(*((device half *)m), *((device ushort *)(m + 4 + 2 * (j & 3))),
                   *((device ushort *)(m + 12 + 2 * (j & 1))), j);
   }
+  // Both 16-groups' six bits, a byte each: a scale is d times these less 32.
+  static uint scaleBits(uint low, uint high, ushort j) {
+    return ((low >> (4 * (j >> 2))) & 0x0F0Fu) | ((high >> (2 * (j >> 1))) & 0x0303u) << 4;
+  }
   static QuantCoef scales(half d, uint low, uint high, ushort j) {
-    const uint sc = ((low >> (4 * (j >> 2))) & 0x0F0Fu) | ((high >> (2 * (j >> 1))) & 0x0303u) << 4;
+    const uint sc = scaleBits(low, high, j);
     return {fma(quant_low_bits((sc & 0xFF) | (sc & 0xFF00) << 8), float2(float(d) * 0x1p24f), float2(float(d) * -32))};
   }
 };

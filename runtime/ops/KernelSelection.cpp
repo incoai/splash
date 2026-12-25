@@ -120,11 +120,13 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 
 bool int8PrefillHolds(const KernelCalibration &calibration, LinearMatrix m, const SegmentFormats &formats) noexcept {
   return std::min(m.outputSize, m.inputSize) >= kPrefillInt8Side &&
-         formats.prefillInt8Inputs >= calibration.projection.prefillInt8Inputs;
+         formats.prefillInt8Inputs >= calibration.projection.prefillInt8Inputs &&
+         (!formats.prefillScaled || calibration.projection.int8ReadsAhead);
 }
 bool int8PrefillTakes(const KernelCalibration &calibration, LinearWorkload w, const SegmentFormats &formats) noexcept {
   const uint32_t rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   return int8PrefillHolds(calibration, w.matrix, formats) &&
+         (formats.prefillInt8Inputs >= 32 || w.rows >= calibration.projection.int8FineFromRows) &&
          (!formats.prefillLookups || uint64_t{w.matrix.outputSize / 32} * rowTiles >=
                                          uint64_t{kPrefillLookupTiles} * calibration.cores);
 }
@@ -198,6 +200,7 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
       formats.prefillInt8Inputs = std::min(
           formats.prefillInt8Inputs, lookups && !wholeStages ? 0 : quant_prefill_int8_inputs(s.kernelFormat()));
       formats.prefillLookups |= lookups;
+      formats.prefillScaled |= quant_prefill_int8_scaled_format(s.kernelFormat());
       formats.matrixInt8Takes &= quant_prefill_int8_plane_format(s.kernelFormat());
       formats.int8Teams &= quant_prefill_int8_team_format(s.kernelFormat());
       formats.split |= s.codes == QuantizedSegment::Codes::Split || s.codes == QuantizedSegment::Codes::Leading;

@@ -17,6 +17,7 @@ constant uint kInt8Parts [[function_constant(GGUF_CONSTANT_PREFILL_INT8_PARTS)]]
 constant uint kInt8Pair [[function_constant(GGUF_CONSTANT_PREFILL_INT8_PAIR)]];
 constant uint kInt8Halves [[function_constant(GGUF_CONSTANT_PREFILL_INT8_HALVES)]];
 constant uint kInt8Team = kInt8Pair ? 2 : kInt8Parts;
+constant uint kInt8Ahead [[function_constant(GGUF_CONSTANT_PREFILL_INT8_AHEAD)]];
 constant constexpr int kInt8FragN = 32, kInt8FragK = 16, kInt8RowFrags = 2, kInt8Elements = 16;
 // Runs of four columns that a row of a fragment's sums holds in a lane.
 constant constexpr ushort kInt8Runs = kInt8FragN / MatmulLaneQuads::Stride;
@@ -45,8 +46,8 @@ struct Int8DeviceRows {
   device const char *codes;
   device const float2 *scales;
   uint input_size, storage_rows, last;
-  uint quad(uint m, uint at) const {
-    return *((device const uint *)(codes + ulong(min(m, last)) * input_size + at));
+  template <class T = uint> T quad(uint m, uint at) const {
+    return *((device const T *)(codes + ulong(min(m, last)) * input_size + at));
   }
   float2 scale(uint m, uint g) const { return scales[ulong(g) * storage_rows + min(m, last)]; }
 };
@@ -99,14 +100,17 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
   const uint m_base = row0 + coord.y;
   // `first` sets the fragment's sums instead of adding to them.
-  const auto step = [&](int f, uint at, bool first) __attribute__((always_inline)) {
-#pragma unroll
-    for (int r = 0; r < 2; ++r) int8_put(ct_a, r * 4, rows.quad(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, at));
+  const auto multiply = [&](int f, bool first) __attribute__((always_inline)) {
     if (first) {
       if (f == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
     } else {
       if (f == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
     }
+  };
+  const auto step = [&](int f, uint at, bool first) __attribute__((always_inline)) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) int8_put(ct_a, r * 4, rows.quad(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, at));
+    multiply(f, first);
   };
   // sz0 and sz1 must not be an array: the GPU compiler would keep it in memory, several times slower.
   struct Coefficients {
@@ -189,6 +193,48 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         hb[q] = uint2(prefill_int8_fifths(b & 0xFF), prefill_int8_fifths(b >> 8));
       }
     }
+    // Loads a superblock's pairs beside each of its groups' last products and folds every group at once: a second set of
+    // sums over the superblock, as uniform_fold holds, took 13% longer a layer of 2,048 rows on an M5 Ultra.
+    if constexpr (kUniform && !Parts)
+      if (kInt8Ahead) {
+        uint4 quads[Fragments][2];
+        float2 sa[Fragments][2];
+#pragma unroll
+        for (int f = 0; f < Fragments; ++f)
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            const uint m = m_base + f * GGUF_FRAGMENT_ROWS + r * 8;
+            quads[f][r] = rows.template quad<uint4>(m, g * GGUF_PREFILL_INT8_GROUP + cx * 16);
+            sa[f][r] = rows.scale(m, g);
+          }
+        half4 a0, b0, a1, b1;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) int8_put(ct_b, q * 4, (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu);
+          if (t == 3) {
+            device const half4 *of = reinterpret_cast<device const half4 *>(pairs + ulong(g / 4) * T);
+            a0 = of[0], b0 = of[1], a1 = of[8], b1 = of[9];
+          }
+#pragma unroll
+          for (int f = 0; f < Fragments; ++f) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) int8_put(ct_a, r * 4, quads[f][r][t]);
+            multiply(f, t == 0);
+          }
+        }
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e) {
+          const half4 of = e >> 3 ? (e & 2 ? b1 : a1) : (e & 2 ? b0 : a0);
+          const float s = float(e & 1 ? of.z : of.x), z = s * float(e & 1 ? of.w : of.y);
+#pragma unroll
+          for (int f = 0; f < Fragments; ++f) {
+            const float2 own = sa[f][(e & 7) >> 2];
+            sums[f][e] = fma(own.x * s, float(f ? acc1[e] : acc0[e]), fma(z, own.y, sums[f][e]));
+          }
+        }
+        continue;
+      }
     Coefficients c;
     if constexpr (Early) coefficients(g, c);
 #pragma unroll

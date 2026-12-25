@@ -71,8 +71,10 @@ struct SharedStageLaw final {
 struct ProjectionCalibration final {
   // Of one core's bf16 matmuls: an addition and a multiplication a weight and row.
   uint64_t operationsPerSecond;
-  // The int8 prefill tile needs weights whose scales cover this many inputs, as it converts its sums once a scale.
+  // The int8 prefill tile needs weights whose scales cover this many inputs, as it folds its sums once a scale.
   uint32_t prefillInt8Inputs;
+  // Weights whose scales cover fewer than 32 inputs take it in chunks of this many rows and more.
+  uint32_t int8FineFromRows = 0;
   // Whether the int8 decode tiles take less time than the bf16 ones. Only for MatmulLanes::Quads.
   bool decodeInt8 = false;
   // The matrix tile needs MatmulLanes::Quads. The oQh projections' tile splits by this law on every GPU family.
@@ -82,8 +84,8 @@ struct ProjectionCalibration final {
   bool prefillFused;
   // Where codes lie in the planes, the int8 prefill tile walks 32 row tiles down a column, not 8, two a threadgroup.
   bool int8PairsRowTiles = false;
-  // Whether the int8 prefill tile of looked-up codes loads the next product's rows beside a product. On Apple11 shader
-  // validation compiles that form to other sums.
+  // Whether the int8 prefill tiles overlap loads and products (GGUF_CONSTANT_PREFILL_INT8_AHEAD), which Q3_K's and
+  // Q2_K's need. On Apple11 shader validation compiles that form to other sums.
   bool int8ReadsAhead = false;
   // The rows of one threadgroup of the matrix tile's int8 form.
   uint32_t matrixInt8Rows = 32;
@@ -240,8 +242,9 @@ inline constexpr SharedStageLaw kApple10SharedStage{
     .ownGroups = 4, .cachedRowBytes = kNever, .fromThreadgroups = 4};
 inline constexpr ProjectionCalibration kApple10Projection{
     .operationsPerSecond = 1'640'000'000'000,
-    // Finer scales fold so often that the int8 matmuls save nothing.
-    .prefillInt8Inputs = 32,
+    .prefillInt8Inputs = 16,
+    // Below it their folds and a stage that fewer row tiles share cost what the int8 matmuls save, on any core count.
+    .int8FineFromRows = 1024,
     .decodeInt8 = true,
     .matrixSplits = kMatrixLaw,
     .prefillSharedStage = kApple10SharedStage,
@@ -269,7 +272,7 @@ inline constexpr uint32_t kApple11PairedTailInputs = 8192;
 inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.operationsPerSecond = 1'775'000'000'000;
-  row.prefillInt8Inputs = 16;
+  row.int8FineFromRows = 0;
   row.decodeInt8 = false;
   row.prefillSharedStage = kApple11SharedStage;
   row.int8PairsRowTiles = true;
