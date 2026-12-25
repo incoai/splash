@@ -162,7 +162,7 @@ void printUsage(std::string_view executable) {
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N] [--output-keep-list FILE]"
-      " [--mtp-keep-list FILE] [--sparse-kv-memory BYTES|auto]"
+      " [--mtp-keep-list FILE] [--ane-delta on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
@@ -255,6 +255,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.expertsPerToken = arguments.expertsPerToken;
   config.resources.outputKeepList = arguments.outputKeepList;
   config.resources.mtpKeepList = arguments.mtpKeepList;
+  config.resources.aneDelta = arguments.aneDelta;
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
@@ -418,7 +419,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir, admit,
-                                               resources.outputKeepList, resources.mtpKeepList);
+                                               resources.outputKeepList, resources.mtpKeepList, resources.aneDelta);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +

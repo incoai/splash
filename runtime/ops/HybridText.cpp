@@ -514,7 +514,7 @@ void HybridText::foresee(CommandGraph &graph, const WideReader &reader, const La
   overRoutes(graph);
 }
 
-void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
+void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool combine) const {
   const uint32_t count = rows * served_;
   // Only gather once the mixer and shared FFN have released packed scratch.
   if (rows >= 128) {
@@ -592,7 +592,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       overRoutes(graph);
     }
   }
-  routedCombine(graph, w, rows);
+  if (combine) routedCombine(graph, w, rows);
 }
 
 void HybridText::routedCombine(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {

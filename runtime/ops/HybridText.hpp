@@ -188,7 +188,12 @@ public:
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routedCombine(metal::CommandGraph &graph, const LatentWeights &w, uint32_t rows) const;
-  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  // Without `combine` the experts' output waits in its buffer for
+  // routedCombine, past the mixer (ops/AneDelta.hpp).
+  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+                     bool combine = true) const;
+  // Trades the experts' output buffer for `other`, and back again.
+  void swapExpertOut(metal::MetalBuffer &other) noexcept { std::swap(expertOut_, other); }
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
   // The routes the next expert layer would take from the residual as it is

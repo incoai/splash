@@ -884,6 +884,18 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--mtp-keep-list"),
     ),
     ServeOption(
+        "--ane-delta",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="NemoChonk Nano: the delta layers' input projections of a "
+            "prompt run on the Neural Engine beside the GPU's routed experts; "
+            "experimental (default: off)",
+        ),
+        engine=EngineArgument("--ane-delta", text=_spelled("on")),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(

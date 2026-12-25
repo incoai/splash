@@ -734,6 +734,56 @@ kernel void text_unpack_k(device const uchar *weight [[buffer(0)]], device bfloa
   out[i] = bfloat4(fma(float4(as_type<uchar4>(at < 4u ? lo[at] : hi[at - 4u])), c.s.x, c.m.x));
 }
 
+// The delta projection on the Neural Engine (ops/AneDelta.cpp): its weights in
+// fp16, four a thread, from the rows as text_unpack_k and text_unpack_q8 read
+// them, and the transposes of its input and output.
+template <class F>
+kernel void ane_delta_stage_k(device const uchar *weight [[buffer(0)]], device half4 *out [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+  const uint j = i / 8u, at = i % 8u;
+  device const uint4 *b = reinterpret_cast<device const uint4 *>(weight + ulong(j >> 3) * F::Bytes);
+  const QuantCoef c = quant_k4_coef(b[0], ushort(j & 7u));
+  uint4 lo, hi;
+  F::codes(b, j & 7u, lo, hi);
+  out[i] = half4(fma(float4(as_type<uchar4>(at < 4u ? lo[at] : hi[at - 4u])), c.s.x, c.m.x));
+}
+
+kernel void ane_delta_stage_q8(device const char4 *codes [[buffer(0)]], device const bfloat *scales [[buffer(1)]],
+                               device half4 *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  out[i] = half4(float4(codes[i]) * float(scales[i / 8]));
+}
+
+// 32 x 32 tiles of rows x channels, 32 x 8 threads each, as ane_ffn_pack.
+kernel void ane_delta_in(device const bfloat *input [[buffer(0)]], device half *out [[buffer(1)]],
+                         constant AneDeltaParams &p [[buffer(2)]], uint2 tile [[threadgroup_position_in_grid]],
+                         uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[32][33];
+  const uint row = tile.x * 32u, channel = tile.y * 32u;
+  for (uint j = position.y; j < 32u; j += 8u)
+    staged[j][position.x] = half(float(input[ulong(row + j) * p.width + channel + position.x]));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = position.y; j < 32u; j += 8u)
+    out[ulong(channel + j) * p.stride + row + position.x] = staged[position.x][j];
+}
+
+kernel void ane_delta_out(device const half *channels [[buffer(0)]], device bfloat *out [[buffer(1)]],
+                          constant AneDeltaParams &p [[buffer(2)]], uint2 tile [[threadgroup_position_in_grid]],
+                          uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[32][33];
+  const uint row = tile.x * 32u, channel = tile.y * 32u;
+  for (uint j = position.y; j < 32u; j += 8u)
+    staged[j][position.x] = channels[ulong(channel + j) * p.stride + row + position.x];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = position.y; j < 32u; j += 8u)
+    out[ulong(row + j) * p.width + p.first + channel + position.x] = bfloat(float(staged[position.x][j]));
+}
+
+#define ANE_DELTA_STAGE(F, f)                                                                                         \
+  template [[host_name("ane_delta_stage_" f)]] kernel decltype(ane_delta_stage_k<F>) ane_delta_stage_k<F>;
+ANE_DELTA_STAGE(TrunkQ4K, "q4k")
+ANE_DELTA_STAGE(TrunkQ5K, "q5k")
+#undef ANE_DELTA_STAGE
+
 // text_project_q8_tile_impl over F's rows.
 template <class F, ushort M>
 kernel void text_project_k_tile(device bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],

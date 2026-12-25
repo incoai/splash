@@ -41,7 +41,7 @@ public:
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
                   metal::AllocationAdmission admit = metal::admittedWithin,
                   const std::filesystem::path &outputKeepList = {},
-                  const std::filesystem::path &mtpKeepList = {});
+                  const std::filesystem::path &mtpKeepList = {}, bool aneDelta = false);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

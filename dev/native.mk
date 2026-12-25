@@ -173,6 +173,8 @@ TEST_DELTA_PRODUCT := $(ENGINE_TEST_BUILD)/delta-product
 TEST_HYBRID_TEXT := $(ENGINE_TEST_BUILD)/hybrid-text
 TEST_RESIDENT_DISK := $(ENGINE_TEST_BUILD)/resident-disk
 TEST_NANO_FORMATS := $(ENGINE_TEST_BUILD)/nano-formats
+TEST_ANE_PROJECTION := $(ENGINE_TEST_BUILD)/ane-projection
+TEST_ANE_DELTA := $(ENGINE_TEST_BUILD)/ane-delta
 TEST_SPARSE_SELECT := $(ENGINE_TEST_BUILD)/sparse-select
 TEST_GDN_METAL_TEST := $(ENGINE_TEST_BUILD)/gdn-metal
 TEST_STATE_CODEC_TEST := $(ENGINE_TEST_BUILD)/state-codec-metal
@@ -362,6 +364,8 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_DELTA_PRODUCT) \
 	$(TEST_HYBRID_TEXT) \
 	$(TEST_NANO_FORMATS) \
+	$(TEST_ANE_PROJECTION) \
+	$(TEST_ANE_DELTA) \
 	$(TEST_SPARSE_SELECT) \
 	$(TEST_GDN_METAL_TEST) \
 	$(TEST_STATE_CODEC_TEST) \
@@ -589,7 +593,11 @@ $(TEST_DELTA_PRODUCT): dev/tests/engine/delta_product_metal_test.mm $(ENGINE_LIB
 $(TEST_HYBRID_TEXT): dev/tests/engine/hybrid_text_metal_test.mm $(ENGINE_LIBRARY) $(LIB)
 $(TEST_NANO_FORMATS): dev/tests/engine/nano_formats_metal_test.mm \
 		dev/tests/engine/GgufFormatReference.hpp $(ENGINE_LIBRARY) $(LIB)
+$(TEST_ANE_PROJECTION): dev/tests/engine/ane_projection_test.mm \
+		dev/tests/engine/GgufFormatReference.hpp $(ENGINE_LIBRARY) $(LIB)
 $(TEST_SPARSE_SELECT): dev/tests/engine/sparse_select_metal_test.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_ANE_DELTA): dev/tests/engine/ane_delta_metal_test.mm \
+		dev/tests/engine/GgufFormatReference.hpp $(ENGINE_LIBRARY) $(LIB)
 $(TEST_RESIDENT_DISK): dev/tests/engine/resident_disk_metal_test.mm $(ENGINE_LIBRARY) $(LIB)
 $(TEST_GDN_METAL_TEST): dev/tests/engine/gdn_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
@@ -696,7 +704,7 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_INKLING2_TARGET) \
 		$(TEST_MUSE_GLIMMER_TARGET) \
 		$(TEST_CONVOLUTION_MIX_KERNELS) \
-		$(TEST_DELTA_PRODUCT) $(TEST_HYBRID_TEXT) $(TEST_NANO_FORMATS) $(TEST_SPARSE_SELECT) \
+		$(TEST_DELTA_PRODUCT) $(TEST_HYBRID_TEXT) $(TEST_NANO_FORMATS) $(TEST_ANE_PROJECTION) $(TEST_ANE_DELTA) $(TEST_SPARSE_SELECT) \
 		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
 		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
 		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_HEAD_TEST) \
@@ -1041,6 +1049,17 @@ RESIDENT_DISK_PACK := $(BUILD)/nano-pack
 test-resident-disk: $(TEST_RESIDENT_DISK) $(LIB)
 	$(PYTHON) -m dev.tests.nano_pack $(RESIDENT_DISK_PACK)
 	$(TEST_RESIDENT_DISK) $(LIB) $(RESIDENT_DISK_PACK)
+
+# Runs the GPU and the Neural Engine: not part of `make test`.
+.PHONY: test-ane-projection
+test-ane-projection: $(TEST_ANE_PROJECTION) $(LIB)
+	$(TEST_ANE_PROJECTION) $(LIB)
+
+# The split in the engine, on resident-disk's synthetic pack (7 GB of memory).
+.PHONY: test-ane-delta
+test-ane-delta: $(TEST_ANE_DELTA) $(LIB)
+	$(PYTHON) -m dev.tests.nano_pack $(RESIDENT_DISK_PACK)
+	$(TEST_ANE_DELTA) $(LIB) $(RESIDENT_DISK_PACK)
 
 .PHONY: benchmark-nano-q8
 benchmark-nano-q8: $(TEST_NANO_Q8) $(LIB)

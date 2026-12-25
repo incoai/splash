@@ -227,6 +227,9 @@ struct RuntimeResourcesConfig {
   // --mtp-keep-list: the draft head's base tokens (model::readNemoDraftList);
   // empty, the head's first rows.
   std::filesystem::path mtpKeepList;
+  // --ane-delta: the resident target's delta input projections of a prompt on
+  // the Neural Engine (ops/AneDelta.hpp).
+  bool aneDelta = false;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block

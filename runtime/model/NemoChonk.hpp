@@ -164,8 +164,13 @@ public:
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
-            const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {});
+            const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {},
+            bool aneDelta = false);
   ~NemoChonk();
+  // --ane-delta: the Neural Engine's evaluations in commands found sound, and
+  // the test seam that fails the next one.
+  [[nodiscard]] uint64_t aneDeltaEvaluations() const noexcept;
+  void failNextAneDelta() noexcept;
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;
   void setKvMemory(WeightMemory *kv) noexcept;
@@ -233,6 +238,9 @@ public:
   [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
 
 private:
+  // Judges the split of the command committed last, once it completed, and
+  // runs it again on the GPU if the split failed.
+  void resolveAne();
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

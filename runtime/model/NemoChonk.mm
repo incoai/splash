@@ -23,6 +23,8 @@
 #include "ops/RoPE.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/SparseSelect.hpp"
+#include "ops/AneDelta.hpp"
+#include "StderrLine.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -2051,6 +2053,75 @@ struct NemoChonk::Impl final {
 
   std::unique_ptr<ops::Pixtral> encoder;
   std::vector<Lane> lanes;
+
+  // --ane-delta (ops/AneDelta.hpp): each layer's place among those the split
+  // takes, UINT32_MAX elsewhere, and whether the mixer being encoded has its
+  // projection from it.
+  std::unique_ptr<ops::AneDelta> aneDelta;
+  std::vector<uint32_t> aneOrdinal;
+  bool aneProjected = false;
+  // What runs the last command again on the GPU if its split fails.
+  struct AneRetry final {
+    struct Item final {
+      uint32_t lane = 0, used = 0;
+      bool last = false, predict = false;
+      std::vector<uint32_t> tokens, pages;
+      NemoDraftOptions options{};
+      std::vector<uint8_t> state;
+    };
+    std::vector<Item> items;
+  } aneRetry;
+
+  // Only delta layers with routed experts, whose work runs beside the split.
+  void startAne() {
+    std::vector<const TextMatrix *> projections;
+    aneOrdinal.assign(weights.layers.size(), UINT32_MAX);
+    for (size_t i = 0; i < weights.layers.size(); ++i) {
+      const Layer &layer = weights.layers[i];
+      if (!layer.mixer || !layer.ffn || !layer.ffn->shortcut) continue;
+      if (const auto *d = std::get_if<Delta>(&layer.mixer->attention)) {
+        aneOrdinal[i] = static_cast<uint32_t>(projections.size());
+        projections.push_back(&d->input);
+      }
+    }
+    try {
+      aneDelta = std::make_unique<ops::AneDelta>(backend, std::move(projections), capacity);
+    } catch (const std::exception &error) {
+      logWarning("Neural Engine delta projection off: ", error.what());
+    }
+  }
+
+  // The layer's place in the split, where this prompt chunk takes it.
+  [[nodiscard]] uint32_t aneLayer(size_t layerIdx, uint32_t rows) const {
+    return aneDelta && aneDelta->takes(rows) ? aneOrdinal[layerIdx] : UINT32_MAX;
+  }
+
+  // A delta layer's input projection on the Neural Engine beside its router
+  // and routed experts; then `rest`, the layer's mixer and shared FFN, and the
+  // experts' sum. The reads of streamed experts have nothing beside them.
+  void encodeAne(CommandGraph &graph, uint32_t ordinal, const ops::LatentWeights &w, uint32_t rows,
+                 bool groupContinue, uint32_t groupRows, const std::function<void()> &rest) {
+    aneDelta->begin(graph, ordinal, text.input);
+    text.routedPrepare(graph, w, rows);
+    if (w.stream)
+      w.stream->addLoad(graph, w.streamLayer, rows, true, text.routesBuffer(), text.tileDescsBuffer(), {},
+                        groupContinue, groupRows);
+    text.swapExpertOut(aneDelta->expertOut());
+    text.routedExecute(graph, w, rows, false);
+    aneDelta->join(graph);
+    std::swap(text.delta.packed, aneDelta->packed());
+    aneProjected = true;
+    rest();
+    aneProjected = false;
+    std::swap(text.delta.packed, aneDelta->packed());
+    text.routedCombine(graph, w, rows);
+    text.swapExpertOut(aneDelta->expertOut());
+  }
+
+  [[nodiscard]] metal::CommandTicket submit(CommandGraph &graph, metal::CommandCompletion completion) {
+    if (aneDelta && aneDelta->encoded()) return aneDelta->commit(graph, std::move(completion));
+    return backend.submitCommandAsync(graph.command(), std::move(completion));
+  }
   std::vector<ops::SparseHistory> history;
   bool kvHistoryReleased = false;
   MetalBuffer prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden;
@@ -2089,11 +2160,28 @@ struct NemoChonk::Impl final {
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
        std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep,
-       std::vector<uint32_t> drafts)
+       std::vector<uint32_t> drafts, bool useAneDelta)
       : keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window, expertStreaming.perToken) {
+    // The split's buffers come out of the experts' memory, so that the model
+    // keeps to the plan made without it.
+    if (useAneDelta && hasExternalDraft) {
+      logWarning("Neural Engine delta projection off: it does not run beside an external draft model.");
+      useAneDelta = false;
+    }
+    if (useAneDelta && expertStreaming.memoryBytes) {
+      const uint64_t planned = ops::AneDelta::plannedBytes(rows);
+      if (expertStreaming.memoryBytes >= NemoChonk::minimumExpertMemoryBytes() + planned) {
+        expertStreaming.memoryBytes -= planned;
+        expertStreaming.floorBytes = std::min(expertStreaming.floorBytes, expertStreaming.memoryBytes);
+      } else {
+        logWarning("Neural Engine delta projection off: the experts' memory has no room for its ", planned >> 20,
+                   " MiB.");
+        useAneDelta = false;
+      }
+    }
     chunkStreams.reserve(prefillChunks);
     chunkStreams.push_back(text.streams);
     for (uint32_t c = 1; c < prefillChunks; ++c) {
@@ -2619,6 +2707,7 @@ struct NemoChonk::Impl final {
       for (uint32_t l = 0; l < numLanes; ++l) resetLane(l);
     });
     weightMem = std::make_unique<NemoWeightMemory>(storage, stepScratch.get(), expertStore);
+    if (useAneDelta) startAne();
   }
 
   void initProxyHead() {
@@ -3063,6 +3152,7 @@ struct NemoChonk::Impl final {
       encoder->encode(graph, {2u, 2u}, text.input, batchReadout);
     }
 
+    if (aneDelta) aneDelta->prepare(graph);
     backend.preparePipelines(graph.dispatches());
     if (expertStore) {
       // Trigger MetalBackend's awake host-step spin check (host_step_wait)
@@ -3186,6 +3276,7 @@ struct NemoChonk::Impl final {
     }
 
     CommandGraph graph(4096);
+    if (aneDelta) aneDelta->start();
     if (hasExternalDraft) {
       std::array<uint32_t, maximumLanes> batchLanes{};
       for (size_t b = 0; b < batch.size(); ++b) batchLanes[b] = batch[b].lane;
@@ -3244,7 +3335,7 @@ struct NemoChonk::Impl final {
         };
         auto runMixer = [&](const Mixer &m) {
           if (const auto *d = std::get_if<Delta>(&m.attention)) {
-            text.project(graph, d->input, text.input, text.delta.packed, chunk.rows);
+            if (!aneProjected) text.project(graph, d->input, text.input, text.delta.packed, chunk.rows);
             const bool canBatchDelta =
                 chunk.parts.size() > 1 &&
                 std::ranges::all_of(chunk.parts, [](const ChunkPart &p) { return p.rows <= 8; });
@@ -3297,7 +3388,15 @@ struct NemoChonk::Impl final {
             }
           }
         }
-        if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
+        if (const uint32_t ordinal = aneLayer(layerIdx, chunk.rows); ordinal != UINT32_MAX) {
+          const auto &ffn = *layer.ffn;
+          encodeAne(graph, ordinal, ffn.shortcut->weights, chunk.rows, c > 0, totalRows, [&] {
+            runMixer(*layer.mixer);
+            emitRead(ffn.reader, text.input);
+            text.dense(graph, ffn.up, ffn.down, chunk.rows);
+          });
+          pendingWriter = &ffn.writer;
+        } else if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
           const auto &ffn = *layer.ffn;
           const auto &rw = ffn.shortcut->weights;
           text.routedPrepare(graph, rw, chunk.rows);
@@ -3485,7 +3584,7 @@ struct NemoChonk::Impl final {
       }
     }
 
-    auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));
+    auto ticket = submit(graph, std::move(completion));
     for (const auto &item : batch) lanes[item.lane].used += lanes[item.lane].batchRows;
     return ticket;
   }
@@ -3722,7 +3821,7 @@ struct NemoChonk::Impl final {
     const bool isPrefillStep = phase == Phase::Prefill;
     auto runMixer = [&](const Mixer &m) {
       if (const auto *d = std::get_if<Delta>(&m.attention)) {
-        text.project(graph, d->input, text.input, text.delta.packed, totalRows);
+        if (!aneProjected) text.project(graph, d->input, text.input, text.delta.packed, totalRows);
         const bool canBatchDelta =
             batch.size() > 1 &&
             std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
@@ -3773,6 +3872,17 @@ struct NemoChonk::Impl final {
             break;
           }
         }
+      }
+      if (const uint32_t ordinal = isPrefillStep ? aneLayer(layerIdx, totalRows) : UINT32_MAX;
+          ordinal != UINT32_MAX) {
+        const auto &ffn = *layer.ffn;
+        encodeAne(graph, ordinal, ffn.shortcut->weights, totalRows, false, 0, [&] {
+          runMixer(*layer.mixer);
+          emitRead(ffn.reader, text.input);
+          text.dense(graph, ffn.up, ffn.down, totalRows);
+        });
+        pendingWriter = &ffn.writer;
+        continue;
       }
       if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
         const auto &ffn = *layer.ffn;
@@ -3978,7 +4088,7 @@ struct NemoChonk::Impl final {
       }
     }
 
-    auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));
+    auto ticket = submit(graph, std::move(completion));
     for (const auto &item : batch) lanes[item.lane].used += lanes[item.lane].batchRows;
     return ticket;
   }
@@ -3987,12 +4097,13 @@ struct NemoChonk::Impl final {
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
                      std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
-                     const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList)
+                     const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList,
+                     bool aneDelta)
     : impl_(std::make_unique<Impl>(
           backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk, expertStreaming,
           std::move(draftDirectory), prefillChunks,
           outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
-          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList))) {}
+          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta)) {}
 
 NemoChonk::~NemoChonk() = default;
 std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {
@@ -4025,6 +4136,7 @@ uint32_t NemoChonk::context() const noexcept { return impl_->context; }
 uint32_t NemoChonk::poolPages() const noexcept { return impl_->poolPages; }
 
 void NemoChonk::reset(bool predict, uint32_t lane) {
+  resolveAne();
   dropImages(lane);
   impl_->resetLane(lane);
   impl_->laneAt(lane).predict = predict && impl_->hasPredictor;
@@ -4086,7 +4198,7 @@ std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
     const auto part = tokens.first(std::min<size_t>(impl_->capacity, tokens.size()));
     tokens = tokens.subspan(part.size());
     const LaneSubmit item{0u, part, tokens.empty(), identityPages, 0u, {}};
-    static_cast<void>(impl_->forwardBatch({&item, 1}, {}, Phase::Prefill).wait());
+    static_cast<void>(submitBatch({&item, 1}, {}, Phase::Prefill).wait());
     finishStep(0);
   }
   return logits(0);
@@ -4094,7 +4206,45 @@ std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
 
 metal::CommandTicket NemoChonk::submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
                                              Phase phase) {
-  return impl_->forwardBatch(batch, std::move(completion), phase);
+  resolveAne();
+  auto &model = *impl_;
+  // What a prompt command that may split starts from, to run it again on the
+  // GPU if its split fails: a lane's recurrent state is updated in place.
+  Impl::AneRetry retry;
+  uint64_t rows = 0;
+  for (const auto &item : batch) rows += item.tokens.size();
+  if (phase == Phase::Prefill && model.aneDelta && !model.aneDelta->retired() && rows >= model.capacity)
+    for (const auto &item : batch) {
+      const auto &L = model.laneAt(item.lane);
+      std::vector<uint8_t> state(snapshotBytes());
+      captureState(item.lane, state);
+      retry.items.push_back({item.lane, L.used, item.last, L.predict, {item.tokens.begin(), item.tokens.end()},
+                             {item.pages.begin(), item.pages.end()}, item.options, std::move(state)});
+    }
+  auto ticket = model.forwardBatch(batch, std::move(completion), phase);
+  if (model.aneDelta && model.aneDelta->pending()) model.aneRetry = std::move(retry);
+  return ticket;
+}
+
+void NemoChonk::resolveAne() {
+  auto &model = *impl_;
+  if (!model.aneDelta || !model.aneDelta->pending()) return;
+  const Impl::AneRetry retry = std::exchange(model.aneRetry, {});
+  if (model.aneDelta->finish()) return;
+  std::vector<LaneSubmit> batch;
+  for (const auto &item : retry.items) {
+    restoreState(item.lane, item.used, item.state, item.predict);
+    batch.push_back({item.lane, item.tokens, item.last, item.pages, 0u, item.options});
+  }
+  static_cast<void>(model.forwardBatch(batch, {}, Phase::Prefill).wait());
+}
+
+uint64_t NemoChonk::aneDeltaEvaluations() const noexcept {
+  return impl_->aneDelta ? impl_->aneDelta->served() : 0;
+}
+
+void NemoChonk::failNextAneDelta() noexcept {
+  if (impl_->aneDelta) impl_->aneDelta->failNext();
 }
 
 std::span<const float> NemoChonk::logits(uint32_t lane) const {
@@ -4187,6 +4337,7 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copy
 }
 
 void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
+  resolveAne();
   auto &L = impl_->laneAt(laneIndex);
   if (!L.batchRows) return;
   if (!L.prevReadoutOnGpu) {
@@ -4285,6 +4436,7 @@ void NemoChonk::captureState(uint32_t laneIndex, std::span<uint8_t> dst) const {
 }
 
 void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<const uint8_t> src, bool predict) {
+  resolveAne();
   auto &L = impl_->laneAt(laneIndex);
   if (boundary > impl_->context || src.size() != snapshotBytes())
     throw std::invalid_argument("invalid NemoChonk state restore");

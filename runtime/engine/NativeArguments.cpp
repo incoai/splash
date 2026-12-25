@@ -205,6 +205,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.outputKeepList = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--mtp-keep-list") {
       result.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--ane-delta") {
+      result.aneDelta = enabled();
     } else if (option == "--expert-file-cache") {
       result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
@@ -279,6 +281,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--output-keep-list requires a NemoChonk target");
   } else if (!result.mtpKeepList.empty()) {
     throw UsageError("--mtp-keep-list requires a NemoChonk target");
+  } else if (result.aneDelta) {
+    throw UsageError("--ane-delta requires a NemoChonk target");
   } else {
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);

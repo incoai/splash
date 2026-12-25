@@ -69,6 +69,16 @@ struct TextProjectionParams {
   uint32_t stride = 0;
 };
 
+// The delta projection's transposes to and from the Neural Engine's
+// channel-major surfaces (ops/AneDelta.hpp): `stride` halves a channel; the
+// GPU's rows of `width` values, of which ane_delta_out writes the channels from
+// column `first`.
+struct AneDeltaParams {
+  uint32_t stride;
+  uint32_t first;
+  uint32_t width;
+};
+
 struct TextSplit2Params {
   uint32_t inputs;
   uint32_t out0;
