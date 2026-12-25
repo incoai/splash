@@ -20,21 +20,23 @@ public:
   static constexpr bool imageRowSeparators = NemoChonk::imageRowSeparators;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   using ExpertStreaming = NemoExpertStreaming;
-  static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
+  static NemoLayout weightLayout(const std::filesystem::path &directory) {
+    return NemoChonk::weightLayout(directory);
+  }
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false) {
-    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, streamedExperts);
+    return NemoChonk::nonExpertBytes(context, lanes, layout, externalDraft, imagePatches, streamedExperts);
   }
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
-                  metal::AllocationAdmission admit = metal::admittedWithin);
+                  metal::AllocationAdmission admit = metal::admittedWithin, bool int8Activations = false);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

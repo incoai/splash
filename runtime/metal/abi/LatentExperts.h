@@ -14,7 +14,15 @@
 // Each thread stages one column of a 32-value MXFP4 block.
 #define LATENT_EXPAND_TILE 32u
 #define LATENT_CONTRACT_TILE 64u
+#define LATENT_INT8_TILE 64u
 #define WIDE_WIDTH 3072u
+
+// One W2 output channel, and its half-open range of exceptional block IDs.
+struct LatentInt8Correction {
+  uint32_t channel;
+  uint32_t begin;
+  uint32_t end;
+};
 
 // Streamed MXFP4 routed expert slot layout (w1 codes, w1 scales, w2 codes, w2 scales).
 // Stride adds one 16 KiB host page so direct F_NOCACHE pread lands page-aligned
@@ -45,6 +53,41 @@ struct TextProjectionParams {
   uint32_t outputs;
   uint32_t rows;
 };
+
+// Direct INT8xINT8->INT32 NAX prefill tile for split Q8_0 trunk projections
+// (per-64 dynamic INT8 activations x per-32 BF16-scaled INT8 weights -> FP32 fold).
+#define TEXT_INT8_ROWS 32u
+#define TEXT_INT8_FRAG_ROWS 16u
+#define TEXT_INT8_FRAG_N 32u
+#define TEXT_INT8_STACK 4u
+#define TEXT_INT8_ACROSS 2u
+#define TEXT_INT8_TILE_M (TEXT_INT8_ROWS * TEXT_INT8_STACK)
+#define TEXT_INT8_TILE_N (TEXT_INT8_FRAG_N * TEXT_INT8_ACROSS)
+
+struct TextInt8QuantParams {
+  uint32_t rows;
+  uint32_t inputs;
+  uint32_t storage_rows;
+  uint32_t padding;
+};
+
+struct TextInt8GemmParams {
+  uint32_t rows;
+  uint32_t outputs;
+  uint32_t inputs;
+  uint32_t walk_tgs;
+};
+
+// Tiled INT8 activation codes: [M / 32][K / 32][8 y][4 cx][2 half_k][4 r][4 bytes].
+inline constexpr uint64_t text_int8_tiles_codes(uint32_t groups32, uint32_t m, uint32_t k) {
+  return (((uint64_t(m / TEXT_INT8_ROWS) * groups32 + k / 32u) * 8u + m % 8u) * 4u + (k / 4u) % 4u) * 32u +
+         ((k / 16u) % 2u) * 16u + ((m % TEXT_INT8_ROWS) / 8u) * 4u + (k % 4u);
+}
+
+// Per-64 activation FP32 scales: [M / 32][K / 64][8 y][4 r] (r in 0..3 is one contiguous float4).
+inline constexpr uint64_t text_int8_tiles_scale64(uint32_t groups64, uint32_t m, uint32_t g64) {
+  return ((uint64_t(m / TEXT_INT8_ROWS) * groups64 + g64) * 8u + m % 8u) * 4u + (m % TEXT_INT8_ROWS) / 8u;
+}
 
 struct TextSplit2Params {
   uint32_t inputs;

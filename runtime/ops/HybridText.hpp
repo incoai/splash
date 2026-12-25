@@ -52,6 +52,10 @@ struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
 };
 
+struct LatentInt8 final {
+  metal::MetalBuffer expandBase, contractBase, corrections, blocks;
+};
+
 // Streamed MXFP4 routed expert store interface (implemented by
 // model::LatentExpertStore). Keeps runtime/ops free of model dependencies.
 class LatentExpertStream {
@@ -72,6 +76,7 @@ struct LatentWeights final {
   TextMatrix gateDown{};
   const LatentExpertStream *stream = nullptr;
   uint32_t streamLayer = 0;
+  std::shared_ptr<const LatentInt8> int8{};
 };
 
 struct SparseWeights final {
@@ -95,8 +100,11 @@ enum class SparsePass { Target, Prediction, PredictionCache };
 enum class TextEpilogue { None, Relu2, Add };
 
 struct SparseHistory final {
+  static constexpr uint32_t indexScaleBytes(bool int8) noexcept { return int8 ? 2u : 1u; }
+
   metal::MetalBuffer keys, keyScales;
   metal::MetalBuffer values, valueScales;
+  // One 128-byte vector and either a UE8M0 (FP8) or FP16 (INT8) scale per token.
   metal::MetalBuffer index, indexScales;
 };
 
@@ -104,7 +112,8 @@ struct SparseHistory final {
 // layer's residuals in place. The routed path's input survives the mixer.
 class HybridText final {
 public:
-  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
+  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, bool int8Activations = false);
+  [[nodiscard]] bool int8Activations() const noexcept { return int8Activations_; }
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
   void initializeConstants() const noexcept;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
@@ -136,8 +145,8 @@ public:
                      const metal::MetalBuffer &out2Buf, uint32_t out0, uint32_t out1, uint32_t out2,
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
-  void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
-  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
+  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
@@ -197,6 +206,7 @@ private:
   metal::MetalBackend &backend_;
   DenseLinear linear_;
   uint32_t capacity_, context_;
+  bool int8Activations_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;

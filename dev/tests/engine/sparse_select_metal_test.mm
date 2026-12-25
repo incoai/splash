@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -17,6 +18,22 @@ using splash::metal::CommandGraph;
 using splash::metal::MetalBackend;
 using splash::ops::SparseSelect;
 using namespace splash::test;
+
+void checkPositions(const float *scores, const uint32_t *indices, uint32_t length, uint32_t count, uint32_t row) {
+  std::vector<uint32_t> expected(length);
+  std::iota(expected.begin(), expected.end(), 0u);
+  std::partial_sort(expected.begin(), expected.begin() + count, expected.end(), [&](uint32_t a, uint32_t b) {
+    return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+  });
+  expected.resize(count);
+  std::sort(expected.begin(), expected.end());
+  for (uint32_t i = 0; i < count; ++i) {
+    if (expected[i] != indices[i])
+      throw std::runtime_error("row " + std::to_string(row) + " at position " + std::to_string(length - 1) +
+                               " selected key " + std::to_string(indices[i]) + " at index " + std::to_string(i) +
+                               ", expected " + std::to_string(expected[i]));
+  }
+}
 
 void checkRows(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_t count, bool tied, bool sharded = false) {
   const uint32_t stride = first + rows + 3;
@@ -42,23 +59,36 @@ void checkRows(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_t co
   CommandGraph graph;
   SparseSelect::add(graph, scores, selected, rows, {first, stride, count, 1, 0}, scratch);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t row = 0; row < rows; ++row)
+    checkPositions(values + row * stride, indices + row * count, first + row + 1, count, row);
+}
+
+void checkCutoffs(MetalBackend &backend, uint32_t count) {
+  constexpr uint32_t rows = 4, stride = 1048576;
+  const SparseBatchSelectParams p{stride, count, 1, 0, {stride, 32771, 49155, 16387}, {3, 0, 2, 1}};
+  const auto scores = sharedBuffer(backend, rows * stride * sizeof(float));
+  const auto selected = sharedBuffer(backend, rows * count * sizeof(uint32_t));
+  const auto scratch = sharedBuffer(backend, SparseSelect::scratchBytes(rows, count));
+  auto *values = static_cast<float *>(scores.contents());
   for (uint32_t row = 0; row < rows; ++row) {
-    const auto *s = values + row * stride;
-    std::vector<uint32_t> expected(first + row + 1);
-    std::iota(expected.begin(), expected.end(), 0u);
-    std::partial_sort(expected.begin(), expected.begin() + count, expected.end(), [&](uint32_t a, uint32_t b) {
-      return s[a] == s[b] ? a < b : s[a] > s[b];
-    });
-    expected.resize(count);
-    std::sort(expected.begin(), expected.end());
-    for (uint32_t i = 0; i < count; ++i) {
-      const auto got = indices[row * count + i];
-      if (expected[i] != got)
-        throw std::runtime_error("row " + std::to_string(row) + " at position " + std::to_string(first + row) +
-                                 " selected key " + std::to_string(got) + " at index " + std::to_string(i) +
-                                 ", expected " + std::to_string(expected[i]));
+    auto *s = values + row * stride;
+    for (uint32_t i = 0; i < p.lengths[row]; ++i) {
+      const float zero = i & 1 ? -0.0F : 0.0F;
+      const float tiny = std::bit_cast<float>(1u + i % 511u);
+      // Both sides of the zero/subnormal boundary, an oversized negative
+      // bin split only by the low ten bits, and ties late in the final word.
+      if (row == 0) s[i] = i % 1201 ? zero : tiny;
+      if (row == 1) s[i] = i % 9 ? zero : tiny;
+      if (row == 2) s[i] = std::bit_cast<float>(0xbf800000u + (i % 249 ? 525u : 11u));
+      if (row == 3) s[i] = i < p.lengths[row] - 2049 ? -1.0F : zero;
     }
   }
+  CommandGraph graph;
+  SparseSelect::addBatch(graph, scores, selected, rows, p, scratch);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *indices = static_cast<const uint32_t *>(selected.contents());
+  for (uint32_t row = 0; row < rows; ++row)
+    checkPositions(values + row * stride, indices + p.dst_rows[row] * count, p.lengths[row], count, row);
 }
 
 void bounds(MetalBackend &backend) {
@@ -90,6 +120,9 @@ int main(int argc, char **argv) {
     checkRows(backend, 16384, 4, 2048, false, true);
     checkRows(backend, 16384, 3, 2048, true, true);
     checkRows(backend, 1048574, 2, 2048, false, true);
+    checkRows(backend, 1048574, 2, 2048, true, true);
+    checkRows(backend, 32766, 3, 997, false, true);
+    for (uint32_t count : {1u, 997u, 2048u}) checkCutoffs(backend, count);
     std::cout << "sparse selection passed\n";
     return 0;
   } catch (const std::exception &error) {
