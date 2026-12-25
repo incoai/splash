@@ -710,7 +710,7 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = commandRows_,
+  return {.commandRows = lanes_ > 1 ? std::min(commandRows_, kRows) : commandRows_,  // I043: the scheduler cuts no streamed command
           .lanesPastChunk = lanes_,
           .lanes = lanes_,
           .streamsWeights = model_.streamsExperts()};
