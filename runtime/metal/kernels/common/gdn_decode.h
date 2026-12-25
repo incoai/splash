@@ -8,52 +8,15 @@
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/state_codec.h"
 
-// Decode threadgroups are 256 threads, or 512 in the _sg16 kernels
-// (GDN::decodeSimdgroups): one simdgroup per row of the lane's block (its
-// SplashLaneRows: its first row and up to Rows rows), two rows each in a
-// 16-row kernel of eight simdgroups, in the prologue and the gate, and in the
-// recurrence sixteen of the head's 128 state rows, or eight, eight at a time. A
-// kernel holds up to Rows rows of each lane's block and of its pending path:
-// eight, or sixteen, which over chains of up to eight rows take up to 5% longer
-// for their threadgroup memory (4.9% on a 16-core M5 Pro, 4.5% on a 32-core M5
-// Max, 4.3% on a 10-core M4, 2.2% on a 12-core M6).
-//
-// A threadgroup is one value head of one lane, so a layer is only 48 of them
-// per lane and each one's chain of memory round trips sets the layer's time
-// (below the state traffic's bandwidth bound at one lane on both families).
-// The phases therefore hand each other their operands in threadgroup memory
-// instead of device memory, and the gate runs one simdgroup per row without
-// barriers: over the 27B's 48 layers with DRAM-cold states that took 11-28%
-// less time than the same phases through device memory, with the same bits.
-// Sixteen simdgroups halve each one's state rows, so a threadgroup with a core
-// of its own finishes its chain sooner (ops::KernelCalibration::gdn); each state
-// row's arithmetic is the same, so are the bits.
-//
-// The block's rows are a tree (metal/abi/VerifyTree.h): a row's token follows
-// the tokens of its path from the anchor, which its convolution reads and
-// which its recurrent output advances the state through. The rows of a short
-// chain (kGdnDirectRead) advance the state in turn; a longer one's and a
-// tree's each read the state before the block along their own path
-// (gdn_decode_transform), without a state per row and in one pass over the
-// state where a row advancing it makes four.
-//
-// Which of a step's rows a lane accepts is known only after the step, so the
-// state a step writes is the one before its rows: it leaves every row on the
-// tape of the cell it writes, and the lane's next step, which reads that
-// cell, folds the accepted path's rows into the state before its own rows. A
-// step reads and writes the state once. A fold alone (gdn_fold_phase) folds
-// the first rows of a step's accepted path as that next step would, for the
-// state of a page the path reaches.
+// A decode threadgroup is one value head of one lane; its phases pass their operands in threadgroup memory.
+// A step leaves its rows on a tape, and the lane's next step folds those it accepted into the state.
 constant uint kDecodeSimdgroups = SPLASH_GDN_DECODE_SIMDGROUPS;
 
-// The passes in which a threadgroup's Simdgroups simdgroups take the rows of
-// a block, a row a simdgroup in turn.
 template <uint Rows, uint Simdgroups> constexpr uint gdn_decode_passes() {
   return (Rows + Simdgroups - 1) / Simdgroups;
 }
 
-// The k, v and gates of one value head's rows a lane folds into its state,
-// up to Rows of them: a step's pending rows, or the rows a fold alone folds.
+// The rows of one value head that a lane folds into its state.
 template <uint HeadDim, uint Rows> struct GdnPendingShared {
   bfloat keys[Rows * HeadDim];
   bfloat values[Rows * HeadDim];
@@ -61,14 +24,7 @@ template <uint HeadDim, uint Rows> struct GdnPendingShared {
   bfloat beta[Rows];
 };
 
-// The threadgroup operands of one value head: the rows' prepared q/k, the
-// head's v, the gates, the recurrent output rows and the rows' paths; the
-// coefficients of the rows that read the state along their paths
-// (gdn_decode_transform), whose transformed queries then take the q/k rows'
-// place; and the pending rows, which the head folds into its state first. The
-// v rows are held dimension-major, each dimension's rows in turn
-// (values[dim * Rows + row]), as the products read them, those past the
-// block's last zeros.
+// The threadgroup operands of one value head; `values` is dimension-major, zeros past the block's last row.
 template <uint HeadDim, uint Rows> struct GdnDecodeShared {
   static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
                 "whole rows a simdgroup, and a lane of the simdgroup a row");
@@ -83,9 +39,7 @@ template <uint HeadDim, uint Rows> struct GdnDecodeShared {
   GdnPendingShared<HeadDim, Rows> pending;
 };
 
-// One layer's tape of one lane's step (metal/abi/GDN.h): the rows'
-// convolution inputs, their k rows (each key head's) then v rows, decay and
-// beta.
+// One layer's tape of one lane's step (metal/abi/GDN.h).
 struct GdnTape {
   device bfloat *inputs;
   device bfloat *kv;
@@ -104,14 +58,12 @@ inline GdnTape gdn_tape(device uchar *tape, ulong offset) {
               layer + gdn_tape_beta_offset(ConvDim, KvWidth, ValueHeads))};
 }
 
-// Tape row `row`, one value head's k, v and gates of it, to row `token` of
-// threadgroup memory: one simdgroup per row, channels 32g + lane.
+// One simdgroup per row, channels 32g + lane.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint Rows>
 inline void gdn_load_pending(GdnTape tape, threadgroup GdnPendingShared<HeadDim, Rows> &pending, uint token,
                              uint row, uint value_head, uint lane) {
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
-  // The head's k and v columns of a tape row.
   const uint k_column = value_head / (ValueHeads / KeyHeads) * HeadDim + lane;
   const uint v_column = KeyWidth + value_head * HeadDim + lane;
   for (uint g = 0; g < HeadDim / 32; ++g) {
@@ -124,24 +76,13 @@ inline void gdn_load_pending(GdnTape tape, threadgroup GdnPendingShared<HeadDim,
   }
 }
 
-// The path of a block row from the anchor (metal/abi/VerifyTree.h): its
-// ancestors, of the rows before it.
+// The path of a block row from the anchor (metal/abi/VerifyTree.h).
 inline uint gdn_decode_path(device const SplashTreeRow *tree, uint row) {
   return tree[row].ancestors & ((2u << row) - 1u);
 }
 
-// The `rows` rows' conv+SiLU, q/k RMS norms and gates for one value head.
-// One simdgroup per row holds channels 32g + lane (g = 0..3). RMS reduction
-// sums each 32-channel group, then adds the four partials in channel order.
-// A row's convolution reads the inputs of its path's tokens before it: those
-// in the block from its packed rows, those before it from `history`: the
-// carried rows of the state the lane's pending path leaves, which also go to
-// conv_state_out. q/k/v and the gates go to threadgroup memory for the
-// recurrence, beside the pending rows' k, v and gates from their tape; the
-// rows' convolution inputs, k, v and gates go to this step's tape, from which
-// the lane's next step folds in the path it accepts, and the rows' paths to
-// threadgroup memory for the recurrence. A simdgroup's rows past the block's
-// write none of theirs, but the pending rows and the state's carried rows.
+// The rows' conv+SiLU, q/k RMS norms and gates for one value head: one simdgroup per row, channels 32g + lane.
+// A row's convolution reads its path's tokens, the block's from its packed rows, earlier ones from `history`.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth, uint Rows, uint Simdgroups>
 inline void gdn_decode_prologue(
@@ -161,23 +102,16 @@ inline void gdn_decode_prologue(
   constexpr uint Groups = HeadDim / 32;
   static_assert(HeadDim == 128, "four channels per lane");
   const uint key_head = value_head / HeadsPerKey;
-  // The key head's q/k rows and conv carry are shared by HeadsPerKey value
-  // heads; the first of them writes the shared copies.
+  // HeadsPerKey value heads share a key head's rows; the first of them writes the shared copies.
   const bool shared_writer = value_head % HeadsPerKey == 0;
   const bool carrier = simd_group < Taps - 1;
   const uint q_channel = key_head * HeadDim + lane;
   const uint k_channel = KeyWidth + q_channel;
   const uint v_channel = 2 * KeyWidth + value_head * HeadDim + lane;
-  // The head's k and v columns of a tape row.
   const uint k_column = key_head * HeadDim + lane;
   const uint v_column = KeyWidth + value_head * HeadDim + lane;
 
-  // The carried rows are loaded before the rows' passes and go to
-  // conv_state_out after them: Apple9 miscompiles a carry loaded and stored
-  // within the first pass (gdn-decode's "convolution carry mismatch" on the
-  // 16-row kernels, an M4 under macOS 26.6), and stored before the passes too
-  // the 35B's 8-row chains took 3.3% longer at one lane and the 27B's 1.0% at
-  // four (an M5 Pro).
+  // Loaded before the passes and stored after them: Apple9 miscompiles a carry stored within the first pass.
   bfloat carry_v[Groups], carry_q[Groups], carry_k[Groups];
   if (carrier) {
     for (uint g = 0; g < Groups; ++g) {
@@ -189,21 +123,15 @@ inline void gdn_decode_prologue(
   constexpr uint Passes = gdn_decode_passes<Rows, Simdgroups>();
   for (uint pass = 0; pass < Passes; ++pass) {
     const uint token = simd_group + pass * Simdgroups;
-    // Pending row `token` is the pending path's row at that depth.
     if (token < uint(popcount(pending_path)))
       gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
           pending_tape, shared.pending, token, splash_path_row(pending_path, token), value_head, lane);
 
-    // A simdgroup past the block's rows computes the block's last row again
-    // and writes none of it: it reads no packed row of the next block's, or
-    // past the last block's end. Every simdgroup computes a row because the
-    // prologue that skipped those rows' work around its reductions computed
-    // wrong tape rows and gates on Apple9 (an M4 under macOS 26.6, at eight
-    // rows a block, which skip nothing), though not on Apple10.
+    // Past the block's rows, computes its last row again and writes none of it: skipping the work around the
+    // reductions gives wrong tape rows and gates on Apple9.
     const uint computed = min(token, rows - 1);
     const bool writes = token < rows;
-    // The block rows of the row's last Taps path tokens, its own last, and
-    // its depth, at which its convolution taps the history.
+    // The block rows of the row's last Taps path tokens, its own last.
     const uint path = gdn_decode_path(tree, computed);
     uint path_rows[Taps];
     for (uint tap = Taps, up = path; tap-- > 0;) {
@@ -272,38 +200,25 @@ inline void gdn_decode_prologue(
   }
 }
 
-// Eight state rows of a value head in the layout of simdgroup_matrix products:
-// a lane holds row fm, columns 8s + fn and the next of each step s of sixteen
-// (sgmatrix::lane_map), so four lanes share a row and a row's sum over them is
-// two shuffles, where rows spread over a whole simdgroup took a reduction each.
-//
-// A chain of up to this many rows advances the state for its outputs; a longer
-// one, and every other tree, reads the committed state by products of eight
-// rows, which cost as much for one.
+// State rows lie as simdgroup_matrix products read them: a lane holds row fm, columns 8s + fn and the next of
+// each step s (sgmatrix::lane_map), so four lanes share a row.
+
+// A chain of up to this many rows advances the state in turn; any other tree reads the committed state.
 constant constexpr uint kGdnDirectRead = 4;
 
-// The first column of the Steps pairs that a lane holds of a state row: one of
-// each step above, or four in the fold alone of a path for a cached state
-// (gdn_fold_phase). There a simdgroup holds two rows, sixteen lanes a row and a
-// lane every fourth step from step fm % 4 on: with all sixteen in a lane that
-// fold lost values held in registers under shader validation on an M6 (macOS
-// 27). The sums meet in the same order, so both take the same bits.
+// The first column a lane holds of a state row. A lane of four pairs holds every fourth step: with all sixteen,
+// the fold alone lost values held in registers under shader validation.
 template <uint Steps> __attribute__((always_inline)) inline uint gdn_first_column(sgmatrix::Lane at) {
   return Steps == 4 ? 8 * (at.fm % 4) + at.fn : at.fn;
 }
 
-// Pair `step` of a key or query row of those a lane holds, from the lane's
-// first column on.
+// `row` points at the lane's first column.
 template <uint Steps> inline float2 gdn_row_pair(threadgroup const bfloat *row, uint step) {
   constexpr uint Columns = 128 / Steps;
   return float2(float(row[Columns * step]), float(row[Columns * step + 1]));
 }
 
-// A state row times a key or a query: a lane sums its 32 columns in eight
-// parts, which meet in pairs, then the four lanes that share the row; a lane of
-// four pairs holds two of those parts. In two parts a lane of sixteen, 6 to 16%
-// more of a short chain's outputs than by a reduction across a whole simdgroup
-// were not the recurrence's rounded to bf16.
+// Sums a row in eight parts that meet in pairs, then over the four lanes that share it: fewer parts round worse.
 template <uint Steps>
 inline float gdn_row_product(thread const float2 (&state)[Steps], threadgroup const bfloat *row) {
 #pragma clang fp reassociate(off)
@@ -326,12 +241,8 @@ inline float gdn_row_product(thread const float2 (&state)[Steps], threadgroup co
   return value + simd_shuffle_xor(value, 8);
 }
 
-// Advances a state row S through one token, S = d S + b (v - d S k) k'. The
-// state rounds once and the update before it: rounding d S instead left 1.4 to
-// 2.9 times the error in states of the 27B's and the 35B's layers after 2,048
-// tokens. The operations are fused and ordered as written, here and in the
-// functions beside it: a lane's rows take the same bits from every kernel that
-// folds or reads them.
+// S = d S + b (v - d S k) k'. The operations are fused and ordered as written, so that every kernel that folds or
+// reads a state takes the same bits.
 template <uint Steps>
 inline void gdn_advance_row(thread float2 (&state)[Steps], threadgroup const bfloat *key, float value, float decay,
                             float beta) {
@@ -341,9 +252,6 @@ inline void gdn_advance_row(thread float2 (&state)[Steps], threadgroup const bfl
     state[step] = fma(state[step], decay, gdn_row_pair<Steps>(key, step) * delta);
 }
 
-// Folds the first `rows` rows of `pending` into the Steps pairs that a lane
-// holds of state row `value_dim`: the same arithmetic wherever a lane's rows are
-// folded, a step's pending ones or a fold's alone.
 template <uint Steps, uint HeadDim, uint Rows>
 inline void gdn_fold_rows(thread float2 (&state)[Steps], threadgroup const GdnPendingShared<HeadDim, Rows> &pending,
                           uint rows, uint value_dim, sgmatrix::Lane at) {
@@ -353,8 +261,6 @@ inline void gdn_fold_rows(thread float2 (&state)[Steps], threadgroup const GdnPe
                     float(pending.beta[token]));
 }
 
-// The outputs of a chain of up to kGdnDirectRead rows at a lane's state row,
-// which each row advances.
 template <uint HeadDim, uint Rows>
 inline void gdn_read_chain(thread float2 (&state)[HeadDim / 8], threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                            uint rows, uint value_dim, sgmatrix::Lane at) {
@@ -367,12 +273,8 @@ inline void gdn_read_chain(thread float2 (&state)[HeadDim / 8], threadgroup GdnD
   }
 }
 
-// The outputs of Blocks blocks of eight of the block's rows at eight state
-// rows, from the committed state: each row's transformed query by the state,
-// and its path's values by their coefficients (gdn_decode_transform), whose
-// blocks above the diagonal are zeros. A zero times a value that is not finite
-// is a NaN, so such a row spoils every row of its lane from its own eight on,
-// where a chain's rows in turn spoil the ones after it.
+// Reads the committed state: each row's transformed query by the state, plus its path's values by their
+// coefficients (gdn_decode_transform).
 template <uint Blocks, uint HeadDim, uint Rows>
 inline void gdn_read_block(thread const float2 (&state)[HeadDim / 8],
                            threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint rows, uint value_dim,
@@ -401,15 +303,8 @@ inline void gdn_read_block(thread const float2 (&state)[HeadDim / 8],
     }
 }
 
-// Delta-rule recurrence over 128 state rows, eight a simdgroup at a time. The
-// pending rows advance the incoming state to the committed one, which goes to
-// state_out; each of the block's `rows` rows reads that one along its path, or
-// a short chain's rows (`direct`) advance it in turn, and their outputs go to
-// threadgroup memory for the gate. The next rows' state is loaded once these
-// rows are done: held beside them it took registers that let fewer
-// threadgroups share a core, 4-30% longer on a 10-core M4. State is the stored
-// element: float, or bfloat, widened as it is loaded and rounded to nearest
-// even as it is stored; the arithmetic is fp32 with either.
+// Eight state rows a simdgroup at a time: the pending rows advance the state, which goes to state_out, then the
+// block's rows read it. The next rows' state loads only then, to save registers.
 template <uint HeadDim, uint Rows, class State, uint Simdgroups>
 inline void gdn_decode_scan(device const State *state_in, device State *state_out,
                             threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint pending, uint rows, bool direct,
@@ -418,8 +313,7 @@ inline void gdn_decode_scan(device const State *state_in, device State *state_ou
   const sgmatrix::Lane at = sgmatrix::lane_map(lane);
   const auto value_dim = [&](uint batch) { return 8 * (batch * Simdgroups + simd_group) + at.fm; };
   const auto first = [&](uint batch) {
-    // The layer base already includes its 64-bit offset. The compiled
-    // shapes have at most 64 heads of 128 x 128 elements within a layer.
+    // The layer base already includes its 64-bit offset; the rest fits 32 bits.
     return (value_head * HeadDim + value_dim(batch)) * HeadDim + at.fn;
   };
   for (uint batch = 0; batch < Batches; ++batch) {
@@ -438,27 +332,14 @@ inline void gdn_decode_scan(device const State *state_in, device State *state_ou
   }
 }
 
-// Whether the block's `rows` rows are a chain, each row's parent the row
-// before it, from their paths the prologue left. Every simdgroup reads the
-// same paths, so every thread takes the same branch on it.
+// Every simdgroup reads the same paths, so every thread takes the same branch on it.
 template <uint HeadDim, uint Rows>
 inline bool gdn_decode_chain(threadgroup const GdnDecodeShared<HeadDim, Rows> &shared, uint rows, uint lane) {
   return simd_all(lane >= rows || shared.paths[lane] == (2u << lane) - 1u);
 }
 
-// A row's output from the state before the block's rows: with S_j the
-// state after the j-th token of its path (S_-1 the committed state), each
-// token's update S_j = d_j S_j-1 (I - b_j k_j k_j^T) + b_j v_j k_j^T gives
-// S_j z = S_j-1 (d_j (z - c k_j)) + c v_j for c = b_j (k_j . z), so the
-// row's output S_D q = S_-1 z_-1 + sum_j c_j v_j, where z_D = q and z_j-1 =
-// d_j (z_j - c_j k_j), going up the path from the row to the anchor. One
-// simdgroup per row transforms its query: its path, the coefficient of each
-// of its rows (zero for the others) and its transformed query z_-1, which
-// takes the q/k rows' place once every row read them, go to threadgroup
-// memory for gdn_decode_scan. Of a value that its path's later rows write over
-// under the same key, an output keeps some 2^-24, as the coefficients round
-// (a prompt's scan in blocks does so too, common/gdn_blocks.h); the state,
-// which the fold advances row by row, does not.
+// Going up a row's path from z_D = q, with c_j = b_j (k_j . z_j) and z_j-1 = d_j (z_j - c_j k_j), its output is
+// S z_-1 + sum_j c_j v_j, S being the state before the block's rows.
 template <uint HeadDim, uint Rows, uint Simdgroups>
 inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint rows, uint lane,
                                  uint simd_group) {
@@ -505,15 +386,6 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Gated RMSNorm of one row's recurrent output for this value head, one
-// simdgroup per row with dimensions 32g + lane: the lane assignment and the
-// channel-order sum of the four simd_sum partials reproduce the prefill gate,
-// gdn_gate_phase, whose four simdgroups add their partials in that order.
-// Reassociation is off and the operations are written in the order the
-// compiler emits for gdn_gate_phase, so the rows are bitwise the same: with
-// fast-math reassociation this shape rounded about one output in 10^5
-// differently. Leaves the gated row in shared.rows for the out-projection
-// table.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth, uint Rows, class W>
 inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
@@ -521,42 +393,25 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                             device const W *norm_weight, device bfloat *hidden,
                             bool tiled, bool sigmoid_gate, uint value_head, uint lane,
                             uint token) {
-#pragma clang fp reassociate(off)
-  constexpr uint Groups = HeadDim / 32;
-  constexpr uint ZOffset = ConvDim;
-  const ulong row = ulong(token) * ValueHeads;
-  const ulong hidden_base =
-      (row + gdn_output_head<KeyHeads, ValueHeads>(value_head, tiled)) *
-      HeadDim;
-  bfloat gate[Groups];
-  W weight[Groups];
-  float value[Groups];
-  for (uint g = 0; g < Groups; ++g) {
-    const uint dim = 32 * g + lane;
-    gate[g] = packed[token * PackedWidth + ZOffset + value_head * HeadDim + dim];
-    weight[g] = norm_weight[dim];
-    value[g] = float(shared.rows[token * HeadDim + dim]);
+  threadgroup bfloat *row = shared.rows + token * HeadDim + lane;
+  device const bfloat *gate = packed + token * PackedWidth + ConvDim + value_head * HeadDim + lane;
+  device bfloat *output =
+      hidden + (ulong(token) * ValueHeads + gdn_output_head<KeyHeads, ValueHeads>(value_head, tiled)) * HeadDim + lane;
+  float4 value, weight, z;
+  for (uint g = 0; g < HeadDim / 32; ++g) {
+    value[g] = float(row[32 * g]);
+    weight[g] = float(norm_weight[32 * g + lane]);
+    z[g] = float(gate[32 * g]);
   }
-  float total = 0.0f;
-  for (uint g = 0; g < Groups; ++g)
-    total += simd_sum(value[g] * value[g]);
-  const float inverse = rsqrt(total / HeadDim + kRmsEpsilon);
-  for (uint g = 0; g < Groups; ++g) {
-    const uint dim = 32 * g + lane;
-    const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
-    const float z = float(gate[g]);
-    // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
-    const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
-                                (1.0f + fast::exp2(-1.44269504089f * z)));
-    hidden[hidden_base + dim] = gated;
-    shared.rows[token * HeadDim + dim] = gated;
+  const bfloat4 gated = gdn_gated_norm(value, value, weight, z, sigmoid_gate);
+  for (uint g = 0; g < HeadDim / 32; ++g) {
+    output[32 * g] = gated[g];
+    row[32 * g] = gated[g];
   }
 }
 
-// Grid {value heads, lanes}, Simdgroups simdgroups a threadgroup. `lanes`
-// holds four sets a lane (ops::GDN::addDecode): the state of the cell before
-// the step, which it reads, and of the cell after it, which it writes, then
-// those cells' tapes, the pending rows it folds in and its own rows.
+// Grid {value heads, lanes}. `lanes` holds four buffers a lane: the state read, the state written, the pending
+// rows' tape and the step's own tape.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth, uint Rows, class Table, class W, class State, uint Simdgroups>
 inline void gdn_decode_batch_phase(
@@ -574,7 +429,6 @@ inline void gdn_decode_batch_phase(
   uint batch = group.y;
   device const uchar *current = splash_lane_buffer<const uchar>(lanes, batch, 4, 0);
   device uchar *next = splash_lane_buffer<uchar>(lanes, batch, 4, 1);
-  // The lane's block of the step's rows.
   const uint first_row = lane_rows[batch].first;
   const uint rows = lane_rows[batch].rows;
   packed += ulong(first_row) * PackedWidth;
@@ -612,8 +466,7 @@ inline void gdn_decode_batch_phase(
   gdn_decode_scan<HeadDim, Rows, State, Simdgroups>(state_in, state_out, shared, pending, rows, direct, group.x, lane,
                                                     simd_group);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The gate and the table need no barrier past here: a simdgroup's rows
-  // past the block's are done.
+  // No barrier past here: a simdgroup's rows past the block's are done.
   const bool tiled = (params.flags & GDN_TILED_HEADS) != 0;
   constexpr uint Passes = gdn_decode_passes<Rows, Simdgroups>();
   for (uint pass = 0; pass < Passes; ++pass) {
@@ -624,10 +477,7 @@ inline void gdn_decode_batch_phase(
         shared, packed, gdn_norm_weight, lane_hidden, tiled,
         (params.flags & GDN_SIGMOID_GATE) != 0, group.x, lane, token);
     if (table) {
-      // Each group owns this head for the block's rows; each simdgroup
-      // writes the table of the row it just gated, in the table tile that
-      // holds the row (blocks may share a tile, each writing its own rows of
-      // it).
+      // Blocks may share a table tile, each writing its own rows of it.
       simdgroup_barrier(mem_flags::mem_threadgroup);
       const uint head = gdn_output_head<KeyHeads, ValueHeads>(group.x, tiled);
       const uint row = first_row + token;
@@ -643,9 +493,7 @@ inline void gdn_decode_batch_phase(
   }
 }
 
-// W: the norm weights' stored type (float: a GGUF's F32 norms, _f32).
-// tree: the step's tree rows, a lane's block's from its first row;
-// lane_rows: each lane's block.
+// W: the norm weights' stored type.
 #define GDN_DECODE_BUFFERS(W) \
     device const bfloat *packed [[buffer(0)]], \
     device const bfloat *conv_weights [[buffer(1)]], device const float *a_scale [[buffer(2)]], \
@@ -670,7 +518,6 @@ inline void gdn_decode_batch_phase(
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16, W, \
                     State, Simdgroups) \
   }
-// The out-projection's table (Layout: gguf_sg::Table16).
 #define GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Layout, W, State, \
                                 Simdgroups) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
@@ -680,9 +527,7 @@ inline void gdn_decode_batch_phase(
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
                     Simdgroups) \
   }
-// Each entry over an fp32 state and, as Name_bf16_state, a bf16 one, of the
-// narrow rows (SPLASH_GDN_NARROW_ROWS) and, as ..._r16, of a verify block's,
-// each of eight simdgroups and, as ..._sg16, of sixteen.
+// Each entry over an fp32 or a bf16 state (_bf16_state), of the narrow rows or a verify block's (_r16).
 #define GDN_DECODE_STATES(Kernel, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Simdgroups, ...) \
   Kernel(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, __VA_ARGS__, float, \
          Simdgroups) \
@@ -692,15 +537,8 @@ inline void gdn_decode_batch_phase(
          float, Simdgroups) \
   Kernel(Name##_bf16_state_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_TARGET_VERIFY_ROWS, \
          __VA_ARGS__, bfloat, Simdgroups)
-// Every compiled shape's decode kernels (ops/GDN.cpp kCompiledGdn), as
-// Entry(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) and, as
-// TableEntry(..., Layout, W), those that also write the out-projection's
-// table: Table16 feeds the register tile, after norms that are F32 (a GGUF's,
-// _f32) or bf16 (an MLX target's). The 48 value heads of 16640-column rows,
-// the 32 of Qwen4-35B-A3B (_vh32), the 64 of Qwen3.5-122B-A10B (_vh64) and
-// the 48 of Qwen3.8-Flash-Next's 16512-column rows (_p16512), whose norms
-// load as F32 from its GGUFs and its MLX images (model/SafetensorsImage.hpp
-// float32Norms).
+// Every compiled shape (ops/GDN.cpp kCompiledGdn), with bf16 or F32 norms (_f32); a TableEntry also writes the
+// out-projection's table.
 #define GDN_DECODE_SHAPES(Entry, TableEntry) \
   Entry(verify_gdn_fused, 16, 48, 128, 10240, 16640, bfloat) \
   Entry(verify_gdn_fused_vh32, 16, 32, 128, 8192, 12544, bfloat) \

@@ -1,7 +1,5 @@
-"""install/paths.py: where a source checkout and a packaged install keep their
-data, the directory SPLASH_DATA_DIR names for the models and the key of both,
-and the runtime directory of the servers' locks, which it never moves, as a
-program started in a given environment reads them."""
+"""install/paths.py: where a source checkout and a packaged install keep their data,
+with SPLASH_DATA_DIR and without."""
 
 import json
 import os
@@ -43,9 +41,8 @@ class PathsTests(unittest.TestCase):
         return tree
 
     def run_paths(self, packaged, data_dir=None):
-        """paths.py as a program reads it whose HOME is the test's and whose
-        SPLASH_DATA_DIR is `data_dir`, None leaving it out: none of this
-        account's data, and none of the variable the tests run with."""
+        """paths.py as a program with the test's HOME reads it, SPLASH_DATA_DIR being
+        `data_dir`, unset for None."""
         environment = {"HOME": str(self.home)}
         if data_dir is not None:
             environment["SPLASH_DATA_DIR"] = data_dir
@@ -92,9 +89,8 @@ class PathsTests(unittest.TestCase):
                 )
 
     def test_splash_data_dir_holds_the_models_and_key_not_the_runtime(self):
-        # The servers' locks and serve records stay where they are without
-        # it: every server, an upgrade and a build see them all; so do the
-        # records of whose each Hub cache pin is, for every models root.
+        # Every server, an upgrade and a build must see the same locks and serve
+        # records.
         nobody = Path(pwd.getpwnam("nobody").pw_dir)
         support = self.home / "Library/Application Support/Splash"
         runtime = {

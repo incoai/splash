@@ -1,6 +1,5 @@
-// The staged GGUF tile's dequantization (dequant32, kernels/shared/gguf_linear.metal, which the test kernels of
-// gguf_dequant_test.metal expose before the matmul): every weight of every format is the half rounding of its
-// GGML fp32 value, the CPU reference that gguf-reference pins to llama.cpp's golden hashes.
+// Every weight the GGUF tiles dequantize (kernels/common/gguf_staged.h) is the half rounding of its GGML fp32 value,
+// but that a direct decode's zero may have either sign.
 #include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"
 #include "metal/CommandGraph.hpp"
@@ -33,7 +32,7 @@ MetalBuffer upload(MetalBackend &backend, const std::vector<uint8_t> &bytes) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc != 2) {
-      std::cerr << "usage: gguf-dequant <gguf-dequant.metallib>\n";
+      std::cerr << "usage: gguf-dequant <production-and-test.metallib>\n";
       return 2;
     }
     // One thread per row and group of 32 weights, 32 threads per threadgroup (gguf_dequant_test.metal).
@@ -49,17 +48,22 @@ int main(int argc, char **argv) {
         const Packed planes = repack(f, makeNative(f, N, K, rng), N, K, &values);
         const MetalBuffer w0 = upload(backend, planes.w0), meta = upload(backend, planes.meta);
         const MetalBuffer w1 = kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1) : meta;
-        const MetalBuffer output = sharedBuffer(backend, uint64_t{N} * K * 2);
-        CommandGraph graph;
-        graph.add(std::string("gguf_test_dequant_") + fmtName(f), {w0, w1, meta, output}, GgufDecodeParams{K, 1, N, 0, 0},
-                  {N * (K / kGroup) / kThreads, 1, 1}, {kThreads, 1, 1});
-        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-        const auto *got = static_cast<const uint16_t *>(output.contents());
-        size_t differ = 0;
-        for (size_t i = 0; i < values.size(); ++i) differ += got[i] != f2h(values[i]);
-        std::cout << fmtName(f) << ": " << differ << " of " << values.size()
-                  << " weights differ from FP16(GGML fp32 dequantization) " << (differ ? "FAIL" : "ok") << '\n';
-        failures += differ != 0;
+        for (const std::string tile : {"", "wide_", "direct_"}) {
+          const MetalBuffer output = sharedBuffer(backend, uint64_t{N} * K * 2);
+          CommandGraph graph;
+          graph.add("gguf_test_dequant_" + tile + fmtName(f), {w0, w1, meta, output}, GgufDecodeParams{K, 1, N, 0},
+                    {N * (K / kGroup) / kThreads, 1, 1}, {kThreads, 1, 1});
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          const auto *got = static_cast<const uint16_t *>(output.contents());
+          size_t differ = 0;
+          for (size_t i = 0; i < values.size(); ++i) {
+            const uint16_t want = f2h(values[i]);
+            differ += got[i] != want && (tile != "direct_" || ((got[i] | want) & 0x7FFF));
+          }
+          std::cout << tile << fmtName(f) << ": " << differ << " of " << values.size()
+                    << " weights differ from FP16(GGML fp32 dequantization) " << (differ ? "FAIL" : "ok") << '\n';
+          failures += differ != 0;
+        }
       }
     } catch (const std::exception &e) {
       std::cerr << "gguf-dequant: FAIL: " << e.what() << '\n';

@@ -12,7 +12,6 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA_VERSION = 1
 DOMAIN = b"splash-production-build-identity-v1\0"
 BUILD_ID_PATTERN = re.compile(rb"src-[0-9a-f]{64}")
 
@@ -45,23 +44,12 @@ def source_digest(
     constants: dict[str, str] | None = None,
 ) -> str:
     root = root.resolve()
-    normalized = tuple(sorted(set(inputs)))
-    if not normalized:
-        raise BuildIdentityError("production build identity has no inputs")
-    if len(normalized) != len(inputs):
-        raise BuildIdentityError("production build identity inputs are duplicated")
-
     hasher = hashlib.sha256(DOMAIN)
     for name, value in sorted((constants or {}).items()):
-        if not name or "\x00" in name:
-            raise BuildIdentityError("build identity constant name is invalid")
         _record(hasher, b"constant\0", name.encode(), value.encode())
 
-    for relative in normalized:
-        relative_path = Path(relative)
-        if relative_path.is_absolute() or ".." in relative_path.parts:
-            raise BuildIdentityError(f"unsafe production input path: {relative}")
-        path = root / relative_path
+    for relative in sorted(inputs):
+        path = root / relative
         try:
             if path.is_symlink() or not path.is_file():
                 raise OSError("input is not a regular non-symlink file")
@@ -70,7 +58,7 @@ def source_digest(
             raise BuildIdentityError(
                 f"cannot read production input {relative}: {error}"
             ) from error
-        _record(hasher, b"file\0", relative_path.as_posix().encode(), content)
+        _record(hasher, b"file\0", relative.encode(), content)
     return hasher.hexdigest()
 
 
@@ -86,27 +74,11 @@ def build_id(
 def header_bytes(identity: str) -> bytes:
     if re.fullmatch(r"src-[0-9a-f]{64}", identity) is None:
         raise BuildIdentityError("cannot render an invalid production build id")
-    digest = identity.removeprefix("src-")
-    return (
-        "#pragma once\n"
-        f'#define SPLASH_BUILD_ID "{identity}"\n'
-        f'#define SPLASH_BUILD_SOURCE_SHA256 "{digest}"\n'
-    ).encode()
+    return f'#pragma once\n#define SPLASH_BUILD_ID "{identity}"\n'.encode()
 
 
 def stamp_bytes(identity: str) -> bytes:
-    return (
-        json.dumps(
-            {
-                "build_id": identity,
-                "schema_version": SCHEMA_VERSION,
-                "source_sha256": identity.removeprefix("src-"),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode()
+    return (json.dumps({"build_id": identity}) + "\n").encode()
 
 
 def update_if_changed(path: Path, content: bytes) -> bool:

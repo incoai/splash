@@ -1,5 +1,4 @@
-"""install/suggested-models.tsv, the models the desktop app offers and shell
-completion completes: its rows' format, and README.md's Models table, which
+"""install/suggested-models.tsv: its rows' format, and README.md's Models table, which
 must list only its IDs."""
 
 import collections
@@ -71,13 +70,8 @@ class SuggestedModelsTests(unittest.TestCase):
         self.assertEqual([model for model in models if model not in suggested], [])
 
     def test_the_app_suggests_qwen4_as_a_gguf_on_every_mac(self):
-        # mlx-community/Qwen4-35B-A3B-4bit, every linear layer 4-bit affine,
-        # ran out of tokens with its thinking open in 72 of 108 runs where
-        # unsloth's UD-Q4_K_M did in 49, and looped verbatim 7 times against
-        # none (#1050). The app offers, per name, the variant meant for the
-        # most memory a Mac has, the first listed among equals (Catalog.swift):
-        # on every Mac that is a GGUF, while the MLX row keeps an installed
-        # copy named and described as Qwen4-35B-A3B.
+        # The MLX 4-bit one leaves its thinking open more often; its row only names an
+        # installed copy.
         qwen4 = [row for row in suggested_rows() if row[1] == "Qwen4-35B-A3B"]
         self.assertTrue(qwen4)
         for memory in sorted({int(row[2]) for row in qwen4}):

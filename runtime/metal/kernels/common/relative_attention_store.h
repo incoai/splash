@@ -5,26 +5,16 @@
 #include "metal/kernels/common/attention_store.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-// The K/V relative attention stores (metal/abi/RelativeAttention.h): a row's
-// convolved K and V heads, the key clipped and the value normalized (times the
-// inverse RMS of the head, unweighted), each rounded to bf16, in the row's
-// page slot as splash_store_kv_slot stores them.
+// Keys are stored clipped, values over their RMS.
 
-// The factor that clips a head whose squares sum to `squares` to an L2 norm
-// of at most `clip`, in fp32 as the source's: min(1, clip / (|x| + epsilon)).
 inline float relative_attention_clip(float squares, float clip) {
   return min(clip / (sqrt(squares) + SPLASH_RELATIVE_ATTENTION_CLIP_EPSILON), 1.0f);
 }
 
-// A KV head's row of K and V at `element` of `keys` and `values`, by one
-// simdgroup, lane l its dimensions l + 32 i, whose squares it adds a block of
-// 32 at a time, block after block; and, for INT8 pages, the row's largest
-// magnitude of each.
+// Lane l holds dimensions l + 32 i; `largest` is the row's magnitude of K and V, for INT8 pages.
 struct RelativeAttentionStored {
   static constexpr constant uint HeadDim = SPLASH_RELATIVE_ATTENTION_HEAD_DIM, Blocks = HeadDim / 32;
-  // A whole INT8 page's value codes as a prompt chunk's store stages them, in
-  // StagedBytes: a dimension's StagedStride apart, padded so that the rows of a
-  // simdgroup's dimensions start in other banks.
+  // Bytes between a dimension's staged codes, padded so that a simdgroup's rows start in different banks.
   static constexpr constant uint StagedStride = SplashKvPageTokens + 4, StagedBytes = HeadDim * StagedStride;
   bfloat key[Blocks], value[Blocks];
   float2 largest;
@@ -58,9 +48,8 @@ __attribute__((always_inline)) inline RelativeAttentionStored relative_attention
   return stored;
 }
 
-// Stores such a row in slot `token` of page `page` of KV head `head`, its
-// values' codes where `value(dimension)` says.
-template <uint KvHeads, typename CacheElement, class Value>
+// `value(dimension)` is where a value's code goes.
+template <typename CacheElement, class Value>
 __attribute__((always_inline)) inline void relative_attention_store_row(
     RelativeAttentionStored stored, SplashKvPageTensors<CacheElement> slab, uint token, uint lane, Value value) {
   constexpr uint D = RelativeAttentionStored::HeadDim;
@@ -68,7 +57,7 @@ __attribute__((always_inline)) inline void relative_attention_store_row(
 #pragma unroll
   for (uint i = 0; i < RelativeAttentionStored::Blocks; ++i) {
     const uint dimension = 32 * i + lane;
-    device CacheElement *key = slab.keys + splash_kv_key_index<KvHeads, D>(0, 0, token, dimension);
+    device CacheElement *key = slab.keys + splash_kv_key_index<D>(token, dimension);
     if constexpr (SplashKvFormat<CacheElement>::TokenScales) {
       *key = splash_store_code(float(stored.key[i]), stored.largest.x);
       *value(dimension) = splash_store_code(float(stored.value[i]), stored.largest.y);
@@ -79,9 +68,8 @@ __attribute__((always_inline)) inline void relative_attention_store_row(
   }
   if constexpr (SplashKvFormat<CacheElement>::TokenScales)
     if (lane == 0) {
-      const ulong scale = splash_q8_scale_index<KvHeads>(0, 0, token);
-      slab.key_scales[scale] = stored.largest.x == 0.0f ? 0.0f : stored.largest.x / 127.0f;
-      slab.value_scales[scale] = stored.largest.y == 0.0f ? 0.0f : stored.largest.y / 127.0f;
+      slab.key_scales[token] = stored.largest.x == 0.0f ? 0.0f : stored.largest.x / 127.0f;
+      slab.value_scales[token] = stored.largest.y == 0.0f ? 0.0f : stored.largest.y / 127.0f;
     }
 }
 template <uint KvHeads, typename CacheElement>
@@ -91,20 +79,15 @@ __attribute__((always_inline)) inline void relative_attention_store_head(device 
                                                                          uint token, uint lane) {
   constexpr uint D = RelativeAttentionStored::HeadDim;
   const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KvHeads, D, CacheElement>(kv, head).page(page);
-  relative_attention_store_row<KvHeads, CacheElement>(
+  relative_attention_store_row(
       relative_attention_stored<CacheElement>(keys, values, element, lane), slab, token, lane,
       [&](uint dimension) __attribute__((always_inline)) {
-        return slab.values + splash_kv_value_index<KvHeads, D>(0, 0, token, dimension);
+        return slab.values + splash_kv_value_index<D>(token, dimension);
       });
 }
 
-// A prompt chunk's store: a threadgroup of eight simdgroups per (KV head, 32
-// rows, sequence) of a dispatch's sequences (SplashAttentionParams), each four
-// of the rows, of `keys` and `values` at its sequence's packed rows (KvHeads x
-// 128 a row each), through its sequence's page table, before any part reads
-// them. An INT8 threadgroup whose 32 rows fill one page whole stages the
-// page's value codes in `staged` (RelativeAttentionStored::StagedBytes), to
-// store each dimension's 32 as two 16-byte words.
+// A threadgroup stores 32 rows of a KV head, four a simdgroup; if they fill an INT8 page, value
+// codes are staged to be written 16 bytes at a time.
 template <uint KvHeads, typename CacheElement>
 inline void relative_attention_store_phase(device const bfloat *keys, device const bfloat *values,
                                            device const SplashKvPage *page_table, device const SplashLaneRows *layout,
@@ -114,8 +97,6 @@ inline void relative_attention_store_phase(device const bfloat *keys, device con
   constexpr uint Stride = RelativeAttentionStored::StagedStride;
   static_assert(Stride % 4 == 0 && (D - 1) * Stride + N <= RelativeAttentionStored::StagedBytes,
                 "a dimension's staged codes start at a word, and every one lies in the staged bytes");
-  // ops::RelativeAttention::addStore dispatches 2 x D threads: eight
-  // simdgroups of the rows, and two threads a dimension of the staged page.
   static_assert(8 * 32 == 2 * D, "the store's eight simdgroups are two threads a dimension");
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
   const SplashAttentionRows rows = splash_attention_rows(layout, params, group.z);
@@ -130,7 +111,7 @@ inline void relative_attention_store_phase(device const bfloat *keys, device con
           SplashKvAddressing<KvHeads, D, int8_t>(params.kv, head).page(splash_store_page(page_table, sequence, base));
       for (uint r = 0; r < RowsPerSimdgroup; ++r) {
         const uint token = simd_group * RowsPerSimdgroup + r;
-        relative_attention_store_row<KvHeads, int8_t>(
+        relative_attention_store_row(
             relative_attention_stored<int8_t>(keys, values, element(base + token), lane), slab, token, lane,
             [&](uint dimension) __attribute__((always_inline)) { return staged + dimension * Stride + token; });
       }
@@ -138,7 +119,7 @@ inline void relative_attention_store_phase(device const bfloat *keys, device con
       const uint dimension = thread_index / 2, half_page = thread_index % 2 * (N / 2);
       threadgroup const uint *codes =
           reinterpret_cast<threadgroup const uint *>(staged + dimension * Stride + half_page);
-      device int8_t *column = slab.values + splash_kv_value_index<KvHeads, D, false>(0, 0, half_page, dimension);
+      device int8_t *column = slab.values + splash_kv_value_index<D>(half_page, dimension);
       *reinterpret_cast<device uint4 *>(column) = uint4(codes[0], codes[1], codes[2], codes[3]);
       return;
     }

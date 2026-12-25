@@ -130,9 +130,8 @@ def tokenizer(template):
 
 
 def chat_tokenizer(template, *special):
-    """A byte-level BPE tokenizer for `template`, with `special` and the think
-    tags as added tokens. Like Qwen's, it encodes `assistant` and a blank line
-    as one token each."""
+    """A byte-level BPE tokenizer for `template`; as Qwen's, it encodes `assistant` and
+    a blank line as one token each."""
     backend = Tokenizer(models.BPE())
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
@@ -178,9 +177,8 @@ def render(template_tokenizer, messages, template=None, **options):
 
 
 def variants(name):
-    """Changes to an upstream template that keep what it renders, at and
-    around the construct it is patched at: formatting, and tags from
-    transformers' Jinja extensions."""
+    """Changes to an upstream template that keep what it renders, around the construct
+    it is patched at."""
     text = source(name)
     yield "space after endmacro", text.replace("{%- endmacro %}", "{%- endmacro %} ", 1)
     yield "trailing newlines", text + "\n\n"
@@ -510,15 +508,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
     def test_later_tools_are_declared_in_place_where_the_copied_block_adds_only_them(
         self,
     ):
-        """The block a template declares tools with, copied to where a later
-        system message declares them, is kept where it adds those tools'
-        declaration alone. Inkling 2's and Flint's blocks do. The Qwen
-        templates' block also writes the system prompt, and Qwen3.8's the
-        reasoning instructions, which a copy would write again, so their
-        later tools join the top-level ones; with the system prompt in a turn
-        of its own, Qwen3.6's block declares in place, and Flint's, made to
-        write the system prompt, no longer does. /status and the startup line
-        report which."""
+        """Inkling 2's and Flint's blocks declare the tools alone; the Qwen templates'
+        block also writes the system prompt."""
         for name, text, later_tools in (
             ("inkling2", source("inkling2"), IN_PLACE),
             ("flint", source("flint"), IN_PLACE),
@@ -537,10 +528,7 @@ class ChatTemplateProbeTests(unittest.TestCase):
                 )
 
     def test_a_tokenizer_on_disk_reports_its_templates_reasoning(self):
-        """What the installer records for the app before any server starts:
-        the report of the default template of the tokenizer in a directory,
-        and none of a family whose requests' effort reaches no model, whose
-        tokenizer is not read."""
+        """None for a family whose requests' effort reaches no model."""
         with tempfile.TemporaryDirectory() as directory:
             tokenizer(source("qwen38")).save_pretrained(directory)
             self.assertEqual(
@@ -557,13 +545,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
         )
 
     def test_reasoning_names_the_efforts_a_template_tells_apart(self):
-        """Qwen3.8's templates tell three efforts apart, the others rendering
-        as their aliases, and reason at xhigh by default; Qwen4's tell low,
-        high and xhigh apart and reason at high; Qwen3.6's reason or
-        not, at any effort; a template without reasoning tells none apart,
-        and one that rejects an effort without an alias it renders leaves
-        that effort out. The server's own default effort stands in for the
-        template's, named by the effort it renders like."""
+        """The server's own default effort stands in for the template's, by the effort
+        it renders like."""
         levels = {
             "thinks": True,
             "efforts": ["low", "medium", "xhigh"],
@@ -622,10 +605,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
                 self.assertEqual(frontend.reasoning, reasoning)
 
     def test_every_effort_renders_on_qwen4_s_templates(self):
-        """Qwen4's templates take low, high, xhigh and off alone, and refuse
-        thinking off with any other effort: each effort a request may name
-        renders as the alias the template takes, which the render returns,
-        none as off, while Qwen3.8's still render its own medium."""
+        """Qwen4's take low, high, xhigh and off alone; Qwen3.8's still render
+        medium."""
         told = {
             "none": "off",
             "minimal": "low",
@@ -666,9 +647,7 @@ class ChatTemplateProbeTests(unittest.TestCase):
         self.assertNotEqual(medium, rendered("qwen38", "high")[0])
 
     def test_qwen4_renders_later_system_messages_and_tool_results_in_place(self):
-        """Qwen4's templates render a later system message where it occurs,
-        unpatched, and a tool's result in a tool turn of its own; the copy
-        mlx-community ships, with CRLF line ends, renders the same."""
+        """The copy mlx-community ships, with CRLF line ends, too."""
         for name in ("qwen4", "qwen4_gguf"):
             with self.subTest(name=name):
                 templates = ChatTemplates(tokenizer(source(name)))
@@ -869,11 +848,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         )
 
     def test_requests_carry_the_end_of_their_head(self):
-        """A prompt that opens with a system prompt or with tools carries where
-        what the template renders of them ends, in Qwen's one system message
-        or in Flint's two system blocks, so that the engine keeps a state there
-        for the next conversation sharing it; a prompt without them carries
-        none."""
+        """So that the engine keeps a state there for the next conversation that shares
+        it."""
         first = [
             {"role": "user", "content": "Hi"},
             {"role": "assistant", "content": "Hello"},
@@ -961,14 +937,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         self.assertEqual(job.head_tokens, 0)
 
     def test_an_agent_loop_extends_the_previous_prompt_and_reply_in_every_api(self):
-        """After a tool loop with thinking, the next request of each API,
-        whether it adds a tool result, a user message or a user message with
-        an image (how agent clients such as oh-my-pi send an image a tool
-        read), starts with the previous prompt and the reply the model wrote
-        in it, so the cache reads only what was added. The Qwen3.8 templates
-        keep earlier thinking unless preserve_thinking is false; were earlier
-        turns rendered without it, a new user message would change the prompt
-        from the first reply on and read it all again (#706)."""
+        """Whether it adds a tool result, a user message or one with an image, so that
+        the cache reads only what was added."""
         parameters = {"type": "object", "properties": {"path": {"type": "string"}}}
         image = fixtures.png_data_url()
 
@@ -1183,10 +1153,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                         self.assertSequenceEqual(following[: len(cached)], cached)
 
     def test_generation_prompts_need_no_turn_marker(self):
-        """Whatever a chat format's markers, the generation prompt is what its
-        template appends. A template that appends nothing, or renders the
-        conversation itself differently, has none, and its prompts are not
-        served."""
+        """A template that appends nothing, or renders the conversation otherwise, has
+        none and is not served."""
         gemma = (
             "{% for m in messages %}<start_of_turn>"
             "{{ 'model' if m.role == 'assistant' else m.role }}\n"
@@ -1246,10 +1214,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                     )
 
     def test_template_kwargs_are_template_variables(self):
-        """A request's chat_template_kwargs reach the template: its own
-        enable_thinking outranks the reasoning effort and the server default,
-        and a variable only another template reads, whatever it holds, is
-        probed when first set."""
+        """Its own enable_thinking outranks the effort; a variable only another template
+        reads is probed when first set."""
         messages = [{"role": "user", "content": "Hi"}]
         qwen = source("qwen36_gguf")
         off, on = {"enable_thinking": False}, {"enable_thinking": True}
@@ -1333,11 +1299,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 )
 
     def test_probed_generation_prompts_are_kept_within_a_byte_budget(self):
-        """A request may set template variables as large as its body, which
-        BY_EFFORT does not even read. The generation prompts probed for them
-        are kept within a budget of the bytes they keep as well as of their
-        count: one larger than the budget is not kept, and one that would
-        outgrow it drops the least recently used."""
+        """One larger than the budget is not kept."""
         with mock.patch.object(chat_templates, "_PROBED_OPTIONS_BYTES", 4096):
             template = ChatTemplates(tokenizer(BY_EFFORT)).select(None)
         options = template_options(
@@ -1366,10 +1328,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 self.assertEqual(probe.call_count, probes)
 
     def test_probed_generation_prompts_count_their_text_and_tokens(self):
-        """A template may render a request's variable into its generation
-        prompt, whose text and tokens then outweigh the variable. The budget
-        counts them: a prompt that alone outgrows it is probed every time,
-        however little its variables take."""
+        """A prompt that alone outgrows the budget is probed every time."""
         prefixed = BY_EFFORT.replace(
             "<|im_start|>assistant\n", "<|im_start|>assistant\n{{ prefix }}", 1
         )
@@ -1401,13 +1360,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 self.assertEqual(probe.call_count, probes)
 
     def test_both_template_switches_follow_the_thinking_mode(self):
-        """Thinking off reaches the template as enable_thinking false and as
-        reasoning_effort "none", by effort none or the request's own
-        enable_thinking, which a null leaves to the effort: Nex-N2.5's
-        template turns reasoning off by reasoning_effort alone. A template
-        that rejects "none" renders by enable_thinking alone while thinking
-        is off, and fails the request when it is on: a "none" the request
-        sets itself is never dropped into thinking."""
+        """enable_thinking and reasoning_effort, as a template may read either; a
+        request's own "none" is never dropped into thinking."""
         # Checks the effort whether or not thinking is on.
         rejects_none = (
             "{% if reasoning_effort is defined and reasoning_effort != 'low' %}"
@@ -1450,12 +1404,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
     def test_a_template_with_no_way_to_turn_thinking_off_renders_its_least_effort(
         self,
     ):
-        """A template that rejects "none" and reads no enable_thinking has
-        nothing that turns its model's reasoning off: a request that asks for
-        none, by its effort or by enable_thinking, renders the least effort
-        the template takes, which the server's aliases then name, and the
-        probe reports a model that thinks whatever a request sends. One that
-        takes no effort at all renders as a request that sends none does."""
+        """The least effort it takes, by the server's aliases; the probe reports a model
+        that always thinks."""
 
         def template(efforts):
             return (
@@ -1495,9 +1445,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 self.assertIs(app.reasoning["thinks"], least is not None)
 
     def test_only_muse_glimmer_s_template_needs_a_tool_result_s_call_id(self):
-        # It names a result's tool in the result's header and raises where it
-        # has no id to find the name by; the others render a result that
-        # states none.
+        # It names the result's tool in its header.
         needs = [
             path.stem
             for path in sorted(FIXTURES.glob("*.jinja"))
@@ -1555,10 +1503,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             self.assertNotIn("response_format", tokenizer.templates[-1][1])
 
     def test_the_shipped_templates_render_each_effort_as_they_did(self):
-        """Every shipped template but Muse Glimmer's reads enable_thinking or
-        takes "none", so none of them is a template without an off switch:
-        each renders every effort, with thinking on, off and unsaid, as it
-        did when a rejected "none" rendered by enable_thinking alone."""
+        """None of them lacks an off switch."""
 
         def before(template_tokenizer, messages, options):
             effort = options.get("reasoning_effort")
@@ -1651,9 +1596,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         """Renders the real template; one token per character for answer slots."""
 
     def test_scoring_prompts_render_without_thinking_in_the_startup_template(self):
-        """Judgment and systemone prompts render in the template chosen at
-        startup without thinking, as effort none renders: one that turns
-        reasoning off by reasoning_effort alone closes its think block."""
+        """A template that turns reasoning off by reasoning_effort alone closes its
+        think block."""
         tokenizer = self.ScoringTokenizer(BY_EFFORT)
         app = fixtures.make_frontend(
             tokenizer, None, "test-model", 8192, 10, 2, vision=True
@@ -1680,13 +1624,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         )
 
     def test_later_tools_render_in_place_or_with_the_top_level_tools(self):
-        """Where the template declares tools in place, a later system
-        message's tools render where it occurs: the prompt is the one
-        without them, with the template's own declaration of them after the
-        turns before it, whose tokens stay the prompt's start. Elsewhere
-        they render with the top-level tools, as though the request had sent
-        them there. Its text renders as a later system message either way,
-        and every tool is offered."""
+        """In place, the turns before them keep their tokens."""
         qwen = ("<|im_start|>", "<|im_end|>")
         flint = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")
         read = {"type": "function", "function": {"name": "read", "parameters": {}}}
@@ -1731,9 +1669,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             )
 
             def request(messages, tools, **options):
-                # Qwen3.6's template renders earlier turns' reasoning only
-                # with preserve_thinking, as it renders the turns after the
-                # last question.
+                # Qwen3.6's template renders earlier turns' reasoning only with
+                # preserve_thinking.
                 return {
                     "messages": messages,
                     "tools": tools,
@@ -1800,11 +1737,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         )
 
     def test_codex_shaped_responses_declare_a_changed_tool_once(self):
-        """Codex declares what changed in its catalog in a later
-        additional_tools item after a developer message, and names a removed
-        tool in another. Qwen4's template declares later tools with the
-        top-level ones: each once, by its last definition, the removed one
-        too, while the messages render in place."""
+        """Codex sends what changed in a later additional_tools item; the removed tool
+        stays declared."""
         harness = self.harness(source("qwen4_gguf"), fixtures.FakeRuntime())
         self.assertEqual(harness.app.chat_templates.select(None).later_tools, TOP_LEVEL)
 
@@ -2106,10 +2040,7 @@ class CustomChatTemplateTests(unittest.TestCase):
 
 class LeadingSystemMergeTests(unittest.TestCase):
     def test_many_leading_system_messages_merge_without_copying_again(self):
-        """A join at each message copied the text so far again: 20,000
-        messages of 1,000 characters took 4.5 s on an M5 Pro, where one join
-        takes 6 ms, and preparation checks the request's deadline only after
-        them."""
+        """Preparation checks the request's deadline only after them."""
         text = "x" * 1000
         started = time.monotonic()
         merged = chat_messages.normalize_messages(
@@ -2186,10 +2117,6 @@ class LeadingSystemMergeTests(unittest.TestCase):
         )
 
     def test_leading_declarations_join_the_top_level_tools(self):
-        """As a leading system message's text leads as the one system
-        message a template renders first, its tools are declared with the
-        top-level ones, after them, whether or not the template declares
-        later tools in place."""
         tools = [
             {"type": "function", "function": {"name": name, "parameters": {}}}
             for name in ("read", "weather", "time")
@@ -2220,12 +2147,8 @@ class LeadingSystemMergeTests(unittest.TestCase):
                 )
 
     def test_a_tool_declared_again_renders_its_last_definition(self):
-        """A later system message that declares a tool again, as a client
-        whose tool changed does, declares the new definition where it occurs
-        where the template declares tools in place, after the turns before
-        it, whose tokens stay the prompt's start. Elsewhere, and from a
-        leading system message, the new definition is declared with the
-        top-level tools, in the place of the first."""
+        """In place where the template declares later tools there, else in the place of
+        the first."""
 
         def tool(name, parameters):
             return {
@@ -2275,9 +2198,8 @@ class LeadingSystemMergeTests(unittest.TestCase):
                     continue
                 bare = render([ask], None, add_generation_prompt=False)
                 headed = render([ask], [changed], add_generation_prompt=False)
-                # Declared again from a leading system message too, read is
-                # declared once, its new definition in the place of its
-                # first, and the later declaration where it occurs.
+                # From a leading system message too: once, by its new definition, and
+                # the later one where it occurs.
                 for messages, head in (
                     ([*first, declared, ask], [read, weather]),
                     ([declared, *first, declared, ask], [changed, weather]),

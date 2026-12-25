@@ -36,9 +36,8 @@ USAGE = {
 
 
 class FakeServer:
-    """An OpenAI-compatible server on a free port that streams `script`, a
-    list of (seconds to wait, a line or an event), to every chat request
-    and keeps the request bodies."""
+    """An OpenAI-compatible server that streams `script`, a list of (seconds to wait,
+    line or event), and keeps the request bodies."""
 
     def __init__(self, script, status=200):
         self.script, self.status, self.bodies, self.keys = script, status, [], set()
@@ -105,6 +104,19 @@ class ArgumentTests(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 speed.parse_args(["--engine", "e", "http://unused", *extra])
+
+    def test_extra_body_requires_a_json_object(self):
+        for value in ("null", '[["temperature", 1]]'):
+            with self.subTest(value=value):
+                with (
+                    contextlib.redirect_stderr(io.StringIO()) as printed,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    speed.parse_args(
+                        ["--engine", "e", "http://test", "--extra-body", value]
+                    )
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--extra-body takes a JSON object", printed.getvalue())
 
     def test_a_concurrency_below_1_is_refused_before_any_request(self):
         for concurrency in ("0", "1,0", "-2"):
@@ -344,9 +356,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(status, 0 if partial else 1)
 
     def test_an_engine_that_fails_keeps_the_engines_measured_before_it(self):
-        # A second engine with no model to name (nothing listens on its port),
-        # whose warmup fails or that Ctrl-C stops ends the run, whose --out
-        # keeps the first engine's requests.
+        # Or that Ctrl-C stops: --out keeps the first engine's requests.
         server = FakeServer([(0, chunk("a")), (0, USAGE)])
         self.addCleanup(server.close)
         refusing = FakeServer([], status=400)
@@ -386,9 +396,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual([line["ok"] for line in run["summary"]], [2])
 
     def test_a_long_prompt_the_server_counted_far_shorter_is_noted(self):
-        # A server that cuts a prompt to its context (Ollama's num_ctx) counts
-        # fewer prompt tokens than the run sent: its prefill rate is not the
-        # long prompt's. This one counts 100 of each prompt.
+        # A server that cuts a prompt to its context counts fewer tokens than were sent.
         server = FakeServer([(0, chunk("a")), (0, USAGE)])
         self.addCleanup(server.close)
         directory = self.directory()

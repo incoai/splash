@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
-from dev.tests.tool_output import argument_grammar, project
+from dev.tests.tool_output import argument_grammar, read_output
 from server import errors as api_errors
 from server import server as api
 from server import tool_schema
@@ -464,7 +464,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
             )
             for text, value in written.items():
                 with self.subTest(union=union, text=text):
-                    _, calls, _ = project(
+                    _, calls, _ = read_output(
                         "<tool_call>\n<function=echo>\n<parameter=value>\n"
                         + text
                         + "\n</parameter>\n</function>\n</tool_call>",
@@ -495,9 +495,8 @@ class ProtocolRecoveryTests(unittest.TestCase):
             harness.app.chat_format.image_pad
         )
         image = SimpleNamespace(tokens=100)
-        with self.assertRaises(api_errors.ContextLengthError) as caught:
+        with self.assertRaisesRegex(api_errors.ContextLengthError, "100 tokens >"):
             harness.app._expand_image_pads([pad], [image], [0])
-        self.assertEqual(caught.exception.input_tokens, 100)
         status, _, raw = harness.request("POST", "/v1/chat/completions", request_body())
         self.assertEqual(status, 400)
         # The OpenAI shape names both counts too, as the Anthropic one does.

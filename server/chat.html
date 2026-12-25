@@ -124,7 +124,7 @@
   .reasoning.fade-top, .reasoning.fade-bottom { mask-image: linear-gradient(to bottom, var(--fade-top, #000), #000 20px, #000 calc(100% - 20px), var(--fade-bottom, #000)) }
   .message-footer { display: flex; align-items: center; gap: 12px; margin-top: 12px; white-space: normal }
   .message-footer[hidden] { display: none }
-  .stats { color: var(--muted); font-size: 12px; line-height: 1.5; white-space: nowrap }
+  .stats { color: var(--muted); font-size: 12px; line-height: 1.5 }
   .error { color: #d33 }
 
   form { position: fixed; left: var(--content-center); bottom: calc(18px + var(--safe-bottom)); z-index: 10; display: flex; align-items: flex-end; gap: 8px; width: min(720px, calc(var(--content-width) - 28px)); min-height: 54px; transform: translateX(-50%); padding: 9px; border: 1px solid var(--border); border-radius: 28px; background: var(--composer); box-shadow: var(--shadow); transition: left var(--sidebar-duration) ease, width var(--sidebar-duration) ease }
@@ -315,6 +315,8 @@
     return renderToken(tokens, index, ...args);
   };
   const storeKey = 'splash-chats';
+  // The id of the chat deleted last, for the other tabs: one missing from the list may just not have fitted.
+  const deletedKey = 'splash-deleted-chat';
   const effortKey = 'splash-thinking-effort';
   // The effort picked last, which the menu shows wherever it offers it.
   let chosenEffort = storageGet(effortKey) || '';
@@ -438,6 +440,7 @@
     const clean = {role: message.role, content};
     if (message.role === 'assistant' && typeof message.reasoning_content === 'string') clean.reasoning_content = message.reasoning_content;
     if (message.role === 'assistant' && Number.isFinite(message.tps) && message.tps > 0) clean.tps = message.tps;
+    if (message.role === 'assistant' && typeof message.note === 'string') clean.note = message.note;
     return clean;
   }
 
@@ -543,7 +546,7 @@
   }
 
   function requestMessages() {
-    return messages.map(({tps, ...message}) => message);
+    return messages.map(({tps, note, ...message}) => message);
   }
 
   function displayContent(content) {
@@ -662,8 +665,9 @@
     waiting.setAttribute('aria-label', 'Generating response');
     const stats = document.createElement('div');
     stats.className = 'stats';
-    stats.hidden = !message.tps;
-    if (message.tps) stats.textContent = `${Number(message.tps).toLocaleString(undefined, {maximumFractionDigits: 1})} tok/s`;
+    // Why the reply is not whole, or how fast it came.
+    stats.textContent = message.note ?? (message.tps ? `${message.tps.toLocaleString(undefined, {maximumFractionDigits: 1})} tok/s` : '');
+    stats.hidden = !stats.textContent;
     const copy = document.createElement('button');
     copy.type = 'button';
     copy.className = 'copy-markdown';
@@ -750,9 +754,15 @@
     if (controller) return;
     const conversation = conversations.find(item => item.id === id);
     if (!conversation || !window.confirm(`Delete chat "${conversation.title}"? This cannot be undone.`)) return;
+    storageSet(deletedKey, id);
+    dropChat(id);
+    save();
+  }
+
+  function dropChat(id) {
     conversations = conversations.filter(conversation => conversation.id !== id);
     if (activeId === id) newChat();
-    save();
+    renderRecents();
   }
 
   function newChat() {
@@ -928,13 +938,7 @@
     const chunk = JSON.parse(data);
     if (chunk.error) throw new Error(chunk.error.message);
     const speed = Number(chunk.metrics?.request_latency?.stream_tokens_per_second);
-    if (Number.isFinite(speed) && speed > 0) {
-      assistant.tps = speed;
-      const stats = box.querySelector('.stats');
-      stats.textContent = `${speed.toLocaleString(undefined, {maximumFractionDigits: 1})} tok/s`;
-      stats.hidden = false;
-      box.querySelector('.message-footer').hidden = false;
-    }
+    if (Number.isFinite(speed) && speed > 0) assistant.tps = speed;
     const delta = chunk.choices?.[0]?.delta;
     // A chunk without text has nothing to show or scroll to.
     if (!delta?.reasoning_content && !delta?.content) return false;
@@ -984,6 +988,12 @@
     scrollToLatest();
     controller = new AbortController();
     setRunning(true);
+    // The reply as its chat will show it again: a fence it left open is highlighted now.
+    const keep = () => {
+      messages.push(assistant);
+      box.replaceWith(assistantBox(assistant));
+      persist(text || pendingAttachments[0]?.name || 'Image');
+    };
     try {
       const response = await fetch('v1/chat/completions', {
         method: 'POST',
@@ -1007,27 +1017,26 @@
       }
       if (buffer) doneEvent ||= consume(buffer, assistant, box);
       if (!doneEvent) throw new Error('Connection closed early');
-      // Whole, the reply highlights a fence it left open.
-      renderMarkdown(box.querySelector('.content'), assistant.content);
-      box.querySelector('.waiting').hidden = true;
-      messages.push(assistant);
-      persist(text || pendingAttachments[0]?.name || 'Image');
+      keep();
     } catch (error) {
-      messages.pop();
-      userBox.remove();
-      box.remove();
-      if (!messages.length) renderChat();
-      if (input.value === '') input.value = text;
-      // Restore the submitted entries alongside the next draft's pending reads.
-      attachments.unshift(...pendingAttachments);
-      renderAttachments();
-      resize();
-      if (error.name !== 'AbortError') {
-        const note = addMessage({role: 'assistant', content: error.message});
-        note.classList.add('error');
+      const stopped = error.name === 'AbortError';
+      if (assistant.content) {
+        // What came of a reply that was stopped or broke off stays, and says so.
+        assistant.note = stopped ? 'Stopped' : error.message;
+        keep();
+      } else {
+        messages.pop();
+        userBox.remove();
+        box.remove();
+        if (!messages.length) renderChat();
+        if (input.value === '') input.value = text;
+        // Restore the submitted entries alongside the next draft's pending reads.
+        attachments.unshift(...pendingAttachments);
+        renderAttachments();
+        resize();
+        if (!stopped) addMessage({role: 'assistant', content: error.message}).classList.add('error');
       }
     } finally {
-      box.querySelector('details')?.removeAttribute('open');
       followResponse = false;
       controller = undefined;
       setRunning(false);
@@ -1080,6 +1089,18 @@
     updateSidebar();
     chat.querySelectorAll('.reasoning').forEach(updateReasoningFade);
     updateResponseScroll();
+  });
+  // Another tab deleted a chat, or saved its chats: take the new and the newer, as the next save here
+  // writes the whole list. An equally new copy may lack the images and PDFs this page still has.
+  window.addEventListener('storage', event => {
+    if (event.key === deletedKey) dropChat(event.newValue);
+    if (event.key !== storeKey) return;
+    const newest = new Map(conversations.map(item => [item.id, item]));
+    for (const item of load()) {
+      if ((newest.get(item.id)?.updated ?? 0) < item.updated) newest.set(item.id, item);
+    }
+    conversations = [...newest.values()].sort((a, b) => b.updated - a.updated);
+    renderRecents();
   });
   chat.addEventListener('load', updateResponseScroll, true);
   updateSidebar();

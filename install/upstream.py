@@ -1,17 +1,5 @@
-"""Install supported upstream models: a target repository and the draft
-trained for its architecture, as an assembly (assembly.py).
-
-The Hub owns downloads and snapshots; this module inspects the target,
-selects its components and decides when to follow the Hub. The engine owns
-the model rules, which it applies to the configurations and a GGUF's headers
-before any weight download (check_model), and its source adapters own tensor
-validation and preparation. A target's family is the one the
-engine finds its configuration to describe (families.py), never its
-repository name. Every start follows the target's revision, then its
-draft's, with one Hub request each, and publishes a new commit's assembly
-atomically; the installed assembly starts when the Hub cannot answer or the
-new commit cannot be installed. local.py does the same from local files.
-"""
+"""Install upstream models: a target and the draft trained for its architecture, as an
+assembly (docs/internals.md, Installation). The engine owns the model rules."""
 
 from __future__ import annotations
 
@@ -40,32 +28,20 @@ TOKENIZER_FILES = (
     "added_tokens.json",
     "special_tokens_map.json",
 )
-# Where Qwen4's release, and the checkpoints made of it, keep a transformers
-# tokenizer whole beside the tiktoken one at their root (tiktoken.model and
-# its remote code, which Splash does not run).
+# Where Qwen4's release keeps a transformers tokenizer.
 TOKENIZER_COMPAT = "tokenizer-compat/"
-# The tiktoken tokenizer of Qwen4's release, which a checkpoint made of it
-# may keep alone, without TOKENIZER_COMPAT: its family's release then serves
-# the transformers tokenizer (ModelFamily.tokenizer_release,
-# borrowed_tokenizer).
+# Qwen4's tokenizer, which needs remote code: Splash does not run it, and takes the
+# release's transformers one for a checkpoint that holds this alone (borrowed_tokenizer).
 TIKTOKEN_MODEL = "tiktoken.model"
 # The chat template among TOKENIZER_FILES, which a target that keeps only a
 # tiktoken tokenizer may hold beside it (borrowed_tokenizer).
 CHAT_TEMPLATE = "chat_template.jinja"
-# Where an MLX repository keeps its image processor's configuration: a file of
-# its own, or the image_processor object of processor_config.json, where newer
-# Transformers releases save it.
+# Where an MLX repository may keep its image processor's configuration.
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
-# A DFlash2 release's BF16 embedding of its mask token, beside its weights,
-# which its draft reads in place of the target's token table row
-# (DraftCheckpoint.hpp kDraftMaskEmbedding; docs/models.md, Drafts).
+# A draft's own embedding of its mask token (docs/models.md, Drafts).
 DRAFT_MASK_EMBEDDING = "mask_embedding.safetensors"
-# What a prepare did with the model, which `prepare --json-progress` reports
-# last for the app to word (models.main): published a new installation of it;
-# found the Hub to have nothing newer; could not check, the Hub not answering
-# for the target or its draft, or not asked (HF_HUB_OFFLINE, or a commit
-# revision, whose draft is not asked either); or could not install what moved
-# on and kept the installed one.
+# What a prepare did, as `prepare --json-progress` reports it; KEPT: a newer commit or
+# tower could not be installed.
 UPDATED, UP_TO_DATE, UNREACHABLE, KEPT = "updated", "up_to_date", "unreachable", "kept"
 
 
@@ -80,30 +56,25 @@ class Target:
     # The configuration the engine reads, the assembly's config.json: the MLX
     # repository's, or the one derived from the GGUF's metadata.
     config: Path
-    # The directory of the target's headers, a GGUF's or a safetensors
-    # checkpoint's shards', which the engine plans the target from as every
-    # start plans it (check_model).
+    # The directory of the target's headers, from which the engine plans it (check_model).
     headers: Path
     # The family the engine finds the configuration to describe.
     family: families.ModelFamily
-    # Assembly path -> repository file, for every path a repository file
-    # serves (the layout in assembly.py). A GGUF's configuration and tokenizer
-    # are derived from it at installation instead.
+    # Assembly path -> repository file, for every path a repository file serves. A
+    # GGUF's configuration and tokenizer are derived instead.
     files: dict[str, str]
     # Why a text target serves no images: the refusal of its tower, for a
     # family that serves text instead (ModelFamily.text_fallback).
     vision_note: str | None = None
-    # The release whose tokenizer an MLX target that keeps only its tiktoken
-    # tokenizer is served with (ModelFamily.tokenizer_release), whose files
-    # an installation links once it checks them (borrowed_tokenizer); None
-    # where the target's own tokenizer files are among files.
+    # The release whose tokenizer serves it (borrowed_tokenizer); None: its own does.
     tokenizer: families.TokenizerRelease | None = None
+    # Whether MLX quantized its tower, which a release of fewer TOWER_SOURCES refuses.
+    affine_tower: bool = False
 
 
 def root_ggufs(files):
-    """The GGUF files at a repository's root, named *.gguf as the native
-    loader finds a target. Files in a subfolder count only as the target of
-    their VARIANT/ folder (folder_targets)."""
+    """The GGUF files at a repository's root; one in a subfolder counts only as its
+    VARIANT/ folder's target (folder_targets)."""
     return sorted(n for n in files if "/" not in n and n.endswith(".gguf"))
 
 
@@ -114,13 +85,8 @@ def projector_named(name):
 
 
 def companion_named(name):
-    """Whether a GGUF is named as a file published beside a model rather
-    than a model: an MTP head (mtp-*.gguf, as ggml-org publishes one for each
-    quant), a DFlash draft (dflash-*.gguf, as
-    meta-models/Muse-Glimmer-1.5-30B-GGUF holds one beside its target), which
-    Splash does not load from a GGUF, or an importance matrix (imatrix*.gguf,
-    *-imatrix.gguf, or *.imatrix.gguf as mradermacher names theirs). None is
-    a target."""
+    """Whether a GGUF is named as an MTP head, a DFlash draft or an importance matrix,
+    published beside a model; none is a target."""
     stem = Path(name).stem.lower()
     return stem.startswith(("mtp-", "dflash-", "imatrix")) or stem.endswith(
         (".imatrix", "-imatrix")
@@ -129,16 +95,10 @@ def companion_named(name):
 
 SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
-# The folder of the n-gram table a repository stores once for all of its root
-# split GGUFs, each root GGUF's last part, as ISTA-DASLab publishes Qwen4-35B-A3B
-# (MODEL-VARIANT-00001-of-00002.gguf at the root, the table at BF16 and Q8_0
-# in ngram/). llama.cpp's users link the table under the part's name.
+# Holds the n-gram table that all split GGUFs at a repository's root share.
 SHARED_TABLES = "ngram/"
-# The types of shared table a split GGUF takes where the folder holds several,
-# in order: BF16, which ISTA-DASLab quantized their builds against and
-# recommend (their Qwen4-35B-A3B-GSQ-RCO-GGUF discussion 14), then Q8_0.
-# :VARIANT-ngram-TYPE takes another (table_choice), such as Q8_0 in half the
-# disk.
+# The types of shared table a split GGUF takes, the preferred first;
+# :VARIANT-ngram-TYPE names another.
 TABLE_TYPES = ("BF16", "Q8_0")
 
 
@@ -166,10 +126,8 @@ def table_ending(table):
 
 
 def shared_table(files):
-    """The shared table (shared_tables) that a root split GGUF without its
-    last part takes as that part: its only one, or else its only BF16 one,
-    else its only Q8_0 one (TABLE_TYPES); None without the folder or with
-    none of these."""
+    """The shared table a root split GGUF without its last part takes as that part: the
+    only one, else the first of TABLE_TYPES there is one of."""
     tables = shared_tables(files)
     if len(tables) == 1:
         return tables[0]
@@ -181,11 +139,8 @@ def shared_table(files):
 
 
 def table_choice(files, variant):
-    """The files :VARIANT selects among, and the variant it names among them:
-    where it ends in a shared table's ending (table_ending) after a variant
-    of its own, files without the other shared tables, so that a split GGUF
-    takes that one (shared_table), and the variant without the ending; else
-    files and variant as they are."""
+    """files without the other shared tables, and variant without its ending, where it
+    ends in one's (table_ending); else both as they are."""
     for table in shared_tables(files):
         ending = table_ending(table).lower()
         if variant and len(variant) > len(ending) and variant.lower().endswith(ending):
@@ -209,44 +164,34 @@ def lacks_last_part(names):
 
 
 def model_of(name):
-    """The model a GGUF file holds, by which :VARIANT names a target: its
-    name without .gguf and, for a split GGUF's part, without
+    """The model a GGUF file holds: its name without .gguf and a split GGUF's
     -0000K-of-0000N."""
     match = SPLIT_NAME.search(name)
     return name[: match.start()] if match else name.removesuffix(".gguf")
 
 
 def target_of(name):
-    """The target a GGUF file is one of, by which a repository root's files
-    group into targets, remote and local alike: its model (model_of), and
-    whether it is a split GGUF's part. A whole file is a target of its own,
-    apart from any split parts of its model, such as the file they merge
-    into."""
+    """The target a GGUF file is one of: its model, and whether it is a split GGUF's
+    part, as a whole file is a target of its own."""
     return model_of(name), SPLIT_NAME.search(name) is not None
 
 
 @dataclass(frozen=True)
 class GgufTarget:
-    """A GGUF target among a repository's files, which :VARIANT selects by
-    its name: one file or a split GGUF's parts at the root (root_targets), or
-    in a folder of its own (folder_targets)."""
+    """A GGUF target that :VARIANT selects by its name: one file, or a split GGUF's
+    parts."""
 
     # Its model's name (model_of) at the root; its folder's name in a folder.
     name: str
-    # Whether its files are a split GGUF's parts: a root target's named
-    # NAME-0000K-of-0000N (target_of), and a folder's unless it holds one
-    # whole file.
+    # Whether its files are a split GGUF's parts, NAME-0000K-of-0000N.
     split: bool
-    # Its files, in name order, which is a whole split GGUF's split order.
+    # Its files, in name order, which is a whole split GGUF's split order; a shared
+    # table (shared_table), its last part, comes last.
     files: tuple[str, ...]
-    # The shared table (shared_table) among files that is a root split GGUF's
-    # last part; None for any other target.
-    table: str | None = None
 
     def described(self, sizes=None):
-        """How a list of targets names it: X, or X (split, N parts), with the
-        bytes of its files where sizes, file name -> bytes, has them all: X
-        (S GB), or X (split, N parts, S GB)."""
+        """How a list of targets names it: X (split, N parts, S GB), as far as that
+        applies and sizes has its files."""
         notes = []
         if self.split:
             count = len(self.files)
@@ -264,11 +209,8 @@ def gigabytes(size):
 
 
 def root_targets(files):
-    """The GGUF targets at a repository's root (target_of), in name order, a
-    whole file before the split GGUF of its name. Vision projectors, MTP
-    heads, drafts and importance matrices are never targets (companion_named).
-    A split GGUF that lacks only its last part takes the repository's shared
-    table as that part (shared_table)."""
+    """The GGUF targets at a repository's root in name order, a whole file before the
+    split GGUF of its name, which may take a shared table."""
     targets = {}
     for name in root_ggufs(files):
         if not projector_named(name) and not companion_named(name):
@@ -277,25 +219,14 @@ def root_targets(files):
     found = []
     for (model, split), names in sorted(targets.items()):
         if split and table and lacks_last_part(names):
-            found.append(
-                GgufTarget(model, split, tuple(sorted([*names, table])), table)
-            )
-        else:
-            found.append(GgufTarget(model, split, tuple(names)))
+            names.append(table)
+        found.append(GgufTarget(model, split, tuple(names)))
     return found
 
 
 def folder_targets(files):
-    """The GGUFs a repository keeps in folders named after their variants:
-    a split GGUF's parts, as repositories publish the files too large for
-    one (VARIANT/MODEL-VARIANT-00001-of-0000N.gguf ...), or one whole file
-    (VARIANT/MODEL.VARIANT.gguf, as DevQuasar publishes theirs). A folder's
-    target is its GGUF files but vision projectors, MTP heads, drafts and
-    importance matrices (companion_named), in name order: one whole file, or
-    else a split GGUF's parts, which folder_gguf holds to split_order. The
-    shared tables' folder (SHARED_TABLES) holds no target. :VARIANT names a
-    folder whatever its case, so folders whose names differ in case alone are
-    one target, named as the first is."""
+    """The GGUFs in folders named after their variants. Folders whose names differ in
+    case alone are one target, as :VARIANT finds them whatever its case."""
     targets = {}
     for name in sorted(files):
         folder, _, file = name.partition("/")
@@ -315,33 +246,15 @@ def folder_targets(files):
 
 
 def target_files(target):
-    """The files of a root target (root_targets) as the native loader reads
-    them: its one file, or its split GGUF's parts, all present, in split
-    order, a shared table last (shared_table)."""
-    if not target.split:
+    """The files of a root target as the native loader reads them, in split order."""
+    if not target.split or target.files[-1].startswith(SHARED_TABLES):
         return list(target.files)
-    if target.table:
-        parts = [name for name in target.files if name != target.table]
-        return [*parts_but_last(parts, f"the split GGUF {target.name}"), target.table]
     return split_order(target.files, f"the split GGUF {target.name}")
 
 
 def select_gguf(files, variant, sizes=None):
-    """The target GGUF among a repository's targets, as the list of its files
-    in split order (target_files; folder_gguf), and whether it was taken by
-    its -VARIANT or .VARIANT ending from several targets, which the caller
-    reports. :VARIANT names, in this order: the root target (root_targets)
-    whose name is the model name all of them share, then -VARIANT (X-Q4_K_M
-    for Q4_K_M, not X-UD-Q4_K_M); the folder named VARIANT (folder_gguf);
-    the only root target ending in -VARIANT (X-UD-Q4_K_M) or, if none does,
-    .VARIANT (X.Q4_K_M, as mradermacher names theirs). A repository of
-    one root name and no folder names no variant apart from its model, so
-    its one match needs no report. Without :VARIANT, the root targets' only
-    name. A name selects its target by named_target, and VARIANT-ngram-TYPE
-    takes VARIANT's with the shared table of TYPE (table_choice). Anything
-    else is an error listing every target :VARIANT can select, root targets
-    then folders, and the shared tables of several, with the sizes the
-    repository lists, file name -> bytes."""
+    """The files of the GGUF target :VARIANT names, in split order, and whether it was
+    taken by its name's ending; sizes serve the error that lists the targets."""
     asked = variant
     files, variant = table_choice(files, variant)
     targets = root_targets(files)
@@ -381,10 +294,8 @@ def select_gguf(files, variant, sizes=None):
 
 
 def tables_listed(files, sizes):
-    """How a list of targets names a repository's shared tables where it
-    holds several: the one a split GGUF takes (shared_table), and the
-    :VARIANT ending of each other (table_ending), each with its size where
-    sizes, file name -> bytes, has it; nothing for fewer."""
+    """How a list of targets names a repository's shared tables where it holds
+    several."""
     tables = shared_tables(files)
     if len(tables) < 2:
         return ""
@@ -404,12 +315,8 @@ def sized(name, sizes):
 
 
 def named_target(targets, names):
-    """The root target (root_targets) that names, distinct names of root
-    targets, select when they are one name: the name's whole file before the
-    split GGUF of that name, as both hold one model, a merge and its parts;
-    None for no name or several. :VARIANT selects by the names it matches,
-    and a repository or a local directory without one by all of its root
-    targets' names."""
+    """The root target that names select when they are one: the whole file before the
+    split GGUF of that name, as both hold one model."""
     if len(names) != 1:
         return None
     [name] = names
@@ -417,9 +324,7 @@ def named_target(targets, names):
 
 
 def selectable_folders(files):
-    """The folder targets (folder_targets) :VARIANT selects (folder_gguf):
-    those whose files are one whole file or one whole split GGUF, not an
-    incomplete one, nor other GGUF files."""
+    """The folder targets that are one whole file or one whole split GGUF."""
     selectable = []
     for target in folder_targets(files):
         try:
@@ -431,10 +336,8 @@ def selectable_folders(files):
 
 
 def folder_gguf(files, variant):
-    """The files of the GGUF a repository keeps in the folder :VARIANT names
-    (folder_targets): its one whole file, or its split GGUF's parts in split
-    order, every part from 1 to N present; None when there is no such
-    folder."""
+    """The files, in split order, of the GGUF in the folder :VARIANT names; None without
+    such a folder."""
     for target in folder_targets(files):
         if target.name.lower() == variant.lower():
             if not target.split:
@@ -443,32 +346,19 @@ def folder_gguf(files, variant):
     return None
 
 
-def parts_but_last(names, split):
-    """names, a split GGUF's parts but its last (lacks_last_part), in split
-    order. split names the split GGUF in a refusal."""
-    if not lacks_last_part(names):
-        raise models.ModelError(f"{split} is incomplete: " + ", ".join(sorted(names)))
-    return sorted(names, key=lambda name: int(SPLIT_NAME.search(name).group(1)))
-
-
 def part_names(names):
-    """The names under which the native loader finds the files names, one GGUF
-    or a split GGUF's parts in split order, side by side: each file's own
-    name, but a shared table's (shared_table), which takes the name of its
-    split GGUF's last part, NAME-0000N-of-0000N.gguf, as llama.cpp's users
-    link it."""
+    """The names under which the native loader finds names side by side: a shared table
+    takes that of its split GGUF's last part."""
     own = [Path(name).name for name in names]
-    if len(own) > 1 and not SPLIT_NAME.search(own[-1]):
+    if names[-1].startswith(SHARED_TABLES):
         count = len(own)
         own[-1] = f"{model_of(own[0])}-{count:05d}-of-{count:05d}.gguf"
     return own
 
 
 def split_order(names, split):
-    """names, the files of one split GGUF, in split order: the parts of one
-    name, each NAME-0000K-of-0000N.gguf, every part from 1 to N present once.
-    The engine holds a target's files to the same rule (findTargetGgufs).
-    split names the split GGUF in a refusal."""
+    """The files of one split GGUF in split order, each part from 1 to N once, as the
+    engine's findTargetGgufs wants them."""
     matches = {name: SPLIT_NAME.search(name) for name in names}
     for name, match in matches.items():
         if not match:
@@ -501,23 +391,13 @@ def split_order(names, split):
     return [parts[n][1] for n in range(1, count + 1)]
 
 
-# The weight types of the vision projectors Splash loads. A projector's
-# precision is the first of them its tensors hold (read_projector): the type
-# of its quantized matrices where it has any, the least precise first, else
-# F16 where it holds F16 weights, else BF16, else F32.
+# A projector's precision is the first of these its tensors hold (read_projector).
 PROJECTOR_TYPES = ("Q4_1", "Q8_0", "F16", "BF16", "F32")
 
 
 def select_vision(repo, family):
-    """The name and header of the GGUF repository's vision projector for
-    family's tower, chosen by content among its root GGUF files named
-    mmproj, whatever the publisher calls them: a projector Splash loads
-    (read_projector) of the family's projector type (another type's, such
-    as a muse-glimmer one beside a muse-glimmer-1.5 one, is passed over) and
-    of a weight type the family's tower takes, preferred in its order
-    (ModelFamily.projectors: BF16, F32, then F16 for Qwen's; Q8_0 last for
-    Inkling's; Q8_0, then Q4_1, last for Muse Glimmer's). Each header costs
-    a few range requests."""
+    """The name and header of the projector for family's tower: by content, not name,
+    and of the type ModelFamily.projectors prefers."""
     usable, found = {precision: [] for precision in family.projectors}, []
     for name in filter(projector_named, root_ggufs(repo.files)):
         try:
@@ -547,11 +427,8 @@ def select_vision(repo, family):
 
 
 def projector_fit(header, precision, kind, family):
-    """Whether family's tower loads a projector as read_projector read it
-    (its header, precision and kind): a clip projector of the family's type
-    (ModelFamily.projector_type) of a weight type it takes
-    (ModelFamily.projectors); and how a refusal describes it, its kind and,
-    where it is of another type, its type."""
+    """Whether family's tower loads a projector read_projector read, and how a refusal
+    describes it."""
     if precision is not None:
         if (other := gguf.projector_type(header)) != family.projector_type:
             return False, f"{kind}, projector type {other}"
@@ -573,16 +450,8 @@ def either(names):
 
 
 def read_projector(repo, name):
-    """The header of the GGUF name in repo; the precision of a vision
-    projector Splash loads (a clip model of BF16, F32 or F16 weights, or of
-    Q8_0 or Q4_1 matrices beside them), named by its weight types
-    (PROJECTOR_TYPES), else None; and how a refusal describes it,
-    ARCHITECTURE: TYPES. The tower runs in BF16 and preparation rounds no
-    float weight: it converts F32 and F16 only where every value is exact,
-    as in an F16 projector made from a BF16 tower, where F16 rounds the
-    smallest BF16 weights onto its subnormal grid and what that keeps is
-    still a BF16. Q8_0 and Q4_1 projections it keeps as they are, for the
-    towers whose family takes such projectors (ModelFamily.projectors)."""
+    """A GGUF's header, its precision as a projector and how a refusal describes it. F32
+    and F16 load only where every value is exactly a BF16."""
     with repo.open(name) as stream:
         header = gguf.Metadata(stream, tensors=True)
     architecture = header.values.get("general.architecture")
@@ -609,22 +478,15 @@ def _model_check(target_format, vision_format, config, headers, draft):
 
 
 def check_model(target_format, vision_format, config, *, headers=None, draft=None):
-    """The family the engine finds a model's configuration to describe, by
-    the rules it holds the model's assembly to at every start (its
-    model-check command): config, the target's configuration, with the
-    source formats the record names; headers, the directory of the target's
-    headers (a GGUF's, gguf_target, or its shards', safetensors_headers),
-    each tensor of which it plans as it loads it; and draft, its draft's
-    config.json once chosen. A ModelError gives the engine's reason when it
-    refuses them."""
+    """The family the engine finds config to describe, by its model-check, which every
+    start repeats; headers and draft are checked too where given."""
     checked = _model_check(target_format, vision_format, config, headers, draft)
     return families.named(checked["family"])
 
 
 def check_headers(target_format, config, headers):
-    """check_model of a target and the directory of its headers, before any
-    download, having said what its weights take where --weights changes how
-    they load (weights_note)."""
+    """check_model from a target's headers, before any download; it says what the
+    weights take where --weights changes that."""
     checked = _model_check(target_format, "none", config, headers, None)
     if note := weights_note(checked):
         print(note, flush=True)
@@ -632,15 +494,8 @@ def check_headers(target_format, config, headers):
 
 
 def weights_note(checked):
-    """What a target's weights take under each --weights, as the engine's
-    model check of its headers planned them (checked: its weight_bytes),
-    said where they take more as stored than this Mac's GPU holds of a start
-    (its memory_budget_bytes, the engine's automatic budget) and less under
-    --weights auto, which loads its BF16 and F16 projections, experts and
-    head as Q8_0 (quantizable_weights): where auto's fit that budget, the
-    option that loads them; where they take more than it either way, that a
-    MoE model's routed experts stream from the SSD and a dense model does not
-    load; else None, as for every target that fits as stored."""
+    """What a target's weights take under each --weights, where as stored they are past
+    this Mac's GPU budget and auto makes them less; else None."""
     sizes, budget = checked.get("weight_bytes"), checked.get("memory_budget_bytes")
     if not checked.get("quantizable_weights") or not sizes or not budget:
         return None
@@ -668,15 +523,8 @@ def weights_note(checked):
 
 
 def inspect_target(repo, variant, language_only, scratch):
-    """What the target repository supplies, from metadata alone: a GGUF
-    header read by range requests, or an MLX config and shard index, and the
-    family the engine finds its configuration to describe. A :VARIANT names a
-    GGUF, and so does a repository without a safetensors checkpoint; a GGUF's
-    configuration and headers are written into scratch. The target's text
-    configuration is checked first, then its vision tower and the tower's
-    configuration, so a model Splash cannot serve is refused for that,
-    whatever its tower; a refusal of the tower alone names --language-only,
-    but for a family that serves text instead (with_text_fallback)."""
+    """What the target repository supplies, from metadata alone. Its text configuration
+    is checked before its tower, so that a refusal names the right one."""
 
     def inspect(text_only):
         # Each inspection writes into a scratch directory of its own.
@@ -696,18 +544,15 @@ def inspect_target(repo, variant, language_only, scratch):
 
 
 def with_text_fallback(inspect, language_only):
-    """inspect(language_only)'s target, but where its tower is refused, for a
-    family that serves text instead (ModelFamily.text_fallback), its text
-    target, the refusal its vision_note; another family's refusal stands."""
+    """inspect(language_only)'s target; where its tower is refused, the text target of a
+    family that serves text instead (ModelFamily.text_fallback)."""
     try:
         return inspect(language_only)
     except models.VisionError as error:
         if language_only:
             raise
         refusal = error
-    # Its text configuration passed before its tower was refused, and the
-    # first inspection named any GGUF it chose (_gguf_target): the second
-    # says nothing.
+    # The first inspection already named the GGUF it chose.
     with contextlib.redirect_stdout(io.StringIO()):
         text = inspect(True)
     if not text.family.text_fallback:
@@ -716,20 +561,11 @@ def with_text_fallback(inspect, language_only):
 
 
 def check_vision(target, paths, scratch, *, headers=False):
-    """Refuse target's tower, as a VisionError, where the engine cannot
-    prepare it from its files as every start does (the engine's
-    vision-check): of a configuration or quantization it does not take, of names
-    it does not bind, of types or shapes it does not read, or of a weight not
-    exactly a BF16. With headers, of the tower's files' headers alone, before
-    any download: all but the last, which headers do not show. An engine
-    that cannot run the check gives a ModelError instead. paths maps the
-    target's file names to their local files, or headers, linked into
-    scratch as an installation links them."""
+    """Refuse target's tower, as a VisionError, where the engine cannot prepare it from
+    paths; with headers, from headers alone, which do not show inexact values."""
     root = Path(tempfile.mkdtemp(dir=scratch))
-    for path, name in target.files.items():
-        if path.startswith("vision/"):
-            (root / path).parent.mkdir(exist_ok=True)
-            (root / path).symlink_to(paths[name])
+    tower = {p: paths[n] for p, n in target.files.items() if p.startswith("vision/")}
+    assembly.link_files(tower, root)
     arguments = [target.format, target.vision_format, str(target.config), str(root)]
     if headers:
         arguments.append("headers")
@@ -745,10 +581,8 @@ def check_vision(target, paths, scratch, *, headers=False):
 
 
 def prepared_tower(target, paths, scratch, text):
-    """target once the engine prepared its tower from paths (check_vision);
-    where it refuses, for a family that serves text instead
-    (ModelFamily.text_fallback), text(), its text target, the refusal its
-    vision_note; another family's refusal stands."""
+    """target once the engine prepared its tower; where it refuses, text(), the text
+    target of a family that serves text instead."""
     if target.vision_format == "none":
         return target
     try:
@@ -765,22 +599,18 @@ def _gguf_target(repo, variant, language_only, scratch):
     sizes = {name: size for name, (size, _) in repo.sizes.items()}
     names, by_ending = select_gguf(repo.files, variant, sizes)
     name = names[0] if len(names) == 1 else f"{len(names)} split files {names[0]} ..."
+    _, base = table_choice(repo.files, variant)  # variant without its table's ending
     if by_ending:
-        # -VARIANT or .VARIANT, by the character before it in the name, past
-        # a shared table's ending (table_choice).
-        variant = table_choice(repo.files, variant)[1]
-        ending = model_of(names[0])[-len(variant) - 1] + variant
+        # -VARIANT or .VARIANT, by the character before it in the name.
+        ending = model_of(names[0])[-len(base) - 1] + base
         print(
-            f"No GGUF is named for :{variant} alone; using {name}, the only one "
+            f"No GGUF is named for :{base} alone; using {name}, the only one "
             f"whose name ends in {ending}.",
             flush=True,
         )
     last = ""
     if names[-1].startswith(SHARED_TABLES):
-        # And how :VARIANT takes each other table, which a small disk may want
-        # (table_choice); an installation keeping its table has no other
-        # (_keeping_table).
-        base = table_choice(repo.files, variant)[1]
+        # And how to name each other table, which a small disk may want.
         last = f", its last part {sized(names[-1], sizes)}" + "".join(
             f"; :{base}{table_ending(other)} takes {sized(other, sizes)}"
             for other in shared_tables(repo.files)
@@ -793,23 +623,14 @@ def _gguf_target(repo, variant, language_only, scratch):
 
 
 def gguf_target(repo, names, scratch, *, projector=None):
-    """The GGUF target whose files in repo are names, one or a split GGUF's
-    parts in split order, its configuration and headers written into
-    scratch. projector, for a model that serves images, gives the name and
-    header of its vision projector in repo for the family's tower
-    (select_vision): called once the text configuration passed, for a family
-    whose models have a vision tower; the others serve text only."""
-    # A split GGUF's parts lie side by side in target/, where the native
-    # loader finds them by their -0000K-of-0000N names (part_names), and their
-    # headers in scratch's target/, where the engine's model check finds them.
+    """The GGUF target of the files names, its configuration and headers written into
+    scratch; projector gives its vision projector's name and header."""
+    # The native loader finds a split GGUF's parts by name, side by side in target/.
     linked = part_names(names)
     files = {"target/" + link: part for link, part in zip(linked, names, strict=True)}
     target = scratch / "target"
     target.mkdir()
-    # The first part's metadata describes the model. Of a later part's
-    # metadata the engine decodes split.no alone, which its model check
-    # finds in the header written here, and the inspection decodes none:
-    # nothing of a later part is kept once its header is written.
+    # The first part describes the model; of a later one the engine reads only split.no.
     first = None
     for link, part in zip(linked, names, strict=True):
         with repo.open(part) as stream:
@@ -840,17 +661,8 @@ def gguf_target(repo, names, scratch, *, projector=None):
 
 
 def mlx_target(repo, language_only, scratch):
-    """The MLX target in repo, which serves images unless language_only or
-    its family has no vision tower (family.vision), as _gguf_target's. Its
-    tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
-    a tokenizer.json, all that directory's: one tokenizer's files. One that
-    holds neither but a tiktoken tokenizer (TIKTOKEN_MODEL) is served its
-    family's release's (Target.tokenizer), but for a chat template of its
-    own, and refused for a family without one. Once its configuration
-    passed, its shards' headers are written into a directory of scratch, and
-    the engine plans the target from them as every start plans its
-    checkpoint, and binds its tower from its shards' headers as every start
-    binds it, before any download (check_vision)."""
+    """The MLX target in repo, planned by the engine from its shards' headers before any
+    download; without a tokenizer.json, its family's release serves the tokenizer."""
     compat = TOKENIZER_COMPAT + "tokenizer.json" in repo.files
     tokenizer = (
         TOKENIZER_COMPAT if compat and "tokenizer.json" not in repo.files else ""
@@ -887,10 +699,7 @@ def mlx_target(repo, language_only, scratch):
             f"({TIKTOKEN_MODEL}), which Splash does not load, and no tokenizer.json "
             f"at its root or in {TOKENIZER_COMPAT}"
         )
-    # The target's shards: those holding a tensor other than a tower's, as
-    # the engine names a tower's (vision_prefixes). A tower in a shard of its
-    # own is not the target's (an OptiQ checkpoint keeps it in a
-    # subdirectory).
+    # The target's shards are those holding any tensor other than a tower's.
     tower = tuple(checked["vision_prefixes"])
     shards = _weight_files(repo, exclude=tower)
     headers = safetensors_headers(repo, shards, scratch)
@@ -935,6 +744,12 @@ def mlx_target(repo, language_only, scratch):
         family,
         files,
         tokenizer=family.tokenizer_release if tiktoken else None,
+        affine_tower=vision
+        and any(
+            name.startswith(tower) and name.endswith(".scales")
+            for n in shards
+            for name in json.loads((tower_headers / n).read_bytes()[8:])
+        ),
     )
     if vision:
         check_vision(
@@ -944,14 +759,8 @@ def mlx_target(repo, language_only, scratch):
 
 
 def borrowed_tokenizer(repo, release, resolve):
-    """(release's repository, its tokenizer files by assembly path) for the
-    MLX target in repo that holds only a tiktoken tokenizer
-    (Target.tokenizer): each file of release's tiktoken tokenizer
-    (TokenizerRelease.files) must be repo's too, byte for byte, before
-    release's repository is resolved, resolve(), and its tokenizer files
-    downloaded (release_tokenizer). A ModelError refuses any other. A chat
-    template repo keeps of its own renders its chats instead (mlx_target),
-    which is said where it is not release's."""
+    """release's repository and its tokenizer files by assembly path, for a target whose
+    tiktoken tokenizer is release's byte for byte."""
     pinned = dict(release.files)
     unserved = (
         f"; Splash does not load a tiktoken tokenizer, and {repo.name} holds no "
@@ -962,10 +771,8 @@ def borrowed_tokenizer(repo, release, resolve):
             f"{repo.name} holds no {', '.join(missing)} of {release.repo}'s "
             "tiktoken tokenizer" + unserved
         )
-    # File by file, as the draft's configuration is read (_draft): a check of
-    # a few small files is no download of the commit's, which would record
-    # it as the default branch's (hub._record_default_branch) before its
-    # weights, or a refused tokenizer's commit that has none.
+    # File by file: a check of a few small files must not be recorded as a download of
+    # the commit (hub._record_default_branch).
     own = {n: repo.file(n) for n in set(pinned) | ({CHAT_TEMPLATE} & repo.files)}
     if changed := sorted(n for n in pinned if models.sha256(own[n]) != pinned[n]):
         raise models.ModelError(
@@ -988,10 +795,8 @@ def borrowed_tokenizer(repo, release, resolve):
 
 
 def release_tokenizer(source):
-    """The tokenizer files of a TokenizerRelease's repository, source, at its
-    commit, downloaded, by assembly path: each of TOKENIZER_FILES its
-    TOKENIZER_COMPAT holds, which must hold a tokenizer.json and its
-    tokenizer_config.json."""
+    """The tokenizer files of a release's TOKENIZER_COMPAT, downloaded, by assembly
+    path."""
     names = {
         TOKENIZER_COMPAT + n
         for n in TOKENIZER_FILES
@@ -1010,9 +815,8 @@ def release_tokenizer(source):
 
 
 def _image_processor(repo, family):
-    """An MLX target's image processor configuration, from the first of
-    PROCESSOR_FILES the repository has, or its processor class's defaults
-    where the family's has no other (ImageFormat.defaulted)."""
+    """An MLX target's image processor configuration, or its class's defaults where
+    ImageFormat.defaulted lets it be missing."""
     if not any(name in repo.files for name in PROCESSOR_FILES):
         return {}
     if "preprocessor_config.json" in repo.files:
@@ -1028,9 +832,8 @@ def _image_processor(repo, family):
 
 
 def _weight_files(repo, prefix="", exclude=None):
-    """The checkpoint's shards holding a tensor whose name starts with prefix,
-    and not with exclude (each a string or a tuple of them). exclude filters
-    an index's shards; a single model.safetensors is always the checkpoint's."""
+    """The checkpoint's shards holding a tensor whose name starts with prefix and not
+    with exclude; a single model.safetensors always."""
     if "model.safetensors.index.json" in repo.files:
         index = models.read_json(repo.file("model.safetensors.index.json"))
         weights = index.get("weight_map")
@@ -1065,11 +868,8 @@ def _weight_files(repo, prefix="", exclude=None):
 
 
 def _safetensors_header(repo, name):
-    """A safetensors file's header, read on demand, without a download: its
-    bytes, its length (8 bytes, little-endian) and the JSON object after it,
-    and that object. A header is tens of kilobytes, which one range request
-    of its length and 64 KiB more reads, and a second the rest of a longer
-    one."""
+    """A safetensors file's header by range requests: its bytes, the 8 of its length
+    included, and its JSON object."""
     with repo.open(name, block_size=1 << 16) as stream:
         prefix = stream.read(8)
         size = int.from_bytes(prefix, "little")
@@ -1098,10 +898,8 @@ HEADER_READERS = 8
 
 
 def safetensors_headers(repo, shards, scratch):
-    """A new directory of scratch holding each of the shards of repo's
-    checkpoint as its header alone (_safetensors_header), under its name:
-    what the engine's model check plans the target from before any download,
-    as it plans a GGUF from its headers (check_model)."""
+    """A new directory of scratch holding each shard as its header alone, from which
+    check_model plans the target."""
     directory = Path(tempfile.mkdtemp(prefix="headers-", dir=scratch))
     names = sorted(shards)
 
@@ -1111,29 +909,17 @@ def safetensors_headers(repo, shards, scratch):
         with ThreadPoolExecutor(HEADER_READERS) as pool:
             return list(pool.map(lambda n: _safetensors_header(repo, n)[0], names))
 
-    # On a thread of its own, so that Ctrl+C stops the wait for the reads in
-    # flight at once, as a download's (hub._interruptible): a read stalled
-    # where the network is gone takes its timeout and retries, a minute.
+    # Interruptible, as a stalled read takes a minute of timeouts.
     for name, header in zip(names, hub._interruptible(read)):
         (directory / name).write_bytes(header)
     return directory
 
 
 def _validate_processor(config, family):
-    """Splash prepares images one way for each family's tower
-    (server/images.py, ModelFamily.image_format): patches of its side and
-    temporal slots (ImageFormat.temporal_patch: Qwen's 16 pixels in two,
-    Inkling's 20 in one), merged 2x2 and normalized to [-1, 1]. A processor
-    configuration asking for another is
-    rejected before any download; it is not installed, since nothing reads
-    it. Inkling's processor (transformers' Inkling2ImageProcessor) states a
-    token's side instead, its patches' merged 2x2, and a value it leaves out
-    is its class's default, which a checkpoint without one keeps throughout
-    (ImageFormat.defaulted)."""
+    """Refuse a processor configuration that asks for other image preparation than
+    family's (server/images.py); nothing reads it later."""
     if family.image_format.name == "inkling":
-        # Its class's values, and a GGUF projector's patch and merge (as
-        # gguf.processor_config states them); a value left out is the
-        # default, and temporal_patch_size, which the class ignores, any.
+        # A value left out is the default; temporal_patch_size may be any.
         token = 2 * family.image_format.patch
         expected = {
             "size": {"height": token, "width": token},
@@ -1164,11 +950,9 @@ def _validate_processor(config, family):
 
 
 def prepare(selection):
-    """Start selection's model, installing what it needs: the installed
-    assembly of the resolved commits, or a new commit installed and published
-    atomically, or the verified installation when the Hub cannot answer or the
-    new commit cannot be installed; and return what it did (UPDATED and the
-    other outcomes). A Splash package is refused (models.refuse_package)."""
+    """Start selection's model, installing what it needs, and return what it did:
+    UPDATED or another outcome."""
+    assembly.relink(selection.models_root)
     kind = models.installation_kind(selection.link)
     if kind == models.PACKAGE:
         models.refuse_package(
@@ -1201,19 +985,8 @@ def prepare(selection):
 
 
 def _cached_holding(selection, target):
-    """target, or, where it stands in from the Hub cache for the default
-    branch and lacks the GGUF selection's :VARIANT names, the newest cached
-    snapshot that holds that model whole, named in the log. The cache's
-    record of the branch can name a snapshot that holds only what an
-    interrupted download of the branch's new commit fetched (a projector of
-    1 GB of 17), while an older snapshot holds every file; offline, that one
-    installs. A snapshot holds the model when the target inspects from it,
-    its tower too unless the selection is text only, and it has each of the
-    target's files. A selection that names no variant never stands in on
-    another snapshot: whatever single GGUF that one holds is not what the
-    Hub would select. None holding the model: target stands where a
-    snapshot held its text, for the install to word what it lacks, and
-    otherwise the selection is refused, naming the commits looked at."""
+    """target, or for a :VARIANT its cached snapshot lacks, as an interrupted download
+    leaves it, the newest cached snapshot that holds that model whole."""
     if (
         not target.unreachable_reason
         or target.paths is None
@@ -1222,7 +995,7 @@ def _cached_holding(selection, target):
     ):
         return target
     commits = list(dict.fromkeys([target.revision, *hub.cached_snapshots(target.name)]))
-    text_held = False
+    text = None  # the first that holds its text alone
     for commit in commits:
         cached = (
             target
@@ -1243,15 +1016,13 @@ def _cached_holding(selection, target):
                     cached, selection.variant, selection.language_only, Path(scratch)
                 )
             except models.VisionError:
-                text_held = True
+                text = text or cached
                 continue
             except models.ModelError:
                 continue
-        if not set(inspected.files.values()) <= cached.files:
-            continue
         if inspected.vision_note is not None and not selection.language_only:
             # Its text, without the tower another snapshot may hold.
-            text_held = True
+            text = text or cached
             continue
         if cached is not target:
             print(
@@ -1261,8 +1032,8 @@ def _cached_holding(selection, target):
                 flush=True,
             )
         return cached
-    if text_held:
-        return target
+    if text:
+        return text
     raise models.ModelError(
         f"cannot install {selection.model}: could not reach the Hub "
         f"({target.unreachable_reason}), and no cached commit of {target.name} "
@@ -1272,99 +1043,69 @@ def _cached_holding(selection, target):
     )
 
 
-def component_link(root, base):
-    """One replaceable component selection per installation, hidden from
-    model listings. Its serving process receives the immutable assembly
-    path, never this mutable link."""
-    return root / ".selections" / ("components-" + hub.pin_owner(base))
-
-
-def _unlink(link):
-    """Drop a selection and its pins, keeping any held assembly pinned."""
-    record = assembly.recorded(link)
-    pins = assembly.pins(record) if record else ()
-    refs = [ref for path, _ in pins for ref in hub.pins_of(path, link)]
-    if pins and assembly.is_held(link.resolve()):
-        for path, repo in pins:
-            hub.pin(path, repo, link.resolve())
-    link.unlink()
-    for ref in refs:
-        with models.freeing():
-            hub.unpin(ref)
-
-
 def remove(selection):
-    """Remove selection's installation, and what of its sources nothing else
-    uses, and return the bytes freed in the Hub cache: its selection link,
-    then its pins, and its assembly, which nothing links or holds any more,
-    with the files of its Hub snapshots no remaining installation links
-    (assembly.collect_garbage). The model alone takes every selection of it
-    (_selections_of). An installation a server holds is refused: it is
-    stopped first. Once a link is gone the model is removed, and what follows
-    only frees space: a failure is a warning, and the rest goes on."""
+    """Remove selection's installation, unless a server holds it, and what nothing else
+    uses, and return the bytes freed in the Hub cache."""
     root = selection.models_root
+    assembly.relink(root)
     with models.installation_lock(root):
-        if models.installation_kind(selection.link) != models.ASSEMBLY:
-            raise models.ModelError(f"{selection.model} is not installed in {root}")
         links = _selections_of(selection)
+        if not links:
+            raise models.ModelError(f"{selection.model} is not installed in {root}")
         # The assemblies they name, which go as a deletion asks.
-        removed = {link.resolve() for link in links}
+        removed = {assembly.selected(link) for link in links}
         if any(assembly.is_held(path) for path in removed):
             raise models.ModelError(
                 f"{selection.model} is being served: stop it, then remove it"
             )
         for link in links:
-            # A record that cannot be read names no pins: its snapshots then
-            # keep their files, as another models root's do. Its pins are
-            # named while the link is there: its name on disk names their
-            # owner (hub.pin_owner).
-            _unlink(link)
+            assembly.unlink_selection(link)
         return assembly.collect_garbage(root, removed=removed)
 
 
 def _selections_of(selection):
-    """The selection links removing selection takes: its own, and for the
-    model alone, named without source options, every selection of that model.
-    A start with Text only or a draft of its own has a link no list shows,
-    whose files nothing could delete once the model's row is gone. Its own
-    comes last, so that a removal cut short can be asked for again."""
-    links = []
-    if not (
-        selection.revision
-        or selection.language_only
-        or selection.draft_model
-        or selection.draft_revision
-    ):
-        # A case-insensitive volume can list this very link under a different
-        # spelling. Compare links themselves, not the assemblies they point to.
-        own = selection.link.lstat()
-        for link in models.selection_links(selection.models_root):
-            if os.path.samestat(own, link.lstat()):
-                continue
-            record = assembly.recorded(link)
-            if not record or not assembly.matches_hub_model(record, selection.model):
-                continue
-            # On a case-sensitive volume two spellings can have separate
-            # installations. Only remove selections of this one.
-            base = selection.models_root / record["model"]
-            if base.is_symlink() and os.path.samestat(own, base.lstat()):
-                links.append(link)
-    # Removing a particular selection (including a text-only install)
-    # also takes the local overrides derived from just that selection.
-    component = component_link(selection.models_root, selection.link)
-    if component.is_symlink() and component not in links:
-        links.append(component)
-    return [*links, selection.link]
+    """The links removing selection takes: for the model alone every selection of it.
+    What the app lists comes last, so that a removal cut short can be repeated."""
+    root, own = selection.models_root, selection.link
+    alone = own == root / selection.model
+    every = models.selection_links(root)
+
+    def taken(link):
+        if _same_link(link, own):
+            return models.installation_kind(link) == models.ASSEMBLY
+        record = alone and assembly.recorded(link)
+        # On a case-sensitive volume another spelling is another installation.
+        return (
+            record
+            and assembly.matches_hub_model(record, selection.model)
+            and _same_link(root / record["model"], own)
+        )
+
+    links = [link for link in every if taken(link)]
+    # The local overrides of an assembly go too, unless another selection keeps that.
+    kept = {assembly.selected(link) for link in every if link not in links}
+    overrides = {
+        assembly.component_link(root, link)
+        for link in links
+        if assembly.selected(link) not in kept
+    }
+    text_only = models.selection_link(root, selection.model, language_only=True)
+    return sorted(
+        (link for link in every if link in links or link in overrides),
+        key=lambda link: (_same_link(link, own), link == text_only),
+    )
+
+
+def _same_link(link, other):
+    """Whether both name one link, as two spellings do on a case-insensitive volume."""
+    with suppress(OSError):
+        return os.path.samestat(link.lstat(), other.lstat())
+    return link == other
 
 
 def _start_installed(selection, target, installed):
-    """Start the verified installation of the target's commit, assembled again
-    first when its draft moved or this release changes it (_changes). The
-    draft's repository is asked only when the Hub answered for the target, so
-    a commit revision holds its draft too. Assembling it again reads the Hub
-    cache alone: the snapshots the installation links (assembly.source). One
-    that lacks its family's tower asks the Hub for its commit's listing, and
-    downloads the tower it names (_lacks_tower)."""
+    """Start the verified installation of the target's commit, assembled again from its
+    own snapshots where its draft moved or this release changes it."""
     if target.unreachable_reason:
         print(
             f"Could not reach the Hub ({target.unreachable_reason}); "
@@ -1381,32 +1122,32 @@ def _start_installed(selection, target, installed):
         )
     answered = target.listed and not (draft and draft.unreachable_reason)
     changes = _changes(installed, family, draft)
-    # An installation that lacks the tower its family serves (_lacks_tower)
-    # takes it in once the Hub answers for its commit: the Hub's listing names
-    # a GGUF's projector, which downloads, where the snapshots the
-    # installation links hold none. Until then, and for a repository whose
-    # tower Splash cannot serve, it serves text only.
+    # Text only until the Hub answers for its commit with a tower Splash serves.
     tower = _lacks_tower(selection, installed)
     if tower:
-        # The Hub's listing of the commit, which a commit revision resolves
-        # without: one request, which a listing without a tower Splash serves
-        # is not asked again for (vision_unavailable).
         listing = target
         if not listing.listed and not target.unreachable_reason:
             with suppress(models.ModelError, OSError):
                 listing = hub.Repository.resolve(selection.repo_id, target.revision)
         if listing.listed:
+            # _install inspects one refused before, which these towers may read.
             print(
-                f"Updating {selection.model}: its family serves images now.",
+                f"Checking {selection.model} again for a vision tower: Splash reads "
+                "more of them now."
+                if "vision_unavailable" in installed
+                else f"Updating {selection.model}: its family serves images now.",
                 flush=True,
             )
             try:
                 _install(selection, listing, installed, draft)
-                return UPDATED if answered else UNREACHABLE
+                if not answered:
+                    return UNREACHABLE
+                # A tower refused again changes nothing the model serves.
+                record = assembly.recorded(selection.link) or {}
+                refused = "vision_unavailable" in record
+                return UP_TO_DATE if refused and not changes else UPDATED
             except (models.ModelError, OSError) as error:
-                # A projector that cannot download, say: it serves text, and
-                # what else changed is assembled from the snapshots it links.
-                # The update it was started for did not happen: kept.
+                # It serves text, assembled from the snapshots it links.
                 models.warn(
                     f"{selection.model} serves text only for now; cannot take in "
                     f"its vision tower: {error}"
@@ -1417,11 +1158,8 @@ def _start_installed(selection, target, installed):
 
 
 def _start_as_installed(selection, installed, draft, changes, answered):
-    """Start installed serving what it serves, assembled again first for
-    changes (_changes) or where it no longer verifies, and return what that
-    did. A moved draft that cannot be fetched leaves the installed one in the
-    assembly (_draft): the update the start was made for did not happen, and
-    it kept the installation (KEPT), whatever else it assembled again."""
+    """Start installed serving what it serves, assembled again for changes, and return
+    the outcome: KEPT where a moved draft cannot be fetched."""
     if changes:
         print(f"Updating {selection.model}: {'; '.join(changes)}.", flush=True)
         assembled = _keeping_installation(
@@ -1447,12 +1185,8 @@ def _start_as_installed(selection, installed, draft, changes, answered):
 
 
 def _reassemble(selection, installed, draft):
-    """Assemble installed again from the snapshots it links (assembly.source),
-    to serve what it serves: one that serves text only stays so, whatever its
-    snapshots hold, its record keeping what the Hub's listing said of its
-    tower (assembly_record), and it replaces no assembly of its commit that
-    another start gave its tower since (publish); return the draft it
-    assembled (_install)."""
+    """Assemble installed again from the snapshots it links, serving what it serves,
+    unless another start gave its commit a tower since; return its draft."""
     text_only = installed["vision_format"] == "none"
     return _install(
         selection,
@@ -1465,26 +1199,18 @@ def _reassemble(selection, installed, draft):
 
 
 def _lacks_tower(selection, installed):
-    """Whether installed, a verified assembly of selection, serves text only
-    though its family serves images and the selection asks for them, and the
-    Hub's listing of its commit was not found without a tower Splash serves
-    (vision_unavailable): one assembled while its family served text only
-    (Inkling-2-Mini's before 1.7.3), or from the Hub cache."""
+    """Whether installed serves text only though selection takes its family's tower,
+    unless a release of these TOWER_SOURCES looked for one and refused."""
     family = families.named(installed["family"])
-    # Older engines cached this refusal for every Muse checkpoint. Recheck
-    # it once, preserving all other refusals and explicit text-only choices.
-    legacy = (
-        installed["family"] == "Muse-Glimmer-1.5-30B"
-        and installed["target_format"] == "mlx-affine"
-        and installed.get("vision_unavailable")
-        == "its vision tower: this vision tower is read from its GGUF mmproj only"
-    )
+    read = 0
+    if "vision_unavailable" in installed:
+        read = installed.get("tower_sources", 1)
     return bool(
         family
         and family.vision
         and not selection.language_only
         and installed["vision_format"] == "none"
-        and ("vision_unavailable" not in installed or legacy)
+        and read < families.TOWER_SOURCES
     )
 
 
@@ -1517,9 +1243,8 @@ def _install_commit(selection, target, installed):
 
 
 def _keeping_installation(selection, installed, attempt, install):
-    """Run install(), and return what it returns; if it fails, start the
-    verified installation instead, with a warning naming the attempt that
-    failed, and return None."""
+    """install()'s result; where it fails, start the verified installation instead, with
+    a warning that names attempt, and return None."""
     try:
         return install()
     except (models.ModelError, OSError) as error:
@@ -1534,9 +1259,8 @@ def _keeping_installation(selection, installed, attempt, install):
 
 
 def _retain_installed(selection):
-    """Verify the installation again under the installation lock, where a
-    concurrent installation may have replaced it since it was read, and
-    repair its pins. None when it verifies, else why it does not."""
+    """Verify the installation again under the installation lock and repair its pins;
+    return why it does not verify, or None."""
     with models.installation_lock(selection.models_root):
         try:
             installed = assembly.verify(selection.link)
@@ -1549,14 +1273,8 @@ def _retain_installed(selection):
 def _install(
     selection, repo, installed, draft=None, *, language_only=None, keep_tower=False
 ):
-    """Assemble repo's target and its draft, publish the assembly at the
-    selection link, and return the draft's repository it assembled: draft,
-    or the installed one where draft cannot be fetched (_draft). draft is the
-    draft's repository as this start resolved it, or None to resolve it
-    here, asking the Hub only when it answered for repo. language_only, when
-    given, takes the selection's place, and keep_tower publishes nothing
-    over an assembly another start gave its tower since (_reassemble,
-    publish)."""
+    """Publish the assembly of repo's target and its draft, and return the draft's
+    repository; keep_tower: not over one another start gave its tower since."""
     # One that no longer verifies keeps its table too: its record names it.
     repo = _keeping_table(repo, installed or assembly.recorded(selection.link))
     # Every Hub request (header reads, downloads) happens here.
@@ -1575,9 +1293,7 @@ def _install(
             )
         if draft is None:
             draft = _resolve_draft(target.family, selection, installed, repo)
-        # The target's files download after the draft's, which makes room for
-        # both first. A file the assembly links at two paths, such as a shard
-        # holding the tower and text tensors, downloads once.
+        # A file linked at two paths downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
@@ -1620,13 +1336,8 @@ def _install(
 
 
 def _tokenizer(release, repo, installed, selection):
-    """(release's repository, its tokenizer files by assembly path) for the
-    target in repo, which holds only release's tiktoken tokenizer
-    (borrowed_tokenizer): those installed, the assembly of repo's commit,
-    links, read from their snapshot without the Hub, as the commit was checked
-    when installed; or else release's commit, resolved (one Hub request, or
-    its cached snapshot where the Hub did not answer for repo), once repo's
-    tokenizer is checked against it."""
+    """What borrowed_tokenizer gives for the target in repo: the files installed links,
+    read without the Hub, else release's at its commit now."""
     if (
         installed
         and installed["sources"].get("tokenizer") == release.identity()
@@ -1649,11 +1360,8 @@ def _tokenizer(release, repo, installed, selection):
 
 
 def _keeping_table(repo, installed):
-    """repo, but without its other shared tables where installed, the record
-    of the assembly an installation replaces, verified or not, links one of
-    them as its target's last part: a new commit or an assembly made again
-    takes the table it has, whatever shared_table chooses now (1.7.8 chose
-    Q8_0), and downloads no other."""
+    """repo without its other shared tables where installed links one, so that a new
+    commit takes the table it has."""
     for path, entry in (installed["files"] if installed else {}).items():
         snapshot = path.startswith("target/") and hub.snapshot_of(entry["path"])
         table = snapshot and Path(entry["path"]).relative_to(snapshot).as_posix()
@@ -1665,13 +1373,8 @@ def _keeping_table(repo, installed):
 
 
 def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
-    """The record of model's assembly of target, inspected in repo, the
-    draft repository draft and the repository tokenizer, which serves its
-    tokenizer where repo holds only a tiktoken one (borrowed_tokenizer), but
-    for the files it links (publish). A text
-    target records why it serves no images where the Hub's listing of its
-    commit said so: now (listed: not the Hub cache's), or as installed, the
-    assembly of the same commit it replaces, records it."""
+    """The record of model's assembly of target, but for the files it links (publish); a
+    tower's refusal is new from the Hub's listing or installed's of the same commit."""
     record = {
         "version": 1,
         "model": model,
@@ -1682,48 +1385,41 @@ def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
     }
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
-    if target.vision_note and repo.listed:
+    refused = target.vision_note and repo.listed
+    if refused:
         record["vision_unavailable"] = target.vision_note
+    if refused or target.affine_tower:
+        record["tower_sources"] = families.TOWER_SOURCES
     elif (
         installed
         and "vision_unavailable" in installed
         and target.vision_format == "none"
         and installed["sources"]["target"] == record["sources"]["target"]
     ):
-        record["vision_unavailable"] = installed["vision_unavailable"]
+        for key in ("vision_unavailable", "tower_sources"):
+            if key in installed:
+                record[key] = installed[key]
     return record
 
 
 def _weights_auto_changes(target_format, files):
-    """Whether --weights auto loads any weight of an assembly's target in
-    another format than the default does, as the engine plans the target's
-    files under each (its model check, given them): what the app offers the
-    option by. files maps each assembly path to its file. None where the
-    engine does not say, of a target it refuses when it loads it."""
+    """Whether --weights auto loads any of files otherwise than the default, by which
+    the app offers the option; None where the engine refuses the target."""
     with tempfile.TemporaryDirectory(prefix="splash-weights-") as scratch:
         try:
-            for name, path in files.items():
-                if name.startswith("target/"):
-                    link = Path(scratch) / name
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(Path(path).absolute())
-            arguments = ["model-check", target_format, "none"]
-            arguments += [str(Path(files["config.json"]).absolute())]
-            arguments += [str(Path(scratch) / "target")]
-            checked = json.loads(models.run_engine(arguments, "model check"))
+            assembly.link_files(files, Path(scratch))
+            headers = Path(scratch) / "target"
+            checked = _model_check(
+                target_format, "none", files["config.json"], headers, None
+            )
         except (models.ModelError, OSError, KeyError):
             return None
     return checked.get("quantizable_weights")
 
 
 def _reasoning(family, files):
-    """What the model's own chat template makes of the reasoning efforts, as
-    its server reports it at /v1/models before any option changes it
-    (chat_templates.tokenizer_reasoning): whether it thinks unasked, the
-    efforts it renders differently, and the one it renders unasked. The app
-    offers Thinking's choices by it. files maps each assembly path to its
-    file; family names the model's. None where its tokenizer does not load
-    or its template does not render, which a start refuses."""
+    """What the model's chat template makes of the reasoning efforts, by which the app
+    offers Thinking's choices; None where a start refuses it."""
     # Imported here: it takes Jinja, and transformers once it is asked, whose
     # warnings a start silences too (launcher.py).
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
@@ -1731,11 +1427,7 @@ def _reasoning(family, files):
 
     with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
         try:
-            for name, path in files.items():
-                if name.startswith("tokenizer/"):
-                    link = Path(scratch) / name
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(Path(path).absolute())
+            assembly.link_files(files, Path(scratch))
             return chat_templates.tokenizer_reasoning(
                 Path(scratch) / "tokenizer", families.named(family).chat_format
             )
@@ -1748,17 +1440,8 @@ OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
 def bring_records_current(models_root, first=None):
-    """Give each installation under models_root whose record lacks what the
-    app offers its options by (OPTION_KEYS: one made before 1.7.4) that
-    record, without the Hub or a start: its assembly published again as it
-    is, its record saying besides what the engine and the tokenizer say
-    (_weights_auto_changes, _reasoning). The installations of the model
-    first, if any, come first; each answer is asked for outside the
-    installation lock, and its record is written under it. One whose
-    record has them, or whose files are gone or changed, is left as it is,
-    and so is one another installation replaced meanwhile. The desktop app
-    runs it as it launches (cached.py); a start does as much for the model
-    it starts (_changes)."""
+    """Publish again, without the Hub, each installation whose record lacks OPTION_KEYS,
+    the model first's before the others."""
     models_root = Path(models_root).resolve()
     stale = []
     for link in models.selection_links(models_root):
@@ -1794,13 +1477,8 @@ def bring_records_current(models_root, first=None):
 def publish(
     models_root, link, record, files, *, keep_tower=False, base=None, handoff=None
 ):
-    """Publish the assembly of record and files (assembly path -> source
-    file) at link, a selection link under models_root, and return it, or
-    with keep_tower the assembly link names where that has the commit's
-    tower. A file the assembly it replaces records, unchanged since, is not
-    read again for its digest (assembly.file_record); any other is read
-    before the installation lock is taken, which other installations and
-    starting servers wait for, and its record is taken again under the lock."""
+    """Publish the assembly of record and files (assembly path -> source file) at link,
+    or with keep_tower return the one there that has its commit's tower."""
     models_root.mkdir(parents=True, exist_ok=True)
     # One record per linked file, however many assembly paths link it.
     records = _file_records(assembly.recorded(link), set(files.values()))
@@ -1816,14 +1494,14 @@ def publish(
             and previous["vision_format"] != "none"
             and previous["sources"]["target"] == record["sources"]["target"]
         ):
-            return link.resolve()
+            return assembly.selected(link)
         # A file changed since its record was taken is read again.
         records = {
             path: assembly.file_record(path, entry) for path, entry in records.items()
         }
         if base is not None:
             source, resolved, checked = base
-            if source.resolve() != resolved or any(
+            if assembly.selected(source) != resolved or any(
                 records[files[name]] != entry for name, entry in checked.items()
             ):
                 raise models.ModelError(
@@ -1840,36 +1518,21 @@ def publish(
         )
         record["reasoning"] = _reasoning(record["family"], files)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
-        # A new installation requires its pins before it is published; once
-        # it is, whose they are is recorded (hub.record_owner), and its older
-        # pins are retired, in the repositories the assembly it replaces
-        # linked too. Until then the record is the link's as it stands: none
-        # for a link not there yet, not one a link removed earlier left. A
-        # server that holds the assembly replaced keeps it
-        # (assembly.collect_garbage) and opens its files again to relaunch
-        # its engine: its snapshots are pinned in its own name until it goes.
+        # Pinned before it is published. A server that holds the replaced assembly keeps
+        # that one's snapshots pinned in its own name until it goes.
         snapshots = assembly.pins(record)
         if snapshots:
             hub.record_owner(link)
         pins = [hub.pin(snapshot, repo_id, link) for snapshot, repo_id in snapshots]
         replaced = assembly.pins(previous) if previous else []
-        if replaced and assembly.is_held(link.resolve()):
+        if replaced and assembly.is_held(assembly.selected(link)):
             for snapshot, repo_id in replaced:
-                hub.pin(snapshot, repo_id, link.resolve())
+                hub.pin(snapshot, repo_id, assembly.selected(link))
         published = assembly.build(models_root, record, files, current=link)
-        if base is None and previous and link.resolve() != published:
-            # An update must not leave a component selection pinning the old
-            # weights forever. Running servers retain their own assemblies.
-            component = component_link(models_root, link)
-            if component.is_symlink():
-                _unlink(component)
         models.link_selection(link, published)
         if pins:
             hub.record_owner(link)
-        # Published: what follows only frees space; its failures are
-        # warnings. The assembly replaced goes once no server holds it, with
-        # the files of its snapshots the new one does not link, where nothing
-        # says another tool shares them.
+        # Published: what follows only frees space, so its failures are warnings.
         hub.retire_other_pins(
             pins,
             [ref for snapshot, _ in replaced for ref in hub.pins_of(snapshot, link)],
@@ -1884,8 +1547,7 @@ def publish(
 
 
 def _file_records(previous, paths):
-    """The record of each of paths (assembly.file_record), keeping the
-    digest previous, an assembly's record or None, holds of one unchanged
+    """The record of each of paths, keeping the digest previous holds of one unchanged
     since."""
     recorded = {}
     for entry in previous["files"].values() if previous else ():
@@ -1897,11 +1559,8 @@ def _file_records(previous, paths):
 
 
 def _changes(installed, family, draft):
-    """What a start changes in a verified assembly of the target's installed
-    commit: the draft, when draft, as this start resolved it, is another
-    repository or commit, or the GGUF metadata, when this release derives it
-    otherwise, or what the app offers its options by (quantizable_weights,
-    reasoning), when its record lacks either."""
+    """What a start changes in a verified assembly of the installed commit: its draft,
+    its GGUF metadata, or the OPTION_KEYS its record lacks."""
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
@@ -1928,16 +1587,8 @@ def _changes(installed, family, draft):
 
 
 def _resolve_draft(family, selection, installed, target):
-    """The draft's repository, --draft-model or else the family's DFlash2
-    release, at the commit of --draft-revision or else of its default
-    branch: one Hub request, made only when the Hub answered for the target,
-    and none for a commit an installation of it records (Repository.resolve).
-    Otherwise, or when it cannot be resolved, the installed draft stands in;
-    without one, a commit the Hub cache holds, else it fails with the
-    target's reason and class. A new installation of the family's own takes
-    a draft the family named before where the cache lacks its own
-    (family_draft), and a --draft-revision commit may be one of such a
-    draft's (_draft_names)."""
+    """The draft's repository at its commit, by one request where the Hub answered for
+    the target; else the installed one, or one the Hub cache holds."""
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
@@ -1989,11 +1640,8 @@ def _resolve_draft(family, selection, installed, target):
 
 
 def _draft_names(family, revision, recorded):
-    """The repositories the family's draft at revision is looked for in, in
-    turn: its own, and at a commit (40 hex digits) the drafts it named
-    before, whose commits 1.7.8's --draft-revision of Qwen4-35B-A3B named
-    (RadixArk's); the one an installation records first, for its commit
-    needs no request."""
+    """The repositories to look for the family's draft in at revision: a commit may be
+    one of a former draft's; the recorded one first, as it needs no request."""
     if not models.is_hex_digest(revision, 40):
         return [family.draft_repo]
     return sorted(
@@ -2003,16 +1651,8 @@ def _draft_names(family, revision, recorded):
 
 
 def family_draft(family, resolve, remedy=None, installation=None):
-    """family's own draft, resolve(family.draft_repo), or in its place, where
-    it comes from the Hub cache alone and the cache lacks it or holds it in
-    part (_whole: a download stopped before its weights), the first of the
-    drafts the family named before it (ModelFamily.former_drafts) that the
-    cache holds whole: at the commit installation recorded or pinned, or
-    else at the one the cache records for its default branch
-    (hub.Repository.resolve), read without the Hub. A printed line names it
-    and remedy, how the family's own is had, where one is. Where the cache
-    holds none, resolve's refusal, or the part of the family's own, which
-    draft_files refuses."""
+    """family's own draft; where the Hub cache alone answers and lacks it, the first
+    former draft it holds whole, in a printed line with remedy."""
     try:
         own = resolve(family.draft_repo)
     except models.ModelError:
@@ -2049,10 +1689,8 @@ def _former_draft(family, remedy, installation):
 
 
 def _whole(draft):
-    """Whether draft, read from the Hub cache, holds its checkpoint: its
-    config.json and every weight file, which a download stopped part way
-    lacks (snapshot_download names the commit first, then links each file
-    as it ends)."""
+    """Whether draft, read from the Hub cache, holds its checkpoint: a stopped download
+    names the commit first, then links each file."""
     try:
         return "config.json" in draft.files and bool(_weight_files(draft))
     except models.ModelError:
@@ -2060,11 +1698,8 @@ def _whole(draft):
 
 
 def _draft(target, installed, draft, following=0):
-    """The draft repository and its downloaded files, by assembly path: draft,
-    as this start resolved it, when it is not the installed draft, or else
-    the installed one, which is kept too when draft cannot be fetched
-    (downloaded and checked for the target). following is the bytes of the
-    downloads after it (Repository.download's reserve)."""
+    """The draft's repository and downloaded files by assembly path: draft, or the
+    installed one where draft cannot be fetched."""
     family = target.family
     recorded = installed and installed["sources"]["draft"]
     if draft.identity() != recorded:
@@ -2088,12 +1723,8 @@ def _at(repo):
 
 
 def draft_files(repo, target, following=0):
-    """The DFlash2 draft in repo for target's family, downloaded, by assembly
-    path: config.json, the safetensors weights and the mask embedding when
-    shipped (DRAFT_MASK_EMBEDDING), at the repository's root. The weights
-    download only once the engine accepts its configuration with the
-    target's (check_model); following is the bytes of the downloads after
-    them (Repository.download's reserve)."""
+    """The DFlash2 draft in repo, downloaded, by assembly path; its weights only once
+    the engine accepts its configuration."""
     family = target.family
     try:
         if "config.json" not in repo.files:

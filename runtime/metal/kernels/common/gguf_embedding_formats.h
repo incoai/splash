@@ -4,32 +4,22 @@
 #include "metal/kernels/common/quant_formats.h"
 #include <metal_stdlib>
 
-// The stored block of every format (ops::StoredRows), one struct per format:
-// a row is hidden / Weights blocks of Bytes bytes, each laid out as the format's
-// ggml block_* (an MLX affine, nvfp4, fp8 or mxfp8 tensor: the loader's block of
-// metal/abi/QuantFormat.h) at the byte offsets its struct names, and decode is
-// element dim's fp32 value, which the token gathers round once to bf16 and
-// load-time widening writes as F32 (kernels/shared/embedding.metal). Every
-// format's decode keeps the source order of its float operations
-// (reassociate(off)), as the GGUF GEMMs do.
+// The stored block of every format, laid out as ggml's block_* or the loader's (metal/abi/QuantFormat.h); decode gives
+// an element's fp32 value and keeps the source order of its float operations.
 
-// The little-endian ushort at byte `at` of a block, and the half it holds.
+// Block fields are little-endian.
 inline ushort gguf_u16(device const uchar *block, uint at) {
   return ushort(block[at] | (block[at + 1] << 8));
 }
 inline half gguf_half(device const uchar *block, uint at) {
   return as_type<half>(gguf_u16(block, at));
 }
-// The little-endian uint at byte `at` of a block.
 inline uint gguf_u32(device const uchar *block, uint at) {
   return uint(gguf_u16(block, at)) | uint(gguf_u16(block, at + 2)) << 16;
 }
 
-// block_q4_K: half d | half dmin | uchar scales[12] | uchar qs[128], eight
-// 32-weight groups with 6-bit scales and mins; block_q5_K (Fifth) holds
-// uchar qh[32] before qs, a fifth bit per weight. value = (d sc) q - dmin mn
-// in one fused multiply-add, rounded as llama.cpp's compiled d1 * q - m1 is;
-// Q2_K's and Q4_1's mins round the same way.
+// block_q4_K: half d | half dmin | uchar scales[12] | uchar qs[128]; block_q5_K (Fifth) has uchar qh[32] before qs. The
+// min is fused, rounding as llama.cpp's compiled d1 * q - m1.
 template <bool Fifth> struct GgufEmbedK {
   enum : uint { Weights = 256, Bytes = Fifth ? 176 : 144, D = 0, DMin = 2, Scales = 4, High = 16, Codes = Fifth ? 48 : 16 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -45,8 +35,7 @@ template <bool Fifth> struct GgufEmbedK {
 };
 using GgufEmbedQ4K = GgufEmbedK<false>;
 using GgufEmbedQ5K = GgufEmbedK<true>;
-// block_q6_K: uchar ql[128] | uchar qh[64] | int8 scales[16] | half d; codes
-// are 6-bit with zero point 32.
+// block_q6_K: uchar ql[128] | uchar qh[64] | int8 scales[16] | half d.
 struct GgufEmbedQ6K {
   enum : uint { Weights = 256, Bytes = 210, Low = 0, High = 128, Scales = 192, D = 208, Zero = 32 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -68,10 +57,9 @@ struct GgufEmbedQ80 {
     return float(d) * float(as_type<char>(block[Codes + dim % Weights]));
   }
 };
-// The 2-bit code of weight l of a block_q3_K or block_q2_K's qs[64]: bits 2j of qs[32n + pos] for l = 128n + 32j + pos.
+// The 2-bit code of weight l of a block_q3_K's or block_q2_K's qs[64].
 inline uchar gguf_k2_code(device const uchar *qs, uint l) { return (qs[32 * (l / 128) + l % 32] >> (2 * (l % 128 / 32))) & 3; }
-// block_q3_K: uchar hmask[32] | uchar qs[64] | uchar scales[12] | half d; 16-element groups with a 6-bit scale
-// (offset 32), codes with zero point 4 when their hmask bit is clear.
+// block_q3_K: uchar hmask[32] | uchar qs[64] | uchar scales[12] | half d; a clear hmask bit subtracts 4.
 struct GgufEmbedQ3K {
   enum : uint { Weights = 256, Bytes = 110, High = 0, Codes = 32, Scales = 96, D = 108 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -84,8 +72,7 @@ struct GgufEmbedQ3K {
     return float(d) * float(int(sc) - 32) * float(int(q) - (h ? 0 : 4));
   }
 };
-// block_q2_K: uchar scales[16] | uchar qs[64] | half d | half dmin; 16-element groups whose scale byte holds a
-// 4-bit scale and min.
+// block_q2_K: uchar scales[16] | uchar qs[64] | half d | half dmin; a scale byte holds a 4-bit scale and min.
 struct GgufEmbedQ2K {
   enum : uint { Weights = 256, Bytes = 84, Scales = 0, Codes = 16, D = 80, DMin = 82 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -96,9 +83,8 @@ struct GgufEmbedQ2K {
     return fma(float(d) * float(sc & 0xF), float(q), -(float(dmin) * float(sc >> 4)));
   }
 };
-// block_q4_0: half d | uchar qs[16], element j in the low nibble of qs[j] and j + 16 in the high one, with zero
-// point 8; block_q4_1 (Min) holds half m after d, the value's offset. block_q5_0 and block_q5_1 (Fifth) hold
-// uchar qh[4] before qs, element j's fifth bit at bit j, which doubles the zero point.
+// block_q4_0: half d | uchar qs[16]; block_q4_1 (Min) has half m after d; block_q5_0 and block_q5_1 (Fifth) have uchar
+// qh[4] before qs.
 template <bool Min, bool Fifth> struct GgufEmbedQ4 {
   enum : uint { Weights = 32, D = 0, M = 2, High = Min ? 4 : 2, Codes = High + (Fifth ? 4 : 0), Bytes = Codes + 16,
                 Zero = Fifth ? 16 : 8 };
@@ -116,8 +102,7 @@ using GgufEmbedQ41 = GgufEmbedQ4<true, false>;
 using GgufEmbedQ50 = GgufEmbedQ4<false, true>;
 using GgufEmbedQ51 = GgufEmbedQ4<true, true>;
 
-// block_pq2_0 and block_q2_0: half d | uchar qs[Weights / 4], element l in bits 2 (l % 4) of qs[l / 4]; zero point
-// 1. The rotated gather (shared/gguf_rotation.metal) transforms PQ2_0's decode before it rounds.
+// block_pq2_0 and block_q2_0: half d | uchar qs[Weights / 4].
 template <uint W> struct GgufEmbedTwoBit {
   enum : uint { Weights = W, Bytes = 2 + W / 4, D = 0, Codes = 2 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -129,7 +114,7 @@ template <uint W> struct GgufEmbedTwoBit {
 };
 using GgufEmbedPQ20 = GgufEmbedTwoBit<128>;
 using GgufEmbedQ20 = GgufEmbedTwoBit<64>;
-// block_iq4_nl: block_q4_0's layout, whose codes index the IQ4_NL values.
+// block_iq4_nl: block_q4_0's layout.
 struct GgufEmbedIQ4NL {
   enum : uint { Weights = 32, Bytes = 18, D = 0, Codes = 2 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -139,8 +124,7 @@ struct GgufEmbedIQ4NL {
     return float(gguf_half(block, D)) * float(kIQ4NLValues[q]);
   }
 };
-// block_iq4_xs: half d | ushort scales_h | uchar scales_l[4] | uchar qs[128], eight 32-weight groups of IQ4_NL codes
-// with a 6-bit scale (offset 32): group j's element l in nibble l / 16 of qs[16 j + l % 16].
+// block_iq4_xs: half d | ushort scales_h | uchar scales_l[4] | uchar qs[128].
 struct GgufEmbedIQ4XS {
   enum : uint { Weights = 256, Bytes = 136, D = 0, High = 2, Low = 4, Codes = 8 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -152,9 +136,7 @@ struct GgufEmbedIQ4XS {
     return float(gguf_half(block, D)) * float(ls - 32) * float(kIQ4NLValues[q]);
   }
 };
-// block_iq3_s: half d | uchar qs[64] | uchar qh[8] | uchar signs[32] | uchar scales[4], eight 32-weight groups with
-// a 4-bit scale s worth 1 + 2 s: group j's element l is IQ3_S grid entry qs[8 j + l / 4] (ninth index bit l / 4 of
-// qh[j]) at byte l % 4, negated by bit l % 8 of signs[4 j + l / 8].
+// block_iq3_s: half d | uchar qs[64] | uchar qh[8] | uchar signs[32] | uchar scales[4].
 struct GgufEmbedIQ3S {
   enum : uint { Weights = 256, Bytes = 110, D = 0, Codes = 2, High = 66, Signs = 74, Scales = 106 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -167,18 +149,14 @@ struct GgufEmbedIQ3S {
     return float(gguf_half(block, D)) * float(1 + 2 * s) * float(magnitude) * sign;
   }
 };
-// The IQ2 and IQ3_XXS grid formats: a block's leading half d, eight 32-weight groups, each element a grid magnitude
-// times a scale of 4-bit s, d (0.5 + s) / 4 (IQ2) or / 2 (IQ3_XXS), negated by its sign bit: value = d (0.5 + s) unit
-// grid sign, llama.cpp's operation order.
+// An IQ2 or IQ3_XXS element, in llama.cpp's operation order.
 inline float gguf_grid_value(device const uchar *block, uint s, float unit, uint magnitude, bool negative) {
 #pragma clang fp reassociate(off)
   return float(gguf_half(block, 0)) * (0.5f + float(s)) * unit * float(magnitude) * (negative ? -1.0f : 1.0f);
 }
-// Byte k of an eight-weight IQ2 grid entry.
 inline uint gguf_iq2_magnitude(uint64_t entry, uint k) { return uint(entry >> (8 * k)) & 0xFF; }
-// block_iq2_xxs: half d | uchar qs[64], eight 32-weight groups of eight bytes: bytes 0..3 the kIQ2XXSGrid indices of
-// the group's four 8-weight entries, bytes 4..7 a word of their 7-bit sign indices (entry e's at bit 7 e, its eight
-// signs quant_signs7 of it) and the scale s at bits 28..31. Element k of entry e is the entry's byte k, unit 1/4.
+// block_iq2_xxs: half d | uchar qs[64]; a group is four grid indices, then a word of four 7-bit sign indices and the
+// scale at bits 28..31.
 struct GgufEmbedIQ2XXS {
   enum : uint { Weights = 256, Bytes = 66, D = 0, Codes = 2 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -189,9 +167,7 @@ struct GgufEmbedIQ2XXS {
                            (signs >> k) & 1);
   }
 };
-// block_iq2_xs: half d | ushort qs[32] | uchar scales[8], eight 32-weight groups of four 8-weight entries: entry e of
-// group j is qs[4 j + e], a 9-bit kIQ2XSGrid index and a 7-bit sign index above it. Entries 0 and 1 take the low
-// nibble s of scales[j], 2 and 3 the high one; unit 1/4.
+// block_iq2_xs: half d | ushort qs[32] | uchar scales[8]; an entry is a 9-bit grid index under a 7-bit sign index.
 struct GgufEmbedIQ2XS {
   enum : uint { Weights = 256, Bytes = 74, D = 0, Codes = 2, Scales = 66 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -202,9 +178,7 @@ struct GgufEmbedIQ2XS {
                            (quant_signs7(entry >> 9) >> k) & 1);
   }
 };
-// block_iq2_s: half d | uchar qs[32] | uchar signs[32] | uchar qh[8] | uchar scales[8], eight 32-weight groups of
-// four 8-weight entries: entry e of group j is kIQ2SGrid[qs[4 j + e] | (bits 2e of qh[j]) << 8], element k negated by
-// bit k of signs[4 j + e]; scales as IQ2_XS's, unit 1/4.
+// block_iq2_s: half d | uchar qs[32] | uchar signs[32] | uchar qh[8] | uchar scales[8].
 struct GgufEmbedIQ2S {
   enum : uint { Weights = 256, Bytes = 82, D = 0, Codes = 2, Signs = 34, High = 66, Scales = 74 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -215,9 +189,8 @@ struct GgufEmbedIQ2S {
                            (block[Signs + 4 * j + e] >> k) & 1);
   }
 };
-// block_iq3_xxs: half d | uchar qs[64] | uchar scales_and_signs[32], eight 32-weight groups: group j's element l is
-// byte l % 4 of kIQ3XXSGrid[qs[8 j + l / 4]], its sign bit l % 8 of quant_signs7 of the 7-bit index at bit 7 (l / 8)
-// of word j of scales_and_signs, whose bits 28..31 hold s; unit 1/2.
+// block_iq3_xxs: half d | uchar qs[64] | uchar scales_and_signs[32], a word a group: four 7-bit sign indices and the
+// scale at bits 28..31.
 struct GgufEmbedIQ3XXS {
   enum : uint { Weights = 256, Bytes = 98, D = 0, Codes = 2, Signs = 66 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -228,17 +201,14 @@ struct GgufEmbedIQ3XXS {
     return gguf_grid_value(block, aux >> 28, 0.5f, magnitude, (signs >> (l % 8)) & 1);
   }
 };
-// The IQ1 formats: element k of an 8-weight kIQ1SGrid entry is nibble k / 4 of the entry's byte k % 4, less 1, plus
-// the entry's delta, -1/8 when `negative` (else +1/8), times d (1 + 2 s) for the half d and 3-bit scale s of its
-// weights: value = d (1 + 2 s) (grid + delta), llama.cpp's operation order.
+// An IQ1 element, in llama.cpp's operation order.
 inline float gguf_iq1_value(half d, uint s, uint index, uint k, bool negative) {
 #pragma clang fp reassociate(off)
   const int grid = int((kIQ1SGrid[index] >> (8 * (k % 4) + 4 * (k / 4))) & 15) - 1;
   return float(d) * float(1 + 2 * s) * (float(grid) + (negative ? -0.125f : 0.125f));
 }
-// block_iq1_s: half d | uchar qs[32] | ushort qh[8], eight 32-weight groups of four 8-weight entries: entry e of
-// group j is qs[4 j + e] with the three bits at 3 e of qh[j] above it; qh[j] holds the group's s at bits 12..14 and
-// its negative delta at bit 15.
+// block_iq1_s: half d | uchar qs[32] | ushort qh[8]; qh holds four 3-bit index tops, the scale at bits 12..14 and the
+// negative delta at bit 15.
 struct GgufEmbedIQ1S {
   enum : uint { Weights = 256, Bytes = 50, D = 0, Codes = 2, High = 34 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -248,10 +218,8 @@ struct GgufEmbedIQ1S {
                           k, (qh >> 15) & 1);
   }
 };
-// block_iq1_m: uchar qs[32] | uchar qh[16] | ushort scales[4], eight 32-weight groups of four 8-weight entries:
-// entry e of group j is qs[4 j + e] with the low three bits of nibble e % 2 of qh[2 j + e / 2] above it, whose bit 3
-// is its negative delta. Entries e and e + 1 (e even) take s, the three bits at 6 (j % 2) + 3 (e / 2) of
-// scales[j / 2], and the half d whose nibble w is the top nibble of scales[w].
+// block_iq1_m: uchar qs[32] | uchar qh[16] | ushort scales[4], whose top nibbles hold the half d; bit 3 of a qh nibble
+// is the negative delta.
 struct GgufEmbedIQ1M {
   enum : uint { Weights = 256, Bytes = 56, Codes = 0, High = 32, Scales = 48 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -263,8 +231,8 @@ struct GgufEmbedIQ1M {
     return gguf_iq1_value(as_type<half>(d), s, block[Codes + 4 * j + e] | ((h & 7) << 8), k, h & 8);
   }
 };
-// block_mxfp4: uchar e | uchar qs[16], element l in nibble l / 16 of qs[l % 16], an E2M1 code; value =
-// kFP4Values[code] (twice the E2M1 value) times 2^(e - 128), llama.cpp's GGML_E8M0_TO_FP32_HALF.
+// block_mxfp4: uchar e | uchar qs[16]. kFP4Values are twice the E2M1 values, hence 2^(e - 128)
+// (GGML_E8M0_TO_FP32_HALF).
 struct GgufEmbedMXFP4 {
   enum : uint { Weights = 32, Bytes = 17, E = 0, Codes = 1 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -274,50 +242,31 @@ struct GgufEmbedMXFP4 {
     return float(kFP4Values[q]) * as_type<float>(e < 2 ? 0x00200000u << e : (e - 1) << 23);
   }
 };
-// The loader's nvfp4 block: uchar scales[16] | float g | uchar codes[128], element l in nibble l % 2 of codes[l / 2]
-// and its 16-group's E4M3 scale scales[l / 16]; value = kFP4Values[code] (twice the E2M1 value) times the scale the
-// projections' coefficient rounds once (kernels/common/quant_formats.h), (e4m3 / 2^8) (128 g).
-struct GgufEmbedNVFP4 {
-  enum : uint { Weights = 256, Bytes = 148, Scales = 0, G = QUANT_NVFP4_G, Codes = QUANT_NVFP4_CODES };
+// The loader's nvfp4 block: uchar scales[W / 16] (E4M3) | float g | uchar codes[W / 2]; scaled as the projections'
+// coefficient is.
+template <uint W> struct GgufEmbedNVFP4Block {
+  enum : uint { Weights = W, Scales = 0, G = W / 16, Codes = G + 4, Bytes = Codes + W / 2 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
 #pragma clang fp reassociate(off)
     const uint l = dim % Weights;
     const uchar q = (block[Codes + l / 2] >> (4 * (l % 2))) & 15;
-    const float g = as_type<float>(uint(block[G]) | uint(block[G + 1]) << 8 | uint(block[G + 2]) << 16 |
-                                   uint(block[G + 3]) << 24);
+    const float g = as_type<float>(gguf_u32(block, G));
     return float(kFP4Values[q]) * (float(quant_e4m3_pair(block[Scales + l / 16]).x) * (128.0f * g));
   }
 };
-// Its 64-element form (nvfp464): uchar scales[4] | float g | uchar codes[32], decoded alike.
-struct GgufEmbedNVFP464 {
-  enum : uint { Weights = 64, Bytes = 40, Scales = 0, G = QUANT_NVFP464_G, Codes = QUANT_NVFP464_CODES };
-  __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
-#pragma clang fp reassociate(off)
-    const uint l = dim % Weights;
-    const uchar q = (block[Codes + l / 2] >> (4 * (l % 2))) & 15;
-    const float g = as_type<float>(uint(block[G]) | uint(block[G + 1]) << 8 | uint(block[G + 2]) << 16 |
-                                   uint(block[G + 3]) << 24);
-    return float(kFP4Values[q]) * (float(quant_e4m3_pair(block[Scales + l / 16]).x) * (128.0f * g));
-  }
-};
-// The loader's fp8 block: float g | uchar values[256], E4M3 values; value = (e4m3 / 2^8) (256 g), as the projections'
-// coefficient scales it.
-struct GgufEmbedFP8 {
-  enum : uint { Weights = 256, Bytes = 260, G = 0, Values = QUANT_FP8_VALUES };
+using GgufEmbedNVFP4 = GgufEmbedNVFP4Block<256>;
+using GgufEmbedNVFP464 = GgufEmbedNVFP4Block<64>;
+// The loader's fp8 block: float g | uchar values[W] (E4M3).
+template <uint W> struct GgufEmbedFloat8 {
+  enum : uint { Weights = W, Bytes = QUANT_FP8_VALUES + W, G = 0, Values = QUANT_FP8_VALUES };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
 #pragma clang fp reassociate(off)
     return float(quant_e4m3_pair(block[Values + dim % Weights]).x) * (256.0f * as_type<float>(gguf_u32(block, G)));
   }
 };
-// Its form of 128-element blocks (fp8128): float g | uchar values[128], decoded alike.
-struct GgufEmbedFP8128 {
-  enum : uint { Weights = 128, Bytes = 132, G = 0, Values = QUANT_FP8_VALUES };
-  __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
-    return GgufEmbedFP8::decode(block, dim % Weights);
-  }
-};
-// The loader's mxfp8 block: uchar e | uchar values[32], E4M3 values under the group's E8M0 exponent e; value =
-// (e4m3 / 2^8) 2^(e - 119), as the projections' coefficient scales it (quant_mxfp8_scale).
+using GgufEmbedFP8 = GgufEmbedFloat8<256>;
+using GgufEmbedFP8128 = GgufEmbedFloat8<128>;
+// The loader's mxfp8 block: uchar e (E8M0) | uchar values[32] (E4M3).
 struct GgufEmbedMXFP8 {
   enum : uint { Weights = 32, Bytes = 33, E = 0, Values = 1 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -325,8 +274,7 @@ struct GgufEmbedMXFP8 {
     return float(quant_e4m3_pair(block[Values + dim % Weights]).x) * quant_mxfp8_scale(block[E]);
   }
 };
-// MLX affine {bf16 s, bf16 z, codes}: element l of the group is code l of the codes' little-endian bit string of
-// Bits-bit codes; value = s * code + z, fused as the projections compute it.
+// MLX affine {bf16 s, bf16 z, codes}, the codes a little-endian bit string.
 template <uint Bits, uint Group> struct GgufEmbedAffine {
   enum : uint { Weights = Group, Bytes = 4 + Group * Bits / 8, S = 0, Z = 2, Codes = 4 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -339,15 +287,11 @@ template <uint Bits, uint Group> struct GgufEmbedAffine {
     const float z = float(as_type<bfloat>(ushort(block[Z] | (block[Z + 1] << 8))));
     return fma(code, s, z);
   }
-  // Elements k to k + 7 of a block (k a multiple of 8), as the float projection reads them
-  // (kernels/shared/gguf_float.metal): the Bits bytes of their codes and the block's s and z, read together;
-  // run[i] is decode's value of element k + i.
+  // Elements k to k + 7 of a block, k a multiple of 8.
   struct Run {
     ulong codes;
     ushort s, z;
     __attribute__((always_inline)) static Run fetch(device const uchar *block, uint k) {
-      // Blocks are whole 4-byte words, so a row of them holds s | z in one word and the codes of 2, 4 and 8 bits in
-      // aligned halfwords, words and pairs of words.
       static_assert(Bytes % 4 == 0, "affine blocks are whole words");
       static_assert(S == 0 && Z == 2 && Codes == 4, "a block's first word is s | z, its codes follow");
       device const uchar *at = block + Codes + (k % Weights) / 8 * Bits;
@@ -373,8 +317,6 @@ template <uint Bits, uint Group> struct GgufEmbedAffine {
     }
   };
 };
-// BF16 and F16 values, which a GGUF keeps unquantized (a safetensors checkpoint its bf16 token table): each value is
-// its own block, ggml's; the token gathers round an F16 value to bf16.
 struct GgufEmbedBF16 {
   enum : uint { Weights = 1, Bytes = 2 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint) {
@@ -393,8 +335,7 @@ struct GgufEmbedF16 {
 GGUF_EMBED_AFFINE(2) GGUF_EMBED_AFFINE(3) GGUF_EMBED_AFFINE(4) GGUF_EMBED_AFFINE(5) GGUF_EMBED_AFFINE(6)
 GGUF_EMBED_AFFINE(8)
 #undef GGUF_EMBED_AFFINE
-// A zero-point block {s with z in its low bits, codes} (metal/abi/QuantFormat.h): an affine block's codes; value =
-// fma(code, s, -s z), exact in fp32 as the projections compute it (FmtZeroPoint).
+// {s with z in its low bits, codes} (metal/abi/QuantFormat.h).
 template <uint Bits, uint Group> struct GgufEmbedZeroPoint {
   enum : uint { Weights = Group, Bytes = GgufEmbedAffine<Bits, Group>::Bytes, Meta = 0, Codes = 4 };
   __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
@@ -414,8 +355,7 @@ template <uint Bits, uint Group> struct GgufEmbedZeroPoint {
 GGUF_EMBED_ZERO_POINT(4) GGUF_EMBED_ZERO_POINT(8)
 #undef GGUF_EMBED_ZERO_POINT
 
-// Every format's stored-block struct as X(kernel name token, struct), the token its kQuantFormats name: the quantized
-// formats (GGUF_QUANTIZED_EMBEDDING_FORMATS), whose blocks each hold whole runs of 8 values, then the 16-bit floats.
+// X(kernel name token, struct), the token as kQuantFormats names it.
 #define GGUF_QUANTIZED_EMBEDDING_FORMATS(X)                                                                        \
   X(q4k, GgufEmbedQ4K) X(q6k, GgufEmbedQ6K) X(q80, GgufEmbedQ80) X(q5k, GgufEmbedQ5K) X(q3k, GgufEmbedQ3K)        \
   X(q2k, GgufEmbedQ2K) X(q40, GgufEmbedQ40) X(q41, GgufEmbedQ41) X(q50, GgufEmbedQ50) X(q51, GgufEmbedQ51)        \

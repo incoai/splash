@@ -16,7 +16,7 @@ from dev.tests.server_fixtures import (
 )
 from dev.tests.tool_output import (
     argument_grammar,
-    project,
+    read_output,
     streamed_arguments,
     tool_policy,
 )
@@ -41,7 +41,7 @@ def strict_policy(*schemas):
 
 class ToolSchemaCompositionTests(HarnessTestCase):
     """A strict tool's arguments framed through schema composition, as its
-    grammar generates them and the projector reads them back."""
+    grammar generates them and the reader reads them back."""
 
     @classmethod
     def setUpClass(cls):
@@ -59,9 +59,8 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
 
     def check_arguments(self, schema, arguments, expected=None):
-        """Write `arguments` in the strict grammar's order, a string as its
-        text and any other value as JSON, check that the grammar takes them,
-        and read them back: `expected`, or the arguments themselves."""
+        """Write `arguments` in the strict grammar's order, check that the grammar takes
+        them, and read back `expected`."""
         original = copy.deepcopy(schema)
         policy = strict_policy(schema)
         self.assertFalse(
@@ -79,7 +78,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             xml += f"<parameter={name}>\n{encoded}\n</parameter>\n"
         xml += "</function>\n</tool_call>"
         self.assertTrue(self.accepts(policy, xml), xml)
-        _, calls, events = project(xml, policy, size=1)
+        _, calls, events = read_output(xml, policy, size=1)
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             arguments if expected is None else expected,
@@ -208,8 +207,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
 
     def test_framing_is_bounded_across_the_strict_tools_of_a_request(self):
         # Composition and root copies can make the framed schemas quadratic or
-        # exponential in the tool schemas; one budget covers the strict tools,
-        # whose grammars are built together.
+        # exponential.
         wide = {
             "anyOf": [
                 {
@@ -248,16 +246,8 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                 self.assertEqual(caught.exception.status, 400)
 
     def test_tools_that_are_not_strict_are_framed_for_their_types_alone(self):
-        # A tool that is not strict is framed when a call first names it, for
-        # its parameters' types alone: no copy of its root schema goes into
-        # the parameters that refer to it, as into a strict tool's, so twenty
-        # that refer to a 400-value enum keep their types under a budget their
-        # copies exceed. The request's tools that are not strict share one
-        # budget, apart from the strict tools', as its output's calls name
-        # them: one whose composition exceeds what it has left declares no
-        # types, so its values stay text, as do those of a tool a call names
-        # once it is spent, while a strict tool keeps its grammar and its
-        # types.
+        # When a call first names it, without copies of its root, under one budget for
+        # all such tools, apart from the strict ones'.
         choice = {"enum": [f"choice-{index:03d}" for index in range(400)]}
         referring = {
             "$defs": {"choice": choice},
@@ -292,22 +282,15 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             policy = tool_schema.normalize_tools(tools, "auto", True)[1]
             tool_schema.tool_grammar(policy, False, chat_format=QWEN)
             names = ("referring", "composed", "plain", "strict")
-            _, calls, _ = project("".join(map(call.format, names)), policy)
+            _, calls, _ = read_output("".join(map(call.format, names)), policy)
             self.assertEqual(
                 [json.loads(made["function"]["arguments"]) for made in calls],
                 [{"n": 123}, {"n": "123"}, {"n": "123"}, {"n": 123}],
             )
 
     def test_references_chained_past_the_stack_declare_no_types(self):
-        # A chain of local references nests what framing and the type reader
-        # follow deeper than the schema's text, which the depth check does
-        # not see, and one 600 links long ran past the interpreter's stack.
-        # A tool that is not strict is read when a call first names it, and
-        # its RecursionError failed that call with a 500, or an error in its
-        # stream. Its schema declares no types now, as one that cannot be
-        # framed does, so its values stay text; a strict tool's grammar,
-        # built before generation, refuses the request. A chain the stack
-        # can follow keeps its types.
+        # The depth check does not see such a chain. A tool that is not strict keeps its
+        # values as text; a strict one refuses the request.
         def chain(length, link, end):
             links = {f"d{i}": link(f"#/$defs/d{i + 1}") for i in range(length)}
             return {"$defs": {**links, f"d{length}": end}}
@@ -333,7 +316,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
         for index, schema in enumerate(deep):
             with self.subTest(index=index):
-                _, calls, _ = project(call, tool_policy({"t0": schema}))
+                _, calls, _ = read_output(call, tool_policy({"t0": schema}))
                 self.assertEqual(calls[0]["function"]["arguments"], '{"city":"3"}')
                 with self.assertRaises(APIError) as caught:
                     tool_schema.tool_grammar(
@@ -341,7 +324,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                     )
                 self.assertEqual(caught.exception.status, 400)
         shallow = {"$ref": "#/$defs/d0", **chain(100, all_of, city)}
-        _, calls, _ = project(call, tool_policy({"t0": shallow}))
+        _, calls, _ = read_output(call, tool_policy({"t0": shallow}))
         self.assertEqual(calls[0]["function"]["arguments"], '{"city":3}')
         tool = {"function": {"name": "weather", "parameters": deep[0]}}
         for stream in (False, True):
@@ -358,26 +341,15 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                 self.assertEqual(items, [("call", '{"city":"Paris"}')])
 
     def test_a_strict_tool_framed_when_a_call_names_it_never_fails_the_call(self):
-        # Inkling's grammar generates a strict tool's arguments as JSON from
-        # its schema, unframed, so the tool is first framed when a call names
-        # it, during generation. A schema framing refuses, here for its direct
-        # reference to itself, which llguidance compiles, declares no types
-        # there, where the refusal failed the call with a 400.
+        # Inkling's grammar takes the schema unframed, and framing refuses its reference
+        # to itself.
         city = {"type": "object", "properties": {"city": {"type": "integer"}}}
         policy = strict_policy({"anyOf": [{"$ref": "#"}, city]})
         self.assertEqual(tool_schema.ParameterTypes(policy).of("t0"), ({}, None))
 
     def test_framing_reads_keywords_of_any_kind(self):
-        # A reference can reach data that is not a schema, an older dialect
-        # leaves newer keywords unchecked, and the schema of a tool that is
-        # not strict is not checked at all, so framing meets keywords of any
-        # kind. A keyword of another kind than it takes constrains nothing,
-        # as do a value that is not a schema, a type name that stands for no
-        # JSON type and a reference to nothing: a tool's parameters keep the
-        # types it declares, and a strict tool's grammar generates them. A
-        # cycle of references still cannot be framed, and a type that names
-        # JSON types alone, by their names in any case or common aliases, none
-        # of them object, allows no object.
+        # A keyword of another kind than it takes constrains nothing; a cycle of
+        # references cannot be framed.
         a = {"a": {"type": "integer"}}
 
         def reaching(data):
@@ -448,10 +420,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                 self.assertEqual(types, ({}, None))
 
     def test_a_strict_tool_generates_the_types_its_type_names_stand_for(self):
-        # Draft 3 takes any type name. A strict tool's grammar generates the
-        # JSON type a name stands for in any case or as a common alias, as
-        # the tool's values convert by it, and closes its arguments, typed
-        # "dict", to the parameters it declares.
+        # Draft 3 takes any type name; a common alias stands for its JSON type.
         call = (
             "<tool_call>\n<function=t0>\n<parameter={}>\n{}\n</parameter>\n"
             "</function>\n</tool_call>"
@@ -766,7 +735,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             "<parameter=chained>\n456\n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        _, calls, _ = project(text, tool_policy({"echo": schema}))
+        _, calls, _ = read_output(text, tool_policy({"echo": schema}))
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             {"direct": "123", "chained": "456"},
@@ -790,10 +759,8 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             self.assertNotIn("RAW_START", grammar)
 
     def test_a_union_of_ref_members_builds_a_grammar_linear_in_its_schema(self):
-        """The members of a strict parameter's union that list no value are
-        one JSON schema: twice the members make about twice the grammar,
-        where a schema of each member with its own copy of the definitions
-        made four times."""
+        """Members that list no value are one JSON schema, not each with its own copy of
+        the definitions."""
 
         def grammar(members):
             definitions = {
@@ -816,9 +783,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         self.assertLessEqual(len(grammar(400)) / len(grammar(200)), 2.2)
 
     def test_a_union_of_ref_members_accepts_what_it_accepted(self):
-        """A union of literals and members that refer to definitions takes
-        the values it took when each such member had a JSON schema of its
-        own, recorded here from that grammar."""
+        """As recorded from a grammar with a JSON schema a member."""
         policy = strict_policy(
             {
                 "type": "object",
