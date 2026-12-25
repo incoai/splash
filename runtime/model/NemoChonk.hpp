@@ -192,7 +192,17 @@ public:
   [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
+  // Stages the images the lane's restored prefix does not cover: checks them
+  // and takes their pixels and memory, but encodes none. A few dozen encodes
+  // outlast the engine loop's stall budget, so each is a command of its own
+  // (encodeImage) ahead of the prefill that reaches the image.
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);
+  // The staged images that begin before prompt position `end`.
+  [[nodiscard]] uint32_t stagedImages(uint32_t lane, uint32_t end) const;
+  // Encodes the lane's next staged image; finishImage follows its completion
+  // and lets go of the pixels.
+  [[nodiscard]] metal::CommandTicket encodeImage(uint32_t lane, metal::CommandCompletion completion = {});
+  void finishImage(uint32_t lane);
   void dropImages(uint32_t lane = 0);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;
