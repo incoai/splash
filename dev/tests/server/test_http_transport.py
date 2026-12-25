@@ -189,9 +189,7 @@ class HttpTransportTests(HarnessTestCase):
             "/v1/messages",
         ):
             with self.subTest(path=path):
-                connection = http.client.HTTPConnection(
-                    *harness.server.server_address, timeout=1
-                )
+                connection = harness.connection()
                 self.addCleanup(connection.close)
                 connection.putrequest("POST", path)
                 connection.putheader("Content-Type", "application/json")
@@ -312,9 +310,7 @@ class HttpTransportTests(HarnessTestCase):
         for _ in range(3):
             self.assertEqual(harness.request("GET", "/health")[0], 200)
             self._assert_refused(waiting.pop(0))
-            # The answered connection keeps its slot until its thread has
-            # closed it; a stalled one arriving before then would take the
-            # slot of the longest waiting one.
+            # The answered connection keeps its slot until its thread has closed it.
             self._wait_for_http_active(harness.server.connections, 2)
             waiting.append(self._stalled(address))
             self._wait_for_http_active(harness.server.connections, 3)
@@ -346,10 +342,8 @@ class HttpTransportTests(HarnessTestCase):
                 self._wait_for_http_active(harness.server.connections, 1)
                 time.sleep(0.05)
                 self.assertEqual(harness.request("GET", "/health")[0], 200)
-                # The rest of its request arrives only now, the rest of its
-                # head and its body in two writes as http.client sends them,
-                # the second after a reset would have come back: the answer
-                # still arrives whole, and nothing is reset.
+                # The rest arrives only now, in two writes, the second after a reset
+                # would have come back.
                 waiting.sendall(head[sent:])
                 time.sleep(0.05)
                 waiting.sendall(body)
@@ -424,9 +418,8 @@ class HttpTransportTests(HarnessTestCase):
             response.read()
 
     def test_the_workers_start_with_the_server(self):
-        # Threads started while a burst arrives hold off the accept loop, and
-        # the kernel resets what overflows its queue meanwhile: a thread per
-        # slot starts with the server, and none while it serves.
+        # Threads started during a burst hold off the accept loop, and the kernel resets
+        # what overflows its queue.
         harness = self.harness(FakeRuntime())
         workers = [
             thread
@@ -438,6 +431,22 @@ class HttpTransportTests(HarnessTestCase):
             for _ in range(20):
                 self.assertEqual(harness.request("GET", "/health")[0], 200)
         start.assert_not_called()
+
+    def test_a_panic_in_a_library_costs_no_worker(self):
+        class Panic(BaseException):
+            pass
+
+        harness = self.harness(FakeRuntime())
+        requests = harness.server.connections.capacity + 1
+        with mock.patch.object(harness.app, "_raw_tokens", side_effect=Panic):
+            for _ in range(requests):
+                status, _, _ = harness.request("POST", "/tokenize", {"content": "a"})
+                self.assertEqual(status, 400)
+        with mock.patch.object(api.FrontendHandler, "do_GET", side_effect=Panic):
+            for _ in range(requests):
+                with self.assertRaises((http.client.HTTPException, OSError)):
+                    harness.request("GET", "/health")
+        self.assertEqual(harness.request("GET", "/health")[0], 200)
 
     def test_the_accept_loop_takes_every_waiting_connection_at_once(self):
         server = api.FrontendServer(("127.0.0.1", 0), None)
@@ -462,9 +471,8 @@ class HttpTransportTests(HarnessTestCase):
         late = socket.create_connection(address, timeout=3)
         self.addCleanup(late.close)
         accepted = time.monotonic()
-        # Its first bytes come just before the deadline and the rest never:
-        # it has only what is left of the time since its accept. Each is
-        # closed with what it sent read, so that it sees no reset.
+        # Its first bytes come just before the deadline; what it sent is read, so that
+        # it sees no reset.
         time.sleep(0.7)
         late.sendall(b"GET /health HTTP/1.1\r\nHost:")
         for connection in (late, silent):
@@ -491,9 +499,8 @@ class HttpTransportTests(HarnessTestCase):
                 self.addCleanup(client.close)
                 client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 clients.append(client)
-            # The first two keep their slots, their requests having arrived;
-            # the six after them are refused at the accept, and answered
-            # although their requests arrived first.
+            # The first two keep their slots; the six after them are refused at the
+            # accept.
             for client in clients[2:]:
                 self._assert_refused(client)
             sent.set()
@@ -576,10 +583,8 @@ class HttpTransportTests(HarnessTestCase):
         second.shutdown.assert_not_called()
         # A connection that lost its slot is neither served nor expired.
         self.assertFalse(slots.arrived(second))
-        self.assertFalse(slots.expire(second))
-        # When every slot has a request whose head arrived, the new
-        # connection is refused, whether or not the waiting thread has looked
-        # at the head yet.
+        self.assertFalse(slots.release(second))
+        # Whether or not the waiting thread has looked at the head yet.
         third.recv.side_effect = None
         third.recv.return_value = b"GET /health HTTP/1.1\r\n\r\n"
         self.assertFalse(slots.admit(fourth, "fourth", 10.0))
@@ -594,7 +599,7 @@ class HttpTransportTests(HarnessTestCase):
         waiting.close.assert_called_once_with(second)
         # The head deadline frees the slot of one still waiting, for the
         # caller to close it.
-        self.assertTrue(slots.expire(fourth))
+        self.assertTrue(slots.release(fourth))
         fourth.shutdown.assert_not_called()
         self.assertEqual(slots.stats(), {"active": 1, "capacity": 2})
         for connection in (first, second, third, fourth):
@@ -685,9 +690,7 @@ class HttpTransportTests(HarnessTestCase):
             deadline = time.monotonic() + 1
             while waiting.answered and time.monotonic() < deadline:
                 time.sleep(0.005)
-        # Beyond its capacity, the connection answered first is closed, its
-        # client having had the longest to read its answer; the newest one,
-        # whose request may still be on its way, lingers.
+        # The one answered first has had the longest to read its answer.
         (first, first_client), *rest = pairs
         self._wait_closed(first, 1)
         self.assertEqual(first_client.recv(64), b"answer")
@@ -730,9 +733,8 @@ class HttpTransportTests(HarnessTestCase):
         ):
             harness = self.harness(FakeRuntime(), queue_size=1)
         address = harness.server.server_address
-        # Each connection the server accepts, to count those it holds open:
-        # at most its 2 slots, 4 lingering and 4 waiting to linger, besides the
-        # one it accepts and one a worker has released and is closing.
+        # At most 2 slots, 4 lingering, 4 waiting to linger, the one accepted and one a
+        # worker is closing.
         accepted, peak, done = [], 0, threading.Event()
         get_request = api.FrontendServer.get_request
 
@@ -810,9 +812,7 @@ class HttpTransportTests(HarnessTestCase):
                     )
 
     def test_a_burst_waits_in_the_kernel_queue_instead_of_being_reset(self):
-        # Nothing accepts while the connections arrive, as when the accept
-        # loop falls behind a burst: the kernel holds them all, where a short
-        # queue had it reset those beyond it before the server saw them.
+        # Nothing accepts while they arrive, as when the accept loop falls behind.
         server = api.FrontendServer(("127.0.0.1", 0), None)
         self.addCleanup(server.server_close)
         for _ in range(100):
@@ -824,9 +824,8 @@ class HttpTransportTests(HarnessTestCase):
         harness = self.harness(FakeRuntime())
         client = socket.create_connection(harness.server.server_address, timeout=2)
         self.addCleanup(client.close)
-        # A second request pipelined behind the first, longer than what the
-        # handler buffers ahead, so most of it stays unread when the answer to
-        # the first, which closes the connection, is sent.
+        # A pipelined request longer than the handler buffers ahead, so most of it stays
+        # unread at the answer.
         body = b" " * 100_000
         client.sendall(
             b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -932,12 +931,13 @@ class UnixSocketTests(HarnessTestCase):
         self.addCleanup(directory.cleanup)
         self.path = os.path.join(directory.name, "splash.sock")
 
-    def get(self, path, host="127.0.0.1:18081", at=None):
+    def get(self, path, host="127.0.0.1:18081", at=None, cookie=""):
         connection = socket.socket(socket.AF_UNIX)
         connection.settimeout(3)
         connection.connect(at or self.path)
         connection.sendall(
-            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
+            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n"
+            "Connection: close\r\n\r\n".encode()
         )
         reply = b""
         while chunk := connection.recv(65536):
@@ -962,6 +962,10 @@ class UnixSocketTests(HarnessTestCase):
             harness.close()
         self.assertFalse(os.path.exists(self.path))
 
+    def test_answers_a_head_longer_than_the_socket_holds_unread(self):
+        self.harness(FakeRuntime(), host=f"unix:{self.path}")
+        self.assertEqual(self.get("/health", cookie="x" * 20_000)[0], 200)
+
     def test_replaces_a_stale_socket_but_not_a_live_one(self):
         stale = socket.socket(socket.AF_UNIX)
         stale.bind(self.path)
@@ -972,9 +976,6 @@ class UnixSocketTests(HarnessTestCase):
             api.FrontendServer((f"unix:{self.path}", 0), None)
 
     def test_a_start_refused_at_a_served_path_leaves_its_server_serving(self):
-        """A second server at a path one serves is refused as at an address
-        in use, and the first goes on answering there (the refused one
-        removed the socket as it closed, and the first answered no more)."""
         self.harness(FakeRuntime(), host=f"unix:{self.path}")
         with self.assertRaises(OSError) as refused:
             api.FrontendServer((f"unix:{self.path}", 0), None)
@@ -982,9 +983,7 @@ class UnixSocketTests(HarnessTestCase):
         self.assertEqual(self.get("/health")[0], 200)
 
     def test_a_server_says_whether_only_this_mac_reaches_it(self):
-        # As its bind resolved --host: a name such as localhost that resolves
-        # to loopback listens there alone, as a UNIX socket does, and an empty
-        # host on every interface.
+        # By the address --host resolved to.
         for host, local in (
             ("127.0.0.1", True),
             ("localhost", True),
@@ -993,11 +992,15 @@ class UnixSocketTests(HarnessTestCase):
             ("", False),
             ("0.0.0.0", False),
         ):
-            with self.subTest(host=host):
+            with (
+                self.subTest(host=host),
+                mock.patch.object(socket, "getfqdn") as looked_up,
+            ):
                 server = api.FrontendServer((host, 0), None, bind_and_activate=False)
                 try:
                     server.server_bind()
                     self.assertIs(server.local_only, local)
+                    looked_up.assert_not_called()
                 finally:
                     server.server_close()
         # Addresses this Mac holds none of, as a bind there would leave them.
@@ -1008,10 +1011,7 @@ class UnixSocketTests(HarnessTestCase):
             self.assertIs(server.local_only, local)
 
     def test_a_server_that_has_not_listened_yet_keeps_its_path(self):
-        """A server binds before its model loads and listens after: a second
-        one started meanwhile is refused, though the first's socket refuses a
-        connection as a leftover does (it took the path, and the first
-        listened on a socket no client could reach)."""
+        """Until then its socket refuses a connection as a leftover does."""
         first = api.FrontendServer(
             (f"unix:{self.path}", 0), None, bind_and_activate=False
         )
@@ -1031,9 +1031,6 @@ class UnixSocketTests(HarnessTestCase):
         self.assertEqual(self.get("/health")[0], 200)
 
     def test_a_socket_that_accepts_a_connection_and_another_kind_of_file_stay(self):
-        """A socket that accepts a connection, another program's listener,
-        and a file of another kind stay where they are, and the start is
-        refused."""
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(self.path)
             listener.listen()
@@ -1048,9 +1045,6 @@ class UnixSocketTests(HarnessTestCase):
         self.assertEqual(Path(self.path).read_text(), "kept")
 
     def test_a_path_is_103_bytes_long_at_most(self):
-        """macOS takes a socket path of 103 bytes at most: a server serves at
-        one, and a longer one is refused as too long, as the documentation
-        says of both."""
         directory = os.path.dirname(self.path)
         longest = os.path.join(directory, "s" * (102 - len(directory)))
         self.assertEqual(len(os.fsencode(longest)), 103)
@@ -1060,11 +1054,7 @@ class UnixSocketTests(HarnessTestCase):
             api.FrontendServer((f"unix:{longest}s", 0), None)
 
     def test_a_symbolic_link_at_the_path_is_refused_and_stays(self):
-        """A symbolic link at the path is refused by name, one that points
-        nowhere as one to a leftover socket, and stays with what it points
-        to (bind followed the first and left the socket where it pointed,
-        which the close, removing the link, left behind; the second was
-        removed for a socket of the server's)."""
+        """bind would follow it."""
         target = self.path + ".elsewhere"
         for leftover in (False, True):
             if leftover:
@@ -1085,9 +1075,6 @@ class UnixSocketTests(HarnessTestCase):
             os.unlink(self.path)
 
     def test_the_lock_is_not_opened_through_a_symbolic_link(self):
-        """A symbolic link where the lock belongs is not followed: the start
-        is refused, naming it, and the file it points to is not created (the
-        lock was created, and held, wherever the link pointed)."""
         target = self.path + ".elsewhere"
         os.symlink(target, self.path + ".lock")
         with self.assertRaises(OSError) as refused:
@@ -1100,11 +1087,8 @@ class UnixSocketTests(HarnessTestCase):
         self.assertFalse(os.path.lexists(self.path))
 
     def test_a_symbolic_link_put_at_the_path_before_the_bind_is_refused(self):
-        """bind follows a symbolic link put at the path after the start
-        looked there, as one can be in a directory others write to: the
-        start is refused after the bind, naming it, and its close leaves the
-        link (the server served at the socket bind left where the link
-        pointed, which its close, removing the link, left behind)."""
+        """bind follows one put there after the start looked, as in a directory others
+        write to."""
         target, linked = self.path + ".elsewhere", self.path
 
         class LinkedBeforeTheBind(socket.socket):
@@ -1128,12 +1112,8 @@ class UnixSocketTests(HarnessTestCase):
         self.assertTrue(stat.S_ISSOCK(os.lstat(target).st_mode))
 
     def test_a_file_of_another_kind_is_not_asked_whose_it_is(self):
-        """A file at the path that is no socket stays, and the start is
-        refused as at an address in use, whatever a connection to it would
-        meet: one a sandbox refused before it read the file's kind, as
-        macOS's refuses a socket (EPERM), would have been removed as a
-        socket the sandbox keeps the server from asking. macOS's says no
-        socket (ENOTSOCK) to these, so a stand-in refuses here."""
+        """Whatever a connection to it would meet: a sandbox could refuse one before it
+        read the file's kind."""
 
         class NotPermitted(socket.socket):
             def connect_ex(self, address):
@@ -1160,9 +1140,6 @@ class UnixSocketTests(HarnessTestCase):
 
     @unittest.skipIf(os.geteuid() == 0, "root connects whatever a socket's mode says")
     def test_a_socket_this_user_may_not_connect_to_stays(self):
-        """A socket whose permissions refuse this user a connection is not
-        this user's to remove: it stays, its listener still reached there,
-        and the start is refused."""
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(self.path)
             listener.listen()
@@ -1180,11 +1157,7 @@ class UnixSocketTests(HarnessTestCase):
         os.access(document_worker.SANDBOX_EXEC, os.X_OK), "sandbox-exec is needed"
     )
     def test_a_socket_its_sandbox_keeps_the_server_from_asking_is_replaced(self):
-        """A server whose sandbox gives it no outbound connection is not
-        permitted to ask the socket at its path, and takes the path all the
-        same: no Splash server is behind the socket while this one holds the
-        lock (the socket a killed server left stayed, and every start after
-        it was refused as at an address in use)."""
+        """No Splash server is behind the socket while this one holds the lock."""
         with socket.socket(socket.AF_UNIX) as killed:
             killed.bind(self.path)
         served = subprocess.run(
@@ -1204,10 +1177,7 @@ class UnixSocketTests(HarnessTestCase):
         self.assertFalse(os.path.lexists(self.path))
 
     def test_the_sockets_path_gives_the_host_check_no_name(self):
-        """Over a UNIX socket the server answers to the loopback names and
-        --allowed-host's alone: its path, which no Host header carries, adds
-        none (its first character was accepted as a Host: `s` for a server
-        started at a relative splash.sock)."""
+        """It answers to the loopback names and --allowed-host's alone."""
         self.enterContext(contextlib.chdir(os.path.dirname(self.path)))
         self.harness(
             FakeRuntime(), host="unix:splash.sock", allowed_hosts=["relay.example"]

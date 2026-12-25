@@ -71,8 +71,7 @@ void testStateWithoutACacheSlotGoesToDisk() {
               counters.recycledStatePublications == 0 && states.entries == 1 &&
               states.bytes == 0 && states.diskBytes == 64 && states.offloads == 1,
           "the state did not go straight to disk");
-  // The write is still in flight: the next boundary finds the staging
-  // buffer busy and is not retried.
+  // The write is still in flight: the next boundary finds the staging buffer busy and is not retried.
   engine.submit(request(2, std::vector<uint32_t>(65, 2)));
   tickUntil(engine, now,
             [&] { return engine.snapshot().replayStatePublicationFailures == 1; },
@@ -100,9 +99,7 @@ void testStateWithoutACacheSlotGoesToDisk() {
               events.starts.back() == 64 &&
               events.failedCount == 0,
           "the prefix was not restored from the disk state");
-  // A rolling checkpoint denied a cache slot goes to disk like any state,
-  // and stays there beside the replay state of the same prompt, as the
-  // prompt's last checkpoint.
+  // A rolling checkpoint denied a cache slot goes to disk and stays there beside the replay state of the same prompt.
   engine.submit(request(4, std::vector<uint32_t>(2 * kPrefillCheckpointTokens + 1, 4)));
   runUntilIdle(engine);
   counters = engine.snapshot();
@@ -258,8 +255,7 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
   }
 }
 
-// A disk checkpoint stays the recovery point until its successor is published; a retry resumes
-// from it.
+// A disk checkpoint stays the recovery point until its successor is published; a retry resumes from it.
 void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -351,8 +347,7 @@ void testNoCheckpointWithinAChunkOfTheReplayBoundary() {
   }
 }
 
-// A lane cancelled past a skipped near-final checkpoint resumes from the checkpoint before it, in
-// RAM or on disk.
+// A lane cancelled past a skipped near-final checkpoint resumes from the checkpoint before it, in RAM or on disk.
 void testSkippedCheckpointKeepsPreviousRecoveryPoint() {
   for (bool disk : {false, true}) {
     test::TestKvStorage storage(512, 4096, 4);
@@ -453,8 +448,7 @@ void testGrowthWaitsForTheStateWriteInFlight() {
   }
 }
 
-// A lane waiting for pages always leaves a bounded wakeup, so a missed transfer wake cannot stall
-// it.
+// A lane waiting for pages always leaves a bounded wakeup, so a missed transfer wake cannot stall it.
 void testWaitingLaneAlwaysNamesAWakeup() {
   test::TestKvStorage storage(12, 4096, 4);
   storage.budgetPages = 8;
@@ -539,10 +533,8 @@ void testWaitingPlanDoesNotIdleRunnableLanes() {
     engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
     guardReleases(storage, engine);
     cacheBlocksUnderDiskStates(cache, 6);
-    // A prompt that goes on from the first block's 32 tokens by 8 more
-    // restores that block's state from disk: it holds the block's page, and
-    // takes the page its 8 rows need as it starts (Engine::admit), so its
-    // prefill needs none. The read lands when the test says.
+    // A prompt that goes on from the first block by 8 tokens restores that block's state from disk; it takes the page
+    // its 8 rows need as it starts, so its prefill needs none.
     std::vector<uint32_t> continuing(KvCache::pageTokens, 900);
     continuing.resize(KvCache::pageTokens + 8, 7);
     engine.submit(request(1, continuing));
@@ -555,8 +547,7 @@ void testWaitingPlanDoesNotIdleRunnableLanes() {
     require(executor.diskReads == 1 && executor.prefillRows == 30 && pool.freePageCount() == 0 &&
                 !engine.commandInFlight() && !events.outputs.contains(2),
             "fixture pages are off");
-    // Once the read has landed, the restored prompt's rows run while the
-    // decode waits for its page.
+    // Once the read has landed, the restored prompt's rows run while the decode waits for its page.
     executor.restoreControl->ready = true;
     const uint64_t prefills = engine.snapshot().scheduler.prefillBatches;
     tickUntil(engine, now, [&] { return engine.snapshot().scheduler.prefillBatches != prefills; },
@@ -687,10 +678,8 @@ void testReplayPointsAreWrittenBehind() {
   }
 }
 
-// A turn whose reply's state is kept still leaves its prompt's replay point to the persistent
-// tier: a next prompt that does not render the reply back (a reasoning model's template drops the
-// reply's reasoning) resumes there after a restart. The tier copies both points or the replay
-// point alone; it skips none as superseded.
+// A turn whose reply's state is kept still leaves its prompt's replay point to the persistent tier: a next prompt that
+// does not render the reply back resumes there after a restart.
 void testReplyStateLeavesTheReplayPointWrittenBehind() {
   test::TestKvStorage storage{1024, 4096, 4};
   KvPool pool{storage, 0};
@@ -706,8 +695,7 @@ void testReplyStateLeavesTheReplayPointWrittenBehind() {
   EngineConfig config = test::engineConfig({.maxContext = 102400});
   engine::Engine engine(config, cache, executor, events);
   guardReleases(storage, engine);
-  // A 2060-token prompt whose replay point is at 2048 and a 100-token
-  // reply, whose last whole page ends at 2144.
+  // A 2060-token prompt whose replay point is at 2048 and a 100-token reply, whose last whole page ends at 2144.
   EngineRequest turn = request(1, std::vector<uint32_t>(2060, 7));
   turn.generationPromptTokens = 7;
   turn.maxNewTokens = 100;
@@ -1014,8 +1002,7 @@ void testARefusalAfterProgressRestartsTheWaitLimit() {
   engine::Engine engine(test::engineConfig({.maxContext = 102400, .resourceWaitTimeoutMilliseconds = kLimit}),
                         cache, executor, events);
   guardReleases(storage, engine);
-  // The leaf a refusal demotes, under a state on the SSD, and a later
-  // prefix whose state is on the SSD too.
+  // The leaf a refusal demotes, under a state on the SSD, and a later prefix whose state is on the SSD too.
   cacheBlocksUnderDiskStates(cache, 1);
   const std::vector<uint32_t> prefix(65, 2);
   publishDiskState(cache, prefix);
@@ -1037,10 +1024,8 @@ void testARefusalAfterProgressRestartsTheWaitLimit() {
   const double refused = now;
   static_cast<void>(engine.tick(now));
   require(tier.demotions == 1 && !engine.commandInFlight(), "the lane was not refused alone beside a demotion");
-  // A later request restores that prefix into a page growth gives it, the
-  // rest of which is held, and runs beside the lane within that page: it
-  // yields before the lane, so it takes no page past it while the lane
-  // waits for the demotion (prepare).
+  // A later request restores that prefix into a page growth gives it and runs beside the lane within it: it yields
+  // before the lane, so it takes no page past it while the lane waits for the demotion.
   auto later = request(2, prefix);
   later.maxNewTokens = 1000;
   later.deadlineMilliseconds = 1e9;
@@ -1054,8 +1039,7 @@ void testARefusalAfterProgressRestartsTheWaitLimit() {
   held.insert(held.end(), spare.begin(), spare.end());
   tickUntil(engine, now, [&] { return events.outputs.contains(2) && engine.commandInFlight(); },
             "the later request did not run beside the waiting lane");
-  // The demotion lands halfway through the limit, and the page it frees
-  // goes elsewhere.
+  // The demotion lands halfway through the limit, and the page it frees goes elsewhere.
   tier.complete();
   const double landed = refused + kLimit / 2;
   now = std::max(now, landed);
@@ -1101,9 +1085,8 @@ void testCopiesAheadDoNotWaitForARequestHeldBehindARefusal() {
     decoding.deadlineMilliseconds = 1e9;
     engine.submit(std::move(decoding));
   };
-  // A Normal lane, then three Foreground ones beside it, the first with a
-  // point that waits for its delay, fill the lanes; a Foreground arrival
-  // suspends the Normal one.
+  // A Normal lane, then three Foreground ones beside it, the first with a point that waits for its delay; a Foreground
+  // arrival suspends the Normal one.
   lane(4, 5, RequestPriority::Normal);
   double now = 1;
   tickUntil(engine, now, [&] { return events.outputs.contains(4); }, "the Normal lane did not decode");
@@ -1151,8 +1134,7 @@ void testCopiesAheadDoNotWaitForARequestHeldBehindARefusal() {
   tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
 }
 
-// A lane refused memory during a recovery, its priority running, holds copies ahead back until it
-// has its page.
+// A lane refused memory during a recovery, its priority running, holds copies ahead back until it has its page.
 void testCopiesAheadWaitForALaneRefusedDuringARecovery() {
   test::TestKvStorage storage(1024, 4096, 4);
   KvPool pool(storage, 0);
@@ -1274,10 +1256,8 @@ void testPageShortfallDemotesInBulk() {
   engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
   guardReleases(storage, engine);
   cacheBlocksUnderDiskStates(cache, 6);
-  // The cached blocks fill two extents but two of their pages: those two
-  // are free, no other extent is allocated, and the budget admits nothing
-  // more. The KV up to the replay boundary, 160 tokens, falls three pages
-  // short; the last token one more.
+  // Two pages are free, no other extent is allocated, and the budget admits nothing more. The KV up to the replay
+  // boundary, 160 tokens, falls three pages short.
   require(pool.freePageCount() == 2 && pool.snapshot().pagesAllocated == 8,
           "fixture storage geometry changed");
   storage.growthBlocked = true;
@@ -1479,8 +1459,7 @@ void testABatchRefusalOfNothingOnItsWayBackHoldsNoOne() {
   engine.submit(prompt(2, std::vector<uint32_t>(42, 2)));
   double now = 1;
   tickUntil(engine, now, [&] { return outputs(1) && outputs(2); }, "the lanes did not decode");
-  // Memory holds what the lanes and the cache have now. Ticks are 150 ms
-  // apart, so the waiting lane retries at each.
+  // Memory holds what the lanes and the cache have now. Ticks are 150 ms apart, so the waiting lane retries at each.
   storage.budgetPages = storage.allocatedPages();
   for (uint32_t step = 0; step < 100 && !tier.demotions; ++step)
     static_cast<void>(engine.tick(now += 150));
@@ -1509,9 +1488,8 @@ void testABatchRefusalOfNothingOnItsWayBackHoldsNoOne() {
   require(events.failedCount == 0 && events.completedCount == 4, "the requests did not complete");
 }
 
-// /status memory_governor.claims counts every request that waits for memory, one refused memory
-// that nothing returns as well as one whose memory is on its way back: a start refused so waited
-// 76 s while claims.waiting read 0.
+// /status memory_governor.claims counts every request that waits for memory, one refused memory that nothing returns
+// too.
 void testAStartRefusedMemoryNothingReturnsIsAWaitingClaim() {
   test::TestKvStorage storage(256, 4096, 1);
   KvPool pool(storage, 0);
@@ -1587,8 +1565,7 @@ void testAsyncRestoreLifecycle() {
     if (outcome == 3) executor.restoreControl->success = false;
     require(executor.requests.contains(1), "cancellation reused IO destination before drain");
     executor.restoreControl->ready = true;
-    // The read lands at the tick the deadline passes: the request ends
-    // without starting on it.
+    // The read lands at the tick the deadline passes: the request ends without starting on it.
     if (outcome == 4) static_cast<void>(engine.tick(10001));
     runUntilIdle(engine);
     require(cache.snapshot().stateCache.pinned == 0 && cache.snapshot().activeRequests == 0 &&
@@ -1641,8 +1618,7 @@ void testStopWhileRestoringFinishesAfterTheRestore() {
                                          [&](uint64_t id) { return !events.outputs[id].empty(); });
             },
             "the lanes did not decode");
-  // Once the arrival finishes, lane 1 resumes into a restore that is held:
-  // the second read of the only state on disk.
+  // Once the arrival finishes, lane 1 resumes into a restore that is held: the second read of the only state on disk.
   executor.restoreControl = std::make_shared<RestoreControl>();
   executor.restoreControl->promotionDenied = true;
   EngineRequest arriving = request(5, std::vector<uint32_t>(9, 5));
@@ -1754,10 +1730,8 @@ void testFailedDiskRestoreKeepsShallowerState() {
           "failed disk restore discarded the shallower RAM state");
 }
 
-// Each start says why its reuse stopped, with that end's tokens, and /status counts starts by it beside
-// the prompts' tokens: KV matched past the state the start resumed from (64 matched, a state at 32); nothing
-// matched; the prompt parting from the cache where the matched KV ends, all of it reused; and a read from the
-// SSD that failed (the state at 64), the start resuming from the shallower state at 32.
+// Each start says why its reuse stopped, with that end's tokens, and /status counts starts by it: KV without a state,
+// nothing matched, the prefix's end, and an SSD read that failed.
 void testStartsSayWhyTheirReuseStopped() {
   test::TestKvStorage storage(128, 4096, 4);
   KvPool pool(storage, 0);
@@ -1886,8 +1860,7 @@ void testSharedPrefillWaitsForARestoringProducer() {
           "the sibling read the state again or prefilled the shared span");
 }
 
-// A cancelled restoring producer publishes nothing; its waiting sibling starts at once and restores
-// the prefix itself.
+// A cancelled restoring producer publishes nothing; its waiting sibling starts at once and restores the prefix itself.
 void testCancelledRestoringProducerReleasesItsWaiter() {
   test::TestKvStorage storage(128, 4096, 4);
   KvPool pool(storage, 0);
@@ -1924,10 +1897,8 @@ void testCancelledRestoringProducerReleasesItsWaiter() {
 // or leaves cheaper, runs during the read.
 void testALaterPromptWaitsForARestoringPromptThatLeadsIt() {
   constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
-  // The rows the restoring prompt has past the 64 tokens whose state is on
-  // disk, the later prompt's, and whether the later one runs during the
-  // read: 1500 rows end in one command (beside 640 a plan of both would not
-  // hold them), 3100 leave 1052 against 3000, 5200 leave 3152.
+  // The rows the restoring prompt has past the 64 tokens on disk, the later prompt's, and whether the later one runs
+  // during the read: beside 3000, 5200 rows leave 3152 after a command.
   for (const auto &[restoring, later, meanwhile] :
        {std::tuple{640u, 1500u, true}, {3000u, 3100u, true}, {3000u, 5200u, false}}) {
     test::TestKvStorage storage(512, 4096, 4);
@@ -1957,8 +1928,7 @@ void testALaterPromptWaitsForARestoringPromptThatLeadsIt() {
       require(executor.diskReads == 1 && events.startIds.empty(),
               "a later prompt of " + sizes + " started while a prompt that leads it restored its prefix");
     executor.restoreControl->ready = true;
-    // Whether the later prompt started while the restored one had more than
-    // its last command left.
+    // Whether the later prompt started while the restored one had more than its last command left.
     bool early = false;
     tickUntil(
         engine, now,
@@ -1995,11 +1965,8 @@ void prefixOnDisk(engine::Cache &cache, test::TestKvStorage &storage, test::Test
           "the prefix did not move to disk whole");
 }
 
-// Two queued restores whose chains together exceed memory: the first conversation's prefix is on the SSD, the
-// second's KV in memory (its state on the SSD), and memory holds one chain and a page. Both start at once. The
-// first takes the memory the second's chain held (a queued request's wanted chain keeps nothing from a start's
-// claim, TakeRights::CertainReuse::All), which a write frees; the second restores its chain from the SSD once the
-// first is done. Neither times out, neither starts cold.
+// Two queued restores whose chains together exceed memory: the first takes the memory the second's chain held, and the
+// second restores its chain from the SSD once the first is done. Neither times out or starts cold.
 void testTwoQueuedRestoresBeyondMemoryBothResume() {
   constexpr double kLimit = 400;
   test::TestKvStorage storage(128, 4096, 4);
@@ -2041,8 +2008,7 @@ void testTwoQueuedRestoresBeyondMemoryBothResume() {
 }
 
 // A restore refused at one moment, alone and with nothing in flight, waits and retries as a queued start does, and
-// resumes from its prefix on the SSD once memory comes, rather than give the prefix up: a recall that gave it up
-// recomputed 262K tokens in 197 s where its prefix was on the SSD (Qwen3.6-35B).
+// resumes from its prefix once memory comes.
 void testARestoreRefusedForAMomentWaitsAndResumes() {
   test::TestKvStorage storage(128, 4096, 4);
   KvPool pool(storage, 0);
@@ -2073,9 +2039,8 @@ void testARestoreRefusedForAMomentWaitsAndResumes() {
           "a restore refused for a moment gave its prefix up");
 }
 
-// A start whose restore is in flight when a later allocation of its attempt is refused waits for the reads: its
-// next attempt finds the room and resumes from its prefix. Only writes counted as in flight, so it gave the prefix
-// up and started cold; two starts at once each did so over the other's reads.
+// A start whose restore is in flight when a later allocation of its attempt is refused waits for the reads, and its
+// next attempt resumes from its prefix.
 void testAStartWaitsWhileARestoreIsInFlight() {
   test::TestKvStorage storage(128, 4096, 1);
   KvPool pool(storage, 0);
@@ -2131,9 +2096,8 @@ void testRefusedPrefixRestorePreemptsLowerResident() {
     Events events;
     engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
     guardReleases(storage, engine);
-    // The prefix's state is on disk and its two pages in memory. Beside it,
-    // another state on disk keeps the page of its block, which a reclaim
-    // writes to disk before it frees it.
+    // The prefix's state is on disk and its two pages in memory. Beside it, another state on disk keeps the page of its
+    // block, which a reclaim writes before it frees it.
     const std::vector<uint32_t> prompt(65, 17);
     publishDiskState(cache, prompt);
     if (written) {
@@ -2329,8 +2293,7 @@ void testARetryPastTheWaitLimitHoldsNothing() {
           "a retry past the wait limit from the first pending refusal held its room again");
 }
 
-// A start queued for scheduling between refusals keeps its first refusal's time, which bounds its
-// claim.
+// A start queued for scheduling between refusals keeps its first refusal's time, which bounds its claim.
 void testAStartQueuedBetweenRefusalsHoldsFromTheFirst() {
   test::TestKvStorage storage(32, 4096, 4);
   KvPool pool(storage, 0);
@@ -2367,8 +2330,7 @@ void testAStartQueuedBetweenRefusalsHoldsFromTheFirst() {
               !engine.snapshot().activeRequests.empty() &&
               engine.snapshot().activeRequests.front().phase == Phase::WaitingResources,
           "the start was not refused the pages of its chain while demotions are in flight");
-  // A Foreground lane starts, and the start waits for scheduling below it
-  // until it ends; then it is refused again.
+  // A Foreground lane starts, and the start waits for scheduling below it until it ends; then it is refused again.
   EngineRequest foreground = request(2, std::vector<uint32_t>(1, 3));
   foreground.priority = RequestPriority::Foreground;
   foreground.deadlineMilliseconds = 1e9;
@@ -2396,8 +2358,7 @@ void testACompletionBurstIsCopiedWithoutDelayingDecode() {
   decoding.maxNewTokens = 100'000;
   decoding.deadlineMilliseconds = 1e9;
   harness.engine.submit(std::move(decoding));
-  // A prompt too short to be copied behind (WriteBehind::kMinimumTokens),
-  // cached with its replay point at 1024; the burst's prompts go on from it
+  // A prompt too short to be copied behind, cached with its replay point at 1024; the burst's prompts go on from it
   // past 2048 tokens, so that each point falls due as it is published.
   std::vector<uint32_t> shared(1036);
   std::iota(shared.begin(), shared.end(), 10'000);
@@ -2430,9 +2391,8 @@ void testACompletionBurstIsCopiedWithoutDelayingDecode() {
   harness.runUntilIdle();
 }
 
-// The SSD cache's state staging as the model holds it (model::QwenStateStorage::stagingState): one state's buffer
-// in FakeMemory, held while the tier's write budget admits cache writes, which the engine gives back once it admits
-// none (its cap) and takes back under its admission once it admits them again.
+// The SSD cache's state staging as the model holds it: one state's buffer, held while the tier's write budget admits
+// cache writes.
 class BudgetedStaging final : public model::ElasticPool {
 public:
   BudgetedStaging(test::FakeMemory &memory, std::shared_ptr<const model::DiskBudget> budget)
@@ -2472,13 +2432,8 @@ private:
   std::shared_ptr<const model::DiskBudget> budget_;
 };
 
-// Two conversations take turns at a memory limit that holds their newest states and one more, beside the SSD
-// cache's state staging while its tier takes writes. Once the write budget is spent the staging goes back and the
-// engine keeps the states it keeps with no tier: the next turn captures its state as it does without one. When the
-// budget reopens the staging comes back before the tier takes a staged write, its room taken by use: the third
-// turn's state is the first conversation's newest point, which a finished request's last point alone supersedes
-// nothing below, so of three points no write can keep the one used longest ago leaves, the second conversation's,
-// whose next turn computes its prompt again while the first resumes at its newest.
+// Once the write budget is spent the state staging goes back and the engine keeps the states it keeps with no tier;
+// when the budget reopens the staging comes back, its room taken by use.
 void testASpentWriteBudgetCostsStateMemoryNothing() {
   const auto keptStates = [](bool tiered, uint32_t untiered) {
     test::GovernedHost host;
@@ -2542,9 +2497,8 @@ void testASpentWriteBudgetCostsStateMemoryNothing() {
   static_cast<void>(keptStates(true, keptStates(false, 0)));
 }
 
-// The state at a prompt's head, which the engine keeps a draft window past where the request resumes, is queued
-// behind its request beside its replay point, though the conversation went on from it, as new conversations start
-// from it and so no later turn supersedes it; a persistent tier then copies both.
+// The state at a prompt's head is queued behind its request beside its replay point, though the conversation went on
+// from it; a persistent tier copies both.
 void testKeptHeadsAreWrittenBehind() {
   for (const bool persistent : {true, false}) {
     test::TestKvStorage storage{1024, 4096, 4};
@@ -2583,10 +2537,8 @@ uint64_t stateAtDepth(engine::Cache &cache, const std::vector<uint32_t> &tokens,
   return lookup.resumeBoundary() == length ? lookup.state->kvBlock() : 0;
 }
 
-// The checkpoint a head's state keeps below it (Engine::keepsCheckpoint) is a checkpoint still: a persistent tier
-// copies the head behind its request, one of the test's 64-byte states, and leaves the checkpoint in RAM alone. The
-// replay point, 992 tokens past the head, is less than WriteBehind::kMinimumTokens deeper, so it waits for a clean
-// stop.
+// The checkpoint a head's state keeps below it is a checkpoint still: a persistent tier copies the head alone. The
+// replay point, less than WriteBehind::kMinimumTokens deeper, waits for a clean stop.
 void testAHeadsKeptCheckpointIsNotWrittenBehind() {
   test::TestKvStorage storage{1024, 4096, 4};
   KvPool pool{storage, 0};

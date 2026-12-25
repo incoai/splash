@@ -1,8 +1,6 @@
 #pragma once
 
-// The GGUFs of small Muse Glimmer targets (model/MuseGlimmer.hpp), which the
-// planner, preparation, configuration and runtime tests write: their tensors
-// as the model's converter writes them and their header's keys.
+// GGUFs of small Muse Glimmer targets, as the model's converter writes them.
 
 #include "GgufFixtures.hpp"
 #include "model/MuseGlimmer.hpp"
@@ -15,10 +13,8 @@
 
 namespace gguf_fixtures {
 
-// A small Muse Glimmer of its family's attention (its heads and its window,
-// which its kernels are compiled for): `hidden` values a row, a vocabulary of
-// `vocabulary` tokens, an FFN `intermediate` wide and four layers, the last of
-// them its full attention without RoPE.
+// Four layers, the last of full attention without RoPE; heads and window are the family's, as its kernels are compiled
+// for them.
 inline model::MuseGlimmerLayout museGlimmerLayout(uint32_t hidden, uint32_t vocabulary, uint32_t intermediate) {
   model::MuseGlimmerLayout layout;
   layout.layers = 4;
@@ -32,13 +28,7 @@ inline model::MuseGlimmerLayout museGlimmerLayout(uint32_t hidden, uint32_t voca
   return layout;
 }
 
-// Every tensor of a muse-glimmer GGUF of the layout, without data (a header's
-// tensor table), in the order its converter writes them: in each layer the
-// norm before the attention, the queries, keys and values, the queries'
-// gate, a tensor of its own, the q and k norms, the output projection and
-// the attention's post norm, then the norm before the FFN, its gate, up and
-// down and the FFN's post norm; then the final norm, the head and the token
-// table.
+// The header's tensor table, in the converter's order.
 inline std::vector<Tensor> museGlimmerTable(const model::MuseGlimmerLayout &layout, const TensorTypes &types) {
   std::vector<Tensor> tensors;
   const auto add = [&](std::string name, std::vector<uint64_t> dims) {
@@ -69,7 +59,6 @@ inline std::vector<Tensor> museGlimmerTable(const model::MuseGlimmerLayout &layo
   return tensors;
 }
 
-// museGlimmerTable's tensors, each of zero data.
 inline std::vector<Tensor> museGlimmerTensors(const model::MuseGlimmerLayout &layout, const TensorTypes &types) {
   std::vector<Tensor> tensors = museGlimmerTable(layout, types);
   for (Tensor &tensor : tensors) {
@@ -81,10 +70,7 @@ inline std::vector<Tensor> museGlimmerTensors(const model::MuseGlimmerLayout &la
   return tensors;
 }
 
-// museGlimmerTable's tensors of random values (randomize, a seed each from
-// `seed` + 1), their blocks' half scales, Q8_0's d and Q4_K's d and dmin, held
-// to a magnitude in [2^-7, 2^-6), so that a forward of such weights stays
-// finite and a lane's tokens and state follow its prompt.
+// Random values whose block scales are held to [2^-7, 2^-6), so that a forward stays finite.
 inline std::vector<Tensor> museGlimmerRandomTensors(const model::MuseGlimmerLayout &layout, const TensorTypes &types,
                                                     uint32_t seed) {
   std::vector<Tensor> tensors = museGlimmerTable(layout, types);
@@ -104,9 +90,7 @@ inline std::vector<Tensor> museGlimmerRandomTensors(const model::MuseGlimmerLayo
   return tensors;
 }
 
-// The types its release's quantized GGUFs give its projections, head and
-// token table here: Q8_0, and Q4_K for the queries, their gate and the keys,
-// the tensors its plan reorders.
+// Q8_0, and Q4_K for the tensors the plan reorders.
 inline TensorTypes museGlimmerTypes() {
   TensorTypes types;
   for (const char *name : {"attn_v.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight",
@@ -116,10 +100,6 @@ inline TensorTypes museGlimmerTypes() {
   return types;
 }
 
-// The metadata its converter writes (muse-glimmer.*): the sizes, the heads,
-// the rotated dimensions, the RoPE base and its sliding layers', the RMS
-// epsilon and the logits' scale as F32 values, the window, the sliding
-// layers' pattern and the softcap.
 inline std::vector<test_gguf::Key> museGlimmerMetadata(const model::MuseGlimmerLayout &layout) {
   const std::string arch(model::MuseGlimmerLayout::ggufArchitecture);
   std::vector<test_gguf::Key> keys{test_gguf::stringKey("general.architecture", arch)};
@@ -151,7 +131,6 @@ inline std::vector<test_gguf::Key> museGlimmerMetadata(const model::MuseGlimmerL
   return keys;
 }
 
-// Writes a muse-glimmer GGUF of the tensors declaring the layout.
 inline void writeMuseGlimmerGguf(const std::filesystem::path &path, const std::vector<Tensor> &tensors,
                                  const model::MuseGlimmerLayout &layout) {
   splash::test::writeFile(path, test_gguf::file(museGlimmerMetadata(layout), tensors));

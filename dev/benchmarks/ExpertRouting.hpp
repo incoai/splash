@@ -14,8 +14,7 @@
 
 namespace splash::benchmark {
 
-// A cycle's mean distinct routed experts per MoE visit and their histogram
-// by routes per expert. Past 8 routes an expert needs a second 8-row tile.
+// Past 8 routes an expert needs a second 8-row tile.
 constexpr std::array<uint32_t, 4> kRouteBins{1, 4, 8, 16};
 struct Routing final {
   size_t visits = 0;
@@ -24,8 +23,7 @@ struct Routing final {
   std::array<double, kRouteBins.size() + 1> byRoutes{};
 };
 
-// Decode groupings consume real selections. The extra route selections for
-// streaming prefetch never reach them.
+// A streamed prefetch's extra route selections never reach a grouping.
 inline Routing routingOf(std::span<const metal::DispatchSnapshot> snapshots, uint32_t routesPerToken,
                          uint32_t verifiedRows) {
   Routing routing;
@@ -38,13 +36,11 @@ inline Routing routingOf(std::span<const metal::DispatchSnapshot> snapshots, uin
       throw std::runtime_error("invalid MoE routing dimensions");
     routing.rows = verifiedRows;
     routing.topK = params.top_k;
-    // A row holds the routed ids followed by the shared slices. Qwen4-35B
-    // selects 8 routed experts but the next row starts 9 ids later.
+    // A row holds its routed ids, then the shared slices.
     const uint64_t ids = uint64_t{params.rows} * routesPerToken;
     if (routesPerToken < params.top_k || snapshot.buffer.size() / sizeof(uint32_t) < ids)
       throw std::runtime_error("short MoE selection");
-    // The selector packs lanes consecutively. The grouping ignores the
-    // unused tail of a step when the draft did not fill its row budget.
+    // Lanes are packed; a grouping ignores the step's unused tail.
     std::vector<uint32_t> selected(uint64_t{verifiedRows} * params.top_k);
     for (uint64_t row = 0; row < verifiedRows; ++row) {
       const auto *source = snapshot.buffer.data() + row * routesPerToken * sizeof(uint32_t);

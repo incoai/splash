@@ -1,8 +1,5 @@
-"""The installer's knowledge of each family against what its publishers
-release, read from the Hub cache: the sampling defaults (families.py)
-against their generation_config.json, and the tokenizer the installer
-builds from a GGUF against the publisher's tokenizer.json. A test whose
-files the cache lacks is skipped, by the repository it lacks."""
+"""What the installer knows of each family against its publishers' files in the Hub
+cache; a test whose files it lacks is skipped."""
 
 import json
 import random
@@ -32,9 +29,8 @@ GENERATION_CONFIGS = {
     ),
     "Muse-Glimmer-1.5-30B": ("meta-models/Muse-Glimmer-1.5-30B",),
 }
-# A GGUF repository of each family, and a repository holding the
-# publisher's tokenizer.json: at its root, or in tokenizer-compat/ beside
-# the tiktoken tokenizer Qwen4's release keeps at its root.
+# A GGUF repository of each family, and one with the publisher's tokenizer.json, at its
+# root or in tokenizer-compat/.
 TOKENIZERS = (
     ("unsloth/Qwen3.8-27B-GGUF", "Qwen/Qwen3.8-27B"),
     ("unsloth/Qwen3.6-35B-A3B-GGUF", "Qwen/Qwen3.6-35B-A3B"),
@@ -47,10 +43,8 @@ TOKENIZERS = (
 
 
 def cached_file(repo_id, *patterns):
-    """A file of repo_id's snapshots in the Hub cache that matches one of
-    patterns, not a GGUF projector, MTP head, draft or importance matrix,
-    from the newest snapshot that holds one; None when the cache holds
-    none."""
+    """The newest cached file of repo_id that matches one of patterns and is a model's
+    own; None without one."""
     for commit in hub.cached_snapshots(repo_id):
         for pattern in patterns:
             for path in sorted(hub.snapshot(repo_id, commit).glob(pattern)):
@@ -64,9 +58,8 @@ def cached_file(repo_id, *patterns):
 
 
 def corpus():
-    """Text to encode: paragraphs of this repository's docs and code,
-    hand-written pieces of scripts, spacing, numbers and control-token
-    spellings, and seeded random strings."""
+    """This repository's docs and code, pieces of scripts, spacing, numbers and
+    control-token spellings, and seeded random strings."""
     pieces = []
     for pattern in ("README.md", "docs/*.md", "server/*.py", "install/*.py"):
         for path in sorted(REPO.glob(pattern))[:20]:

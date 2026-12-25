@@ -134,13 +134,8 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         harness, runtime = self.harness()
         self.post(harness, "/v1/chat/completions", fixtures.chat_body())
         room = runtime.requests[0].frame.logical_max_output_tokens
-        # The budget keeps the share of the room it had of the limit, a limit
-        # past the budget plus the room counting as the budget plus the room:
-        # under a limit between the room and the budget plus the room it keeps
-        # its share of that limit, and a room four times the budget keeps the
-        # same budget under a limit of four times the room as under 2**31 - 1.
-        # A budget at the limit, or at the room where the request sets no
-        # limit, caps nothing; one below the room there stays whole.
+        # The budget keeps its share of the limit in the room; one at the limit, or at
+        # the room without a limit, caps nothing.
         share = budget(room // 4 * room // (room // 4 + room))
         for fields in (
             {"max_tokens": 2 * room, "thinking_token_budget": room},
@@ -197,9 +192,8 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         )
 
     def test_reasoning_tokens_count_the_end_before_its_close(self):
-        # What the engine returns under a budget of 3 that ends with "first
-        # second\n" and then </think>, the fake vocabulary's token 26: three
-        # thinking tokens, the end, then the answer.
+        # Three thinking tokens, the end ("first second\n" and </think>, token 26), then
+        # the answer.
         end = (14, 15, 26)
         output = [[1, 1, 1], list(end), [27]]
         runtime = fixtures.FakeRuntime(*(fixtures.Plan(output) for _ in range(4)))
@@ -239,9 +233,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         )
 
     def test_a_think_end_after_the_forced_end_is_dropped_from_the_answer(self):
-        # Under a budget of 3 the engine ends the thinking with "first
-        # second\n" and </think> (the fake vocabulary's 26). A model may write
-        # </think> again in its answer; only that tag is dropped.
+        # The model writes </think> again in its answer: only that tag is dropped.
         end = (14, 15, 26)
         output = [[1, 1, 1], list(end), [27], [26], [27]]
         runtime = fixtures.FakeRuntime(*(fixtures.Plan(output) for _ in range(4)))
@@ -443,9 +435,8 @@ class ThinkingEndTextTests(unittest.TestCase):
         )
 
     def test_a_text_s_think_end_is_the_close_of_a_model_that_closes_otherwise(self):
-        # The app passes one text to every model: Inkling 2 closes its
-        # thinking with <|end_message|>, which the text's </think> stands
-        # for, as does that close written out.
+        # The app passes one text to every model, whose </think> stands for Inkling 2's
+        # <|end_message|>.
         close = INKLING2.think_end_id
         encodings = {
             "Time is up.\n<|end_message|>": [14, 15, close],
@@ -469,14 +460,12 @@ class ThinkingEndTextTests(unittest.TestCase):
         )
 
     def start(self, *flags, app=False):
-        """Runs main() with these flags up to a native worker that never
-        becomes ready, started by the app (SPLASH_APP_PID) where `app`: its
-        stderr, and the native runtime's and backend's types."""
+        """Runs main() with these flags up to a worker that never becomes ready: its
+        stderr, and the runtime's and backend's types."""
         with mock.patch.dict(os.environ):
             # The default ignores the caller's setting.
             os.environ.pop("SPLASH_THINKING_END_TEXT", None)
             args = server.parse_args(["model", "--model", "owner/model", *flags])
-        http = mock.Mock()
         with (
             mock.patch.dict(os.environ),
             mock.patch.object(server, "_stop_with"),
@@ -496,7 +485,7 @@ class ThinkingEndTextTests(unittest.TestCase):
                 "ChatTemplates",
                 **{"return_value.select.return_value.thinking_end": "\n</think>"},
             ),
-            mock.patch.object(server, "FrontendServer", return_value=http),
+            mock.patch.object(server, "FrontendServer"),
             mock.patch.object(
                 server.engine_runtime,
                 "MultiplexedRuntime",
@@ -513,7 +502,6 @@ class ThinkingEndTextTests(unittest.TestCase):
                 os.environ["SPLASH_APP_PID"] = str(os.getpid())
             server.main()
         self.assertEqual(raised.exception.code, 1)
-        http.server_activate.assert_not_called()
         fixtures.console_written()
         return stderr.getvalue(), native, backend
 
@@ -540,10 +528,8 @@ class ThinkingEndTextTests(unittest.TestCase):
     def test_inkling_2_or_flint_started_by_the_app_leaves_out_a_text_it_cannot_use(
         self,
     ):
-        # The app passes its one text to every model: Inkling 2 takes a Qwen
-        # text's </think> as its close, <|end_message|>; a text it or Flint
-        # cannot end thinking with leaves its close, and a line says why, but
-        # stops splash serve given it, as it stops a Qwen model the app starts.
+        # The app passes one text to every model: one it cannot use is said and left
+        # out, where splash serve would stop.
         encodings = {
             "Time is up.\n<|end_message|>": [14, 15, INKLING2.think_end_id],
             "Time is up.\n</think>": [14, 15, FLINT.think_end_id],

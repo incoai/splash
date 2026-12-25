@@ -1,8 +1,6 @@
 #pragma once
 
-// Muse Glimmer's images as the sections each holds (gguf::Section, by the
-// names of its GGUFs), which its GGUF plan (model/MuseGlimmerGguf.cpp) and its
-// safetensors plan (model/MuseGlimmerSafetensors.cpp) lay out alike.
+// Muse Glimmer's images as sections by its GGUFs' names, shared by its GGUF and safetensors plans.
 
 #include "model/GgufImage.hpp"
 #include "model/MuseGlimmer.hpp"
@@ -12,14 +10,10 @@
 
 namespace splash::model::muse_glimmer {
 
-// Layer `index`'s image, in the order its loader reads it
-// (model/MuseGlimmer.cpp), its queries' and keys' rows, and the weights of
-// the q and k norms that scale them, read in `queryKeyOrder`, the order its
-// source stores each head's in: its GGUFs' converter stores their RoPE pairs
-// adjacent, a checkpoint half-split, as the image holds them (none).
+// `queryKeyOrder` is how the source stores each head's rows: RoPE pairs adjacent in a GGUF, half-split in a checkpoint.
 [[nodiscard]] std::vector<gguf::Section> layerSections(const MuseGlimmerLayout &layout, uint32_t index,
                                                        gguf::RowOrder queryKeyOrder);
-// The head's image before the head itself (output.weight).
+// The head's image without the head itself (output.weight).
 [[nodiscard]] std::vector<gguf::Section> headSections(const MuseGlimmerLayout &layout);
 
 } // namespace splash::model::muse_glimmer

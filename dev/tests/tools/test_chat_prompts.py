@@ -9,9 +9,8 @@ from dev.benchmarks import chat_prompts
 
 
 class FakeTokenizer:
-    """A chat template of Qwen's shape, thinking off by an empty thinking
-    block, and a tokenizer of one id a character and one past 1000 for each
-    special token."""
+    """A chat template of Qwen's shape, and a tokenizer of one id a character and one
+    past 1000 for each special token."""
 
     SPECIAL = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
 
@@ -44,10 +43,7 @@ class FakeTokenizer:
 
 class ChatPromptsTests(unittest.TestCase):
     def test_decode_profiles_built_in_tokens_are_one_template_each(self):
-        # The Qwen families' tokens and Flint's, as decode-profile holds them:
-        # each counting request opens with its user header and closes with
-        # its assistant header, and Qwen's is the backend benchmark's decode
-        # prompt, the same request.
+        # Qwen's is the backend benchmark's decode prompt too.
         qwen, flint = chat_prompts.profile_builtin()
         for chat in (qwen, flint):
             header, sentence, assistant, counting = chat
@@ -58,9 +54,7 @@ class ChatPromptsTests(unittest.TestCase):
         self.assertEqual(len(qwen[1]), len(flint[1]))
 
     def test_a_models_chat_tokens_are_its_rendering_around_the_users_text(self):
-        # The chat request decode-profile builds of them, the header, the
-        # sentence repeated and the assistant header, is the rendering of the
-        # repeated sentence, and the counting request that of its text.
+        # The header, the sentence repeated, and the assistant header.
         tokenizer = FakeTokenizer()
         header, sentence, assistant, counting = chat_prompts.profile_tokens(tokenizer)
         self.assertEqual(header, [1000, *map(ord, "user\n")])

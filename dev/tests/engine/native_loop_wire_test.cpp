@@ -248,10 +248,8 @@ void testGenerationPromptBoundsTheReplayState() {
           "the replay state did not end before the generation prompt");
 }
 
-// A request's cache salt reaches the engine: the same prompt under another
-// salt starts cold and under its own salt resumes. A Done event reports the
-// tokens a request read from blocks another request computed, and a salt no
-// other request uses reads none.
+// A request's cache salt reaches the engine: the same prompt starts cold under another salt and resumes under its own.
+// A Done event reports the tokens read from blocks another request computed.
 void testCacheSaltAndDeduplicationCrossTheWire() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -318,8 +316,40 @@ void testRequestFlagsReachTheModel() {
           "request flags did not reach the model");
 }
 
-// The penalties cross the wire to the model with the rest of the sampling;
-// greedy requests carry them too.
+// Where the prompt's head ends and the tokens that open a call reach the engine, which keeps a state at each.
+void testTheHeadAndTheCallOpeningReachTheEngine() {
+  const auto states = [](uint32_t head, engine::CallOpening opening) {
+    LoopFixture fixture;
+    fixture.clockStep = 0.25;
+    fixture.executor.decodeFinishes = false;
+    fixture.loop.announceReady(protocol::peer::kTestReady);
+    auto input = request(1, 200);
+    input.remainingDeadlineMicros = 1'000'000'000;
+    input.absoluteDeadlineUnixMicros = 1'001'000'000;
+    input.promptTokens.resize(97, 3);
+    input.headTokens = head;
+    input.callOpening = opening;
+    require(fixture.loop.receive(protocol::peer::serialize(input)), "a request with a call opening failed");
+    const auto writes = [&](size_t steps) {
+      fixture.run([&] { return std::ranges::count_if(fixture.events(), [](const protocol::EngineEvent &event) {
+                                 return std::holds_alternative<protocol::TokensEvent>(event);
+                               }) >= std::ptrdiff_t(steps); },
+                  "the reply did not go on");
+    };
+    writes(40);
+    fixture.executor.poisonRequest = 1;
+    fixture.executor.poisonToken = 7;
+    writes(50);
+    fixture.executor.poisonToken.reset();
+    fixture.run([&] { return idle(fixture.loop); }, "the reply did not end");
+    return fixture.cache.snapshot().stateCache.entries;
+  };
+  const uint32_t any = engine::kAnyToken, none = states(0, {});
+  require(states(32, {}) == none + 1, "the engine kept no state at the prompt's head");
+  require(states(0, {7, {any, any, any, 7}}) == none + 1, "the engine kept no state before a call");
+}
+
+// The penalties cross the wire to the model with the rest of the sampling; greedy requests carry them too.
 void testSamplingReachesTheModel() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -368,9 +398,8 @@ void testFatalFramingClosesConnection() {
   }
 }
 
-// A request rejected while it is decoded is a request-scoped error: the
-// frames behind it in the same read, whole or cut by the read boundary, must
-// still be processed.
+// A request rejected while it is decoded is a request-scoped error: the frames behind it in the same read, whole or
+// cut, are still processed.
 void testRequestErrorKeepsFraming() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -380,8 +409,7 @@ void testRequestErrorKeepsFraming() {
   engine::NativeRuntime &loop = fixture.loop;
 
   loop.announceReady(protocol::peer::kTestReady);
-  // Errors, completions and status answers so far; every error must be the
-  // rejected request's own.
+  // Errors, completions and status answers so far; every error must be the rejected request's own.
   const auto events = [&] {
     std::array<uint32_t, 3> counts{};
     for (const protocol::EngineEvent &message : fixture.events()) {
@@ -461,8 +489,7 @@ void testCommandWatchdogAndPendingHealthWake() {
   generations.complete(1);
   require(!generations.expired(129.999) && generations.expired(130.0),
           "stale completion cleared a newer command deadline");
-  // A command's progress (its host steps) moves its deadline a timeout on,
-  // and another command's moves nothing.
+  // A command's progress (its host steps) moves its deadline a timeout on, and another command's moves nothing.
   metal::CommandWatchdog progressing(120.0);
   progressing.start(3, 0.0);
   progressing.progress(3, 100.0);
@@ -553,9 +580,8 @@ void testDuplicateLiveRequestClosesWithoutAmbiguousError() {
   }
 }
 
-// The protocol frees an id when its request ends. A cancel and a new request
-// for that id in one input start the new request while the engine still
-// holds the cancelled one's finished entry.
+// A cancel and a new request for the same id in one input start the new request while the engine still holds the
+// cancelled one's finished entry.
 void testCancelledIdIsReusableInTheSameInput() {
   LoopFixture fixture;
   engine::NativeRuntime &loop = fixture.loop;
@@ -612,16 +638,12 @@ void testControlFailureUsesExecutionBoundary() {
   }
 }
 
-// A frame whose handling throws stops the engine through the same boundary
-// as tick(): one EngineUnhealthy event, whatever was thrown, with a Metal
-// failure named and counted, and the engine's failure told once.
+// A frame whose handling throws stops the engine as tick() does: one EngineUnhealthy event, a Metal failure named and
+// counted.
 void testFrameFailureUsesExecutionBoundary() {
   enum class Thrown { Standard, Metal, Foreign };
   for (const Thrown thrown : {Thrown::Standard, Thrown::Metal, Thrown::Foreign}) {
-    engine::NativeLoopConfig config;
-    uint32_t told = 0;
-    config.engineFailed = [&told] { ++told; };
-    LoopFixture fixture(config, {.pages = 8});
+    LoopFixture fixture({}, {.pages = 8});
     engine::NativeRuntime &loop = fixture.loop;
     fixture.status = [thrown]() -> std::string {
       if (thrown == Thrown::Standard)
@@ -647,14 +669,12 @@ void testFrameFailureUsesExecutionBoundary() {
         ++errors;
       }
     }
-    require(errors == 1 && told == 1 &&
-                loop.metricsSnapshot().metalFailures == (thrown == Thrown::Metal ? 1U : 0U),
-            "a frame exception was reported, told or counted other than once");
+    require(errors == 1 && loop.metricsSnapshot().metalFailures == (thrown == Thrown::Metal ? 1U : 0U),
+            "a frame exception was reported or counted other than once");
   }
 }
 
-// The loop checks its protocol limits once, when it is built; the codec and
-// the parser rely on them.
+// The loop checks its protocol limits once, when it is built; the codec and the parser rely on them.
 void testInvalidLimitsAreRejectedAtConstruction() {
   protocol::ProtocolLimits limits;
   limits.maxMaskWords = 0;
@@ -662,8 +682,7 @@ void testInvalidLimitsAreRejectedAtConstruction() {
           "the loop accepted invalid protocol limits");
 }
 
-// The loop refuses a config without the weights the bootstrap always gives
-// it.
+// The loop refuses a config without the weights the bootstrap always gives it.
 void testLoopNeedsItsComponents() {
   test::TestKvStorage storage(8, 4096, 4);
   KvPool pool(storage, 8);
@@ -718,17 +737,14 @@ void testAdmissionExceptionStopsTheEngineOnce() {
 // A failed output write closes the connection without failing the engine:
 // the transport decides whether the peer closed or the write failed.
 void testOutputFailureClosesTheConnection() {
-  uint32_t told = 0;
-  engine::NativeLoopConfig config;
-  config.engineFailed = [&told] { ++told; };
-  LoopFixture fixture(config, {.pages = 8});
+  LoopFixture fixture({}, {.pages = 8});
   engine::NativeRuntime &loop = fixture.loop;
   loop.announceReady(protocol::peer::kTestReady);
   fixture.writeFailure = std::system_error(EPIPE, std::generic_category(),
                                            "write(native output)");
   require(!loop.receive(protocol::peer::serialize(protocol::StatusRequestFrame{77})) &&
               loop.connectionMustClose() && loop.engineHealthy() &&
-              loop.engineFailure().empty() && !told,
+              loop.engineFailure().empty(),
           "a failed output write failed the engine");
 }
 
@@ -754,8 +770,7 @@ void testEngineFailureNamesItsReason() {
     engine::NativeRuntime &loop = fixture.loop;
     loop.announceReady(protocol::peer::kTestReady);
     const auto frame = protocol::peer::serialize(request(1));
-    // A header and one payload byte: the parser's first allocation is the
-    // payload buffer, and it fails.
+    // A header and one payload byte: the parser's first allocation is the payload buffer, and it fails.
     allocationFailureAfter = 0;
     const bool received = loop.receive(std::span<const uint8_t>(
         frame.data(), protocol::kFrameHeaderBytes + 1));
@@ -818,8 +833,7 @@ void testOutOfVocabularyTokensStayRequestScoped() {
           "invalid tokens reached admission or prevented subsequent completion");
 }
 
-// The loop announces the Ready its start built (engine::readyEventFor), every
-// field as given, once.
+// The loop announces the Ready its start built (engine::readyEventFor), every field as given, once.
 void testAnnounceReadySendsTheReadyItIsGiven() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -872,10 +886,8 @@ void testImageRequestBeyondVisionStaysRequestScoped() {
   }
 }
 
-// An image request arrives without pixels: the loop asks for those of the
-// image its start encodes and starts once they come, one frame an image.
-// Pixels of another size fail the request alone; those of a request that
-// ended are let go, and the stream goes on.
+// The loop asks for the pixels of the image a start encodes and starts once they come. Pixels of another size fail the
+// request alone; those of a request that ended are let go.
 void testTheLoopAsksForAnImagesPixels() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -930,16 +942,12 @@ void testTheLoopAsksForAnImagesPixels() {
           "pixels of another size did not fail their request alone");
 }
 
-// A verify step can retain every row and add the terminal anchor; the wire
-// limit the production binary derives from ExecutionLimits must carry that
-// step in one TokensEvent, and an event that cannot be encoded must surface
-// as an engine error rather than a silently shorter stream.
+// A step that retains every row and adds the terminal anchor fits one TokensEvent at the wire limit the production
+// binary derives; an event that cannot be encoded is an engine error.
 void testStepTokensFitTheWire() {
   for (uint32_t limit : {model::ExecutionLimits::maximumStepTokens, 1U}) {
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
-    uint32_t told = 0;
-    config.engineFailed = [&told] { ++told; };
     protocol::ProtocolLimits limits;
     limits.maxTokenBatch = limit;
     LoopFixture fixture(config, {}, limits);
@@ -972,8 +980,8 @@ void testStepTokensFitTheWire() {
                   !encodeErrors && loop.engineHealthy(),
               "a full step with its terminal anchor did not fit one event");
     } else {
-      require(!streamed && !completion && encodeErrors == 1 && told == 1 &&
-                  !loop.engineHealthy() && loop.connectionMustClose(),
+      require(!streamed && !completion && encodeErrors == 1 && !loop.engineHealthy() &&
+                  loop.connectionMustClose(),
               "an unencodable event was not reported as an engine error");
       require(loop.engineFailure().starts_with("protocol_encode_failed: "),
               "an unencodable event left the engine failure unnamed");
@@ -1045,10 +1053,8 @@ void testCancelledScoreReturnsEmptyLogits() {
   require(doneCount == 1, "cancelled score did not emit Done");
 }
 
-// A request its deadline ends is counted timed out, not failed or cancelled:
-// whether the engine meets the deadline, or the server meets it first and
-// cancels at or after it. A cancel before the deadline is a cancel. Each
-// request has 1000 ms from its arrival; the server sees a cancel as a cancel.
+// A request its deadline ends counts as timed out, whether the engine meets the deadline or the server cancels at or
+// after it. A cancel before the deadline is a cancel.
 void testADeadlineEndIsCountedTimedOut() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -1091,13 +1097,8 @@ void testADeadlineEndIsCountedTimedOut() {
   require(counted(3, 1), "a cancel before the deadline was not counted cancelled");
 }
 
-// The engine's deadline for a request is never later than the server's, so
-// that the server's cancel at its own deadline counts timed out whatever time
-// passes between the two clock reads on each side: the server reads the wall
-// clock before the monotonic one (server/runtime.py _wire_deadline), the
-// engine its monotonic clock before the wall clock. Every clock read takes
-// `server` or `engine` ms of one true time; the cancel is read at the server's
-// deadline exactly.
+// The server's cancel at its own deadline counts as timed out whatever time passes between the two clock reads on each
+// side, each of which takes `server` or `engine` ms of one true time.
 void testACancelAtTheServersDeadlineIsATimeout() {
   for (const auto &[server, engine] : {std::pair{0.0, 0.0}, {0.5, 7.0}, {7.0, 0.5}}) {
     auto now = std::make_shared<double>(100.0);
@@ -1109,8 +1110,7 @@ void testACancelAtTheServersDeadlineIsATimeout() {
     engine::NativeRuntime &loop = fixture.loop;
     fixture.executor.decodeFinishes = false;
     loop.announceReady(protocol::peer::kTestReady);
-    // The server's stamp: its wall clock, then its monotonic clock, against a
-    // deadline 1000 ms on.
+    // The server's stamp: its wall clock, then its monotonic clock, against a deadline 1000 ms on.
     const double serverDeadline = *now + 1000.0;
     protocol::RequestFrame frame = request(1, 64);
     const uint64_t wall = uint64_t(1e12 + (*now += server) * 1000.0);
@@ -1127,8 +1127,7 @@ void testACancelAtTheServersDeadlineIsATimeout() {
   }
 }
 
-// A Stop frame ends a request that still has output budget left with one
-// Done reporting Stop, counted completed.
+// A Stop frame ends a request that still has output budget left with one Done reporting Stop, counted completed.
 void testStopFrameEndsTheRequestAsStopped() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -1203,8 +1202,7 @@ struct ScoreBesideChat final {
   bool slotsReleased = false;
 };
 
-// Runs one score request beside one ordinary chat request in a single batch,
-// then a third request afterwards. The score's final prompt chunk either
+// Runs one score request beside a chat request in a single batch, then a third request. The score's final prompt chunk
 // returns logits or reports a non-finite one.
 ScoreBesideChat runScoreBesideChat(bool invalidScore) {
   engine::NativeLoopConfig config;
@@ -1216,11 +1214,8 @@ ScoreBesideChat runScoreBesideChat(bool invalidScore) {
     executor.invalidScores.insert(21);
   loop.announceReady(protocol::peer::kTestReady);
 
-  // Whole KV pages, so the last prompt chunk is the one that publishes the
-  // final block: a chunk and a page, whose first command runs the chunk
-  // alone. The chat arrives as it runs, and its 65 rows join the page that
-  // is left (Scheduler::planPrefill), so the score's last step shares its
-  // command. The chat lane deliberately does not share this prefix.
+  // Whole KV pages, so the last chunk publishes the final block, and the chat's 65 rows join the page that is left
+  // (Scheduler::planPrefill): the score's last step shares its command.
   auto scored = scoreRequest(
       21, model::ExecutionLimits::prefillTokenBudget + KvCache::pageTokens);
   for (uint32_t index = 0; index < scored.promptTokens.size(); ++index)
@@ -1292,12 +1287,8 @@ void testInvalidScoreFailsOneRequestAndKeepsTheBatch() {
           "the failed step published its KV block");
 }
 
-// A constrained request's initial token mask crosses the native protocol.
-// Only the response to the pending mask request, with one row of the
-// configured width, reaches the model, and the request goes on to its first
-// cycle's verify mask. Any other response fails that request alone, and one
-// that arrives after the request ended, cancelled or timed out waiting for
-// it, is ignored.
+// Only a response to the pending mask request, with one row of the configured width, reaches the model. Any other fails
+// that request alone, and one that arrives after the request ended is ignored.
 void testConstrainedMaskExchange() {
   enum class Reply {
     Valid,
@@ -1433,11 +1424,8 @@ void testConstrainedMaskExchange() {
 
 } // namespace
 
-// The GPU share serve-native's --gpu-share sets takes effect at Ready, after
-// the warmup that measures the decode steps' costs at a whole share, and so
-// does one a GpuShare frame sets before Ready, in its place; a frame after
-// Ready sets another at once, answered with the status as a status request
-// is, a command in flight or not.
+// The GPU share takes effect at Ready, after the warmup, and so does one a GpuShare frame sets before Ready, in its
+// place; a frame after Ready sets another at once, answered as a status request is.
 void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
   for (const bool frameBeforeReady : {false, true}) {
     engine::NativeLoopConfig config;
@@ -1476,6 +1464,7 @@ std::span<const test::TestCase> wireTests() {
       {"testGenerationPromptBoundsTheReplayState", testGenerationPromptBoundsTheReplayState},
       {"testCacheSaltAndDeduplicationCrossTheWire", testCacheSaltAndDeduplicationCrossTheWire},
       {"testRequestFlagsReachTheModel", testRequestFlagsReachTheModel},
+      {"testTheHeadAndTheCallOpeningReachTheEngine", testTheHeadAndTheCallOpeningReachTheEngine},
       {"testSamplingReachesTheModel", testSamplingReachesTheModel},
       {"testPromptProgress", testPromptProgress},
       {"testCapacityFailureHasOneTerminalFrame", testCapacityFailureHasOneTerminalFrame},

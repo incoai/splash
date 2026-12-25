@@ -28,12 +28,10 @@ namespace splash::test {
 
 class Events final : public engine::EngineEventSink {
 public:
-  void batchCompleted(WorkKind kind, uint32_t, uint32_t, uint32_t,
-                      uint32_t drafted, uint32_t accepted, double,
-                      double cycleMilliseconds) override {
-    cycles.emplace_back(kind, cycleMilliseconds);
-    draftedTokens += drafted;
-    acceptedDraftTokens += accepted;
+  void batchCompleted(const engine::CompletedBatch &batch) override {
+    cycles.emplace_back(batch.kind, batch.cycleMilliseconds);
+    draftedTokens += batch.draftedTokens;
+    acceptedDraftTokens += batch.acceptedDraftTokens;
   }
   void started(uint64_t requestId, const engine::StartFound &found, uint32_t) override {
     startIds.push_back(requestId);
@@ -98,8 +96,7 @@ public:
   // The requests that ended at a bound of the engine's own.
   std::vector<uint64_t> boundedIds;
   std::unordered_map<uint64_t, uint32_t> deduplicatedTokens;
-  // Each completed request's score readout, as its Done event carries it:
-  // empty for a generation or a read, a score's logits at its completion.
+  // Each completed request's score readout; empty for a generation or a read.
   std::unordered_map<uint64_t, ScoreReadout> scores;
   std::unordered_map<uint64_t, engine::SpeculativeCounts> speculativeCounts;
   std::vector<std::string> failures;

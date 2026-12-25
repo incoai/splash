@@ -1,19 +1,7 @@
 #!/usr/bin/env python3
 
-"""Install and verify the model a Splash selection names.
-
-Terms the installer modules share:
-- selection: what `--model OWNER/REPO[:VARIANT]` and its source options name
-  (Selection), or the local files a model is prepared from (local.py); its
-  selection link, under the models root, points to what serves it.
-- assembly: the directory an upstream model is served from, of links to
-  source snapshot files and its record, model.json (assembly.py), built and
-  published by upstream.py.
-- source snapshot: a repository at one commit in the Hub cache, or local
-  files: a draft directory, or what local.py prepares (hub.py).
-
-This module holds what the installers share, and the command line.
-"""
+"""Install and verify the model a Splash selection names: what the installer modules
+share, and the command line (docs/internals.md, Installation)."""
 
 from __future__ import annotations
 
@@ -44,10 +32,7 @@ from server import serve_options
 from . import paths
 
 MODELS = paths.MODELS
-# The bound on one JSON metadata file the installer reads, a larger one being
-# refused unread: configs are kilobytes, and a shard index names every tensor,
-# 14 MB for a checkpoint that stores each routed expert's tensors of its own
-# (Model Optimizer's). The engine bounds the files it reads by its own rule.
+# A shard index that names every expert's tensors takes 14 MB.
 MAX_JSON_BYTES = 64 * 1024 * 1024
 # What installation_kind finds at a selection link: an assembly, or a Splash
 # package an earlier release installed.
@@ -58,19 +43,14 @@ PACKAGE_REPLACEMENTS = {
     "splash-packed-q4": "mlx-community/Qwen3.8-27B-4bit",
     "splash-packed-q4-moe": "mlx-community/Qwen3.6-35B-A3B-4bit",
 }
-# Staging an interrupted installation leaves, which garbage collection
-# removes: a selection link being replaced (beside the link), and an assembly
-# or derived metadata entry being written (beside the published entries).
+# Staging an interrupted installation leaves, which garbage collection removes.
 LINK_STAGING = ".prepare-"
 ENTRY_STAGING = ".loading-"
 
 
 class ModelError(RuntimeError):
-    """A refusal or failure the installers report without a traceback;
-    `kind` classes a Hub or network failure for the app
-    (hub.failure_kind), or a disk without room ("disk"), None for any other;
-    `details` are the numbers the app words that class by, which the error
-    event carries beside it."""
+    """A refusal or failure reported without a traceback; the app words it by `kind` and
+    `details`, its numbers."""
 
     def __init__(self, message, kind=None, details=None):
         super().__init__(message)
@@ -79,9 +59,8 @@ class ModelError(RuntimeError):
 
 
 class EngineRefusal(ModelError):
-    """The engine's refusal of the files or configuration a check gave it
-    (run_engine), which it refuses again, not a failure to run the check:
-    one it does not know, an I/O error, a crash."""
+    """The engine's refusal of the files a check gave it, which it repeats, not a
+    failure to run the check."""
 
 
 class VisionError(ModelError):
@@ -105,12 +84,8 @@ def freeing():
 
 
 def run_engine(arguments, check):
-    """The output of one of the engine's checks, `ENGINE ARGUMENTS`, which
-    check names. A ModelError names an engine that cannot run, or that
-    refuses the command line as one built before the check does, and what
-    replaces it; else it gives the engine's refusal, its error: line without
-    that prefix (an EngineRefusal, but for an I/O failure), or the whole
-    report of an engine that ended before main() (dyld on an older macOS)."""
+    """The output of `ENGINE ARGUMENTS`. An EngineRefusal gives the engine's error:
+    line; a ModelError says why the engine cannot run."""
     engine = paths.BINARY
     replace = "reinstall Splash" if paths.PACKAGED else "rebuild it with make"
     try:
@@ -140,17 +115,17 @@ def run_engine(arguments, check):
     return result.stdout
 
 
-def is_hex_digest(value, length: int) -> bool:
+def is_hex_digest(value, *lengths) -> bool:
     return (
         isinstance(value, str)
-        and re.fullmatch(rf"[0-9a-fA-F]{{{length}}}", value) is not None
+        and len(value) in lengths
+        and re.fullmatch("[0-9a-fA-F]+", value) is not None
     )
 
 
 def is_safe_path(name) -> bool:
-    """Whether name is a plain relative POSIX path: no absolute, empty, "."
-    or ".." part, no backslash or control character, and none of the
-    characters Hub download patterns read as globs (* ? [ ])."""
+    """Whether name is a plain relative POSIX path without "..", control characters or
+    those the Hub's download patterns read as globs."""
     if not isinstance(name, str):
         return False
     path = PurePosixPath(name)
@@ -182,7 +157,7 @@ def split_model_id(value: str) -> tuple[str, str | None]:
 def parse_draft_model(value: str) -> str:
     # A local draft directory is recorded as an absolute path, so the
     # installation it selects does not depend on the working directory.
-    if value and (local := Path(value).expanduser()).is_dir():
+    if value and (local := Path(os.path.expanduser(value))).is_dir():
         return str(local.resolve())
     try:
         return validate_repo_id(value)
@@ -206,10 +181,8 @@ def sha256(path: Path) -> str:
 
 
 def read_json(path: Path):
-    """The JSON object at path; a ModelError where it cannot be read, as
-    where Python's JSON reader refuses it past its own bounds: an integer of
-    more digits than it converts (ValueError), or arrays nested deeper than
-    it recurses (RecursionError)."""
+    """The JSON object at path; a ModelError also for an integer or nesting past what
+    Python's reader takes."""
     try:
         if path.stat().st_size > MAX_JSON_BYTES:
             raise ModelError(f"JSON metadata is too large: {path}")
@@ -237,11 +210,8 @@ def selection_link(
     draft_model=None,
     draft_revision=None,
 ) -> Path:
-    """The selection link of model_id with these source options:
-    OWNER/REPO[:VARIANT] under models for the model alone, else
-    .selections/<hash of the selection>. A draft revision joins the hash only
-    where one is given, so that every selection made before the option keeps
-    its link."""
+    """OWNER/REPO[:VARIANT] under models for the model alone, else .selections/<hash>; a
+    draft revision joins the hash only where given, so that older links hold."""
     repo_id, variant = split_model_id(model_id)
     if revision or language_only or draft_model or draft_revision:
         options = [model_id, revision, language_only, draft_model]
@@ -256,10 +226,8 @@ def selection_link(
 def local_selection_link(
     models: Path, target, draft, mmproj, language_only, lora=None
 ) -> Path:
-    """The selection link of a model prepared from local files (local.py):
-    .selections/<hash of its paths and options>, apart from every Hub
-    selection's, whose hashed form is a list. A selection without a LoRA
-    adapter hashes as it did before selections had one."""
+    """The selection link of a model prepared from local files, apart from every Hub
+    selection's, whose hashed form is a list."""
     selection = {
         "target": str(target),
         "draft": draft and str(draft),
@@ -333,9 +301,7 @@ class Selection:
 
 
 def installation_kind(link: Path):
-    """What serves a selection link: an assembly (its model.json), a Splash
-    package an earlier release installed (its manifest.json), or nothing
-    (None)."""
+    """ASSEMBLY, PACKAGE for one an earlier release installed, or None."""
     if (link / "model.json").exists():
         return ASSEMBLY
     if (link / "manifest.json").exists():
@@ -344,11 +310,8 @@ def installation_kind(link: Path):
 
 
 def refuse_package(model, manifest, link=None):
-    """Raise for a Splash package, whose manifest.json names a package format,
-    with the MLX model to serve instead; another tool's manifest.json passes.
-    For a package an earlier release installed at link, a link to its Hub
-    snapshot, the message names the Hub cache folder holding its files, which
-    nothing reads any more."""
+    """Raise for a Splash package, whose manifest.json names a package format, with the
+    MLX model to serve instead and the folder nothing reads any more."""
     format_ = manifest.get("format") if isinstance(manifest, dict) else None
     name = format_.get("name") if isinstance(format_, dict) else None
     if name in PACKAGE_REPLACEMENTS:
@@ -385,8 +348,8 @@ def installation_lock(models: Path):
 
 
 def link_selection(link: Path, target: Path):
-    """Point the selection link at target, atomically. Only a link is ever
-    replaced: a directory at its path is someone's own files."""
+    """Point the selection link at target atomically, by a relative path, which holds
+    when the models root is renamed. A directory at its path is someone's own."""
     if link.exists() and not link.is_symlink():
         raise ModelError(f"refusing to replace non-symlink model path: {link}")
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -395,7 +358,8 @@ def link_selection(link: Path, target: Path):
     )
     temporary = stage / "model"
     try:
-        os.symlink(target, temporary, target_is_directory=True)
+        source = os.path.relpath(target.resolve(), link.parent.resolve())
+        os.symlink(source, temporary, target_is_directory=True)
         os.replace(temporary, link)
     finally:
         temporary.unlink(missing_ok=True)
@@ -403,9 +367,8 @@ def link_selection(link: Path, target: Path):
 
 
 class Stopped(KeyboardInterrupt):
-    """A stop signal, raised where it arrives, as Ctrl+C is, so that the
-    folders an installer holds in `with` blocks are removed as it unwinds:
-    an install SIGTERM ended left 11 MB in $TMPDIR."""
+    """A stop signal, raised where it arrives, so that the folders held in `with` blocks
+    are removed as it unwinds."""
 
     def __init__(self, number):
         super().__init__(number)
@@ -413,18 +376,16 @@ class Stopped(KeyboardInterrupt):
 
 
 def raise_stopped(number, _frame):
-    """The stop signals' handler (take_stop_signals). One stop ends the
-    program; another, as one after a Ctrl+C the terminal sent to the launcher
-    and its installer alike, must not cut short the unwinding it began."""
+    """The stop signals' handler: a second stop must not cut short the unwinding the
+    first began."""
     for each in (signal.SIGINT, signal.SIGTERM):
         signal.signal(each, signal.SIG_IGN)
     raise Stopped(number)
 
 
 def take_stop_signals():
-    """Raise Stopped for SIGINT and SIGTERM from here on, both unblocked: the
-    launcher starts an installer with them blocked, so that one sent while
-    it starts is not lost; it arrives here. The launcher takes them so too."""
+    """Raise Stopped for SIGINT and SIGTERM, and unblock them: the launcher starts an
+    installer with both blocked, so that none is lost."""
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, raise_stopped)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
@@ -586,10 +547,7 @@ def main(argv=None):
             )
     except (ModelError, OSError) as error:
         if args.command in ("prepare", "remove", "component"):
-            # The app and the launcher word the failure by it, beside any
-            # progress and messages.
-            # An OSError of the installer's own, as a disk that fills while
-            # the model is put together, by the kind a download's has.
+            # The app and the launcher word the failure by its kind.
             kind, details = (
                 (error.kind, error.details)
                 if isinstance(error, ModelError)
@@ -611,17 +569,13 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # The other installer modules import this file by its module name. Run
-    # that module, not this __main__ copy, so the ModelError they raise is the
-    # one main() reports.
+    # Run the module the others import, so that main() reports the ModelError they raise.
     import importlib
 
     installer = importlib.import_module("install.models")
     status = installer.main()
     if status in (128 + signal.SIGINT, 128 + signal.SIGTERM):
-        # Interrupted, a download goes on in huggingface_hub's threads, which
-        # the interpreter would wait for at exit (hub._interruptible): end
-        # the process at once, its output written.
+        # The interpreter would wait for huggingface_hub's download threads.
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(status)

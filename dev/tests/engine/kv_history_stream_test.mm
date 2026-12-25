@@ -1,18 +1,3 @@
-// The history stream of a prefill whose pages hold only their index
-// (model::KvHistoryStream), on three layers of sparse attention in every
-// format its pages take, with one staging buffer and with two: each layer's
-// staged pages hold the pool's bytes, its Index pages read from their tier
-// copies (the pool's K/V of them overwritten and their entries absent), its
-// Full pages and the command's chunks copied on the GPU, every layer checked
-// before a later one reuses its buffer. A page that cannot be read leaves
-// zeros and fails once, whatever layers; staging the budget refuses changes
-// nothing; a stream begins only once the last ended, ends a command given up
-// before it ran, and one given up while a host step waits on its reads
-// without the reads not yet taken, drains when it goes with reads in flight,
-// and refuses chunks past the command's pages and a prefill that writes an
-// Index page. Passes over some of the layers each stage and read what one
-// command over all of them does of their layers, and none starts reads past
-// its last layer; reserve() takes what shortfallBytes() says.
 #include "TestAdmission.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -57,8 +42,7 @@ using test::sourcesOf;
 using test::TestKvCopy;
 
 constexpr uint32_t kExtentPages = 256, kLayers = 3;
-// A sequence of 100 pages: 80 of history, then a command of two chunks of
-// 10 pages each.
+// 80 pages of history, then two chunks of 10 pages each.
 constexpr uint32_t kHistoryPages = 80, kPages = 100, kChunkPages = 10;
 
 constexpr kv::Layout layoutOf(kv::Format format) {
@@ -74,7 +58,6 @@ std::vector<std::byte> layerBytes(const kv::PageStorage &storage, uint32_t page,
 
 // Holds the reads of the copies that share it until it opens.
 struct Gate final {
-  // A read waits here.
   void pass() {
     std::unique_lock lock(mutex);
     ++waiting;
@@ -115,10 +98,8 @@ private:
   std::shared_ptr<Gate> gate_;
 };
 
-// A sequence of the pool's pages, mixed over its two extents, its history's
-// pages from the fourth on but each third holding only their index: their
-// tier copies hold the pool's bytes, which are then overwritten, and the
-// sequence's table names none of them.
+// From the fourth on each third history page is written only in its tier copy: the pool's bytes are overwritten and the
+// table does not name it.
 struct Sequence final {
   Sequence(MetalBackend &backend, kv::Layout layout)
       : layout(layout), pool(backend, test::admitAll, layout, 2 * kExtentPages, kExtentPages),
@@ -156,8 +137,7 @@ struct Sequence final {
   kv::PageStorage pool;
   MetalBuffer table;
   std::vector<uint32_t> pages;
-  // Each page's bytes of each layer, before the pool's K/V of the Index
-  // pages was overwritten.
+  // Before the pool's K/V of the Index pages was overwritten.
   std::vector<std::vector<std::vector<std::byte>>> expected;
   std::vector<std::shared_ptr<TestKvCopy>> copies;
   std::shared_ptr<const KvPageSources> sources;
@@ -169,9 +149,7 @@ KvHistoryStream makeStream(MetalBackend &backend, kv::Layout layout, uint32_t bu
                          std::make_shared<model::SsdReaders>(8), kv::SlotFormat(layout), buffers);
 }
 
-// A prefill command over the sequence, or a pass of it over `layers`, as a
-// target's layers encode it, each layer's staged pages copied to `readback`,
-// if any (one layer a buffer's), before its attention would read them.
+// A pass over `layers`, each layer's staged pages copied to `readback` before its attention would read them.
 metal::CommandGraph prefillGraph(KvHistoryStream &stream, const Sequence &sequence,
                                  const kv::PageStorage *readback = nullptr, const MetalBuffer &readbackTable = {},
                                  model::AttentionLayers layers = {0, kLayers}) {
@@ -188,11 +166,7 @@ metal::CommandGraph prefillGraph(KvHistoryStream &stream, const Sequence &sequen
   return graph;
 }
 
-// One prefill command, or a pass of it over `layers`; returns what the
-// stream's end says. A host step and the readback's copy of a page after its
-// last layer hold the command's end until the steps before them ran their
-// `then` (the backend's runner runs each step's `then` before the next
-// step): what the command's steps started has started when it ends.
+// What the stream's end says. Host steps hold the command's end until the reads its steps started have started.
 KvStreamResult prefill(MetalBackend &backend, KvHistoryStream &stream, const Sequence &sequence,
                        const kv::PageStorage &readback, const MetalBuffer &readbackTable,
                        model::AttentionLayers layers = {0, kLayers}) {
@@ -205,8 +179,6 @@ KvStreamResult prefill(MetalBackend &backend, KvHistoryStream &stream, const Seq
   return stream.end();
 }
 
-// The staging that reads the staged pages back, one page per page of the
-// sequence, at page j.
 struct Readback final {
   Readback(MetalBackend &backend, kv::Layout layout)
       : storage(backend, test::admitAll, withoutIndex(layout), kExtentPages, kExtentPages),
@@ -225,17 +197,14 @@ struct Readback final {
   MetalBuffer table;
 };
 
-// One chunk attends through two lists after another lane's. The lists
-// differ by layer. They include several blocks of a page, repeated entries,
-// Full pages and the freshly appended page. A missed read of a listed
-// Index page must report its own block, not its offset in the filtered list.
-void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffers) {
+// Lists differ by layer and hold several blocks of a page, repeated entries, Full pages and the freshly appended page.
+// A missed read must report its own block, not its place in the filtered list.
+void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffers, uint32_t stride) {
   const kv::Layout layout = layoutOf(format);
   Sequence sequence(backend, layout);
   KvHistoryStream stream = makeStream(backend, layout, buffers);
   require(stream.reserve(kPages).granted(), "staging was refused");
   Readback out(backend, layout);
-  constexpr uint32_t stride = 4;
   const ops::AttentionBlocks lists{test::sharedBuffer(backend, 3 * stride * sizeof(uint32_t)),
                                    test::sharedBuffer(backend, 3 * sizeof(uint32_t)), stride, 1};
   sequence.copies[1]->failAll = true; // page 5 belongs to the other lane
@@ -244,7 +213,7 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
     stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, 2 * stride);
     metal::CommandGraph graph;
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
-      graph.host([lists, layer] {
+      graph.host([lists, layer, stride] {
         const auto entry = [](uint32_t page, uint32_t offset) {
           return ((page << SPLASH_ATTENTION_LOCATION_BLOCK_BITS | offset) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 1u;
         };
@@ -255,14 +224,14 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
         counts[1] = 3;
         counts[2] = 4;
         blocks[0] = entry(5, 0);
-        blocks[4] = entry(4, 1);
-        blocks[5] = entry(4, 7);
-        blocks[6] = entry(page, 2);
-        blocks[7] = entry(5, 1); // past count
-        blocks[8] = entry(0, 1);
-        blocks[9] = entry(page, 2);
-        blocks[10] = entry(page + 1, 7);
-        blocks[11] = entry(kPages - 1, 0);
+        blocks[stride] = entry(4, 1);
+        blocks[stride + 1] = entry(4, 7);
+        blocks[stride + 2] = entry(page, 2);
+        blocks[stride + 3] = entry(5, 1); // past count
+        blocks[2 * stride] = entry(0, 1);
+        blocks[2 * stride + 1] = entry(page, 2);
+        blocks[2 * stride + 2] = entry(page + 1, 7);
+        blocks[2 * stride + 3] = entry(kPages - 1, 0);
       });
       const auto staged = stream.addLayer(graph, layer, lists, 2);
       stream.addChunk(graph, layer, kHistoryPages, kPages - kHistoryPages);
@@ -274,8 +243,8 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
     const auto result = stream.end();
     require(result.readBytes == kv::SlotFormat(layout).layerRange(0).bytes * kLayers * (fail ? 2 : 3),
             "a layer read beyond the pages of its lists");
-    require(result.failures.size() == unsigned(fail) &&
-                (!fail || result.failures[0] == model::KvReadFailure{0, (*sequence.sources)[4].block}),
+    require(result.failures ==
+                std::vector<model::KvReadFailure>(fail ? kLayers : 0, {0, (*sequence.sources)[4].block}),
             "a failed filtered read reported the wrong page");
     require(sequence.copies[1]->reads() == 0, "an unlisted page was read");
     for (uint32_t layer = 0; layer < kLayers; ++layer)
@@ -293,7 +262,7 @@ void streams(MetalBackend &backend, kv::Format format, uint32_t buffers) {
   const kv::Layout layout = layoutOf(format);
   Sequence sequence(backend, layout);
   KvHistoryStream stream = makeStream(backend, layout, buffers);
-  // holds() tells reserve() it would take nothing, by whole extents.
+  // holds() goes by whole extents.
   require(!stream.holds(1), "staging nothing reserved held a page");
   require(stream.reserve(kPages).granted() && stream.holds(kPages) && stream.holds(kExtentPages) &&
               !stream.holds(kExtentPages + 1) &&
@@ -308,7 +277,7 @@ void streams(MetalBackend &backend, kv::Format format, uint32_t buffers) {
   std::vector<uint32_t> readbackPages(kPages);
   std::iota(readbackPages.begin(), readbackPages.end(), 0u);
   readback.writeEntries(readbackPages, 0, readbackTable);
-  // A page that cannot be read in either layer fails once.
+  // A page that cannot be read fails in every layer.
   constexpr uint32_t kUnreadable = 11;
   const auto unreadable = std::ranges::find_if(
       sequence.copies, [&](const auto &copy) { return copy == (*sequence.sources)[kUnreadable].copy; });
@@ -327,8 +296,8 @@ void streams(MetalBackend &backend, kv::Format format, uint32_t buffers) {
                 "a staged page differs from its pool page: layer " + std::to_string(layer) + ", page " +
                     std::to_string(page));
     }
-  require(result.failures == std::vector<model::KvReadFailure>{{0, unreadableBlock}},
-          "a page that could not be read did not fail once");
+  require(result.failures == std::vector<model::KvReadFailure>(kLayers, {0, unreadableBlock}),
+          "a page that could not be read did not fail in every layer");
   const uint64_t index = sequence.copies.size();
   const model::KvHistoryStreamStats stats = stream.stats();
   require(stats.commands == 1 && stats.layers == kLayers && stats.pages == (index - 1) * kLayers &&
@@ -351,13 +320,7 @@ void streams(MetalBackend &backend, kv::Format format, uint32_t buffers) {
             << (buffers == 1 ? "" : "s") << ", " << index << " pages read a layer PASS\n";
 }
 
-// A command run in passes over the layers [0, h) and [h, kLayers), each its
-// own command, stages what a command over all of them stages, byte for byte,
-// and reads each page that holds only its index once a layer, as that
-// command does: each pass starts its first layer's reads and none past its
-// last layer's, with one buffer or two; each says the bytes it read, its
-// pages times a page's of a layer. A layer outside the pass is none of its
-// stream's.
+// Each pass starts its first layer's reads and none past its last layer's.
 void passesStageWhatOneCommandStages(MetalBackend &backend, uint32_t buffers) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   Sequence sequence(backend, layout);
@@ -409,8 +372,7 @@ void passesStageWhatOneCommandStages(MetalBackend &backend, uint32_t buffers) {
             << " PASS\n";
 }
 
-// reserve() allocates in each buffer the extents shortfallBytes() says it
-// lacks, under one admission of them all, and then lacks none.
+// Under one admission of every buffer's extents.
 void reservesItsShortfall(MetalBackend &backend) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   uint64_t allocated = 0;
@@ -440,9 +402,7 @@ void reservesItsShortfall(MetalBackend &backend) {
 void lifecycle(MetalBackend &backend) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   Sequence sequence(backend, layout);
-  // Staging the budget refuses changes nothing, with room for one buffer's
-  // extent of two: refused, it asked for both, which is what the ledger
-  // frees for.
+  // Room for one buffer's extent of two: refused, it asked for both, which is what the ledger frees for.
   uint64_t room = kExtentPages * layout.bytesPerLayerPage();
   std::vector<uint64_t> asked;
   KvHistoryStream refused = makeStream(backend, layout, 2, [&](uint64_t bytes, const std::function<void()> &allocate) {
@@ -463,15 +423,12 @@ void lifecycle(MetalBackend &backend) {
           "staging do not hold", "a stream began without staging for its pages");
   KvHistoryStream stream = makeStream(backend, layout, 1);
   require(stream.reserve(kPages).granted(), "staging was refused");
-  // A command given up before it ran ends with its reads stopped, and the
-  // next begins.
+  // A command given up before it ran ends with its reads stopped, and the next begins.
   stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers});
   rejects([&] { stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}); },
           "before the last command's ended", "a stream began twice");
   rejects([&] { static_cast<void>(stream.releaseIdle()); }, "while a command streams",
           "staging was released while a command streamed");
-  // A chunk lies within the command's pages, and a prefill does not write a
-  // page that holds only its index.
   metal::CommandGraph refusedChunks;
   rejects([&] { stream.addChunk(refusedChunks, 0, kPages - 5, kChunkPages); }, "past the command's pages",
           "a chunk past the command's pages was staged");
@@ -491,9 +448,8 @@ void lifecycle(MetalBackend &backend) {
   std::cout << "kv_history_stream_test: lifecycle PASS\n";
 }
 
-// A command given up while its first layer's host step finishes the layer's
-// reads, on the eight readers and its own thread, nine reads at the gate:
-// end() leaves the others unread and returns once those nine ended.
+// Nine reads wait at the gate, on eight readers and the host step's thread: end() leaves the others unread and returns
+// once those nine ended.
 void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   Sequence sequence(backend, layout);
@@ -545,7 +501,9 @@ int main(int argc, const char *argv[]) {
         if (layoutOf(facts.format).valid())
           for (const uint32_t buffers : {1u, 2u}) {
             streams(backend, facts.format, buffers);
-            stagesListedPages(backend, facts.format, buffers);
+            // A full list, and one of more blocks than the spilled pages.
+            for (uint32_t stride : {4u, kv::attentionListStride(16)})
+              stagesListedPages(backend, facts.format, buffers, stride);
           }
       for (const uint32_t buffers : {1u, 2u}) passesStageWhatOneCommandStages(backend, buffers);
       reservesItsShortfall(backend);

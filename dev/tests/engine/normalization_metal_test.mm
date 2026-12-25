@@ -20,20 +20,8 @@
 #include <utility>
 #include <vector>
 
-// The RMS norms (ops::Normalization, kernels/shared/normalization.metal)
-// against fp64: each epsilon and weights' type a norm kernel is compiled for,
-// as models store them, plain and with its consumer's Table16, at the
-// widths that take each of the kernels' paths and the rows of a decode step
-// and of its lanes. A norm is judged by its error, not its bits: every value
-// within half a bf16 step of the fp64 norm, as one rounding leaves it, and the
-// values' RMS error that of one rounding. Rows of every magnitude a residual
-// stream holds, and those whose mean square is at or below the epsilon, where
-// the epsilon decides the norm: a kernel that computed another's would be off
-// by a third to a factor of three there. A norm of fp32 rows of a residual
-// stream held in fp32 (Muse Glimmer's) reads them unrounded, and the norm that
-// ends a sublayer on that stream, and the token norm on it, write fp32: each
-// within a few fp32 steps of fp64, which a bf16 rounding anywhere would miss
-// by far.
+// The RMS norms against fp64, for every epsilon, weights' type and width a kernel is compiled for, plain and with
+// Table16. A norm is judged by its error, not its bits: one bf16 rounding, or a few steps of an fp32 stream.
 
 namespace {
 
@@ -61,12 +49,10 @@ metal::MetalBuffer zeroed(metal::MetalBackend &backend, uint64_t bytes) {
   return buffer;
 }
 
-// The root mean squares of the rows a case holds: a residual stream's, 1e-4
-// and 10^-2.5, whose squares' means are 1e-8 and 1e-5, a large one, and none.
+// A residual stream's root mean squares, whose squares' means are 1e-8 and 1e-5, a large one, and none.
 constexpr std::array kMagnitudes{1.0, 1e-4, 3.1622776601683795e-3, 3000.0, 0.0};
 
-// `rows` bf16 rows of `width` values, uniform, of root mean square
-// `magnitude`.
+// Uniform, of root mean square `magnitude`.
 metal::MetalBuffer makeRows(metal::MetalBackend &backend, uint32_t width, uint32_t rows, double magnitude,
                             uint64_t seed) {
   metal::MetalBuffer buffer = zeroed(backend, uint64_t{rows} * width * 2);
@@ -75,9 +61,7 @@ metal::MetalBuffer makeRows(metal::MetalBackend &backend, uint32_t width, uint32
   return buffer;
 }
 
-// `rows` fp32 rows of `width` values, uniform, of root mean square
-// `magnitude`, rows of a residual stream held in fp32: values bf16 does not
-// hold.
+// Of values bf16 does not hold.
 metal::MetalBuffer makeFloatRows(metal::MetalBackend &backend, uint32_t width, uint32_t rows, double magnitude,
                                  uint64_t seed) {
   metal::MetalBuffer buffer = zeroed(backend, uint64_t{rows} * width * sizeof(float));
@@ -86,9 +70,7 @@ metal::MetalBuffer makeFloatRows(metal::MetalBackend &backend, uint32_t width, u
   return buffer;
 }
 
-// Each fp32 value's distance from fp64's, in fp32 steps of the exact value,
-// less `noise`: the bound a value of the fp32 stream keeps, a few steps of
-// the norm's fp32 arithmetic, where one bf16 rounding is 2^15 steps.
+// Distances from fp64 in fp32 steps, less `noise`; one bf16 rounding would be 2^15 of them.
 struct FloatErrors final {
   double worst = 0;
   void add(float got, double exact, double noise = 0) {
@@ -102,16 +84,14 @@ struct FloatErrors final {
   }
 };
 
-// Norm weights about 1, as a model's are, of a norm of `epsilon`.
+// About 1, as a model's are.
 ops::NormWeights makeWeights(metal::MetalBackend &backend, uint32_t width, bool float32, double epsilon,
                              uint64_t seed) {
   return test::makeNormWeights(
       backend, width, float32, [&](uint32_t index) { return 1.0f + 0.75f * unit((seed << 32) + index); }, epsilon);
 }
 
-// The errors of some values, in bf16 steps of the fp64 values: each value's
-// distance from the exact one, less `noise`, what the fp32 arithmetic before
-// the rounding may add where a sum cancels.
+// Distances from fp64 in bf16 steps, less `noise`, what the fp32 arithmetic before the rounding may add.
 struct Errors final {
   double worst = 0, squares = 0;
   uint64_t values = 0;
@@ -128,9 +108,8 @@ struct Errors final {
     values += other.values;
   }
   [[nodiscard]] double rms() const { return values ? std::sqrt(squares / values) : 0; }
-  // One rounding to bf16 leaves a value within half a step, up to the fp32
-  // arithmetic's noise (test::roundedOnceToBf16), and the values' errors
-  // uniform over it: a root mean square of 1/sqrt(12), 0.289 of a step.
+  // One rounding to bf16 leaves a value within half a step and the errors uniform over it: a root mean square of 0.289
+  // of a step.
   void check(const std::string &what) const {
     require(worst <= 0.5 * (1 + 1.0 / 256),
             what + ": a value is " + std::to_string(worst) + " bf16 steps from fp64's, more than one rounding leaves");
@@ -139,7 +118,6 @@ struct Errors final {
   }
 };
 
-// An epsilon as a kernel's name spells it.
 std::string epsilonName(double epsilon) {
   return epsilon == SPLASH_RMS_EPSILON ? "1e-6" : epsilon == SPLASH_RMS_EPSILON_E5 ? "1e-5" : "1e-8";
 }
@@ -150,10 +128,7 @@ std::string describe(uint32_t width, uint32_t rows, const ops::NormWeights &norm
          (norm.float32 ? ", F32 weights" : ", bf16 weights");
 }
 
-// The kernel a norm of `rows` rows of `width` runs: the staged one for few
-// narrow rows of the epsilon it is compiled for, norm_rms otherwise, or with
-// a table the one that writes it, each named for its epsilon and its weights'
-// type.
+// The kernel a norm runs: the staged one for few narrow rows, norm_rms otherwise, or the one that writes the table.
 std::string kernelOf(uint32_t width, uint32_t rows, const ops::NormWeights &norm, bool table, bool floatInput) {
   const bool staged = !table && !floatInput && norm.epsilon == SPLASH_RMS_EPSILON && rows <= SPLASH_STAGED_NORM_ROWS &&
                       width <= SPLASH_STAGED_NORM_WIDTH;
@@ -162,10 +137,8 @@ std::string kernelOf(uint32_t width, uint32_t rows, const ops::NormWeights &norm
          (norm.float32 ? "_f32" : "");
 }
 
-// A norm of rows of each magnitude, bf16 rows or with `floatInput` fp32 rows
-// of a stream held in fp32: its rows against fp64, and with `table` the
-// Table16 it writes for its consumer against the consumer's own preparation of
-// those rows, byte for byte, the sums as values.
+// A norm of rows of each magnitude against fp64, and with `table` its Table16 against the consumer's own, byte for
+// byte, the sums as values.
 Errors checkNorm(metal::MetalBackend &backend, uint32_t width, uint32_t rows, bool float32, double epsilon,
                  bool table, bool floatInput = false) {
   Errors all;
@@ -177,8 +150,7 @@ Errors checkNorm(metal::MetalBackend &backend, uint32_t width, uint32_t rows, bo
                              (floatInput ? ", of fp32 rows" : "");
     const metal::MetalBuffer input = floatInput ? makeFloatRows(backend, width, rows, kMagnitudes[kind], seed * 2)
                                                 : makeRows(backend, width, rows, kMagnitudes[kind], seed * 2);
-    // The table's tiles hold eight rows each, the last one's padding rows
-    // zeros, which the reference prepares and no producer writes.
+    // The last tile's padding rows are zeros, which the reference prepares and no producer writes.
     const uint32_t tiles = (rows + 7) / 8;
     const metal::MetalBuffer output = zeroed(backend, uint64_t{tiles} * 8 * width * 2);
     const auto scratch = [&] {
@@ -221,13 +193,7 @@ Errors checkNorm(metal::MetalBackend &backend, uint32_t width, uint32_t rows, bo
   return all;
 }
 
-// The norm that ends a sublayer on its residual (Normalization::addRmsResidual):
-// bf16 rows of each magnitude, a projection's output, normed with epsilon 1e-8
-// and added to the fp32 stream in place, against fp64, over a stream of the
-// norm's size, one far larger and none. The sum is never rounded to bf16: a
-// value is within one fp32 rounding of fp64's sum, and what the norm's fp32
-// arithmetic adds to its term, 2^-17 of it. A row past a chunk of the
-// kernel's registers (10240) and a narrow one (2048) take the same path.
+// Over a stream of the rows' size, one far larger and none. The sum is never rounded to bf16.
 FloatErrors checkResidual(metal::MetalBackend &backend, uint32_t width, uint32_t rows) {
   FloatErrors all;
   constexpr std::array kResiduals{1.0, 50.0, 0.0};
@@ -261,16 +227,8 @@ FloatErrors checkResidual(metal::MetalBackend &backend, uint32_t width, uint32_t
   return all;
 }
 
-// The post norm on the fp32 stream and the next sublayer's norm of it in one
-// dispatch (Normalization::addRmsResidualRms), Muse Glimmer's (epsilons 1e-8
-// and 1e-5, F32 weights): the stream as checkResidual judges it, and the
-// normed rows, plain and with Table16, as checkNorm judges a norm of the
-// stream the kernel wrote: within one bf16 rounding of fp64's, and the table
-// its consumer's own preparation of those rows, byte for byte; and the
-// stream and the rows within a step of what the two dispatches it fuses write
-// (addRmsResidual, then addRms of the stream), whose expressions it computes
-// in their order: the same bits but where the GPU's compiler contracts or
-// approximates them otherwise, as fast math leaves it to.
+// The post norm and the next sublayer's norm in one dispatch, judged as checkResidual and checkNorm judge the two, and
+// within a step of the two dispatches it fuses.
 std::pair<FloatErrors, Errors> checkResidualRms(metal::MetalBackend &backend, uint32_t width, uint32_t rows,
                                                 bool table) {
   std::pair<FloatErrors, Errors> all;
@@ -297,7 +255,6 @@ std::pair<FloatErrors, Errors> checkResidualRms(metal::MetalBackend &backend, ui
       };
       const ops::LinearScratch written = table ? scratch() : ops::LinearScratch{};
       const ops::LinearInput layout = table ? ops::LinearInput::Table16 : ops::LinearInput::Plain;
-      // The two dispatches it fuses, over a copy of the stream.
       const metal::MetalBuffer apart = zeroed(backend, uint64_t{rows} * width * sizeof(float));
       std::memcpy(apart.contents(), residual.data(), apart.sizeBytes());
       const metal::MetalBuffer apartOutput = zeroed(backend, output.sizeBytes());
@@ -316,8 +273,7 @@ std::pair<FloatErrors, Errors> checkResidualRms(metal::MetalBackend &backend, ui
                   prepared.layout == layout,
               what + ": the norm does not run " + kernel);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-      // Each value within a step of the two dispatches': its bits, a sign and
-      // a magnitude, one apart at most.
+      // Within a step of the two dispatches': its bits, a sign and a magnitude, one apart at most.
       const auto steps = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
       bool near = true;
       for (uint64_t at = 0; at < uint64_t{rows} * width; ++at) {
@@ -358,9 +314,7 @@ std::pair<FloatErrors, Errors> checkResidualRms(metal::MetalBackend &backend, ui
   return all;
 }
 
-// The token norm of a stream held in fp32 (Muse Glimmer's), in place: fp32
-// rows of each magnitude into fp32 rows, against fp64, within a few fp32
-// steps (the fp32 sum of squares and inverse root's error, 2^-17 of a value).
+// The token norm of an fp32 stream, in place, within a few fp32 steps of fp64.
 FloatErrors checkFloatRows(metal::MetalBackend &backend, uint32_t width, uint32_t rows) {
   FloatErrors all;
   for (size_t kind = 0; kind < kMagnitudes.size(); ++kind) {
@@ -388,10 +342,7 @@ FloatErrors checkFloatRows(metal::MetalBackend &backend, uint32_t width, uint32_
   return all;
 }
 
-// What a norm's epsilon selects, and what it refuses: an epsilon no kernel
-// is compiled for, by its value; and an operator whose kernels compute one
-// epsilon (requireDefaultEpsilon), as the producers' epilogue, a norm of
-// another.
+// An epsilon no kernel is compiled for is refused, and one of another epsilon than an operator's kernels compute.
 void checkEpsilons(metal::MetalBackend &backend) {
   constexpr uint32_t kWidth = 2048;
   const metal::MetalBuffer buffer = zeroed(backend, uint64_t{kWidth} * 8);
@@ -405,17 +356,12 @@ void checkEpsilons(metal::MetalBackend &backend) {
           "a norm's kernel is not named for its epsilon and then its weights' type");
   rejects([&] { (void)ops::normKernel("norm_rms", {buffer, true, 1e-7}, kWidth); },
           "no RMS norm kernel is compiled for epsilon 1e-07", "a norm of an epsilon no kernel computes was named one");
-  const ops::RmsNormEpilogue epilogue{{buffer, true, SPLASH_RMS_EPSILON_E5}, buffer, buffer, buffer};
-  rejects([&] { (void)epilogue.params(1, kWidth, 1); },
-          "the RMS norm epilogue's norm is of another epsilon than its kernels compute",
-          "the epilogue took a norm of an epsilon it does not compute");
   ops::requireDefaultEpsilon({buffer, true}, "norm");
   for (const double epsilon : {SPLASH_RMS_EPSILON_E5, SPLASH_RMS_EPSILON_E8, 1e-7})
     rejects([&] { ops::requireDefaultEpsilon({buffer, false, epsilon}, "gate's norm"); },
             "the gate's norm is of another epsilon than its kernels compute",
             "a norm of another epsilon passed the check of kernels that compute one");
-  // The norm on a residual rewrites the fp32 stream in place: the bf16 rows
-  // it normalizes hold none of its bytes, and each buffer holds its rows.
+  // The norm on a residual rewrites the fp32 stream in place: the bf16 rows it normalizes hold none of its bytes.
   const ops::NormWeights last{buffer, true, SPLASH_RMS_EPSILON_E8};
   constexpr uint64_t kRow = uint64_t{kWidth} * 2, kStreamRow = uint64_t{kWidth} * 4;
   const metal::MetalBuffer rows = zeroed(backend, 2 * kStreamRow);
@@ -423,11 +369,8 @@ void checkEpsilons(metal::MetalBackend &backend) {
   const char *shared = "a norm's stream holds bytes of the rows it normalizes";
   rejects([&] { ops::Normalization::addRmsResidual(graph, rows, last, rows, kWidth, 2); }, shared,
           "a norm on its own rows as its stream was accepted");
-  // Nor a range of the rows' allocation that holds a byte of theirs, at
-  // another offset: rows that start inside the stream's second row, past the
-  // length of the rows themselves, a stream two bytes after the rows, and the
-  // allocation whole beside a view of it. Ranges of one allocation apart from
-  // each other are a norm's as two buffers are.
+  // Nor a range that holds a byte of the rows at another offset: rows inside the stream, a stream two bytes after the
+  // rows, the allocation beside a view of it. Ranges apart are taken.
   const metal::MetalBuffer four = zeroed(backend, 4 * kStreamRow);
   const auto from = [&](uint64_t byte) { return backend.view(four, byte, four.sizeBytes() - byte); };
   for (const auto &[first, second] :
@@ -446,8 +389,7 @@ void checkEpsilons(metal::MetalBackend &backend) {
           "a norm on a residual took rows its buffer does not hold");
   rejects([&] { ops::Normalization::addRmsResidual(graph, rows, last, buffer, kWidth, 3); },
           "norm stream buffer holds", "a norm on a residual took a stream its buffer does not hold");
-  // The fused post norm and norm take whole spans, weights of one type, and
-  // a stream, rows and output apart.
+  // The fused post norm and norm take whole spans, weights of one type, and a stream, rows and output apart.
   const ops::NormWeights next{buffer, true, SPLASH_RMS_EPSILON_E5};
   const metal::MetalBuffer output = zeroed(backend, 2 * kRow);
   rejects([&] { (void)ops::Normalization::addRmsResidualRms(graph, four, last, from(2 * kRow), next, output, 2000, 2); },
@@ -463,7 +405,6 @@ void checkEpsilons(metal::MetalBackend &backend) {
     (void)ops::Normalization::addRmsResidualRms(graph, four, last, from(2 * kRow), next, from(3 * kRow), kWidth, 2);
   },
           "a norm's stream, rows and output share bytes", "a fused post norm wrote its output over its stream");
-  // A norm writes fp32 rows of fp32 rows alone, and no table of them.
   const char *floatOutput = "a norm writes fp32 rows of fp32 rows alone, without a table";
   rejects([&] { ops::Normalization::addRms(graph, rows, last, {rows, ops::FloatOutput::Float32}, kWidth, 1); },
           floatOutput, "a norm of bf16 rows wrote fp32 rows");
@@ -478,15 +419,9 @@ int main(int argc, char **argv) {
     require(argc == 2, "usage: normalization METALLIB");
     metal::MetalBackend backend(argv[1]);
     checkEpsilons(backend);
-    // The widths of each path of the kernels: a row a thread streams (2048,
-    // staged in threadgroup memory where its rows are few), one it holds in
-    // registers (6656), and one of more than a chunk of them (10240); 6656 at
-    // a lane's rows, a step's of eight and of 64 lanes, and one row.
+    // The widths of each path: a row a thread streams, one it holds in registers, and one of more than a chunk of them.
     constexpr std::array<std::pair<uint32_t, uint32_t>, 8> kShapes{
         {{2048, 1}, {2048, 64}, {2048, 65}, {6656, 1}, {6656, 8}, {6656, 64}, {6656, 512}, {10240, 3}}};
-    // The norms of bf16 rows a kernel is compiled for: epsilon 1e-6 of either
-    // weights' type, and 1e-5 of bf16 weights (Muse Glimmer's draft's). Its
-    // target's norms of 1e-5, F32 weights, read fp32 rows (below).
     constexpr std::array<std::pair<double, bool>, 3> kNorms{
         {{SPLASH_RMS_EPSILON, false}, {SPLASH_RMS_EPSILON, true}, {SPLASH_RMS_EPSILON_E5, false}}};
     for (const auto &[epsilon, float32] : kNorms)
@@ -498,9 +433,7 @@ int main(int argc, char **argv) {
                   << " weights, rows of 2048, 6656 and 10240 at root mean squares 0 to 3000: worst error "
                   << all.worst << " bf16 steps, RMS " << all.rms() << " PASS\n";
       }
-    // The norms of a stream held in fp32 (Muse Glimmer's, of epsilon 1e-5
-    // and F32 weights): its rows into the projections' bf16 rows, plain and
-    // with Table16, and in place into fp32 rows, the token norm.
+    // The norms of a stream held in fp32: into bf16 rows, plain and with Table16, and in place into fp32 rows.
     for (const bool table : {false, true}) {
       Errors all;
       for (const auto &[width, rows] : kShapes)

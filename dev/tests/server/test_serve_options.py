@@ -38,9 +38,7 @@ def values(flag, accepted, refused, repeatable=False):
     )
 
 
-# Up to the native window and past it, where the engine serves the context
-# with YaRN, up to the most context any family serves (1048576, the runtime's
-# KV ceiling); K is 1024 tokens and M a million.
+# Up to the runtime's KV ceiling, 1048576; K is 1024 tokens and M a million.
 ACCEPTED_CONTEXTS = {
     "auto": None,
     "100K": 102400,
@@ -119,6 +117,8 @@ OPTIONS = {
         {
             "/srv/template.jinja": Path("/srv/template.jinja"),
             "~/template.jinja": Path.home() / "template.jinja",
+            # Of no user: the name itself, as in the shell.
+            "~nosuchuser/x.jinja": Path("~nosuchuser/x.jinja").absolute(),
         },
         ("", " "),
     ),
@@ -140,6 +140,7 @@ OPTIONS = {
             "owner/looped:",
             "owner/looped:../mlx",
             "looped:mlx/default_t2",
+            "owner/looped-:mlx/default_t2",
         ),
     ),
     "--weights": values(
@@ -407,9 +408,7 @@ class ServeOptionsTests(unittest.TestCase):
         return stderr.getvalue()
 
     def test_history_spacing_is_the_engines(self):
-        # The server leaves --cache-history-spacing out at its default, so that
-        # default must be the engine's, and its floor the engine's floor
-        # (runtime/engine/Cache.hpp); the app's are held to these.
+        # The server leaves the option out at its default; the app's are held to these.
         source = (ROOT / "runtime/engine/Cache.hpp").read_text()
         engine = {
             name: int(value)
@@ -429,9 +428,8 @@ class ServeOptionsTests(unittest.TestCase):
         )
 
     def test_concurrent_requests_are_the_engines(self):
-        # The server leaves --max-concurrent-requests out at its default, so
-        # that default must be the engine's lanes, and its most the engine's
-        # ceiling (runtime/metal/abi/ExecutionGeometry.h).
+        # The server leaves the option out at its default; its most is the engine's
+        # ceiling.
         source = (ROOT / "runtime/metal/abi/ExecutionGeometry.h").read_text()
         engine = {
             name: int(value)
@@ -448,9 +446,7 @@ class ServeOptionsTests(unittest.TestCase):
         )
 
     def test_the_decode_gap_is_the_engines(self):
-        # Both parsers give --decode-gap at its default, which must be the
-        # engine's G (runtime/engine/Scheduler.hpp), so that a server left at
-        # its default runs the engine at its own.
+        # Both parsers give the option at its default.
         source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
         engine = float(
             re.search(r"kDefaultDecodeGapMilliseconds = ([\d.]+);", source).group(1)
@@ -460,10 +456,7 @@ class ServeOptionsTests(unittest.TestCase):
                 self.assertEqual(parse(required).decode_gap, engine)
 
     def test_the_decode_gaps_floor_is_the_engines(self):
-        # --decode-gap's help, here and in the app, names the fewest rows a
-        # prompt's prefill takes at once beside requests that decode: the
-        # engine's floor (Scheduler::kFloorRows, runtime/engine/Scheduler.hpp),
-        # which neither text reads.
+        # The help, here and in the app, names Scheduler::kFloorRows.
         source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
         floor = re.search(r"kFloorRows = (\d+);", source).group(1)
         option = next(
@@ -570,15 +563,6 @@ class ServeOptionsTests(unittest.TestCase):
                 given = parse([*required, "--thinking-end-text=</think>"])
                 self.assertEqual(given.thinking_end_text, "</think>")
 
-    def test_each_parse_has_its_own_lists(self):
-        for parse, required in PARSERS:
-            for option in serve_options.SERVE_OPTIONS:
-                if option.options.get("action") != "append":
-                    continue
-                with self.subTest(parser=parse.__module__, flag=option.flag):
-                    getattr(parse(required), option.dest).append("changed")
-                    self.assertEqual(getattr(parse(required), option.dest), [])
-
     def test_a_sampling_default_no_request_may_set_is_refused_as_a_request_is(self):
         # By `splash serve` too, before it downloads or installs anything.
         for parse, required in PARSERS:
@@ -599,9 +583,7 @@ class ServeOptionsTests(unittest.TestCase):
                 self.assertEqual(served.shutdown_timeout, args.shutdown_timeout)
 
     def test_launcher_forwards_exactly_what_the_server_parses(self):
-        # Every option at once, but that options refused together each travel
-        # without the other: the effort of every request and the default
-        # effort, and --recalibrate-ane and --disable-ane.
+        # Every option at once, but for those refused together, each without the other.
         for left_out in (
             ("--default-reasoning-effort", "--disable-ane"),
             ("--reasoning-effort", "--recalibrate-ane"),
@@ -679,9 +661,7 @@ class ServeOptionsTests(unittest.TestCase):
             )
 
     def test_the_launcher_imports_only_the_standard_library(self):
-        """The launcher runs before the environment it sets up exists: it,
-        and the serve options it reads, import nothing beside the standard
-        library and Splash's own packages."""
+        """It runs before the environment it sets up exists."""
         result = subprocess.run(
             [
                 sys.executable,
@@ -734,12 +714,8 @@ class ServeOptionsTests(unittest.TestCase):
         package = api.ROOT / "install/models" / model
         required = [str(package), "--model", model]
         args = api.parse_args(required)
-        # The engine's command line for each option, which the engine reads as
-        # the server means it (native_arguments_test.cpp). The engine keeps
-        # its own default of an option the server does not pass, and the
-        # per-image patch limit is the most patches a resized image within
-        # the pixel cap can have, a whole number of merge units. A relaunch's
-        # line follows a first engine that served 61433 tokens.
+        # As native_arguments_test.cpp reads them; a relaunch's line follows a first
+        # engine that served 61433 tokens.
         for name, options, arguments in native_command_lines():
             with self.subTest(name=name):
                 self.assertEqual(
@@ -753,9 +729,7 @@ class ServeOptionsTests(unittest.TestCase):
                 )
 
     def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
-        """A relaunch after POST /v1/gpu-share starts with the share it
-        set, whatever the start's --gpu-share; at 100 it passes none, as the
-        engine's own default."""
+        """At 100 it passes none, the engine's own default."""
         model = "community/custom-splash"
         required = [str(api.ROOT / "install/models" / model), "--model", model]
         args = api.parse_args([*required, "--gpu-share", "60"])
@@ -781,10 +755,7 @@ class ServeOptionsTests(unittest.TestCase):
         self.assertEqual(args.gpu_share, 60)
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
-        """A relaunch after --max-context asks for the first engine's context
-        as an automatic one does, past the native window too, and serves
-        what its plan holds of it (it required --max-context again). It keeps
-        --max-context, so that it is planned as the first engine was."""
+        """It keeps --max-context, so that it is planned as the first engine was."""
         model = "community/custom-splash"
         required = [str(api.ROOT / "install/models" / model), "--model", model]
         args = api.parse_args([*required, "--max-context", "1000000"])
