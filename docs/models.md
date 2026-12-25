@@ -4,8 +4,9 @@
 
 ### The check before a download
 
-A target is identified by its own configuration: an MLX `config.json`, or the
-one `gguf.model_config` derives from the selected GGUF's header, read with a
+A target is identified by its own configuration: an MLX `config.json`, a native
+Mistral `params.json`, or the one `gguf.model_config` derives from the selected
+GGUF's header, read with a
 few HTTP range requests. Before any weight file is downloaded, the installer
 runs the engine's own check on it, `model-check` (`build/splash model-check`
 in a checkout, `engine/splash model-check` in a packaged installation), which
@@ -42,11 +43,10 @@ NAME`). So is an MLX vision tower quantized otherwise than in MLX's affine
 formats (`VisionPreparation.cpp`), whose names keep its modules' scales; its
 values are checked once its files have downloaded ([Vision](#vision)) and at
 every load.
-
 ### Families
 
-`families.FAMILIES` names the draft trained for each family (incoai's, but
-Muse Glimmer's, its publisher's own,
+`families.FAMILIES` names each external draft trained for a family (incoai's,
+but Muse Glimmer's, its publisher's own,
 `meta-models/Muse-Glimmer-1.5-30B-assistant`;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
@@ -174,6 +174,109 @@ can also serve text only with these overrides. The app downloads and
 updates a model with Text only on as its `--language-only` installation, and
 lists the model installed so alone as it lists one installed without it;
 deleting it in the app removes every installation of the model.
+
+## NemoChonk Nano Preview
+
+Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
+point `--model-dir` at a local copy, or serve a `nemochonk` GGUF release such
+as [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+(`:UD-Q8_K_XL` BF16 trunk + MXFP4 experts, or `:UD-Q4_K_XL` Q8_0 trunk + MXFP4
+experts). Native Mistral checkpoints need `params.json`, `tekken.json` and all
+four `consolidated-*.safetensors` shards. GGUF installs automatically derive
+Tekken v15 tokenization from the GGUF header and pair companion `mtp-*.gguf`
+predictors (optional; direct target decode runs when absent) and `mmproj-*.gguf`
+Pixtral vision projectors (`BF16` preferred over `F16`).
+
+```sh
+./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --model-dir "$MODEL_DIR" --offline --max-context 1048576
+
+./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
+```
+
+For a local Nano MLX checkpoint such as oQ2e, point `--model-dir` at the directory
+containing `config.json`, `tokenizer.json`, `tokenizer_config.json` and the
+original MLX shards. To serve a local copy of the oQ2e MTP release, run
+
+```sh
+./splash serve --model local/NemoChonk-Nano-95B-A7B-oQ2e \
+  --model-dir "$NANO_MLX" --offline --language-only --weights auto \
+  --max-concurrent-requests 1 --max-context 8192
+```
+
+This text-only layout uses `mistral_large5` with 40 blocks. Its 28 routed
+banks use group-64 affine 2-bit weights and its embedded predictor uses
+group-32 MXFP4. Splash checks the configuration and shard headers regardless
+of the directory name. The expert codes stay packed. Dense projections
+can be BF16 or group-64 affine 8-bit. The latter are read as BF16 views
+when preparing weights, so `--weights auto` can then pack them as Q8_0. No separate converted checkpoint is written.
+The server uses the tokenizer's byte-level BPE IDs to reconstruct Tekken
+v15. MLX experts stay resident with `--expert-memory auto` or `off`.
+A fixed streaming budget is only available for native and GGUF checkpoints.
+
+By default NemoChonk uses its built-in MTP predictor (`mtp_layers.0` or
+companion `mtp-*.gguf`). To draft with an external DFlash2 checkpoint instead
+(either `block_readout` 40-block `24Q/8KV` 16-row 4-tap drafts such as
+[TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+or `[5, 21, 39, 57, 72]` 8-row 2-tap drafts), pass `--draft-model`:
+
+```sh
+./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --draft-model TensorFold/NemoChonk-Nano-95B-A7B-DFlash2
+```
+
+The Metal engine keeps the weights and KV in unified memory. At full
+context the original checkpoint reserves about 67 GiB, plus the memory macOS and
+other applications need. A smaller `--max-context` reduces the KV store.
+`--language-only` skips the vision encoder. Up to 64 requests, the engine's
+batch width, can decode concurrently via `--max-concurrent-requests` (default
+4); each lane keeps its own recurrent state while sharing batched weight passes
+and the in-memory KV page pool. Additional requests queue. Hybrid in-memory
+prefix caching snapshots the recurrent GDP states, target/predictor KV pages
+and last readout at shared system-prompt and turn boundaries so follow-up turns
+and shared prompts skip re-prefilling matched prefixes. There is no SSD KV
+spill or LoRA adapter for this target.
+
+The target alternates gated delta products and sparse multi-query attention.
+After the first 2,048 positions each query selects up to 2,048 keys from
+its entire causal history. Target KV and index caches store block-scaled
+FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
+stays BF16. The original and GGUF checkpoints use MXFP4 routed experts. By default
+(`--weights original`), the linear trunk stays in unquantized BF16; pass
+`--weights auto` to load the dense/GDP/attention/FFN trunk projections and
+target LM head as symmetric block-32 Q8_0 (~3.7 GiB lower memory and faster
+decode) while keeping embeddings, expert routers, indexer head weights, norms
+and vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
+`28G`) streams the 29 layers of routed MXFP4 experts from the consolidated
+safetensors or GGUF shards through an ARC GPU cache (overlapped with each
+layer's mixer and shared FFN via shortcut routing, with next-layer read-ahead
+during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at
+`--expert-memory 28G --weights auto`). On Macs whose budget holds the full
+checkpoint, `auto` keeps all experts resident. For unconstrained text
+generation (both greedy and sampled) the built-in predictor proposes up to
+three tokens through a 2-bit proxy of the LM head (with prompt-lookup copy
+drafting up to seven tokens via `LookupIndex` on strong matches). Each cycle
+verifies the rows with the most expected tokens per millisecond, by the measured
+cost of a cycle at its lanes and rows (row counts not yet sampled priced by
+`CostLine`'s line), at every lane count: a lane's first draft row counts its own
+acceptance rate, deeper rows the rate all lanes see at that depth. While a
+prompt waits to prefill, a cycle stays within `--decode-gap`. Target
+verification retains the recurrent state of the accepted prefix (with lossless
+rejection sampling when `temperature > 0`). Grammar constraints, penalties and
+image prompts use target-only decoding.
+
+The server uses Tekken v15 for chat and tool history. Direct answers and
+greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
+or `max` for reasoning. With reasoning enabled, a user turn opens a
+reasoning block. After a tool result, Nano can instead call another tool
+directly or answer without opening a new block. This applies to both
+Safetensors and GGUF. The server still renders earlier reasoning supplied
+by the client. Setting `reasoning_effort` to `none` keeps reasoning off.
+
+Images use a 14-pixel patch grid with 2×2 merging,
+a 1,540-pixel long-side limit and one separator per merged row. Resizing uses
+Pillow's box filter and 8-bit RGB on the wire, so pixels can differ from the
+reference's floating-point area interpolation.
 
 ## MLX targets
 

@@ -401,7 +401,8 @@ int main() {
     readsAsTheHostAllows(directory.path() / "spans.bin");
     expertPagesBackOff(directory.path() / "experts.bin");
     aFailingSourceIsNamed(path);
-    std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
+    std::cout << "weight source: reads, reads past INT_MAX bytes at once, reads as blocks, reads through the file "
+                 "cache as the host allows and "
                  "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

@@ -816,8 +816,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, else the value that leaves the "
-            "logits unchanged)",
+            "temperature, top_p, top_k and min_p, else the value that leaves "
+            "the logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),
@@ -1174,6 +1174,28 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+
+
+# The resident target loads the published weights and keeps all KV in memory.
+# None means the option has no effect on this layout.
+RESIDENT_OPTIONS: dict[str, int | str | None] = {
+    "--max-cache-disk": 0,
+    "--kv-format": "bf16",
+    "--verify-rows": "all",
+    "--loop-adapter": None,
+    "--chat-template-file": None,
+    "--persistent-cache": None,
+    "--cache-dir": None,
+    "--max-cache-disk-writes": None,
+    "--cache-history-spacing": None,
+    "--sparse-kv-memory": None,
+    "--ple-memory": None,
+    "--ple-file-cache": None,
+    "--state-format": None,
+    "--cached-states": None,
+    "--disable-ane": True,
+    "--recalibrate-ane": None,
+}
 
 
 def serve_argv(args):

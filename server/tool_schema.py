@@ -967,7 +967,7 @@ def _json_arguments(schema):
 
 def _free_arguments(syntax):
     """The arguments of a tool that is not strict: any names with raw text, or any object."""
-    if syntax.arguments == "json":
+    if syntax.arguments != "tags":
         return _json_arguments({"type": "object"})
     key_open, key_close = _key_tags(syntax)
     rules = [
@@ -1408,7 +1408,7 @@ def tool_grammar(
     """The output grammar of constrained tool calls, or of tools beside a response
     schema, whose JSON answer an auto choice admits instead of the calls."""
     syntax = chat_format.call_syntax
-    if syntax.arguments == "json":
+    if syntax.arguments != "tags":
         strict_arguments = {
             name: _json_arguments(
                 _object_root(_strict_tool_schema(policy.schemas[name]))
@@ -1446,10 +1446,14 @@ def tool_grammar(
             side_grammars.append(
                 {"name": arguments, "lark_grammar": strict_arguments[name]}
             )
+        tag = syntax.call_tag
         opening = _function_opening(chat_format, name)
+        if syntax.arguments == "object":
+            tag = f"<[{chat_format.call_open_id}]>"
+            opening = f"{json.dumps(name)} <[{syntax.name_close_id}]>"
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
-        rule = f"call_{index}: {syntax.call_tag} {opening} @{arguments}{closing}"
+        rule = f"call_{index}: {tag} {opening} @{arguments}{closing}"
         # A turn of messages sets each call's close itself.
         calls.append(rule if chat_format.stop_closes else f"{rule} {syntax.call_close}")
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"

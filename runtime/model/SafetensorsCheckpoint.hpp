@@ -34,6 +34,9 @@ public:
                                  const OqhManifest *manifest = nullptr);
   ~SafetensorsCheckpoint();
   [[nodiscard]] bool holdsValues() const noexcept;
+  // Tensor addresses stay stable through insertion. Views can reference
+  // the original tensors, and never shadow a file or another view.
+  void addView(std::string name, SourceTensor view);
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
   // Module names omit the tensor suffix, e.g. ".tq_words".

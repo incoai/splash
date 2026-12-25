@@ -19,7 +19,7 @@ from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, named_effort
+from .chat_format import REASONING_EFFORTS, TEKKEN, ChatFormat, named_effort
 from .chat_messages import media_urls, normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -181,6 +181,9 @@ class RenderedPrompt:
     answering: bool
     # None without a generation prompt.
     turn: OpenTurn | None
+    # Tekken may leave the opening to the model after a tool result. Use
+    # the same per-turn format for grammar, budget, and response parsing.
+    output_format: ChatFormat | None = None
 
 
 @dataclass(frozen=True)
@@ -239,7 +242,9 @@ class Frontend:
             served.max_concurrent_requests,
             quote_literals=chat_format.quote_literals,
             turn=(
-                chat_format.turn_openings[1],
+                chat_format.turn_openings[1]
+                if len(chat_format.turn_openings) > 1
+                else "",
                 chat_format.stop_tokens,
                 chat_format.implied_closes,
                 chat_format.call_syntax.call_tag,
@@ -470,8 +475,14 @@ class Frontend:
     def _image_token_count(self, prompt_tokens, prepared, widened=()):
         """The prompt's length once every placeholder is expanded; `widened` holds each video's tokens."""
         around = sum(map(len, self._image_tags()))
+        markers = (
+            sum(image.grid_height // 2 for image in prepared)
+            if self.chat_format == TEKKEN
+            else 0
+        )
         return (
             len(prompt_tokens)
+            + markers
             + sum(image.tokens - 1 + around for image in prepared)
             + sum(len(tokens) - 1 for tokens in widened)
         )
@@ -518,9 +529,17 @@ class Frontend:
             expanded.extend(prompt_tokens[cursor:position])
             if video is None:
                 expanded.extend(opening)
-                spans.append(self._span(len(expanded), prepared[image]))
+                prepared_image = prepared[image]
+                spans.append(self._span(len(expanded), prepared_image))
                 sources.append((image,))
-                expanded.extend([pad_id] * prepared[image].tokens)
+                if self.chat_format == TEKKEN:
+                    row = [pad_id] * (prepared_image.grid_width // 2) + [
+                        self.tokenizer.convert_tokens_to_ids("[IMG_BREAK]")
+                    ]
+                    expanded.extend(row * (prepared_image.grid_height // 2))
+                    expanded[-1] = self.tokenizer.convert_tokens_to_ids("[IMG_END]")
+                else:
+                    expanded.extend([pad_id] * prepared_image.tokens)
                 expanded.extend(closing)
             else:
                 tokens, starts = widened[video]
@@ -928,6 +947,25 @@ class Frontend:
         decode_videos=True,
     ):
         """Render and tokenize the prompt and prepare its images and videos."""
+        if self.chat_format == TEKKEN:
+            images = self._prepare_images(
+                prompt.messages, deadline, check_context=check_context
+            )
+            self._prepare_videos(
+                prompt.messages,
+                deadline,
+                without_slot,
+                images,
+                check_context=check_context,
+                decode=decode_videos,
+            )
+            return self.chat_templates.render(
+                prompt,
+                deadline,
+                self.turn_openings,
+                add_generation_prompt,
+                images,
+            )
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
         # The template need not accept later declarations as system messages.
@@ -1147,6 +1185,7 @@ class Frontend:
         )
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
+        chat_format = rendered.output_format or self.chat_format
         constraint = None
         remaining_request_time(deadline)
         if constrained:
@@ -1157,7 +1196,7 @@ class Frontend:
                             tool_policy,
                             thinking,
                             response_schema,
-                            chat_format=self.chat_format,
+                            chat_format=chat_format,
                             reasoning=reasoning,
                         ),
                         timeout=remaining_request_time(deadline),
@@ -1168,13 +1207,13 @@ class Frontend:
                         json_grammar(
                             response_schema,
                             thinking,
-                            chat_format=self.chat_format,
+                            chat_format=chat_format,
                             reasoning=reasoning,
                         ),
                         timeout=remaining_request_time(deadline),
                     )
             # The grammar covers whole messages, but the prompt wrote the start of the first.
-            begun = "" if thinking else self.chat_format.prompt_opens
+            begun = "" if thinking else chat_format.prompt_opens
             if constraint is not None and begun:
                 constraint.commit(self._tokenize(begun))
         remaining_request_time(deadline)
@@ -1229,11 +1268,11 @@ class Frontend:
                 prompt.enable_thinking,
                 prompt.template_effort,
             ),
-            chat_format=self.chat_format,
+            chat_format=chat_format,
             # Dropped where the prompt has no reasoning to cap.
             thinking_token_budget=(
                 options.thinking_token_budget
-                if thinking or self.chat_format.budget_start_ids
+                if thinking or chat_format.budget_start_ids
                 else None
             ),
             tool_policy=tool_policy,
@@ -1273,13 +1312,19 @@ class Frontend:
         """For each strict tool, the tokens that begin its call, and the error if the parser refuses its parameters."""
         chat_format = self.chat_format
         reasoning = [chat_format.think_end_id] if thinking else []
+        syntax = chat_format.call_syntax
+
+        def opening(name):
+            if syntax.name_close_id is not None:
+                ids = self._tokenize(name)
+                return [chat_format.call_open_id, *ids, syntax.name_close_id]
+            return self._tokenize(
+                syntax.call_tag + syntax.function_opening(name),
+            )
+
         return [
             (
-                reasoning
-                + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
-                ),
+                reasoning + opening(name),
                 f"tool {name} has too many parameters to constrain",
             )
             for name in policy.schemas

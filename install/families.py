@@ -15,8 +15,14 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, TEKKEN, ChatFormat
+from server.images import (
+    INKLING_IMAGES,
+    MUSE_IMAGES,
+    PIXTRAL_IMAGES,
+    QWEN_IMAGES,
+    ImageFormat,
+)
 from server.videos import MUSE_VIDEO, VideoFormat
 
 from . import gguf, models
@@ -30,6 +36,7 @@ class SamplingDefaults:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float = 0.0
 
 
 # What Qwen publishes with every model of its families here but Qwen3.5-122B-A10B, with
@@ -47,6 +54,11 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
+# What Mistral publishes on NemoChonk-Nano-95B-A7B-Preview's model card:
+# temperature 1.0, top_p 1.0 and min_p 0.005, with no top_k limit.
+NEMOCHONK_SAMPLING = SamplingDefaults(
+    temperature=1.0, top_p=1.0, top_k=0, min_p=0.005
+)
 
 
 @dataclass(frozen=True)
@@ -97,7 +109,8 @@ class ModelFamily:
     # As the engine names it.
     name: str
     # Installations follow its default branch, as they follow the target's.
-    draft_repo: str
+    # None for a target that carries its own predictor.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -173,6 +186,16 @@ FAMILIES = (
         text_fallback=True,
     ),
     ModelFamily(
+        "NemoChonk-Nano-95B-A7B",
+        None,
+        TEKKEN,
+        NEMOCHONK_SAMPLING,
+        image_format=PIXTRAL_IMAGES,
+        projectors=("BF16", "F16"),
+        projector_type=gguf.PIXTRAL_PROJECTOR,
+        text_fallback=True,
+    ),
+    ModelFamily(
         "Muse-Glimmer-1.5-30B",
         "meta-models/Muse-Glimmer-1.5-30B-assistant",
         MUSE_GLIMMER,
@@ -212,8 +235,11 @@ def option_report(engine_facts):
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
         }
+        unusable = {flag for flag, fact in needs.items() if not facts[fact]}
+        if family.chat_format == TEKKEN:
+            unusable.update(serve_options.RESIDENT_OPTIONS)
         report[family.name] = {
-            "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),
             "tower_sources": TOWER_SOURCES,
             "context_tokens": engine["context_tokens"],
@@ -224,6 +250,7 @@ def option_report(engine_facts):
                 "temperature": family.sampling.temperature,
                 "top_p": family.sampling.top_p,
                 "top_k": family.sampling.top_k,
+                "min_p": family.sampling.min_p,
             },
         }
     return report

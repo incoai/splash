@@ -15,6 +15,24 @@ ROOT = Path(__file__).resolve().parents[3]
 # The options of `splash serve` the models of each family cannot use, as the
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
+    "NemoChonk-Nano-95B-A7B": {
+        "--max-cache-disk",
+        "--kv-format",
+        "--verify-rows",
+        "--chat-template-file",
+        "--persistent-cache",
+        "--cache-dir",
+        "--max-cache-disk-writes",
+        "--cache-history-spacing",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--cached-states",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--loop-adapter",
+    },
     "Qwen3.8-27B": {
         "--expert-memory",
         "--expert-file-cache",
@@ -84,6 +102,7 @@ UNUSABLE = {
 # The native window, and the most past it, with YaRN. Inkling 2's own window is served
 # up to what it was validated at.
 CONTEXT = {
+    "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
@@ -132,6 +151,7 @@ class OptionReportTests(unittest.TestCase):
         formats = {name: ["int8", "bf16"] for name in UNUSABLE}
         formats["Qwen4-35B-A3B"].append("nvfp4")
         formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
+        formats["NemoChonk-Nano-95B-A7B"] = ["bf16"]
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             formats,
@@ -140,15 +160,19 @@ class OptionReportTests(unittest.TestCase):
         # app's sampling fields show.
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
-            {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
         )
         self.assertEqual(
             report["Qwen3.6-35B-A3B"]["sampling"],
-            {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
         )
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
-            {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+            {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+        )
+        self.assertEqual(
+            report["NemoChonk-Nano-95B-A7B"]["sampling"],
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(

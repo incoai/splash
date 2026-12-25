@@ -6,6 +6,7 @@ from concurrent.futures import Future, wait
 from llguidance import LLMatcher, LLTokenizer
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
 
+from .chat_format import TEKKEN
 from .errors import APIError, ConstraintError
 from .lru import LRUCache
 from .protocol import NO_PARENT
@@ -233,6 +234,12 @@ class ConstraintFactory:
 
     @staticmethod
     def table(tokenizer, chat_format, vocabulary):
+        if chat_format == TEKKEN:
+            if len(tokenizer) != vocabulary:
+                raise TokenizerContractError(
+                    "Tekken vocabulary differs from the target"
+                )
+            return tokenizer.grammar
         return guidance_tokenizer(
             tokenizer,
             n_vocab=vocabulary,

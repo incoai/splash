@@ -2,7 +2,7 @@
 calls. Imports only the standard library, as the installer and the launcher read it."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 # The tags of Qwen's and Flint's templates, each one token of their tokenizers.
@@ -47,7 +47,9 @@ class ToolCallSyntax:
     tags_are_tokens: bool
     call_tag: str = TOOL_CALL_OPEN
     call_close: str = TOOL_CALL_CLOSE
+    # "object" writes just the argument object, without an envelope or closing tag.
     arguments: str = "tags"
+    name_close_id: int | None = None
     # The keys of a "json" call's object: its function's name's and its arguments'.
     json_name_key: str | None = None
     json_arguments_key: str | None = None
@@ -426,6 +428,37 @@ INKLING2 = ChatFormat(
     # The template writes an image as <|content_image|> and this placeholder.
     image_pad="<|unused_200054|>",
 )
+TEKKEN = ChatFormat(
+    stop_tokens=("</s>",),
+    think_open="[THINK]",
+    think_close="[/THINK]",
+    think_end_id=35,
+    think_start_ids=(),
+    call_open_id=9,
+    call_syntax=ToolCallSyntax(
+        name_open="",
+        name_close="[ARGS]",
+        name_close_id=32,
+        key_open="",
+        key_close="",
+        value_open="",
+        value_close="",
+        arguments_close="",
+        tags_are_tokens=True,
+        arguments="object",
+        call_tag="[TOOL_CALLS]",
+        call_close="",
+    ),
+    reasoning_switch=True,
+    calls_in_reasoning=False,
+    message_boundary="[/INST]",
+    turn_openings=("[INST]",),
+    image_pad="[IMG]",
+)
+# Only for the output of a thinking-enabled turn following tool results.
+# Keep TEKKEN's prompt-driven switch for user turns and explicit reasoning off.
+TEKKEN_AFTER_TOOL = replace(TEKKEN, think_start_ids=(34,))
+
 # Muse Glimmer's. Each message is <|start|>assistant to=RECIPIENT<|message|> and its text: self is
 # reasoning, user the answer, commentary the text beside calls, and any other recipient a tool.
 MUSE_GLIMMER = ChatFormat(

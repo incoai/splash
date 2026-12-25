@@ -228,12 +228,33 @@ def digest(grid_height, grid_width, pixels, content=None):
 
 def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     """Decode, convert to RGB, resize into the grid, and digest the pixels."""
+    return _rgb_image(payload, lambda h, w: smart_resize(h, w, max_pixels), PATCH)
+
+
+def prepare_pixtral(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """Round up to whole 2x2 groups of 14-pixel patches after the long-side cap."""
+
+    def size(height, width):
+        ratio = max(1, height / 1540, width / 1540)
+        h = math.ceil(max(round(height / ratio), 1) / 28)
+        w = math.ceil(max(round(width / ratio), 1) / 28)
+        while h * w * 4 > max_patches(max_pixels):
+            if h * width > w * height and h > 1 or w == 1:
+                h -= 1
+            else:
+                w -= 1
+        return h * 28, w * 28
+
+    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
+        raise ImageError("invalid image pixel budget")
+    return _rgb_image(payload, size, 14)
+
+
+def _rgb_image(payload, size, patch):
     from PIL import Image
 
     try:
-        decoded, (height, width) = _open(
-            payload, lambda height, width: smart_resize(height, width, max_pixels)
-        )
+        decoded, (height, width) = _open(payload, size)
         with decoded:
             if _upright(decoded):
                 height, width = width, height
@@ -245,15 +266,20 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
             else:
                 image = decoded.convert("RGB")
             if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling.BICUBIC)
+                method = (
+                    Image.Resampling.BOX if patch == 14 else Image.Resampling.BICUBIC
+                )
+                image = image.resize((width, height), method)
             pixels = image.tobytes()
     except ImageError:
         raise
     except Exception as error:
         raise ImageError(UNPROCESSABLE) from error
-    grid_height, grid_width = height // PATCH, width // PATCH
+    grid_height, grid_width = height // patch, width // patch
     digest_lo, digest_hi = digest(grid_height, grid_width, pixels)
-    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
+    return PreparedImage(
+        grid_height, grid_width, pixels, digest_lo, digest_hi, patch=patch
+    )
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -431,6 +457,7 @@ class ImageFormat:
     temporal_patch: int = 1
 
 
+PIXTRAL_IMAGES = ImageFormat("pixtral", 14, prepare_pixtral)
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare, temporal_patch=2)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 MUSE_IMAGES = ImageFormat("muse", MUSE_PATCH, prepare_muse, temporal_patch=2)

@@ -249,6 +249,7 @@ bool CachedSpans::drop() const noexcept {
 
 void SourceTensor::read(uint64_t at, std::span<uint8_t> destination, SourceRead read) const {
   if (at > bytes || destination.size() > bytes - at) throw std::out_of_range("source tensor read is out of bounds");
+  if (unpack) return unpack(at, destination);
   file->readData(offset + at, destination, read);
 }
 

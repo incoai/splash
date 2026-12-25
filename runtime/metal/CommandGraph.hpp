@@ -57,6 +57,10 @@ public:
   }
 
   // The grid is read from `grid`, which an earlier dispatch writes within `groups`.
+  void add(PipelineName pipeline, BufferList buffers, DispatchSize groups, IndirectGrid grid,
+           DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    push(std::move(pipeline), std::move(buffers), groups, threads).indirectThreadgroups = std::move(grid);
+  }
   template <class Params>
   void add(PipelineName pipeline, BufferList buffers, const Params &params,
            DispatchSize groups, IndirectGrid grid, DispatchSize threads) {

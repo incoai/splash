@@ -6,6 +6,7 @@
 #include "engine/RuntimeResources.hpp"
 #include "engine/Status.hpp"
 #include "engine/ThermalState.hpp"
+#include "model/ResidentDecoder.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -19,6 +20,8 @@
 #include <utility>
 
 namespace splash::engine {
+
+using ResidentModel = model::ResidentDecoder;
 
 enum class RuntimeBootstrapStage {
     ResourceAssembly,

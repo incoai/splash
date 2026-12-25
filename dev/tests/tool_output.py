@@ -2,7 +2,7 @@
 
 from server import output, tool_schema
 from server.backend import CallbackStreamer
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, QWEN_XML
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, QWEN_XML, TEKKEN
 
 
 def argument_grammar(schema, syntax=QWEN_XML):
@@ -47,7 +47,7 @@ class Reader(output.OutputReader):
     ):
         chat_format = chat_format or next(
             each
-            for each in (QWEN, FLINT, INKLING2, MUSE_GLIMMER)
+            for each in (QWEN, FLINT, INKLING2, MUSE_GLIMMER, TEKKEN)
             if each.call_syntax is syntax
         )
         super().__init__(

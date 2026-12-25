@@ -422,7 +422,10 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   if (blocks * format.block_elements * 2 != count * rows.fileRowBytes)
     throw GgufError(std::string(format.name) + " rows are built by whole blocks: " + rows.name);
   std::vector<uint8_t> source(count * rows.fileRowBytes);
-  rows.file->readData(rows.offset + start * rows.fileRowBytes, source);
+  if (rows.safetensors.codes)
+    rows.safetensors.codes->read(start * rows.fileRowBytes, source);
+  else
+    rows.file->readData(rows.offset + start * rows.fileRowBytes, source);
   // One block's, af4g64's being the largest: as floats, the whole read would take twice its bytes again.
   std::array<float, kQuantFormats[GGUF_FMT_AF4G64].block_elements> values;
   for (uint64_t b = 0; b < blocks; ++b) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 #include "ops/LaneTable.hpp"
@@ -11,7 +12,7 @@
 namespace splash::ops {
 
 // A causal block row sees only the block rows up to its own; every row sees the ring window it reaches. `epsilon` is
-// that of the q/k norms, `rows` a block's.
+// that of the q/k norms, `rows` a block's, `convTaps` the dynamic convolution width (2 or 4).
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -23,6 +24,7 @@ struct DraftAttentionShape final {
   bool causal = false;
   double epsilon = SPLASH_RMS_EPSILON;
   uint32_t rows = SPLASH_DRAFT_QUERY_ROWS;
+  uint32_t convTaps = SPLASH_DRAFT_CONVOLUTION_TAPS;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -96,7 +98,8 @@ public:
                              DraftConvolutionStage stage);
   static void addPrepare(metal::CommandGraph &graph,
                          DraftPrepareBuffers buffers,
-                         const DraftAttentionPlan &plan);
+                         const DraftAttentionPlan &plan,
+                         bool useRope = true);
   // `lengths` holds a DraftAttentionBatchParams, which writeLengths or addAhead writes before the step runs.
   static void addDecode(metal::CommandGraph &graph,
                         DraftDecodeAttentionBuffers buffers,
@@ -117,7 +120,7 @@ public:
       metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
       metal::MetalBuffer ropeSin, metal::MetalBuffer keys,
       metal::MetalBuffer values, uint32_t tokens, uint32_t startPosition,
-      DraftAttentionShape shape);
+      DraftAttentionShape shape, bool useRope = true);
   // `retained`: a GPU mask of a lane's rows of the step; the path's i-th goes to its start position + i.
   static void addContextCommit(
       metal::CommandGraph &graph, metal::MetalBuffer contextKv,
@@ -125,7 +128,7 @@ public:
       metal::MetalBuffer ropeSin, const LaneTable &rings,
       metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
       std::span<const uint32_t> startPositions, const StepRows &step,
-      DraftAttentionShape shape);
+      DraftAttentionShape shape, bool useRope = true);
 
   // A window holds each slot's context row as 4-bit codes, each 64 values with an fp16 scale and minimum.
   [[nodiscard]] static uint64_t contextWindowBytes(uint32_t width);

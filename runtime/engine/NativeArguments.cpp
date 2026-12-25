@@ -1,5 +1,6 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
+#include "model/NemoChonk.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -81,18 +82,16 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
   return result;
 }
 
-std::filesystem::path requireModelRoot(std::string_view argument) {
+void requireModelRoot(std::string_view argument, NativeArguments &result) {
   std::error_code error;
-  const std::filesystem::path root =
-      std::filesystem::canonical(std::filesystem::path(argument), error);
+  auto &root = result.resources.modelRoot;
+  root = std::filesystem::canonical(argument, error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
-  return root;
+  result.residentTarget = model::NemoChonk::isResidentRoot(root);
+  if (!std::filesystem::is_directory(root / "target", error) ||
+      (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error)))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
@@ -226,13 +225,24 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
-  resources.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+  requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
-  try {
-    resources.model = model::servedFor(std::move(inspected), result.maxContext);
-  } catch (const std::invalid_argument &error) {
-    throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+  if (result.residentTarget) {
+    if (loopAdapter || resources.persistentCache)
+      throw UsageError("this target runs without a loop adapter or persistent cache");
+    if (resources.lanes > model::NemoChonk::maximumLanes)
+      throw UsageError("--max-concurrent-requests requires an integer in [1, " +
+                       std::to_string(model::NemoChonk::maximumLanes) + "] for this target");
+    if (result.maxContext > model::NemoChonk::maximumContext)
+      throw UsageError("MAX_CONTEXT exceeds the target's native context");
+    if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
+  } else {
+    model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+    try {
+      resources.model = model::servedFor(std::move(inspected), result.maxContext);
+    } catch (const std::invalid_argument &error) {
+      throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+    }
   }
   // A relaunch may not exceed the context its first engine served.
   if (relaunchContext) {
