@@ -11,11 +11,8 @@
 
 namespace splash {
 
-// The server reads this stderr from a pipe, line by line, and writes each
-// line to its console. A pipe that fills keeps a write whole beside another
-// thread's only up to PIPE_BUF, 512 bytes on macOS, and lines run longer, so
-// the runtime's threads take turns, each line in one write, continued if the
-// pipe takes part of it: every line arrives whole.
+// Threads take turns: lines run past PIPE_BUF (512 bytes), beyond which a pipe may
+// interleave their writes.
 inline void writeStderrLine(std::string_view text) noexcept {
   try {
     std::string line(text);
@@ -35,11 +32,8 @@ inline void writeStderrLine(std::string_view text) noexcept {
   }
 }
 
-// A notice the runtime gives while it starts, serves or stops, as the server
-// prints its own (server/diagnostics.py print_status): the local time, then
-// the parts on one line, bounded, with control characters, such as those of
-// a caught exception's message, as spaces. An error that ends the process
-// is written as an "error: ..." line instead (main.mm).
+// One bounded line in the form of server/diagnostics.py print_status, control characters
+// as spaces.
 template <typename... Parts> void logLine(const Parts &...parts) noexcept {
   try {
     std::ostringstream text;
@@ -61,8 +55,7 @@ template <typename... Parts> void logLine(const Parts &...parts) noexcept {
   }
 }
 
-// A notice of a fault the runtime goes on serving past, in the form of the
-// server's warnings (server/server.py): "Warning · " and the parts.
+// A fault the runtime goes on serving past, in the form of server/server.py's warnings.
 template <typename... Parts> void logWarning(const Parts &...parts) noexcept {
   logLine("Warning · ", parts...);
 }

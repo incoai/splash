@@ -1,6 +1,5 @@
-"""The server stops, as SIGTERM stops it, once the app that started it has
-ended (SPLASH_APP_PID): a model the desktop app started gives its memory back
-when the app crashes."""
+"""The server stops, as by SIGTERM, once the app that started it has ended
+(SPLASH_APP_PID)."""
 
 import os
 import signal
@@ -32,9 +31,8 @@ def join_watchers():
 
 class StopWithAppTest(unittest.TestCase):
     def end_after_test(self, app):
-        """Ends `app` after the test and waits for the server's watch of it to
-        send its signal, then gives the process its stop-signal handlers and
-        mask back."""
+        """Ends `app` after the test, waits for the watch's signal, and gives the
+        process its handlers and mask back."""
         keep_stop_signals(self)
         self.addCleanup(join_watchers)
         self.addCleanup(app.wait)

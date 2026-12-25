@@ -4,20 +4,15 @@ import WebKit
 
 @testable import Splash
 
-/// How the transcript's page draws a reply's Markdown (markdown.js, markdown.css): each drawn into a
-/// box in the page, as a reply is, whole or as it streams.
+/// How the transcript's page draws Markdown (markdown.js, markdown.css).
 extension TranscriptTests {
-    /// What `script`, run in the page, gives: numbers, or strings joined.
     func drawn<Value>(_ script: String, as type: Value.Type = [Int].self) async throws -> Value? {
         let (_, webView, window) = try await shownPage()
         defer { window.orderOut(nil) }
         return try await webView.callAsyncJavaScript(script, contentWorld: .page) as? Value
     }
 
-    /// A table's column marked right or center aligned (`--:`, `:-:`) shows so. markdown-it puts
-    /// `style="text-align:right"` on the cells, which the page's Content-Security-Policy
-    /// (`style-src 'self'`) refuses, so every column showed left aligned; markdown.js marks them
-    /// by a class.
+    /// The page's Content-Security-Policy refuses markdown-it's inline `text-align`; markdown.js uses a class.
     @Test func aTablesAlignedColumnsShowAligned() async throws {
         let aligns = try await drawn("""
             const box = document.createElement('div')
@@ -30,8 +25,6 @@ extension TranscriptTests {
         #expect(aligns == "left,right,center,left")
     }
 
-    /// A bare web address in an answer is a link, as one written as a link is, by the same rules:
-    /// a web or mail address links, another keeps its text alone; in code it stays text.
     @Test func aBareAddressIsALink() async throws {
         let links = try await drawn("""
             const box = document.createElement('div')
@@ -41,10 +34,7 @@ extension TranscriptTests {
         #expect(links == "https://example.org/a?b=1 mailto:a@example.org")
     }
 
-    /// Bold beside Chinese text shows bold: asterisks whose inner side is punctuation, a full-width
-    /// bracket, and whose outer side is a Chinese character kept as asterisks by CommonMark's rule,
-    /// which wants a space or punctuation there. Emphasis in English, and asterisks that mark
-    /// nothing, stay as they were.
+    /// CommonMark keeps asterisks between full-width punctuation and a Chinese character as text.
     @Test func boldBesideChineseTextShowsBold() async throws {
         let shown = try await drawn("""
             const box = document.createElement('div')
@@ -55,9 +45,6 @@ extension TranscriptTests {
         #expect(shown?.last.map { !$0.contains("**") && $0.contains("2 * 3 * 4") } == true, "\(shown ?? [])")
     }
 
-    /// A table of a narrow first column and two wide ones cut the first's header, Feature, after
-    /// its sixth letter, as the page wraps anywhere. No column is narrower than its longest word:
-    /// the header is on one line, as the one-letter cells under it are.
     @Test func aTablesColumnIsNeverNarrowerThanItsLongestWord() async throws {
         let heights = try await drawn("""
             const box = document.createElement('div')
@@ -75,10 +62,7 @@ extension TranscriptTests {
         #expect(heights.count == 2 && heights[0] > 0 && heights[0] == heights[1], "\(heights)")
     }
 
-    /// A table that streams shows as a table from its first frame: its header line, alone or with
-    /// part of the line of dashes under it, is a paragraph to the parser, and drew as text with
-    /// its bars before the table took its place. It waits until it is one; what is no table after
-    /// all draws as the reply ends.
+    /// The header line waits until it is a table, or until the reply ends.
     @Test func aTableThatStreamsNeverShowsItsBars() async throws {
         let counts = try await drawn("""
             const box = document.createElement('div')
@@ -94,20 +78,15 @@ extension TranscriptTests {
                            'Then:\\n\\n|x| is its size']
             return [...texts.flatMap(text => stream(text)), ...stream(texts[5], false)]
             """) ?? []
-        // The header alone, with its line's end, and with part of the dashes: the sentence, no bar.
         #expect(Array(counts.prefix(9)) == [0, 0, 1, 0, 0, 1, 0, 0, 1], "\(counts)")
-        // Under a sentence with no empty line between: the sentence still, no bar.
+        // Under a sentence with no empty line between.
         #expect(Array(counts.dropFirst(9).prefix(3)) == [0, 0, 1], "\(counts)")
-        // The table once the dashes have a cell for each of the header's, its row as it comes.
         #expect(Array(counts.dropFirst(12).prefix(3)) == [1, 0, 2], "\(counts)")
-        // A line of bars that is no table waits while it streams, and draws as the reply ends.
+        // A line of bars that is no table.
         #expect(Array(counts.dropFirst(15)) == [0, 0, 1, 0, 1, 2], "\(counts)")
     }
 
-    /// A formula shows as the model wrote it, in code's type: \( \), \[ \] and $$ $$ keep their
-    /// backslashes, and their * and _ are no emphasis; a price's $ and a tier's $$$ stay text. A
-    /// block that streams is one from its first line, never a paragraph first; a line of prose
-    /// that only starts with $$ takes its paragraph, not the rest of the reply.
+    /// \( \), \[ \] and $$ $$ keep their backslashes, and * and _ within are no emphasis; prices stay text.
     @Test func mathShowsAsTheModelWroteIt() async throws {
         let checks = try await drawn(#"""
             const box = document.createElement('div')
@@ -129,9 +108,7 @@ extension TranscriptTests {
         #expect(checks == [1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1], "\(checks)")
     }
 
-    /// A paragraph of a formula's open marks that never close, as a model caught repeating one
-    /// writes, is searched for its close mark once. Searched from each open mark through the rest
-    /// of the paragraph, such a reply cost the square of its length on every frame it streamed.
+    /// Searching from every open mark would be quadratic in the reply's length on every frame.
     @Test func openMarksThatNeverCloseAreSearchedOnce() async throws {
         let searches = try await drawn(#"""
             let searches = 0
@@ -152,8 +129,6 @@ extension TranscriptTests {
         #expect(searches == 2)
     }
 
-    /// A code block's copy button, clicked while its reply streams, keeps its check for its time:
-    /// the block drawn again as the text grows is the same block, the check no part of the text.
     @Test func aCopiedCheckStaysAsTheReplyStreams() async throws {
         let checks = try await drawn("""
             const box = document.createElement('div')

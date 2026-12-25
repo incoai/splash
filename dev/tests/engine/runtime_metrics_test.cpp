@@ -24,32 +24,35 @@ using splash::test::require;
 bool close(double left, double right) { return std::abs(left - right) < 1e-9; }
 
 void testLatencyWindowAndThroughput() {
-  RuntimeMetrics metrics(3);
-  for (uint64_t id = 1; id <= 4; ++id) {
-    double submitted = double(id) * 100.0;
-    const double first = submitted + double(id) * 10.0;
-    metrics.tokens(submitted, std::nullopt, 1, first);
-    metrics.tokens(submitted, first, 2, first + 8.0);
+  RuntimeMetrics metrics;
+  // The first request, the fastest, leaves the window.
+  for (uint32_t id = 0; id <= RuntimeMetrics::kLatencyWindow; ++id) {
+    const double first = id;
+    metrics.tokens(0.0, std::nullopt, 1, first);
+    metrics.tokens(0.0, first, 2, first + 8.0);
   }
 
-  metrics.batchCompleted(WorkKind::Prefill, 1, 1000, 0, 0, 0, 100.0, 110.0);
-  metrics.batchCompleted(WorkKind::Decode, 4, 0, 8, 28, 4, 40.0, 45.0);
+  // A command in two passes, the last with its tokens, and the first pass of another.
+  metrics.batchCompleted({WorkKind::Prefill, 1, 0, 0, 0, 0, 40.0, 45.0});
+  metrics.batchCompleted({WorkKind::Prefill, 1, 1000, 0, 0, 0, 60.0, 65.0});
+  metrics.batchCompleted({WorkKind::Prefill, 2, 0, 0, 0, 0, 20.0, 25.0});
+  metrics.batchCompleted({WorkKind::Decode, 4, 0, 8, 28, 4, 40.0, 45.0});
   metrics.capacityFailed();
   metrics.metalFailed();
 
   RuntimeMetricsSnapshot snapshot = metrics.snapshot();
-  require(close(snapshot.ttftP50Milliseconds, 30.0) &&
-              close(snapshot.ttftP95Milliseconds, 40.0) &&
-              snapshot.ttftSamples == 3,
+  require(close(snapshot.ttftP50Milliseconds, 2048.0) &&
+              close(snapshot.ttftP95Milliseconds, 3892.0) &&
+              snapshot.ttftSamples == 4096,
           "bounded TTFT percentile window is incorrect");
   require(close(snapshot.itlP50Milliseconds, 4.0) &&
               close(snapshot.itlP95Milliseconds, 4.0) &&
-              snapshot.itlSamples == 3,
+              snapshot.itlSamples == 4096,
           "per-token ITL samples are incorrect");
-  require(close(snapshot.prefillTokensPerSecond, 10000.0) &&
+  require(close(snapshot.prefillTokensPerSecond, 1000.0 * 1000.0 / 120.0) &&
               close(snapshot.decodeTokensPerSecond, 200.0) &&
               snapshot.prefillInputTokens == 1000 &&
-              close(snapshot.prefillWallMilliseconds, 100.0) &&
+              close(snapshot.prefillWallMilliseconds, 120.0) &&
               snapshot.decodeOutputTokens == 8 &&
               close(snapshot.decodeWallMilliseconds, 40.0),
           "batch throughput metrics are incorrect");
@@ -59,17 +62,6 @@ void testLatencyWindowAndThroughput() {
               close(snapshot.draftAcceptanceRate, 1.0 / 7.0) &&
               snapshot.capacityFailures == 1 && snapshot.metalFailures == 1,
           "lifetime runtime counters are incorrect");
-  require(snapshot.currentPrefillBatch.valid &&
-              snapshot.currentPrefillBatch.width == 1 &&
-              snapshot.currentPrefillBatch.inputTokens == 1000 &&
-              close(snapshot.currentPrefillBatch.tokensPerSecond, 10000.0) &&
-              snapshot.currentDecodeBatch.valid &&
-              snapshot.currentDecodeBatch.width == 4 &&
-              snapshot.currentDecodeBatch.outputTokens == 8 &&
-              snapshot.currentDecodeBatch.draftedTokens == 28 &&
-              snapshot.currentDecodeBatch.acceptedDraftTokens == 4 &&
-              close(snapshot.currentDecodeBatch.tokensPerSecond, 200.0),
-          "current prefill/decode batch samples are incomplete");
 }
 
 // A request's gap between two token events is the whole interval, however
@@ -107,10 +99,13 @@ void testTickHostTimeIsRecorded() {
           "the ticks' host times are not one per command submitted");
 }
 
-// Percentiles over a window that holds no sample are refused at construction.
-void testEmptyLatencyWindowIsRefused() {
-  rejects([] { RuntimeMetrics metrics(0); }, "the latency window must hold a sample",
-          "metrics with an empty latency window were built");
+// 600 us lies in the bucket up to 1.024 ms.
+void testAQuantileIsNeverAboveTheMaximum() {
+  model::LatencyHistogram histogram;
+  histogram.add(600'000);
+  const model::LatencyStats stats = histogram.snapshot();
+  require(stats.maximumMilliseconds == 0.6 && stats.p50Milliseconds == 0.6 && stats.p99Milliseconds == 0.6,
+          "a histogram's percentile was above its longest sample");
 }
 
 void testValidation() {
@@ -126,7 +121,7 @@ int main() {
     testLatencyWindowAndThroughput();
     testDecodeGapIsTheWholeInterval();
     testTickHostTimeIsRecorded();
-    testEmptyLatencyWindowIsRefused();
+    testAQuantileIsNeverAboveTheMaximum();
     testValidation();
     std::cout << "runtime metrics tests passed\n";
     return EXIT_SUCCESS;

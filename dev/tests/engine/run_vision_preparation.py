@@ -12,8 +12,8 @@ channel], each with its q, k and v stacked, its class token's two rows and
 its zero biases. Last a tiny Muse Glimmer 1.5 tower: a muse-glimmer-1.5
 mmproj of Q4_1 and Q8_0 matrices, each kept as a GGUF image's planes of its
 format, its q and k stacked into one Q4_1 matrix, its patch embedding's two
-frames interleaved per channel. The same oracle checks Meta INT4, BF16 and
-MLX checkpoint layouts."""
+frames interleaved per channel. The same oracle checks Meta INT4, BF16, MLX
+and MLX affine checkpoint layouts."""
 
 import json
 import math
@@ -260,22 +260,29 @@ def quant_slot(e):
     return 8 * ((e >> 2) & 3) + 4 * (e >> 4) + (e & 3)
 
 
-def q8_planes(raw, rows, columns):
+def q8_planes(raw, rows, columns, affine=False):
     """A Q8_0 tensor's sections in a GGUF image: its descriptor (ggml type,
     rows, columns, 32 plane0 and 0 plane1 bytes a block, 2 meta bytes a block
     of one group, then the planes' totals), plane0 [rows / 64][G][64][32] of
     the codes at their slots and meta [rows / 64][G][64] of the F16 scales,
-    each the source's bytes."""
-    groups = columns // 32
-    plane0, meta = bytearray(rows * groups * 32), bytearray(rows * groups * 2)
+    each the source's bytes. Of MLX's affine modules, codes of 8 unsigned bits
+    and each group's scale and bias in BF16."""
+    groups, size = columns // 32, 4 if affine else 2
+    plane0, meta = bytearray(rows * groups * 32), bytearray(rows * groups * size)
     for row in range(rows):
         for group in range(groups):
             block = raw[(row * groups + group) * 34 :][:34]
+            scale = block[:2]
+            if affine:
+                block = bytes(x ^ 128 for x in block)
+                d = struct.unpack("<e", scale)[0]
+                scale = bf16_nearest([d, -128 * d])
             record = ((row // 64) * groups + group) * 64 + row % 64
             for e in range(32):
                 plane0[record * 32 + quant_slot(e)] = block[2 + e]
-            meta[record * 2 : record * 2 + 2] = block[:2]
-    descriptor = struct.pack("<7I", GGML_TYPES["Q8_0"], rows, columns, 32, 0, 2, 1)
+            meta[record * size : (record + 1) * size] = scale
+    kind = 0x4D4C0820 if affine else GGML_TYPES["Q8_0"]
+    descriptor = struct.pack("<7I", kind, rows, columns, 32, 0, size, 1)
     descriptor += bytes(4) + struct.pack("<3Q", len(plane0), 0, len(meta))
     return [descriptor, bytes(plane0), bytes(meta)]
 
@@ -759,6 +766,21 @@ def muse_checkpoint(root, tensors, prefix, case):
         out["model." + patch] = out[patch]
     if case == "frame":
         out[patch] = ([MUSE_HIDDEN, 12], "BF16", bytes(MUSE_HIDDEN * 24))
+    for name in [name for name in out if case == "affine" and name.endswith("_scale")]:
+        weight = name.removesuffix("_scale")
+        groups, _, scales = out.pop(name)
+        if weight in out:  # Signed codes: MLX's are unsigned, over a bias.
+            shape, _, raw = out[weight]
+            raw = bytes(x ^ 128 for x in raw)
+            values = [-128 * d for (d,) in struct.iter_unpack("<e", scales)]
+            biases = struct.pack(f"<{len(values)}e", *values)
+        else:
+            shape, _, raw = out.pop(weight + "_packed")
+            _, _, biases = out.pop(weight + "_min")
+        module = weight.removesuffix("weight")
+        out[weight] = ([shape[0], len(raw) // shape[0] // 4], "U32", raw)
+        out[module + "scales"] = (groups, "F16", scales)
+        out[module + "biases"] = (groups, "F16", biases)
     write_safetensors(root / "model.safetensors", out)
 
 
@@ -767,6 +789,7 @@ def check_muse_checkpoints(binary, root):
         ("bf16", None, ""),
         ("mlx", None, ""),
         ("int4", None, ""),
+        ("int4", "affine", ""),
         ("int4", "scale", "k_proj.weight_scale"),
         ("int4", "minimum", "k_proj.weight_min"),
         ("int4", "mixed", "k_proj.weight_packed"),
@@ -836,9 +859,10 @@ def muse_fixture(root, case=None, checkpoint=None):
         if checkpoint in ("bf16", "mlx"):
             sections.append(raw)
             return
-        sections.extend(
-            (q4_1_planes if dtype == "Q4_1" else q8_planes)(raw, rows, columns)
-        )
+        if dtype == "Q4_1":
+            sections.extend(q4_1_planes(raw, rows, columns))
+        else:
+            sections.extend(q8_planes(raw, rows, columns, case == "affine"))
 
     def norm(name):
         section(floats(name + ".weight", MUSE_HIDDEN), MUSE_HIDDEN, 1)
@@ -874,6 +898,9 @@ def muse_fixture(root, case=None, checkpoint=None):
         ]
         if types["attn_k"] == "Q4_1":
             planes(b"".join(raws), 2 * MUSE_HIDDEN, MUSE_HIDDEN, "Q4_1")
+        else:
+            planes(raws[0], MUSE_HIDDEN, MUSE_HIDDEN, "Q4_1")
+            planes(raws[1], MUSE_HIDDEN, MUSE_HIDDEN, "Q8_0")
         biases = floats(g + "attn_q.bias", MUSE_HIDDEN) + floats(
             g + "attn_k.bias", MUSE_HIDDEN
         )
@@ -951,19 +978,20 @@ def check_muse(binary, root):
     command = [binary, "muse-gguf", str(directory), str(directory / "expected.bin")]
     result = subprocess.run(command, text=True, capture_output=True)
     assert result.returncode == 0, ("muse", result.stderr)
-    # A converter that leaves clip.use_gelu out: the projector type fixes it.
-    directory = root / "muse-no-gelu"
-    directory.mkdir()
-    muse_fixture(directory, "no-gelu")
-    command = [binary, "muse-gguf", str(directory), str(directory / "expected.bin")]
-    result = subprocess.run(command, text=True, capture_output=True)
-    assert result.returncode == 0, ("muse", "no-gelu", result.stderr)
+    # A converter that leaves clip.use_gelu out: the projector type fixes it;
+    # and k in Q8_0 beside q in Q4_1.
+    for case in ("no-gelu", "mixed"):
+        directory = root / f"muse-{case}"
+        directory.mkdir()
+        muse_fixture(directory, case)
+        command = [binary, "muse-gguf", str(directory), str(directory / "expected.bin")]
+        result = subprocess.run(command, text=True, capture_output=True)
+        assert result.returncode == 0, ("muse", case, result.stderr)
     rejected = {
         "projector": ("unsupported vision GGUF architecture",),
         "gelu": ("clip.use_gelu",),
         "unused": ("v.blk.0.attn_qkv.weight", "{}", "does not use"),
         "bias": ("v.blk.0.attn_out.bias", "{}", "blocks of 32"),
-        "mixed": ("v.blk.0.attn_q.weight", "{}", "is Q4_1", "planes"),
     }
     for case, parts in rejected.items():
         directory = root / f"muse-{case}"
@@ -1085,7 +1113,7 @@ def main():
             "rejected sources and zero padding, Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
-            "and Muse Glimmer's from GGUF, BF16, MLX and packed INT4. PASS"
+            "and Muse Glimmer's from GGUF, BF16, MLX, affine and packed INT4. PASS"
         )
 
 

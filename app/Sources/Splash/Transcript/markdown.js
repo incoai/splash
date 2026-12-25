@@ -141,10 +141,9 @@ const markdown = (() => {
       }
     });
     const rules = parser.renderer.rules;
-    // A fence the text leaves open, `env.open`, streams still: its code shows as it is until it
-    // closes, and is highlighted once.
+    // A fence that streams still shows its code as it is until it closes, and is highlighted once.
     rules.fence = (tokens, index, options, env) =>
-      code(tokens[index].content, parser.utils.unescapeAll(tokens[index].info).trim().split(/\s+/)[0], index === env.open);
+      code(tokens[index].content, parser.utils.unescapeAll(tokens[index].info).trim().split(/\s+/)[0], env.live && unclosed(tokens, index));
     rules.code_block = (tokens, index) => code(tokens[index].content, '');
     // Markers in a column of their own, as wide as the widest, so that the items' text lines up;
     // numbered from the list's start, bullets by how deep the list is.
@@ -208,79 +207,72 @@ const markdown = (() => {
     return html;
   }
 
-  // The HTML of `text`; with `open`, its last fence left open, as it streams.
-  function render(text, open = false) {
+  // Whether the text ends in the fence `tokens[index]` with no closing line: only the ends of what
+  // holds it follow, and its lines but the first are all its code, whose last has no line break
+  // where the text ends mid-line.
+  function unclosed(tokens, index) {
+    const {content, map} = tokens[index];
+    return tokens.slice(index + 1).every(token => token.nesting === -1) &&
+      map[1] - map[0] === 1 + (content.match(/\n|[^\n]$/g) ?? []).length;
+  }
+
+  // The HTML of `tokens`, which end the text that streams where `live`.
+  const rendered = (tokens, live) => parser.renderer.render(tokens, parser.options, {lists: [], live});
+
+  // Never nothing: the text as it came, should Markdown be missing or fail.
+  const plain = text => `<p>${escape(text)}</p>`;
+
+  function render(text) {
     try {
-      const env = {lists: [], open: -1};
-      const tokens = parser.parse(text, env);
-      if (open) env.open = tokens.findLastIndex(token => token.type === 'fence');
-      return parser.renderer.render(tokens, parser.options, env);
+      return rendered(parser.parse(text, {}), false);
     } catch {
-      // Never nothing: the text as it came, should Markdown be missing or fail.
-      return `<p>${escape(text)}</p>`;
+      return plain(text);
     }
   }
 
-  // Where `text` can be cut, from `start`, which is such a place, so that what comes before it
-  // draws alone as it does in the whole: the start of the last block the parser finds at the top
-  // level, after a blank line and at the column's start, and no list item, as a list goes on past
-  // a blank line. A line that might still become an item, "1" or "-", counts as one. Also whether
-  // the text ends in a fence that is still open: one that reaches its end with no closing line,
-  // all of its lines but the first being its code. And where what draws of it ends: before a table
-  // that only begins at its end, a line that starts with a bar, alone or with as much of the line
-  // under it, the one of dashes, as has come. Until that line has a cell for each of the header's
-  // the two are a paragraph to the parser, which a reply that streams would draw as text, bars and
-  // dashes, then again as the table. They wait for it; a line of bars that never becomes a table
-  // draws as the reply ends. The last block is the same parsed from `start` as from the cut, as
-  // what comes before the cut draws alone.
-  function scan(text, start) {
-    const rest = text.slice(start);
-    let tokens = [];
-    // None where Markdown is missing or fails, as `render` then shows the text as it came.
+  // Whether what comes before the block that starts at `line` draws alone as it does in the whole:
+  // after a blank line, at the column's start, and no list item, as a list goes on past a blank
+  // line; a line that might still become an item, "1" or "-", counts as one.
+  const apart = (lines, line) => line > 0 && lines[line - 1][0].trim() === '' &&
+    /^\S/.test(lines[line][0]) && !/^([-+*]|\d{1,9}[.)]?)(\s|$)/.test(lines[line][0]);
+
+  // Where a table begins at the end of the paragraph from line `start` to `end`, else `end`: at a
+  // line that starts with a bar, alone or with as much of the line under it, the one of dashes, as
+  // has come.
+  function tableStart(lines, [start, end]) {
+    const bars = line => line >= start && /^ {0,3}\|/.test(lines[line][0]);
+    if (bars(end - 2) && /^ {0,3}[|:\- ]+\s*$/.test(lines[end - 1][0])) return end - 2;
+    return bars(end - 1) ? end - 1 : end;
+  }
+
+  // What `text` draws while it streams, in two parts, and where the second starts: at the last block
+  // at the top level that stands `apart`, before which all is finished. A table that only begins at
+  // the end is left out: a paragraph to the parser, it would draw as text, then again as the table.
+  // A line of bars that never becomes a table draws as the reply ends.
+  function split(text) {
     try {
-      tokens = parser.parse(rest, {});
-    } catch {}
-    const blocks = new Set(tokens.filter(token => token.level === 0 && token.map).map(token => token.map[0]));
-    let cut = start;
-    let at = start;
-    let blank = false;
-    // The lines as the text breaks them, which the parser numbers alike, and an empty one after
-    // them, and where each starts in `text`.
-    const lines = [];
-    const starts = [];
-    for (const [line] of rest.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)) {
-      if (blank && blocks.has(lines.length) && /^\S/.test(line) && !/^([-+*]|\d{1,9}[.)]?)(\s|$)/.test(line)) cut = at;
-      blank = line.trim() === '';
-      lines.push(line);
-      starts.push(at);
-      at += line.length;
+      const env = {};
+      const tokens = parser.parse(text, env);
+      // The lines as the text breaks them, which the parser numbers alike, and an empty one after them.
+      const lines = [...text.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)];
+      const at = Math.max(0, tokens.findLastIndex(token => token.level === 0 && token.map && apart(lines, token.map[0])));
+      const cut = at > 0 ? lines[tokens[at].map[0]].index : 0;
+      const last = tokens.at(-3);
+      if (last?.type === 'paragraph_open' && last.level === 0) {
+        const table = tableStart(lines, last.map);
+        // The paragraph's three tokens.
+        if (table < last.map[1]) tokens.splice(-3, 3, ...parser.parse(lines.slice(last.map[0], table).join(''), env));
+      }
+      return {cut, finished: rendered(tokens.slice(0, at), false), rest: rendered(tokens.slice(at), true)};
+    } catch {
+      return {cut: 0, finished: '', rest: plain(text)};
     }
-    // The fence's code lines: its content ends each with a line break, but the last one where the
-    // text ends mid-line. It reaches the end of the text as the parser counts its lines, which
-    // leaves out a last line of only spaces, such as the indent of a line of code just begun. It
-    // counts them once each \r\n or \r is a \n, as `parse` makes it.
-    const fence = tokens.findLast(token => token.type === 'fence');
-    const code = fence?.content === '' ? 0 : fence?.content.replace(/\n$/, '').split('\n').length;
-    const lineMax = fence ? new parser.block.State(rest.replace(/\r\n?/g, '\n'), parser, {}, []).lineMax : 0;
-    const open = fence?.map[1] === lineMax && fence.map[1] - fence.map[0] === code + 1;
-    // The table that only begins at the end, in the last block, a paragraph.
-    const last = tokens.findLast(token => token.level === 0 && token.map);
-    let end = text.length;
-    if (last?.type === 'paragraph_open') {
-      const bars = line => /^ {0,3}\|/.test(line);
-      const line = last.map[1] - 1;
-      const under = line > last.map[0] && bars(lines[line - 1]) && /^ {0,3}[|:\- ]+\s*$/.test(lines[line]);
-      const from = under ? line - 1 : bars(lines[line]) ? line : -1;
-      if (from >= 0) end = starts[from];
-    }
-    return {cut, open, end};
   }
 
   // Draws `text` into `container` as Markdown. Whole, it changes only the nodes that differ from
   // what the container shows, so that a reply drawn again keeps its selection and its place. While
-  // it streams, `live`, what it has finished, up to where `scan` cuts it, stays as it was drawn,
-  // and only the rest is drawn again: each frame draws the end of a reply, never all of it, and
-  // not yet a table that only begins there (`scan`).
+  // it streams, `live`, what it has finished (`split`) stays as it was drawn, and only the rest is
+  // drawn again: each frame draws the end of a reply, never all of it.
   function draw(container, text, live = false) {
     container.wanted = undefined;
     const last = container.markdown;
@@ -296,10 +288,10 @@ const markdown = (() => {
       return;
     }
     const kept = last?.live && text.startsWith(last.frozen) ? last : {frozen: '', count: 0};
-    const {cut, open, end} = scan(text, kept.frozen.length);
-    const finished = cut > kept.frozen.length ? nodes(render(text.slice(kept.frozen.length, cut))) : [];
-    replace(container, kept.count, [...finished, ...nodes(render(text.slice(cut, end), open))]);
-    container.markdown = {text, live, frozen: text.slice(0, cut), count: kept.count + finished.length};
+    const {cut, finished, rest} = split(text.slice(kept.frozen.length));
+    const done = nodes(finished);
+    replace(container, kept.count, [...done, ...nodes(rest)]);
+    container.markdown = {text, live, frozen: text.slice(0, kept.frozen.length + cut), count: kept.count + done.length};
   }
 
   // Draws `text` as `draw` does, whole, but later where it has not been drawn before, as the

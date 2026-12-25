@@ -1,32 +1,19 @@
 #pragma once
 
-// The image of a vision tower (MDFV0001), as its tower plans it from a
-// safetensors checkpoint or a GGUF mmproj (Qwen's in model/VisionLoader.cpp,
-// Inkling's in model/InklingVision.cpp, Muse Glimmer's in
-// model/MuseGlimmerVision.cpp), its writer, and the binding and reader every
-// GGUF tower but Qwen's shares. A section is BF16 values: a BF16 tensor is
-// copied; an F32 or F16 tensor is converted only when every value is
-// exactly a BF16, and loading fails otherwise. A projection's matrix whose
-// inputs are all of one quantized type its tower reads (its formats: an
-// Inkling mmproj's Q8_0, a Muse Glimmer one's Q8_0 v and MLP down and Q4_1
-// q and k, attention output and MLP up) is that tensor as a GGUF image holds
-// one (model/GgufImageLayout.hpp): a descriptor, then its plane0 and meta
-// sections, each block's codes byte for byte in the planes' order and its
-// F16 scale, and a Q4_1 block's F16 offset after it, byte for byte
-// (Section::quantizedPlanes, Section::planeFormat). Any other tensor of
-// those types, a vector, a table or one of q, k and v beside another type,
-// is refused.
+// The weight image of a vision tower: its plan, writer and reader. A section holds BF16 values or a projection's
+// quantized planes; an F16 or F32 tensor loads only when every value is exactly a BF16.
 
 #include "metal/abi/QuantFormat.h"
+#include "model/GgufImage.hpp"
 #include "model/WeightSource.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace splash::metal {
@@ -47,162 +34,128 @@ class WeightFile;
 
 namespace splash::model::vision {
 
-// The prefixes a safetensors checkpoint gives a vision tower's tensors, any
-// family's: MLX's vision_tower.*, transformers' model.visual.* (as Model
-// Optimizer keeps a Qwen tower, and Inkling 2's release its own),
-// transformers' model.vision_tower.* (mlx-community's Qwen4-35B-A3B
-// conversions, Inkling 2's MLX conversions) and MLX-LM's visual.*
-// (ukisai/Swift-1.5-4bit-MLX); and beside a tower, its adapter and its
-// projection into the text model (Muse Glimmer's checkpoints'
-// model.vision_adapter.* and model.vision_projection.*, which its Model
-// Optimizer and INT4 checkpoints keep in the tower's shard, and its MLX
-// conversions' vision_adapter.* and vision_projection.*). No target's tensor
-// has one: the installer asks for them (the engine's model-check) to tell the
-// tower's shards from the target's.
+// The name prefixes of a vision tower, its adapter and its projection in any family's checkpoint. No target's tensor
+// has one, which is how the installer tells the tower's shards from the target's.
 inline constexpr std::string_view kCheckpointPrefixes[] = {
     "vision_tower.",         "model.visual.",           "model.vision_tower.", "visual.",
     "model.vision_adapter.", "model.vision_projection.", "vision_adapter.",     "vision_projection."};
 
-// The checkpoint's tower tensor `name`, which preparation reads: refused
-// where its module is quantized, which keeps its scales beside its packed
-// weight (MLX's .scales, as GPTQ's and AWQ's; Model Optimizer's
-// .weight_scale, as compressed-tensors'; a fine-grained FP8 checkpoint's
-// block scales' inverses, .weight_scale_inv), or where it is missing.
-[[nodiscard]] const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name);
-
-// A source tensor and the name it has in its file.
+// A source tensor, named as in its file.
 struct Input {
   std::string name;
   SourceTensor tensor;
-  // Packed checkpoint projections store their per-32 F16 scale and
-  // (four bits only) minimum separately from the codes.
+  // GGUF_FMT_*; GGUF_FMT_COUNT for BF16, F16 or F32 values.
+  uint32_t format = GGUF_FMT_COUNT;
+  // For a checkpoint's quantized tensor: a scale and a minimum per `group` values, apart from the codes, which are
+  // then a little-endian bit string in column order.
   SourceTensor scale{}, minimum{};
+  uint32_t group = 32;
 };
 
-// A section of rows x columns values, stored as storedRows x storedColumns
-// (padding stays zero), written from one source tensor, from the two
-// temporal frames of a GGUF patch embedding, or, stacked, from several
-// tensors of rows / inputs rows each, one after another (Inkling's q, k and
-// v). A section without inputs is all zero (Inkling's absent biases).
+// A checkpoint's tower tensors by name; it records which were read.
+class CheckpointTensors final {
+public:
+  explicit CheckpointTensors(const SafetensorsCheckpoint &checkpoint) : checkpoint_(checkpoint) {}
+
+  // Accepts one of `shapes`: plain values, or MLX's affine quantization of a [rows, columns] matrix, whose F16 scales
+  // round to bf16 unless the codes are 4-bit. Throws, naming the difference, for anything else.
+  [[nodiscard]] Input input(const std::string &name, std::initializer_list<std::vector<uint64_t>> shapes);
+  [[nodiscard]] const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape,
+                                            std::string_view dtype);
+  // Throws unless every tensor with one of these prefixes was read: one the tower does not take would change it.
+  void requireAllRead(std::span<const std::string_view> prefixes) const;
+
+private:
+  const SafetensorsCheckpoint &checkpoint_;
+  std::set<std::string, std::less<>> read_;
+};
+
+// rows x columns values, stored as storedRows x storedColumns with zero padding. Without inputs it is all zero;
+// `stacked` inputs follow one another, each with an equal share of the rows.
 struct Section {
-  // A Qwen tower's tensor's names in either source; of an Inkling tower's,
-  // gguf alone, what its section holds (its mmproj tensor's name, or a label).
+  // A Qwen tensor's names in either source. Other towers use gguf alone, for the tensor's name or a label.
   std::string mlx, gguf;
   uint32_t rows, columns, storedRows, storedColumns;
   bool patch = false; // the patch embedding, whose rows the writer reorders
   uint64_t offset = 0;
   std::vector<Input> inputs{};
   bool stacked = false;
-  // A projection's matrix, which its tower reads as quantized planes too
-  // (ops::DenseWeights::quantized); and stored so, when its inputs are all
-  // Q8_0 or all Q4_1, of whole 64-row plane tiles and unpadded columns of
-  // whole blocks: the planes of planeFormat (GGUF_FMT_Q80 or GGUF_FMT_Q41).
+  // A matrix that the tower can also read as quantized planes. planeFormat is GGUF_FMT_COUNT for BF16 values.
   bool projection = false;
-  bool quantizedPlanes = false;
-  uint32_t planeFormat = GGUF_FMT_Q80;
-  // Checkpoint layouts only. Interleave the two halves of each Q/K
-  // head, and transpose [frame, channel, pixel] patch columns.
+  uint32_t planeFormat = GGUF_FMT_COUNT;
+  [[nodiscard]] bool quantizedPlanes() const noexcept { return planeFormat != GGUF_FMT_COUNT; }
+  // Checkpoint layouts only: interleaves each Q/K head's halves, transposes [frame, channel, pixel] patch columns.
   uint32_t splitHead = 0;
   bool frameChannelPatch = false;
+  // The mmproj tensors it is written from; none for a zero bias.
+  std::vector<std::string> tensors{};
 };
 
-// The header (magic, block count, file kind 0) in a 16 KiB block, then
-// 16 KiB-aligned sections.
+// A 16 KiB header block (magic, block count, file kind 0), then sections aligned to 16 KiB.
 struct Plan {
   uint32_t depth = 0, patchSize = 0;
   uint64_t bytes = 0;
   std::vector<Section> sections;
 };
 
-// The bytes a section takes from its offset: rows x storedColumns BF16
-// values, or a quantized matrix's descriptor, plane0 and meta sections, each
-// 16 KiB aligned.
+// From the section's offset; a quantized matrix's descriptor and planes are each aligned to 16 KiB.
 [[nodiscard]] uint64_t sectionBytes(const Section &s);
-// The offsets of a quantized matrix's plane0 and meta sections.
-[[nodiscard]] std::pair<uint64_t, uint64_t> planeOffsets(const Section &s);
-// Sets each section's offset, one after another from the header's 16 KiB
-// block, each 16 KiB aligned, and the plan's bytes.
+// plane1 is empty for a format without one.
+struct PlaneOffsets {
+  uint64_t plane0, plane1, meta;
+};
+[[nodiscard]] PlaneOffsets planeOffsets(const Section &s);
 void placeSections(Plan &plan);
-// Marks each projection whose inputs are all of one of a tower's quantized
-// `formats` (GGUF_FMT_Q80, GGUF_FMT_Q41: the planes the writer writes) as
-// stored so (quantizedPlanes, planeFormat) and places the sections again;
-// throws, naming it, for an input of those types in any other section.
-void placeQuantizedMatrices(Plan &plan, std::span<const uint32_t> formats);
+// Split where the inputs' formats differ. Throws, naming it, for a quantized input that cannot be stored.
+void placeQuantizedMatrices(Plan &plan);
 
-// A GGUF tower's sections in file order, each with the mmproj tensors it is
-// written from: none for a zero bias, several stacked (Section::stacked), or
-// a patch embedding's two frames (Section::patch).
+// A GGUF tower's sections in file order.
 struct PlannedSections {
-  struct Planned {
-    Section section;
-    std::vector<std::string> tensors;
-  };
-  std::vector<Planned> sections;
+  std::vector<Section> sections;
 
-  // A section of rows x columns values (one column: a vector's), stored
-  // with zero columns to storedColumns (0: none), from `tensors`, stacked
-  // where they are several.
+  // One column for a vector; a storedColumns of 0 adds no padding; several tensors are stacked.
   void add(std::vector<std::string> tensors, std::string label, uint32_t rows, uint32_t columns = 1,
            uint32_t storedColumns = 0, bool projection = false);
-  // A projection's matrix, which may be stored as quantized planes
-  // (placeQuantizedMatrices), then its bias: LABEL.weight and LABEL.bias,
-  // from `weights` and `biases`, or zeros where `biases` is empty.
+  // LABEL.weight, which may be stored as quantized planes, and LABEL.bias, which is zero where `biases` is empty.
   void affine(std::vector<std::string> weights, std::vector<std::string> biases, const std::string &label,
               uint32_t rows, uint32_t columns);
-  // A LayerNorm's weight and bias of `width`: NAME.weight and NAME.bias.
+  // NAME.weight and NAME.bias.
   void norm(const std::string &name, uint32_t width);
-  // The plan of its sections, placed and bound to no source.
+  // Placed, but bound to no source.
   [[nodiscard]] Plan plan(uint32_t depth, uint32_t patchSize) const;
 };
 
-// Binds every section of plan, `planned`'s, to its tensors in gguf, a clip
-// mmproj whose every tensor the tower uses: of its shape (a patch embedding
-// frame's [patch-col, patch-row, channel, output] in GGUF order, a stacked
-// part's rows of its section's), BF16, F16 or F32, or of one of the tower's
-// quantized `formats` in a matrix's rows of whole blocks, which a projection
-// stores as their planes (placeQuantizedMatrices). Throws naming a tensor
-// it refuses, or one the tower does not use.
-void bindPlannedSections(const GgufFile &gguf, const PlannedSections &planned, std::span<const uint32_t> formats,
-                         uint32_t patchSize, Plan &plan);
+// Throws, naming it, for a tensor of a shape or format the tower does not take, or that it does not use.
+void bindPlannedSections(const GgufFile &gguf, std::span<const uint32_t> formats, Plan &plan);
 
-// A GGUF tower's weights read back from its image, a section at a time in
-// its plan's order (WeightFile::section).
+// Reads a tower's weights back, one section at a time in its plan's order. The plan must outlive it.
 class ImageReader {
 public:
   ImageReader(WeightFile &file, const Plan &plan, uint32_t hiddenSize);
 
-  // rows x columns BF16 values.
   [[nodiscard]] metal::MetalBuffer values(uint64_t rows, uint64_t columns, std::string_view label);
-  // A projection of output x input and its bias: the planes of its format
-  // where the plan stores its section, `section`, so; BF16 values otherwise.
+  // BF16 values, or the planes of the sections named `section`, in order.
   [[nodiscard]] ops::DenseWeights affine(uint32_t output, uint32_t input, std::string_view label,
                                          std::string_view section = {});
-  // A LayerNorm's weight and bias over the tower's width.
   [[nodiscard]] ops::LayerNormWeights norm(std::string_view label);
 
 private:
   WeightFile &file_;
   uint32_t hiddenSize_;
-  // The format of each section stored as planes, by its name.
-  std::map<std::string, uint32_t, std::less<>> planes_;
+  // Projections with any section stored as planes, by name.
+  std::map<std::string, std::vector<const Section *>, std::less<>> planes_;
 };
 
-// The metadata every clip mmproj of a tower of this layout states alike,
-// whatever its projector: the architecture and its projector type, under
-// `typeKey` (its converter's: clip.projector_type or
-// clip.vision.projector_type), its sizes, its LayerNorm epsilon (an F32, the
-// tower's `epsilon`) and its normalization (mean and deviation 0.5, x / 127.5
-// - 1 on the 0-255 scale); throws naming what differs. Each tower checks the
-// keys of its own projector after it.
+// Throws, naming what differs. `typeKey`, the projector type's key, depends on the converter.
 void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::string_view projectorType,
                          const ops::VisionLayout &layout, double epsilon);
 
-// Each section of a bound plan and the format it loads in, Q8_0 or Q4_1
-// planes or BF16 values, with its shape, one line each: what its image's
-// record names (WeightFileRecord::formats).
+// One line per section, with its load format and shape, for the image's record.
 [[nodiscard]] std::string imageFormats(const Plan &plan);
 
-// Writes every byte of a bound plan into destination, which is its size.
+[[nodiscard]] std::vector<gguf::Fill> parsedBytes(const Plan &plan);
+
+// `destination` must have exactly the plan's size.
 void writeVision(std::span<uint8_t> destination, const Plan &plan);
 
 } // namespace splash::model::vision

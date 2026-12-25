@@ -42,21 +42,16 @@ from functools import reduce
 from math import gcd
 from pathlib import Path
 
-# The memory that kernels read and write plainly, and why no threadgroup reads
-# there what another one of the dispatch wrote: patterns of the kernels' names,
-# the names that the check gives the memory, and the reason. Some kernel has to
-# need each pattern with each name. Memory of a kernel that fences for the
-# device, as a handoff does, is marked (handed over) where both sides reach it
-# through coherent(device) pointers and (fenced) where not, so that a kernel
-# which starts to hand over, or stops, leaves its entry.
+# Kernel name patterns, memory names, and why no threadgroup reads there what another
+# wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_q80_dense_*residual* gguf_prefill_q41_dense_*residual* ane_ffn_join",
+        "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join",
         "output",
         "each thread adds to its own elements",
     ),
     (
-        "hyper_connection_combine loop_adapter_* ngram_embedding_conv",
+        "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*",
         "streams",
         "each thread rewrites its own elements",
     ),
@@ -78,6 +73,12 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread rewrites its own token's",
     ),
     (
+        "gguf_matrix_ranked_*",
+        "ranked (unfenced)",
+        "a floor another threadgroup has raised since is a floor still; the norms are of the dispatch before",
+    ),
+    ("logit_finish", "ranks", "one thread rewrites its row's floor"),
+    (
         "decode_accept_tree decode_sample_thinking_cutoff",
         "tokens",
         "a thread rewrites the rows of its own lane",
@@ -88,17 +89,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a thread moves its own column of the rows of a lane's path in a KV head",
     ),
     (
-        "block_indexer_commit ngram_embedding_conv short_convolution"
+        "block_indexer_commit ngram_embedding_conv* short_convolution"
         " short_convolution_pair short_convolution_sum",
         "*lanes",
         "a lane's state before the step and the one after it are two entries of its"
         " own, of as many as the dispatch says",
-    ),
-    (
-        "prefill_gdn_solve*",
-        "blocks, last_block",
-        "a thread reads its own cells of its key head's block, or zeroes those past"
-        " the run's last row",
     ),
     (
         "block_residual_mix_convolved block_residual_mix_norm_convolved",
@@ -106,7 +101,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup reads back the row it wrote",
     ),
     (
-        "block_indexer_select block_indexer_select_tree",
+        "block_indexer_select block_indexer_select_codes block_indexer_select_tree",
         "mask",
         "a threadgroup has its row's bitmap to itself",
     ),
@@ -128,9 +123,14 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " reduce, a dispatch later, reads the partials and writes over the queries",
     ),
     (
-        "attention_q8q_split*",
+        "attention_q8q_split* attention_*_lanes*",
         "partials",
         "a split's query codes lie in its own slot, which its partials then take",
+    ),
+    (
+        "attention_*_lanes*",
+        "statistics",
+        "a lane's part never resumes, so it only writes its own slot",
     ),
     (
         "attention_*_chunk*",
@@ -149,15 +149,14 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup reads back the rows it wrote",
     ),
     (
-        "hyper_connection_combine_norm_loaded_*",
-        "streams, weights",
+        "hyper_connection_combine*_norm_loaded_* hyper_connection_combine*_norm_codes_*",
+        "streams",
         "a threadgroup has its row to itself",
     ),
     (
         "hyper_connection_combine_norm_streams*",
-        "streams (fenced), weights (fenced)",
-        "a threadgroup rewrites its own stream of its rows, and the last of a row's"
-        " to arrive writes the weights that all read before they arrived",
+        "streams (fenced)",
+        "a threadgroup rewrites its own stream of its rows",
     ),
     (
         "moe_expert_gguf_*_chained*",
@@ -189,18 +188,11 @@ NO_USE = ("air.is_function_constant", "llvm.assume", "llvm.exper", "llvm.lifetim
 SCALARS = {"i1": 1, "i8": 1, "i16": 2, "half": 2, "bfloat": 2}
 SCALARS |= {"i32": 4, "float": 4, "i64": 8, "double": 8}
 
-# An integer is followed as (stride, rest): rest plus any multiple of the stride.
-# So (0, 3) is 3 and (1, 0) anything, and where lane l's buffers are entries
-# 2 l and 2 l + 1 of a table (kernels/common/lane_table.h), those are (2, 0) and
-# (2, 1), which are never the same.
+# (stride, rest): rest plus any multiple of the stride; (0, 3) is 3, (1, 0) anything.
 Number = tuple[int, int]
 ANY: Number = (1, 0)
-# The memory that a function names (a place) is an argument's, by its index, a
-# variable's, by its name, or what the pointer stored at an address points to.
-# An address is a place and the bytes into it, which are ANY in device memory,
-# of which only the place counts. A value that the check does not follow is an
-# address in UNKNOWN; most are numbers, and one that is used as the address of
-# device memory fails the kernel.
+# A place is an argument's index, a variable's name or what a stored pointer names; an
+# address is a place and the bytes into it, ANY in device memory.
 Place = int | str | tuple
 Address = tuple[Place, Number]
 UNKNOWN: Address = ("?", ANY)
@@ -325,10 +317,8 @@ class Function:
         self.code: list[tuple] = []
         # The integers so far of which more is known than ANY.
         self.numbers: dict[str, Number] = {}
-        # Its uses of memory, each with the function that makes it, and the
-        # functions with a pointer to a buffer whose memory is not known; how
-        # often it fences for the device; the addresses it returns, and those
-        # it leaves where its arguments point.
+        # Its uses of memory by function, the functions whose pointer to a buffer is not
+        # known, its device fences, and the addresses it returns or leaves.
         self.uses: dict[tuple[str, Place], str] = {}
         self.lost: set[str] = set()
         self.fences = 0
@@ -486,9 +476,8 @@ class Module:
                     names[constant(parts[0])] = argument_name[2:-1]
 
     def follow(self, name: str) -> Function:
-        """The function, its uses of memory known: addresses are followed from
-        its arguments through its instructions, variables and calls until
-        nothing is new."""
+        """The function, its uses of memory known: addresses are followed through its
+        instructions, variables and calls until nothing is new."""
         function = self.functions[name]
         if name in self.followed:
             return function
@@ -559,12 +548,13 @@ class Module:
                 # Its tensors, over device (dv) or threadgroup (tg) memory, are the
                 # pointers that the constant 2 follows; one that names none asks
                 # about a cooperative tensor alone.
+                named = len(re.findall(r"_(?:dv|tg)(?=_)", callee))
                 tensors = [
                     pointers
                     for pointers, operand, kind in zip(actual, given, given[1:])
-                    if "*" in operand and constant(kind) == 2
+                    if named and "*" in operand and constant(kind) == 2
                 ]
-                if len(tensors) != len(re.findall(r"_(?:dv|tg)(?=_)", callee)):
+                if len(tensors) != named:
                     raise ValueError(f"unknown operands of {callee} in {name}")
                 for tensor in set().union(*tensors):
                     use(use_of(callee), load(tensor))

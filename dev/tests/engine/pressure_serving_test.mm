@@ -1,19 +1,5 @@
-// The memory books under a scripted host on Metal (DESIGN §7.11, V.md §4.2,
-// amend/V.md binding 9): a synthetic MoE target whose experts stream, started
-// by ServingRuntime::start as serve starts it, its host a script the test
-// moves, request frames into its native loop and the production control pass
-// between commands. Bytes and counts only, so shader validation and the
-// machine's speed do not change the verdicts. Minutes on the Studio or the M5
-// Pro, under the machine's GPU lock.
-//
-// The target is the synthetic Qwen3.6-35B-A3B geometry (SyntheticModels.hpp
-// moeConfig, 128 routed experts a layer; HiSparse off): its automatic store
-// streams in several chunks under a budget a byte short of the whole model's
-// minimum, below the one that holds every expert, which adds the KV of the
-// first 64K tokens (a store --expert-memory sizes neither grows nor shrinks).
-// The synthetic Flash-Next (flashNextConfig) does not start here: its hidden
-// state of 256 values has no hyper-connection norm kernel
-// (HyperConnection.cpp, 2560 only), which a start's warm-up runs.
+// The memory books of a synthetic Qwen3.6-35B-A3B that streams its experts, started as serve starts it, under a
+// scripted host. Bytes and counts only, which shader validation and the machine's speed do not change.
 
 #include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
@@ -56,6 +42,7 @@ const char *gMetallib = nullptr;
 
 // The Mac around the engine, as the test moves it.
 struct Host final {
+  // Without swapping.
   uint64_t availableBytes = 64 * kGiB;
   MemoryPressure pressure = MemoryPressure::Normal;
 };
@@ -68,11 +55,15 @@ struct Served final {
     config.resources = test::moeConfig(gMetallib, root);
     uint64_t whole = 0;
     static_cast<void>(test::capturedStderr([&] {
-      whole = RuntimeResources::create(config.resources, 0)->memoryPlan().breakdown().minimumRequiredBytes;
+      const auto resources = RuntimeResources::create(config.resources, 0);
+      const model::ModelMemoryPlan &plan = resources->memoryPlan().model().footprint.runtime;
+      // Of the plan that joins no experts, which a start short of memory takes before it streams them.
+      whole = resources->memoryPlan().breakdown().minimumRequiredBytes -
+              (plan.joinsExperts ? plan.joinedExpertBytes : 0);
     }));
     config.resources.maximumMemoryBytes = whole - 1;
     config.resources.hostMemory = [host = host] {
-      return std::optional<HostMemory>(HostMemory{host->availableBytes, host->availableBytes});
+      return std::optional<HostMemory>(HostMemory{host->availableBytes, host->availableBytes, 8 * kGiB});
     };
     config.resources.memoryPressure = [host = host] { return host->pressure; };
     log = test::capturedStderr([&] {
@@ -232,15 +223,13 @@ void testEpisodesKeepTheBooks() {
   require(!served.loop().connectionMustClose(), "the engine failed under the host's episodes");
 }
 
-// A start short of host memory (amend/V.md A109): the host leaves less than
-// the store's cap at start, the store starts below it; once the host frees,
-// free room grows every unit it admits in one pass: the store is at its cap
-// within two settled control passes and the host's settling.
+// A store started below its cap reaches it within two settled control passes once the host frees.
 void testShortStartRegrowsWhenTheHostFrees() {
   const test::TemporaryDirectory root("splash-pressure-short-start");
   auto host = std::make_shared<Host>();
   const uint64_t physical = metal::probeDeviceCapabilities().physicalMemoryBytes;
-  host->availableBytes = EngineMemoryPolicy::hostSpareReserveBytes(physical) + kHostMarginBytes;
+  // Room for the store's floor, a buffer of a little over 1 GiB, past the reserve.
+  host->availableBytes = EngineMemoryPolicy::hostSpareReserveBytes(physical) + kHostMarginBytes + (uint64_t{128} << 20);
   Served served(root.path(), host);
   const model::ExpertStoreStats start = served.store();
   require(start.chunks < start.capChunks, "a start short of host memory held the store at its cap, " +

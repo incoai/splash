@@ -1,18 +1,7 @@
 #include "metal/kernels/common/gdn_decode.h"
 
-// A lane's state after the first `rows` rows of the path it accepted of its
-// step (`retained_rows`, the row mask its acceptance wrote, metal/abi/
-// VerifyTree.h), the one its next step folds when the lane retained exactly
-// those, of one value head of one layer: those rows of the step's tape
-// (`tape`, every layer's, of the cell the step wrote) folded into the state
-// before them (that cell's state, `state`), and the convolution rows they
-// leave, as the next step's prologue carries them, in `fold`, a cached
-// state's cell: the rows at the lane cell's offsets, the recurrent state as
-// the codes ops::StateCodec makes of it as the lane's cell would store it
-// (the codec's arithmetic, common/state_codec.h, on the values the fold's
-// lanes hold, gdn_first_column), or as the lane's cell would hold it with
-// Exact (--cached-states exact). Nothing when the path holds fewer rows.
-// Grid {value heads, layers}.
+// Folds the first `rows` rows of a lane's accepted path into the state before them, written to `fold` as the
+// lane's cell stores it (Exact: as it runs). Nothing when the path holds fewer. Grid {value heads, layers}.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, class State, bool Exact = false>
 inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                            device uchar *tape, device const uint *retained_rows,
@@ -32,8 +21,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   for (uint token = simd_group; token < rows; token += kDecodeSimdgroups)
     gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_TARGET_VERIFY_ROWS>(
         step, pending, token, splash_path_row(path, token), value_head, lane);
-  // The head's v channels, and its key head's q and k channels from the first
-  // of the key head's value heads.
+  // The q and k channels go with the first of the key head's value heads.
   if (simd_group < SPLASH_GDN_CONVOLUTION_TAPS - 1) {
     const GdnConvHistory history = gdn_conv_history(
         reinterpret_cast<device const bfloat *>(state + ulong(layer) * params.conv_layer_bytes), step.inputs,
@@ -78,7 +66,6 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   }
 }
 
-// Each entry of kDecodeSimdgroups simdgroups (gdn_sg16.metal: of sixteen).
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
   GDN_DECODE_STATES(GDN_DECODE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, kDecodeSimdgroups, W)
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
@@ -86,11 +73,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                     kDecodeSimdgroups, Layout, W)
 GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
 
-// The fold of a step's rows alone (GDN::addFold), over an fp32 state and, as
-// Name_bf16_state, a bf16 one, for each head layout (SPLASH_GDN_HEAD_LAYOUTS):
-// it reads no packed rows, so shapes of one layout share it. The
-// verify_gdn_fold_exact... kernels fold into a cached state in the running
-// format (--cached-states exact).
+// Reads no packed rows, so shapes of one head layout share it.
 #define GDN_FOLD_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, State, Exact) \
   kernel void Name(device const uchar *state [[buffer(0)]], device uchar *fold [[buffer(1)]], \
       device uchar *tape [[buffer(2)]], device const uint *retained_rows [[buffer(3)]], \

@@ -3,13 +3,14 @@ production is server/protocol.py."""
 
 import array
 import json
+import os
 import struct
 from dataclasses import replace
 
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIII16s")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -69,7 +70,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             )
         case wire.ReadyEvent():
             return wire.FrameType.READY, struct.pack(
-                f"<IIBIII{len(event.stop_token_ids)}I",
+                f"<IIBIII{len(event.stop_token_ids)}I{len(os.fsencode(event.replies_file or ''))}s",
                 event.max_concurrent_requests,
                 event.max_context_tokens,
                 event.vision,
@@ -77,6 +78,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 event.mask_rows,
                 len(event.stop_token_ids),
                 *event.stop_token_ids,
+                os.fsencode(event.replies_file or ""),
             )
         case wire.StartFailedEvent():
             return wire.FrameType.START_FAILED, struct.pack(
@@ -211,6 +213,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_also_ends,
         head_tokens,
         thinking_start_count,
+        call_tag,
+        call_mark,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
@@ -281,6 +285,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
+        (call_tag, *_words(call_mark, 0, 4)),
     )
 
 

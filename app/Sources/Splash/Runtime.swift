@@ -15,9 +15,7 @@ final class ShellSettings: Sendable {
     }
 }
 
-/// The Splash runtime the app runs: the packaged release tree inside the app bundle, or, for
-/// development, the tree `SPLASH_RUNTIME` names (a packaged tree or a source checkout). Its layout
-/// and data folders are the ones `install/paths.py` resolves.
+/// The packaged release tree in the bundle, or the tree `SPLASH_RUNTIME` names, laid out as `install/paths.py` has it.
 struct Runtime: Sendable {
     let root: URL
     /// The settings of the user's login shell the app takes (`takesShellSetting`), once read
@@ -46,19 +44,14 @@ struct Runtime: Sendable {
             .map { root.appending(path: "server/chat-assets/\($0)") }
     }
 
-    /// The folder of the models, as `install/paths.py` has it in the environment the app runs the
-    /// runtime with (`environment`), so that the app lists them where the runtime installs them:
-    /// the one `SPLASH_DATA_DIR` names, else a packaged runtime's Application Support; nil for a
-    /// source checkout, which keeps them in its tree.
+    /// Splash's data folder as `install/paths.py` has it; nil for a source checkout without `SPLASH_DATA_DIR`.
     private var data: URL? {
         environment["SPLASH_DATA_DIR"].flatMap(Self.dataDirectory)
             ?? (packaged ? URL.applicationSupportDirectory.appending(path: "Splash") : nil)
     }
     /// Where installed models' selection links live.
     var models: URL { data?.appending(path: "models") ?? root.appending(path: "install/models") }
-    /// Where `splash serve` keeps its locks and serve records, as `install/paths.py` has it: a
-    /// packaged runtime's Application Support, whatever `SPLASH_DATA_DIR` names, so that every
-    /// server sees the others' and an upgrade sees them all; a source checkout's tree.
+    /// The locks and serve records, whatever `SPLASH_DATA_DIR` names, so that every server sees the others'.
     var locks: URL {
         packaged ? URL.applicationSupportDirectory.appending(path: "Splash/runtime") : root.appending(path: "build/runtime")
     }
@@ -101,26 +94,22 @@ struct Runtime: Sendable {
                       + sourceFlags(settings.textOnly) + ["--", path])
     }
 
-    /// The command line that fetches the loop adapter `adapter`, `OWNER/REPO:FOLDER`, into the
-    /// Hugging Face cache for a start to serve it offline, reporting download progress as JSON
-    /// lines; one the cache holds is taken without asking Hugging Face.
+    /// Fetches the loop adapter `OWNER/REPO:FOLDER` into the Hugging Face cache, reporting progress as JSON lines.
     func loopAdapterCommand(_ adapter: String) -> [String] {
         scriptCommand("install/models.py", ["prepare", "--json-progress", "--loop-adapter", adapter])
     }
 
-    /// The command line of the installer removing `model`, an installed one. Named alone, the model
-    /// takes every installation of it, Text only's included (`install/upstream.py` `_selections_of`);
-    /// `textOnly` names the one a model installed with Text only alone has (`InstalledModel.textOnly`),
-    /// as the model alone names no installation then.
-    func removeCommand(_ model: String, textOnly: Bool = false) -> [String] {
-        scriptCommand("install/models.py", ["--model", model] + sourceFlags(textOnly) + ["remove"])
+    /// Removes every installation of `model`.
+    func removeCommand(_ model: String) -> [String] {
+        scriptCommand("install/models.py", ["--model", model, "remove"])
     }
 
-    /// Removal unlinks the requested selection last. Hold the link itself, not its assembly:
-    /// a missing file, a scan error or a temporarily moved link must not erase the model's choices.
-    func trackRemoval(_ model: String, textOnly: Bool) -> (() -> Bool)? {
-        let name = textOnly ? ".selections/" + Self.textOnlySelection(model) : model
-        let path = models.appending(path: name).path
+    /// Whether a removal went through, told by the link it unlinks last: files missing or a link moved are no removal.
+    func trackRemoval(_ model: String) -> (() -> Bool)? {
+        let links = [model, ".selections/" + Self.textOnlySelection(model)].map { models.appending(path: $0) }
+        guard let path = links.first(where: {
+            FileManager.default.fileExists(atPath: $0.appending(path: "model.json").path)
+        })?.path else { return nil }
         let descriptor = open(path, O_SYMLINK | O_EVTONLY | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         let link = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -136,10 +125,7 @@ struct Runtime: Sendable {
         textOnly ? ["--language-only"] : []
     }
 
-    /// Whether `pid` runs this runtime's installer as an app starts it (`installCommand`), for any
-    /// model, as the kernel keeps its arguments; `splash serve` runs it with others. Its program is
-    /// left out: an interpreter can start another in its place, under the same ID and arguments,
-    /// as a framework build of Python does.
+    /// Whether `pid` is this runtime's installer, of any model; the program can differ, as an interpreter can start another.
     func runsInstaller(_ pid: pid_t) -> Bool {
         guard let arguments = processArguments(pid), let flag = arguments.firstIndex(of: "--model"),
               flag + 1 < arguments.endIndex
@@ -154,9 +140,7 @@ struct Runtime: Sendable {
         scriptCommand("install/cached.py", ["--models", models.path])
     }
 
-    /// The command line that only brings up to date the records of the installations an earlier
-    /// release made, by which the options of each are offered (`install/cached.py --records`),
-    /// those of the model `first` before the others'.
+    /// Only brings the records of an earlier release's installations up to date, the model `first` before the others.
     func recordsCommand(first: String?) -> [String] {
         scriptCommand("install/cached.py", ["--models", models.path, "--records"] + (first.map { ["--first", $0] } ?? []))
     }
@@ -167,16 +151,7 @@ struct Runtime: Sendable {
         [python.path, "-I", "-B", "-u", root.appending(path: script).path] + arguments
     }
 
-    /// The environment of the programs the app runs: `userEnvironment`, kept from the user's
-    /// site-packages in the programs Python starts, with the app's own home as their HOME. Run
-    /// with -B, the launcher keeps them from writing bytecode.
-    ///
-    /// A packaged runtime keeps its data in its HOME's Application Support (install/paths.py),
-    /// the serve records the app reads among them, and the app reads them in its own home, which
-    /// Foundation gives whatever HOME says: the account's. Told it, the runtime writes where the
-    /// app reads, whatever HOME the app was opened with (open --env HOME=…). Where the folder
-    /// `SPLASH_DATA_DIR` names holds the models instead, the app lists them as this environment
-    /// names it too (`data`).
+    /// For the programs the app runs: with the HOME Foundation gives the app, where it reads the records they write.
     var environment: [String: String] {
         var environment = userEnvironment
         environment["HOME"] = URL.homeDirectory.path
@@ -187,12 +162,7 @@ struct Runtime: Sendable {
         return environment
     }
 
-    /// The settings of the user's login shell an app doesn't get, as `shell` has them started as
-    /// a terminal starts it, interactive: the variables `takesShellSetting` names, such as where
-    /// the Hugging Face cache is, the token, Splash's data folder and a proxy. They come through a pipe, never a file,
-    /// and the shell gives those alone (`shellSettingsCommand`), so that no other variable, a
-    /// secret among them, leaves it. None where it gives none within `limit`, which then stops it:
-    /// the launch waits for this, and 5 s outlasts an rc file that loads a version manager.
+    /// The login shell's settings an app doesn't get (`takesShellSetting`), and no others; none after `limit`.
     @MainActor
     static func readShellSettings(_ shell: Shell, environment: [String: String] = ProcessInfo.processInfo.environment,
                                   limit: Duration = .seconds(5)) async -> [String: String] {
@@ -224,10 +194,7 @@ struct Runtime: Sendable {
         return shellSettings(in: data, between: marker)
     }
 
-    /// Whether the app takes the login shell's variable `name`: those the Hugging Face tools read,
-    /// by their `HF_` and `HUGGINGFACE_` prefixes, the token's older name, where caches go, which
-    /// holds the Hugging Face cache unless `HF_HOME` says otherwise, and Splash's data folder, so
-    /// that the app's models and locks are those of `splash` in a terminal.
+    /// Those of the Hugging Face tools, the proxies, the caches' folder and Splash's data folder.
     nonisolated static func takesShellSetting(_ name: String) -> Bool {
         shellSettingPrefixes.contains { name.hasPrefix($0) } || shellSettingNames.contains(name)
     }
@@ -238,9 +205,7 @@ struct Runtime: Sendable {
     private nonisolated static let shellSettingNames = ["HUGGING_FACE_HUB_TOKEN", "XDG_CACHE_HOME", "SPLASH_DATA_DIR"]
         + ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].flatMap { [$0, $0.uppercased()] }
 
-    /// The command the login shell runs to give the variables the app takes, each `NAME=value`
-    /// and a NUL: zsh, which every Mac has, picks them by name from the environment the shell
-    /// gives it, whatever their values hold, newlines or other bytes.
+    /// Prints those variables, a NUL after each; zsh picks them by name, whatever their values hold.
     nonisolated static var shellSettingsCommand: String {
         let pattern = (shellSettingPrefixes + shellSettingNames.map { $0 + "=" }).joined(separator: "|")
         return #"/bin/zsh -f -c 'print -rN -- ${(M)${(0)"$(/usr/bin/env -0)"}:#("# + pattern + #")*}'"#
@@ -262,9 +227,7 @@ struct Runtime: Sendable {
         return settings
     }
 
-    /// The app's own environment (an app does not get the shell's), without an API key the server
-    /// would require of the app: the drawer's terminals', whose commands are the user's, finding
-    /// the user's site-packages as in their terminal.
+    /// The app's own environment for the drawer's terminals, without an API key a server started there would require.
     var userEnvironment: [String: String] {
         var environment = ProcessInfo.processInfo.environment
         environment.removeValue(forKey: "SPLASH_API_KEY")
@@ -295,11 +258,16 @@ struct Runtime: Sendable {
         let sources: Sources?
         let visionFormat: String?
         let visionUnavailable: String?
+        let towerSources: Int?
         let quantizableWeights: Bool?
         let reasoning: ModelReasoning?
 
+        /// The files it was made of: a start derives a GGUF's metadata again, as after the data folder was renamed.
+        var originals: [String: File] { files.filter { !$0.value.path.contains("/.metadata/") } }
+
         enum CodingKeys: String, CodingKey {
             case model, family, files, sources, visionFormat = "vision_format", visionUnavailable = "vision_unavailable"
+            case towerSources = "tower_sources"
             case quantizableWeights = "quantizable_weights", reasoning
         }
     }
@@ -309,25 +277,21 @@ struct Runtime: Sendable {
         return try? JSONDecoder().decode(Record.self, from: data)
     }
 
-    /// The models installed here: each selection link's assembly record names its model and its
-    /// family; the model is on this Mac while every file the record names is, its links followed
-    /// (as `present` in `install/cached.py` has it): a model whose files were deleted, as from the
-    /// Hugging Face cache, is not listed, and installs again once the cache holds it again or it is
-    /// downloaded again. A model installed with Text only alone, as the app downloads one with it on
-    /// (`installCommand`), is listed by the selection link of that option's hash
-    /// (`textOnlySelection`): a GGUF without a vision projector of a family with a vision tower
-    /// installs no other way. A selection with other options than the app's is not listed.
+    /// The models the selection links name; of links named by a hash, only those of Text only alone.
     func installedModels() -> [InstalledModel] {
         let manager = FileManager.default
         let installed = { (link: URL) -> InstalledModel? in
-            guard let record = assembly(link),
-                  record.files.values.allSatisfy({ manager.fileExists(atPath: $0.path) })
-            else { return nil }
+            guard let record = assembly(link) else { return nil }
             // An assembly can link one file under two names (a checkpoint's vision tower).
             let files = Dictionary(record.files.values.map { ($0.path, $0.bytes) }) { first, _ in first }
-            return InstalledModel(id: record.model, bytes: files.values.reduce(0, +), family: record.family,
+            let gone = record.originals.filter { !manager.fileExists(atPath: $0.value.path) }
+            // The model's own folder before its draft's.
+            let missing = (gone.first { $0.key.hasPrefix("target/") } ?? gone.min { $0.key < $1.key })?.value.path
+            return InstalledModel(id: record.model, bytes: files.values.reduce(0, +),
+                                  missingFrom: missing.map(Self.folder), family: record.family,
                                   draft: record.sources?.draft?.repo,
                                   towerless: record.visionFormat == "none" && record.visionUnavailable == nil,
+                                  refusedTowerSources: record.visionUnavailable == nil ? nil : record.towerSources ?? 1,
                                   quantizableWeights: record.quantizableWeights, reasoning: record.reasoning)
         }
         let owners = (try? manager.contentsOfDirectory(at: models, includingPropertiesForKeys: nil)) ?? []
@@ -342,17 +306,23 @@ struct Runtime: Sendable {
             model.textOnly = true
             return model
         }
-        let listed = named.map { model in
+        let listed = named.compactMap { model -> InstalledModel? in
+            let other = textOnly.first { $0.id == model.id && $0.missingFrom == nil }
+            guard model.missingFrom == nil || other == nil else { return nil }
             var model = model
-            model.textOnlyDraft = textOnly.first { $0.id == model.id }?.draft
+            model.textOnlyDraft = other?.draft
             return model
         }
-        return (listed + textOnly.filter { model in !named.contains { $0.id == model.id } }).sorted { $0.id < $1.id }
+        return (listed + textOnly.filter { model in !listed.contains { $0.id == model.id } }).sorted { $0.id < $1.id }
     }
 
-    /// The name of the selection link `install/models.py` gives `model` with Text only alone
-    /// (`--language-only`, `selection_link`): the SHA-256 of its options' compact JSON. A model ID
-    /// holds nothing JSON escapes.
+    /// The folder that held the file at `path`, of a snapshot's its repository's in the Hugging Face cache.
+    private static func folder(of path: String) -> String {
+        let folder = (path as NSString).deletingLastPathComponent
+        return folder.range(of: "/snapshots/").map { String(folder[..<$0.lowerBound]) } ?? folder
+    }
+
+    /// The selection link `install/models.py` gives `model` with Text only alone: the SHA-256 of its options' compact JSON.
     static func textOnlySelection(_ model: String) -> String {
         SHA256.hash(data: Data(#"["\#(model)",null,true,null]"#.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -385,8 +355,8 @@ struct Runtime: Sendable {
     /// the same target path. A replaced file must not inherit the previous model's options.
     func preparedLocal(_ path: String, settings: ServeSettings) -> InstalledModel? {
         guard let record = assembly(localSelection(path, settings: settings)),
-              record.model == Self.localPath(path), !record.files.isEmpty,
-              record.files.values.allSatisfy(\.current) else { return nil }
+              record.model == Self.localPath(path), !record.originals.isEmpty,
+              record.originals.values.allSatisfy(\.current) else { return nil }
         return InstalledModel(id: path, family: record.family, quantizableWeights: record.quantizableWeights,
                               reasoning: record.reasoning)
     }
@@ -421,17 +391,13 @@ struct Runtime: Sendable {
         return (try? JSONDecoder().decode(Owner.self, from: data))?.pid
     }
 
-    /// What the launcher serving `port`, or the server it runs as, last wrote of its start, its
-    /// engine's relaunch or its stop (`server/serve_record.py`), beside the port's lock; nil before
-    /// one has.
+    /// What the launcher or server on `port` last wrote (`server/serve_record.py`); nil before one has.
     func serveRecord(port: Int) -> ServeRecord? {
         guard let data = try? Data(contentsOf: locks.appending(path: "serve-\(port).json")) else { return nil }
         return try? JSONDecoder().decode(ServeRecord.self, from: data)
     }
 
-    /// Why this Mac cannot run Splash, as the engine's own check says, which the launcher repeats
-    /// before every start; nil where the check passes or gives no reason: it does not start, runs
-    /// past 30 s, or fails saying nothing.
+    /// The engine's own check; nil where it passes or gives no reason within 30 s.
     @MainActor
     func unsupportedReason() async -> String? {
         let output = FileManager.default.temporaryDirectory.appending(path: "splash-device-check-\(UUID().uuidString)")
@@ -486,10 +452,7 @@ private final class PipeOutput: @unchecked Sendable {
     }
 }
 
-/// What a launcher writes of its start, as itself or as the server it runs as: the process, the
-/// phase it is at, while warming how far the warm-up is, and, for a server that ended on a
-/// failure, at its start or once ready, why: the class of the failure, with what it needed against
-/// what it had for a shortfall, and its message.
+/// What a launcher writes of its start, and of the failure that ended it.
 struct ServeRecord: Decodable, Equatable {
     /// Starting; loading the model's weights; running the model once (warming); answering; once
     /// it answered, starting a failed engine again (recovering), then answering again; or failed.
@@ -516,9 +479,7 @@ struct ServeRecord: Decodable, Equatable {
     }
 
     struct Failure: Decodable, Equatable {
-        /// The class of the failure: a `StartFailureKind` name, lowercased, which the engine, the
-        /// launcher or the server writes, or the frontend's own "port", "upgrade", "install" or
-        /// "stopped" (`server/serve_record.py`).
+        /// A `StartFailureKind` name, lowercased, or the frontend's own "port", "upgrade", "install" or "stopped".
         let kind: String
         let message: String
         /// What bounds a memory or context shortfall: "device_memory", "max_memory" or "disk".
@@ -542,25 +503,22 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
     var bytes: Int64?
     /// Whether model files on this Mac are no longer where they were added from.
     var missing = false
+    /// The folder a file of a model Splash installed is gone from; nil while all of them are there.
+    var missingFrom: String?
     /// Its family, as its assembly record names it; nil for model files on this Mac not prepared yet.
     var family: String?
-    /// The repository of its draft, as its assembly record names it: of a draft its family named
-    /// before its own, an installation that a check for updates gives the family's
-    /// (`AppState.awaitingDraft`); nil for model files on this Mac.
+    /// The repository of its draft, as its record names it; nil for model files on this Mac.
     var draft: String?
     /// The draft of its installation with Text only alone where one is beside this one, as `draft`:
     /// the installation a start with that option on serves (`textOnlySelection`).
     var textOnlyDraft: String?
-    /// Whether it is installed with Text only alone (`Runtime.installedModels`): what removes it names
-    /// that option.
+    /// Whether it is the installation with Text only (`Runtime.installedModels`).
     var textOnly = false
-    /// Whether its record names no vision tower, nor why its repository has none Splash serves
-    /// (`vision_format`, `vision_unavailable`): of a family that serves images, an installation
-    /// that a check for updates gives its tower (`AppState.awaitingVision`).
+    /// Whether its record names no vision tower and no reason (`AppState.awaitingVision`).
     var towerless = false
-    /// Whether Weights set to Auto loads any of its weights otherwise than as its files store them
-    /// (its record's `quantizable_weights`); nil for one no start of 1.7.4 has assembled yet, for one
-    /// the engine could not say it of, and for model files on this Mac not prepared.
+    /// How many kinds of source the release that found no tower for it read; nil where its record names no reason.
+    var refusedTowerSources: Int?
+    /// Whether Weights set to Auto loads any of its weights otherwise than as stored; nil where its record doesn't say.
     var quantizableWeights: Bool?
     /// What its own chat template makes of the reasoning efforts (its record's `reasoning`); nil
     /// where its record doesn't say, as `quantizableWeights` is.

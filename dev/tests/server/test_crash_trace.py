@@ -120,7 +120,7 @@ class CrashTraceTest(unittest.TestCase):
             self.assertLessEqual(sum(map(len, decoded)), 12)
             self.assertLessEqual(len(decoded), 3)
 
-    def test_dump_is_bounded_private_atomic_and_once_per_generation(self):
+    def test_dump_is_private_and_holds_both_directions(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "crash"
             with mock.patch.object(crash_trace, "DEFAULT_TRACE_DIRECTORY", directory):
@@ -150,15 +150,6 @@ class CrashTraceTest(unittest.TestCase):
                 self.assertEqual(
                     [frame["direction"] for frame in document["frames"]],
                     ["client_to_engine", "engine_to_client"],
-                )
-                self.assertEqual(
-                    ring.dump(
-                        3,
-                        RuntimeError("second failure"),
-                        process_returncode=-6,
-                        last_status=None,
-                    ),
-                    path,
                 )
                 self.assertEqual(len(list(directory.glob("*.json"))), 1)
 

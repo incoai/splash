@@ -84,9 +84,7 @@ class ServerAccessTests(unittest.TestCase):
                 self.assertTrue(content_type.startswith("text/event-stream"))
                 self.assertIn(b"answer", data)
                 self.assertNotIn(b"test-server-key", data)
-                connection = http.client.HTTPConnection(
-                    *harness.server.server_address, timeout=3
-                )
+                connection = harness.connection()
                 connection.request("POST", path, json.dumps(body), headers)
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)
@@ -179,9 +177,7 @@ class ServerAccessTests(unittest.TestCase):
         }
 
         def exchange(method, headers, body=None, path="/v1/chat/completions"):
-            connection = http.client.HTTPConnection(
-                *harness.server.server_address, timeout=3
-            )
+            connection = harness.connection()
             self.addCleanup(connection.close)
             data = None if body is None else json.dumps(body)
             connection.request(method, path, data, headers)
@@ -240,9 +236,8 @@ class ServerAccessTests(unittest.TestCase):
                     self.assertTrue(
                         headers["Content-Type"].startswith("text/event-stream")
                     )
-        # A page of any other origin is refused before the request is read, a
-        # preflight too, and learns nothing. The refusal names the flag, and
-        # the server prints it once, as the browser hides it from the page.
+        # Before the request is read, a preflight too; printed once, as the browser
+        # hides the refusal from the page.
         with mock.patch.object(http_security, "print_status") as printed:
             for method, extra in (
                 ("POST", key),
@@ -277,9 +272,7 @@ class ServerAccessTests(unittest.TestCase):
         harness = self.harness(allowed_origins=("*",))
         for origin in ("https://anywhere.example", "null"):
             with self.subTest(origin=origin):
-                connection = http.client.HTTPConnection(
-                    *harness.server.server_address, timeout=3
-                )
+                connection = harness.connection()
                 self.addCleanup(connection.close)
                 connection.request("GET", "/v1/models", headers={"Origin": origin})
                 response = connection.getresponse()
@@ -374,7 +367,7 @@ class ServerAccessTests(unittest.TestCase):
             ("Authorization", "Bearer test-server-key"),
             ("x-api-key", "test-server-key"),
         ):
-            connection = http.client.HTTPConnection(*harness.server.server_address)
+            connection = harness.connection()
             self.addCleanup(connection.close)
             connection.putrequest("GET", "/v1/models")
             connection.putheader(name, value)
@@ -483,7 +476,7 @@ class ServerAccessTests(unittest.TestCase):
 
     def test_unauthenticated_request_has_bearer_challenge(self):
         harness = self.harness(api_key="test-server-key")
-        connection = http.client.HTTPConnection(*harness.server.server_address)
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request("GET", "/v1/models")
         response = connection.getresponse()

@@ -86,10 +86,6 @@ void testUnifiedDynamicAudit() {
           "dynamic state/KV budget overflow was accepted");
 }
 
-// The expert store starts at its floor, the 1 GiB of chunks above it the
-// plan's all the same: startup's state may take what the store has not
-// grown into, 512 MiB past the dynamic budget, but not once the store has
-// grown into 768 MiB of it.
 void testStateMayTakeWhatTheStoreHasNotGrownInto() {
   const EngineMemoryPlan memoryPlan = plan(kGiB, 0, 0, 0, kGiB);
   const auto withState = [&](uint64_t stateBytes, uint64_t weightsGrown) {
@@ -135,9 +131,6 @@ void testUnreportedAllocationsCountAgainstReserves() {
           "unreported allocations beyond the reserves were accepted");
 }
 
-// The plan sets the disk tier's state staging aside beside the reserves, so the
-// audit bounds it by that plan: it is neither charged to the reserves nor
-// counted a second time beside the backend's peak that includes it.
 void testStateStagingHasItsOwnBound() {
   // One Qwen3.8-27B state (docs/server.md, SSD cache).
   const uint64_t staging = 187 * kMiB;
@@ -164,9 +157,7 @@ void testStateStagingHasItsOwnBound() {
           "a plan with state staging failed without a started disk tier");
 }
 
-// The prefill FFN's Neural Engine split is planned as a category of its own:
-// the audit bounds it by that plan, apart from the reserves, and passes a
-// start that ran without it.
+// Also for a start that ran without it.
 void testNeuralEngineSplitHasItsOwnBound() {
   // Qwen3.8-27B's split at the M6's share (docs/internals.md, Neural Engine prefill).
   const uint64_t surfaces = 508 * kMiB;
@@ -191,9 +182,7 @@ void testNeuralEngineSplitHasItsOwnBound() {
   require(audit(0, 0).valid, "a start without the split failed its audit");
 }
 
-// The streamed table's row cache is host memory the plan sets aside: the
-// audit bounds it by that plan and counts it toward the hard budget beside
-// Metal's footprint, not toward Metal's categories.
+// Host memory: toward the hard budget, not toward Metal's categories.
 void testStreamedTableHasItsOwnBound() {
   // Flash-Next's PLE table cached in 2 GiB (docs/server.md, PLE table streaming).
   const uint64_t table = 2 * kGiB;
@@ -220,9 +209,7 @@ void testStreamedTableHasItsOwnBound() {
           "a Metal peak that leaves the streamed table no room was accepted");
 }
 
-// A spill-capable target's readers of spilled KV, the hot block cache and a
-// prefill's history staging, are KV memory the plan bounds: each by its own
-// plan, together within the dynamic budget.
+// Each by its own plan, together within the dynamic budget.
 void testSpilledKvReadersHaveTheirBounds() {
   DeviceCapabilities device;
   device.deviceName = "test";
@@ -285,8 +272,6 @@ void testFixedCategoryAndPeakFailures() {
 }
 
 // The reserves bound the memory no category covers; they do not predict it.
-// A correct warmup passes whatever part of them that memory takes, however
-// small the model, and a device peak the accounting misses still fails.
 void testDevicePeakDeviationExcludesReserves() {
   DeviceCapabilities device;
   device.deviceName = "test";
