@@ -188,6 +188,13 @@ bool Engine::flushRestorePoints() {
   return writeBehind_.flush();
 }
 
+bool Engine::flushRestorePointsForRelease() {
+  if (weightsWriting())
+    return false;
+  static_cast<void>(cache_.pollTransfers());
+  return writeBehind_.flushForRelease();
+}
+
 bool Engine::tick(double now) {
   holds(now);
   scheduler_.promoteStarved(now, passCommand_.progress());
@@ -2181,6 +2188,9 @@ void Engine::sweepTerminal(double now) {
 }
 
 bool Engine::releaseIdleWeights(double now) {
+  // The idle release waits for the restore points to reach the SSD cache. The memory governor's drain of a released engine only takes units whose copies landed, so the next request reads its prefix back; releasing first let that drain take units whose copies had not landed, and a sleep in between lost them. The next control pass asks again, and the weights stay held meanwhile.
+  if (weights_.value().releaseDue(idle(), now - idleSinceMilliseconds_) && !flushRestorePointsForRelease())
+    return false;
   return weights_.value().release(idle(), now - idleSinceMilliseconds_);
 }
 

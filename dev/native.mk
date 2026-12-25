@@ -172,6 +172,7 @@ $T/engine: dev/tests/engine/engine_requests_test.cpp dev/tests/engine/engine_che
 	dev/tests/engine/engine_commands_test.cpp dev/tests/engine/engine_memory_test.cpp \
 	dev/tests/engine/engine_spill_test.cpp dev/tests/engine/engine_disk_test.cpp \
 	dev/tests/engine/engine_memory_rules_test.cpp dev/tests/engine/engine_release_property_test.cpp \
+	dev/tests/engine/engine_release_cache_test.cpp \
 	dev/tests/engine/TimingProfile.cpp dev/tests/engine/engine_test_main.cpp
 $T/elastic-kv-pool: dev/tests/engine/elastic_kv_pool_test.cpp
 $T/protocol: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/protocol_test.cpp

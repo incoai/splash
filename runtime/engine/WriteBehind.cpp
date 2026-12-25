@@ -87,6 +87,12 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
 bool WriteBehind::flush() {
   if (!cache_.persistent())
     return true;
+  return stepAll(false);
+}
+
+bool WriteBehind::flushForRelease() { return stepAll(true); }
+
+bool WriteBehind::stepAll(bool forRelease) {
   // The points a spent write budget holds back are refused together, once no write is left to wait for.
   for (auto point = waiting_.end(); point != waiting_.begin();) {
     const PersistStatus status = cache_.persist((--point)->block);
@@ -95,11 +101,19 @@ bool WriteBehind::flush() {
     else if (status == PersistStatus::Started || cache_.takesCacheWrites())
       return false;
   }
-  if (!waiting_.empty())
-    logLine("Persistent cache: ", waiting_.size(), " restore points not written at the stop, as the write budget "
-            "(--max-cache-disk-writes) is spent; the next start takes back what reached the disk before.");
-  counters_.refused += waiting_.size();
-  waiting_.clear();
+  if (!waiting_.empty()) {
+    if (cache_.persistent()) {
+      if (forRelease)
+        logLine("Persistent cache: ", waiting_.size(),
+                " restore points not written before the release, as the write budget (--max-cache-disk-writes) is "
+                "spent; the release drops them.");
+      else
+        logLine("Persistent cache: ", waiting_.size(), " restore points not written at the stop, as the write budget "
+                "(--max-cache-disk-writes) is spent; the next start takes back what reached the disk before.");
+    }
+    counters_.refused += waiting_.size();
+    waiting_.clear();
+  }
   return true;
 }
 

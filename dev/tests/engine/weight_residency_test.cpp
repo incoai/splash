@@ -84,6 +84,29 @@ void testReleaseOnlyHeldWeightsOfAnIdleEngine() {
           "a release request did not release held weights at once");
 }
 
+// releaseDue is the release's own gate: held, idle, and, with an idle time given, the idle time reached. The engine asks it before flushing the restore points, so an idle release whose write-back has not landed waits without releasing.
+void testReleaseDueFollowsTheReleaseRules() {
+  Weights weights;
+  WeightResidency residency(
+      {.weights = &weights, .admit = test::admitAll, .idleReleaseMilliseconds = 1000.0});
+  require(!residency.releaseDue(false, 5000.0) && !residency.releaseDue(false, std::nullopt),
+          "releaseDue said a busy engine was due");
+  require(!residency.releaseDue(true, 999.0) && residency.releaseDue(true, std::nullopt),
+          "releaseDue did not separate the idle time from a release request");
+  require(residency.releaseDue(true, 1000.0), "releaseDue missed the idle time");
+  require(residency.release(true, 1000.0) && !residency.releaseDue(true, 5000.0) &&
+              !residency.releaseDue(true, std::nullopt),
+          "releaseDue said released weights were due");
+  require(residency.restore(1200.0) == AllocationFailure::None && !residency.releaseDue(true, std::nullopt),
+          "releaseDue said weights under restore were due");
+  restoreAll(residency, 1300.0);
+  require(!residency.releaseDue(true, 999.0) && residency.releaseDue(true, std::nullopt),
+          "releaseDue took a restored residency's idle time from a release request");
+  WeightResidency off({.weights = &weights, .admit = test::admitAll});
+  require(!off.releaseDue(true, 1e18) && off.releaseDue(true, std::nullopt),
+          "with the idle release off, releaseDue went idle or kept a release request");
+}
+
 // A restore takes back an image a call; the last counts it; the snapshot
 // follows it.
 void testRestoreTakesBackAPartACall() {
@@ -248,6 +271,7 @@ int main(int argc, char **argv) {
   static constexpr test::TestCase kTests[] = {
       {"testResidencyNeedsItsWeightsAndAdmission", testResidencyNeedsItsWeightsAndAdmission},
       {"testReleaseOnlyHeldWeightsOfAnIdleEngine", testReleaseOnlyHeldWeightsOfAnIdleEngine},
+      {"testReleaseDueFollowsTheReleaseRules", testReleaseDueFollowsTheReleaseRules},
       {"testRestoreTakesBackAPartACall", testRestoreTakesBackAPartACall},
       {"testARefusedRestoreGivesTheFailure", testARefusedRestoreGivesTheFailure},
       {"testTheStorePartComesBackInOneAdmissionAfterTheImages",
