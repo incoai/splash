@@ -57,15 +57,21 @@ static inline void gguf_copy_k_head(device const uchar *blk, device uchar *meta)
   device const uint *head = (device const uint *)blk;
   *(device uint4 *)meta = uint4(head[0], head[1], head[2], head[3]);
 }
-// A uniform Q4_K block's meta unit, o the fp16 nearest its min over s. Any other block gets a NaN scale, which the
+// A uniform Q4_K block's meta unit, in fp16 o the nearest its min over s. Any other block gets a NaN scale, which the
 // loader refuses.
-static inline void gguf_repack_uniform_meta(device const uchar *blk, device uchar *meta) {
+static inline void gguf_repack_uniform_meta(device const uchar *blk, uint layout, device uchar *meta) {
   const uint4 head = *(device const packed_uint4 *)blk;
   const half2 d = as_type<half2>(head.x);
+  if (layout == GGUF_FMT_Q4K_UNIFORM_F32) {
+    const float2 pair = float2(d) * float2(float(head.y & 63), -float(head.z & 63));
+    const bool uniform = quant_uniform_q4k(layout, head.y, head.z, head.w);
+    *(device uint2 *)meta = uniform ? as_type<uint2>(pair) : uint2(0x7FC00000u);
+    return;
+  }
   const float min = -float(d.y) * float(head.z & 63);
   const bool scaled = (head.x & 0x7FFFu) != 0;
   const half o = scaled ? half(min / float(d.x)) : 0.0h;
-  const bool uniform = quant_uniform_q4k(head.y, head.z, head.w) && (scaled || min == 0.0f);
+  const bool uniform = quant_uniform_q4k(layout, head.y, head.z, head.w) && (scaled || min == 0.0f);
   *(device ushort2 *)meta = uniform ? ushort2(head.x, as_type<ushort>(o)) : ushort2(0x7E00);
 }
 // Group j of an MLX affine or zero-point block: element e is code 32 j + e of the bit string at `codes`.
@@ -139,10 +145,11 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
   device const uchar *blk = row + ulong(b) * f.block_bytes;
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
   device uchar *out0 = o.out0, *out1 = o.out1, *meta = o.meta;
-  if (layout == GGUF_FMT_Q4K_UNIFORM) {
+  if (quant_uniform_format(layout)) {
     gguf_repack_k_words(blk, 16, false, j, out0, out1);
-    meta = meta_plane + quant_tile_index(n, b, G / f.meta_groups) * QUANT_UNIFORM_META_BYTES;
-    if (j == 0) gguf_repack_uniform_meta(blk, meta);
+    meta = meta_plane + quant_tile_index(n, b, G / f.meta_groups) *
+                            (layout == GGUF_FMT_Q4K_UNIFORM ? QUANT_UNIFORM_META_BYTES : QUANT_UNIFORM_F32_META_BYTES);
+    if (j == 0) gguf_repack_uniform_meta(blk, layout, meta);
     return;
   }
   if (layout != fmt) {

@@ -137,7 +137,7 @@ inline uint quant_scale_pair(packed_uint4 bytes, ushort j) {
   return word >> (16u * (j & 1));
 }
 
-// Q4_K: plane0 4-bit codes; meta the header, or (s, o) of GGUF_FMT_Q4K_UNIFORM.
+// Q4_K: plane0 4-bit codes; meta the header, (s, o) of GGUF_FMT_Q4K_UNIFORM or (s, min) of GGUF_FMT_Q4K_UNIFORM_F32.
 template <class Header> struct QuantQ4K {
   QUANT_FORMAT_META(GGUF_FMT_Q4K, QuantLinear, 0, 32, false, false, sizeof(Header));
   struct Payload { uint4 a; }; typedef uint Chunk; typedef Header Meta;
@@ -148,11 +148,13 @@ template <class Header> struct QuantQ4K {
   static uint4 codes(Chunk q) { return quant_nibble_pairs(q); }
   static QuantCoef coef(Meta hdr, ushort j) {
     if constexpr (metal::is_same<Meta, half2>::value) return {float2(hdr.x), float2(float(hdr.x) * float(hdr.y))};
+    else if constexpr (metal::is_same<Meta, float2>::value) return {float2(hdr.x), float2(hdr.y)};
     else return quant_k4_coef(hdr, j);
   }
 };
 using FmtQ4K = QuantQ4K<uint4>;
 using FmtQ4KUniform = QuantQ4K<half2>;
+using FmtQ4KUniformF32 = QuantQ4K<float2>;
 // Q5_K: plane0 low 4 bits, plane1 the fifth bits (byte c = chunk c); meta as Q4_K.
 struct FmtQ5K {
   QUANT_FORMAT(GGUF_FMT_Q5K, QuantLinear, 0, 32, false);
@@ -750,6 +752,7 @@ inline void quant_format_switch(uint format, Body body) {
   default:
     QUANT_FORMATS(QUANT_FORMAT_CASE)
   case GGUF_FMT_Q4K_UNIFORM: body(FmtQ4KUniform()); break;
+  case GGUF_FMT_Q4K_UNIFORM_F32: body(FmtQ4KUniformF32()); break;
   }
 }
 template <class Body>
@@ -758,6 +761,7 @@ inline void quant_register_format_switch(uint format, Body body) {
   default:
     QUANT_REGISTER_FORMATS(QUANT_FORMAT_CASE)
   case GGUF_FMT_Q4K_UNIFORM: body(FmtQ4KUniform()); break;
+  case GGUF_FMT_Q4K_UNIFORM_F32: body(FmtQ4KUniformF32()); break;
   }
 }
 #undef QUANT_FORMAT_CASE

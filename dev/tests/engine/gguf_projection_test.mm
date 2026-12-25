@@ -132,40 +132,21 @@ MetalBuffer upload(MetalBackend &backend, const std::vector<uint8_t> &bytes) {
 }
 
 Tensor tensor(MetalBackend &backend, Fmt f, std::vector<uint8_t> native, uint32_t N, uint32_t K) {
-  const bool uniform = f == Q4KU;
+  const Fmt own = f;
+  const bool uniform = quant_uniform_format(own);
   if (uniform) f = Q4K;
   Tensor t{f, N, K, std::move(native), {}};
   Packed planes = repack(f, t.native, N, K, nullptr);
-  if (uniform) {
-    std::vector<uint8_t> pairs(planes.meta.size() / 4);
-    for (size_t i = 0; i < planes.meta.size(); i += 16) {
-      uint16_t d[2];
-      std::memcpy(d, planes.meta.data() + i, sizeof(d));
-      const uint16_t pair[] = {d[0], f2h(-h2f(d[1]) * (planes.meta[i + 8] & 63) / h2f(d[0]))};
-      std::memcpy(pairs.data() + i / 4, pair, sizeof(pair));
-    }
-    planes.meta = std::move(pairs);
-  }
+  if (uniform) planes.meta = uniformPairs(own, planes.meta);
   t.segment = QuantizedSegment::planes(f, N, K, upload(backend, planes.w0),
                                        kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
                                        upload(backend, planes.meta));
-  if (uniform) t.segment.codes = QuantizedSegment::Codes::Uniform;
+  if (uniform) t.segment.codes = QuantizedSegment::Codes(own);
   return t;
 }
 Tensor tensor(MetalBackend &backend, Fmt f, uint32_t N, uint32_t K) {
-  std::vector<uint8_t> native = makeNative(f == Q4KU ? Q4K : f, N, K, rng);
-  for (size_t at = 0; f == Q4KU && at < native.size(); at += kQuantFormats[Q4K].block_bytes) {
-    uint8_t *scale = native.data() + at + 4;
-    const uint32_t s = 1, m = rng() % 64;
-    uint16_t d[2];
-    std::memcpy(d, native.data() + at, sizeof(d));
-    if (at / kQuantFormats[Q4K].block_bytes % 16 == 5) d[0] = uint16_t(4 + 4 * (rng() % 255));   // subnormal
-    d[1] = f2h(h2f(d[0]) / 4);   // a min that is d times an fp16
-    std::memcpy(native.data() + at, d, sizeof(d));
-    std::fill_n(scale, 4, s);
-    std::fill_n(scale + 4, 4, m | ((m >> 4) << 6));
-    std::fill_n(scale + 8, 4, (s & 15) | ((m & 15) << 4));
-  }
+  std::vector<uint8_t> native = makeNative(quant_uniform_format(f) ? Q4K : f, N, K, rng);
+  if (quant_uniform_format(f)) makeUniform(f, native, rng);
   return tensor(backend, f, std::move(native), N, K);
 }
 Tensor leadingTensor(MetalBackend &backend, const Tensor &t, uint32_t inputs) {
@@ -174,7 +155,7 @@ Tensor leadingTensor(MetalBackend &backend, const Tensor &t, uint32_t inputs) {
     const auto begin = t.native.begin() + uint64_t{row} * rowBytes(t.format, t.K);
     native.insert(native.end(), begin, begin + rowBytes(t.format, inputs));
   }
-  return tensor(backend, t.segment.codes == QuantizedSegment::Codes::Uniform ? Q4KU : t.format, std::move(native), t.N, inputs);
+  return tensor(backend, Fmt(t.segment.kernelFormat()), std::move(native), t.N, inputs);
 }
 
 Projection projection(const std::vector<const Tensor *> &parts, uint32_t columns) {
@@ -401,7 +382,7 @@ std::vector<Int8Gemm> int8Gemms(const CommandGraph &graph) {
       };
       uint32_t format = 0;
       while (format < GGUF_FMT_COUNT && !named(format)) ++format;
-      if (named(Q4KU)) format = Q4KU;
+      for (const Fmt uniform : {Q4KU, Q4KU32}) if (named(uniform)) format = uniform;
       if (format == GGUF_FMT_COUNT) fail(d.pipelineName + ": no format of the int8 prefill tile");
       const auto &cols = params->segments.cols;
       gemms.push_back({d.pipelineName, cols[0] + cols[1] + cols[2], format, params->walk, params->stack,
@@ -514,7 +495,7 @@ std::vector<Fmt> tileFormats(LinearTile tile) {
     if ((tile != LinearTile::GgufRegister || quant_register_format(uint32_t(f))) &&
         (tile != LinearTile::GgufPrefillInt8 || quant_prefill_int8_inputs(uint32_t(f))))
       formats.push_back(Fmt(f));
-  if (tile == LinearTile::GgufPrefillInt8) formats.push_back(Q4KU);
+  if (tile == LinearTile::GgufPrefillInt8) formats.insert(formats.end(), {Q4KU, Q4KU32});
   return formats;
 }
 std::string coveredCount(const std::vector<Fmt> &formats) {
@@ -1881,10 +1862,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       fail(pair + ": the up projection on its gate's codes differs from its own");
   }
   // Such a pair as one gate/up plan writes the bits of its two passes, on the matrix tile and past its rows.
-  for (const uint32_t rows : {24u, 64u, 65u, 168u}) {
-    if (!takesFormat(Q4KU)) break;
+  for (const auto [rows, f] : {std::pair{24u, Q4KU}, {64u, Q4KU}, {65u, Q4KU}, {168u, Q4KU}, {24u, Q4KU32},
+                               {168u, Q4KU32}}) {
+    if (!takesFormat(f)) break;
     constexpr uint32_t N = 512, K = 1024;
-    const Tensor gateTensor = tensor(backend, Q4KU, N, K), upTensor = tensor(backend, Q4KU, N, K);
+    const Tensor gateTensor = tensor(backend, f, N, K), upTensor = tensor(backend, f, N, K);
     const Projection gate = projection({&gateTensor}, N), up = projection({&upTensor}, N);
     const auto pass = [&](LinearEpilogue epilogue) {
       return Linear::plan({{N, K}, rows, epilogue}, rows <= kMatrixGroupRows ? kMatrix : kPrefill,
@@ -2524,15 +2506,15 @@ void gatherExtents(MetalBackend &backend) {
           "extent and refused one element short");
 }
 
-// Of one scale and min for all eight subgroups: the raw and the compact layout give the same bits.
-void uniformQ4K(MetalBackend &backend, const Linear &linear) {
+// Of one scale and min for all eight subgroups: the raw and the compact layouts give the same bits.
+void uniformQ4K(MetalBackend &backend, const Linear &linear, Fmt format) {
   constexpr uint32_t N = 128, K = 1024;
-  const Tensor small = tensor(backend, Q4KU, N, K), raw = tensor(backend, Q4K, small.native, N, K);
+  const Tensor small = tensor(backend, format, N, K), raw = tensor(backend, Q4K, small.native, N, K);
   // The second tile begins halfway through the compact plane.
   const auto view = projection({&small}, N).rows(backend, {{N / 2, N / 2}});
   const auto &last = view.blocks().segments.front();
   const size_t half = small.segment.meta.sizeBytes() / 2;
-  if (last.kernelFormat() != GGUF_FMT_Q4K_UNIFORM || !last.meta.sameView(backend.view(small.segment.meta, half, half)))
+  if (last.kernelFormat() != uint32_t(format) || !last.meta.sameView(backend.view(small.segment.meta, half, half)))
     fail("uniform Q4_K row view lost the compact stride");
   const Tensor other = tensor(backend, Q4K, N, K);
   const auto x = activations(Inputs::Dense, 64, K);
@@ -2546,7 +2528,7 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
       const LinearConfig cfg{.tile = tile, .splits = tile == LinearTile::GgufPrefill ? 1u : 2u};
       const auto plan = Linear::plan(work, cfg, FloatOutput::BFloat16);
       const auto input = storageRows(x, K, rows, plan.storageRows());
-      const std::string label = std::string("uniform Q4_K ") + tileName(tile) + (mixed ? " mixed" : "");
+      const std::string label = std::string(fmtName(format)) + " " + tileName(tile) + (mixed ? " mixed" : "");
       const auto apply = [&](const Tensor &t) {
         std::vector<const Tensor *> parts{&t};
         if (mixed) parts.push_back(&other);
@@ -2567,10 +2549,11 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
   const auto aux = storageRows(residuals(work.rows, N), N, work.rows, plan.storageRows());
   const auto leading = [&](const Tensor &t) {
     const Projection p = projection({&t}, N).leadingInputs(K / 2);
-    return run(backend, linear, plan, p, nullptr, input, aux, kPoisonNaN, N, "uniform Q4_K leading inputs").output;
+    return run(backend, linear, plan, p, nullptr, input, aux, kPoisonNaN, N,
+               std::string(fmtName(format)) + " leading inputs").output;
   };
   if (leading(raw) != leading(small)) fail("uniform Q4_K changed the ANE split's GPU projection");
-  section("uniform Q4_K projection bits, alone, fused and over leading inputs");
+  section(std::string(fmtName(format)) + " projection bits, alone, fused and over leading inputs");
 }
 
 // A head in split planes gives its whole planes' bits. Ranked, it gives those of every logit at or above the floor and
@@ -2799,7 +2782,7 @@ int main(int argc, char **argv) {
         for (const uint32_t K : {128u, 384u, 640u, 896u})
           decodeTile(backend, linear, LinearTile::GgufMatrix, K, groups128);
       }
-      if (wants("uniform") && testedFormat(Q4K)) uniformQ4K(backend, linear);
+      if (wants("uniform") && testedFormat(Q4K)) for (const Fmt f : {Q4KU, Q4KU32}) uniformQ4K(backend, linear, f);
       if (wants("split") && matrixRuns(linear)) splitHeads(backend);
       if (wants("gather")) {
         tokenGather(backend);

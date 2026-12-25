@@ -582,6 +582,12 @@ layer norms differed: its GGUF holds their `1 + w` rounded to bf16. A checkpoint
 of another bit width, group or packing of `fractional_q4` is refused before any
 download.
 
+Where each block has one scale and one min, but some a 6-bit scale other than 1
+or an `o` that no F16 comes that near, as in Unsloth's UD-Q4_K_XL, the planes
+hold `d` times the 6-bit scale and `-dmin m` in F32, 8 bytes a block
+(`GGUF_FMT_Q4K_UNIFORM_F32`). Both are products of 11 and 6 significant bits, so
+exact.
+
 [MLX affine conversions](#mlx-targets) can use different formats for
 `q_proj` and `gate_proj`. The output head must use one name for all its
 tensors. F16 norm vectors, as stored by Locals in its 4-bit conversion

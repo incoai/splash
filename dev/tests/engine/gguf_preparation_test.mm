@@ -1053,9 +1053,9 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
     model::WeightImages images(backend, "fixture");
     model::SafetensorsTargetLoader files(backend, images, root, model::safetensorsTargetPlan(g));
     const model::MuseGlimmerWeights weights = model::loadTargetWeights(backend, g, files);
-    const auto uniform = [](const ops::Projection &projection) {
-      return projection.blocks().segments.front().codes == ops::QuantizedSegment::Codes::Uniform;
-    };
+    using Codes = ops::QuantizedSegment::Codes;
+    const auto codes = [](const ops::Projection &projection) { return projection.blocks().segments.front().codes; };
+    const auto uniform = [&](const ops::Projection &projection) { return codes(projection) == Codes::Uniform; };
     check(uniform(weights.logitsProjection) == (form == MuseGlimmerForm::Int4),
           "only Muse's INT4 projections have uniform coefficients");
     if (form == MuseGlimmerForm::Int4) {
@@ -1079,19 +1079,57 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
       splash::test::restoreWeights(images);
       check(before == bytesOf(images), "restoring the INT4 images repeats the compact layout");
 
-      // Blocks that planning does not sample: a subgroup of another scale, and a min beside a scale of 0.
-      for (const bool zero : {false, true}) {
-        auto mixed = museGlimmerConverted(g, tensors, form);
+      // Blocks of one scale index other than 1: fp32 pairs hold their scales and mins exactly.
+      auto scaled = museGlimmerConverted(g, tensors, form);
+      for (auto &tensor : scaled)
+        for (size_t at = 0; tensor.type == kQuantFormats[Q4K].ggml_type && at < tensor.data.size(); at += 144) {
+          uint8_t *scale = tensor.data.data() + at + 4;
+          const uint32_t index = 2 + at / 144 % 62;
+          for (uint32_t j = 0; j < 4; ++j)
+            scale[j] = uint8_t(index | index >> 4 << 6), scale[8 + j] = uint8_t((scale[8 + j] & 0xF0) | (index & 15));
+        }
+      {
+        const auto path32 = directory / "scaled.gguf";
+        writeMuseGlimmerGguf(path32, scaled, g);
+        model::WeightImages exact(backend, "fixture");
+        model::GgufTargetLoader files32(backend, exact, {path32}, model::ggufTargetPlan(g));
+        const auto loaded = model::loadTargetWeights(backend, g, files32);
+        const auto &own = loaded.logitsProjection.blocks().segments.front();
+        const uint32_t blocks = own.inputSize / 256;
+        const auto *pairs = static_cast<const float *>(own.meta.contents());
+        const std::vector<uint8_t> &rows = tensorNamed(scaled, "output.weight").data;
+        bool same = codes(loaded.logitsProjection) == Codes::UniformF32 &&
+                    codes(loaded.layers[0].ffn.down) == Codes::UniformF32 &&
+                    own.meta.sizeBytes() == uint64_t{own.outputSize} * blocks * 8;
+        for (uint64_t at = 0; same && at < uint64_t{own.outputSize} * blocks; ++at) {
+          const uint8_t *block = rows.data() + at * 144;
+          uint16_t d[2];
+          std::memcpy(d, block, sizeof(d));
+          const float *pair = pairs + 2 * quant_tile_index(uint32_t(at / blocks), uint32_t(at % blocks), blocks);
+          same = pair[0] == h2f(d[0]) * float(2 + at % 62) && pair[1] == -h2f(d[1]) * float(block[8] & 63);
+        }
+        check(same, "Q4_K blocks of one scale and min load as exact fp32 pairs");
+        const auto before32 = bytesOf(exact);
+        exact.release();
+        splash::test::restoreWeights(exact);
+        check(before32 == bytesOf(exact), "restoring images of fp32 pairs repeats them");
+      }
+
+      // Blocks that planning does not sample: a subgroup of another scale, and a min beside a scale of 0, which fp32
+      // pairs hold.
+      for (const auto &[from, zero] : {std::pair{&scaled, false}, {nullptr, false}, {nullptr, true}}) {
+        auto mixed = from ? *from : museGlimmerConverted(g, tensors, form);
         uint8_t *block = tensorNamed(mixed, "blk.0.ffn_down.weight").data.data() + g.intermediateSize / 256 * 144;
         if (zero) block[0] = block[1] = 0;
         else block[4] ^= 2;
-        const auto fallback = directory / (zero ? "zero-scale.gguf" : "different-subgroup.gguf");
+        const auto fallback =
+            directory / (zero ? "zero-scale.gguf" : from ? "scaled-subgroup.gguf" : "different-subgroup.gguf");
         writeMuseGlimmerGguf(fallback, mixed, g);
         const auto load = [&] {
           model::WeightImages alternate(backend, "fixture");
           model::GgufTargetLoader files(backend, alternate, {fallback}, model::ggufTargetPlan(g));
           const auto changed = model::loadTargetWeights(backend, g, files);
-          return uniform(changed.logitsProjection) || uniform(changed.layers[0].ffn.down);
+          return codes(changed.logitsProjection) != Codes::Whole || codes(changed.layers[0].ffn.down) != Codes::Whole;
         };
         bool refused = false;
         try {

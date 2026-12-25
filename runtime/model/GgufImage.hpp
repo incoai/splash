@@ -142,10 +142,10 @@ struct Repack {
   std::vector<TensorRows> sources;
   // The offset of the norms of split planes (GGUF_FMT_SPLIT), which fill plane0's section; 0 for whole ones.
   uint64_t norms = 0;
-  // Q4_K planes as GGUF_FMT_Q4K_UNIFORM's.
-  bool uniform = false;
+  // The format of Q4_K planes with one coefficient pair a block (quant_uniform_format); 0 for others.
+  uint32_t uniform = 0;
   [[nodiscard]] uint32_t planes() const noexcept {
-    return uniform ? GGUF_FMT_Q4K_UNIFORM : norms ? format | GGUF_FMT_SPLIT : format;
+    return uniform ? uniform : norms ? format | GGUF_FMT_SPLIT : format;
   }
 };
 // Repacks of no image section, whose rows the store reads an expert at a time.
@@ -193,17 +193,17 @@ struct PlanOptions {
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
   std::span<const IntegerScheme> integerSchemes{}; // sorted by module, empty names first (checkpoint defaults)
-  // Whether the images' Q4_K tensors seem to hold only uniform blocks, by reading a few; `uniformQ4K` plans them so.
-  std::function<bool(std::span<const Image> images)> seemUniformQ4K{};
-  bool uniformQ4K = false;
+  // The uniform format that the images' Q4_K tensors seem to fit, by reading a few blocks, or 0; `uniformQ4K` plans
+  // them in it.
+  std::function<uint32_t(std::span<const Image> images)> seemUniformQ4K{};
+  uint32_t uniformQ4K = 0;
 };
 
 // `plan`(options)'s images, with uniform Q4_K planes where all their Q4_K tensors take them.
 template <class Plan> [[nodiscard]] std::vector<Image> planUniformQ4K(PlanOptions options, const Plan &plan) {
   std::vector<Image> images = plan(options);
-  if (!options.seemUniformQ4K || !options.seemUniformQ4K(images)) return images;
-  options.uniformQ4K = true;
-  return plan(options);
+  if (options.seemUniformQ4K) options.uniformQ4K = options.seemUniformQ4K(images);
+  return options.uniformQ4K ? plan(options) : images;
 }
 
 // The projection kernels read planes, a float kernel rows.
@@ -265,7 +265,7 @@ inline constexpr uint32_t kTableImageType = 3;
 // Lays out one image: its header block, then 16 KiB-aligned sections.
 class ImageBuilder {
 public:
-  ImageBuilder(std::string name, uint32_t layer, uint32_t type, bool streamExperts = false, bool uniformQ4K = false);
+  ImageBuilder(std::string name, uint32_t layer, uint32_t type, bool streamExperts = false, uint32_t uniformQ4K = 0);
 
   // A section of `bytes` bytes after the last one; returns its offset.
   [[nodiscard]] uint64_t section(uint64_t bytes);
@@ -296,7 +296,8 @@ private:
   Image image_;
   // The end of the last section, and where it would end with the routed experts in the image.
   uint64_t cursor_ = 0, residentCursor_ = 0;
-  bool streamExperts_ = false, uniformQ4K_ = false;
+  bool streamExperts_ = false;
+  uint32_t uniformQ4K_ = 0;
   uint32_t expertProjections_ = 0;
 };
 

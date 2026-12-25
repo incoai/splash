@@ -178,8 +178,11 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     const uint32_t format = gguf_format_of(d.type);
     if (format == GGUF_FMT_COUNT)
         throw WeightStoreError("unsupported GGUF tensor type " + std::to_string(d.type));
-    const bool uniform = format == GGUF_FMT_Q4K && d.metaBytes == QUANT_UNIFORM_META_BYTES;
-    const QuantFormat layout = quant_planes(uniform ? GGUF_FMT_Q4K_UNIFORM : format);
+    const uint32_t uniform = format != GGUF_FMT_Q4K                        ? 0
+                             : d.metaBytes == QUANT_UNIFORM_META_BYTES     ? GGUF_FMT_Q4K_UNIFORM
+                             : d.metaBytes == QUANT_UNIFORM_F32_META_BYTES ? GGUF_FMT_Q4K_UNIFORM_F32
+                                                                           : 0;
+    const QuantFormat layout = quant_planes(uniform ? uniform : format);
     if (d.outputSize % QUANT_TILE_ROWS || d.inputSize % ggufColumnUnit(layout))
         throw WeightStoreError("GGUF tensor shape is not tile aligned: " + std::string(label));
     const GgufPlaneBytes planes = ggufPlaneBytes(layout, d.outputSize, d.inputSize);
@@ -193,7 +196,7 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     metal::MetalBuffer meta = file.section(d.metaTotalBytes, std::string(label) + "-meta");
     auto result = ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
                                                 std::move(plane1), std::move(meta));
-    if (uniform) result.codes = ops::QuantizedSegment::Codes::Uniform;
+    result.codes = ops::QuantizedSegment::Codes(uniform);
     return result;
 }
 

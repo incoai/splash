@@ -65,7 +65,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
                                                            thread float (&sums)[Fragments][kInt8Elements]) {
   using namespace mpp::tensor_ops;
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
-  constexpr bool kAffine = quant_affine_format(F), kUniform = F == GGUF_FMT_Q4K_UNIFORM;
+  constexpr bool kAffine = quant_affine_format(F), kMins = F == GGUF_FMT_Q4K_UNIFORM_F32,
+                 kUniform = F == GGUF_FMT_Q4K_UNIFORM || kMins;
   constexpr int BITS = kUniform ? 4 : int(quant_affine_bits(F));
   static_assert(BITS == 4 || (kAffine && BITS == 5), "codes of 4 bits, or an affine format's of 5");
   constexpr uint T = QUANT_TILE_ROWS;
@@ -118,13 +119,18 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     float4 s0, s1, z0, z1;
     float2 sa[Fragments][2];
   };
-  device const half2 *pairs =
-      reinterpret_cast<device const half2 *>(meta) + quant_tile_index(n_run, 0, plane_input_size / 256);
+  // A uniform format's (s, o) in fp16, or (s, min) in fp32: of two columns.
+  typedef conditional_t<kMins, float4, half4> Pairs;
+  device const uchar *pairs = meta + quant_tile_index(n_run, 0, plane_input_size / 256) * (sizeof(Pairs) / 2);
+  const auto pairs_at = [&](uint g) __attribute__((always_inline)) {
+    return reinterpret_cast<device const Pairs *>(pairs + ulong(g / 4) * T * (sizeof(Pairs) / 2));
+  };
   const auto uniform_pairs = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
-    device const half4 *at = reinterpret_cast<device const half4 *>(pairs + ulong(g / 4) * T);
+    device const Pairs *at = pairs_at(g);
     const float4 a0 = float4(at[0]), b0 = float4(at[1]), a1 = float4(at[8]), b1 = float4(at[9]);
     c.s0 = float4(a0.xz, b0.xz), c.s1 = float4(a1.xz, b1.xz);
-    c.z0 = c.s0 * float4(a0.yw, b0.yw), c.z1 = c.s1 * float4(a1.yw, b1.yw);
+    c.z0 = float4(a0.yw, b0.yw), c.z1 = float4(a1.yw, b1.yw);
+    if (!kMins) c.z0 *= c.s0, c.z1 *= c.s1;
   };
   const auto coefficients = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
     if constexpr (kAffine) {
@@ -207,13 +213,13 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
             quads[f][r] = rows.template quad<uint4>(m, g * GGUF_PREFILL_INT8_GROUP + cx * 16);
             sa[f][r] = rows.scale(m, g);
           }
-        half4 a0, b0, a1, b1;
+        Pairs a0, b0, a1, b1;
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
 #pragma unroll
           for (int q = 0; q < 4; ++q) int8_put(ct_b, q * 4, (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu);
           if (t == 3) {
-            device const half4 *of = reinterpret_cast<device const half4 *>(pairs + ulong(g / 4) * T);
+            device const Pairs *of = pairs_at(g);
             a0 = of[0], b0 = of[1], a1 = of[8], b1 = of[9];
           }
 #pragma unroll
@@ -225,8 +231,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         }
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
-          const half4 of = e >> 3 ? (e & 2 ? b1 : a1) : (e & 2 ? b0 : a0);
-          const float s = float(e & 1 ? of.z : of.x), z = s * float(e & 1 ? of.w : of.y);
+          const Pairs of = e >> 3 ? (e & 2 ? b1 : a1) : (e & 2 ? b0 : a0);
+          const float s = float(e & 1 ? of.z : of.x), o = float(e & 1 ? of.w : of.y), z = kMins ? o : s * o;
 #pragma unroll
           for (int f = 0; f < Fragments; ++f) {
             const float2 own = sa[f][(e & 7) >> 2];

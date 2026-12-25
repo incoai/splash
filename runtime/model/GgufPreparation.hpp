@@ -43,9 +43,9 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // Whether every 32 values of a BF16 or F16 tensor are exactly an MXFP8 block's with a finite kernel coefficient.
 [[nodiscard]] bool exactlyMxfp8(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type);
 [[nodiscard]] bool exactlyBfloat16(const WeightSource &file, uint64_t offset, uint64_t values);
-// Whether a few blocks of each Q4_K tensor are uniform (quant_uniform_q4k). Loading checks them all, and throws
-// MixedQ4K for a file that this then says no to.
-[[nodiscard]] bool seemUniformQ4K(std::span<const gguf::Image> images);
+// The smallest format whose pairs a few blocks of each Q4_K tensor fit (quant_uniform_q4k), 0 for none. Loading checks
+// them all, and throws MixedQ4K for a file that this then says 0 to.
+[[nodiscard]] uint32_t seemUniformQ4K(std::span<const gguf::Image> images);
 class MixedQ4K final : public WeightStoreError {
 public:
   using WeightStoreError::WeightStoreError;

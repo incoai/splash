@@ -95,6 +95,9 @@
 // Q4_K's planes of blocks whose eight subgroups share a scale s and a min s o; meta: s and o in fp16.
 #define GGUF_FMT_Q4K_UNIFORM 0x100u
 #define QUANT_UNIFORM_META_BYTES 4u
+// The same where s = d sc or the min needs more than fp16 holds; meta: s and the min -dmin mn in fp32, both exact.
+#define GGUF_FMT_Q4K_UNIFORM_F32 0x800u
+#define QUANT_UNIFORM_F32_META_BYTES 8u
 // Added to a format of 8-bit integer codes: split planes, of each code's leading 5 bits (Q5_K's planes side by side) and
 // last 3 (Q3_K's), or the leading ones read alone.
 #define GGUF_FMT_SPLIT 0x200u
@@ -220,16 +223,23 @@ inline constexpr bool quant_splits(uint32_t format) {
   return format == GGUF_FMT_Q80 ||
          ((quant_affine_format(format) || quant_zero_point_format(format)) && quant_affine_bits(format) == 8);
 }
-// Whether the words of a block_q4_K's header after d and dmin give all eight subgroups the scale d and one min.
-inline constexpr bool quant_uniform_q4k(uint32_t scales, uint32_t mins, uint32_t upper) {
-  const uint32_t m = mins & 63u;
-  return scales == 0x01010101u && mins == (m | (m >> 4) << 6) * 0x01010101u && upper == (1u | (m & 15u) << 4) * 0x01010101u;
+inline constexpr bool quant_uniform_format(uint32_t id) {
+  return id == GGUF_FMT_Q4K_UNIFORM || id == GGUF_FMT_Q4K_UNIFORM_F32;
+}
+// Whether the words of a block_q4_K's header after d and dmin give all eight subgroups one scale and one min; those of
+// the format GGUF_FMT_Q4K_UNIFORM have the scale d.
+inline constexpr bool quant_uniform_q4k(uint32_t format, uint32_t scales, uint32_t mins, uint32_t upper) {
+  const uint32_t s = scales & 63u, m = mins & 63u;
+  return (s == 1u || format == GGUF_FMT_Q4K_UNIFORM_F32) && scales == (s | (s >> 4) << 6) * 0x01010101u &&
+         mins == (m | (m >> 4) << 6) * 0x01010101u && upper == ((s & 15u) | (m & 15u) << 4) * 0x01010101u;
 }
 #ifndef __METAL_VERSION__
-// The format of an id that may be GGUF_FMT_Q4K_UNIFORM or have GGUF_FMT_SPLIT or GGUF_FMT_LEADING, with their planes.
+// The format of an id that may be GGUF_FMT_Q4K_UNIFORM(_F32) or have GGUF_FMT_SPLIT or GGUF_FMT_LEADING, with their
+// planes.
 inline constexpr QuantFormat quant_planes(uint32_t id) {
   QuantFormat format = kQuantFormats[id & (GGUF_FMT_Q4K_UNIFORM - 1)];
   if (id == GGUF_FMT_Q4K_UNIFORM) format.meta_bytes = QUANT_UNIFORM_META_BYTES;
+  if (id == GGUF_FMT_Q4K_UNIFORM_F32) format.meta_bytes = QUANT_UNIFORM_F32_META_BYTES;
   if (id & (GGUF_FMT_SPLIT | GGUF_FMT_LEADING)) {
     format.plane0_bytes = QUANT_LEADING_BYTES;
     format.plane1_bytes = id & GGUF_FMT_SPLIT ? QUANT_TRAILING_BYTES : 0;
@@ -261,7 +271,8 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 // planes, those of them that are whole bytes, and codes that a threadgroup shares among its row tiles. Q3_K's and Q2_K's
 // shared codes hold the scale of their 16 inputs, which leaves the superblock's.
 #define QUANT_PREFILL_INT8_PLANE_FORMATS(X)                                                                         \
-  X(GGUF_FMT_AF4G64, af4g64, 64) X(GGUF_FMT_AF5G64, af5g64, 64) X(GGUF_FMT_Q4K_UNIFORM, q4ku, 256)
+  X(GGUF_FMT_AF4G64, af4g64, 64) X(GGUF_FMT_AF5G64, af5g64, 64) X(GGUF_FMT_Q4K_UNIFORM, q4ku, 256)      \
+  X(GGUF_FMT_Q4K_UNIFORM_F32, q4ku32, 256)
 #define QUANT_PREFILL_INT8_BYTE_FORMATS(X) X(GGUF_FMT_AF8G64, af8g64, 64) X(GGUF_FMT_Q80, q80, 32)
 #define QUANT_PREFILL_INT8_STAGE_FORMATS(X)                                                                         \
   X(GGUF_FMT_IQ3XXS, iq3xxs, 32) X(GGUF_FMT_IQ3S, iq3s, 32) X(GGUF_FMT_IQ2XXS, iq2xxs, 32)                          \
@@ -271,7 +282,7 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 #define QUANT_PREFILL_INT8_IS(F, f, inputs) || format == (F)
 #define QUANT_PREFILL_INT8_INPUTS(F, f, inputs) format == (F) ? inputs##u :
 // Those whose tiles simdgroups of a threadgroup share (GGUF_CONSTANT_PREFILL_INT8_PARTS).
-inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return format == GGUF_FMT_Q4K_UNIFORM; }
+inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return quant_uniform_format(format); }
 inline constexpr bool quant_prefill_int8_scaled_format(uint32_t format) {
   return format == GGUF_FMT_Q3K || format == GGUF_FMT_Q2K;
 }

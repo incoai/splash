@@ -1025,30 +1025,37 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   }
 }
 
-// Whether a block is uniform and its min the scale times an fp16, nearer than the next one can be.
-static bool uniformQ4KBlock(const uint8_t *block) {
+// The smallest uniform format a block fits, 0 for none: in fp16 its min must be the scale times one of them, nearer
+// than the next can be; fp32 holds both exactly.
+static uint32_t uniformQ4KFormat(const uint8_t *block) {
   std::array<uint32_t, 4> head;
   std::memcpy(head.data(), block, sizeof(head));
   const float d = widenFloat16(uint16_t(head[0]), true),
               min = -widenFloat16(uint16_t(head[0] >> 16), true) * float(head[2] & 63);
   const auto o = static_cast<__fp16>(d == 0.0F ? 0.0F : min / d);
-  return quant_uniform_q4k(head[1], head[2], head[3]) && std::fabs(d * o - min) <= std::fabs(min) * 0x1p-12F;
+  if (quant_uniform_q4k(GGUF_FMT_Q4K_UNIFORM, head[1], head[2], head[3]) &&
+      std::fabs(d * o - min) <= std::fabs(min) * 0x1p-12F)
+    return GGUF_FMT_Q4K_UNIFORM;
+  const bool exact = quant_uniform_q4k(GGUF_FMT_Q4K_UNIFORM_F32, head[1], head[2], head[3]);
+  return exact && std::isfinite(d) && std::isfinite(min) ? GGUF_FMT_Q4K_UNIFORM_F32 : 0;
 }
 
 // The files a load found another block in.
 static std::mutex mixedQ4KMutex;
 static std::set<std::array<int64_t, 5>> mixedQ4KFiles;
 
-bool seemUniformQ4K(std::span<const gguf::Image> images) {
+uint32_t seemUniformQ4K(std::span<const gguf::Image> images) {
   std::vector<const gguf::TensorRows *> tensors;
   for (const gguf::Image &image : images)
     for (const gguf::Repack &repack : image.repacks)
       if (repack.format == GGUF_FMT_Q4K)
         for (const gguf::TensorRows &rows : repack.sources) tensors.push_back(&rows);
   const std::lock_guard lock(mixedQ4KMutex);
-  std::atomic<bool> uniform = !tensors.empty() && std::ranges::none_of(tensors, [](const gguf::TensorRows *rows) {
+  const bool mixed = std::ranges::any_of(tensors, [](const gguf::TensorRows *rows) {
     return mixedQ4KFiles.contains(rows->file->identity());
   });
+  // Goes from fp16 to fp32 and to 0, never back.
+  std::atomic<uint32_t> uniform = tensors.empty() || mixed ? 0 : GGUF_FMT_Q4K_UNIFORM;
   constexpr uint64_t kSamples = 4;
   parallelFor(tensors.size() * kSamples, [&](size_t index, unsigned) {
     if (!uniform.load(std::memory_order_relaxed)) return;
@@ -1056,8 +1063,10 @@ bool seemUniformQ4K(std::span<const gguf::Image> images) {
     std::vector<uint8_t> row(rows.imageRowBytes());
     const uint64_t blocks = row.size() / kQ4KBlockBytes, at = index % kSamples;
     readRows(rows, at * (rows.rows - 1) / (kSamples - 1), 1, row.data());
-    if (!uniformQ4KBlock(row.data() + at * (blocks - 1) / (kSamples - 1) * kQ4KBlockBytes))
-      uniform.store(false, std::memory_order_relaxed);
+    const uint32_t fits = uniformQ4KFormat(row.data() + at * (blocks - 1) / (kSamples - 1) * kQ4KBlockBytes);
+    if (fits == GGUF_FMT_Q4K_UNIFORM) return;
+    uint32_t was = uniform.load(std::memory_order_relaxed);
+    while (was && was != fits && !uniform.compare_exchange_weak(was, fits, std::memory_order_relaxed)) {}
   });
   return uniform;
 }
@@ -1069,11 +1078,14 @@ static void requireUniformQ4K(std::span<const uint8_t> image, const gguf::Image 
     const gguf::Repack &repack = plan.repacks[index];
     if (!repack.uniform) return;
     const auto meta = image.subspan(repack.meta, planeBytes(quant_planes(repack.planes()), repack.rows, repack.columns)[2]);
+    // Two fp16, or one of two fp32.
+    const bool halves = repack.uniform == GGUF_FMT_Q4K_UNIFORM;
+    const uint32_t low = halves ? 0x7C00 : 0x7F800000, high = halves ? 0x7C000000 : 0x7F800000;
     bool finite = true;
-    for (size_t at = 0; at < meta.size(); at += QUANT_UNIFORM_META_BYTES) {
-      uint32_t pair;
-      std::memcpy(&pair, meta.data() + at, sizeof(pair));
-      finite &= (pair & 0x7C00) != 0x7C00 && (pair & 0x7C000000) != 0x7C000000;
+    for (size_t at = 0; at < meta.size(); at += sizeof(uint32_t)) {
+      uint32_t word;
+      std::memcpy(&word, meta.data() + at, sizeof(word));
+      finite &= (word & low) != low && (word & high) != high;
     }
     if (finite) return;
     const std::lock_guard lock(mixedQ4KMutex);

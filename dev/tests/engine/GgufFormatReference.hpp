@@ -32,8 +32,8 @@ enum Fmt : int {
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
            FMT_COUNT = GGUF_FMT_COUNT };
-inline constexpr Fmt Q4KU = Fmt(GGUF_FMT_Q4K_UNIFORM);
-inline const char *fmtName(uint32_t f) { return f == Q4KU ? "q4ku" : kQuantFormats[f].name; }
+inline constexpr Fmt Q4KU = Fmt(GGUF_FMT_Q4K_UNIFORM), Q4KU32 = Fmt(GGUF_FMT_Q4K_UNIFORM_F32);
+inline const char *fmtName(uint32_t f) { return f == Q4KU ? "q4ku" : f == Q4KU32 ? "q4ku32" : kQuantFormats[f].name; }
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
 inline Fmt fmtNamed(const std::string &name) {
   int f = 0;
@@ -59,7 +59,7 @@ inline bool testedFormat(uint32_t f) {
     }
     return named;
   }();
-  return tested[f == Q4KU ? Q4K : f];
+  return tested[quant_uniform_format(f) ? Q4K : f];
 }
 // "55", or "3 of 55" where SPLASH_TEST_FORMATS names some of them.
 inline std::string formatCount(size_t covered, size_t all) {
@@ -73,6 +73,39 @@ inline std::string formatCount() {
 }
 inline uint16_t f2h(float f) { __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
 inline float h2f(uint16_t u) { __fp16 h; memcpy(&h, &u, 2); return (float)h; }
+// Gives each native Q4_K block one scale and one min that the uniform format f holds, one in 16 a subnormal d.
+template <class Rng> void makeUniform(Fmt f, std::vector<uint8_t> &native, Rng &rng) {
+  constexpr size_t kBlock = kQuantFormats[Q4K].block_bytes;
+  for (size_t at = 0; at < native.size(); at += kBlock) {
+    uint8_t *scale = native.data() + at + 4;
+    const uint32_t s = f == Q4KU ? 1 : rng() % 64, m = rng() % 64;
+    uint16_t d[2];
+    memcpy(d, native.data() + at, sizeof(d));
+    if (at / kBlock % 16 == 5) d[0] = uint16_t(4 + 4 * (rng() % 255));
+    if (f == Q4KU) d[1] = f2h(h2f(d[0]) / 4);   // a min that is d times an fp16
+    memcpy(native.data() + at, d, sizeof(d));
+    std::fill_n(scale, 4, s | ((s >> 4) << 6));
+    std::fill_n(scale + 4, 4, m | ((m >> 4) << 6));
+    std::fill_n(scale + 8, 4, (s & 15) | ((m & 15) << 4));
+  }
+}
+// The uniform format f's meta plane of uniform blocks' Q4_K one.
+inline std::vector<uint8_t> uniformPairs(Fmt f, const std::vector<uint8_t> &meta) {
+  std::vector<uint8_t> pairs(meta.size() / (f == Q4KU ? 4 : 2));
+  for (size_t i = 0; i < meta.size(); i += 16) {
+    uint16_t d[2];
+    memcpy(d, meta.data() + i, sizeof(d));
+    const float min = -h2f(d[1]) * (meta[i + 8] & 63);
+    if (f == Q4KU32) {
+      const float pair[] = {h2f(d[0]) * (meta[i + 4] & 63), min};
+      memcpy(pairs.data() + i / 2, pair, sizeof(pair));
+      continue;
+    }
+    const uint16_t pair[] = {d[0], f2h(d[0] ? min / h2f(d[0]) : 0)};
+    memcpy(pairs.data() + i / 4, pair, sizeof(pair));
+  }
+  return pairs;
+}
 // BF16's and F16's rows are two bytes a value at any K, any other format's whole native blocks.
 inline uint32_t rowBytes(Fmt f, uint32_t K) {
   if (f == BF16 || f == F16 || f == BF1664 || f == F1664) return K * 2;

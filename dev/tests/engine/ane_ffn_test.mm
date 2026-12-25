@@ -29,6 +29,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -194,14 +195,18 @@ constexpr uint32_t kZeroWeightRow = 700;
 
 Source ggufSource(MetalBackend &backend, gguf_reference::Fmt format) {
   using namespace gguf_reference;
+  const Fmt own = format;
+  const bool uniform = quant_uniform_format(own);
+  if (uniform) format = Q4K;
   std::vector<uint8_t> native = makeNative(format, kWeightRows, kWeightInputs, rng);
+  if (uniform) makeUniform(own, native, rng);
   const uint32_t nativeRow = rowBytes(format, kWeightInputs);
   std::fill_n(native.begin() + uint64_t{kZeroWeightRow} * nativeRow, nativeRow, uint8_t{0});
   const Packed packed = repack(format, native, kWeightRows, kWeightInputs, nullptr);
-  const MetalBuffer meta = upload(backend, packed.meta);
+  const MetalBuffer meta = upload(backend, uniform ? uniformPairs(own, packed.meta) : packed.meta);
   // A format without plane1 binds meta in its place (QuantizedSegment::plane1Slot).
   const MetalBuffer plane1 = kQuantFormats[format].plane1_bytes ? upload(backend, packed.w1) : meta;
-  Source source{fmtName(format), {upload(backend, packed.w0), plane1, meta}, kWeightInputs / 32, uint32_t(format), {}};
+  Source source{fmtName(own), {upload(backend, packed.w0), plane1, meta}, kWeightInputs / 32, uint32_t(own), {}};
   source.values.resize(uint64_t{kWeightRows} * kWeightInputs);
   for (uint32_t row = 0; row < kWeightRows; ++row)
     rowValues(format, native.data() + uint64_t{row} * rowBytes(format, kWeightInputs), kWeightInputs,
@@ -268,12 +273,15 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
 }
 
 void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign) {
-  for (int format = 0; format < gguf_reference::FMT_COUNT; ++format) {
+  std::vector<int> formats(gguf_reference::FMT_COUNT);
+  std::iota(formats.begin(), formats.end(), 0);
+  formats.insert(formats.end(), {GGUF_FMT_Q4K_UNIFORM, GGUF_FMT_Q4K_UNIFORM_F32});
+  for (const int format : formats) {
     const Source source = ggufSource(backend, gguf_reference::Fmt(format));
     weights(backend, signs, sign, source, ANE_FFN_INPUT_BLOCK, 512, 0, 640);
     weights(backend, signs, sign, source, ANE_FFN_INTERMEDIATE_BLOCK, 0, 512, 1024);
   }
-  section("weights: " + std::to_string(gguf_reference::FMT_COUNT) +
+  section("weights: " + std::to_string(formats.size()) +
           " image formats as int8 rows and scales, rotated in blocks of 128 and 512, the ANE's channels in descending "
           "units; a row of zeros as codes of 0");
 }

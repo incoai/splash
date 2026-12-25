@@ -1331,12 +1331,12 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
   };
   const auto dispatched = [&](Device device, uint32_t rows, uint32_t columns, uint32_t k, uint32_t format) {
     const Linear linear = gpu(device.family, device.cores);
-    const bool uniform = format == GGUF_FMT_Q4K_UNIFORM;
+    const bool uniform = quant_uniform_format(format);
     const uint32_t stored = uniform ? GGUF_FMT_Q4K : format;
     const bool second = kQuantFormats[stored].plane1_bytes;
     QuantizedSegment segment =
         QuantizedSegment::planes(stored, columns, k, any, second ? any : metal::MetalBuffer{}, any);
-    if (uniform) segment.codes = QuantizedSegment::Codes::Uniform;
+    if (uniform) segment.codes = QuantizedSegment::Codes(format);
     const Projection p(columns, k, BlockWeights{{segment}});
     const uint32_t splits = linear.plan(p, rows).configuration().splits;
     const LinearPlan plan = Linear::plan({{columns, k}, rows}, {.tile = LinearTile::GgufPrefillInt8, .splits = splits},
@@ -1422,7 +1422,8 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
     for (const auto [columns, k] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
              {17408, 5120}, {16640, 5120}, {5120, 17408}, {5120, 6144}, {12288, 2048}, {2048, 4096}, {3072, 2304}})
       for (const uint32_t format :
-           {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80, GGUF_FMT_Q4K_UNIFORM})
+           {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80, GGUF_FMT_Q4K_UNIFORM,
+            GGUF_FMT_Q4K_UNIFORM_F32})
         for (uint32_t rows = 65; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 400 ? 31 : 211)
           (void)dispatched(device, rows, columns, k, format);
 }

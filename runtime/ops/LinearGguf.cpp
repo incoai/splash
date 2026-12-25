@@ -1022,7 +1022,7 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
   // Each plane must reach the last group the segment reads in its last row; a tile's rows hold planeInputs inputs.
   if (segment.layout != QuantizedSegment::Layout::Planes)
     throw std::invalid_argument(std::string(what) + " takes planes");
-  if (segment.codes == QuantizedSegment::Codes::Uniform && segment.formatId != GGUF_FMT_Q4K)
+  if (quant_uniform_format(uint32_t(segment.codes)) && segment.formatId != GGUF_FMT_Q4K)
     throw std::invalid_argument("only Q4_K planes can use uniform coefficients");
   const QuantFormat &format = segment.format();
   const uint32_t groups = segment.inputSize / 32, units = groups / format.meta_groups;
@@ -1058,6 +1058,7 @@ uint64_t QuantizedSegment::rowBytes(uint32_t formatId, uint32_t inputSize) noexc
 std::string QuantizedSegment::name() const {
   switch (codes) {
   case Codes::Uniform: return "q4ku";
+  case Codes::UniformF32: return "q4ku32";
   case Codes::Split: return std::string(kQuantFormats[formatId].name) + "_split";
   case Codes::Leading: return std::string(kQuantFormats[formatId].name) + "_leading";
   case Codes::Whole: break;

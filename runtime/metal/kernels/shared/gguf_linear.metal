@@ -192,6 +192,7 @@ static_assert(gguf_fragment_simdgroups(GGUF_ROW_GROUP_ROWS) == 2, "two simdgroup
 #define GGUF_DECODE_FORMAT(F, f) GGUF_DECODE_TILES(GGUF_DECODE, F, f)
 QUANT_FORMATS(GGUF_DECODE_FORMAT)
 GGUF_DECODE_FORMAT(FmtQ4KUniform, q4ku)
+GGUF_DECODE_FORMAT(FmtQ4KUniformF32, q4ku32)
 #undef GGUF_DECODE_FORMAT
 #undef GGUF_DECODE
 
@@ -267,6 +268,7 @@ inline void gguf_leading_planes(thread device uchar *&w0, thread device uchar *&
   GGUF_PREFILL(F, f, r, EpResidual, bfloat) GGUF_PREFILL(F, f, g, EpUpWithGate, bfloat)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 GGUF_PREFILL_FORMAT(FmtQ4KUniform, q4ku)
+GGUF_PREFILL_FORMAT(FmtQ4KUniformF32, q4ku32)
 #undef GGUF_PREFILL_FORMAT
 // A vocabulary head's split planes, and the leading ones alone.
 #define GGUF_PREFILL_SPLIT_FORMAT(F, f)                                                                            \
@@ -409,6 +411,7 @@ __attribute__((always_inline)) inline void gguf_prefill_mix(
   }
 QUANT_FORMATS(GGUF_PREFILL_MIX)
 GGUF_PREFILL_MIX(FmtQ4KUniform, q4ku)
+GGUF_PREFILL_MIX(FmtQ4KUniformF32, q4ku32)
 #undef GGUF_PREFILL_MIX
 // Over the bf16 streams of a coded norm, which left no normalized rows, plus a block output yet to be added.
 template <bool Adds>

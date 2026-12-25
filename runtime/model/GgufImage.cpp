@@ -762,7 +762,7 @@ uint64_t decodedColumns(const TensorRows &rows) {
   return columns;
 }
 
-ImageBuilder::ImageBuilder(std::string name, uint32_t layer, uint32_t type, bool streamExperts, bool uniformQ4K)
+ImageBuilder::ImageBuilder(std::string name, uint32_t layer, uint32_t type, bool streamExperts, uint32_t uniformQ4K)
     : streamExperts_(streamExperts), uniformQ4K_(uniformQ4K) {
   image_.name = std::move(name);
   image_.magic = kGgufImageMagic;
@@ -825,7 +825,7 @@ void ImageBuilder::descriptor(uint32_t type, uint64_t rows, uint64_t columns, co
 
 Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
   Repack result = tiledRepack(format, rows, columns, name);
-  result.uniform = uniformQ4K_ && format == GGUF_FMT_Q4K;
+  result.uniform = format == GGUF_FMT_Q4K ? uniformQ4K_ : 0;
   const QuantFormat layout = quant_planes(result.planes());
   const GgufPlaneBytes bytes = ggufPlaneBytes(layout, rows, columns);
   descriptor(layout.ggml_type, rows, columns, layout, bytes, name);
