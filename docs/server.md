@@ -2097,6 +2097,18 @@ marks the first with `strict thinking`, and a line of its own, `Thinking ·
 request N · open at the output limit`, the second. The server does not count
 suppressed stop tokens.
 
+## Count tokens
+
+With a server running, `splash tokenize AGENTS.md` prints the file's token
+count. Omit the filename or use `-` to read standard input. For example,
+`printf 'hello' | splash tokenize --port 8001` counts five characters of
+input without a trailing newline. The command sends UTF-8 text, preserving
+line endings, to the local server's [`/tokenize`](api.md) endpoint. It uses
+the loaded tokenizer without a chat template or added special tokens.
+Special-token strings in the input are recognized. The command respects
+`SPLASH_PORT` and `SPLASH_API_KEY` and reads up to 128 MiB of input.
+The server's request size limit applies to the encoded JSON.
+
 ## Agent launchers
 
 Agents must already be installed; `splash claude|opencode|codex|hermes|pi`
