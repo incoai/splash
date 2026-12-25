@@ -808,50 +808,12 @@ class OutputReader:
         close = self.syntax.name_close
         if len(self.pending) < len(close) and close.startswith(self.pending):
             return False
-        if (
-            not self.written_name or self.syntax.arguments == "object"
-        ) and not self.pending.startswith(close):
+        if not self.written_name and not self.pending.startswith(close):
             self._not_a_call(events)
             return True
         self.pending = self.pending.removeprefix(close)
-        if self.syntax.arguments == "object":
-            self.state = "object"
-            self.object_depth = 0
-            self.quoted = self.escaped = False
-        else:
-            self.state = "body_prefix"
+        self.state = "body_prefix"
         return True
-
-    def _read_object(self, events):
-        # A bare object ends at its matching brace, even when a parallel call follows it without a separator.
-        if not self.object_depth:
-            self.pending = self.pending.lstrip()
-            if not self.pending:
-                return False
-            if not self.pending.startswith("{"):
-                self._not_a_call(events)
-                return True
-            if self.streaming:
-                self._start_call(events)
-        for i, char in enumerate(self.pending):
-            if self.escaped:
-                self.escaped = False
-            elif char == "\\" and self.quoted:
-                self.escaped = True
-            elif char == '"':
-                self.quoted = not self.quoted
-            elif not self.quoted and char == "{":
-                self.object_depth += 1
-            elif not self.quoted and char == "}":
-                self.object_depth -= 1
-                if not self.object_depth:
-                    self._emit_argument(self.pending[: i + 1], events)
-                    self.pending = self.pending[i + 1 :]
-                    self._finish_call(events)
-                    return True
-        self._emit_argument(self.pending, events)
-        self.pending = ""
-        return False
 
     def _read_body_prefix(self, events):
         """Arguments stream if the object is laid out as the template writes it; any other is
