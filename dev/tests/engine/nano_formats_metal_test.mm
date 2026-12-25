@@ -76,12 +76,13 @@ template <class Rows> Matrix makeMatrix(MetalBackend &backend, Fmt f, bool up, R
   const QuantFormat &q = kQuantFormats[f];
   const uint64_t groups = uint64_t{LATENT_WIDTH} * LATENT_HIDDEN / 32u, blocks = groups / 8u;
   const uint64_t bytes = splash::model::latentExpertMatrixBytes(f);
-  require(q.meta_groups == 8 && bytes == groups * (q.plane0_bytes + q.plane1_bytes) + blocks * q.meta_bytes,
+  const auto [plane0Bytes, plane1Bytes] = splash::model::latentPlaneBytes(f);
+  require(q.meta_groups == 8 && bytes == groups * (plane0Bytes + plane1Bytes) + blocks * q.meta_bytes,
           what + ": the planes are not the native bytes");
   // The matrix lies past the start of its slot, as a layer's second does.
   m.at.plane0 = 256;
-  m.at.plane1 = static_cast<uint32_t>(m.at.plane0 + groups * q.plane0_bytes);
-  m.at.meta = static_cast<uint32_t>(m.at.plane1 + groups * q.plane1_bytes);
+  m.at.plane1 = static_cast<uint32_t>(m.at.plane0 + groups * plane0Bytes);
+  m.at.meta = static_cast<uint32_t>(m.at.plane1 + groups * plane1Bytes);
   m.at.stride = static_cast<uint32_t>((m.at.meta + blocks * q.meta_bytes + 256u + 255u) & ~uint64_t{255});
   m.native = rows(m.outputs * kExperts, m.inputs);
   require(m.native.size() == bytes * kExperts, what + ": unexpected native bytes");
@@ -105,8 +106,14 @@ template <class Rows> Matrix makeMatrix(MetalBackend &backend, Fmt f, bool up, R
     for (uint64_t g = 0; g < groups; ++g) {
       uint8_t p0[64], p1[8];
       groupPack(f, src, static_cast<uint32_t>(g), m.values.data() + (e * groups + g) * 32u, p0, p1);
-      same &= !std::memcmp(slot + m.at.plane0 + g * q.plane0_bytes, p0, q.plane0_bytes) &&
-              !std::memcmp(slot + m.at.plane1 + g * q.plane1_bytes, p1, q.plane1_bytes);
+      // groupPack gives the trunk's planes. An expert slot keeps IQ2_XXS's and IQ3_XXS's as the block stores them.
+      if (f == IQ2XXS) std::memcpy(p0, src + g / 8u * q.block_bytes + 2u + g % 8u * 8u, 8);
+      if (f == IQ3XXS) {
+        std::memcpy(p0, src + g / 8u * q.block_bytes + 2u + g % 8u * 8u, 8);
+        std::memcpy(p1, src + g / 8u * q.block_bytes + 66u + g % 8u * 4u, 4);
+      }
+      same &= !std::memcmp(slot + m.at.plane0 + g * plane0Bytes, p0, plane0Bytes) &&
+              !std::memcmp(slot + m.at.plane1 + g * plane1Bytes, p1, plane1Bytes);
     }
     for (uint64_t b = 0; b < blocks; ++b) {
       uint8_t meta[32];
@@ -291,8 +298,8 @@ void gridFormat(MetalBackend &backend, Fmt f) {
       const struct {
         const char *name;
         uint64_t start, bytes;
-      } planes[] = {{"plane0", m.at.plane0, groups * q.plane0_bytes},
-                    {"plane1", m.at.plane1, groups * q.plane1_bytes},
+      } planes[] = {{"plane0", m.at.plane0, groups * splash::model::latentPlaneBytes(f)[0]},
+                    {"plane1", m.at.plane1, groups * splash::model::latentPlaneBytes(f)[1]},
                     {"scales", m.at.meta, groups / 8u * q.meta_bytes}};
       for (const auto &plane : planes)
         for (int trial = 0; plane.bytes && trial < 4; ++trial) {

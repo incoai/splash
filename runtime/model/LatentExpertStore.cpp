@@ -62,8 +62,9 @@ MatrixLayout matrixLayout(uint32_t format, uint64_t start) {
   m.blocks = kExpertWeights / f.block_elements;
   m.blockBytes = f.block_bytes;
   const uint64_t groups = kExpertWeights / 32u;
-  const uint64_t plane1 = start + groups * f.plane0_bytes;
-  const uint64_t meta = plane1 + groups * f.plane1_bytes;
+  const auto [plane0Bytes, plane1Bytes] = latentPlaneBytes(format);
+  const uint64_t plane1 = start + groups * plane0Bytes;
+  const uint64_t meta = plane1 + groups * plane1Bytes;
   m.at = {0u, static_cast<uint32_t>(start), static_cast<uint32_t>(plane1), static_cast<uint32_t>(meta)};
   m.end = meta + groups / f.meta_groups * f.meta_bytes;
   return m;
@@ -1279,6 +1280,11 @@ bool latentGridFormat(uint32_t format) noexcept {
          format == GGUF_FMT_IQ3XXS || format == GGUF_FMT_IQ1S || format == GGUF_FMT_IQ1M;
 }
 
+std::array<uint32_t, 2> latentPlaneBytes(uint32_t format) noexcept {
+  if (format == GGUF_FMT_IQ3XXS) return {8u, 4u};
+  return {kQuantFormats[format].plane0_bytes, kQuantFormats[format].plane1_bytes};
+}
+
 uint64_t latentExpertMatrixBytes(uint32_t format) noexcept {
   return kExpertWeights / kQuantFormats[format].block_elements * kQuantFormats[format].block_bytes;
 }
@@ -1294,7 +1300,8 @@ void unpackLatentBlocks(uint32_t format, const uint8_t *src, uint8_t *slot, cons
   // plane0 whole (metal/abi/QuantFormat.h); IQ2_S stores its low indices,
   // signs, high indices and scales one after the other, interleaved here.
   const QuantFormat &f = kQuantFormats[format];
-  const uint64_t n0 = 8u * f.plane0_bytes, n1 = 8u * f.plane1_bytes, nm = f.meta_bytes;
+  const auto [plane0Bytes, plane1Bytes] = latentPlaneBytes(format);
+  const uint64_t n0 = 8u * plane0Bytes, n1 = 8u * plane1Bytes, nm = f.meta_bytes;
   const uint64_t meta = format == GGUF_FMT_IQ1M ? n0 + n1 : 0u, planes = format == GGUF_FMT_IQ1M ? 0u : nm;
   uint8_t *p0 = slot + at.plane0 + first * n0, *p1 = slot + at.plane1 + first * n1, *m = slot + at.meta + first * nm;
   for (uint64_t b = 0; b < count; ++b, src += f.block_bytes, p0 += n0, p1 += n1, m += nm) {

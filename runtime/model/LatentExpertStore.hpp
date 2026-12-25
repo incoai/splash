@@ -53,6 +53,10 @@ struct LatentExpertSource final {
 [[nodiscard]] bool latentGridFormat(uint32_t format) noexcept;
 // Bytes of one expert matrix (768 x 4096 weights) as a GGUF stores it.
 [[nodiscard]] uint64_t latentExpertMatrixBytes(uint32_t format) noexcept;
+// The bytes of a group of 32 weights in an expert slot's two planes, as latent_quant.h reads them. IQ3_XXS keeps its
+// grid indices and sign word apart and as stored, where the trunk's loader repacks them into one plane
+// (kQuantFormats).
+[[nodiscard]] std::array<uint32_t, 2> latentPlaneBytes(uint32_t format) noexcept;
 // One expert matrix's native blocks split into the planes at `at` of `slot`:
 // the blocks [first, first + count).
 void unpackLatentBlocks(uint32_t format, const uint8_t *src, uint8_t *slot, const LatentSlotParams &at,

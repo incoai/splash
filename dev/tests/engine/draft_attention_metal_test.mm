@@ -1218,8 +1218,8 @@ void wideBlockAndNope(MetalBackend &backend) {
                                       kHeadDim,
                                       false,
                                       SPLASH_RMS_EPSILON,
-                                      convTaps,
-                                      qRows};
+                                      qRows,
+                                      convTaps};
   const auto plan = DraftAttention::plan(baseShape, lanes, kSplits);
   const auto ws = plan.workspace();
   const uint64_t totalRows = uint64_t{lanes} * qRows;
