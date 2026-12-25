@@ -170,6 +170,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--ple-memory") {
       resources.pleMemory = parseStreamedSetting(option, value);
     } else if (option == "--ple-file-cache") {
+      using enum model::TableFileCache;
       if (value != "on" && value != "off" && value != "auto")
         throw UsageError("--ple-file-cache requires on, off or auto");
       resources.pleFileCache = value == "on"     ? model::TableFileCache::On
@@ -201,6 +202,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           isFirst("original", "auto") ? model::gguf::Float16Weights::Published : model::gguf::Float16Weights::Q8_0;
     } else if (option == "--verify-rows") {
       resources.verifyRows = isFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
+    } else if (option == "--burst-edit") {
+      resources.burstEdit = isFirst("on", "off");
     } else if (option == "--gpu-share") {
       if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
           result.gpuSharePercent > 100)

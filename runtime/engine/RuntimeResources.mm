@@ -623,7 +623,7 @@ RuntimeResources::RuntimeResources(
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-    model::VerifyRows verifyRows)
+    model::VerifyRows verifyRows, bool burstEdit)
     : persistentCache_(std::move(persistentCache)),
       backend_(std::move(backend)), readers_(std::move(readers)), model_(std::move(model)),
       operators_(std::move(operators)),
@@ -641,7 +641,7 @@ RuntimeResources::RuntimeResources(
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
-      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
+      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows), burstEdit_(burstEdit) {
   memoryGovernor_->setUnheld([this] { return model_.unheldVisionBytes(); });
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
@@ -1187,7 +1187,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(historyStream), config.kvSpillAlways, config.verifyRows, config.burstEdit));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1319,7 +1319,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), burstEdit_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

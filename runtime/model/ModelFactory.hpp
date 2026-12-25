@@ -136,6 +136,8 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  // Verify copied spans without running the draft model.
+  bool burstEdit = false;
 };
 
 // The key measured step costs are kept under: all they depend on.

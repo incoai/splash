@@ -720,6 +720,13 @@ struct ModelTelemetry final {
   uint64_t aneFfnReruns = 0;
   // Whether decode cycles choose their rows by cost and acceptance.
   bool verifyBudget = false;
+  // Lookup-only verify blocks skip the neural draft, never target checking.
+  bool burstEdit = false;
+  uint32_t burstMaxWindowRows = 0;
+  uint64_t burstCycles = 0;
+  uint64_t burstProposedTokens = 0;
+  uint64_t burstAcceptedTokens = 0;
+  uint64_t burstRejectedCycles = 0;
   // By lane count, the measured less the predicted time of a decode cycle.
   std::array<std::optional<double>, ExecutionLimits::maximumBatchWidth> stepResidualMilliseconds{};
   double lastConstrainedTargetForwardGpuSeconds = 0.0;
