@@ -8,6 +8,12 @@ using namespace metal;
 struct MoeSiluGate {
   static float value(float up, float gate) { return up * splash_silu(gate); }
 };
+template <uint Limit> struct ClampedSwiglu {
+  static float value(float up, float gate) {
+    const float limit = float(Limit);
+    return clamp(up, -limit, limit) * splash_silu(min(gate, limit));
+  }
+};
 // The sigmoid sees the raw gate; only the linear factors are softcapped.
 template <uint GateCap, uint UpCap> struct SoftcappedSwiglu {
   static float value(float up, float gate) {

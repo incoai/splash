@@ -3,6 +3,8 @@
 // Shared Qwen prefill and decode scratch: layouts and the arenas that own it.
 
 #include "model/DFlashDraft.hpp"
+#include "model/ExpertStore.hpp"
+#include "model/Hy4.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
@@ -14,6 +16,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedKv.hpp"
+#include "ops/Sampling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -112,11 +115,13 @@ struct RuntimeGeometry final {
     } else if (!mixture) {
       result.prefillChunks = 2;
     }
+    // A draft reads the target's rows and shares its vocabulary.
+    const bool draftFits = !result.draft.present() ||
+                           (result.target.hiddenSize == result.draft.hiddenSize &&
+                            result.target.vocabularySize == result.draft.vocabularySize);
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
-        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens ||
-        result.target.hiddenSize != result.draft.hiddenSize ||
-        result.target.vocabularySize != result.draft.vocabularySize ||
+        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens || !draftFits ||
         result.target.capturedHiddenSize() != result.draft.targetHiddenSize()) {
       throw std::invalid_argument("invalid model runtime geometry");
     }
@@ -130,7 +135,7 @@ struct RuntimeGeometry final {
   }
 
   [[nodiscard]] uint32_t draftRotaryPairs() const noexcept {
-    return draft.attentionHeadDimension / 2;
+    return draft.dflash() ? draft.attentionHeadDimension / 2 : 0;
   }
   [[nodiscard]] uint32_t maskWords() const noexcept {
     return maskWordsPerToken(target.vocabularySize);
@@ -154,6 +159,9 @@ struct RuntimeGeometry final {
 
 // How far back the rows of an attention layer read; a sliding window counts the row's own key.
 [[nodiscard]] inline AttentionReach attentionReach(const QwenTargetGeometry &target, uint32_t attention) noexcept {
+  if (target.hy4.present())
+    return target.slidingLayers >> attention & 1 ? AttentionReach{.windowTokens = target.slidingWindow}
+                                                 : AttentionReach{.windowTokens = target.hy4.indexerTopK};
   if (const uint32_t window = target.attentionVariant(attention).windowTokens)
     return {.windowTokens = window + 1};
   if (target.kvLayout.reads == kv::Reads::SelectedBlocks)
@@ -499,13 +507,14 @@ public:
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    if ((geometry.target.rotaryPairs && !target) || (!draft && geometry.draftRotaryPairs()))
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                                geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
-    rotaryInverseFrequencies(geometry.draft.rotaryTheta, geometry.draftRotaryPairs(), {},
-                             {draft, geometry.draftRotaryPairs()});
+    if (geometry.draftRotaryPairs())
+      rotaryInverseFrequencies(geometry.draft.rotaryTheta, geometry.draftRotaryPairs(), {},
+                               {draft, geometry.draftRotaryPairs()});
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
       std::memset(counters.contents(), 0, counters.sizeBytes());
@@ -769,6 +778,20 @@ public:
     return slices[lanes - 1];
   }
   [[nodiscard]] metal::MetalBuffer all(DecodeTensor tensor) const { return batchSlice(tensor, lanes(tensor)); }
+  [[nodiscard]] ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {
+    auto d = [&](DecodeTensor tensor) { return batchSlice(tensor, lanes); };
+    return {d(DecodeTensor::Logits),
+            d(DecodeTensor::TargetPartialMasses),
+            d(DecodeTensor::TargetVocabularyRows),
+            d(DecodeTensor::ConstraintMasks),
+            d(DecodeTensor::OutputTokens),
+            d(DecodeTensor::ArgmaxValues),
+            d(DecodeTensor::ArgmaxIndices),
+            d(DecodeTensor::InputTokens),
+            d(DecodeTensor::TreeRows),
+            d(DecodeTensor::LaneLayout),
+            d(DecodeTensor::CutoffTokens)};
+  }
 
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
   // Some of a step's packed rows of a row tensor; empty if the target does not use the tensor.
@@ -798,9 +821,11 @@ public:
   static uint64_t gateScratchBytes(const RuntimeGeometry &geometry,
                                   const ops::ExecutionPlans &operators) {
     // The target's dense FFN and the draft, which is always dense, use the one gate buffer in turn.
-    const uint64_t draft = operators.draftLinear().gateUpWorkspace(
-        {geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-        operators.draftStepRows(geometry.draft.longestBlock, geometry.target.lanes));
+    const uint64_t draft =
+        geometry.draft.dflash() ? operators.draftLinear().gateUpWorkspace(
+                                      {geometry.draft.intermediateSize, geometry.draft.hiddenSize},
+                                      operators.draftStepRows(geometry.draft.longestBlock, geometry.target.lanes))
+                                : 0;
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
       target = std::max(target, operators.decodeLinear().gateUpWorkspace(p, geometry.target.stepRows()));

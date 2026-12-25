@@ -3097,6 +3097,8 @@ void checkKernels(metal::MetalBackend &backend) {
       }
   std::set<std::tuple<uint32_t, uint32_t, bool, kv::Format, bool>> checked;
   model::forEachFamily([&](const auto &family) {
+    // Hy4-flash's commit writes the accepted latent rows again instead.
+    if (family.kvLayout().sharedKeyValue) return;
     const bool relative = !family.relativeAttention().empty();
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       if (!(family.kvFormats & kv::formatBit(facts.format))) continue;

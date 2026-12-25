@@ -18,6 +18,17 @@ typedef uint64_t SplashKvPage;
 // The K/V entry of a page that holds only its blocks' index: reading through it faults on the null address.
 #define SPLASH_KV_PAGE_ABSENT ((SplashKvPage)0)
 
+// An INT8 row of a shared key-value latent (kv::Layout::latentRows): its codes, `bits` 8, the last SPLASH_KV_LATENT_ROPE
+// values, which carry RoPE unnormalized, in bf16, then an fp32 scale a group. 576 values take 656 bytes.
+#define SPLASH_KV_LATENT_ROPE 64u
+#define SPLASH_KV_LATENT_GROUP 128u
+#define SPLASH_KV_LATENT_ROW_BYTES(head_dimension, bits)                                        \
+  (((head_dimension) - SPLASH_KV_LATENT_ROPE) * (bits) / 8u + 2u * SPLASH_KV_LATENT_ROPE +        \
+   ((head_dimension) - SPLASH_KV_LATENT_ROPE) / SPLASH_KV_LATENT_GROUP * 4u)
+// The store's 32 simd lanes write whole scale groups, so a latent holds 128 to 4096 values in a power of two.
+#define SPLASH_KV_LATENT_FITS(latent)                                                           \
+  ((latent) != 0u && (latent) % SPLASH_KV_LATENT_GROUP == 0u && SPLASH_KV_LATENT_GROUP % ((latent) / 32u) == 0u)
+
 // In the order of a layer's region of an extent; BF16's scales take zero bytes.
 #define SPLASH_KV_KEYS 0u
 #define SPLASH_KV_KEY_SCALES 1u
@@ -66,6 +77,11 @@ inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t data_bytes,
       (tensor + 1) / 2 * uint64_t(data_bytes) + tensor / 2 * uint64_t(scale_bytes);
   return region + extent_pages * before +
          uint64_t(index) * splash_kv_page_bytes(data_bytes, scale_bytes, tensor);
+}
+
+// In bytes, of a layout whose keys are its values too: a layer's region holds every page's keys alone.
+inline uint64_t splash_kv_shared_offset(uint32_t extent_pages, uint32_t key_bytes, uint32_t layer, uint32_t index) {
+  return (uint64_t(layer) * extent_pages + index) * key_bytes;
 }
 
 struct SplashKvLayer {

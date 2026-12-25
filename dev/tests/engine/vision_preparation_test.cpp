@@ -1,4 +1,4 @@
-// vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED: prepares run_vision_preparation.py's source
+// vision-preparation [inkling-|muse-](safetensors|gguf)|hy4 DIRECTORY EXPECTED: prepares run_vision_preparation.py's source
 // and compares the image. vision-preparation padding DIRECTORY: checkPadding.
 
 #include "TestFiles.hpp"
@@ -54,12 +54,13 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [inkling-|muse-](safetensors|gguf)|hy4 DIRECTORY EXPECTED | padding "
+          "DIRECTORY");
     std::string_view format = argv[1];
     const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
     if (muse) format.remove_prefix(std::string_view("muse-").size());
-    if (format != "safetensors" && format != "gguf")
+    if (format != "safetensors" && format != "gguf" && format != "hy4")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
                                         : model::VisionSource::Gguf;
@@ -76,6 +77,11 @@ int main(int argc, char **argv) {
     layout.heads = 2;
     layout.headDimension = 4;
     layout.positionGridSide = 2;
+    // One frame of 2x2 patches.
+    if (format == "hy4") {
+      layout.tower = ops::VisionTower::Hy4;
+      layout.patchDimension = layout.paddedPatchDimension = 12;
+    }
     // Width 32, so that the matrices' rows are whole Q8_0 blocks: one frame of 2x2 patches.
     if (inkling)
       layout = {.tower = ops::VisionTower::Inkling,

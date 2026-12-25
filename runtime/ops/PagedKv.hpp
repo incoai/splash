@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/KvExtent.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/Allocation.hpp"
 
@@ -90,6 +91,17 @@ inline constexpr Formats kAllFormats = [] {
   for (size_t i = 0; i < names.size(); ++i)
     choices += std::string(i == 0 ? "" : i + 1 == names.size() ? " or " : ", ") + std::string(names[i]);
   return choices;
+}
+
+// Of a layout whose row is both key and value (Layout::sharedKeyValue).
+[[nodiscard]] constexpr std::string_view sharedStorageFormatName(Format format) noexcept {
+  switch (format) {
+  case Format::Int8: return "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::BFloat16: return "bf16_k_token_major";
+  case Format::Nvfp4:
+  case Format::Q4: break;
+  }
+  return "invalid";
 }
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
@@ -203,19 +215,30 @@ struct Layout final {
   uint32_t windowTokens = 0;
   uint64_t windowedLayers = 0;
   Reads reads = Reads::EveryPage;
+  // One stored row a token is both its key and its value, as absorbed latent attention's: BF16 keys or INT8 latent
+  // rows, no values and no window. Its reader reads every page, but it may hold a block index.
+  bool sharedKeyValue = false;
+
+  [[nodiscard]] constexpr std::string_view storageName() const noexcept {
+    return sharedKeyValue ? sharedStorageFormatName(format) : storageFormatName(format, valuesTokenMajor);
+  }
+  [[nodiscard]] constexpr std::string_view valueLayoutName() const noexcept {
+    return sharedKeyValue ? "key_prefix" : valuesTokenMajor ? "token_major" : "dimension_major";
+  }
 
   // A block index lives in a block's one page, so a windowed layout has none.
   [[nodiscard]] constexpr bool valid() const noexcept {
     const FormatFacts *facts = formatFacts(format);
     return attentionLayers && kvHeads && headDimension && facts &&
+           (!sharedKeyValue || format == Format::BFloat16 || latentRows()) && !windowTokens == !windowedLayers &&
+           (!sharedKeyValue || (reads == Reads::EveryPage && !windowedLayers)) &&
            !(valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor).empty() &&
            (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
-           !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || (!indexDimension && windowSlots())) &&
            (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           (!indexDimension || reads == Reads::SelectedBlocks || sharedKeyValue);
   }
   [[nodiscard]] constexpr bool inBlocks() const noexcept {
     const FormatFacts *facts = formatFacts(format);
@@ -281,21 +304,30 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t windowPages() const noexcept {
     return pagesOf(windowTokens);
   }
+  // INT8 rows of a shared key-value latent (kernels/common/kv_latent.h), which hold their scales and their RoPE part
+  // in BF16.
+  [[nodiscard]] constexpr bool latentRows() const noexcept {
+    const uint32_t latent = headDimension > SPLASH_KV_LATENT_ROPE ? headDimension - SPLASH_KV_LATENT_ROPE : 0;
+    return sharedKeyValue && format == Format::Int8 && SPLASH_KV_LATENT_FITS(latent);
+  }
   // The values of a (KV head, token) that each scale covers; 0 without scales.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
+    if (sharedKeyValue) return format == Format::Int8 ? SPLASH_KV_LATENT_GROUP : 0;
     const FormatFacts *facts = formatFacts(format);
     return !facts ? 0 : facts->tokenScaleBytes ? headDimension : facts->scaleBlock;
   }
   // Bytes of keys or of values, and of their scales.
   [[nodiscard]] constexpr uint32_t dataBytesPerTokenHead() const noexcept {
+    if (latentRows()) return static_cast<uint32_t>(SPLASH_KV_LATENT_ROW_BYTES(uint64_t{headDimension}, 8u));
     const FormatFacts *facts = formatFacts(format);
     return facts ? headDimension * facts->dataBits / 8 : 0;
   }
   [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead() const noexcept {
     const FormatFacts *facts = formatFacts(format);
-    return !facts ? 0 : facts->tokenScaleBytes ? facts->tokenScaleBytes
-                    : facts->scaleBlock        ? headDimension / facts->scaleBlock * facts->blockScaleBytes
-                                               : 0;
+    return !facts || sharedKeyValue ? 0
+           : facts->tokenScaleBytes ? facts->tokenScaleBytes
+           : facts->scaleBlock      ? headDimension / facts->scaleBlock * facts->blockScaleBytes
+                                    : 0;
   }
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * dataBytesPerTokenHead();
@@ -303,9 +335,9 @@ struct Layout final {
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * scaleBytesPerTokenHead();
   }
-  // Keys and values with their scales, without the index.
+  // Keys and values with their scales, or the shared rows alone, without the index.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
-    return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
+    return sharedKeyValue ? dataBytesPerLayerPage() : 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;

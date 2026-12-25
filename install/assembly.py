@@ -30,6 +30,14 @@ The paths an assembly links, and what reads each:
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
+  draft/hy4-dfly.gguf    a Hy4-flash target's DFly2 draft (GgufImage.cpp),
+                         where it has one; a Hy4-flash target drafts with its
+                         own MTP block otherwise
+  mtp/<name>.gguf        the Hy4-flash GGUF, or the parts of a split one,
+                         whose MTP block a Hy4-flash target without one
+                         drafts with, found by the record's paths here
+                         (ModelDescriptor.mm inspectModelRoot, Hy4.hpp
+                         Hy4MtpSource); the engine reads that block alone
   vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
@@ -396,9 +404,13 @@ def family(path: Path):
 def vocabulary(path: Path) -> int:
     """The vocabulary path serves: its draft's, which the engine refuses unless it is
     its target's."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    # Hy4-flash's drafts have no configuration.
+    found = family(path)
+    name = "config.json" if found and found.gguf_drafts else "draft/config.json"
+    config = models.read_json(Path(path) / name)
+    size = config.get("text_config", config).get("vocab_size")
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{path}/{name} names no vocabulary size")
     return size
 
 

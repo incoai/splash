@@ -37,6 +37,8 @@ struct CompiledMoeRouting final {
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
+  uint32_t swigluLimit = 0;
+  bool floored = false;
 };
 inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::Softmax, 1, true, SPLASH_MOE_WIDE_EXPERT_SLOTS, "", ""},
@@ -44,6 +46,9 @@ inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 2, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_s2", "_s2"},
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
+    // Hy4's, whose shared expert runs beside the routed ones.
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s0",
+                       "_s0", true, 0, 0, "_clamp10", 10, true},
 };
 
 static_assert(std::ranges::all_of(kCompiledMoeRoutings,
@@ -74,20 +79,34 @@ struct MoeShape final {
   // Of the SwiGLU's gate factor and up value; 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // Clamps up to [-limit, limit] and gate to at most limit before silu(gate) * up; 0 for no clamp.
+  uint32_t swigluLimit = 0;
+  // The width of MoeBuffers::routerInput; 0 where the router reads the experts' input.
+  uint32_t routerInputSize = 0;
+  // Divides a biased selection's weights by max(sum, 2^-14), and selects and groups a one-row step in one threadgroup.
+  bool flooredRouting = false;
   // In at least one layer.
   bool trellisExperts = false;
 
-  [[nodiscard]] constexpr bool valid() const noexcept {
+  [[nodiscard]] constexpr uint32_t routerInputWidth() const noexcept {
+    return routerInputSize ? routerInputSize : hiddenSize;
+  }
+  // The dimensions a store reserves, apart from the routing.
+  [[nodiscard]] constexpr bool validExpertDimensions() const noexcept {
     // The intermediate width fills 64-column tiles.
     return hiddenSize && hiddenSize % 256 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
-           expertIntermediateSize && expertIntermediateSize % 64 == 0 && compiledRouting() &&
-           (selectionBias || routedScale == 1.0f);
+           expertIntermediateSize && expertIntermediateSize % 64 == 0;
+  }
+  [[nodiscard]] constexpr bool valid() const noexcept {
+    return validExpertDimensions() && compiledRouting() && (selectionBias || routedScale == 1.0f) &&
+           (!sharedGate || routerInputWidth() == hiddenSize);
   }
   [[nodiscard]] constexpr const CompiledMoeRouting *compiledRouting() const noexcept {
     for (const CompiledMoeRouting &compiled : kCompiledMoeRoutings)
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
-          compiled.upSoftcap == upSoftcap && experts <= compiled.maximumExperts)
+          compiled.upSoftcap == upSoftcap && compiled.swigluLimit == swigluLimit &&
+          compiled.floored == flooredRouting && experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
   }
@@ -380,6 +399,8 @@ struct MoeBuffers final {
   // A decode step's lanes, a SplashLaneRows each; 0 for a prompt chunk, whose every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // The router's rows where they are not `input` (MoeShape::routerInputSize).
+  metal::MetalBuffer routerInput{};
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).
@@ -394,6 +415,8 @@ struct MoeCombine final {
 struct MoE final {
   // 1 to SPLASH_PREFILL_EXPERT_ROWS rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
+  // `tile`'s configuration over `rows`, its passes chained only where `scratch` holds the counters of all their tiles.
+  [[nodiscard]] static MoePlan plan(const MoePlan &tile, uint32_t rows, const MoeScratch &scratch);
   // A step is addRouting, a streamed block's load with addResident beside it, then addRouted. Steps that share a load
   // route first, then run in turn.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,

@@ -1,6 +1,7 @@
 #include "Normalization.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/Hy4Forward.h"
 #include "metal/abi/Normalization.h"
 #include "ops/BufferExtent.hpp"
 
@@ -72,6 +73,23 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, 
     graph.add(normKernel("norm_rms" + rowsSuffix, weight, width),
               {std::move(input.buffer), weight.buffer, output.buffer}, width, {rows, 1, 1});
   return {};
+}
+
+void Normalization::addRmsWithEpsilon(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                                      metal::MetalBuffer output, uint32_t width, uint32_t rows, float epsilon,
+                                      FloatOutput destination, bool bfloat16Input) {
+  if (!width || !rows || !(epsilon > 0) || !weight.float32)
+    throw std::invalid_argument("invalid runtime epsilon RMS norm");
+  const uint64_t values = uint64_t{rows} * width;
+  requireBytes(input, values * (bfloat16Input ? sizeof(uint16_t) : sizeof(float)), "runtime RMS input");
+  requireBytes(weight.buffer, weight.bytes(width), "runtime RMS weights");
+  requireBytes(output, values * elementBytes(destination), "runtime RMS output");
+  const std::string_view pipeline = bfloat16Input ?
+      (destination == FloatOutput::Float32 ? "runtime_rms_bf16_to_f32" : "runtime_rms_bf16_to_bf16") :
+      (destination == FloatOutput::Float32 ? "runtime_rms_f32" : "runtime_rms_bf16");
+  graph.add(std::string(pipeline),
+            {std::move(input), weight.buffer, std::move(output)}, RuntimeRmsParams{width, rows, epsilon},
+            {rows, 1, 1}, {HY4_REDUCE_THREADS, 1, 1});
 }
 
 void Normalization::addRmsResidual(metal::CommandGraph &graph, metal::MetalBuffer rows, const NormWeights &weight,

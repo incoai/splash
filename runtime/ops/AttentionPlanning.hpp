@@ -18,11 +18,12 @@
 // Shared by paged and relative attention.
 namespace splash::ops {
 
-inline std::string kernelFormat(kv::Layout layout) {
-  const kv::FormatFacts *facts = kv::formatFacts(layout.format);
+inline std::string kernelFormat(kv::Format format) {
+  const kv::FormatFacts *facts = kv::formatFacts(format);
   if (!facts) throw std::invalid_argument("invalid KV format");
   return std::string(facts->kernelPrefix);
 }
+inline std::string kernelFormat(kv::Layout layout) { return kernelFormat(layout.format); }
 
 inline AttentionWorkspace attentionWorkspace(uint64_t rows, uint32_t headDimension) {
   return {rows * headDimension * sizeof(float), rows * 2 * sizeof(float)};

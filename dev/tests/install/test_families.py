@@ -80,7 +80,18 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # It has no recurrent state, no sparse KV and no Neural Engine prefill.
+    "Hy4-flash": {
+        "--state-format",
+        "--cached-states",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--loop-adapter",
+    },
 }
+# The KV format of the families whose models take another than INT8 without --kv-format.
+KV_FORMATS = {"Hy4-flash": "bf16"}
 # The native window, and the most past it, with YaRN. Inkling 2's own window is served
 # up to what it was validated at.
 CONTEXT = {
@@ -88,6 +99,7 @@ CONTEXT = {
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
     "Muse-Glimmer-1.5-30B": (1048576, 1048576),
+    "Hy4-flash": (1048576, 1048576),
 }
 
 
@@ -145,6 +157,11 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             report["Qwen3.6-35B-A3B"]["sampling"],
             {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        )
+        # Each family's default --kv-format, which the app's menu names.
+        self.assertEqual(
+            {name: family["kv_format"] for name, family in report.items()},
+            {name: KV_FORMATS.get(name, "int8") for name in UNUSABLE},
         )
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],

@@ -53,7 +53,7 @@ public:
   // The most rows a decode step routes in one round of loads.
   [[nodiscard]] static uint32_t cycleRows() noexcept;
   // The most loads for a prompt's chunks in one command, whose event steps its queue bounds.
-  [[nodiscard]] uint32_t commandLoads() const noexcept;
+  [[nodiscard]] uint32_t commandLoads(uint32_t rows = SPLASH_PREFILL_TOKEN_BUDGET) const noexcept;
 
   // Points `weights` at the block's slots; its router, shared gate and selection bias, set before, predict routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);

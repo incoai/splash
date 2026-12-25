@@ -33,7 +33,7 @@ class QwenStateStorage;
 class SsdReaders;
 
 using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
-                                   Inkling2LoopWeights, MuseGlimmerWeights>;
+                                   Inkling2LoopWeights, MuseGlimmerWeights, Hy4Weights>;
 
 // How a decode cycle chooses its rows (--verify-rows), within each lane's retention limit.
 enum class VerifyRows : uint8_t {

@@ -1503,7 +1503,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             self.assertNotIn("response_format", tokenizer.templates[-1][1])
 
     def test_the_shipped_templates_render_each_effort_as_they_did(self):
-        """None of them lacks an off switch."""
+        """None of them lacks an off switch, by its format's effort aliases for Hy4-flash."""
 
         def before(template_tokenizer, messages, options):
             effort = options.get("reasoning_effort")
@@ -1537,6 +1537,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         names = sorted(path.stem for path in FIXTURES.glob("*.jinja"))
         self.assertIn("flint", names)
         names.remove("muse_glimmer")
+        names.remove("hy4")
         for name in names:
             template_tokenizer = tokenizer(source(name))
             cases = [

@@ -46,6 +46,16 @@ struct CommandLimits final {
   // The most query-key pairs of one attention layer, which the GPU's wait limit binds and only fewer rows lower.
   // Planning keeps to it; the runtime does not refuse more.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // The most tiles of a pass each layer of which loads streamed experts a tile at a time, as Hy4-flash's do: each adds
+  // command buffers, which the queue bounds.
+  uint32_t passTileRows = 1;
+  uint32_t maximumPassTiles = std::numeric_limits<uint32_t>::max();
+
+  [[nodiscard]] constexpr uint32_t layersPerPass(uint32_t rows) const noexcept {
+    const uint32_t tiles = rows ? 1 + (rows - 1) / passTileRows : 1;
+    return std::max(1u, maximumPassTiles / tiles);
+  }
+
   bool operator==(const CommandLimits &) const = default;
 };
 

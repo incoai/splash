@@ -49,6 +49,13 @@ using namespace splash;
 using namespace splash::ops;
 using splash::test::checkedLanes;
 
+// The families whose steps the shared plans choose; hy4-* tests cover Hy4-flash's own kernels.
+template <class Use> void forEachKernelFamily(Use use) {
+  model::forEachFamily([&](const auto &family) {
+    if (!family.hy4.present()) use(family);
+  });
+}
+
 // Each class at the core counts the plans tell apart; zero cores is a device that reports none.
 constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
@@ -275,7 +282,7 @@ std::vector<ProjectionCase> projectionCases() {
       {"narrow-1024x1024", 1024, 1024, 1},   {"flash-next-hyper-down", 320, 10240, 1},
       {"inkling-key", 1024, 2304, 1},
   };
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t h = family.hiddenSize;
     const auto add = [&](const char *name, uint32_t n, uint32_t k, uint32_t segments) {
@@ -820,7 +827,7 @@ std::string describe(const MoeWorkspace &workspace) {
 
 void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
   const std::vector<MoeFormatSet> sets = moeFormatSets();
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     for (const MoeFormatSet &set : sets) {
       const std::string f = std::string(family.family) + set.groups;
@@ -974,7 +981,7 @@ std::vector<uint32_t> verifyHistories(uint32_t lanes, uint32_t history) {
 }
 
 void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (!family.relativeAttention().empty()) return;
     const std::string f(family.family);
     const std::vector<AttentionVariant> variants = attentionVariants(family);
@@ -1198,7 +1205,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
              label + "'s prefill bound " + bound + " is not its bound with them on less the int8 codes and scales");
     }
   }
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t heads = family.attentionQueryHeads;
     // Counts on's INT8 queries. A prompt chunk's pair lists read with INT8 weights choose their splits in steps of
@@ -1605,7 +1612,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   check("message gates", plans.decodeRowClasses(most, std::nullopt, {.messageGates = true}), gateKernels);
   const auto normGroup = [&](uint32_t rows) { return plans.hyperNormGroupRows(rows); };
   check("hyper norms", plans.decodeRowClasses(most, std::nullopt, {.hyperNorms = true}), normGroup);
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     const std::string f(family.family);
     for (const MoeFormatSet &set : moeFormatSets()) {

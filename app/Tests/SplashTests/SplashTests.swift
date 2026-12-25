@@ -245,6 +245,17 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
     }
 
+    /// The KV cache menu names the family's own default as its default item, 16-bit for Hy4-flash.
+    @Test func theKVCacheMenuNamesTheFamilysDefault() throws {
+        let kv = try #require(LaunchOption.all.first { $0.flag == "--kv-format" })
+        let hy4 = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "kv_format": "bf16"}"#.utf8))
+        for (family, values) in [(hy4, ["int8", nil]), (Self.moe, [nil, "bf16"]), (.unknown, [nil, "bf16"])] {
+            #expect(kv.choices(for: family).map(\.title) == ["8-bit", "16-bit"])
+            #expect(kv.choices(for: family).map(\.value) == values)
+        }
+        #expect(hy4.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 16-bit.")
+    }
+
     /// The 4-bit KV cache goes only to a model of a family trained with it, as its report's
     /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
     /// and its menu leaves the choice out.

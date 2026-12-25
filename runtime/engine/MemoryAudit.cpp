@@ -42,7 +42,7 @@ std::string_view memoryAuditErrorName(MemoryAuditError error) {
 MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                                     ActualMemoryReport actual) {
   const EngineMemoryBreakdown &budget = plan.breakdown();
-  if (!actual.targetWeightsBytes || !actual.draftWeightsBytes ||
+  if (!actual.targetWeightsBytes || (!actual.draftWeightsBytes && budget.draftWeightsBytes) ||
       !actual.stateAllocatedBytes || !actual.sharedPrefillBytes ||
       !actual.sharedDecodeBytes || !actual.kvAllocatedBytes ||
       !actual.backendAllocatedBytes || !actual.deviceCurrentAllocatedBytes ||

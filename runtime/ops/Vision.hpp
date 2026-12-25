@@ -15,7 +15,7 @@ namespace splash::ops {
 
 inline constexpr uint64_t kBf16Bytes = 2, kFloatBytes = 4;
 
-enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer };
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer, Hy4 };
 
 // A vision tower's geometry; the defaults are Qwen3.5's.
 struct VisionLayout final {
@@ -58,6 +58,13 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// The tower of clip.vision.projector_type hy_v4_flash: Qwen3.5's blocks without RoPE, over patches of one frame.
+inline constexpr VisionLayout kHy4VisionLayout{.tower = VisionTower::Hy4,
+                                               .patchDimension = 768,
+                                               .paddedPatchDimension = 768,
+                                               .outputHiddenSize = 3072,
+                                               .positionGridSide = 128};
+
 // The tower of clip.vision.projector_type muse-glimmer-1.5.
 inline constexpr VisionLayout kMuseGlimmerVisionLayout{.tower = VisionTower::MuseGlimmer,
                                                        .depth = 50,
@@ -83,6 +90,7 @@ inline constexpr VisionLayout kMuseGlimmerVisionLayout{.tower = VisionTower::Mus
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
   VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
                         : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
+                        : tower == VisionTower::Hy4         ? kHy4VisionLayout
                                                             : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
@@ -117,6 +125,7 @@ struct VisionWeights final {
   DenseWeights patchEmbedding;
   metal::MetalBuffer positionTable;
   std::vector<VisionBlock> blocks;
+  // Hy4's merger norm is an RMSNorm, whose bias the image holds as zeros.
   LayerNormWeights mergerNorm;
   DenseWeights mergerUpProjection;
   DenseWeights mergerDownProjection;
@@ -124,6 +133,8 @@ struct VisionWeights final {
   metal::MetalBuffer classToken{};
   // Norms the embeddings before the blocks.
   LayerNormWeights inputNorm{};
+  // Hy4's, after each row of merged tokens.
+  metal::MetalBuffer newline{};
   DenseWeights mergerHiddenProjection{};
 };
 
@@ -171,6 +182,10 @@ struct ImageGrid final {
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
     return imagePixelBytes(height, width, patchPixels) * frames;
   }
+  // Its language rows; `rowNewlines`: one more after each row of merged tokens.
+  [[nodiscard]] uint32_t tokens(bool rowNewlines) const noexcept {
+    return mergedTokens() + (rowNewlines ? height / (2 * pool) : 0);
+  }
 };
 
 // Throws unless the count is a positive multiple of four.
@@ -195,11 +210,15 @@ private:
 };
 
 // encode() appends one image's dispatches, from uint8 RGB pixels to a bf16 row of layout.outputHiddenSize per merged
-// token, on one scratch arena for up to maximumPatches.
+// token (embeddingRows), on one scratch arena for up to maximumPatches.
 class ImageEncoder {
 public:
   virtual ~ImageEncoder() = default;
 
+  // The rows encode() writes.
+  [[nodiscard]] static uint32_t embeddingRows(const VisionLayout &layout, ImageGrid grid) noexcept {
+    return grid.tokens(layout.tower == VisionTower::Hy4);
+  }
   [[nodiscard]] static uint64_t scratchBytes(const VisionLayout &layout, uint32_t maximumPatches);
   // Throws unless the weights are complete for the tower their layout names.
   [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,

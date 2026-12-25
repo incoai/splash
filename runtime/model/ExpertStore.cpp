@@ -155,7 +155,9 @@ struct Geometry final {
 };
 
 Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
-  if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
+  // A store holds the experts alone, whatever routes to them.
+  if (!shape.validExpertDimensions() || streamed.blocks.empty())
+    throw std::invalid_argument("invalid expert store");
   Geometry g;
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
     const ExpertLayout layout = expertLayout(experts, shape);
@@ -1323,9 +1325,9 @@ ExpertStore::~ExpertStore() = default;
 
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
-uint32_t ExpertStore::commandLoads() const noexcept {
+uint32_t ExpertStore::commandLoads(uint32_t rows) const noexcept {
   // A buffer a round, one beside the first and one that reads ahead (addLoad), and 32 for the command's other steps.
-  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
+  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(rows) + 2);
 }
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
@@ -1377,9 +1379,9 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
-    ops::MoE::addRoutes(graph, step.input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
-                        impl.predictionRoutes, impl.predictionWeights, rows, shape,
-                        parts.front().plan->configuration().router);
+    ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
+                        next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights,
+                        rows, shape, parts.front().plan->configuration().router);
   }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
   const metal::HostStepGpu gpu = cycle ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;

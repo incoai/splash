@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "model/ExpertStore.hpp"
@@ -41,9 +42,16 @@ public:
                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
                    gguf::Float16Weights weights = gguf::Float16Weights::Published);
+  // For a draft of Hy4's (planHy4MtpImages): the images of `layers` layers, a head and an embedding, components of
+  // `directory` of the model, all of which load.
+  GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                   const std::vector<std::filesystem::path> &paths,
+                   const std::function<std::vector<gguf::Image>(const GgufFile &, gguf::PlanOptions)> &plan,
+                   uint32_t layers, gguf::Float16Weights weights, std::string directory);
 
   // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
+  using TargetImages::tableOptions;
   [[nodiscard]] const GgufFile &file() const noexcept { return planned_->source.file(); }
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return file().rotation(); }
 
@@ -55,7 +63,7 @@ private:
   };
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                    const GgufTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                   gguf::Float16Weights weights);
+                   gguf::Float16Weights weights, std::string directory = "target/");
 
   std::shared_ptr<Planned> planned_;
 };

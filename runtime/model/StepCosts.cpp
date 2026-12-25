@@ -58,8 +58,8 @@ void requireClasses(uint32_t lanes, std::span<const uint32_t> classes) {
 } // namespace
 
 StepCosts::StepCosts(uint32_t runtimeLanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
-                     std::span<const uint32_t> between)
-    : mostRows_(mostRows) {
+                     std::span<const uint32_t> between, bool padded)
+    : mostRows_(mostRows), padded_(padded) {
   requireClasses(runtimeLanes, classes);
   if (!mostRows || !std::ranges::is_sorted(between))
     throw std::invalid_argument("invalid step classes");
@@ -77,7 +77,9 @@ StepCosts::StepCosts(uint32_t runtimeLanes, std::span<const uint32_t> classes, u
     for (size_t i = 0; i < starts.size(); ++i) {
       const uint32_t first = std::max(starts[i], lanes);
       const uint32_t lastRow = std::min(i + 1 < starts.size() ? starts[i + 1] - 1 : most, most);
-      if (first > lastRow || lastRow == lanes)
+      // A padded table measures the anchors alone too: a Hy4 lane's first draft costs a block and a head pass more, two
+      // rows of one lane 35% over one's.
+      if (first > lastRow || (lastRow == lanes && !padded))
         continue;
       const uint32_t cap = lastRow <= narrow ? kNarrowCap : kWideCap;
       if (rising && first < lastRow) {
@@ -355,13 +357,16 @@ std::optional<double> StepCosts::residual(uint32_t lanes) const noexcept {
 }
 
 StepCosts::Choice StepCosts::choose(std::span<const std::vector<float>> chances,
-                                    std::span<const uint64_t> contexts, double cycleBoundMilliseconds) const {
+                                    std::span<const uint64_t> contexts, double cycleBoundMilliseconds,
+                                    double drafted) const {
   const auto lanes = static_cast<uint32_t>(chances.size());
   const std::optional<Basis> basis = priced(lanes);
   if (!basis) {
     const Pool block = poolOf(chances, kNarrowCap);
     const uint32_t rows = std::min(lanes - 1 + uint32_t(block.expected.size()), stepRows(lanes));
-    return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
+    return {.step = {lanes, rows, kNarrowCap},
+            .expected = block.expected[rows - lanes],
+            .widest = block.widest[rows - lanes]};
   }
   const Pool pool = poolOf(chances, kWideCap, contexts);
   const auto bound = std::min({static_cast<uint32_t>(lanes - 1 + pool.expected.size()), stepRows(lanes),
@@ -369,13 +374,32 @@ StepCosts::Choice StepCosts::choose(std::span<const std::vector<float>> chances,
   const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? kWideCap : kNarrowCap; };
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
-              .milliseconds = price(*basis, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
+              .milliseconds = price(*basis, lanes, kNarrowCap) + perPass_ * pool.passes[0] + drafted,
+              .widest = 1};
   for (uint32_t rows = lanes + 1; rows <= bound; ++rows) {
     const uint32_t cap = capOf(rows);
     const double milliseconds = price(*basis, rows, cap) + perPass_ * pool.passes[rows - lanes];
     if (milliseconds <= cycleBoundMilliseconds &&
         pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
-      best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
+      best = {.step = {lanes, rows, cap},
+              .expected = pool.expected[rows - lanes],
+              .milliseconds = milliseconds,
+              .widest = pool.widest[rows - lanes]};
+  }
+  // A padded table's steps past the chances, each verifying all of them, of the rows it prices.
+  const uint32_t most = std::min(stepRows(lanes), basis->above->points.back().last);
+  for (uint32_t rows = bound + 1; padded_ && bound > lanes && rows <= most; ++rows) {
+    const uint32_t cap = std::max(capOf(bound), ops::verifyLaneCap(rows, lanes));
+    double passes = 0.0;
+    for (size_t lane = 0; lane < lanes; ++lane)
+      passes += passesOf(std::min(cap, rows - lanes + 1)) * (lane < contexts.size() ? contexts[lane] / 1000.0 : 0.0);
+    const double milliseconds = price(*basis, rows, cap) + perPass_ * passes;
+    if (milliseconds <= cycleBoundMilliseconds &&
+        pool.expected.back() / milliseconds > best.expected / best.milliseconds)
+      best = {.step = {lanes, rows, cap},
+              .expected = pool.expected.back(),
+              .milliseconds = milliseconds,
+              .widest = pool.widest.back()};
   }
   return best;
 }

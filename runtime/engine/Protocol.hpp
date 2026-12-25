@@ -115,6 +115,8 @@ struct ProtocolLimits {
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch
   // The pool the served tower gives a span of two frames; 0 refuses such spans.
   uint32_t videoPool = 0;
+  // A newline token follows each merged row (model::ModelCapabilities::imageRowNewlines).
+  bool imageRowNewlines = false;
 };
 
 [[nodiscard]] std::optional<ProtocolIssue>

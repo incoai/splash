@@ -11,6 +11,8 @@
 
 namespace splash::model {
 
+struct SparseRowStoreOptions;
+
 struct StreamableWeights final {
   // The images that load while every part below streams, and the draft's of them.
   uint64_t loadedBytes = 0;
@@ -26,7 +28,12 @@ struct StreamableWeights final {
   uint64_t tableRowBytes = 0;
   // Why the table cannot stream; it is then among loadedBytes.
   std::string tableRefusal;
+  // It never loads whole (Hy4's Engram table).
+  bool tableStreamsOnly = false;
 };
+
+// The row caches of a streamed table whose steps stage rows as `rows` says.
+void sizeTableStores(StreamableWeights &weights, uint32_t rowBytes, const SparseRowStoreOptions &rows);
 
 // Planned from the metadata alone; a part `streams` does not let stream is among the images that load.
 [[nodiscard]] StreamableWeights streamableWeights(const std::filesystem::path &root,

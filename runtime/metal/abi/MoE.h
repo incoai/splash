@@ -81,6 +81,15 @@ static_assert(sizeof(MoeGroupParams) == 40,
 // The most rows of a narrow step (ops::MoePlan::narrow), one 8-row matmul.
 #define MOE_NARROW_ROWS 8u
 
+// Of a one-row step's biased selection and grouping in one dispatch (moe_route_group_f32_e512_sigmoid_biased_s0).
+struct MoeRouteGroupParams {
+  MoeBiasedRouteParams route;
+  MoeGroupParams group;
+};
+
+static_assert(sizeof(MoeRouteGroupParams) == 60,
+              "MoE routing and grouping parameters are 60 bytes on both sides");
+
 // Tiles [0, resident) need no load; [resident, tiles) are of experts marked MOE_SLOT_ABSENT. The
 // grids are indirect dispatch arguments; the chained passes' counters follow this in its buffer.
 struct MoeTileCount {

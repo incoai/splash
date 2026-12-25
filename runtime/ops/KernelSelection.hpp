@@ -97,4 +97,31 @@ inline constexpr uint32_t kInt8PassRoutesPerExpert = 6, kInt8GateUpRoutesPerExpe
                                   StepKind step, const MoeShape &shape, uint32_t routerFormat,
                                   uint32_t rows) noexcept;
 
+// Hy4's alone, below. The tile amortizes a load of the weights over its rows, which the dot repeats a row.
+enum class PerHeadProjectionTile { Dot, Mma };
+[[nodiscard]] PerHeadProjectionTile selectPerHeadProjection(const KernelCalibration &calibration,
+                                                            uint32_t rows) noexcept;
+
+enum class Hy4IndexScoreTile : uint8_t { Decode, Mma };
+// Unmeasured.
+[[nodiscard]] constexpr Hy4IndexScoreTile selectHy4IndexScore(uint32_t maxRowsPerSequence,
+                                                              bool neuralAccelerator) noexcept {
+  return maxRowsPerSequence == 1 || !neuralAccelerator ? Hy4IndexScoreTile::Decode : Hy4IndexScoreTile::Mma;
+}
+
+struct LatentAttentionTile final {
+  bool matrix;
+  uint32_t splits;
+  // Two rows a threadgroup on the matmul units, in a layer of at most 32 heads.
+  bool pairRows;
+  // The parts of an unpaired row's keys and of its scores' width on the matmul units.
+  uint32_t matrixSplits = 1;
+  uint32_t scoreSplits = 1;
+};
+// A decode step's most rows.
+inline constexpr uint32_t kLatentUnpairedRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+// `matmulUnits`: the matrix passes run on them.
+[[nodiscard]] LatentAttentionTile selectLatentAttention(const KernelCalibration &calibration, uint32_t rows,
+                                                        bool matmulUnits) noexcept;
+
 } // namespace splash::ops

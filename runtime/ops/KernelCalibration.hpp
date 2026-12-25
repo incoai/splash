@@ -182,6 +182,20 @@ struct MessageGateCalibration final {
   uint32_t wholeFromRows;
 };
 
+// Hy4's per-head projections and latent attention (selectPerHeadProjection, selectLatentAttention).
+struct Hy4KernelCalibration final {
+  // The fewest rows of the per-head row tile.
+  uint32_t perHeadMmaMinimumRows;
+  // The fewest rows of the latent attention's values pass on the matmul units, and of its scores pass there.
+  uint32_t latentMppFewRows, latentMppMinimumRows;
+  // The most parts of a row's keys and of its scores' width from latentMppMinimumRows rows.
+  uint32_t latentMatrixSplits, latentScoreSplits;
+  // The fewest rows of the simdgroup matrix passes, without matmul units.
+  uint32_t latentMatrixRows;
+  // The share of a DFly2 lane's cycles that must keep five drafts for its block's last two to pay.
+  float dflyFullShare;
+};
+
 struct KernelCalibration final {
   // An assumed count where the device reports none.
   uint32_t cores;
@@ -193,6 +207,7 @@ struct KernelCalibration final {
   MoeCalibration moe;
   GdnKernelCalibration gdn;
   MessageGateCalibration messageGate;
+  Hy4KernelCalibration hy4;
   // Bytes a second of a plain read, for all cores; 0 for a device that reports no core count.
   uint64_t memoryBytesPerSecond = 0;
 
@@ -379,6 +394,17 @@ inline constexpr MessageGateCalibration kApple9MessageGate = [] {
   return row;
 }();
 
+// Measured on a 64-core Apple10 GPU alone; latentMatrixRows, where a decode values pass runs out of parts, unmeasured.
+inline constexpr Hy4KernelCalibration kApple10Hy4{.perHeadMmaMinimumRows = 3,
+                                                  .latentMppFewRows = 1,
+                                                  .latentMppMinimumRows = 3,
+                                                  .latentMatrixSplits = 4,
+                                                  .latentScoreSplits = 4,
+                                                  .latentMatrixRows = 17,
+                                                  .dflyFullShare = 0.4F};
+// Unmeasured: Apple10's.
+inline constexpr Hy4KernelCalibration kApple9Hy4 = kApple10Hy4;
+
 // ---- The device's row ------------------------------------------------------
 
 inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device) noexcept {
@@ -399,9 +425,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kFloatTile, kApple10DenseTile, attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
+            kFloatTile, kApple10DenseTile, attention, moe, kApple10Gdn, kApple10MessageGate, kApple10Hy4,
+            device.memoryBytesPerSecond};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
-          kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
+          kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, kApple9Hy4, device.memoryBytesPerSecond};
 }
 
 } // namespace splash::ops

@@ -92,6 +92,8 @@
 #define GGUF_FMT_ZP8G64 53u
 #define GGUF_FMT_ZP8G128 54u
 #define GGUF_FMT_COUNT 55u
+// Stored rows alone: unscaled e4m3fn bytes, as Hy4's Engram tables hold.
+#define GGUF_ROW_F8_E4M3 0xfffffffeu
 // Q4_K's planes of blocks whose eight subgroups share a scale s and a min s o; meta: s and o in fp16.
 #define GGUF_FMT_Q4K_UNIFORM 0x100u
 #define QUANT_UNIFORM_META_BYTES 4u
@@ -206,6 +208,14 @@ inline constexpr uint64_t quant_stored_row_bytes(uint32_t format, uint64_t colum
   if (format == GGUF_FMT_BF16 || format == GGUF_FMT_F16) return columns * 2;
   if (format >= GGUF_FMT_COUNT || columns % kQuantFormats[format].block_elements) return 0;
   return columns / kQuantFormats[format].block_elements * kQuantFormats[format].block_bytes;
+}
+
+// As gguf_format_of and quant_stored_row_bytes, with GGUF_ROW_F8_E4M3 for ggml type 43.
+inline constexpr uint32_t gguf_stored_format_of(uint32_t ggml_type) {
+  return ggml_type == 43 ? GGUF_ROW_F8_E4M3 : gguf_format_of(ggml_type);
+}
+inline constexpr uint64_t gguf_stored_row_bytes(uint32_t format, uint64_t columns) {
+  return format == GGUF_ROW_F8_E4M3 ? columns : quant_stored_row_bytes(format, columns);
 }
 
 inline constexpr bool quant_affine_format(uint32_t format) {
