@@ -530,18 +530,26 @@ inline constexpr RegisterBoundary kApple9DecodeRegister{{{
 }}};
 
 // The M4 Pro and Max (kApple9M4ProMaxProjection) take the register tile below a
-// grid size that depends on the format: Q6_K, Q3_K and Q2_K took 1.9 times the
-// staged tile's time on it over 8 to 32 rows on a 40-core M4 Max, winning only
-// on narrow grids, and the grid lookup formats lost on it only on wide ones.
-// Q4_K, Q8_0 and the other four-bit formats were fastest on it at every grid but
-// the widest, where the staged tile won by little, so they stay on it throughout.
+// grid size that depends on the format. The grid lookup formats lost on it only
+// on wide grids. Q4_K, Q8_0 and the other four-bit formats were fastest on it at
+// every grid but the widest, where the staged tile won by little, so they stay
+// on it throughout. Q6_K and Q3_K took 0.83-0.91 times the staged tile's time on
+// it (median over 8 to 32 rows, 18 shapes, a 40-core M4 Max and a 20-core M4
+// Pro) and Q2_K 0.83-0.95: those three, with the other formats of 16-input
+// groups, run their plain stores typed (QUANT_REGISTER_TWO_CHAINS); stored
+// through the pipeline's epilogue constant the tile took 1.5-1.7 times the staged
+// tile's. Q6_K and Q3_K register at every grid at 8 and 16 rows and below eight
+// threadgroups a core at 24 and 32; Q2_K at every grid at 8 rows and below two,
+// five and a half and three at 16, 24 and 32. Over those shapes and 12 held out
+// of the fit these took 0.04-0.36% more than each case's faster tile, where
+// registering throughout took 1.0-4.0% more (Q6_K, Q3_K) and 14-22% (Q2_K).
 inline constexpr RegisterBoundary kApple9M4ProMaxDecodeRegister{{{
-    {6, 24, 32, 48},                // GridLookup
-    {2, 2, 2, 2},                   // GridLookupOrQ2K
+    {6, 24, 32, 48},                       // GridLookup
+    {kAlways, 8, 22, 12},                  // GridLookupOrQ2K
     {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
     {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
-    {1, 1, 1, 2},                   // Q3K
-    {1, 1, 1, 2},                   // Q6K
+    {kAlways, kAlways, 32, 32},            // Q3K
+    {kAlways, kAlways, 32, 32},            // Q6K
 }}};
 
 // Apple10 decodes on the register tile where the grid, a threadgroup per 64

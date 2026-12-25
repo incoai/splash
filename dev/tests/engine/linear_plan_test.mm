@@ -932,26 +932,37 @@ void ggufPlans() {
   require(m3.plan({{1024, 2048}, 40, LinearEpilogue::None}, blockProjection(1024, 2048, 1)).configuration() !=
               m4.plan({{1024, 2048}, 40, LinearEpilogue::None}, blockProjection(1024, 2048, 1)).configuration(),
           "an M3 Max's staged split tiers are not the M4 Max's");
-  // The M4 Pro and Max take the register tile in Q6_K, Q3_K and IQ2_XXS only on
-  // narrow grids (5120 x 6144 stages and 64 x 2048 registers in Q6_K; 17408 x 5120
-  // stages and 1024 x 2048 registers in IQ2_XXS) and in Q4_K at every grid; the
-  // M3 Max and the 10-core M4 register Q6_K and Q3_K at every grid.
+  // The M4 Pro and Max register Q6_K and Q3_K at every grid at 8 and 16 rows and
+  // below eight threadgroups a core at 24 and 32 (1024 x 2048 registers and
+  // 17408 x 5120 stages at 32 rows), Q2_K at every grid at 8 rows and below two
+  // threadgroups a core at 16 (1024 x 2048 registers and 5120 x 6144 stages),
+  // IQ2_XXS only on narrow grids (17408 x 5120 stages and 1024 x 2048 registers
+  // at 8 rows) and Q4_K at every grid; the M3 Max and the 10-core M4 register
+  // Q6_K and Q3_K at every grid.
   const Linear m4Pro = gpu(9, 20, StepKind::Prefill, true), m4Base = gpu(9, 10, StepKind::Prefill, true);
-  for (const auto &[name, device, format, n, k, tile] :
-       {std::tuple{"M4 Max", &m4, GGUF_FMT_Q6K, 5120U, 6144U, LinearTile::GgufStaged},
-        {"M4 Max", &m4, GGUF_FMT_Q6K, 64U, 2048U, LinearTile::GgufRegister},
-        {"M4 Max", &m4, GGUF_FMT_Q3K, 5120U, 6144U, LinearTile::GgufStaged},
-        {"M4 Max", &m4, GGUF_FMT_Q4K, 5120U, 6144U, LinearTile::GgufRegister},
-        {"M4 Max", &m4, GGUF_FMT_IQ2XXS, 1024U, 2048U, LinearTile::GgufRegister},
-        {"M4 Max", &m4, GGUF_FMT_IQ2XXS, 17408U, 5120U, LinearTile::GgufStaged},
-        {"M4 Pro", &m4Pro, GGUF_FMT_Q6K, 5120U, 6144U, LinearTile::GgufStaged},
-        {"10-core M4", &m4Base, GGUF_FMT_Q6K, 5120U, 6144U, LinearTile::GgufRegister},
-        {"M3 Max", &m3, GGUF_FMT_Q6K, 5120U, 6144U, LinearTile::GgufRegister},
-        {"M3 Max", &m3, GGUF_FMT_Q3K, 5120U, 6144U, LinearTile::GgufRegister}}) {
-    require(device->plan({{n, k}, 8, LinearEpilogue::None}, blockProjection(n, k, 1, format)).configuration().tile ==
+  for (const auto &[name, device, format, rows, n, k, tile] :
+       {std::tuple{"M4 Max", &m4, GGUF_FMT_Q6K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q6K, 16U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q6K, 32U, 1024U, 2048U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q6K, 32U, 17408U, 5120U, LinearTile::GgufStaged},
+        {"M4 Max", &m4, GGUF_FMT_Q3K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q3K, 32U, 17408U, 5120U, LinearTile::GgufStaged},
+        {"M4 Max", &m4, GGUF_FMT_Q2K, 8U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q2K, 16U, 1024U, 2048U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q2K, 16U, 5120U, 6144U, LinearTile::GgufStaged},
+        {"M4 Max", &m4, GGUF_FMT_Q4K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_IQ2XXS, 8U, 1024U, 2048U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_IQ2XXS, 8U, 17408U, 5120U, LinearTile::GgufStaged},
+        {"M4 Pro", &m4Pro, GGUF_FMT_Q6K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Pro", &m4Pro, GGUF_FMT_Q6K, 32U, 5120U, 6144U, LinearTile::GgufStaged},
+        {"10-core M4", &m4Base, GGUF_FMT_Q6K, 32U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M3 Max", &m3, GGUF_FMT_Q6K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M3 Max", &m3, GGUF_FMT_Q6K, 32U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M3 Max", &m3, GGUF_FMT_Q3K, 8U, 5120U, 6144U, LinearTile::GgufRegister}}) {
+    require(device->plan({{n, k}, rows, LinearEpilogue::None}, blockProjection(n, k, 1, format)).configuration().tile ==
                 tile,
             std::string(name) + " register tile bound by format: format " + std::to_string(format) + ", " +
-                std::to_string(n) + " x " + std::to_string(k));
+                std::to_string(rows) + " rows, " + std::to_string(n) + " x " + std::to_string(k));
   }
   for (const LinearConfig config :
        {LinearConfig{.tile = LinearTile::GgufRegister, .splits = 3},

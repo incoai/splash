@@ -1369,10 +1369,16 @@ among them. On the M4 Pro and Max (11- to 40-core Apple9 GPUs on a CPU with SME,
 `DeviceCapabilities::cpuHasSme`, the `hw.optional.arm.FEAT_SME` sysctl; the M3 Pro and Max keep the
 rows above, unmeasured on these kernels), on the current kernels (`kApple9M4ProMaxDecodeRegister`,
 a 40-core M4 Max and a 20-core M4 Pro) the register tile takes 0.89 and 0.98 times the staged tile's
-time in them over 8 to 32 rows and registers all but the widest grids, while it takes 1.9 and 2.1
-times as long in Q6_K, Q3_K and Q2_K, which register only on grids under half a threadgroup a core
-(a quarter for Q6_K and Q3_K): the vocabulary head of the Qwen3.8-27B UD-Q4_K_M, Q6_K, took 3.2 ms
-at 8 rows on the staged tile against 6.4 on the register tile, and 8.9 against 21.2 at 32. F16,
+time in them over 8 to 32 rows and registers all but the widest grids. In Q6_K, Q3_K and Q2_K, whose
+plain stores are typed (`QUANT_REGISTER_TWO_CHAINS`), it takes 0.83 to 0.95 times as long (1.5 to
+1.7 with the epilogue as a function constant, as in 1.9.1): Q6_K and Q3_K register at every grid at
+8 and 16 rows and below eight threadgroups a core at 24 and 32, Q2_K at every grid at 8 rows and
+below two, five and a half and three threadgroups a core at 16, 24 and 32. Over 18 projection shapes
+and 12 held out of the fit, at 8 to 32 rows, these took 0.04% to 0.36% more than each case's faster
+tile on average where registering everywhere took 1.0% to 4.0% more (Q6_K, Q3_K) and 14% to 22% more
+(Q2_K). The vocabulary head of the Qwen3.8-27B UD-Q4_K_M (Q6_K, 248320 x 5120) takes within 2% of
+the same time on either tile at 8 and 16 rows (2.3 and 3.6 ms on the M4 Max, 4.2 and 6.5 on the M4
+Pro) and 6% to 12% more on the register tile at 24 and 32. F16,
 whose 11-bit
 significands bf16 does not hold, has no register kernels (`quant_register_format`), and they read a
 tensor in rows of whole coefficient units (`quant_register_tensor`: 256 inputs for a format of
