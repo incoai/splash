@@ -168,10 +168,9 @@ def safetensors_names(directory: Path) -> set:
 
 
 # ggml type -> (name, element dtype, bytes of a block of 32 values for a
-# quantized type); the ones a projector's tensors may be. Q8_0 (Inkling's and
-# Muse Glimmer's) is blocks of an F16 scale and 32 int8 values, Q4_1 (Muse
-# Glimmer's) blocks of an F16 scale d, an F16 offset m and 32 4-bit codes q,
-# each value d q + m.
+# quantized type); the ones a projector's tensors may be. Q8_0 is blocks of an
+# F16 scale and 32 int8 values, Q4_1 (Muse Glimmer's) blocks of an F16 scale d,
+# an F16 offset m and 32 4-bit codes q, each value d q + m.
 GGUF_TYPES = {
     0: ("F32", np.float32, 0),
     1: ("F16", np.float16, 0),
@@ -276,7 +275,7 @@ def read_tensors(directory: Path, names, *, codes=False) -> dict:
 
 def fixture_family(root: Path) -> str:
     """The pinned reference of the vision weights; empty without a tower, or for one
-    MLX quantized, which has none."""
+    MLX or a Qwen projector quantized, which have none."""
     model = json.loads((root / "model.json").read_text())
     if model["vision_format"] == "none":
         return ""
@@ -288,6 +287,12 @@ def fixture_family(root: Path) -> str:
     ):
         return ""
     family = model["family"].lower()
+    types = {}
+    if model["vision_format"] == "gguf":
+        types = gguf.Metadata(vision / "mmproj.gguf", tensors=True).tensors
+    if family.startswith("qwen"):
+        quantized = any(GGUF_TYPES[kind][2] for kind in types.values())
+        return "" if quantized else family
     if family != "muse-glimmer-1.5-30b":
         return family
     if model["vision_format"] == "safetensors":
@@ -297,7 +302,6 @@ def fixture_family(root: Path) -> str:
             for name in names
         )
     else:
-        types = gguf.Metadata(vision / "mmproj.gguf", tensors=True).tensors
         _, _, block = GGUF_TYPES[types["v.blk.0.attn_q.weight"]]
         packed = bool(block)
     return family if packed else family + "-bf16"

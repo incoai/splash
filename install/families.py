@@ -108,7 +108,7 @@ class ModelFamily:
     vision: bool = True
     image_format: ImageFormat = QWEN_IMAGES
     # The weight types of the GGUF projectors its tower loads, the preferred first.
-    projectors: tuple[str, ...] = ("BF16", "F32", "F16")
+    projectors: tuple[str, ...] = ("BF16", "F32", "F16", "Q8_0")
     # The only clip projector type its tower loads.
     projector_type: str = gguf.QWEN_PROJECTOR
     # None for a family whose models take no video.
@@ -128,7 +128,7 @@ class ModelFamily:
 
 # One more with each release whose tower loaders read a new kind of source: an
 # installation left text only then asks for its tower again (upstream._lacks_tower).
-TOWER_SOURCES = 2
+TOWER_SOURCES = 3
 
 
 FAMILIES = (
@@ -168,7 +168,6 @@ FAMILIES = (
         INKLING2,
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
-        projectors=("BF16", "F32", "F16", "Q8_0"),
         projector_type=gguf.INKLING_PROJECTOR,
         text_fallback=True,
     ),
