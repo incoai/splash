@@ -547,7 +547,7 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
                 for snapshot, _ in pins(record) if record else ():
                     for ref in hub.pins_of(snapshot, assembly):
                         hub.unpin(ref)
-                shutil.rmtree(assembly)
+                models.remove_tree(assembly)
             continue
         remaining.append(assembly)
         # A damaged record protects no metadata: its assembly is rebuilt.
@@ -561,10 +561,10 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     for entry in _directories(derived.glob("*")):
         if entry.name not in used:
             with models.freeing():
-                shutil.rmtree(entry)
+                models.remove_tree(entry)
     for stage in _directories(models_root.glob(f"*/{models.LINK_STAGING}*")):
         with models.freeing():
-            shutil.rmtree(stage)
+            models.remove_tree(stage)
     # A record that cannot be read may link any file: then none goes.
     if not known or not (deleted or replaced):
         return 0
