@@ -55,7 +55,7 @@ struct NativeArguments final {
   uint32_t cachePointSpacingTokens = WriteBehind::kMinimumTokens;
   bool cacheNewestPointFirst = false;
   // --prefill-checkpoints TOKENS: how far apart a prompt read from its start
-  // leaves states, whole prefill chunks, 0 for none; the model's without.
+  // leaves states, whole prefill chunks, 0 for none; 4K without.
   std::optional<uint32_t> prefillCheckpointTokens;
   // --persistent-cache on|off: whether the cache tier keeps its files for the
   // next process, instead of temporary ones.

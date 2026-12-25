@@ -262,9 +262,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.cachePointSpacingTokens = arguments.cachePointSpacingTokens;
   config.nativeLoop.engine.cacheNewestPointFirst = arguments.cacheNewestPointFirst;
-  // The resident target's prompts leave no states on the way unless asked to.
   config.nativeLoop.engine.prefillCheckpointTokens =
-      arguments.prefillCheckpointTokens.value_or(arguments.residentTarget ? 0 : engine::kPrefillCheckpointTokens);
+      arguments.prefillCheckpointTokens.value_or(engine::kPrefillCheckpointTokens);
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;

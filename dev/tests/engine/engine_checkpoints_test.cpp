@@ -1395,6 +1395,48 @@ void testReplayPointWithoutRoomTakesItsOwnCheckpoint() {
   }
 }
 
+// At the model's cap on states, a long prompt's replay point frees an older
+// state rather than take the checkpoint before it, so a prompt that leaves it
+// just short of the replay point still resumes there.
+void testAStateCapKeepsTheCheckpointBeforeTheReplayPoint() {
+  test::EngineHarness h({.pages = 4096, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  engine::Cache &resources = h.cache;
+  Executor &executor = h.model;
+  engine::Engine &engine = h.engine;
+  executor.statesCapped = true;
+  executor.decodeStateCaptures = false;
+  // Room for five states; a state the cache lets go gives its room back.
+  uint32_t unused = 5;
+  executor.reservationRoom = [&] {
+    if (*executor.evictedStateBytes >= 64) {
+      *executor.evictedStateBytes -= 64;
+      return true;
+    }
+    if (!unused)
+      return false;
+    --unused;
+    return true;
+  };
+  // Four short conversations leave a state each.
+  double now = 1;
+  for (const uint32_t id : {2U, 3U, 4U, 5U}) {
+    engine.submit(request(id, std::vector<uint32_t>(65, id)));
+    tickUntil(h, now, [&] { return idle(engine); }, "a short request did not end");
+  }
+  require(resources.snapshot().stateCache.entries == 4, "fixture did not leave four states");
+  // Checkpoints at 4096 and 8192, the replay state at 12192: a checkpoint
+  // takes the last place.
+  std::vector<uint32_t> prompt(12201);
+  std::iota(prompt.begin(), prompt.end(), 1'000'000);
+  std::vector<uint32_t> branch(prompt.begin(), prompt.begin() + 9000);
+  branch.resize(9100, 7);
+  engine.submit(request(1, prompt));
+  tickUntil(h, now, [&] { return idle(engine); }, "the long request did not end");
+  require(resources.probe(prompt, {}).cachedTokens() == 12192, "the replay point was not published");
+  require(resources.probe(branch, {}).cachedTokens() == 8192,
+          "at the state cap the replay point took the checkpoint before it");
+}
+
 // The cache loses the deepest state on the prompt's chain.
 void dropDeepestState(engine::Cache &cache, const std::vector<uint32_t> &prompt) {
   CacheLookup lookup = cache.lookup(prompt, {});
@@ -1714,6 +1756,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testSharedCheckpointSurvivesPeerReplayPoint", testSharedCheckpointSurvivesPeerReplayPoint},
       {"testReplayPointWithoutRoomTakesItsOwnCheckpoint", testReplayPointWithoutRoomTakesItsOwnCheckpoint},
       {"testStatePastTheReplayPointKeepsTheCheckpoint", testStatePastTheReplayPointKeepsTheCheckpoint},
+      {"testAStateCapKeepsTheCheckpointBeforeTheReplayPoint", testAStateCapKeepsTheCheckpointBeforeTheReplayPoint},
       {"testReplayPointWithoutRoomTakesTheCheckpointItsCommandCaptures",
        testReplayPointWithoutRoomTakesTheCheckpointItsCommandCaptures},
       {"testShortSuffixContinuesCheckpointDraftState", testShortSuffixContinuesCheckpointDraftState},

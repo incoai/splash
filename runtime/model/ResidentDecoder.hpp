@@ -54,6 +54,7 @@ public:
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
+  [[nodiscard]] bool capsStates() const noexcept override { return true; }
   // The SSD copies of cached states: their file, whose slots hold a state's
   // stateBytes(), set before the first request, and a state an earlier
   // process left there.

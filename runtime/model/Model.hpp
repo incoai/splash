@@ -1130,6 +1130,9 @@ public:
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.
   [[nodiscard]] virtual bool capturesInDecode() const noexcept { return false; }
+  // Whether it holds a fixed number of states, whatever memory is free: any
+  // cached state let go makes room for another.
+  [[nodiscard]] virtual bool capsStates() const noexcept { return false; }
   // A solitary decode can borrow otherwise unused prefill workspace for
   // a reply that could not reserve a cache slot. The latest complete page
   // stays private to the model until the next prefill, suspension or end.

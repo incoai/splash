@@ -1031,8 +1031,7 @@ SERVE_OPTIONS = (
             default=None,
             metavar="TOKENS",
             help="how far apart reading a long prompt leaves states to resume "
-            "from, a multiple of 2K, or 0 for none (default: the model's, none "
-            "for NemoChonk and 4K for the others)",
+            "from, a multiple of 2K, or 0 for none (default: 4K)",
         ),
         engine=EngineArgument("--prefill-checkpoints"),
     ),

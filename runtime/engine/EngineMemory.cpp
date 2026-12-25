@@ -787,7 +787,8 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
       // captured before them beside buffers of their own, in their claim.
       // Refused the pool and the admission, each takes that checkpoint's
       // buffers, as it takes its lane's after a command: nothing is freed
-      // for it.
+      // for it. A model with a cap on its states frees an older one first:
+      // at its cap every such state would otherwise cost the checkpoint.
       std::shared_ptr<StateReservation> buffers;
       static_cast<void>(allocate(
           [&] {
@@ -795,7 +796,7 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
             buffers = model_.reserveState(active.request.id, tokens, refusal);
             return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
           },
-          stateClaim(active, kind, supersedes), Refusal::SettledOnce));
+          stateClaim(active, kind, supersedes), model_.capsStates() ? Refusal::Settled : Refusal::SettledOnce));
       if (buffers) {
         states.push_back({tokens, std::move(buffers)});
         captures.push_back({tokens});
@@ -959,7 +960,13 @@ Engine::Reservation Engine::reserveCapture(Request &active, StateClass kind, uin
     return StateBuffers{.ok = result.buffers != nullptr, .allocationFailure = refusal};
   };
   const ClaimSpec spec = stateClaim(active, kind, supersedes);
-  const auto taken = allocate(attempt, spec, fromLane ? Refusal::SettledOnce : Refusal::Settled);
+  // At a state cap the replay point frees another state before it takes the
+  // lane's checkpoint, pinned meanwhile so that the reclaim leaves it.
+  const bool takesLane = fromLane && !(kind == StateClass::InUse && model_.capsStates());
+  std::optional<CompositeStateLease> kept;
+  if (fromLane && !takesLane)
+    kept = cache_.pinState(active.latestCheckpoint.kvBlock);
+  const auto taken = allocate(attempt, spec, takesLane ? Refusal::SettledOnce : Refusal::Settled);
   result.fromLane = !result.buffers && fromLane;
   result.recycled = result.buffers && taken.freed;
   return result;
