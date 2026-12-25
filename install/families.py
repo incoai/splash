@@ -26,10 +26,11 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
+from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.videos import MUSE_VIDEO, VideoFormat
 
-from . import models
+from . import gguf, models
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Muse Glimmer's release publishes (generation_config.json), and its GGUF
+# release states (general.sampling.temp, top_p, top_k).
+MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
 
 @dataclass(frozen=True)
@@ -114,8 +118,8 @@ QWEN4_TOKENIZER = TokenizerRelease(
 @dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
-    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
-    # Inkling2Loop.hpp).
+    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp,
+    # Inkling2Loop.hpp and MuseGlimmer.hpp).
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
@@ -135,9 +139,18 @@ class ModelFamily:
     # the order it prefers them when a repository holds several
     # (upstream.select_vision). Qwen's tower loads only exact ones, which
     # preparation copies or converts without rounding; Inkling's also Q8_0,
-    # last, whose projections preparation keeps in Q8_0.
+    # last, whose projections preparation keeps in Q8_0; Muse Glimmer's Q8_0
+    # and then Q4_1, kept so too.
     image_format: ImageFormat = QWEN_IMAGES
     projectors: tuple[str, ...] = ("BF16", "F32", "F16")
+    # The clip projector type of its tower's projectors (gguf.projector_type):
+    # a projector of another type it does not load, whatever its weight
+    # types (a muse-glimmer one beside a muse-glimmer-1.5 one).
+    projector_type: str = gguf.QWEN_PROJECTOR
+    # How its tower takes a video (server/videos.py), which its chat format
+    # widens (ChatFormat.video_pad); None for a family whose models take no
+    # video, whose video parts are refused.
+    video_format: VideoFormat | None = None
     # Whether a source whose tower the installer refuses serves text, with
     # the refusal noted, rather than being refused: Inkling 2's, many of whose
     # conversions hold no tower, and which 1.7.2 served as text only. Another
@@ -203,7 +216,26 @@ FAMILIES = (
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
+        projector_type=gguf.INKLING_PROJECTOR,
         text_fallback=True,
+    ),
+    # Its vision tower is a muse-glimmer-1.5 projector beside its GGUFs: its
+    # publisher's holds the blocks' matrices in Q4_1 and Q8_0 (and so does
+    # Unsloth's, though named Q4_K_M), and other publishers' are BF16, F16 or
+    # Q8_0. Some publishers ship only a muse-glimmer projector, of one summed
+    # patch embedding, the converter's form for 1.0's and 1.5's towers alike
+    # (see gguf.MUSE_GLIMMER_PROJECTOR). Checkpoints can carry a BF16 or
+    # Meta INT4 tower. Unsupported towers fall back to text as Inkling 2's do.
+    ModelFamily(
+        "Muse-Glimmer-1.5-30B",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        MUSE_GLIMMER,
+        MUSE_GLIMMER_SAMPLING,
+        image_format=MUSE_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0", "Q4_1"),
+        projector_type=gguf.MUSE_GLIMMER_PROJECTOR,
+        text_fallback=True,
+        video_format=MUSE_VIDEO,
     ),
 )
 
@@ -245,10 +277,7 @@ def option_report(engine_facts):
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
-            # A budget caps the reasoning a generation prompt opens, and a
-            # model that opens its reasoning itself (think_start_ids).
-            "thinking_budget": family.chat_format.prompt_switches_reasoning
-            or bool(family.chat_format.think_start_ids),
+            "thinking_budget": family.chat_format.takes_thinking_budget,
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],

@@ -362,7 +362,7 @@ void updates(MetalBackend &backend, const Linear &linear) {
                                                   FloatOutput::BFloat16),
                     p, update, "staged " + kind + " rows " + std::to_string(rows) + " splits " + std::to_string(splits));
       }
-      if (linear.calibration().projection.matrixSplits)
+      if (linear.calibration().matmulLanes == MatmulLanes::Quads)
         for (const uint32_t rows : {3u, 5u, 8u, 13u, 16u, 24u, 64u, 72u, 128u}) {
           if (!every && rows > 16 && rows != 64) continue;
           for (const uint32_t splits : {1u, 4u})
@@ -404,7 +404,7 @@ void updates(MetalBackend &backend, const Linear &linear) {
       checkPlan(backend, linear,
                 Linear::plan({{p.outputSize, K}, 16, LinearEpilogue::None}, config(tile, 1), FloatOutput::BFloat16),
                 p, update, std::string(tile == LinearTile::GgufStaged ? "staged" : "register") + " fused");
-    if (linear.calibration().projection.matrixSplits)
+    if (linear.calibration().matmulLanes == MatmulLanes::Quads)
       for (const uint32_t splits : {1u, 4u})
         checkPlan(backend, linear,
                   Linear::plan({{p.outputSize, K}, 16, LinearEpilogue::None}, config(LinearTile::GgufMatrix, splits),
@@ -511,7 +511,7 @@ void zeroUpdate(MetalBackend &backend, const Linear &linear) {
               fail(label + ": standalone tile wrote padding row " + std::to_string((tail - updated.begin()) / N));
           };
           check(LinearTile::GgufStaged, "staged");
-          if (linear.calibration().projection.matrixSplits) check(LinearTile::GgufMatrix, "matrix");
+          if (linear.calibration().matmulLanes == MatmulLanes::Quads) check(LinearTile::GgufMatrix, "matrix");
         }
   }
   section("zero: an update whose B is zero changes no bit of the staged or matrix decode tile's Q4_K and IQ2_XXS rows, "
@@ -604,7 +604,7 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
                             updates == SwiGluUpdates::UpOnly ? "up only" : "gate, up and down";
   std::vector<uint32_t> counts;
   if (updates == SwiGluUpdates::All)
-    counts = decode ? std::vector<uint32_t>{1, 2, 80, 128} : std::vector<uint32_t>{16, 200};
+    counts = decode ? std::vector<uint32_t>{1, 2, 80, 128, 200} : std::vector<uint32_t>{16, 200};
   else
     counts = decode ? std::vector<uint32_t>{1, 2, 17} : std::vector<uint32_t>{129};
   for (const uint32_t rows : counts) {
@@ -664,12 +664,10 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
       checkUpdate(y0, y, corrections(down, downUpdate, intermediateValues, rows), residual, rows, hidden, label + " down");
     else if (!std::equal(y0.begin(), y0.begin() + uint64_t{rows} * hidden, y.begin()))
       fail(label + ": the unadapted residual projection changed");
-    // A prefill tile computes its last simdgroup's padding rows (the chunk's rows past them, to whole simdgroups
-    // of GGUF_PREFILL_SIMDGROUP_ROWS) into the storage rows, and no reader reads them (the storage contract in
-    // ops/Linear.hpp; storing only the chunk's rows is a measured pessimization, see the dense instances in
-    // gguf_linear.metal), so the unwritten check starts past the padding.
-    const uint32_t padded = (rows + GGUF_PREFILL_SIMDGROUP_ROWS - 1) / GGUF_PREFILL_SIMDGROUP_ROWS *
-                            GGUF_PREFILL_SIMDGROUP_ROWS;
+    // The prefill tiles compute their last row group's padding rows into the storage rows, and no reader reads them
+    // (the storage contract in ops/Linear.hpp; storing only the chunk's rows is a measured pessimization, see the dense
+    // instances in gguf_linear.metal), so the unwritten check starts past the padding.
+    const uint32_t padded = prefillStorageRows(rows);
     for (uint64_t i = uint64_t{padded} * intermediate; h.size() > i; ++i)
       if (h[i] != kUnwritten && step == StepKind::Prefill && rows > kMaximumDecodeTileRows) {
         fail(label + ": writes intermediate rows past the chunk's padding");
@@ -905,7 +903,7 @@ void standaloneUpdates(MetalBackend &backend) {
                             FloatOutput::Float32),
                head, {true}, 64, 33, "fp32 column rows " + std::to_string(rows) + " splits " + std::to_string(splits));
     }
-  if (linear.calibration().projection.matrixSplits)
+  if (linear.calibration().matmulLanes == MatmulLanes::Quads)
     for (const uint32_t rows : {3u, 5u, 16u, 17u, 33u, 64u, 65u, 80u, 128u})
       for (const uint32_t splits : {1u, 4u}) {
         Projection head = projection({tensor(backend, Q4K, N, K)});
@@ -933,7 +931,7 @@ void standaloneUpdates(MetalBackend &backend) {
 // changed some lanes' outputs in about one run of 2,000.)
 void matrixRepeats(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
-  if (!linear.calibration().projection.matrixSplits) return;
+  if (linear.calibration().matmulLanes != MatmulLanes::Quads) return;
   constexpr uint32_t kRuns = 1000;
   struct Shape {
     uint32_t N, K;

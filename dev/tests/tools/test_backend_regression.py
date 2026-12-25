@@ -84,7 +84,7 @@ def rounds(changes=None):
         document = benchmark_document(build=version, layout=f"layout-{version}")
         if index in changes:
             changes[index](document)
-        result.append(regression.round_record(version, document))
+        result.append(regression.round_record(version, document, 2))
     return result
 
 
@@ -277,7 +277,7 @@ class BackendRegressionTests(unittest.TestCase):
         def fails(document):
             document["performance_pass"] = False
             document["performance_failures"] = [
-                "B3 aggregate decode throughput fell below B2"
+                "B3 decode lane-steps a second fell below B2's"
             ]
 
         summary = regression.summarize(rounds({2: fails}), False)
@@ -285,6 +285,27 @@ class BackendRegressionTests(unittest.TestCase):
         summary = regression.summarize(rounds({0: fails}), False)
         self.assertTrue(summary["pass"])
         self.assertEqual(len(summary["baseline_performance_failures"]), 1)
+
+    def test_each_group_needs_each_sample_once_in_any_order(self):
+        def duplicate(document):
+            decode_samples(document, 4)[1]["sample"] = 0
+
+        def reorder(document):
+            document["measurements"].reverse()
+
+        rounds({0: reorder})
+        for change in (
+            duplicate,
+            lambda d: d["measurements"].pop(),
+            lambda d: d["measurements"].append(d["measurements"][0]),
+        ):
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(
+                    regression.RegressionError, "candidate.*samples"
+                ),
+            ):
+                rounds({1: change})
 
     def test_benchmark_output_parsing(self):
         passing = benchmark_document()
@@ -295,6 +316,8 @@ class BackendRegressionTests(unittest.TestCase):
             ("", 1),
             ("{", 0),
             (json.dumps({"schema_version": 2}), 0),
+            (json.dumps({**passing, "performance_pass": False}), 1),
+            (json.dumps({**failing, "performance_pass": True}), 0),
             (json.dumps(failing), 0),
             (json.dumps(passing), 1),
             (json.dumps(passing), 2),
@@ -304,7 +327,7 @@ class BackendRegressionTests(unittest.TestCase):
                 with self.assertRaises(regression.RegressionError):
                     regression.parse_document(stdout, code)
         # One load runs every scenario of a round.
-        record = regression.round_record("baseline", benchmark_document())
+        record = regression.round_record("baseline", benchmark_document(), 2)
         self.assertEqual(len(record["decode"][4]), 2)
         self.assertEqual(len(record["partial"]["partial_4k_hit"]), 2)
         self.assertEqual(len(record["short"][2016]), 2)
@@ -320,11 +343,11 @@ class BackendRegressionTests(unittest.TestCase):
             },
         )
         for scenarios, lacking in (
-            (("decode",), "lacks partial and short and transcripts samples"),
-            (("decode", "partial"), "lacks short and transcripts samples"),
+            (("decode",), "baseline partial.*samples"),
+            (("decode", "partial"), "baseline short.*samples"),
         ):
             with self.assertRaisesRegex(regression.RegressionError, lacking):
-                regression.round_record("baseline", benchmark_document(scenarios))
+                regression.round_record("baseline", benchmark_document(scenarios), 2)
 
     def fake_checkout(
         self,
@@ -407,7 +430,7 @@ class BackendRegressionTests(unittest.TestCase):
         return checkout
 
     @staticmethod
-    def run_main(root: Path, *options: str, prompts=None) -> int:
+    def run_main(root: Path, *options: str, prompts=None, samples=2) -> int:
         """main with these options on the fake checkouts under root and an
         installed model whose tokenizer and chat template give prompts, by
         default the benchmark's built-in ones."""
@@ -427,6 +450,8 @@ class BackendRegressionTests(unittest.TestCase):
             str(link),
             "--output-dir",
             str(root / "release"),
+            "--samples",
+            str(samples),
             *options,
         ]
         with (
@@ -440,6 +465,18 @@ class BackendRegressionTests(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             return regression.main(arguments)
+
+    def test_expected_output_change_still_requires_all_requested_samples(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in ("baseline", "candidate"):
+                self.fake_checkout(root, name, "a" * 64)
+            with self.assertRaisesRegex(
+                regression.RegressionError, "baseline.*samples"
+            ):
+                self.run_main(root, "--expect-output-change", samples=3)
+            report = json.loads((root / "release/backend-regression.json").read_text())
+            self.assertFalse(report["pass"])
 
     def test_a_failed_benchmark_stops_the_comparison_with_its_error(self):
         with TemporaryDirectory() as directory:
@@ -706,7 +743,7 @@ class BackendRegressionTests(unittest.TestCase):
 
     def test_rounds_of_different_splits_fail_the_comparison(self):
         rounds = [
-            regression.round_record(version, benchmark_document(build=version))
+            regression.round_record(version, benchmark_document(build=version), 2)
             for version in regression.ROUNDS
         ]
         rounds[0]["ane_ffn"] = {"share": 0.44, "minimum_rows": 531, "log": None}

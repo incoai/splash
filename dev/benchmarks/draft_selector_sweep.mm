@@ -2,7 +2,7 @@
 // whole selector (DraftSelector::add: the top-16 pass, the edges and the
 // tree), timed as a decode cycle runs them, for each lane count and shard
 // count, so that the shard law (DraftSelector::shards) can be fitted on every
-// core count. Kernel timings: each lane's eight query rows of random logits
+// core count. Kernel timings: each lane's seven proposal rows of random logits
 // over Inkling-2-Mini's head (200,058 tokens in rows of 200,064 columns),
 // `repeats` selections a command, each over its own rows.
 //
@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,7 +38,6 @@ using namespace splash::ops;
 
 namespace {
 
-constexpr uint32_t kRows = SPLASH_DRAFT_QUERY_ROWS;
 constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
 constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
@@ -170,12 +170,12 @@ int main(int argc, char **argv) {
       std::vector<DraftSelectorBuffers> selections;
       for (uint32_t repeat = 0; repeat < repeats; ++repeat)
         selections.push_back(
-            {logitRows(backend, uint64_t{lanes} * kRows, stride, tokens, uint64_t{lanes} * 131 + repeat),
+            {logitRows(backend, uint64_t{lanes} * kPositions, stride, tokens, uint64_t{lanes} * 131 + repeat),
              zeroed(backend, workspace.partialIdsBytes, "draft selector partial id"),
              zeroed(backend, workspace.partialValuesBytes, "draft selector partial value"),
              zeroed(backend, workspace.candidatesBytes, "draft candidate"),
              zeroed(backend, workspace.unaryBytes, "draft candidate score"),
-             bfloatRows(backend, uint64_t{lanes} * kRows * kRank, 3 + repeat, "draft selector hidden"),
+             bfloatRows(backend, uint64_t{lanes} * kPositions * kRank, 3 + repeat, "draft selector hidden"),
              zeroed(backend, uint64_t{lanes} * kChain * sizeof(uint32_t), "draft tree chain token"),
              zeroed(backend, uint64_t{lanes} * kChain * kAgreements * sizeof(float), "draft tree chain rate"),
              zeroed(backend, treeRows * sizeof(uint32_t), "draft tree token"),
@@ -189,6 +189,7 @@ int main(int argc, char **argv) {
       std::vector<DraftTreeLane> trees;
       for (uint32_t lane = 0; lane < lanes; ++lane) trees.push_back({lane + 1, kBlock - 1, 0, kChildren});
       const uint32_t chosen = DraftSelector::shards(lanes, cores, calibration.draft.topThreadgroupsPerFourCores);
+      const DraftLogits logits = DraftLogits::of({}, tokens, stride, lanes);
       // The top-16 pass alone, as DraftSelector::add encodes it, and the
       // whole selector, at each shard count.
       std::vector<CommandGraph> graphs;
@@ -197,14 +198,15 @@ int main(int argc, char **argv) {
         SelectorBatchParams params{};
         params.lanes = lanes;
         params.vocabulary = tokens;
-        params.columns = tokens;
-        params.stride = stride;
         params.shards = shards;
+        params.runs = logits.count;
+        std::ranges::copy(std::span(logits.runs).first(logits.count), params.run);
+        std::ranges::copy(logits.places, params.place);
         for (uint32_t lane = 0; lane < lanes; ++lane) params.anchor[lane] = trees[lane].anchor;
         for (const DraftSelectorBuffers &buffers : selections) {
           top.add("draft_select_top16_sharded", {buffers.logits, buffers.partialIds, buffers.partialValues}, params,
                   {uint64_t{lanes} * kPositions * shards, 1, 1});
-          selector.add(whole, buffers, codebooks, {}, stride, trees, shards);
+          selector.add(whole, buffers, codebooks, logits, trees, shards);
         }
         graphs.push_back(std::move(top));
         graphs.push_back(std::move(whole));

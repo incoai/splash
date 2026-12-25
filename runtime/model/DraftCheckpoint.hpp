@@ -12,12 +12,13 @@ namespace splash::model {
 
 struct DFlashDraftLayout;
 
-// A DFlash2 checkpoint as its repository releases it, config.json and BF16
+// A DFlash2 checkpoint as its repository releases it, config.json and
 // safetensors -> the draft's block images (DFlashDraft.cpp), laid out as a
-// target's are (model/GgufImage.hpp): every projection quantized into af4g64
-// planes as MLX's affine quantization rounds it, every other tensor copied as
-// stored. The checkpoint is planned once; each image is written into memory
-// when it is opened.
+// target's are (model/GgufImage.hpp): BF16 projections quantized into
+// af4g64 planes as MLX's affine quantization rounds them, fractional_q4
+// projections packed as Q4_K, and all other tensors copied as stored. The
+// checkpoint is planned once; each image is written into memory when it is
+// opened.
 class DraftCheckpointLoader final {
 public:
   DraftCheckpointLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,

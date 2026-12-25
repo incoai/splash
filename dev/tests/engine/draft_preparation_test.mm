@@ -10,6 +10,7 @@
 // GOLDENS is dev/tests/fixtures/weight-goldens/goldens.json; its README says
 // how to update it.
 #include "GgufFixtures.hpp"
+#include "MuseGlimmerCheckpoints.hpp"
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
@@ -175,6 +176,79 @@ void checkQuantizedDraft(const model::DFlashDraftLayout &layout) {
         "an F32 norm is refused by its dtype, not as a draft quantized before: " + wide);
 }
 
+// The packed assistant keeps its convolutions and selector as BF16 sources.
+// Check every Q4_K plane, including the order of the three fused projections.
+void checkPackedDraft(MetalBackend &backend, model::DFlashDraftLayout layout) {
+  using splash::test::SyntheticTensor;
+  splash::test::TemporaryDirectory directory("splash-draft-packed");
+  const auto path = directory.path() / "model.safetensors";
+  std::vector<SyntheticTensor> tensors;
+  for (const auto &tensor : splash::test::draftTensors(layout)) {
+    if (tensor.name != "fc.weight" && !tensor.name.ends_with("_proj.weight")) {
+      tensors.push_back(tensor);
+      continue;
+    }
+    const uint64_t rows = tensor.shape[0];
+    std::vector<uint8_t> codes(rows * 128), scales, offsets;
+    for (size_t i = 0; i < codes.size(); ++i) codes[i] = uint8_t(i * 7 + i / 128 + tensors.size());
+    for (size_t row = 0; row < rows; ++row) {
+      scales.insert(scales.end(), {0x23, 0x24});
+      offsets.insert(offsets.end(), {0x87, 0xc7});
+    }
+    tensors.push_back({tensor.name + "_packed", "U8", {rows, 128}, std::move(codes)});
+    tensors.push_back({tensor.name + "_scale", "F16", {rows, 1}, std::move(scales)});
+    tensors.push_back({tensor.name + "_offset", "F16", {rows, 1}, std::move(offsets)});
+  }
+  layout.fractionalQ4 = true;
+  splash::test::writeSyntheticShard(path, tensors);
+  {
+    model::WeightImages images(backend, "packed draft");
+    model::DraftCheckpointLoader loader(backend, images, directory.path(), layout);
+    const auto draft = model::loadDFlashDraftWeights(backend, loader, layout);
+    const model::SafetensorsCheckpoint checkpoint(directory.path());
+    const auto plans = model::planDraftImages(checkpoint, layout);
+    const auto contents = images.contents();
+    uint32_t packed = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+      const auto image = bytesOf(contents[i].bytes);
+      for (const auto &step : plans[i].repacks) {
+        if (step.format != GGUF_FMT_Q4K) {
+          check(step.format == GGUF_FMT_AF4G64, "BF16 draft projections remain af4g64");
+          continue;
+        }
+        std::vector<uint8_t> native;
+        for (const auto &source : step.sources) {
+          const auto codes = tensorBytes(checkpoint.require(source.name + ".weight_packed"));
+          for (size_t at = 0; at < codes.size(); at += 128) {
+            auto block = fractionalQ4K(codes.data() + at, 0x2423, 0xc787);
+            native.insert(native.end(), block.begin(), block.end());
+          }
+          ++packed;
+        }
+        const auto planes = repack(Q4K, native, uint32_t(step.rows), uint32_t(step.columns), nullptr);
+        check(holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta),
+              step.sources.front().name + ": packed draft Q4_K planes");
+      }
+    }
+    check(packed == 7 * layout.layers + 1 && draft.contextProjection.blocks().segments.front().formatId == GGUF_FMT_Q4K,
+          "all and only the attention, MLP and context projections load as Q4_K");
+  }
+  const auto refuses = [&](const std::string &name) {
+    splash::test::writeSyntheticShard(path, tensors);
+    std::string reason;
+    try {
+      const model::SafetensorsCheckpoint checkpoint(directory.path());
+      static_cast<void>(model::planDraftImages(checkpoint, layout));
+    } catch (const std::exception &error) { reason = error.what(); }
+    check(reason.find(name) != std::string::npos, "refuse malformed packed assistant tensor " + name + ": " + reason);
+  };
+  tensors.push_back({"fc.weight", "BF16", {256, 256}});
+  refuses("fc");
+  tensors.pop_back();
+  std::erase_if(tensors, [](const auto &t) { return t.name == "layers.0.self_attn.k_proj.weight_offset"; });
+  refuses("layers.0.self_attn.k_proj.weight_offset");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -228,6 +302,7 @@ int main(int argc, char **argv) {
       check(read && !draft.maskEmbedding, "the draft loader reads the draft images");
     });
     guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
+    guarded("packed draft", [&] { checkPackedDraft(backend, layout); });
     guarded("quantized draft", [&] { checkQuantizedDraft(layout); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",
                 failures);

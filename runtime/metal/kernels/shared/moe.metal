@@ -1,6 +1,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/activation.h"
-#include "metal/kernels/common/lane_bindings.h"
+#include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/short_convolution_row.h"
 
@@ -227,18 +227,15 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
 }
 
 // Whether a verified grouping leaves routed route `route` out: its row lies
-// in no lane's rows, which no lane verifies (MoeGroupParams).
+// past the last lane's rows, so in no lane's, which no lane verifies
+// (MoeGroupParams).
 template <uint Shared, bool Verified>
 inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constant MoeGroupParams &params,
                                  uint route) {
   if (!Verified)
     return false;
-  const uint row = route / (params.top_k + Shared);
-  for (uint lane = 0; lane < params.lanes; ++lane)
-    // Wraps past the rows for a row before the lane's.
-    if (row - lane_rows[lane].first < lane_rows[lane].rows)
-      return false;
-  return true;
+  const SplashLaneRows last = lane_rows[params.lanes - 1];
+  return route / (params.top_k + Shared) >= last.first + last.rows;
 }
 
 // Sorts one command's routes by expert into tiles of at most tile_rows routes
@@ -252,7 +249,7 @@ inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constan
 // copies a streamed block's slot table into expert_slots
 // (ops::MoeScratch::expertSlots). Slots threads, one per expert slot. A
 // Verified grouping routes its lanes' rows alone (MoeGroupParams).
-template <uint Slots, uint Shared, bool Verified>
+template <uint Slots, uint Shared, bool Verified, bool LastOnly>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
     device uint *grouped_routes, device uint *route_rows, device const uint *slots, device uint *expert_slots,
@@ -283,7 +280,15 @@ inline void moe_group_routes_phase(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint count = atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
+  uint count = atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
+  if constexpr (LastOnly) {
+    // Keep the whole group of each expert the last row reads: reducing
+    // its count can change moe_column_tile and the rounding of its sum.
+    bool keep = false;
+    for (uint i = 0; i < params.top_k; ++i)
+      keep |= selected[routes - routes_per_row + i] == thread_index;
+    if (!keep) count = 0;
+  }
   const uint expert_tiles = (count + params.tile_rows - 1) / params.tile_rows;
   const bool absent = first_rows[thread_index];
   // The tiles and rows of the experts before this one: the resident
@@ -307,7 +312,7 @@ inline void moe_group_routes_phase(
   const uint shared_first_row = total.z;
   const uint tile_offset = absent ? resident + prefix.y : prefix.x;
   const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
-  first_rows[thread_index] = first_row;
+  first_rows[thread_index] = LastOnly && !count ? ~0u : first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
     tiles[tile_offset + tile] = MoeTileDescriptor{
         thread_index, min(params.tile_rows, count - tile * params.tile_rows),
@@ -322,6 +327,10 @@ inline void moe_group_routes_phase(
       continue;
     }
     const uint expert = selected[route];
+    if (LastOnly && first_rows[expert] == ~0u) {
+      route_rows[route] = ~0u;
+      continue;
+    }
     const uint row = first_rows[expert] +
                      atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
     grouped_routes[row] = route;
@@ -360,16 +369,16 @@ inline void moe_group_routes_phase(
   }
 }
 
-#define MOE_GROUP_ROUTES_BODY(Slots, Shared, Verified, lane_rows)             \
+#define MOE_GROUP_ROUTES_BODY(Slots, Shared, Verified, lane_rows, LastOnly)    \
     threadgroup atomic_uint counts[Slots];                                     \
     threadgroup atomic_uint cursors[Slots];                                    \
     threadgroup uint first_rows[Slots];                                        \
     threadgroup uint4 simd_totals[Slots / 32];                                 \
-    moe_group_routes_phase<Slots, Shared, Verified>(                           \
+    moe_group_routes_phase<Slots, Shared, Verified, LastOnly>(                 \
         selected, tiles, tile_count, grouped_routes, route_rows, slots,        \
         expert_slots, lane_rows, params, thread_index, simd_lane, simd_group,  \
         counts, cursors, first_rows, simd_totals);
-#define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared)                            \
+#define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared, LastOnly)                  \
   kernel void Name(                                                            \
       device const uint *selected [[buffer(0)]],                               \
       device MoeTileDescriptor *tiles [[buffer(1)]],                           \
@@ -382,7 +391,7 @@ inline void moe_group_routes_phase(
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_GROUP_ROUTES_BODY(Slots, Shared, false, nullptr)                       \
+    MOE_GROUP_ROUTES_BODY(Slots, Shared, false, nullptr, LastOnly)             \
   }
 // A grouping of a decode step, which routes its lanes' rows alone
 // (MoeGroupParams), as the draft selector laid them out.
@@ -400,17 +409,19 @@ inline void moe_group_routes_phase(
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_GROUP_ROUTES_BODY(Slots, Shared, true, lane_rows)                      \
+    MOE_GROUP_ROUTES_BODY(Slots, Shared, true, lane_rows, false)                      \
   }
 // Each for the shared slices of a compiled routing, under its slices suffix
 // (ops::kCompiledMoeRoutings), on the expert slots of its selection.
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes, SPLASH_MOE_EXPERT_SLOTS, 1)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes, SPLASH_MOE_EXPERT_SLOTS, 1, false)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_last, SPLASH_MOE_EXPERT_SLOTS, 1, true)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_last_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, true)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, false)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified, SPLASH_MOE_EXPERT_SLOTS, 1)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2, false)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0, false)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY
@@ -513,32 +524,29 @@ kernel void moe_combine_vec(
 }
 
 // A verify step's combine and the short convolution of its rows
-// (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
-// and then short_convolution's ROUNDED_SUM of its rows write, in one
-// dispatch: threadgroup (channel group, lane) runs the lane's rows of
-// MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y) the lane's row y
-// at the group's channel x. Each combines its row's channel as moe_combine
-// does into the threadgroup's rows and the tape; then each convolves it along
-// its row's path from those rows (and before the lane's anchor its state,
-// state_in lane) onto the residual. No combined row reaches memory but the
-// tape. A lane whose rows run past the step's writes nothing.
+// (MoeCombineConvolutionParams, ops::MoE::addCombineConvolution), what
+// moe_combine and then short_convolution's RoundedSum (ops::ShortConvOutput)
+// of its rows write, in one dispatch: threadgroup (channel group, lane) runs
+// the lane's rows of MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y)
+// the lane's row y at the group's channel x. Each combines its row's channel
+// as moe_combine does into the threadgroup's rows and the tape; then each
+// convolves it along its row's path from those rows (and before the lane's
+// anchor its state, its entry of `lanes`) onto the residual. No combined row
+// reaches memory but the tape. A lane whose rows run past the step's writes
+// nothing.
 kernel void moe_combine_convolution(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *combine_residual [[buffer(3)]],
-    device const bfloat *state_in0 [[buffer(4)]], device const bfloat *state_in1 [[buffer(5)]],
-    device const bfloat *state_in2 [[buffer(6)]], device const bfloat *state_in3 [[buffer(7)]],
-    device const bfloat *state_in4 [[buffer(8)]], device const bfloat *state_in5 [[buffer(9)]],
-    device const bfloat *state_in6 [[buffer(10)]], device const bfloat *state_in7 [[buffer(11)]],
-    device const float *taps [[buffer(12)]], device const float *residual [[buffer(13)]],
-    device bfloat *output [[buffer(14)]], device const SplashLaneRows *layout [[buffer(15)]],
-    device const SplashTreeRow *tree [[buffer(16)]], device bfloat *tape [[buffer(17)]],
-    constant MoeCombineConvolutionParams &params [[buffer(18)]], uint2 group [[threadgroup_position_in_grid]],
-    uint2 position [[thread_position_in_threadgroup]]) {
+    device const float *taps [[buffer(4)]], device const float *residual [[buffer(5)]],
+    device bfloat *output [[buffer(6)]], device const SplashLaneRows *layout [[buffer(7)]],
+    device const SplashTreeRow *tree [[buffer(8)]], device bfloat *tape [[buffer(9)]],
+    constant MoeCombineConvolutionParams &params [[buffer(10)]], constant ulong *lanes [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]], uint2 position [[thread_position_in_threadgroup]]) {
   constexpr int kStateRows = int(SHORT_CONVOLUTION_STATE_ROWS);
   threadgroup bfloat combined[MOE_COMBINE_CONVOLUTION_ROWS][MOE_COMBINE_CONVOLUTION_CHANNELS];
   constant ShortConvolutionParams &p = params.convolution;
   const uint lane = group.y, row = position.y, c = group.x * MOE_COMBINE_CONVOLUTION_CHANNELS + position.x;
-  if (lane >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
+  if (lane >= p.sequences) return;
   const SplashLaneRows rows = layout[lane];
   if (ulong(rows.first) + rows.rows > p.rows) return;
   const bool live = row < rows.rows && c < p.channels;
@@ -552,12 +560,17 @@ kernel void moe_combine_convolution(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!live) return;
-  device const bfloat *state_in = SPLASH_LANE_BINDING(lane, state_in0, state_in1, state_in2, state_in3, state_in4,
-                                                      state_in5, state_in6, state_in7);
+  device const bfloat *state_in = splash_lane_buffer<const bfloat>(lanes, lane);
   const auto at = [&](int t) -> bfloat {
     return t >= 0 ? combined[t][position.x] : state_in[ulong(kStateRows + t) * p.state_stride + column];
   };
-  // The convolution's taps are static (p.heads 0): it reads no dynamic tap.
-  short_convolution_output(at, taps, state_in, residual, output, p, c, packed, tree[packed].ancestors,
-                           int(tree[packed].depth), combined[row][position.x]);
+  const uint path = tree[packed].ancestors;
+  const int depth = int(tree[packed].depth);
+  const auto back = [&](int k) { return at(short_convolution_back(path, depth, k)); };
+  const bfloat own = combined[row][position.x];
+  // The convolution's taps are static (p.heads 0): no dynamic tap.
+  const float y = short_convolution_y(ShortConvolutionTaps<float>(taps, c), float4(0.0f), own, back(1), back(2),
+                                      back(3), p.divisor);
+  const ulong i = ulong(packed) * p.channels + c;
+  output[i] = bfloat((p.residual ? residual[i] : 0.0f) + y);
 }

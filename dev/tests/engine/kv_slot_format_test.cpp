@@ -198,9 +198,16 @@ void testUnspillableLayouts() {
   for (const kv::Layout &layout : {kv::Layout{16, 4, 256}, kv::Layout{10, 2, 256, kv::Format::BFloat16},
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
-                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110}}) {
+                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
+                                   // Muse Glimmer's 39 windowed layers take three pages with uniform
+                                   // storage and ten when the 13 full layers use Q4 and the windows BF16.
+                                   kv::Layout{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, false, 2047, 0x7777777777777}}) {
     const SlotFormat format(layout);
-    const uint64_t block = uint64_t{layout.attentionLayers} * layout.bytesPerLayerPage();
+    uint64_t block = 0;
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+      block += layout.forLayer(layer).bytesPerLayerPage();
     const bool windowed = layout.components() != kv::componentBit(kv::Component::Base);
     const uint64_t base = windowed ? uint64_t{layout.pageSlots()} * layout.bytesPerLayerPage() : block;
     require(format.version() == 0 && format.payloadBytes() == base &&
@@ -236,10 +243,11 @@ void testUnspillableLayouts() {
       require(gather(format, pages, 1, part) == gather(format, pages, 0, part),
               "a whole restore did not put a part's spans back in order");
     }
-    for (const uint32_t page : blockOf(layout, 1))
-      for (uint32_t slot = layout.usedSlots(page - layout.blockPages()); slot < layout.pageSlots(); ++slot)
-        for (const std::span<std::byte> tensor : pages.slotSpans(page, slot))
-          require(zero(tensor), "a whole restore wrote a window unit's padding");
+    for (const uint32_t page : blockOf(layout, 1)) {
+      const uint32_t part = page - layout.blockPages();
+      const uint64_t used = layout.usedSlots(part) * layout.forPage(part).bytesPerLayerPage();
+      require(zero(pages.page(page).subspan(used)), "a whole restore wrote a window unit's padding");
+    }
     rejects([&] { static_cast<void>(format.indexRange()); }, "has no block records",
             "a layout that cannot spill has an index range");
     rejects([&] { static_cast<void>(format.recordRange(0, 0)); }, "has no block records",
@@ -247,7 +255,9 @@ void testUnspillableLayouts() {
     rejects([&] { format.scatterRecord({}, pages.layerSpans(0, 0), 0); }, "has no block records",
             "a layout that cannot spill scattered a record");
   }
-  for (const kv::Layout &layout : {kv::Layout{}, kv::Layout{12, 2, 256, kv::Format::Int8, 128, false}})
+  for (const kv::Layout &layout : {kv::Layout{}, kv::Layout{12, 2, 256, kv::Format::Int8, 128, false},
+                                   // Three Q4 layers leave a page too small for one BF16 window layer.
+                                   kv::Layout{4, 2, 128, kv::Format::Q4, 0, false, 2047, 0b1}})
     rejects([&] { static_cast<void>(SlotFormat(layout)); }, "layout is invalid", "an invalid layout has a slot format");
 }
 

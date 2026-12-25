@@ -166,7 +166,9 @@ std::optional<FileCacheSample> sampleFileCache() noexcept {
   if (!sampled || !pageSize) return std::nullopt;
   return FileCacheSample{.normalPressure = level == 1, // DISPATCH_MEMORYPRESSURE_NORMAL
                          .fileBackedBytes = uint64_t{pages.external_page_count} * pageSize,
-                         .floorBytes = uint64_t{floor} * pageSize};
+                         .floorBytes = uint64_t{floor} * pageSize,
+                         .freeBytes = uint64_t{pages.free_count - std::min(pages.free_count, pages.speculative_count)} *
+                                      pageSize};
 }
 
 bool fileCacheRoom(const FileCacheSample &sample) noexcept {
@@ -182,6 +184,25 @@ CachedSpans::CachedSpans(std::vector<Span> spans, TableFileCache mode, Sampler s
                          std::chrono::nanoseconds interval)
     : spans_(std::move(spans)), mode_(mode), sampler_(std::move(sampler)), interval_(interval) {
   for (const Span &span : spans_) bytes_ += span.bytes;
+}
+
+CachedSpans::Sampler expertCacheSampler(uint64_t stagingBytes, CachedSpans::Sampler sample) {
+  // CachedSpans serializes its sampler. Report pressure only on leaving
+  // the cache, so an inactive store never invalidates other readers' pages.
+  return [stagingBytes, sample = std::move(sample), active = false, wait = 0]() mutable
+             -> std::optional<FileCacheSample> {
+    auto host = sample();
+    if (!host || !host->normalPressure ||
+        host->fileBackedBytes + host->freeBytes < host->floorBytes + stagingBytes) {
+      wait = std::chrono::seconds(1) / CachedSpans::kInterval;
+      if (!active) return std::nullopt;
+      active = false;
+      return FileCacheSample{};
+    }
+    if (wait && --wait) return std::nullopt;
+    active = true;
+    return host;
+  };
 }
 
 bool CachedSpans::cached() {

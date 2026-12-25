@@ -29,6 +29,9 @@ using namespace metal;
 constant float SplashNvfp4Midpoints[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
 // The E4M3 byte of a NaN, a non-finite block's scale.
 constant uint SplashNvfp4NanScale = 0x7Fu;
+// The 2^14 a code's E2M1 magnitude lacks in half's exponent and mantissa,
+// which splash_nvfp4_scaled_of folds into a block's scale.
+constant float SplashNvfp4CodeScale = 0x1p14f;
 
 // The E4M3 scale of a block's largest magnitude `amax`, rounded to nearest
 // even: a multiple of its binade's quantum, 2^(e - 3) for an exponent e of
@@ -44,12 +47,6 @@ inline float splash_nvfp4_scale(float amax) {
 // once divided by 256 (2^-17 to 1.75): its exponent and three mantissa bits.
 inline uint splash_nvfp4_scale_byte(float scale) {
   return uint(as_type<ushort>(half(scale * (1.0f / 256.0f)))) >> 7;
-}
-
-// The scale of an E4M3 byte, the inverse of splash_nvfp4_scale_byte; 0x7F's
-// is 480, which the read's bits turn into NaN (splash_nvfp4_nan_bits).
-inline float splash_nvfp4_scale_of(uint byte) {
-  return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * 256.0f;
 }
 
 // The 4-bit code of `value` at its block's `scale`.
@@ -86,26 +83,38 @@ inline ushort splash_nvfp4_nan_bits(uint scale_byte) {
   return scale_byte == SplashNvfp4NanScale ? ushort(0x7FC0u) : ushort(0);
 }
 
-// A code's value at `scale` (splash_nvfp4_scale_of), as BF16 bits with
-// `nan` (splash_nvfp4_nan_bits): its magnitude, an E2M1 placed in half's
-// exponent and mantissa (times 2^14), times the scale, exact, then its sign.
-inline ushort splash_nvfp4_value_bits(uint code, float scale, ushort nan) {
-  const float magnitude = float(as_type<half>(ushort((code & 7u) << 9))) * 16384.0f;
-  return as_type<ushort>(bfloat(magnitude * scale)) | ushort((code & 8u) << 12) | nan;
+// The scale of an E4M3 byte (splash_nvfp4_scale_byte's inverse) times
+// SplashNvfp4CodeScale, folded in once per block (every finite product has at
+// most 5 mantissa bits, exact in fp32 and BF16): the byte as half's bits reads
+// 2^-8 of its scale, for half's exponent bias against E4M3's. 0x7F's scale is
+// 480, which the read's bits turn into NaN (splash_nvfp4_nan_bits).
+inline float splash_nvfp4_scaled_of(uint byte) {
+  return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * (0x1p8f * SplashNvfp4CodeScale);
+}
+
+// Two packed codes in `byte` (low nibble first) at `scaled`
+// (splash_nvfp4_scaled_of), as two BF16s in one uint word: every finite
+// product has zero low 16 fp32 bits, so the high half-word is exact.
+inline uint splash_nvfp4_pair_word(uint byte, float scaled, uint nan2) {
+  const float p0 = float(as_type<half>(ushort((byte & 7u) << 9))) * scaled;
+  const float p1 = float(as_type<half>(ushort((byte & 0x70u) << 5))) * scaled;
+  return (as_type<uint>(p0) >> 16) | (as_type<uint>(p1) & 0xFFFF0000u) |
+         ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24) | nan2;
 }
 
 // One block's 16 values: its 8 code bytes `codes` (dimension 2j in byte j's
 // low nibble) at its scale byte, as 16 BF16s, the low dimensions first.
 inline void splash_nvfp4_expand(uint2 codes, uint scale_byte, thread uint4 &low, thread uint4 &high) {
-  const float scale = splash_nvfp4_scale_of(scale_byte);
-  const ushort nan = splash_nvfp4_nan_bits(scale_byte);
-  uint words[8];
-#pragma unroll
-  for (uint j = 0; j < 8; ++j) {
-    const uint byte = (codes[j / 4] >> (8 * (j % 4))) & 0xFFu;
-    words[j] = uint(splash_nvfp4_value_bits(byte & 0xFu, scale, nan)) |
-               uint(splash_nvfp4_value_bits(byte >> 4, scale, nan)) << 16;
-  }
-  low = uint4(words[0], words[1], words[2], words[3]);
-  high = uint4(words[4], words[5], words[6], words[7]);
+  const float scaled = splash_nvfp4_scaled_of(scale_byte);
+  const uint nan = uint(splash_nvfp4_nan_bits(scale_byte));
+  const uint nan2 = nan | (nan << 16);
+  const uint w0 = codes.x, w1 = codes.y;
+  low = uint4(splash_nvfp4_pair_word(w0 & 0xFFu, scaled, nan2),
+              splash_nvfp4_pair_word((w0 >> 8) & 0xFFu, scaled, nan2),
+              splash_nvfp4_pair_word((w0 >> 16) & 0xFFu, scaled, nan2),
+              splash_nvfp4_pair_word(w0 >> 24, scaled, nan2));
+  high = uint4(splash_nvfp4_pair_word(w1 & 0xFFu, scaled, nan2),
+               splash_nvfp4_pair_word((w1 >> 8) & 0xFFu, scaled, nan2),
+               splash_nvfp4_pair_word((w1 >> 16) & 0xFFu, scaled, nan2),
+               splash_nvfp4_pair_word(w1 >> 24, scaled, nan2));
 }

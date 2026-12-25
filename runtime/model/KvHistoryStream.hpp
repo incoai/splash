@@ -34,6 +34,7 @@
 #include "model/Model.hpp"
 #include "model/SsdReaders.hpp"
 #include "ops/KvSlotFormat.hpp"
+#include "ops/PagedAttention.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -91,6 +92,9 @@ public:
   [[nodiscard]] uint64_t shortfallBytes(uint32_t pages) const noexcept;
   uint64_t releaseIdle();
 
+  // Where listEntries bounds all the blocks the command may read in a
+  // layer, and even one page per entry is less than the Index pages, its
+  // reads wait for the lists of addLayer and take just the pages they name.
   // Encode of a command whose one streamed sequence's history holds Index
   // pages, over the attention layers `layers` it runs: starts the reads of
   // the first of them of those among the sources' pages before
@@ -100,12 +104,13 @@ public:
   // ended, when staging holds fewer pages, or for layers that are none or
   // past the pool's.
   void begin(const KvPageSources &sources, uint32_t commandPages, const metal::MetalBuffer &poolTable,
-             std::span<const SplashKvLayer> poolLayers, AttentionLayers layers);
+             std::span<const SplashKvLayer> poolLayers, AttentionLayers layers, uint64_t listEntries = 0);
   // A layer's first chunk: a host step that finishes the layer's reads (and
   // with two buffers starts the next layer's, but past the command's last);
   // returns the staged table and layer its chunks attend. std::logic_error
   // for a layer the command does not run.
-  [[nodiscard]] PrefillKv addLayer(metal::CommandGraph &graph, uint32_t layer);
+  [[nodiscard]] PrefillKv addLayer(metal::CommandGraph &graph, uint32_t layer,
+                                   const ops::AttentionBlocks &blocks = {}, uint32_t count = 0);
   // After a chunk's store: the copy of its pages, [firstPage, firstPage +
   // pages), into staging, and with the layer's first chunk of every Full
   // page before them, its history's. std::logic_error for a layer the

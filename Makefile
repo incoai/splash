@@ -207,7 +207,8 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
-	-framework IOSurface
+	-framework IOSurface -framework AVFoundation -framework CoreMedia \
+	-framework CoreVideo
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -266,8 +267,10 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
 	runtime/ops/InklingVision.cpp \
+	runtime/ops/MuseGlimmerVision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
+	runtime/ops/Trellis.cpp \
 	runtime/ops/Lora.cpp \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
@@ -327,6 +330,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/SparseRowStore.cpp \
 	runtime/model/WeightImages.cpp \
 	runtime/model/GgufPreparation.cpp \
+	runtime/model/OqhImage.cpp \
 	runtime/model/SlotRecycler.cpp \
 	runtime/model/ExpertStore.cpp \
 	runtime/model/StepCosts.cpp \
@@ -344,7 +348,12 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Inkling2LoopSafetensors.cpp \
 	runtime/model/Inkling2LoopSteps.cpp \
 	runtime/model/Inkling2LoopTarget.cpp \
+	runtime/model/MuseGlimmer.cpp \
+	runtime/model/MuseGlimmerGguf.cpp \
+	runtime/model/MuseGlimmerSafetensors.cpp \
+	runtime/model/MuseGlimmerTarget.cpp \
 	runtime/model/InklingVision.cpp \
+	runtime/model/MuseGlimmerVision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \
@@ -369,7 +378,8 @@ ENGINE_MM_SOURCES := \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
-	runtime/engine/Bootstrap.mm
+	runtime/engine/Bootstrap.mm \
+	runtime/VideoFrames.mm
 ENGINE_OBJECTS := \
 	$(patsubst runtime/%.cpp,$(ENGINE_BUILD)/%.o,$(ENGINE_CPP_SOURCES)) \
 	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.o,$(ENGINE_MM_SOURCES)) \
