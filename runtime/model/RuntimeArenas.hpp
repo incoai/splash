@@ -12,6 +12,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/Fv51.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -126,6 +127,10 @@ struct RuntimeGeometry final {
           return qwenTargetScratchBytes(layout, result.target, result.prefillChunks, parts.tableRowBytes);
         },
         descriptor.target);
+    if (descriptor.targetSource == TargetSource::Fv51) {
+      const uint32_t maxRows = std::max(result.target.stepStorageRows(), ExecutionLimits::prefillTokenBudget);
+      result.targetScratch.prefill += ops::Fv51Scratch::requiredBytes(maxRows);
+    }
     return result;
   }
 

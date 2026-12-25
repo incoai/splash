@@ -452,8 +452,8 @@ public:
                             uint32_t rows, ops::LinearScratch scratch) const;
   // The inputs a family makes itself of the verify rows the draft's selector writes.
   virtual void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
-  void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
-                    metal::MetalBuffer hidden, uint32_t rows, ops::StepKind step) const;
+  virtual void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
+                            metal::MetalBuffer hidden, uint32_t rows, ops::StepKind step) const;
   // The embeddings of the draft's own tokens, normed where the target's first layer reads them through a norm.
   virtual void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                                  metal::MetalBuffer hidden, uint32_t rows) const;
@@ -598,6 +598,7 @@ protected:
       }
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool joins = !joined.empty() && joined.size() < steps.size() && ffn && !ffn->sharedLora &&
+                         !ffn->externalExperts &&
                          std::ranges::all_of(steps, [](const Step &step) { return step.readRows.empty(); });
       const std::span<Step> runs = joins ? std::span<Step>(joined) : steps;
       bool pairs = false;
@@ -606,7 +607,7 @@ protected:
       metal::CommandGraph &graph = steps.front().graph;
       std::vector<ops::MoeLoadPart> parts;
       const auto route = [&] {
-        for (size_t run = 0; ffn && run < runs.size(); ++run) {
+        for (size_t run = 0; ffn && !ffn->externalExperts && run < runs.size(); ++run) {
           if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
           ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
           parts.push_back({&runs[run].ffn, &*runs[run].moe});
@@ -705,9 +706,9 @@ protected:
   void addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear, const ops::NormWeights &finalNorm,
                          metal::MetalBuffer hidden, metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
                          uint32_t rows, ops::LinearScratch scratch, const ops::HeadRanks &ranks = {}) const;
-  void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
-               metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
-               ops::PreparedInput prepared, const ops::HeadRanks &ranks = {}) const;
+  virtual void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
+                       metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                       ops::PreparedInput prepared, const ops::HeadRanks &ranks = {}) const;
   [[nodiscard]] const ops::Linear &linear(const PrefillStep &step) const noexcept {
     return step.decode ? operators_.decodeLinear() : operators_.linear();
   }

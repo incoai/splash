@@ -1,6 +1,7 @@
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Fv51File.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/QwenState.hpp"
@@ -88,6 +89,12 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                   experts, options.weights);
           if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
+        }
+        case TargetSource::Fv51: {
+          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Inkling2LoopLayout>) {
+            return loadFv51Inkling2LoopWeights(backend, layout, directory);
+          }
+          throw std::invalid_argument("FV51 weights are supported for Inkling-2-Mini only");
         }
         }
         throw std::invalid_argument("unknown target source");
