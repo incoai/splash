@@ -303,8 +303,16 @@ def pixtral_metadata():
         "clip.vision.spatial_merge_size": 2,
         "clip.vision.image_size": 1540,
         "clip.vision.attention.layer_norm_epsilon": 1e-5,
-        "clip.vision.image_mean": [0.48145467042922974, 0.45782750844955444, 0.40821072459220886],
-        "clip.vision.image_std": [0.2686295509338379, 0.2613025903701782, 0.27577710151672363],
+        "clip.vision.image_mean": [
+            0.48145467042922974,
+            0.45782750844955444,
+            0.40821072459220886,
+        ],
+        "clip.vision.image_std": [
+            0.2686295509338379,
+            0.2613025903701782,
+            0.27577710151672363,
+        ],
     }
 
 
@@ -312,7 +320,11 @@ def pixtral_tensors(weight_kind="BF16"):
     wk = GGML[weight_kind]
     f32 = GGML["F32"]
     tensors = [
-        ("v.patch_embd.weight", [14, 14, 3, 2048], f32 if weight_kind == "BF16" else wk),
+        (
+            "v.patch_embd.weight",
+            [14, 14, 3, 2048],
+            f32 if weight_kind == "BF16" else wk,
+        ),
         ("v.pre_ln.weight", [2048], f32),
         ("mm.input_norm.weight", [2048], f32),
         ("mm.patch_merger.weight", [8192, 2048], f32 if weight_kind == "BF16" else wk),
@@ -361,7 +373,9 @@ class NemoChonkGgufTests(unittest.TestCase):
 
     def test_derived_config_and_tekken_tokenizer(self):
         target_path = write_target(
-            self.root / "nano.gguf", nemochonk_metadata(), nemochonk_target_tensors("BF16")
+            self.root / "nano.gguf",
+            nemochonk_metadata(),
+            nemochonk_target_tensors("BF16"),
         )
         vision_path = write_target(
             self.root / "mmproj-BF16.gguf", pixtral_metadata(), pixtral_tensors("BF16")
@@ -449,11 +463,20 @@ class NemoChonkGgufTests(unittest.TestCase):
                     )
                 )
             )
-            checked = upstream._model_check("gguf", "gguf", config_path, target_dir, None)
+            checked = upstream._model_check(
+                "gguf", "gguf", config_path, target_dir, None
+            )
             self.assertEqual(checked["family"], "NemoChonk-Nano-95B-A7B")
             self.assertEqual(checked["quantizable_weights"], want_quantizable)
             models.run_engine(
-                ["vision-check", "gguf", "gguf", str(config_path), str(case_dir), "headers"],
+                [
+                    "vision-check",
+                    "gguf",
+                    "gguf",
+                    str(config_path),
+                    str(case_dir),
+                    "headers",
+                ],
                 "vision check",
             )
 
@@ -474,11 +497,16 @@ class NemoChonkGgufTests(unittest.TestCase):
             block, _, part = name.removesuffix(".weight").rpartition(".")
             if part in ("ffn_up_exps", "ffn_down_exps"):
                 even = int(block.rpartition(".")[2]) % 2
-                pairs = {"ffn_up_exps": ("IQ2_XXS", "IQ2_XS"), "ffn_down_exps": ("IQ1_S", "IQ2_S")}
+                pairs = {
+                    "ffn_up_exps": ("IQ2_XXS", "IQ2_XS"),
+                    "ffn_down_exps": ("IQ1_S", "IQ2_S"),
+                }
                 return name, extents, GGML[pairs[part][even]]
             if kind != GGML["Q8_0"] or part in kept:
                 return name, extents, kind
-            if "indexer" in name or (part in ("attn_k", "attn_v") and extents[1] == 256):
+            if "indexer" in name or (
+                part in ("attn_k", "attn_v") and extents[1] == 256
+            ):
                 return name, extents, kind
             return name, extents, GGML[kinds.get(part, "Q5_K")]
 
@@ -489,10 +517,16 @@ class NemoChonkGgufTests(unittest.TestCase):
             for name in ("token_embd.weight", "output.weight")
         ]
         planned = {}
-        for label, predictor in (("none", None), ("layer", layer), ("file", copies + layer)):
+        for label, predictor in (
+            ("none", None),
+            ("layer", layer),
+            ("file", copies + layer),
+        ):
             case_dir = self.root / label
             (case_dir / "target").mkdir(parents=True)
-            path = write_target(case_dir / "target/nano.gguf", nemochonk_metadata(), target)
+            path = write_target(
+                case_dir / "target/nano.gguf", nemochonk_metadata(), target
+            )
             if predictor:
                 (case_dir / "predictor").mkdir()
                 write_target(
@@ -501,8 +535,12 @@ class NemoChonkGgufTests(unittest.TestCase):
                     predictor,
                 )
             config_path = case_dir / "config.json"
-            config_path.write_bytes(models.json_bytes(gguf.model_config(gguf.Metadata(path))))
-            checked = upstream._model_check("gguf", "none", config_path, path.parent, None)
+            config_path.write_bytes(
+                models.json_bytes(gguf.model_config(gguf.Metadata(path)))
+            )
+            checked = upstream._model_check(
+                "gguf", "none", config_path, path.parent, None
+            )
             planned[label] = checked["weight_bytes"]["auto"]
         self.assertEqual(planned["file"], planned["layer"])
         # The experts in MXFP4, 1.59 GiB, and the rest of the layer.

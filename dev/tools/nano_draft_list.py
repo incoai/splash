@@ -74,7 +74,9 @@ def blocks(paths):
                     yield index, block + source.readline(BLOCK)
         except OSError as error:
             # The name stays out: it may say what the text is.
-            raise SystemExit(f"event=failed file_index={index} error={type(error).__name__}")
+            raise SystemExit(
+                f"event=failed file_index={index} error={type(error).__name__}"
+            )
 
 
 def run(tekken, keep_path, output, paths, emit, rev):
@@ -100,7 +102,9 @@ def run(tekken, keep_path, output, paths, emit, rev):
         characters += len(block)
         if time.monotonic() - reported >= 10:
             reported = time.monotonic()
-            emit(f"event=progress file={index + 1}/{len(paths)} blocks={count} characters={characters}")
+            emit(
+                f"event=progress file={index + 1}/{len(paths)} blocks={count} characters={characters}"
+            )
     counts = train + held
     if not counts:
         raise SystemExit("event=failed error=no_text")
@@ -126,7 +130,9 @@ def main(argv):
     if len(argv) < 5:
         raise SystemExit(__doc__)
     tekken, keep_path, output, paths = argv[1], argv[2], argv[3], argv[4:]
-    if Path(output).resolve() in {Path(p).resolve() for p in (tekken, keep_path, *paths)}:
+    if Path(output).resolve() in {
+        Path(p).resolve() for p in (tekken, keep_path, *paths)
+    }:
         raise SystemExit("event=failed error=output_is_an_input")
     rev = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
     with open(output + ".log", "w", encoding="utf-8") as log:

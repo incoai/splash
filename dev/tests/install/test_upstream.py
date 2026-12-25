@@ -143,7 +143,9 @@ class UpstreamTest(unittest.TestCase):
 
         def ext_draft(path):
             path.mkdir(parents=True)
-            (path / "config.json").write_text('{"architectures": ["DFlash2DraftModel"]}')
+            (path / "config.json").write_text(
+                '{"architectures": ["DFlash2DraftModel"]}'
+            )
             (path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
 
         fake = FakeHub(self, self.cache)

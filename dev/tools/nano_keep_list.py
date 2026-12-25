@@ -23,9 +23,22 @@ DRAFT_BASE = 32768  # TEXT_PROXY_BASE_ROWS
 DROPPED_LETTERS = set("ыэъёЫЭЪЁ")
 # Name prefixes of the letters and marks that stay.
 KEPT_NAMES = (
-    "LATIN", "CYRILLIC", "GREEK", "COMBINING", "MODIFIER", "MATHEMATICAL",
-    "DOUBLE-STRUCK", "SCRIPT", "BLACK-LETTER", "MICRO", "OHM", "KELVIN",
-    "ANGSTROM", "FEMININE", "MASCULINE", "VARIATION SELECTOR",
+    "LATIN",
+    "CYRILLIC",
+    "GREEK",
+    "COMBINING",
+    "MODIFIER",
+    "MATHEMATICAL",
+    "DOUBLE-STRUCK",
+    "SCRIPT",
+    "BLACK-LETTER",
+    "MICRO",
+    "OHM",
+    "KELVIN",
+    "ANGSTROM",
+    "FEMININE",
+    "MASCULINE",
+    "VARIATION SELECTOR",
 )
 
 

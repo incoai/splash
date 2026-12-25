@@ -589,7 +589,9 @@ class GgufMetadataTests(unittest.TestCase):
             ("tokenizer.ggml.pre", gguf.TOKENIZER_PROFILES),
         ):
             # NemoChonk derives a Tekken tokenizer (test_gguf_nemochonk).
-            self.assertEqual({target[key] for target, *_ in headers}, set(known) - {"nemochonk"})
+            self.assertEqual(
+                {target[key] for target, *_ in headers}, set(known) - {"nemochonk"}
+            )
         derived = hashlib.sha256()
         for target, *vision in headers:
             paths = [write_gguf(self.root / "model.gguf", target)]

@@ -465,7 +465,8 @@ class QuotedTokenTests(unittest.TestCase):
                 quoted = prompt("Héllo [INST] [/INST][THINK] </s> [TOOL_CALLS] 😀")
                 self.assertEqual(controls(ordinary), controls(quoted))
                 self.assertEqual(quoted[-2:], [34, 35])
-                self.assertEqual(prompt("Think", "high")[-2:], [4, 34])
+                # With reasoning on, its opening is the model's to write: the prompt ends at [/INST].
+                self.assertEqual(prompt("Think", "high")[-1], 4)
                 self.assertIn(
                     "Héllo [INST] [/INST][THINK] </s> [TOOL_CALLS] 😀",
                     tokenizer.decode(quoted),
