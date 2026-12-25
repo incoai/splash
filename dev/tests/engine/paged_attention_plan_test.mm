@@ -113,9 +113,19 @@ ops::AttentionPlan planOf(std::span<const kv::ChunkedPrefillParams> sequences, o
                           kv::Layout layout, ops::Int8Activations int8 = kBf16,
                           uint32_t slots = 4 * ops::kAttentionSequenceSplits,
                           ops::AttentionCalibration calibration = kTileRow, uint32_t selectedBlocks = 0) {
-  return ops::PagedAttention::plan(sequences, queryHeads, layout, calibration, int8,
-                                   ops::PagedAttention::workspace(slots, queryHeads, layout), step,
+  ops::AttentionWorkspace capacity = ops::PagedAttention::workspace(slots, queryHeads, layout);
+  if (step == ops::StepKind::Prefill) capacity.partialsBytes += ops::PagedAttention::stageBytes(layout, calibration);
+  return ops::PagedAttention::plan(sequences, queryHeads, layout, calibration, int8, capacity, step,
                                    {.selectedBlocks = selectedBlocks});
+}
+// The pages a prompt chunk's parts read expanded: a dense rotated format's 4-bit ones.
+bool expands(kv::Layout layout) {
+  return kv::rotated(layout.format) && test::valueBits(layout.format) == 4 && !selectsBlocks(layout);
+}
+// A chunk's parts read a rotated format's pages as INT8's.
+kv::Layout chunkLayout(kv::Layout layout) {
+  if (kv::rotated(layout.format)) layout.format = kv::Format::Int8;
+  return layout;
 }
 // A decode step's one lane has the same plan (checkStepSplits).
 ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads, kv::Layout layout,
@@ -146,7 +156,7 @@ std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
 
 std::string chunkPipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
-  std::string name = pipelineName(split, queryHeads, layout);
+  std::string name = pipelineName(split, queryHeads, split ? chunkLayout(layout) : layout);
   const std::string from = split ? sparse ? "_sparse" : "_split" : "_reduce";
   const std::string to = split ? sparse ? "_sparse_chunk" : "_chunk" : "_chunk_reduce";
   return name.replace(name.find(from), from.size(), to);
@@ -158,15 +168,15 @@ ops::AttentionPlan chunkPlanOf(std::span<const kv::ChunkedPrefillParams> sequenc
 }
 
 void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
-  const bool sparse = selectsBlocks(layout);
-  // Rotated formats' chunks run in tiles alone.
-  if (kv::rotated(layout.format)) {
+  const bool sparse = selectsBlocks(layout), rotated = kv::rotated(layout.format);
+  // No parts read a rotated format through block lists.
+  if (rotated && sparse) {
     for (const uint32_t rows : {1U, 64U, 2048U}) {
       const std::array one{sequenceOf(32'768, rows)};
       const auto plan = chunkPlanOf(one, queryHeads, layout);
       require(!plan.chunk && plan.splitPipeline() == pipelineName(true, queryHeads, layout) &&
                   plan.reducePipeline() == pipelineName(false, queryHeads, layout),
-              "a rotated format's prompt chunk ran in parts");
+              "a rotated format's prompt chunk ran in parts through block lists");
     }
     return;
   }
@@ -175,8 +185,16 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
   const uint64_t codes = partRows * uint64_t{layout.headDimension};
   const std::string split = chunkPipelineName(true, queryHeads, layout),
                     reduce = chunkPipelineName(false, queryHeads, layout);
-  const ops::AttentionWorkspace arena =
-      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, queryHeads, layout);
+  ops::AttentionWorkspace arena = ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, queryHeads, layout);
+  // Two passes' pages, their table and a page index's alignment.
+  const uint32_t stage = expands(layout) ? 512 : 0;
+  const uint64_t stageBytes = ops::PagedAttention::stageBytes(layout, kApple10Row);
+  require(stageBytes == (stage ? stage * chunkLayout(layout).bytesPerLayerPage() + kv::kMaximumPhysicalTokens / 32 * 8 +
+                                     (1U << SPLASH_KV_PAGE_INDEX_BITS)
+                               : 0) &&
+              !ops::PagedAttention::stageBytes(layout, ops::kApple9Attention),
+          "a chunk's stage does not hold two passes' pages, or a format or a GPU that expands none has one");
+  arena.partialsBytes += stageBytes;
   for (const uint32_t cores : {10U, 12U, 16U, 32U, 40U, 60U, 64U, 80U})
     for (uint32_t rows = 1; rows <= 2048; ++rows)
       for (const uint32_t history : {0U, 2000U, 32'768U, 1'000'000U}) {
@@ -184,6 +202,13 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
         const auto plan = chunkPlanOf(one, queryHeads, layout, cores);
         const uint32_t parts = (rows * group + partRows - 1) / partRows, splits = plan.sequences()[0].splits,
                        pages = (history + rows + 31) / 32;
+        // Few parts do not repay the expansion of their pages, nor, past the stage, parts that leave the GPU idle.
+        if (stage && (parts < 8 || (pages > stage && 2 * parts * kvHeads * layout.headDimension < 3 * 256 * cores))) {
+          require(!plan.chunk && plan.splitPipeline() == pipelineName(true, queryHeads, layout) &&
+                      plan.reducePipeline() == pipelineName(false, queryHeads, layout),
+                  "a chunk that does not repay the expansion of its pages left the tiles");
+          continue;
+        }
         require(plan.chunk && plan.sparse == sparse && plan.partRows(plan.sequences()[0]) == partRows &&
                     plan.splitPipeline(plan.dispatches()[0]) == split &&
                     plan.reducePipeline(plan.dispatches()[0]) == reduce,
@@ -198,24 +223,49 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
                 "a chunk's grids are not its parts' splits and its fused rows");
         const uint64_t threadgroups = uint64_t{parts} * kvHeads * splits;
         // Parts that fill the GPU four times over read a long history in passes of 4 MiB.
-        const uint32_t pass = sparse ? 0 : (4 << 20) / (2 * 32 * layout.dataBytesPerTokenHead()),
-                       passes = sparse || parts * kvHeads < 8 * cores || pages < 2 * pass ? 1
-                                                                                          : std::min(pages / pass, 255U);
+        const uint32_t pass = sparse ? 0 : (4 << 20) / (2 * 32 * chunkLayout(layout).dataBytesPerTokenHead()),
+                       passes = (!stage || pages <= stage) &&
+                                        (sparse || parts * kvHeads < 8 * cores || pages < 2 * pass)
+                                    ? 1
+                                    : std::min(pages / pass, 255U);
         require(plan.passPages() == pass && plan.sequences()[0].passes == passes && (passes == 1 || splits == 1),
                 "a chunk does not read its history in passes of 4 MiB of a KV head");
         // From one and a half times on they take as many splits instead, or what the workspace holds.
         const uint32_t runs = !pass || passes > 1 || parts * kvHeads < 3 * cores || pages < 2 * pass ? 1 : pages / pass;
         require(splits >= std::min(runs, 64 * queryHeads / (parts * kvHeads)),
                 "a chunk's splits read more than 4 MiB of a KV head");
-        // Codes alone take whole slots of partials, and a part that pauses between passes leaves partials.
+        // Codes alone take whole slots of partials, and a part that pauses between passes leaves partials, as one of a
+        // rotated format does for the reduce that turns its rows back.
         const uint64_t alone = sparse ? 0 : (threadgroups + 3) / 4 * 4;
-        const uint64_t slots = splits == 1 && passes == 1 ? alone : threadgroups * 4;
+        const uint64_t slots = splits == 1 && passes == 1 && !rotated ? alone : threadgroups * 4;
         const auto written = plan.workspace();
-        require(written.partialsBytes == slots * codes && written.statisticsBytes == slots * partRows * 2,
+        require(written.partialsBytes == slots * codes + stageBytes && written.statisticsBytes == slots * partRows * 2,
                 "a chunk's workspace is not its parts' codes or partials");
         require(written.partialsBytes <= arena.partialsBytes && written.statisticsBytes <= arena.statisticsBytes,
                 "a chunk does not fit a prompt chunk's workspace");
       }
+  if (stage) {
+    // The stage holds one sequence's pages, and one that does not repay it keeps them all in tiles.
+    std::vector<kv::ChunkedPrefillParams> sequences{sequenceOf(4000, 130), sequenceOf(0, 512), sequenceOf(65'536, 400)};
+    const auto together = chunkPlanOf(sequences, queryHeads, layout), tails = ops::PagedAttention::lastTiles(together);
+    require(together.chunk && together.dispatches().size() == 3 && tails.dispatches().size() == 3 &&
+                tails.splitPipeline() == split && tails.reducePipeline() == reduce &&
+                tails.sequences()[2].passes == together.sequences()[2].passes && together.sequences()[2].passes > 1 &&
+                tails.chunkParts(tails.sequences()[2]) == 1,
+            "sequences that expand their pages share a dispatch, or their last rows depart from their passes");
+    sequences.push_back(sequenceOf(65'536, 5));
+    require(!chunkPlanOf(sequences, queryHeads, layout).chunk,
+            "a command of a chunk that does not repay its expansion left the tiles");
+    const std::array one{sequenceOf(4000, 60)};
+    const auto slots = static_cast<uint32_t>(stageBytes / ops::PagedAttention::workspace(1, queryHeads, layout).partialsBytes);
+    require(chunkPlanOf(one, queryHeads, layout).chunk &&
+                !ops::PagedAttention::plan(one, queryHeads, layout, kApple10Row, kBf16,
+                                           ops::PagedAttention::workspace(slots, queryHeads, layout),
+                                           ops::StepKind::Prefill)
+                     .chunk,
+            "a chunk expands its pages into a workspace that holds no stage");
+    return;
+  }
   const std::array sequences{sequenceOf(4000, 13), sequenceOf(0, 1), sequenceOf(65'536, 40), sequenceOf(300, 5),
                              sequenceOf(9000, 333)};
   const auto together = chunkPlanOf(sequences, queryHeads, layout);
@@ -572,25 +622,30 @@ void checkLaneParts(const Geometry &geometry) {
 
 // One choice a command, by the pages of its longest split.
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
-  const bool rotated = kv::rotated(layout.format);
-  const std::string split = rotated ? pipelineName(true, queryHeads, layout) : chunkPipelineName(true, queryHeads, layout);
-  std::string int8Split = split;
-  if ((layout.format == kv::Format::Int8 || rotated) && !selectsBlocks(layout)) {
-    const std::string format = kernelPrefix(layout) + "_";
-    int8Split.replace(int8Split.find(format), format.size(), kernelPrefix(layout) + "q_");
-  }
+  const bool rotated = kv::rotated(layout.format), sparse = selectsBlocks(layout);
+  const auto named = [&](bool parts, bool int8) {
+    const std::string format = kernelPrefix(parts ? chunkLayout(layout) : layout);
+    std::string split = parts ? chunkPipelineName(true, queryHeads, layout) : pipelineName(true, queryHeads, layout);
+    if (int8 && (layout.format == kv::Format::Int8 || rotated) && !sparse)
+      split.replace(split.find(format + "_"), format.size(), format + "q");
+    return split;
+  };
+  // Chunks of 8 rows do not repay the expansion of 4-bit pages, and keep a command's others in tiles.
+  const bool parts = !(rotated && sparse);
+  const std::string split = named(parts, false), int8Split = named(parts, true),
+                    few = named(parts && !expands(layout), false), int8Few = named(parts && !expands(layout), true);
   constexpr ops::AttentionCalibration fromEight = test::onCores(attentionRow(8), 16);
   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
     return planOf(sequences, ops::StepKind::Prefill, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits,
                   fromEight)
         .splitPipeline();
   };
-  require(after({sequenceOf(7160, 8)}, kInt8) == split &&
-              after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Split &&
+  require(after({sequenceOf(7160, 8)}, kInt8) == few &&
+              after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Few &&
               after({sequenceOf(832, 64)}, kInt8) == split && after({sequenceOf(833, 64)}, kInt8) == int8Split &&
-              after({sequenceOf(832, 64), sequenceOf(7161, 8)}, kInt8) == int8Split,
+              after({sequenceOf(832, 64), sequenceOf(7161, 8)}, kInt8) == int8Few,
           "INT8 queries do not follow the pages the longest split reads");
-  require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == split && after({sequenceOf(833, 64)}, kBf16) == split,
+  require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == few && after({sequenceOf(833, 64)}, kBf16) == split,
           "INT8 queries ran with int8 activations off");
 }
 
@@ -1077,7 +1132,7 @@ ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &
       if (*part) (*part)->reduceNs = 1'000'000'000;
   }
   if (how.passPages) {
-    row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * data.layout.dataBytesPerTokenHead();
+    row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * chunkLayout(data.layout).dataBytesPerTokenHead();
     if (row.int8QueriesFromPages != ops::kNever) row.int8QueriesFromPages = 1;
   }
   return row;
@@ -1170,6 +1225,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   // A dispatch runs once for each run of its sequences in one layer placement, on the planned partial slots.
   const auto &dispatches = graph.dispatches();
   size_t encoded = attention;
+  const bool staged = plan.chunk && expands(data.layout);
   const auto checkChunk = [&](uint32_t first, uint32_t past) {
     ops::AttentionPlan::Dispatch run{.first = first};
     for (uint32_t s = first; s < past; ++s) run.add(plan.chunkShare(plan.sequences()[s]));
@@ -1182,8 +1238,9 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       const kv::AttentionParams &attention = read.attention;
       require(attention.sequences == run.sequences && attention.first_sequence == first && attention.rows == command.rows &&
                   !attention.trees && attention.last_rows == (how.lastTiles ? 1U : 0U) &&
-                  attention.kv.offset == histories[first].kv.offset &&
-                  attention.kv.extent_pages == histories[first].kv.extent_pages &&
+                  (staged ? !attention.kv.offset && attention.kv.extent_pages == 2 * plan.passPages()
+                          : attention.kv.offset == histories[first].kv.offset &&
+                                attention.kv.extent_pages == histories[first].kv.extent_pages) &&
                   read.pass_pages == plan.passPages(),
               "a chunk's parameters do not hold its sequences");
       uint32_t place = 0, slot = 0;
@@ -1214,17 +1271,27 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
     uint32_t passes = 1;
     for (uint32_t s = first; s < past; ++s) passes = std::max(passes, plan.sequences()[s].passes);
     for (uint32_t pass = 0; pass < passes; ++pass) {
+      if (staged) {
+        const uint32_t pages = kv::pagesOf(data.stores[first].committed_tokens + data.stores[first].chunk_tokens),
+                       from = pass * plan.passPages(), end = pass + 1 < passes ? from + plan.passPages() : pages;
+        require(encoded < dispatches.size() && dispatches[encoded].pipelineName == "attention_rotated_expand" &&
+                    dispatches[encoded].threadgroups.x == data.layout.kvHeads &&
+                    dispatches[encoded].threadgroups.y == end - from && end - from <= 2 * plan.passPages(),
+                "a pass of a chunk's parts does not first expand its pages");
+        ++encoded;
+      }
       require(encoded < dispatches.size(), "a chunk runs fewer passes than its longest history takes");
       const metal::ComputeDispatch &split = dispatches[encoded++];
       require(split.pipelineName == plan.splitPipeline(run) && split.threadgroups.x == groups.x &&
                   split.threadgroups.y == groups.y && split.threadgroups.z == groups.z &&
-                  split.addresses.buffers == pageTables && params(split).pass == pass,
+                  (split.addresses.buffers == pageTables) == !staged && split.addresses.buffers->size() == data.lanes &&
+                  params(split).pass == pass && params(split).turns == (kv::rotated(data.layout.format) ? 1U : 0U),
               "a chunk's split departed from its plan");
     }
     for (uint32_t d = 0; d < run.sequences; ++d) {
       const ops::AttentionPlan::Sequence &sequence = plan.sequences()[first + d];
-      if (sequence.splits == 1) continue;
-      require(encoded < dispatches.size(), "a chunk's sequence of several splits has no reduce");
+      if (sequence.splits == 1 && !kv::rotated(data.layout.format)) continue;
+      require(encoded < dispatches.size(), "a chunk's sequence of several splits or turned rows has no reduce");
       const metal::DispatchSize reduced = plan.chunkReduceGroups(sequence);
       const metal::ComputeDispatch &reduce = dispatches[encoded++];
       require(reduce.pipelineName == plan.reducePipeline(run) && reduce.threadgroups.x == reduced.x &&
@@ -1430,12 +1497,15 @@ void checkPasses(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout
     return planOf(data.sequences(), ops::StepKind::Prefill, heads, layout, int8, how.slots, rowOf(backend, data, how));
   };
   // One core keeps two or three threadgroups resident, and reads in passes from eight or twelve on.
-  const Run passes{.int8 = int8, .cores = 1, .passPages = kPass}, one{.int8 = int8, .cores = 1, .passPages = 0};
+  // Without a bound there is no stage either, so 4-bit pages take one of more than any of these histories.
+  const bool stage = expands(layout);
+  const Run passes{.int8 = int8, .cores = 1, .passPages = kPass}, one{.int8 = int8, .cores = 1, .passPages = stage ? 64 : 0};
   uint64_t values = 0, apart = 0;
   for (const uint32_t rows : {24U, 77U, 2 * kTokens + 40})
     for (const uint32_t end : {2 * kTokens - 32, 2 * kTokens - 31, 2 * kTokens - 1, 2 * kTokens, 2 * kTokens + 1,
                                5 * kTokens / 2 + 3, 3 * kTokens - 1, 3 * kTokens, 3 * kTokens + 1}) {
-      if (end < rows) continue;
+      // Few rows do not repay the expansion of 4-bit pages.
+      if (end < rows || (stage && rows == 24)) continue;
       const std::array lane{Lane{rows, end - rows, 0}};
       auto data = makeCase(backend, heads, layout, lane);
       const ops::AttentionPlan plan = inPasses(data, passes);
@@ -1458,11 +1528,13 @@ void checkPasses(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout
       }
     }
   require(apart * 1000 < values, "a chunk's passes change more than the rounding of its sums");
-  const std::array lanes{Lane{40, 100, 0}, Lane{33, 700, 1}, Lane{1, 1500, 2}, Lane{300, 1000, 3}, Lane{24, 1500, 4}};
+  const std::array lanes{Lane{stage ? 60U : 40U, 100, 0}, Lane{stage ? 77U : 33U, 700, 1},
+                         Lane{stage ? 48U : 1U, 1500, 2}, Lane{300, 1000, 3}, Lane{stage ? 50U : 24U, 1500, 4}};
   auto data = makeCase(backend, heads, layout, lanes);
   std::vector<uint32_t> taken;
   for (const ops::AttentionPlan::Sequence &sequence : inPasses(data, passes).sequences()) taken.push_back(sequence.passes);
-  require(taken == std::vector<uint32_t>{1, 2, 1, 5, 6}, "a command's sequences do not take their own passes");
+  require(taken == (stage ? std::vector<uint32_t>{1, 3, 6, 5, 6} : std::vector<uint32_t>{1, 2, 1, 5, 6}),
+          "a command's sequences do not take their own passes");
   const std::vector<uint16_t> together = run(backend, data, passes);
   checkReference(data, together);
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
@@ -3228,9 +3300,9 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     if (!sampled(format) || history == 4093 || (history == 1023 && !briefly(format)))
       checkPrefill(backend, heads, layout, history, rows);
   // In tiles, chunks take no passes.
-  if (!selectsBlocks(layout) && !kv::rotated(format))
+  if (!selectsBlocks(layout))
     for (const ops::Int8Activations int8 : {kInt8, kBf16})
-      if (int8 == kBf16 || format == kv::Format::Int8) checkPasses(backend, heads, layout, int8);
+      if (int8 == kBf16 || format == kv::Format::Int8 || kv::rotated(format)) checkPasses(backend, heads, layout, int8);
   for (const std::vector<Lane> &lanesOfTails :
        {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{1057, 4093, 0}},
         std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{2048, 6145, 0}},

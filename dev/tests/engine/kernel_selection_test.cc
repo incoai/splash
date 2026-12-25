@@ -1389,13 +1389,14 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                 return plan.splitPipeline(plan.dispatches().front());
               },
               family.nativeContextTokens);
-        // A chunk in parts reduces only several splits. A pair of rows' names the four rows' kernel too.
+        // A chunk in parts reduces only several splits, and a rotated format's one too, to turn its rows back. A pair of
+        // rows' names the four rows' kernel too.
         check(
             what + " reduce", kAttentionHistories,
             [&](uint32_t rows, uint32_t history) {
               const AttentionPlan plan = planned(rows, history);
-              std::string reduce =
-                  plan.chunk && plan.sequences()[0].splits == 1 ? "" : plan.reducePipeline(plan.dispatches().front());
+              const bool split = plan.chunk && !plan.reduces(plan.sequences()[0]);
+              std::string reduce = split ? "" : plan.reducePipeline(plan.dispatches().front());
               if (const size_t pairs = reduce.find("_pairs"); pairs != std::string::npos) reduce.erase(pairs, 6);
               return reduce;
             },

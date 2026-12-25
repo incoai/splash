@@ -1876,6 +1876,16 @@ before it wrote. A layer of the 27B took 115 ms for 2,048 rows after 128K tokens
 where tiles of 8 rows took 189. Apple9's matmul2d leaves a simdgroup's lanes other elements of a
 product, so its chunks attend in the tiles.
 
+A dense chunk over a rotated format's pages runs INT8's splits, and `attention_rotated_chunk_reduce…`
+turns its rows back, those of a sequence of one split too. `rot8` pages are read as they lie. The 4-bit
+planes of `rot-k8v4` and `rot4` are first expanded to INT8's layout (`attention_rotated_expand`), before
+each pass its pages, into a stage of two passes' at the end of the prefill partials
+(`PagedAttention::stageBytes`: 33 MB for the 27B); so a history longer than the stage takes passes however
+few its parts, and each sequence of a command a dispatch of its own. The expansion costs as much for one
+row as for 2,048, so a command with a chunk of fewer than 8 parts a KV head, or, where the history takes
+passes, of fewer than three parts of 256 dimensions for two cores, stays in tiles (`repaysStage` in
+`runtime/ops/PagedAttention.cpp`), as every chunk through block lists does in these formats.
+
 #### Splits and reduces
 
 A decode step's lanes in parts (`…_lanes…`, `kernels/decode/lane_attention.metal`) run the same steps
