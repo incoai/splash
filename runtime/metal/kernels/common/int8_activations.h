@@ -74,6 +74,8 @@ struct Int8TileRows {
   void write(thread const bfloat4 (&x)[kInt8TileSpans], uint row, uint first, ushort lane) const {
     const uint groups = input_size / GGUF_PREFILL_INT8_TILES_GROUP;
     const bool wide = scale_inputs > GGUF_PREFILL_INT8_TILES_GROUP;
+    // The lanes that hold a term's inputs.
+    const uint each = wide ? 4 : 8;
     float most = 0.0f, term = 0.0f;
 #pragma unroll
     for (uint span = 0; span < kInt8TileSpans; ++span) {
@@ -91,22 +93,25 @@ struct Int8TileRows {
       const Int8Block block = int8_activation_block(largest);
       const int4 q = int8_activation_code(v, block.inverse);
       if (live) codes[gguf_int8_tiles_codes(groups, row, 4 * word) / 4] = as_type<uint>(char4(q));
-      int sum = q.x + q.y + q.z + q.w;
+      int sum = q.x + q.y + q.z + q.w, part = 0;
 #pragma unroll
-      for (ushort step = 1; step < 16; step *= 2)
+      for (ushort step = 1; step < 16; step *= 2) {
         if (step < 8 || wide) sum += simd_shuffle_xor(sum, step);
+        if (2 * step == each) part = sum;
+      }
       if (live && word % 8 == 0)
         scales[gguf_int8_tiles_scale(groups, row, group)] =
             int8_activation_bits(wide && group % 2 ? block.scale * float(sum) : block.scale, !faults);
       most = max(most, block.scale);
-      if (lane % 8 == span) term = as_type<float>(int8_activation_bits(block.scale * float(sum), !faults));
+      if (lane % each == span) term = as_type<float>(int8_activation_bits(block.scale * float(part), !faults));
     }
     const float unit = max(simd_max(most), 0x1p-120f);
-    if (const uint group = 4 * (first + lane % 8) + lane / 8; lane % 8 < kInt8TileSpans && group < groups)
-      reinterpret_cast<device half *>(scales + gguf_prefill_int8_scale_bytes(input_size, storage_rows) / 4)
-          [gguf_int8_tiles_scale(groups, row, group)] = half(term / unit);
+    if (const uint group = 32 / each * (first + lane % each) + lane / each, count = input_size / (4 * each);
+        lane % each < kInt8TileSpans && group < count)
+      reinterpret_cast<device half *>(scales + gguf_int8_tiles_terms_offset(input_size, storage_rows) / 4)
+          [gguf_int8_tiles_scale(count, row, group)] = half(term / unit);
     if (lane == 0)
-      scales[gguf_int8_tiles_units_offset(input_size, storage_rows) / 4 +
+      scales[gguf_prefill_int8_scale_bytes(input_size, storage_rows) / 4 +
              gguf_int8_tiles_scale(gguf_int8_tiles_units(input_size), row, first / kInt8TileSpans)] =
           as_type<uint>(unit);
   }

@@ -33,7 +33,8 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u
 #define GGUF_DECODE_FLOAT32 3u
-// Whether the int8 prefill tile of looked-up codes loads the next 32 inputs' activations beside its products.
+// Whether the int8 prefill tiles overlap: those of looked-up codes load the next inputs beside a product or start two
+// before they read either's sums, and uniform Q4_K's loads its scales beside one.
 #define GGUF_CONSTANT_PREFILL_INT8_AHEAD 5
 // The simdgroups that share a tile, each a part of its inputs, or two its gate and its up, and whether a last tile of
 // one fragment computes that alone.
@@ -234,16 +235,16 @@ inline constexpr uint64_t gguf_int8_tiles_codes(uint32_t groups, uint32_t m, uin
 }
 // The same words with a row's side by side: the byte of input k in its row.
 inline constexpr uint32_t gguf_int8_row_words(uint32_t k) { return k / 32 * 32 + k / 4 % 4 * 8 + k / 16 % 2 * 4 + k % 4; }
-// After the scales come what weights' mins multiply: half a value per scale, the scale times its codes' sum.
-// Then one float per 512 inputs and row: the largest scale among them.
+// After the scales comes a float per 512 inputs and row, the largest scale among them, and then, as halves of it, what
+// weights' mins multiply: a scale times the sum of 32 of its codes, or of 16 where it covers 64 inputs.
 #define GGUF_PREFILL_INT8_TERMS 16u
 inline constexpr uint32_t gguf_int8_tiles_units(uint32_t k) { return (k + 511) / 512; }
 static_assert(GGUF_PREFILL_INT8_TERMS * GGUF_PREFILL_INT8_TILES_GROUP == 512, "a product of terms takes one unit");
-inline constexpr uint64_t gguf_int8_tiles_units_offset(uint32_t k, uint64_t storage) {
-  return gguf_prefill_int8_scale_bytes(k, storage) / 2 * 3;
+inline constexpr uint64_t gguf_int8_tiles_terms_offset(uint32_t k, uint64_t storage) {
+  return gguf_prefill_int8_scale_bytes(k, storage) + gguf_int8_tiles_units(k) * storage * 4;
 }
 inline constexpr uint64_t gguf_int8_tiles_sums_bytes(uint32_t k, uint64_t storage) {
-  return gguf_int8_tiles_units_offset(k, storage) + gguf_int8_tiles_units(k) * storage * 4;
+  return gguf_int8_tiles_terms_offset(k, storage) + k / 16 * storage * 2;
 }
 
 // One tensor per dispatch: grid.x its column tiles, grid.y K partitions, grid.z row groups.

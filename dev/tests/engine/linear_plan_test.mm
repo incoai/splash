@@ -420,9 +420,10 @@ void prefillInt8Rule() {
   const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q6K};
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
   const std::array<uint32_t, 3> lookupFormats{GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, GGUF_FMT_Q4K},
-      halfFormats{GGUF_FMT_IQ3S, GGUF_FMT_Q80, GGUF_FMT_NVFP4};
+      halfFormats{GGUF_FMT_IQ3S, GGUF_FMT_Q80, GGUF_FMT_NVFP4}, scaledFormats{GGUF_FMT_Q3K, GGUF_FMT_Q2K, GGUF_FMT_AF8G64};
   const Projection lookup = blockProjection(12288, 5120, lookupFormats),
                    half = blockProjection(12288, 5120, halfFormats),
+                   scaled = blockProjection(12288, 5120, scaledFormats),
                    mixUp = blockProjection(10240, 320, 1, GGUF_FMT_Q80),
                    mixDown = blockProjection(320, 10240, 1, GGUF_FMT_Q80),
                    ragged = blockProjection(12288, 5184, 1, GGUF_FMT_IQ4NL);
@@ -438,21 +439,23 @@ void prefillInt8Rule() {
     const LinearWorkload noFormats{{5120, 17408}, 2048, LinearEpilogue::None};
     require(linear.plan(noFormats).configuration() == bf16.plan(noFormats).configuration(),
             "int8 activations changed a prefill plan of no formats");
-    for (const uint32_t rows : {33U, 64U, 65U, 128U, 2048U})
+    for (const uint32_t rows : {33U, 64U, 65U, 128U, 1023U, 1024U, 2048U})
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
                                         {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},
                                         {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None},
                                         {&lookup, LinearEpilogue::None}, {&half, LinearEpilogue::None},
                                         {&mixUp, LinearEpilogue::None}, {&mixDown, LinearEpilogue::None},
-                                        {&ragged, LinearEpilogue::None}}) {
+                                        {&ragged, LinearEpilogue::None}, {&scaled, LinearEpilogue::None}}) {
         const LinearPlan plan = linear.plan(*p, rows, epilogue), off = bf16.plan(*p, rows, epilogue);
         const LinearMatrix matrix = plan.workload().matrix;
         const uint32_t k = matrix.inputSize;
         const bool prefill = int8 ? prefillTakes(linear.calibration(), rows, matrix, unitFormats(std::array{p}))
                                   : rows > kMaximumStagedRows;
         const LinearTile bf16Tile = prefill ? LinearTile::GgufPrefill : int8 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
-        const bool wide = (p != &lookup && p != &half) || 12288 / 32 * ((rows + 31) / 32) >= 24 * cores,
-                   takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11);
+        const bool lookups = p == &lookup || p == &half || p == &scaled,
+                   wide = !lookups || 12288 / 32 * ((rows + 31) / 32) >= 24 * cores,
+                   takes = int8 && wide && !refused.contains(p) && (p != &scaled || family == 10) &&
+                           (p != &half || family == 11 || rows >= 1024);
         const LinearTile tile =
             takes && rows > kMaximumDecodeTileRows ? LinearTile::GgufPrefillInt8 : bf16Tile;
         if (plan.configuration().tile != tile ||
@@ -462,8 +465,11 @@ void prefillInt8Rule() {
                                                 gguf_int8_tiles_sums_bytes(k, plan.storageRows()), 0, 0}))))
           broke("int8 prefill tile rule", family, cores, plan.workload());
         // The affine ones of these alone do not read their rows by row tiles.
-        const bool rowTiles = tile == LinearTile::GgufPrefillInt8 && (p == &q80 || p == &lookup || p == &half);
-        if (plan.int8Input() != (rowTiles ? LinearInput::Int8Tiles : LinearInput::Plain))
+        const LinearInput rowTiles = tile != LinearTile::GgufPrefillInt8          ? LinearInput::Plain
+                                     : p == &q80 || p == &lookup || p == &half ? LinearInput::Int8Tiles
+                                     : p == &scaled                            ? LinearInput::Int8Tiles64
+                                                                               : LinearInput::Plain;
+        if (plan.int8Input() != rowTiles)
           broke("the int8 rows a producer may write", family, cores, plan.workload());
         if (off.configuration().tile != bf16Tile || (tile == bf16Tile && off.configuration() != plan.configuration()))
           broke("int8 activations off keep the bf16 plans", family, cores, off.workload());
@@ -1346,12 +1352,12 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
     require(stack == threadgroup.stack &&
                 walk == std::max(int8PrefillWalk(linear.calibration(), rows, k, format), stack),
             "an int8 prefill dispatch does not take the walk and the stack its rules pick");
-    // The tile of looked-up codes alone takes the constant, which Apple11 leaves off.
+    // The tiles of looked-up codes and of uniform Q4_K alone take the constant, which Apple11 leaves off.
     const uint32_t ahead = device.family == 10;
     const uint32_t teams = device.family == 10 && quant_prefill_int8_team_format(format);
     require(gemm.constants == (quant_prefill_int8_stage_format(format)
                                    ? std::vector<uint32_t>{0, 0, 0, 0, 0, ahead}
-                                   : std::vector<uint32_t>{0, 0, 0, 0, 0, 0, splits, 0, teams}),
+                                   : std::vector<uint32_t>{0, 0, 0, 0, 0, teams, splits, 0, teams}),
             "an int8 prefill dispatch does not read ahead where its tile gains, or split K as its plan does");
     if (quant_prefill_int8_stage_format(format)) return std::tuple{stack, walk, splits};
     const bool bytes = quant_prefill_int8_byte_format(format);

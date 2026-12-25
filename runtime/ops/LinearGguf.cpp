@@ -628,12 +628,15 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
               GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,
                                     std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat), stack), stack},
               {width, (groups + width - 1) / width, 1}, {simdgroups * 32, 1, 1});
+    // Uniform Q4_K's and the looked-up codes' tiles alone read it.
+    const bool ahead = calibration_.projection.int8ReadsAhead && (staged || teams);
     if (staged) {
-      graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_AHEAD, calibration_.projection.int8ReadsAhead}});
+      graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_AHEAD, ahead}});
       continue;
     }
     const auto share = [&](uint32_t parts, bool gated) {
-      graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_PARTS, parts},
+      graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_AHEAD, ahead},
+                        {GGUF_CONSTANT_PREFILL_INT8_PARTS, parts},
                         {GGUF_CONSTANT_PREFILL_INT8_PAIR, gated},
                         {GGUF_CONSTANT_PREFILL_INT8_HALVES, teams}});
     };
@@ -937,7 +940,7 @@ FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) cons
 
 LinearInput int8PrefillInput(uint32_t kernelFormat) {
   if (quant_prefill_int8_plane_format(kernelFormat)) return LinearInput::Int8;
-  return quant_prefill_int8_inputs(kernelFormat) == GGUF_PREFILL_INT8_GROUP ? LinearInput::Int8Tiles64
+  return quant_prefill_int8_inputs(kernelFormat) >= GGUF_PREFILL_INT8_GROUP ? LinearInput::Int8Tiles64
                                                                             : LinearInput::Int8Tiles;
 }
 
