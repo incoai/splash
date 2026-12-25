@@ -14,14 +14,12 @@
 namespace splash::model {
 namespace {
 
-// oQh stripes the uint4 blocks across up to 32 neighbouring tiles. A stripe
-// never crosses a 16-row boundary. Shuffle one stripe at a time in the final
-// image, so no task needs a second copy of a projection or its decoded values.
+// oQh stripes a tile's words across up to 32 neighbours, never past a 16-row boundary. Reordering a stripe at a time in
+// the image itself needs no second copy of a projection.
 template <uint32_t Code>
 void orderTiles(uint32_t *data, uint32_t columns, uint64_t tileRows) {
   constexpr uint32_t width = 32;
-  // Adjacent K tiles share each word index in groups of four (K is a
-  // multiple of 64). Stripe boundaries always align to a group.
+  // Adjacent tiles share each word index in groups of four, and stripes always end on a group.
   constexpr uint32_t stride = TRELLIS_TILE_STRIDE;
   std::array<uint32_t, width * Code> stripe;
   for (uint64_t row = 0; row < tileRows; ++row) {
@@ -53,15 +51,12 @@ void writeWords(uint8_t *to, const OqhProjection &source, uint64_t offset, uint6
 
 } // namespace
 
-// Keep the input signs once per expert and repeat the common ones of a
-// gate/up stack. Read these small tensors in bulk, not once per expert.
+// The checkpoint may hold one set of input signs for all experts; the image repeats it. Scales are read for as many
+// experts at a time as one load step holds.
 void writeOqhMetadata(uint8_t *image, const OqhSection &part) {
   const OqhProjection &source = *part.source;
-  // The signs tensors are bit-packed (8x smaller than the float scales) and
-  // stay single reads; the row scales of a wide fused expert stack (512 x
-  // 2560 x 4 B = 5 MiB for Qwen3.8-Flash-Next) can outgrow one load step,
-  // so they are read per expert, well inside it.
-  if (source.inputSigns->bytes > kLoadStepBytes || source.outputSigns->bytes > kLoadStepBytes)
+  const uint64_t batch = kLoadStepBytes / (uint64_t{source.rows} * sizeof(float));
+  if (!batch || source.inputSigns->bytes > kLoadStepBytes || source.outputSigns->bytes > kLoadStepBytes)
     throw WeightStoreError("oQh metadata exceeds one load step: " + part.name);
   const uint64_t in = source.columns / 8, out = part.rows / 8;
   const bool common = source.inputSigns->bytes == in;
@@ -69,18 +64,21 @@ void writeOqhMetadata(uint8_t *image, const OqhSection &part) {
   source.inputSigns->read(0, input);
   std::vector<uint8_t> output(uint64_t{source.rows} * source.experts / 8);
   source.outputSigns->read(0, output);
-  std::vector<float> scales(part.rows);
+  std::vector<float> scales(std::min<uint64_t>(batch, source.experts) * source.rows);
   for (uint32_t expert = 0; expert < source.experts; ++expert) {
     const uint64_t first = uint64_t{expert} * source.rows + part.first;
     uint8_t *signs = image + part.signs + expert * (in + out);
-    memcpy(signs, input.data() + (common ? 0 : expert * in), in);
-    memcpy(signs + in, output.data() + first / 8, out);
-    source.rowScales->read(first * sizeof(float),
-                           {reinterpret_cast<uint8_t *>(scales.data()), part.rows * sizeof(float)});
-    for (float scale : std::span(scales.data(), part.rows))
+    std::memcpy(signs, input.data() + (common ? 0 : expert * in), in);
+    std::memcpy(signs + in, output.data() + first / 8, out);
+    if (expert % batch == 0) {
+      const uint64_t values = std::min<uint64_t>(batch, source.experts - expert) * source.rows;
+      source.rowScales->read((first - part.first) * sizeof(float),
+                             {reinterpret_cast<uint8_t *>(scales.data()), values * sizeof(float)});
+    }
+    const float *rows = scales.data() + expert % batch * source.rows + part.first;
+    for (float scale : std::span(rows, part.rows))
       if (!std::isfinite(scale) || scale == 0) throw WeightStoreError("invalid oQh row scale: " + part.name);
-    memcpy(image + part.scales + uint64_t{expert} * part.rows * sizeof(float), scales.data(),
-           part.rows * sizeof(float));
+    std::memcpy(image + part.scales + uint64_t{expert} * part.rows * sizeof(float), rows, part.rows * sizeof(float));
   }
 }
 
@@ -89,8 +87,7 @@ void addOqhTasks(uint8_t *image, const OqhSection &part, std::vector<std::functi
   const uint64_t rowBytes = uint64_t{source.columns / 16} * source.code * sizeof(uint32_t);
   const uint64_t batch = kLoadStepBytes / rowBytes;
   if (!batch) throw WeightStoreError("oQh tile row exceeds one load step: " + part.name);
-  // A split gate/up needs separate reads for each expert. An unsplit down
-  // projection is one range, chunked on the same tile-row boundaries.
+  // The experts of a split gate/up lie apart and need separate reads; otherwise the tensor is one range.
   const uint32_t ranges = source.rows == part.rows ? 1 : source.experts;
   const uint64_t tileRows = uint64_t{part.rows / 16} * (source.experts / ranges);
   for (uint32_t range = 0; range < ranges; ++range) {

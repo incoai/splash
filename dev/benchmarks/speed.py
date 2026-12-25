@@ -349,7 +349,8 @@ def machine() -> dict:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=RULE)
-    parser.add_argument(
+    kind = parser.add_mutually_exclusive_group(required=True)
+    kind.add_argument(
         "--engine",
         nargs="+",
         action="append",
@@ -358,7 +359,7 @@ def parse_args(argv=None):
         help="a server: a label, its base URL, its model (else the first of /v1/models) "
         "and API key; repeat for servers on other Macs, measured one after another",
     )
-    parser.add_argument(
+    kind.add_argument(
         "--report",
         nargs="+",
         type=Path,
@@ -445,25 +446,15 @@ def parse_args(argv=None):
         parser.error("--engine labels must be distinct")
     if len(set(args.concurrency)) != len(args.concurrency):
         parser.error("--concurrency counts must be distinct")
-    if not args.engine and not args.report:
-        parser.error("give --engine or --report")
     if any(count < 1 for count in args.concurrency):
         parser.error("--concurrency takes counts of 1 or more")
     return args
 
 
-def write(run: dict, rows: list, args) -> None:
-    run["summary"] = summarize(rows)
-    run["requests"] = rows
-    args.out.write_text(json.dumps(run, indent=1) + "\n")
-
-
-def stop(run: dict, rows: list, args, reason: str):
-    """Ends a run at an engine it cannot measure, its --out holding the
-    engines measured before it."""
+def stop(rows: list, out: Path, reason: str):
+    """Ends a run at an engine it cannot measure; --out holds those before it."""
     if rows:
-        write(run, rows, args)
-        reason += f"; {args.out} holds the engines measured before it"
+        reason += f"; {out} holds the engines measured before it"
     sys.exit(reason)
 
 
@@ -492,6 +483,7 @@ def main(argv=None) -> int:
     print(
         run["machine"].get("hw.model"), run["machine"].get("machdep.cpu.brand_string")
     )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     for label, url, *rest in args.engine:
         url = url.rstrip("/")
@@ -499,18 +491,19 @@ def main(argv=None) -> int:
         engine = {"label": label, "url": url, "key": rest[1] if len(rest) > 1 else None}
         try:
             engine["model"] = rest[0] if rest else first_model(url, engine["key"])
-        except (OSError, LookupError, ValueError) as error:
+        except (OSError, LookupError, TypeError, ValueError) as error:
             reason = f"no model from {url}/models ({error}); give one after the URL"
-            stop(run, rows, args, f"{label}: {reason}")
+            stop(rows, args.out, f"{label}: {reason}")
         print(f"{label}: {url} model {engine['model']}", flush=True)
         try:
             rows += run_engine(engine, prompts, args)
         except EngineFailed as error:
-            stop(run, rows, args, str(error))
+            stop(rows, args.out, str(error))
         except KeyboardInterrupt:
-            stop(run, rows, args, f"{label}: interrupted")
+            stop(rows, args.out, f"{label}: interrupted")
         run["engines"].append({key: engine[key] for key in ("label", "url", "model")})
-        write(run, rows, args)
+        run["summary"], run["requests"] = summarize(rows), rows
+        args.out.write_text(json.dumps(run, indent=1) + "\n")
     print(table(run["summary"]))
     for note in notes(run["summary"], args.thinking, args.long_tokens):
         print("- " + note)

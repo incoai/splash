@@ -1,19 +1,5 @@
-"""The Muse Glimmer 1.5 vision reference against the model's definition.
-
-A small tower is written here in the checkpoint's own terms and run in
-float64 as the reference implementation runs it, step by step: the
-processor's patches with the frame expanded over the temporal patch, the
-position table's corners and their validity as grid_sample's zero padding
-gives them, the rows reordered into windows of the table's side and back,
-positions flipped to (column, row) and counted from 1, half-split rotation,
-attention over each layer's segments, the merge's gather and its
-channel-major view, the adapter's two GELUs and the projection. The mmproj the
-test writes of it holds those values as the projector's converter stores them
-(q and k rows in adjacent pairs, the patch embedding one tensor a temporal
-frame, the blocks' matrices Q4_1 and Q8_0 where the published projector has
-them, the projector BF16), so that the reference's reading of each is tested
-too. None of the reference's own arithmetic is used on this side.
-"""
+"""The Muse Glimmer 1.5 vision reference against a float64 forward as the reference
+implementation runs it, over an mmproj written as its converter writes it."""
 
 import io
 import json
@@ -35,11 +21,8 @@ BF16 = GGMLQuantizationType.BF16
 Q4_1 = GGMLQuantizationType.Q4_1
 Q8_0 = GGMLQuantizationType.Q8_0
 
-# The synthetic tower: the published one's patch, merge and temporal patch,
-# 5 blocks (the last two full: the fourth and the last), heads of 32, and a
-# 4 x 4 position table, so windows of 4 x 4 patches. Its widths are no
-# release's, so nothing the reference takes from the header is a constant in
-# it.
+# The published patch, merge and temporal patch, with widths no release has; the last of
+# 5 blocks and the fourth are full.
 DEPTH, HIDDEN, HEADS, INTERMEDIATE, SIDE = 5, 64, 2, 96, 4
 PATCH, MERGE, TEMPORAL = 14, 2, 2
 PROJECTOR, OUTPUT = 48, 40
@@ -54,22 +37,14 @@ TYPES = {
     "ffn_up": Q4_1,
     "ffn_down": Q8_0,
 }
-# Grids in patches: one window smaller than the table; the table's own side;
-# more patches than the table on both sides, windows cut at the right and
-# bottom edges; fewer rows and more columns, and the transpose, past the
-# table's side, where 1.0's transposed sampling of the table differs.
+# Smaller than the position table, its size, past it on both sides, and past it on one,
+# where 1.0's transposed sampling differs.
 GRIDS = ((2, 2), (4, 4), (6, 10), (2, 6), (10, 2))
 # A video's temporal groups' grids: sides multiples of a pooled merged patch,
 # 4 patches; whole and cut windows (of SIDE), and one unit.
 VIDEO_GRIDS = ((4, 4), (8, 12), (4, 8), (12, 4))
-# fp32 rounding through the five blocks leaves the embeddings within 8e-7 of
-# the float64 forward, relative to its largest value, where a convention
-# gotten wrong (1.0's transposed sampling of the position table, clamped
-# position taps, rotation rows and columns swapped, windows of half or twice
-# the side or none, the merge spatial-major, no GELU after the adapter's
-# second matrix, q's and k's rows read as stored) moves them by 0.04 to 1.4
-# of it on the non-square grids (test_conventions_count): the bound sits
-# between.
+# Rounding moves the embeddings by under 1e-6 of the largest, a convention gotten wrong
+# by 0.04 to 1.4.
 TOLERANCE = 1e-5
 
 
@@ -95,9 +70,8 @@ def header():
 
 
 def adjacent_pairs(rows, heads):
-    """A q or k projection's rows, or its bias, as the converter stores them:
-    within each head, row 2j is the checkpoint's row j and row 2j + 1 its row
-    half + j."""
+    """A q or k projection's rows as the converter stores them: row 2j is the
+    checkpoint's j, and 2j + 1 its half + j."""
     dim = rows.shape[0] // heads
     stored = np.empty_like(rows)
     for head in range(heads):
@@ -149,9 +123,7 @@ class SyntheticTower:
 
     @staticmethod
     def quantized(values, kind):
-        """The values a Q4_1 or Q8_0 tensor of these holds, as the format's
-        own dequantization reads them back. A tensor quantizes each row by
-        itself, so its rows' order is the stored tensor's to choose."""
+        """The values a Q4_1 or Q8_0 tensor of these holds."""
         raw = quants.quantize(values.astype(np.float32), kind)
         return quants.dequantize(raw, kind).astype(np.float64)
 
@@ -195,9 +167,7 @@ class SyntheticTower:
         }
 
     def write(self, path: Path, projector="muse-glimmer-1.5") -> Path:
-        """The mmproj the projector's converter writes of the checkpoint: q
-        and k rows in adjacent pairs, the patch embedding [hidden][channel]
-        [row][col] a temporal frame, each matrix [in, out]."""
+        """The mmproj the projector's converter writes of the checkpoint."""
         tensors = []
 
         def add(name, values, kind):
@@ -254,10 +224,8 @@ def video_group(grid_h, grid_w):
 
 
 def window_index(grid_h, grid_w, window):
-    """get_vision_window_index for one image, spatial_merge_size 1: the grid
-    padded past each side by window - side % window (a whole window more
-    where it divides), windows row-major, rows row-major within each, the
-    padding dropped; and each window's length, the empty ones' dropped."""
+    """get_vision_window_index for one image: the rows in window order, and each
+    window's length, empty ones dropped."""
     index = np.arange(grid_h * grid_w).reshape(grid_h, grid_w)
     pad_h, pad_w = window - grid_h % window, window - grid_w % window
     padded = np.pad(index, ((0, pad_h), (0, pad_w)), constant_values=-100)
@@ -284,9 +252,8 @@ def forward(
     swap_frames=False,
     pool="blocks",
 ):
-    """The reference implementation's forward of one image, or of a video's
-    temporal group of two frames, (2, H, W, 3), in float64, with one of its
-    conventions changed by a keyword (test_conventions_count)."""
+    """The reference's forward of an image or a video's group of two frames, one of its
+    conventions changed by a keyword."""
     frames = pixels if pixels.ndim == 4 else pixels[None]
     video = pixels.ndim == 4
     grid_h, grid_w = frames.shape[1] // PATCH, frames.shape[2] // PATCH
@@ -310,9 +277,7 @@ def forward(
         lower = np.floor(grid).astype(int)
         return lower, grid - lower
 
-    # 1.5 (use_ij_pos_encoding) samples it over the patches' own rows and
-    # columns; 1.0 over a grid of the sides swapped ("xy"), laid over the
-    # patches in raster order.
+    # 1.5 samples it over the patches' own rows and columns, 1.0 over the sides swapped.
     sampled_h, sampled_w = (grid_h, grid_w) if sampling == "ij" else (grid_w, grid_h)
     (h_lower, h_fraction), (w_lower, w_fraction) = axis(sampled_h), axis(sampled_w)
     position = np.zeros((tokens, HIDDEN))
@@ -482,9 +447,6 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
                 )
 
     def test_a_video_groups_conventions_count(self):
-        """The frames' order and the pool's 2 x 2 blocks each move a video
-        group's forward past the tolerance, and an image of the group's first
-        frame is another forward again."""
         for grid in ((8, 8), (4, 8)):
             pixels = video_group(*grid)
             ours = self.encode(pixels)
@@ -513,9 +475,8 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
         )
 
     def test_conventions_count(self):
-        """Each convention changed alone moves the forward past the
-        tolerance on the grids that take it, so the test above holds the
-        reference to every one of them."""
+        """On the grids that take it, so that the test above holds the reference to
+        every one."""
         for grid in ((6, 10), (2, 6), (10, 2)):
             pixels = image(*grid)
             ours = self.encode(pixels)
@@ -648,9 +609,8 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
             self.assertLess(
                 relative(expected, forward(self.tower, pixels, normed=False)), TOLERANCE
             )
-            # Its three files: the fixture's bars are the engine's own errors
-            # on it (engine_errors.txt), which only a Metal run measures, and
-            # those on the fixture it replaced are gone.
+            # The fixture's bars are the engine's own errors on it, which only a Metal
+            # run measures.
             self.assertEqual(
                 sorted(path.name for path in out.iterdir()),
                 ["expected_fp32.bin", "grid.txt", "pixels.bin"],

@@ -14,15 +14,11 @@
 
 namespace splash::ops {
 
-// A batched kernel's per-lane buffers as its dispatch's address table
-// (metal::CommandGraph::addresses, kernels/common/lane_table.h): each lane's
-// buffer of every set in turn, for exactly the dispatch's lanes. One table
-// serves every dispatch that reaches the same buffers, such as a step's
-// layers, and the backend resolves it once per command.
+// A batched kernel's per-lane buffers as its dispatch's address table (kernels/common/lane_table.h); dispatches that
+// reach the same buffers share one.
 using LaneTable = std::shared_ptr<const std::vector<metal::MetalBuffer>>;
 
-// The table of `sets`, each a buffer per lane of the same lanes: lane l's
-// buffer of set s at entry l x sets.size() + s.
+// Lane l's buffer of set s is entry l x sets.size() + s.
 inline LaneTable laneTable(std::initializer_list<std::span<const metal::MetalBuffer>> sets) {
   const size_t lanes = sets.begin()->size();
   for (const std::span<const metal::MetalBuffer> set : sets)
@@ -34,15 +30,13 @@ inline LaneTable laneTable(std::initializer_list<std::span<const metal::MetalBuf
   return table;
 }
 
-// One set of a lane table as an operator checks it: the bytes each lane's
-// buffer holds at least, and its name.
+// The bytes each lane's buffer holds at least, and the set's name.
 struct LaneSet final {
   uint64_t bytes = 0;
   std::string_view what;
 };
 
-// Throws unless `table` holds `sets` of exactly `lanes` lanes, each lane's
-// buffer of set s at least sets[s].bytes (requireBytes).
+// Throws unless `table` holds `sets` of exactly `lanes` lanes.
 inline void requireLaneTable(const LaneTable &table, uint32_t lanes, std::initializer_list<LaneSet> sets) {
   const uint64_t entries = uint64_t{lanes} * sets.size();
   if (!table || table->size() != entries)

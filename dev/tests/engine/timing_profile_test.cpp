@@ -1,6 +1,5 @@
-// The fakes' time: the profiles against the commands they are fitted to,
-// the structure every profile keeps, the work the fake model reports, and
-// the harness clock that runs commands for the profile's time.
+// The profiles against the commands they are fitted to, the structure every profile keeps, the work the fake model
+// reports, and the harness clock.
 
 #include "EngineHarness.hpp"
 #include "TestChecks.hpp"
@@ -87,10 +86,7 @@ void testTheWarmupIsCalibrated() {
   require(std::abs(wall - 3213.0) <= 321.3, "the warm-up takes " + std::to_string(wall) + " ms");
 }
 
-// For every recorded command of 300 rows or more, the part of its wall its
-// rows do not add exceeds its host wait: the fixed part is GPU work and
-// turnaround as well, not the host steps alone. A turn of 300 rows waits on
-// the host more than twice as long as a 6144-row command on the M6.
+// The part of a command's wall that its rows do not add exceeds its host wait: it is GPU work and turnaround too.
 void testTheFixedPartExceedsTheHostWait() {
   for (const auto &[profile, commands] :
        {std::pair{&test::kM6FlashNextQ2, std::span<const MeasuredCommand>(test::kM6FlashNextQ2Commands)},
@@ -108,9 +104,7 @@ void testTheFixedPartExceedsTheHostWait() {
   require(turn > 2 * group, "a short turn does not wait on the host longer than a group");
 }
 
-// Halving the experts' residency raises a 2048-row command's wall by the
-// read time compute no longer hides and a decode command's by its added
-// reads, on every profile whose store streams.
+// Halving the experts' residency adds the read time that compute no longer hides, to a prefill and to a decode command.
 void testHalvingTheResidencyAddsItsReadTime() {
   for (const TimingProfile *profile :
        {&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2, &test::kStudio36FlashNextQ2, &test::k35BStudio18G}) {
@@ -118,8 +112,8 @@ void testHalvingTheResidencyAddsItsReadTime() {
     const model::PrefillLane lane{.rows = 2048};
     const TimedWork full(*profile, [&] { return share; });
     const TimedWork half(*profile, [&] { return share / 2; });
-    const model::CommandWork fullWork = full.prefillWork({&lane, 1}, 0, 1);
-    const model::CommandWork halfWork = half.prefillWork({&lane, 1}, 0, 1);
+    const model::CommandWork fullWork = full.prefillWork({&lane, 1});
+    const model::CommandWork halfWork = half.prefillWork({&lane, 1});
     const test::CommandTimes before = full.times({&lane, 1}, 0, 1);
     const test::CommandTimes after = half.times({&lane, 1}, 0, 1);
     require(halfWork.weightReadBytes > fullWork.weightReadBytes && after.wallMilliseconds > before.wallMilliseconds &&
@@ -135,16 +129,14 @@ void testHalvingTheResidencyAddsItsReadTime() {
   }
 }
 
-// A store-less target streams no experts: its commands wait on no host
-// steps, and a lane's history reads lengthen its command by the read time
-// compute does not hide, from its first Index page (one lane of 2048 rows
-// at 64K).
+// A target without a store waits on no host steps, and a lane's history reads lengthen its command from its first Index
+// page.
 void testAStoreLessCommandPaysItsHistoryReads() {
   const TimingProfile &profile = test::kStoreLessSpillFlashNext;
   const TimedWork work(profile);
   const auto times = [&](uint32_t indexPages) {
-    const model::PrefillLane lane{.position = 65'536, .rows = 2048, .indexPages = indexPages};
-    return work.times({&lane, 1}, 0, 1);
+    const model::PrefillLane lane{.position = 65'536, .rows = 2048};
+    return work.times({&lane, 1}, 0, 1, indexPages);
   };
   const test::CommandTimes resident = times(0);
   require(resident.hostWaitMilliseconds == 0,
@@ -162,9 +154,7 @@ void testAStoreLessCommandPaysItsHistoryReads() {
   }
 }
 
-// Routing is the measured one: a Flash-Next command of 300 rows routes
-// 14.5K of the 24,576 experts over its 48 layers; the warm-up routes ten a
-// layer.
+// Routing is the measured one, and the warm-up routes ten experts a layer.
 void testRoutingIsMeasured() {
   const double routed = 48 * test::distinctExperts(test::kM6FlashNextQ2, 300);
   require(std::abs(routed - 14'500.0) <= 145.0,
@@ -188,17 +178,15 @@ void testTheDenseAndFlintProfilesFitTheirPrompts() {
   }
 }
 
-// A command's passes split its layers and what they count: their layers,
-// pairs, block-index pairs, expert reads and history reads add up to the
-// whole command's.
+// A command's passes add up to the whole command's layers, pairs and reads.
 void testThePassesSplitTheLayersAndTheirWork() {
   for (const TimingProfile *profile : {&test::kM6FlashNextQ2, &test::kFlint}) {
     const TimedWork work(*profile);
-    const model::PrefillLane lanes[] = {{.position = 70'000, .rows = 6000, .indexPages = 100}, {.rows = 2000}};
-    const test::TimedCommand whole = work.command(lanes, 0, 1);
+    const model::PrefillLane lanes[] = {{.position = 70'000, .rows = 6000}, {.rows = 2000}};
+    const test::TimedCommand whole = work.command(lanes, 0, 1, 100);
     test::TimedCommand sum;
     for (uint32_t pass = 0; pass < profile->layers; ++pass) {
-      const test::TimedCommand part = work.command(lanes, pass, profile->layers - pass);
+      const test::TimedCommand part = work.command(lanes, pass, profile->layers - pass, 100);
       require(part.rows == whole.rows && part.chunks == whole.chunks, "a pass does not run the command's rows");
       sum.layers += part.layers;
       sum.work.attentionPairs += part.work.attentionPairs;
@@ -215,26 +203,22 @@ void testThePassesSplitTheLayersAndTheirWork() {
   // Flint: the full-attention layers compute every key, the windowed ones at
   // most 513 a row.
   const model::PrefillLane deep{.position = 100'000, .rows = 2048};
-  const model::CommandWork flint = TimedWork(test::kFlint).prefillWork({&deep, 1}, 0, 1);
+  const model::CommandWork flint = TimedWork(test::kFlint).prefillWork({&deep, 1});
   require(flint.layerAttentionPairs == model::denseAttentionPairs(100'000, 2048) &&
               flint.attentionPairs ==
                   13 * model::denseAttentionPairs(100'000, 2048) + 36 * model::attentionPairs({.windowTokens = 513}, 100'000, 2048),
           "Flint's full and windowed layers are not counted at their reach");
 }
 
-// Every pass of a command reports the pairs of the target's heaviest attention
-// layer, the whole command's: a pass does not split a layer, and the bound on
-// a layer's pairs holds rows to it whatever the pass. That includes a pass
-// that runs no attention layer (Flash-Next's first of 48, its layer 0) or no
-// full-attention one (Flint's second of 49, a windowed layer).
+// Every pass reports the pairs of the target's heaviest attention layer, one that runs no full attention too.
 void testEveryPassReportsTheTargetsHeaviestLayer() {
   const model::PrefillLane lanes[] = {{.position = 70'000, .rows = 6000}, {.rows = 2000}};
   for (const TimingProfile *profile : {&test::kM6FlashNextQ2, &test::kFlint}) {
     const TimedWork work(*profile);
-    const uint64_t whole = work.prefillWork(lanes, 0, 1).layerAttentionPairs;
+    const uint64_t whole = work.prefillWork(lanes).layerAttentionPairs;
     for (const uint32_t passes : {2u, 19u, profile->layers})
       for (uint32_t pass = 0, first = 0; pass < passes; ++pass) {
-        const model::CommandWork part = work.prefillWork(lanes, first, passes - pass);
+        const model::CommandWork part = work.command(lanes, first, passes - pass).work;
         require(part.layerAttentionPairs == whole,
                 std::string(profile->name) + ": pass " + std::to_string(pass) + " of " + std::to_string(passes) +
                     " reports " + std::to_string(part.layerAttentionPairs) +
@@ -242,17 +226,16 @@ void testEveryPassReportsTheTargetsHeaviestLayer() {
         first = model::passLayers(first, passes - pass, profile->layers).end;
       }
   }
-  require(TimedWork(test::kM6FlashNextQ2).prefillWork(lanes, 0, 1).layerAttentionPairs ==
+  require(TimedWork(test::kM6FlashNextQ2).prefillWork(lanes).layerAttentionPairs ==
                   model::attentionPairs(test::kM6FlashNextQ2.reach, 70'000, 6000) +
                       model::attentionPairs(test::kM6FlashNextQ2.reach, 0, 2000) &&
-              TimedWork(test::kFlint).prefillWork(lanes, 0, 1).layerAttentionPairs ==
+              TimedWork(test::kFlint).prefillWork(lanes).layerAttentionPairs ==
                   model::denseAttentionPairs(70'000, 6000) + model::denseAttentionPairs(0, 2000),
           "the heaviest layer's pairs are not the lanes' at the heaviest reach");
 }
 
-// Every profile is whole: layers that attend, a decode command of four lanes
-// slower than one of one, residency and hits within their ranges, and the routing of a
-// streamed target rising with its rows.
+// Every profile is whole: layers that attend, residency and hits within their ranges, and costs that rise with lanes
+// and rows.
 void testEveryProfileIsWhole() {
   for (const TimingProfile *profile :
        {&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2, &test::kStudio36FlashNextQ2,
@@ -286,10 +269,8 @@ void testTicketsSampleTheirWorkAndWaitForTheirEnd() {
   require(ticket.ready() && ticket.sample().work.attentionPairs == 300, "a timed ticket was not ready at its end");
 }
 
-// On the harness's clock a command takes the profile's time: the first
-// prefill runs from the start for prefillTimes' wall, each next command
-// starts at the end of the one before it, the record has them as the model
-// received them, and the request's tokens arrive a decode command apart.
+// On the harness's clock each command takes the profile's time and starts at the end of the one before, and tokens
+// arrive a decode command apart.
 void testTheHarnessClockRunsCommandsForTheirTime() {
   test::EngineHarness harness({.timing = &test::kM6FlashNextQ2});
   harness.model.decodeFinishes = false;
@@ -314,9 +295,8 @@ void testTheHarnessClockRunsCommandsForTheirTime() {
           "the tokens did not arrive at the commands' ends");
 }
 
-// With a rate, the harness's tier lands a transfer a slot's bytes at that
-// rate after it starts, a restore once submitted (the cache submits its
-// restores as it ticks), and the harness clock moves to the next landing.
+// With a rate, a transfer lands a slot's bytes later, a restore once submitted, and the harness clock moves to the next
+// landing.
 void testTheTierLandsTransfersAtItsRate() {
   test::EngineHarness harness({.tier = test::TierOptions{.bytesPerMillisecond = 0.5}});
   test::TestKvTier &tier = *harness.tier;

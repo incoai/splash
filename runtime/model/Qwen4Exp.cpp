@@ -18,13 +18,10 @@
 namespace splash::model {
 namespace {
 
-// The PLE metadata's integers, which the parser keeps as doubles
-// (GgufFile::numericArray), are below these: a multiplier below 2^53, past
-// which a double does not hold every integer, and a head's offset or row
-// count below 2^31, a 32-bit signed value.
+// The parser keeps metadata integers as doubles, exact below 2^53; head values are 32-bit signed.
 constexpr double kMultiplierLimit = 0x1p53, kHeadValueLimit = 0x1p31;
 
-// The sections of one mix, in the image's order (GgufImage.cpp hyperImage).
+// In the image's order (hybrid::hyperSections).
 Qwen4HyperWeights readHyper(WeightFile &file, const BlockTargetFormat &format, const Qwen4ExpLayout &layout,
                             bool inject, const std::string &label) {
   const uint32_t streams = layout.streamWidth();
@@ -37,47 +34,18 @@ Qwen4HyperWeights readHyper(WeightFile &file, const BlockTargetFormat &format, c
   return hyper;
 }
 
-// The indexer's projections are float segments (Qwen4ExpTarget.cpp
-// addIndexerProjections): a GGUF's F32 or BF16 values, an MLX checkpoint's
-// native rows, a transformers checkpoint's BF16 values; an oQh checkpoint's
-// oQh index_qk_proj gives trellis segments instead (readFloatSegment).
+// Float segments, but trellis segments from an oQh checkpoint.
 Qwen4IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &format, const Qwen4ExpLayout &layout) {
-  const auto floatProjection = [&](uint32_t outputSize, std::string_view label) {
-    ops::QuantizedSegment segment = readFloatSegment(file, label);
-    if (segment.outputSize != outputSize || segment.inputSize != layout.hiddenSize)
-      throw WeightStoreError("GGUF tensor does not match the layout: " + std::string(label));
-    return ops::Projection{outputSize, layout.hiddenSize, ops::BlockWeights{{std::move(segment)}}};
-  };
   Qwen4IndexerWeights indexer;
-  indexer.query = floatProjection(layout.indexerHeads * layout.indexerHeadDimension, "indexer-query");
-  indexer.key = floatProjection(layout.indexerHeadDimension, "indexer-key");
-  // The indexer scores in fp32 (ops::BlockIndexer).
-  indexer.query.destination = ops::FloatOutput::Float32;
-  indexer.key.destination = ops::FloatOutput::Float32;
+  indexer.query = readFloatProjection(file, layout.indexerHeads * layout.indexerHeadDimension, layout.hiddenSize,
+                                      "indexer-query");
+  indexer.key = readFloatProjection(file, layout.indexerHeadDimension, layout.hiddenSize, "indexer-key");
   indexer.queryNorm = format.norm(file, layout.indexerHeadDimension, "indexer-query-norm");
   indexer.keyNorm = format.norm(file, layout.indexerHeadDimension, "indexer-key-norm");
   return indexer;
 }
 
-// Throws unless the Qwen4 architecture's own dimensions are set: the
-// hyper-connections, the QSA indexer, and a PLE n-gram embedding of 2 to
-// kPleMaximumNgram tokens that feeds a GDN layer. loadQwenTarget checks the
-// hybrid's (requireQwenLayout).
-void requireQwen4Layout(const Qwen4ExpLayout &layout) {
-  if (!layout.hyperConnections || !layout.hyperRank || !layout.indexerHeads || !layout.indexerHeadDimension ||
-      !layout.indexerTopBlocks || !layout.indexerBlockTokens || layout.pleNgram < 2 ||
-      layout.pleNgram > kPleMaximumNgram || !layout.pleHeadsPerNgram || !layout.pleHeadDimension ||
-      !layout.pleConvolutionTaps || layout.pleLayer >= layout.layers || layout.isFullAttentionLayer(layout.pleLayer))
-    throw WeightStoreError("Qwen4 layout is inconsistent");
-}
-
-// The PLE hash of the multipliers, heads' offsets and sizes and table rows
-// a source states, each already a whole number below its limit
-// (kMultiplierLimit, kHeadValueLimit): the first pleNgram multipliers the
-// hash's, each small enough that a token times it stays below 2^63, so the
-// unsigned hash equals the reference's signed one (qwen4PleRows; the
-// released multipliers are below 2.4e13 of the 3.7e13 this allows); each
-// head's rows, at least one, inside the table, whose rows are 32-bit ids.
+// A token times a multiplier stays below 2^63, so that the unsigned hash equals the reference's signed one.
 Qwen4PleHash checkedPleHash(const Qwen4ExpLayout &layout, std::span<const uint64_t> multipliers,
                             std::span<const uint64_t> offsets, std::span<const uint64_t> sizes, uint64_t tableRows) {
   Qwen4PleHash hash;
@@ -97,9 +65,6 @@ Qwen4PleHash checkedPleHash(const Qwen4ExpLayout &layout, std::span<const uint64
   return hash;
 }
 
-// The PLE hash the GGUF's metadata states (checkedPleHash): every value of its
-// arrays a whole number below its limit, its table per_layer_token_embd; and
-// its end-of-sequence token and the image token it may name the layout's.
 Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
   const std::string key = std::string(Qwen4ExpLayout::ggufArchitecture) + ".ple.";
   const auto array = [&](const char *name, size_t count, double limit) {
@@ -126,20 +91,7 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
   return hash;
 }
 
-// The PLE hash a safetensors checkpoint holds (checkedPleHash): its ngram
-// embedding's buffers (I64 layer_multipliers [pleNgram], ngram_heads_offsets
-// and ngram_heads_vocab_sizes [heads]), which Qwen4's releases and the
-// checkpoints made of them keep, as mlx-community's Flash-Next conversions do
-// (theirs equal to its GGUF's metadata, the 48 GB M5 Pro); or, of a table
-// stored a module a head without them (mlx-community's Qwen4-35B-A3B
-// conversions), the heads' rows its modules hold, their offsets those rows'
-// prefix sums and the multipliers the reference derives (qwen4PleMultipliers).
-// Its table's rows are its modules' (safetensors::pleTableModules), each a
-// head's where it keeps them apart. Its end-of-sequence token is the config's,
-// which the configuration check holds to the layout's
-// (model/ModelDescriptor.mm); its image token is the layout's (pleImageToken),
-// as no buffer states one and the check reads only the text config, which
-// holds none.
+// A checkpoint without the ngram embedding's buffers takes the reference's multipliers (qwen4PleMultipliers).
 Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4ExpLayout &layout) {
   const std::string embedding = safetensors::layerPrefix(safetensors::moduleNames(checkpoint), layout.pleLayer) +
                                 "ple.ple_embedding.";
@@ -177,7 +129,6 @@ Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4Exp
     return result;
   };
   const std::vector<uint64_t> sizes = values("ngram_heads_vocab_sizes", layout.pleHeads(), kHeadValueLimit);
-  // A head's module holds the head's rows, which its buffer states.
   if (table.perHead && sizes != moduleRows)
     throw WeightStoreError("the checkpoint's PLE heads' modules do not hold the rows its hash states");
   return checkedPleHash(layout, values("layer_multipliers", layout.pleNgram, kMultiplierLimit),
@@ -194,7 +145,7 @@ Qwen4PleHash readPleHash(const SafetensorsTargetLoader &safetensors, const Qwen4
 } // namespace
 
 std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
-  // splitmix64's increment and finalizer, as the reference applies them.
+  // splitmix64.
   constexpr uint64_t kGamma = 0x9E3779B97F4A7C15ULL;
   const auto splitmix64 = [](uint64_t value) {
     value += kGamma;
@@ -219,20 +170,16 @@ SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout) {
   return safetensorsTargetPlan<Qwen4ExpLayout>(layout.weightLayout());
 }
 
-Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                    const QwenTargetFiles &files, Qwen4LoopFiles *adapter) {
-  requireQwen4Layout(layout);
-  if (layout.looped() != (adapter != nullptr))
+Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout, const QwenTargetFiles &files,
+                                  const std::function<WeightFile()> &openLoop) {
+  if (layout.looped() != static_cast<bool>(openLoop))
     throw WeightStoreError("a looped Qwen4 layout loads with its loop adapter, and only it");
-  // Its weight layers load as a layout without a loop does; the weights keep
-  // the layout its target runs.
+  // The images load as those of a layout without a loop; the weights keep the looped layout.
   const Qwen4ExpLayout weightLayout = layout.weightLayout();
   return loadQwenTarget<Qwen4ExpWeights>(
       backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
-        // The PLE hash first, from the GGUF's metadata or the checkpoint's
-        // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
         result.layers.reserve(weightLayout.layers);
         const uint32_t streams = layout.streamWidth();
@@ -256,22 +203,18 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
                 file.section(uint64_t{streams} * layout.pleConvolutionTaps * kFloat32Bytes, "ple-convolution");
             layer.ple = std::move(ple);
           }
-          file.finish();
-          result.files.push_back(file.record());
+          result.files.push_back(file.finish());
         }
         {
           WeightFile file = loader.head();
           result.finalHyper = readHyper(file, format, layout, false, "final-hyper");
-          result.logitsProjection = format.projection(file, layout.vocabularySize, layout.hiddenSize, "logits");
-          result.logitsProjection.destination = ops::FloatOutput::Float32;
-          file.finish();
-          result.files.push_back(file.record());
+          result.logitsProjection = readHead(file, layout.vocabularySize, layout.hiddenSize);
+          result.files.push_back(file.finish());
         }
         {
           WeightFile file = loader.embedding();
           result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
-          file.finish();
-          result.files.push_back(file.record());
+          result.files.push_back(file.finish());
         }
         if (std::optional<TargetImages::StreamedTable> table = loader.streamTable()) {
           if (table->store->table().rows != result.pleHash.tableRows)
@@ -283,13 +226,12 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           WeightFile file = loader.table();
           result.pleTable = readBlockEmbedding(file, static_cast<uint32_t>(result.pleHash.tableRows),
                                                layout.pleHeadDimension, "ple-table");
-          file.finish();
-          result.files.push_back(file.record());
+          result.files.push_back(file.finish());
         }
-        if (adapter) {
-          WeightFile file = adapter->open();
+        if (openLoop) {
+          WeightFile file = openLoop();
           result.loop = readQwen4Loop(file, layout);
-          result.files.push_back(file.record());
+          result.files.push_back(file.finish());
         }
         return result;
       });

@@ -1,9 +1,6 @@
 #pragma once
 
-// Decode-only value tables of the GGUF formats (metal/abi/QuantFormat.h),
-// shared by the GEMM kernels, the token gathers and the host reference decoder
-// of the tests. Of the prepared bytes, only the F32 values the loader writes
-// of an MLX mxfp4 tensor depend on one (kFP4Values, model/GgufPreparation.cpp).
+// Value tables for decoding the GGUF formats.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #define QUANT_CONSTANT constant constexpr
@@ -12,10 +9,8 @@
 #define QUANT_CONSTANT inline constexpr
 #endif
 
-// The IQ4_NL and IQ4_XS values by 4-bit index and the IQ3_S grid by 9-bit
-// index, an entry holding the magnitudes of four consecutive elements in its
-// bytes 0..3: llama.cpp's kvalues_iq4nl and iq3s_grid, whose MIT notice is in
-// THIRD_PARTY_NOTICES.
+// IQ4_NL and IQ4_XS values by 4-bit index; the IQ3_S grid by 9-bit index, byte i the magnitude of element i of 4.
+// From llama.cpp (kvalues_iq4nl, iq3s_grid), whose MIT notice is in THIRD_PARTY_NOTICES.
 QUANT_CONSTANT int8_t kIQ4NLValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 QUANT_CONSTANT uint32_t kIQ3SGrid[512] = {
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
@@ -84,15 +79,12 @@ QUANT_CONSTANT uint32_t kIQ3SGrid[512] = {
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101
 };
 
-// The IQ3_XXS grid by 8-bit index, an entry holding the magnitudes of four
-// consecutive elements in its bytes 0..3; the IQ2 grids (IQ2_XXS by 8-bit,
-// IQ2_XS by 9-bit and IQ2_S by 10-bit index), an entry holding the magnitudes
-// of eight in its bytes 0..7; the IQ1 grid by 11-bit index, an entry holding
-// grid value + 1 (0..2) of element j in the low nibble of its byte j and of
-// element j + 4 in the high one (j < 4); and the MXFP4 values, twice the E2M1
-// values, by 4-bit index: llama.cpp's iq3xxs_grid, iq2xxs_grid, iq2xs_grid,
-// iq2s_grid, iq1s_grid_gpu and kvalues_mxfp4, whose MIT notice is in
-// THIRD_PARTY_NOTICES.
+// Grids by index, where byte i of an entry is the magnitude of element i: IQ3_XXS by 8 bits, 4 elements; IQ2_XXS by
+// 8, IQ2_XS by 9 and IQ2_S by 10 bits, 8 elements each.
+// The IQ1 grid by 11 bits: nibbles of value + 1, element j in the low half of byte j, element j + 4 in the high half.
+// The MXFP4 values by 4 bits: twice the E2M1 values.
+// From llama.cpp (iq3xxs_grid, iq2xxs_grid, iq2xs_grid, iq2s_grid, iq1s_grid_gpu, kvalues_mxfp4), whose MIT notice
+// is in THIRD_PARTY_NOTICES.
 QUANT_CONSTANT uint32_t kIQ3XXSGrid[256] = {
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,

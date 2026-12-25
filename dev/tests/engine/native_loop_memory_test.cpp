@@ -27,8 +27,7 @@ using splash::test::request;
 using splash::test::require;
 using splash::test::runUntilIdle;
 
-// The reporter logs a change in what requests wait for, never a retry or the
-// depth of a queue.
+// The reporter logs a change in what requests wait for, never a retry or the depth of a queue.
 void testMemoryStatusReporterLogsTransitionsOnly() {
   ResourceWaitSnapshot wait{.memory = 2, .concurrency = 1, .heldBehindRefusal = 4,
                             .restoring = 1, .suspended = 1,
@@ -43,8 +42,7 @@ void testMemoryStatusReporterLogsTransitionsOnly() {
   wait.concurrency = 4;
   require(!reporter.update(wait, true).empty(), "end of memory wait was silent");
   require(reporter.update(wait, true).empty(), "concurrency queue logged pressure");
-  // The refused request is deferred for scheduling, out of the memory
-  // count, while it still holds the others back.
+  // The refused request is deferred for scheduling, out of the memory count, while it still holds the others back.
   wait.heldBehindRefusal = 2;
   const std::string held = reporter.update(wait, true);
   require(held.find("held=2") != std::string::npos &&
@@ -60,18 +58,15 @@ MemoryAccountSnapshot storeAccount(const MemoryGovernor &governor) {
   return *found;
 }
 
-// One control pass at the fixture's clock `elapsed` milliseconds on, at
-// FakeMemory's pressure then.
+// One control pass at the fixture's clock `elapsed` milliseconds on, at FakeMemory's pressure then.
 void controlPassAfter(LoopFixture &fixture, double elapsed) {
   fixture.monotonic += elapsed;
   fixture.memory->advanceTo(fixture.monotonic);
   static_cast<void>(fixture.control->run(fixture.memory->pressure()));
 }
 
-// A store that came back at its floor, as the weights' restore leaves it,
-// grows back to its cap through the control pass's growth into free room,
-// a unit each kRegrowQuietSeconds through the ledger, while the host admits
-// it: nothing else grows it.
+// A store that came back at its floor grows to its cap through the control pass's growth into free room, a unit each
+// kRegrowQuietSeconds, while the host admits it.
 void testRestoreBringsTheFloorThenGrowthTheRest() {
   LoopFixture fixture({}, {}, {}, metal::kResidencyKeepAliveSeconds,
                       test::LoopOptions{.memory = test::FakeMemory::Config{}});
@@ -85,9 +80,8 @@ void testRestoreBringsTheFloorThenGrowthTheRest() {
           "the control pass did not grow the store back from its floor to its cap a unit at a time");
 }
 
-// Critical pressure takes the margin once a settle second, here a store
-// unit, nothing else being there; once the pressure is over, the store takes
-// the free room back, a unit each kRegrowQuietSeconds.
+// Critical pressure takes the margin once a settle second, here a store unit; once it is over, the store takes the free
+// room back, a unit each kRegrowQuietSeconds.
 void testStoreRetakesFreeRoomAfterCriticalPressure() {
   LoopFixture fixture({}, {}, {}, metal::kResidencyKeepAliveSeconds,
                       test::LoopOptions{.memory = test::FakeMemory::Config{
@@ -104,12 +98,8 @@ void testStoreRetakesFreeRoomAfterCriticalPressure() {
           "the store did not take the free room back once the pressure was over");
 }
 
-// Host readings that show a release only 0.5-1 s late cause no second release.
-// Other applications leave the idle engine's host half its margin short; the
-// control pass, every 100 ms, gives back a unit of a pool that costs only its
-// rebuild (the host's claim takes none of the expert store's short of critical
-// pressure), which covers that, and the passes while the host's readings still
-// show the shortfall take nothing more, nor take the unit back.
+// Host readings that show a release only 0.5-1 s late cause no second release: the control pass gives back one unit,
+// and the passes that still read the shortfall take nothing more, nor take the unit back.
 void testLaggingHostReadingsCauseNoSecondRelease() {
   constexpr uint64_t kGiB = 1ULL << 30;
   for (const double lag : {500.0, 1000.0}) {

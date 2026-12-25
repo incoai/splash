@@ -1,12 +1,5 @@
-"""Muse Glimmer's GGUFs (general.architecture muse-glimmer): the
-configuration and tokenizer the installer derives from a header like
-meta-models/Muse-Glimmer-1.5-30B-GGUF's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
-(revision 916bf4e). Its architecture metadata and its tensor table are
-fixtures (dev/tests/fixtures/model-configs/muse-glimmer-1.5-30b), and so are
-the config.json of the release it was made from,
-meta-models/Muse-Glimmer-1.5-30B, its DFlash2 draft's, the configuration the
-installer derives from the header (gguf-config.json) and the release's chat
-template."""
+"""Muse Glimmer's GGUFs: the configuration and tokenizer derived from the header of
+meta-models/Muse-Glimmer-1.5-30B-GGUF's INT4-Q4_K file (revision 916bf4e)."""
 
 import datetime
 import json
@@ -62,10 +55,8 @@ TODAY = datetime.datetime(2027, 1, 2)
 
 
 def header_values():
-    """The header's metadata: the fixture's architecture metadata and a
-    tokenizer of Muse Glimmer's 202048 tokens, its added tokens at their IDs,
-    which begins a text with its BOS. The vocabulary holds "abc" whole, which
-    no merge makes."""
+    """The header's metadata with a tokenizer of Muse Glimmer's 202048 tokens, which
+    holds "abc" whole though no merge makes it."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["ab", "abc"]
     tokens += [f"[base{index}]" for index in range(BASE - len(tokens))]
     return json.loads((FIXTURES / "gguf-metadata.json").read_text()) | {
@@ -131,12 +122,8 @@ class MuseGlimmerGgufTests(unittest.TestCase):
         return gguf.Metadata(path)
 
     def test_the_derived_config_is_muse_glimmer_s_own(self):
-        # The release's shape, its text model under text_config, with the
-        # keys and values of that text_config the header states, each as the
-        # float32 the header holds where it is a float. Its eos_token_id is
-        # the tokens that end a turn, as the release's generation_config.json
-        # and its draft's config.json state them; the release's text_config
-        # names the first alone.
+        # eos_token_id is every token that ends a turn; the release's text_config names
+        # the first.
         config = gguf.model_config(self.metadata())
         release = json.loads((FIXTURES / "config.json").read_text())
         draft = json.loads((FIXTURES / "draft/config.json").read_text())
@@ -151,12 +138,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
             },
         )
         self.assertEqual(text["eos_token_id"][0], stated["eos_token_id"])
-        # What the configuration leaves out: the RoPE base and the layers it
-        # rotates, which the header states no pattern of (the engine's GGUF
-        # plan holds the header's bases to the layout); the post norms'
-        # epsilon and the scale of the queries, which are its architecture's
-        # and its tensors'; the BOS and the padding token, which are its
-        # tokenizer's; and what its tensors show or lack.
+        # Left out: what the engine's layout, the tensors or the tokenizer state.
         self.assertEqual(
             set(stated) - set(text),
             {
@@ -174,9 +156,8 @@ class MuseGlimmerGgufTests(unittest.TestCase):
                 "use_cache",
             },
         )
-        # A float is the shortest decimal of the header's float32: the
-        # release's 1e-05, and the eight digits of its output_multiplier,
-        # 0.19611613513818404, that are the same float32.
+        # A float is the shortest decimal of the header's float32: eight digits of
+        # 0.19611613513818404.
         self.assertEqual(
             (text["rms_norm_eps"], text["output_multiplier"]), (1e-05, 0.19611613)
         )
@@ -227,9 +208,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
         )
 
     def test_the_tokens_ending_a_turn_are_stated_or_the_eos_and_the_eot(self):
-        # The published header states no tokenizer.ggml.eog_token_ids: its
-        # EOS and its EOT end a turn. A header that states the list is taken
-        # at it, as Flint's is.
+        # The published header states no tokenizer.ggml.eog_token_ids.
         text = gguf.model_config(self.metadata())["text_config"]
         self.assertEqual(text["eos_token_id"], [EOS, EOT])
         stated = header_values() | {"tokenizer.ggml.eog_token_ids": [EOT, EOM]}
@@ -306,9 +285,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
     def test_the_derived_tokenizer_is_muse_glimmer_s(self):
         tokenizer = self.tokenizer
         backend = json.loads(self.files["tokenizer/tokenizer.json"])
-        # The inkling2 profile, which the header names: o200k's split, then
-        # byte-level BPE, and no normalizer; a piece the vocabulary holds
-        # whole is its token before any merge.
+        # The inkling2 profile, which the header names.
         self.assertIsNone(backend["normalizer"])
         self.assertEqual(
             [part["type"] for part in backend["pre_tokenizer"]["pretokenizers"]],
@@ -347,12 +324,8 @@ class MuseGlimmerGgufTests(unittest.TestCase):
         self.assertEqual(self.files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
 
     def test_a_header_labelled_llama4_derives_o200k_s_split_by_merges(self):
-        # The label the GGUF converter writes for an o200k tokenizer, which
-        # ggml-org's, bartowski's and other publishers' GGUFs of Muse Glimmer
-        # carry: the inkling2 profile's split and no normalizer, each piece by
-        # its merges alone. The two tokenize alike but for a piece the
-        # vocabulary holds whole and no merge makes ("abc" here), and Muse
-        # Glimmer's vocabulary holds none.
+        # ggml-org's and bartowski's headers carry llama4. The two differ only in a
+        # piece the vocabulary holds and no merge makes ("abc" here).
         files = gguf.tokenizer_files(
             self.metadata(changed("tokenizer.ggml.pre", "llama4"))
         )
@@ -373,10 +346,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
         )
 
     def test_a_text_begins_with_the_bos_where_it_takes_special_tokens(self):
-        # tokenizer.ggml.add_bos_token: a text encoded with the tokenizer's
-        # special tokens, as the server encodes a raw completion's prompt,
-        # begins with the BOS; one encoded without them, as it encodes a
-        # rendered chat prompt, holds only the BOS it spells.
+        # A raw completion's prompt takes special tokens, a rendered chat prompt none.
         tokenizer = self.tokenizer
         for text, special, tokens in (
             ("ab", True, [BOS, 256]),
@@ -390,11 +360,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
         self.assertEqual(tokenizer.encode("ab"), [BOS, 256])
 
     def test_inserting_the_bos_changes_the_post_processor_alone(self):
-        # A header that states no tokenizer.ggml.add_bos_token, or false,
-        # derives one tokenizer, of the post-processor every other family's
-        # has. This header's differs from it in the post-processor alone,
-        # which sets the BOS before a text. tokenizer_config.json states
-        # nothing of it: transformers reads no add_bos_token there beside a
+        # transformers reads no add_bos_token in tokenizer_config.json beside a
         # tokenizer.json.
         key = "tokenizer.ggml.add_bos_token"
         without = gguf.tokenizer_files(self.metadata(changed(key, None)))
@@ -435,10 +401,8 @@ class MuseGlimmerGgufTests(unittest.TestCase):
         self.assertTrue(inserting == plain)
 
     def test_the_bos_is_inserted_whatever_its_text(self):
-        # A post-processor's template reads a token's text up to a space or
-        # a colon, and one that begins with `$` as a text to encode. The
-        # derived one names the BOS `bos`, so a BOS of such a text begins a
-        # text as any other does.
+        # A post-processor's template reads a token's text up to a space or a colon, and
+        # `$` as a text to encode.
         values = header_values()
         values["tokenizer.ggml.tokens"][BOS] = "$A: bos"
         files = gguf.tokenizer_files(self.metadata(values))
@@ -477,21 +441,16 @@ class MuseGlimmerGgufTests(unittest.TestCase):
                     gguf.tokenizer_files(self.metadata(changed(key, value)))
 
     def test_muse_glimmer_s_template_writes_the_bos_its_header_inserts(self):
-        # The server encodes a rendered chat prompt without the tokenizer's
-        # special tokens, so a chat begins with the BOS only where its
-        # template writes it. Muse Glimmer's names bos_token and writes it
-        # first: its header, which inserts the BOS, derives its tokenizer.
+        # A rendered chat prompt takes no special tokens, so the template must write the
+        # BOS.
         self.assertIn("bos_token", TEMPLATE)
         self.assertEqual(self.files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
         prompt = self.render([{"role": "user", "content": "ab"}])
         self.assertTrue(prompt.startswith("<|begin_of_text|><|start|>"))
 
     def test_a_template_that_does_not_name_bos_token_is_refused(self):
-        # A header that inserts its BOS with a template that writes none
-        # would serve chats without one: a template that does not name
-        # bos_token is refused, one that holds the BOS's text too, which a
-        # template may hold without writing it. A header that inserts no BOS
-        # takes any template.
+        # One that only holds the BOS's text too. A header that inserts no BOS takes any
+        # template.
         key = "tokenizer.chat_template"
         turns = "{% for m in messages %}{{ m.content }}<|eot|>{% endfor %}"
         for template in (turns, "<|begin_of_text|>" + turns):
@@ -525,9 +484,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
                 {"role": "user", "content": "ab"},
             ]
         )
-        # After the BOS the template writes, its system message, which
-        # states the day before the request's instructions; then the user's
-        # turn and the opening of the one to generate.
+        # The system message states the day before the request's instructions.
         self.assertTrue(text.startswith("<|begin_of_text|><|start|>system<|message|>"))
         self.assertIn("\n\nCurrent date: 2027-01-02.\n\nBe brief.\n\n", text)
         self.assertTrue(
@@ -592,9 +549,7 @@ class MuseGlimmerGgufTests(unittest.TestCase):
             '"[func_name] (e.g., get_weather)", "user".<|eot|>',
             text,
         )
-        # The turn's reasoning, a message to itself, its call, a message to
-        # the tool, the tool's result, and the opening of the turn to
-        # generate.
+        # The reasoning is a message to itself, and the call one to the tool.
         self.assertTrue(
             text.endswith(
                 "<|start|>user<|message|>ab<|eot|>"

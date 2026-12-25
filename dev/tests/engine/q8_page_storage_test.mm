@@ -33,13 +33,10 @@ constexpr kv::Layout kvLayout{16, 4, 256};
 constexpr kv::Layout compactLayout{10, 2, 256};
 constexpr kv::Layout bf16Layout{16, 4, 256, kv::Format::BFloat16};
 constexpr kv::Layout compactBf16Layout{10, 2, 256, kv::Format::BFloat16};
-// Qwen3.8-Flash-Next's: token-major values and a QSA index of 128-wide pooled
-// keys.
+// Token-major values and a QSA index of 128-wide pooled keys.
 constexpr kv::Layout indexedLayout{12, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 constexpr kv::Layout indexedBf16Layout{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
-// A sliding window over 35 of 49 layers of 4 KV heads of 128, Flint's: every
-// layer but 0, 1, 48 and every fourth from 5 reads the 512 keys before its
-// row's alone.
+// Every layer but 0, 1, 48 and every fourth from 5.
 constexpr uint64_t kWindowedLayers = [] {
     uint64_t layers = (uint64_t{1} << 48) - 4;
     for (uint32_t layer = 5; layer < 48; layer += 4)
@@ -49,15 +46,7 @@ constexpr uint64_t kWindowedLayers = [] {
 constexpr kv::Layout windowedLayout{49, 4, 128, kv::Format::Int8, 0, false, 512, kWindowedLayers};
 constexpr kv::Layout windowedBf16Layout{49, 4, 128, kv::Format::BFloat16, 0, false, 512, kWindowedLayers};
 
-// The host reaches a Full page through spans of its tensors, region by
-// region (kv::Layout::region) as keys, key scales, values and value scales,
-// BF16 without scales, then each layer's QSA pooled keys, and an Index page
-// through its pooled keys alone. Kernels find a
-// page's keys at the page's slab in the layer's region and its pooled keys
-// at its slab of the layer's index region in the extent's index plane, after
-// the regions the extent holds, so that is where those spans start, and the
-// spans of an extent's pages cover the extent once, without gaps or
-// overlaps.
+// An Index page's spans are the pooled keys alone.
 void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) {
     const kv::Layout layout = storage.layout();
     const kv::PageForm form = storage.form(firstPage);
@@ -101,8 +90,6 @@ void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) 
     require(next == extent + storage.extentBytes(form), "the spans of an extent's pages do not cover it");
 }
 
-// Writing a table from an index on leaves the entries before it as they
-// are, and refuses an index past the pages.
 void entriesFromFirst(const kv::PageStorage &storage, const metal::MetalBuffer &table) {
     constexpr std::array<uint32_t, 3> pages{5, 200, 255};
     auto *entries = static_cast<SplashKvPage *>(table.contents());
@@ -120,8 +107,7 @@ void entriesFromFirst(const kv::PageStorage &storage, const metal::MetalBuffer &
             "a table was written from an index past its pages");
 }
 
-// An extent released and allocated again gets entries of its new buffer: a
-// kernel writing through the table reaches the memory the host reads.
+// A kernel that writes through the rewritten table must reach the memory the host reads.
 void entriesFollowAReallocatedExtent(metal::MetalBackend &backend, kv::PageStorage &storage,
                                      const metal::MetalBuffer &table) {
     storage.releaseExtent(1);
@@ -140,13 +126,7 @@ void entriesFollowAReallocatedExtent(metal::MetalBackend &backend, kv::PageStora
     }
 }
 
-// A command makes resident only the extents its tables reach, on the
-// encoders that bind them, and nothing for the command queue: an extent only
-// the cache holds costs commands nothing. A table reaches the extents its
-// entries reach, the entries a partial rewrite keeps among them, and a kernel
-// reads through it what another wrote; after a compaction moves a page into
-// an extent only the cache held, the rewritten table reaches that extent
-// alone.
+// Entries that a partial rewrite kept count too.
 void commandsDeclareTheExtentsTheirTablesReach(const std::string &metallib) {
     const test::QueueSets queue;
     test::EncoderUses uses;
@@ -159,8 +139,7 @@ void commandsDeclareTheExtentsTheirTablesReach(const std::string &metallib) {
     KvPool pool(storage, 256);
     const metal::MetalBuffer table = test::sharedBuffer(backend, 2 * sizeof(SplashKvPage));
     const metal::MetalBuffer mismatches = test::sharedBuffer(backend, sizeof(uint32_t));
-    // A page an extent starts with has the extent's address as its entry,
-    // which the test kernels read as one.
+    // A page that starts an extent has its address as its entry, which the test kernels read as one.
     const uint32_t words = 1024, seed = 0xcac4e;
     const metal::ComputeDispatch write{"addressed_write_u32", {{0, table}},
                                        {{1, &words, sizeof(words)}, {2, &seed, sizeof(seed)}},
@@ -213,12 +192,7 @@ void requireSameSpans(std::span<const std::span<std::byte>> left, std::span<cons
             message);
 }
 
-// A layout that can spill also has extents of Index pages, which hold only
-// the index plane. A page table reaches no K/V through an Index page
-// (SPLASH_KV_PAGE_ABSENT); an index table reaches the index plane of a page
-// of either form, as a kernel writing through it shows, and pages of the
-// two forms copy their index to each other. HostKvExtents places both forms
-// where the storage does.
+// An index table reaches either form's index, and the two forms copy it to each other.
 void indexPagesHoldOnlyTheirIndex(metal::MetalBackend &backend, MemoryGovernor &governor) {
     for (const auto layout : {indexedLayout, indexedBf16Layout}) {
         const uint32_t extent = layout.minimumExtentPages();
@@ -241,8 +215,7 @@ void indexPagesHoldOnlyTheirIndex(metal::MetalBackend &backend, MemoryGovernor &
         const SplashKvPage kvEntry = entries[0];
         require(kvEntry && entries[1] == SPLASH_KV_PAGE_ABSENT, "an Index page's K/V entry is not absent");
         {
-            // The page table reaches the Full extent only: its kernel reads
-            // nothing of the Index extent.
+            // The kernel reads nothing of the Index extent.
             const test::EncoderUses uses;
             const metal::MetalBuffer mismatches = test::sharedBuffer(backend, sizeof(uint32_t));
             const uint32_t words = 256, seed = 0;
@@ -272,7 +245,7 @@ void indexPagesHoldOnlyTheirIndex(metal::MetalBackend &backend, MemoryGovernor &
                         "a kernel did not reach a page's pooled keys through its index entry");
         }
 
-        // The index goes between the forms both ways; a Full page keeps its K/V.
+        // A Full page keeps its K/V.
         const auto fill = [&](std::span<const std::span<std::byte>> spans, std::byte value) {
             for (const auto span : spans) std::fill(span.begin(), span.end(), value);
         };
@@ -294,7 +267,6 @@ void indexPagesHoldOnlyTheirIndex(metal::MetalBackend &backend, MemoryGovernor &
         require(holds(storage.spans(extent + 2), std::byte{0}) && holds(storage.spans(extent + 3), std::byte{0x44}),
                 "a cleared Index page kept its index, or its neighbour changed");
 
-        // HostKvExtents over the same memory: its spans and entries are the storage's.
         const auto tables = test::sharedBuffer(backend, 4 * sizeof(SplashKvPage));
         std::array<SplashKvPage, 4> hostEntries{};
         const std::array<uint32_t, 4> pages{1, extent - 1, extent + 1, 2 * extent - 1};
@@ -331,14 +303,7 @@ void indexPagesHoldOnlyTheirIndex(metal::MetalBackend &backend, MemoryGovernor &
             "a layout without an index wrote index entries");
 }
 
-// A windowed layout's page holds a slot for each layer no window bounds
-// (kv::Layout::pageSlots), 14 of Flint's 49: a layer sits where
-// splash_kv_offset places its slot (kv::Layout::slot), on the page of its
-// block that holds it, base page or window unit page (kv::Layout::blockPage);
-// an extent holds 14 slots' regions, a page's spans are its slots', and a
-// block's (PageStorage::blockSpans) are its layers' in their regions' order
-// from the pages that hold them, a window unit's padding left out.
-// HostKvExtents places the layers where the storage does.
+// A windowed layer sits on its block's window unit page, whose padding no span names.
 void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGovernor &governor) {
     for (const auto layout : {windowedLayout, windowedBf16Layout}) {
         const uint32_t extent = layout.minimumExtentPages();
@@ -380,12 +345,7 @@ void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGove
     }
 }
 
-// Qwen4-35B-A3B's NVFP4 pages (kv::Format::Nvfp4): per layer page 8,192 B of
-// codes of each of keys and values and 1,024 B of their scales, 18,432 B
-// beside the index's 2,048, in extents aligned to 64 pages; a layer sits where
-// splash_kv_offset places it with those bytes, and a (KV head, token)'s row of
-// each plane where the kernels' addressing (SplashKvAddressing) and the host's
-// (HostKvExtents::row) put it: 128 B of codes and 16 B of scales a row.
+// The host and the kernels' addressing place each (KV head, token)'s codes and scales alike.
 void nvfp4PagesHoldTheirPlanes(metal::MetalBackend &backend, MemoryGovernor &governor) {
     constexpr kv::Layout layout{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
     static_assert(layout.valid() && layout.dataBytesPerTokenHead() == 128 && layout.scaleBytesPerTokenHead() == 16 &&
@@ -400,8 +360,6 @@ void nvfp4PagesHoldTheirPlanes(metal::MetalBackend &backend, MemoryGovernor &gov
     for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
         require(storage.layers()[layer].offset == splash_kv_layer(extent, 8192, 1024, layer).offset,
                 "an NVFP4 layer is not where its bytes place it");
-    // The host's extents of the same geometry place each row where the
-    // storage's planes put it, from their extents' starts.
     const test::HostKvExtents host(backend, layout, extent, 1);
     const std::byte *storageBase = storage.layerSpans(0, 0)[0].data();
     for (const uint32_t page : {0u, 5u, extent - 1})
@@ -426,9 +384,7 @@ void run(const std::string &metallib) {
         128ULL * 1024 * 1024, 128ULL * 1024 * 1024, [&elasticHostAvailable] {
           return std::optional<HostMemory>(HostMemory{*elasticHostAvailable, *elasticHostAvailable});
         }, 0);
-    // What a case's storage allocates through a governor belongs to a claim:
-    // here a lane's KV growth, which the host gates, and below a start's, in
-    // its Floor claim.
+    // Here a lane's KV growth, which the host gates.
     const test::ClaimScope growth(hostGated, ClaimClass::InService);
     kv::PageStorage hostGatedStorage(
         backend, hostGated.allocationAdmission(), kvLayout, 256, 128);
@@ -446,9 +402,7 @@ void run(const std::string &metallib) {
                 hostGatedStorage.actualAllocatedBytes() ==
                     uint64_t{256} * hostGatedStorage.bytesPerPage(),
             "KV growth did not recover after host memory became available");
-    // An extent allocated under an admission of its own asks that one alone:
-    // the storage's, which host pressure refuses, does not refuse it, and a
-    // refusing one refuses it with nothing allocated.
+    // An extent allocated under its own admission asks that one alone, not the storage's.
     hostGatedStorage.releaseExtent(1);
     elasticHostAvailable = 128ULL * 1024 * 1024;
     uint64_t admitted = 0;
@@ -527,8 +481,7 @@ void run(const std::string &metallib) {
                                                      (entries[3] & ~uint64_t{SPLASH_KV_PAGE_INDEX_MASK}),
             "a page table does not hold the entries of its pages");
 
-    // A command reaches extents through its tables without retaining them:
-    // none is released while one is in flight.
+    // Commands do not retain extents: none is released while one is in flight.
     {
         const metal::ComputeDispatch kick{"residency_kick", {{0, word}}, {}, {1, 1, 1}, {1, 1, 1}};
         auto ticket = backend.submitCommandAsync({&kick, 1});
@@ -551,10 +504,7 @@ void run(const std::string &metallib) {
     entriesFromFirst(storage, table);
     entriesFollowAReallocatedExtent(backend, storage, table);
 
-    // The pool moves a page by copying it: every tensor of every layer goes
-    // to the other page, in another extent too, and the pages beside both
-    // stay as they were. A command may still write the source, so nothing is
-    // copied while one is in flight, nor when a page has no memory.
+    // Nothing is copied while a command is in flight or for a page without memory.
     const auto fill = [&](uint32_t page, uint8_t first) {
         uint8_t value = first;
         for (const auto span : storage.spans(page))
@@ -591,8 +541,7 @@ void run(const std::string &metallib) {
     require(holds(200, 10) && holds(255, 60) && holds(5, 10) && holds(6, 60) && holds(201, 160),
             "a copied page does not hold its source's tensors, or its neighbour changed");
 
-    // Clearing zeroes every tensor of every layer of a page and leaves its
-    // neighbours; a page without memory clears nothing.
+    // A page without memory clears nothing.
     const auto zeroed = [&](uint32_t page) {
         for (const auto span : storage.spans(page))
             if (!std::all_of(span.begin(), span.end(),
@@ -629,7 +578,6 @@ void run(const std::string &metallib) {
                     bf16.actualAllocatedBytes() == extent * layout.bytesPerModelPage(),
                 "BF16 allocated more than its first admitted extent");
         requireSpansTileExtent(bf16, 0);
-        // A BF16 page clears its keys and values, and leaves its neighbour.
         for (const uint32_t page : {0u, 1u})
             for (const auto span : bf16.spans(page))
                 std::fill(span.begin(), span.end(), std::byte{0x5a});
@@ -650,9 +598,7 @@ void run(const std::string &metallib) {
         require(!bf16.isAllocated(extent) && bf16.allocateExtent(1),
                 "BF16 extent could not be allocated again after release");
     }
-    // A QSA index: 2 KiB of pooled keys per layer page in the index plane
-    // after every layer's K/V, which a copy moves and a clear zeroes with
-    // the rest of the page.
+    // A copy moves the QSA index and a clear zeroes it with the page.
     for (const auto layout : {indexedLayout, indexedBf16Layout}) {
         const uint32_t extent = layout.minimumExtentPages();
         require(layout.indexBytesPerLayerPage() == 2048 &&

@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <span>
 #include <sstream>
 #include <thread>
@@ -13,11 +12,7 @@
 namespace splash::engine {
 namespace {
 
-// macOS counts the memory Metal frees as available only a moment later, 0.5
-// to 1 s after Metal's own count drops on a 24 GB Mac mini. A start's last
-// check of the host's reserve waits up to this long, checking again at this
-// interval, for what the start gave back: the lanes its warmups left idle
-// and the state of a warmup the host refused.
+// macOS counts what Metal frees as available a moment later; a start's last check of the reserve waits for it.
 constexpr auto kMemoryReleaseWait = std::chrono::seconds(2);
 constexpr auto kMemoryReleasePoll = std::chrono::milliseconds(100);
 
@@ -27,24 +22,22 @@ RuntimeBootstrapReport reportForPlan(const EngineMemoryPlan &plan) {
   return report;
 }
 
-RuntimeBootstrapReport
-reportForResourceFailure(const RuntimeResourcesError &error) {
-  RuntimeBootstrapReport report;
-  report.resourceStage = error.stage();
-  report.resourceFailure = error.failure();
-  report.message = error.commandOutOfMemory() ? startMemoryRefusal(error.what()) : error.what();
-  report.budgetDescription = error.budgetDescription();
-  report.shortfall = error.shortfall();
-  report.commandFailed = error.commandFailed();
-  report.commandOutOfMemory = error.commandOutOfMemory();
-  return report;
+// `why`, and the advice where another process holds the memory.
+std::string startFailureMessage(protocol::StartFailureKind kind, std::string why) {
+  return kind == protocol::StartFailureKind::CommandMemory ? startMemoryRefusal(why) : why;
 }
 
 [[noreturn]] void fail(RuntimeBootstrapReport report,
                        RuntimeBootstrapStage stage, std::string message) {
   report.stage = stage;
-  report.message = report.commandOutOfMemory ? startMemoryRefusal(message) : std::move(message);
+  report.message = startFailureMessage(report.kind, std::move(message));
   throw RuntimeBootstrapError(std::move(report));
+}
+
+[[noreturn]] void fail(RuntimeBootstrapReport report, RuntimeBootstrapStage stage, const std::string &what,
+                       const std::exception &error) {
+  report.kind = startFailureKind(error);
+  fail(std::move(report), stage, what + error.what());
 }
 
 } // namespace
@@ -93,13 +86,17 @@ RuntimeBootstrapError::RuntimeBootstrapError(RuntimeBootstrapReport report)
     : std::runtime_error(report.describe()), report_(std::move(report)) {}
 
 RuntimeBootstrapError::RuntimeBootstrapError(const RuntimeResourcesError &error)
-    : RuntimeBootstrapError(reportForResourceFailure(error)) {}
+    : RuntimeBootstrapError(RuntimeBootstrapReport{.resourceStage = error.stage(),
+                                                   .kind = error.kind(),
+                                                   .message = startFailureMessage(error.kind(), error.what()),
+                                                   .budgetDescription = error.budgetDescription(),
+                                                   .shortfall = error.shortfall()}) {}
 
 std::optional<StartupRetryWindow::Clock::time_point>
 StartupRetryWindow::retryUntil(const RuntimeBootstrapReport &failure,
                                Clock::time_point now) {
-  if (failure.resourceFailure != RuntimeResourceFailure::HostCapacity &&
-      failure.resourceFailure != RuntimeResourceFailure::DriverAllocation)
+  if (failure.kind != protocol::StartFailureKind::HostMemory &&
+      failure.kind != protocol::StartFailureKind::DriverAllocation)
     return std::nullopt;
   const std::pair reached{failure.stage, failure.resourceStage};
   if (!deadline_ || reached > reached_) {
@@ -117,7 +114,7 @@ protocol::ProtocolLimits protocolLimitsFor(
   limits.maxPromptTokens = maxContext;
   limits.maxLogicalOutputTokens = maxContext;
   limits.maxTokenBatch = model::ExecutionLimits::maximumStepTokens;
-  // A mask row at a lane's anchor and after each of its verify rows' tokens.
+  // One mask row at a lane's anchor and one after each of its verify rows.
   limits.maxSimulationTokens = model::ExecutionLimits::targetVerifyRows;
   limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) *
                         (model::ExecutionLimits::targetVerifyRows + 1);
@@ -140,42 +137,7 @@ protocol::ReadyEvent readyEventFor(const model::ModelDescriptor &model,
 }
 
 protocol::StartFailedEvent startFailedEvent(const RuntimeBootstrapReport &report) {
-  using Kind = protocol::StartFailureKind;
-  Kind kind = Kind::Internal;
-  // A command that failed classes the start whatever its stage:
-  // CommandMemory for want of GPU memory, else Internal. Neither the model's
-  // files, a setting nor the budget refused it.
-  if (report.commandFailed)
-    kind = report.commandOutOfMemory ? Kind::CommandMemory : Kind::Internal;
-  else if (report.shortfall)
-    // A context refusal names the context its plan holds, at least one token.
-    kind = report.shortfall->planContextTokens ? Kind::ContextBudget : Kind::MemoryBudget;
-  else if (report.resourceFailure == RuntimeResourceFailure::HostCapacity)
-    kind = Kind::HostMemory;
-  else if (report.resourceFailure == RuntimeResourceFailure::DriverAllocation)
-    kind = Kind::DriverAllocation;
-  else if (report.resourceFailure == RuntimeResourceFailure::EngineCapacity)
-    // The budget refused an allocation; no plan numbers.
-    kind = Kind::MemoryBudget;
-  else if (report.resourceStage)
-    switch (*report.resourceStage) {
-    case RuntimeResourceStage::Configuration:
-      kind = Kind::Configuration;
-      break;
-    case RuntimeResourceStage::CapabilityValidation:
-      kind = Kind::Device;
-      break;
-    case RuntimeResourceStage::ModelLoading:
-      kind = Kind::Model;
-      break;
-    case RuntimeResourceStage::MemoryPlanning:
-      kind = Kind::MemoryBudget;
-      break;
-    case RuntimeResourceStage::BackendCreation:
-    case RuntimeResourceStage::StorageAllocation:
-      break;
-    }
-  return {kind, report.shortfall.value_or(protocol::StartShortfall{}), report.message};
+  return {report.kind, report.shortfall.value_or(protocol::StartShortfall{}), report.message};
 }
 
 ServingRuntime::ServingRuntime(std::unique_ptr<RuntimeResources> resources,
@@ -190,21 +152,17 @@ ServingRuntime::ServingRuntime(std::unique_ptr<RuntimeResources> resources,
                      *nativeLoop_),
       ready_(std::move(ready)), report_(std::move(report)), loopMaxTick_(std::move(loopMaxTick)) {
   sampleThermalState();
-  // The runtime owns the loop and is never moved, so the loop never calls
-  // a runtime that is gone.
+  // Safe: the runtime owns the loop and is never moved.
   nativeLoop_->serveStatus([this] { return statusJson(); });
 }
 
 ServingRuntime::~ServingRuntime() {
-  // Refuse new commands before the loop, the model and the resources they
-  // reach are destroyed.
+  // Before the loop, the model and the resources that commands reach are destroyed.
   resources_->backend().stop();
 }
 
 void ServingRuntime::announceReady() {
-  // The per-operation guard RuntimeResources installed is only for startup:
-  // once Ready, the engine meets memory pressure between its ticks, and the
-  // backend counts each pipeline the warmups did not create.
+  // The per-operation guard is only for startup: from here on the engine meets memory pressure between its ticks.
   resources_->backend().setOperationGuard({});
   resources_->backend().beginServing();
   nativeLoop_->announceReady(ready_);
@@ -212,8 +170,7 @@ void ServingRuntime::announceReady() {
 }
 
 std::string ServingRuntime::statusJson() {
-  // Status can arrive during GPU work; allocation/command boundaries and
-  // the safe-point pressure monitor already refresh the cached sample.
+  // Status can arrive during GPU work, so it reads cached samples and does not refresh them.
   metal::MetalBackend &backend = resources_->backend();
   const bool healthy = backend.healthy();
   StatusSample sample{.engine = nativeLoop_->statusSnapshot(),
@@ -254,9 +211,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     model::RuntimeModel &modelRuntime, KvPool &kvPool, WarmupProgress progress,
     ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp) {
   RuntimeBootstrapReport report = reportForPlan(memoryPlan);
-  // Its steps: the prefill of the most rows, one of each row class, each
-  // decode width, the state restore and, where given, the split's set-up,
-  // each counted done as it ends.
+  // Each step counts as done when it ends, whatever its outcome.
   protocol::WarmingEvent warming{.steps = static_cast<uint32_t>(prefillRowClasses.size()) +
                                           memoryPlan.breakdown().maximumBatchWidth + 2 + (setUp ? 1 : 0)};
   progress(warming);
@@ -270,20 +225,12 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     const std::string name(runtimeBootstrapStageName(stage));
     try {
       result = operation();
-    } catch (const metal::MetalAllocationError &error) {
-      if (optional) {
-        status = WarmupStepStatus::MemoryLimited;
-        ended();
-        return model::WarmupStepResult{};
-      }
-      report.resourceFailure = resourceAllocationFailure(error.failure());
-      fail(report, stage, name + " threw: " + error.what());
-    } catch (const metal::MetalBackendError &error) {
-      report.commandFailed = true;
-      report.commandOutOfMemory = error.outOfMemory();
-      fail(report, stage, name + " threw: " + error.what());
     } catch (const std::exception &error) {
-      fail(report, stage, name + " threw: " + error.what());
+      if (!optional || !dynamic_cast<const metal::MetalAllocationError *>(&error))
+        fail(report, stage, name + " threw: ", error);
+      status = WarmupStepStatus::MemoryLimited;
+      ended();
+      return model::WarmupStepResult{};
     } catch (...) {
       fail(report, stage, name + " threw an unknown exception");
     }
@@ -305,51 +252,46 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         run(RuntimeBootstrapStage::MaximumPrefill, report.warmup.maximumPrefill,
             [&] {
               const double before = modelRuntime.telemetry().totalPrefillGpuSeconds;
-              model::WarmupStepResult result = modelRuntime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
+              // The split's set-up needs the time of every layer.
+              model::WarmupStepResult result =
+                  modelRuntime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
+                                             setUp ? model::PrefillWarmup::Run : model::PrefillWarmup::RunFirstLayers);
               mostRowsMilliseconds = 1000.0 * (modelRuntime.telemetry().totalPrefillGpuSeconds - before);
               return result;
             });
     report.warmup.maximumPrefillDetail = maximumPrefill.detail;
-    // A pipeline is created the first time a dispatch names it, so a class of
-    // prefill chunk no warmup ran would create its kernels while its request
-    // waited: 19 s cold for the 27B's first 17-row chunk on a 16-core Apple9
-    // plan. A class needs no memory the prefill of the most rows did not, and
-    // is required as that one is.
+    // A request would wait for these kernels. A class needs no more memory than the largest prefill, so it is required.
     for (const uint32_t rows : prefillRowClasses)
       run(RuntimeBootstrapStage::PrefillRowClasses, report.warmup.prefillRowClasses,
-          [&] { return modelRuntime.warmupPrefill(rows); });
+          [&] { return modelRuntime.warmupPrefill(rows, model::PrefillWarmup::PipelinesOnly); });
     const auto &budget = memoryPlan.breakdown();
-    // Startup exercises only the widths and the restore the plan holds beside
-    // what the start holds from its outset (EngineMemoryPlan::warmup); memory
-    // keeps the others from their warmup. This is not a serving concurrency
-    // limit: the engine still admits lanes dynamically.
+    // Warms only the widths that fit now; this is no limit on concurrency when serving.
     const EngineMemoryPlan::Warmup fits = memoryPlan.warmup(kvPool.runwayPages());
-    const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(budget.maximumBatchWidth);
+    std::vector<uint32_t> unrun;
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
       if (width > fits.decodeWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
                             WarmupStepStatus::MemoryLimited))
         status = WarmupStepStatus::MemoryLimited;
-      if (status == WarmupStepStatus::Pending && std::ranges::binary_search(measured, width))
+      if (status == WarmupStepStatus::Pending && modelRuntime.runsDecodeWarmup(width))
         run(RuntimeBootstrapStage::DecodeWarmup, status,
             [&] { return modelRuntime.warmupDecodeBatch(width); }, width > 1);
       else
         ended();
-      // A width memory keeps from its warmup, or one not measured, would
-      // create its kernels in its first cycle while its requests waited:
-      // they are created here, with no step run and no lane of its own
-      // (RuntimeModel::prepareDecodeBatch), one not measured then Prepared.
-      // Where that fails the width creates them as it serves.
-      if (status == WarmupStepStatus::Complete)
-        continue;
-      try {
-        static_cast<void>(modelRuntime.prepareDecodeBatch(width));
-        if (status == WarmupStepStatus::Pending)
-          status = WarmupStepStatus::Prepared;
-      } catch (const std::exception &error) {
-        logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
-      }
+      if (status != WarmupStepStatus::Complete)
+        unrun.push_back(width);
+    }
+    // Those not created here are created while serving.
+    try {
+      if (!unrun.empty())
+        modelRuntime.prepareDecodeBatches(unrun, [&](uint32_t width) {
+          WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
+          if (status == WarmupStepStatus::Pending)
+            status = WarmupStepStatus::Prepared;
+        });
+    } catch (const std::exception &error) {
+      logWarning("The decode pipelines of some batch widths were not created at the start: ", error.what());
     }
     if (fits.restore) {
       run(RuntimeBootstrapStage::CompositeStateRestore, report.warmup.compositeStateRestore,
@@ -364,13 +306,8 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     ActualMemoryReport actual;
     try {
       actual = memoryReporter();
-    } catch (const metal::MetalAllocationError &error) {
-      report.resourceFailure = resourceAllocationFailure(error.failure());
-      fail(report, RuntimeBootstrapStage::MemoryAudit,
-           std::string("actual memory reporting failed: ") + error.what());
     } catch (const std::exception &error) {
-      fail(report, RuntimeBootstrapStage::MemoryAudit,
-           std::string("actual memory reporting failed: ") + error.what());
+      fail(report, RuntimeBootstrapStage::MemoryAudit, "actual memory reporting failed: ", error);
     } catch (...) {
       fail(report, RuntimeBootstrapStage::MemoryAudit,
            "actual memory reporting failed with an unknown exception");
@@ -382,20 +319,16 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     }
   };
   audit();
-  // The split a start left to set up joins last, at the least memory the
-  // engine holds (1.7.0's joined before the KV pool and warmup): the audit
-  // above gave back what the engine does not keep idle, and runs again after
-  // it so that it sees the split.
+  // The split joins last, when the engine holds the least memory. The second audit then sees it.
   if (setUp) {
     WarmupStepStatus status = WarmupStepStatus::Pending;
     run(RuntimeBootstrapStage::AneFfnSetUp, status, [&] {
       const auto started = AwakeClock::now();
       if (const uint32_t rows = setUp(mostRowsMilliseconds)) {
-        const KvPool::RunwayHold runway(kvPool, (rows + kv::kPageTokens - 1) / kv::kPageTokens *
-                                                    memoryPlan.model().targetKvLayout.blockPages());
+        const KvPool::RunwayHold runway(kvPool, kv::pagesOf(rows) * memoryPlan.model().targetKvLayout.blockPages());
         return modelRuntime.warmupPrefill(rows);
       }
-      // A set-up that left the GPU alone took at least the clock's tick (1 ns), even where the clock read none.
+      // More than zero even where the clock did not advance, as run() requires a measured time.
       return model::WarmupStepResult{"the GPU alone", std::max(millisecondsSince(started) / 1000.0, 1e-9), {}};
     }, true);
     audit();
@@ -427,28 +360,21 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
   const uint32_t relaunchContext = config.resources.relaunchContext;
   if (relaunchContext) {
-    // A relaunch, planned as the server's first engine was, for
-    // --max-context or the automatic context, serves the context that
-    // engine served, which its split left. A plan that holds less, as when
-    // this Mac's memory budget shrank, has the relaunch serve that, and the
-    // server adopts it from Ready (server/runtime.py).
+    // A relaunch keeps the context the server's first engine served, or serves less where the plan now holds less.
     if (relaunchContext > planContext)
       logLine("The memory plan holds ", planContext, " tokens of context, less than the ",
               relaunchContext, " the server's first engine served.");
     config.nativeLoop.engine.maxContext = std::min(relaunchContext, planContext);
   } else if (!config.nativeLoop.engine.maxContext) {
-    // The automatic context, which the plan holds and every start of the
-    // model on this Mac that takes its calibration serves alike
-    // (AneFfnOutcome::context).
     config.nativeLoop.engine.maxContext = resources->aneFfnOutcome().context;
   } else if (config.nativeLoop.engine.maxContext > planContext) {
-    // --max-memory sets the budget only below this Mac's own; the SSD cache's
-    // room bounds a context whose KV spills (ContextBounds::bound).
+    // --max-memory only ever lowers this Mac's own budget; the room of the SSD cache bounds a context whose KV spills.
     const auto &budget = resources->memoryPlan().breakdown();
     const protocol::ShortfallBound bound =
         budget.contextBounds.bound() == "disk"
             ? protocol::ShortfallBound::Disk
             : memoryBound(budget.configuredMemoryLimitBytes, budget.hardBudgetBytes);
+    base.kind = protocol::StartFailureKind::ContextBudget;
     base.shortfall = protocol::StartShortfall{.bound = bound, .planContextTokens = planContext};
     fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
          "--max-context " + std::to_string(config.nativeLoop.engine.maxContext) +
@@ -460,18 +386,14 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
-  // Images are admitted up to the server's pixel cap; a model without vision
-  // admits none.
   config.nativeLoop.engine.maxImagePatches =
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
   config.nativeLoop.engine.imagePatchPixels = config.resources.model.capabilities.imagePatchPixels;
   if (config.nativeLoop.engine.maxImagePatches) {
-    // A tower that takes video stages a whole one (pixelStagingFor).
     config.nativeLoop.engine.pixelStagingBytes =
         pixelStagingFor(config.resources.model.capabilities.videoPool, config.resources.maximumVideoBytes);
-    // An image start whose vision memory and prompt cannot fit together
-    // spills, or else is refused before it takes any (Engine::imagesFit).
+    // An image request whose vision memory and prompt do not fit together spills or is refused before it takes any.
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
       return plan.residentTokensBeside(bytes, true);
     };
@@ -479,10 +401,9 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {
-    // The plan's fixed bytes already proved the arenas' sum fits.
+    // The plan already proved that the arenas fit.
     const auto &budget = resources->memoryPlan().breakdown();
-    // Admission reports a refusal by its failure alone. One raised while the
-    // runtime allocates keeps its own message, which says what to do.
+    // Admission reports only the kind of failure, so the message of the exception is kept, which says what to do.
     std::string refusal;
     const metal::AllocationResult arenas =
         resources->memoryGovernor().allocationAdmission()(
@@ -501,30 +422,23 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
                           : refusal,
           arenas.failure);
     }
-  } catch (const metal::MetalAllocationError &error) {
-    base.resourceFailure = resourceAllocationFailure(error.failure());
-    fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
-         std::string("modelRuntime creation failed: ") + error.what());
   } catch (const std::exception &error) {
-    fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
-         std::string("modelRuntime creation failed: ") + error.what());
+    fail(std::move(base), RuntimeBootstrapStage::ModelCreation, "modelRuntime creation failed: ", error);
   } catch (...) {
     fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
          "modelRuntime creation failed with an unknown exception");
   }
-  // The parser and engine consume the same resolved ceiling. In automatic
-  // mode it cannot be known until resource planning has measured the device.
+  // Parser and engine share this limit, which is known only once the resources are planned.
   const protocol::ProtocolLimits limits = protocolLimitsFor(
       config.resources.model.capabilities, config.nativeLoop.engine.maxContext);
-  const protocol::ReadyEvent ready =
+  protocol::ReadyEvent ready =
       readyEventFor(config.resources.model, config.nativeLoop.engine, limits,
                     resources->memoryPlan().breakdown().maximumBatchWidth);
+  ready.repliesFile = resources->repliesFile();
   std::unique_ptr<NativeRuntime> nativeLoop;
   try {
     connectToGovernor(config.nativeLoop.engine, resources->memoryGovernor());
-    // The model's pools join the ledger, which ranks them after the sources
-    // the engine registers as it is built (the cache, then the engine's own
-    // victims), and the ledger logs each decision it makes.
+    // The ledger ranks the pools after the victim sources, which the engine registers as it is built.
     MemoryLedger &ledger = resources->memoryGovernor().ledger();
     for (model::ElasticPool *pool : modelRuntime->pools())
       ledger.addPool(*pool);
@@ -535,46 +449,34 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),
         .idleReleaseMilliseconds = 1000.0 * config.resources.idleReleaseSeconds};
-    config.nativeLoop.engineFailed = [owner = resources.get()] { owner->engineFailed(); };
     nativeLoop = std::make_unique<NativeRuntime>(
         config.nativeLoop, resources->cache(),
         *modelRuntime, std::move(output), limits);
-  } catch (const metal::MetalAllocationError &error) {
-    base.resourceFailure = resourceAllocationFailure(error.failure());
-    fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
-         std::string("native loop creation failed: ") + error.what());
   } catch (const std::exception &error) {
-    fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
-         std::string("native loop creation failed: ") + error.what());
+    fail(std::move(base), RuntimeBootstrapStage::ModelCreation, "native loop creation failed: ", error);
   }
 
   RuntimeResources *resourcesPointer = resources.get();
   model::RuntimeModel *modelPointer = modelRuntime.get();
   NativeRuntime *loopPointer = nativeLoop.get();
-  // A split left to set up joins as the warmup's last step, with the GPU time
-  // of its prefill of a full chunk on the GPU alone, which gives the mixer;
-  // a prefill of the least rows it takes creates its kernels.
+  // Given the GPU time of the warmup's full-chunk prefill; returns the fewest rows the split takes.
   std::function<uint32_t(double)> aneFfn;
   if (resources->aneFfnPending())
-    aneFfn = [resourcesPointer, modelPointer, loopPointer](double gpuMilliseconds) {
+    aneFfn = [resourcesPointer, modelPointer](double gpuMilliseconds) {
       resourcesPointer->finishAneFfn(gpuMilliseconds, *modelPointer);
-      loopPointer->refreshCommandLimits();
       return resourcesPointer->aneFfnMinimumRows();
     };
   RuntimeBootstrapReport report = requireWarmup(
       resources->memoryPlan(), modelRuntime->prefillRowClasses(), *modelRuntime, resources->kvPool(),
       [loopPointer](const protocol::WarmingEvent &event) { loopPointer->announceWarming(event); },
       [resourcesPointer, modelPointer] {
-        // Audit every attempted warmup before reclaiming idle buffers.
-        // Wider batches and cache memory grow on demand after Ready.
+        // Audit every warmup before reclaiming idle buffers.
         ActualMemoryReport report = resourcesPointer->actualMemoryReport(
             modelPointer->actualRuntimeMemory());
-        // Keep what the first request starts from: one lane's state buffers
-        // and one empty KV extent. No cache data is evicted.
+        // Keep what the first request starts from: one lane's state buffers and one empty KV extent.
         static_cast<void>(modelPointer->releaseIdleBuffers(true));
         static_cast<void>(resourcesPointer->cache().releaseEmptyExtents(true));
-        // The last check of the host's reserve before Ready weighs what the
-        // engine serves with, not the lanes the optional warmups left idle.
+        // The last check of the host's reserve weighs what the engine serves with, not the warmups' idle lanes.
         const auto deadline = AwakeClock::now() + kMemoryReleaseWait;
         for (;;) {
           try {
@@ -589,9 +491,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         return report;
       },
       aneFfn);
-  // The precision the runtime runs at, once warmup has planned every class of
-  // chunk and step: how the target's 16-bit projections loaded, then its KV
-  // cache, cached states and activations.
+  // Logged after warmup, which has planned every kind of chunk and step.
   const DeviceCapabilities &device = resources->backend().capabilities();
   logLine("Runtime precision on GPU family ", device.appleGpuFamily, " with ", device.gpuCoreCount, " cores: weights ",
           config.resources.weights == model::gguf::Float16Weights::Q8_0 ? "auto, 16-bit projections as Q8_0"
@@ -601,10 +501,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
           resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "", ".");
-  // The pools start at their floors and grow before Ready into the room the
-  // host's rule for growth leaves (MemoryGovernor::growToTargets), which
-  // serving's control passes keep to, at macOS's pressure now: a warning that
-  // began during the start holds them at their floors.
+  // The pools start at their floors. A memory warning that began during the start keeps them there.
   resources->memoryGovernor().growToTargets(nativeLoop->monotonicMilliseconds(),
                                             config.resources.memoryPressure ? config.resources.memoryPressure()
                                                                             : MemoryPressure::Normal);

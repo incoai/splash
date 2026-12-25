@@ -148,6 +148,8 @@ CAPACITY_REMEDIES = {
     "server, which reopens the SSD cache that stopped taking writes",
     wire.CapacityLimit.DISK_QUOTA: "shorten the conversation, or restart the "
     "server with a larger --max-cache-disk",
+    wire.CapacityLimit.DISK_SPACE: "its disk has too little free space at the "
+    "moment: free some and retry, or shorten the conversation",
 }
 
 
@@ -156,8 +158,9 @@ class CapacityError(ContextLengthError):
     in the SSD cache's quota (the engine's capacity_exhausted and
     kv_disk_quota, `failure`), answered as each API answers a prompt over the
     context, so that coding agents compact the conversation and retry rather
-    than stop: its tokens, the prompt tokens memory or the quota holds it now
-    where the engine says so, and what helps. The console keeps the engine's
+    than stop, also where the disk is short of the quota for now: its tokens,
+    the prompt tokens memory or the SSD cache holds it now where the engine
+    says so, and what helps. The console keeps the engine's
     code and sentence (engine_code, engine_reason) beside the same advice."""
 
     def __init__(self, input_tokens, failure):
@@ -174,7 +177,7 @@ class CapacityError(ContextLengthError):
         self.engine_reason = failure.message_bytes.decode("utf-8", "replace")
         self.where = (
             "the SSD cache"
-            if limit is wire.CapacityLimit.DISK_QUOTA
+            if limit in (wire.CapacityLimit.DISK_QUOTA, wire.CapacityLimit.DISK_SPACE)
             else "this server's memory"
         )
         where = self.where

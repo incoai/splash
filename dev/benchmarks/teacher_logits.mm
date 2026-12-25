@@ -1,51 +1,19 @@
-// Teacher-forced next-token logits of the production runtime, for numerical
-// parity checks against another engine fed the same token ids.
+// Teacher-forced next-token logits of the production runtime, for parity checks against another engine's.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
-//                  [--captures yes]
-//                  [--draft yes] [--captured-rows FILE]
+//                  [--captures yes] [--draft yes] [--captured-rows FILE]
 //
-// TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
-// chat template. --expert-memory and --ple-memory hold a MoE target's
-// routed experts and a PLE table as splash serve's do
-// (tools/LoadOptions.hpp): auto, the default, as serve's memory plan holds
-// them on this Mac (tools::planStreamedParts), off whole, a SIZE through a
-// store of SIZE. For each window a cold
-// request prefills ids [0, END - ROWS) and then decodes ROWS positions
-// teacher-forced through the production verify: a thinking budget of no
-// tokens whose end is the true continuation
-// makes each verify row select the next true id and replaces the draft's
-// proposals with them, so every cycle retains all its rows (the runtime's
-// thinking cutoff); a sentinel id that is not in the window closes the end.
-// OUTPUT-END.f32 receives ROWS + 1 rows of the target's vocabulary of fp32
-// logits for positions END - ROWS - 1 .. END - 1, position p's predicting
-// id p + 1: the row of the prefill's final position, then the verify rows,
-// which RuntimeInstrumentation::lastLogits reads after each command. With
-// --captures yes, OUTPUT-END.captures.f32 receives, of a window whose prefill
-// is one command, the rows of the target layers the model's draft reads (its
-// target_layer_ids: each layer's output rows, or the rows passed into each
-// and past them the final norm's where the family's drafts read layer inputs,
-// QwenTargetDimensions::draftReadsLayerInputs) at positions
-// 0 .. END - ROWS - 1, as the draft captures them
-// (RuntimeInstrumentation::lastCapturedRows), in fp32: a row per position of
-// each layer's hidden values in the draft's layer order, which a reference's
-// residuals compare with. With --draft yes, OUTPUT-END.draft.json receives
-// the draft's lattice of the window's first decode cycle
-// (RuntimeInstrumentation::lastDraftLattice): its anchor, the first forced
-// id, at position END - ROWS, after its context of the positions before,
-// each proposal position's candidates, their unary scores and the edges to
-// them from the position before's candidates, and the first position's
-// probabilities after the anchor, which a reference draft fed the same
-// context rows (--captures yes) and ids compares with. With --captured-rows
-// FILE, each window's draft reads FILE's rows at positions 0 .. END - ROWS -
-// 1 in place of those its target captured
-// (RuntimeInstrumentation::replaceCapturedRows): fp32 rows laid out as
-// --captures yes writes them, each value a bf16, such as a reference's
-// captured rows, so that Splash's draft and the reference's read the same.
+// TOKENS holds little-endian uint32 ids, read as they are. Each window prefills ids [0, END - ROWS) and decodes ROWS
+// positions through the verify, which a thinking budget of no tokens forces to the true ids.
+// OUTPUT-END.f32: fp32 logits of positions END - ROWS - 1 to END - 1, position p's predicting id p + 1.
+// --captures yes, OUTPUT-END.captures.f32: of a prefill of one chunk, the fp32 rows of each layer the draft reads.
+// --draft yes, OUTPUT-END.draft.json: the first decode cycle's lattice (RuntimeInstrumentation::lastDraftLattice).
+// --captured-rows FILE: the draft reads FILE's rows, as --captures yes writes them, in place of its target's.
 
 #include "Bfloat16.hpp"
+#include "Sweep.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
@@ -60,7 +28,6 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -91,21 +58,13 @@ struct Window final {
   uint32_t rows = 0;
 };
 
-uint64_t parseNumber(std::string_view text, std::string_view label) {
-  uint64_t value = 0;
-  auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-  if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !value)
-    throw std::invalid_argument(std::string(label) + " must be a positive integer");
-  return value;
-}
-
 // END:ROWS, ROWS a positive multiple of the verify rows below END.
 Window parseWindow(std::string_view text) {
   const size_t colon = text.find(':');
   if (colon == std::string_view::npos)
     throw std::invalid_argument("--window takes END:ROWS");
-  const Window window{static_cast<uint32_t>(parseNumber(text.substr(0, colon), "a window's END")),
-                      static_cast<uint32_t>(parseNumber(text.substr(colon + 1), "a window's ROWS"))};
+  const Window window{benchmark::parseCount(text.substr(0, colon), 1, UINT32_MAX, "a window's END"),
+                      benchmark::parseCount(text.substr(colon + 1), 1, UINT32_MAX, "a window's ROWS")};
   if (window.rows % kRows || window.rows >= window.end)
     throw std::invalid_argument("a window's ROWS must be a multiple of " + std::to_string(kRows) +
                                 " below its END");
@@ -179,7 +138,6 @@ void writeDraftLattice(const model::Runtime &executor, const std::string &path, 
   list("candidates", lattice.candidates);
   list("unary", lattice.unary);
   list("edges", lattice.edges);
-  list("first", lattice.first);
   file << "}\n";
   require(static_cast<bool>(file), "cannot write " + path);
 }
@@ -200,7 +158,6 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
   request.maxNewTokens = window.rows + 2 * kRows;
   ThinkingBudget budget{0, {forced.begin(), forced.end()}, sentinel};
   budget.end.push_back(sentinel);
-  require(!budget.unusable(), "the forced ids cannot form a thinking end");
   request.thinkingBudget = std::move(budget);
   executor.beginColdRequest(request.modelView(), 0);
 
@@ -221,8 +178,9 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
       require(results[0].firstToken == forced[0], "the prefill did not select the first forced id");
   }
   if (captureWidth) {
-    require(start <= chunk, "--captures takes a window whose prefill is one command");
-    const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor, 0);
+    require(start <= model::ExecutionLimits::prefillTokenBudget,
+            "--captures takes a window whose prefill is one chunk");
+    const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor);
     require(captured.size() >= uint64_t{start} * captureWidth, "the prefill captured fewer rows than its prompt");
     std::vector<float> rows(uint64_t{start} * captureWidth);
     std::ranges::transform(captured.first(rows.size()), rows.begin(), widenBfloat16);
@@ -344,12 +302,11 @@ int main(int argc, char **argv) {
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
       if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
         throw std::invalid_argument(*refusal);
-      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      ops::ExecutionPlans operators(backend.capabilities(), descriptor.activations(int8Activations));
       // The routed experts and the PLE table as splash serve's plan holds
       // them, unless --expert-memory or --ple-memory says otherwise.
-      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat,
-                               model::ExecutionLimits::defaultLanes, 0, streamed, loadOptions);
-      model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, 0, streamed, loadOptions);
+      model::LoadedModel model = tools::loadModel(backend, root, descriptor, loadOptions);
       const uint32_t vocabulary =
           std::visit([](const auto &layout) { return layout.vocabularySize; }, model.descriptor.target);
       for (const uint32_t token : tokens)
@@ -374,7 +331,9 @@ int main(int argc, char **argv) {
       // Every cycle verifies, and so retains, every row of its block.
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = model::VerifyRows::All;
+      context.joinsExperts = tools::servedJoinsExperts(operators);
       model::Runtime executor(context);
+      model::RuntimeInstrumentation::captureTargetLogits(executor, true);
 
       // Block b's base page is page b, and its window unit's j-th page
       // b + (j + 1) x lanePages.

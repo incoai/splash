@@ -1,21 +1,4 @@
-// Inkling 2's vision kernels (kernels/shared/inkling_vision.metal) against
-// CPU references in double: patchify, the position and class rows with their
-// rotary tables, the q/k/v preparation and the merger's rows. Every output is
-// allocated NaN past what the kernel writes and checked to hold it. Then the
-// encoder's checks of what it reads (ops/InklingVision.cpp): every weight at
-// its extent and refused one element short, a LayerScale it lacks, and an
-// image's pixels and embedding rows. The shared dense operators its encoder
-// runs, the scaled residual, the LayerNorm into fp32 rows in place and the
-// attention of heads of 64 among them, are dense_linear_metal_test's and
-// dense_attention_metal_test's. Last the whole tower of Q8_0 projections
-// (an mmproj's, DenseWeights::quantized) against the tower of the same
-// values in bf16, which every Q8_0 value of a power-of-two scale is, within
-// the bf16 rounding of a sum in another order (relative RMS 1e-2), at 17 and
-// 101 tokens; and so the towers of the production image's writer and reader
-// (vision::writeVision, readInklingVision) of a Q8_0 mmproj, its q, k and v
-// stacked into one projection's planes, and of the same values in BF16.
-//
-//   inkling-vision-metal METALLIB
+// Inkling 2's vision kernels against CPU references in double: inkling-vision-metal METALLIB.
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -82,21 +65,18 @@ void run(MetalBackend &backend, CommandGraph &graph) {
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 }
 
-// Random bf16 values of a normal distribution scaled by `scale`.
 void randomize(const MetalBuffer &buffer, uint64_t elements, std::mt19937 &random, float scale) {
   std::normal_distribution<float> normal(0.0F, scale);
   for (uint64_t index = 0; index < elements; ++index) words(buffer)[index] = floatToBf16(normal(random));
 }
 
-// Block-major (row, column) of a patch, as the kernels order them.
+// (row, column) of a block-major patch.
 std::pair<uint32_t, uint32_t> position(uint32_t token, uint32_t gridWidth) {
   const uint32_t block = token / 4, inner = token % 4, blocks = gridWidth / 2;
   return {block / blocks * 2 + inner / 2, block % blocks * 2 + inner % 2};
 }
 
-// Patchify: each patch's 1200 values [channel, row, column] x / 127.5 - 1,
-// zero to 1280, a row per patch; a pixel past the image's content its
-// padding, -1 / 127.5 - 1, whatever the pixels hold there.
+// x / 127.5 - 1 as [channel, row, column], zero to 1280; past the image's content the padding, whatever lies there.
 void checkPatchify(MetalBackend &backend, ops::ImageGrid grid) {
   const uint32_t patches = grid.height * grid.width, rows = patches;
   const uint32_t width = grid.width * kPatch;
@@ -109,7 +89,7 @@ void checkPatchify(MetalBackend &backend, ops::ImageGrid grid) {
   const MetalBuffer patchRows = bf16Buffer(backend, uint64_t{rows + 1} * kPatchDim);
   CommandGraph graph;
   graph.add("inkling_vision_patchify", {pixels, patchRows},
-            InklingPatchifyParams{grid.height, grid.width, contentHeight, contentWidth}, {rows, 1, 1});
+            InklingPatchifyParams{grid.width, contentHeight, contentWidth}, {rows, 1, 1});
   run(backend, graph);
   const auto *pixel = static_cast<const uint8_t *>(pixels.contents());
   for (uint32_t token = 0; token < rows; ++token) {
@@ -133,10 +113,8 @@ void checkPatchify(MetalBackend &backend, ops::ImageGrid grid) {
               contentWidth);
 }
 
-// The positions resampled from the 32x32 table (half-pixel bilinear, edges
-// clamped), the class row after the patches, and the rotary tables: the
-// first 32 dimensions by the 1-based column, the last 32 by the row, the
-// class token's at (0, 0).
+// Half-pixel bilinear from the 32x32 table, the class row after the patches. A head's first 32 dimensions turn by the
+// 1-based column, its last by the row, the class token's by (0, 0).
 void checkPositions(MetalBackend &backend, ops::ImageGrid grid) {
   const uint32_t patches = grid.height * grid.width, rows = patches + 1;
   std::mt19937 random(patches * 3);
@@ -199,8 +177,7 @@ void checkPositions(MetalBackend &backend, ops::ImageGrid grid) {
   std::printf("inkling_vision_prepare_positions %ux%u: passed\n", grid.height, grid.width);
 }
 
-// Queries and keys rotated by interleaved pairs, values copied, all three
-// scattered into (heads, padded, 64) and zero from `tokens` on.
+// q and k rotate in interleaved pairs; all three scatter into (heads, padded, 64), zero from `tokens` on.
 void checkQkvPrepare(MetalBackend &backend, uint32_t tokens) {
   const uint32_t padded = roundUp(tokens, 128), heads = kLayout.heads;
   std::mt19937 random(tokens);
@@ -249,7 +226,6 @@ void checkQkvPrepare(MetalBackend &backend, uint32_t tokens) {
   std::printf("inkling_vision_qkv_prepare %u tokens: passed\n", tokens);
 }
 
-// The merger's bf16 rows of the fp32 residual rows, a row per patch.
 void checkPatchRows(MetalBackend &backend, uint32_t rows) {
   std::mt19937 random(rows * 7);
   const MetalBuffer hidden = floatBuffer(backend, uint64_t{rows + 1} * kHidden);
@@ -265,9 +241,7 @@ void checkPatchRows(MetalBackend &backend, uint32_t rows) {
   std::printf("inkling_vision_patch_rows %u rows: passed\n", rows);
 }
 
-// The encoder's reads: every weight at its extent and one element short,
-// the class token's two rows, a tower of one block too few or too many, and
-// an image's pixels (20-pixel patches) and embedding rows.
+// Every weight at its extent and one element short, a tower of one block too few or too many, the pixels and the rows.
 void checkEncoderExtents(MetalBackend &backend) {
   using ops::DenseWeights;
   using ops::LayerNormWeights;
@@ -280,7 +254,6 @@ void checkEncoderExtents(MetalBackend &backend) {
   const auto tensor = [&](uint64_t elements) { return backend.view(storage, 0, elements * kBf16Bytes); };
   const auto affine = [&](uint64_t output, uint64_t input) { return DenseWeights{tensor(output * input), tensor(output)}; };
   const LayerNormWeights norm{tensor(hidden), tensor(hidden)};
-  // The output projections with their LayerScales.
   DenseWeights projection = affine(hidden, hidden), down = affine(hidden, kLayout.intermediateSize);
   projection.scale = down.scale = tensor(hidden);
   VisionWeights model;
@@ -326,8 +299,7 @@ void checkEncoderExtents(MetalBackend &backend) {
        {std::pair{&LayerNormWeights::weight, " weight"}, std::pair{&LayerNormWeights::bias, " bias"}})
     requireWeight(model.inputNorm.*field, hidden, std::string("vision input norm") + part,
                   [&](VisionWeights &changed, const MetalBuffer &view) { changed.inputNorm.*field = view; });
-  // Each output projection's LayerScale, at its extent, and absent: a tower
-  // without one is refused when its encoder is built, not at its first image.
+  // A tower without a LayerScale is refused when its encoder is built, not at its first image.
   for (const auto &[member, name] : {std::pair{&VisionBlock::projection, "vision attention projection scale"},
                                      std::pair{&VisionBlock::downProjection, "vision down projection scale"}}) {
     requireWeight((model.blocks.back().*member).scale, hidden, name,
@@ -364,10 +336,7 @@ void checkEncoderExtents(MetalBackend &backend) {
   std::printf("InklingVision extents: passed\n");
 }
 
-// A tower of random weights whose projections are Q8_0 (codes in
-// [-127, 127], a scale of 2^-11 or 2^-12 a block, whose products are exact
-// in bf16 and fp16) or, `q8` false, the same values in bf16; LayerNorms of
-// weight 1 and bias 0, LayerScales of 0.1 to 0.3.
+// Q8_0 projections of products exact in bf16 and fp16 or, `q8` false, the same values in bf16.
 ops::VisionWeights randomTower(MetalBackend &backend, bool q8, uint32_t seed) {
   std::mt19937 random(seed);
   const auto bf16Values = [&](uint64_t count, float scale) {
@@ -392,7 +361,7 @@ ops::VisionWeights randomTower(MetalBackend &backend, bool q8, uint32_t seed) {
           for (uint32_t e = 0; e < 32; ++e)
             static_cast<int8_t *>(plane0.contents())[record * 32 + quant_slot(e)] = static_cast<int8_t>(code(random));
         }
-      weights.quantized = ops::QuantizedSegment::planes(GGUF_FMT_Q80, outputs, inputs, plane0, {}, meta);
+      weights.quantized = {ops::QuantizedSegment::planes(GGUF_FMT_Q80, outputs, inputs, plane0, {}, meta)};
     } else {
       weights.weight = test::sharedBuffer(backend, uint64_t{outputs} * inputs * 2);
       for (uint64_t i = 0; i < uint64_t{outputs} * inputs; ++i)
@@ -426,10 +395,9 @@ ops::VisionWeights randomTower(MetalBackend &backend, bool q8, uint32_t seed) {
   return model;
 }
 
-// The Q8_0 tower's embeddings of an image against the bf16 tower's: their
-// RMS difference within `bound` of the bf16 tower's RMS.
-void checkQ8Tower(MetalBackend &backend, const ops::VisionWeights &q8, const ops::VisionWeights &bf16,
-                  ops::ImageGrid grid, double bound) {
+// The RMS difference from the bf16 tower of the same values, within `bound` of that tower's RMS.
+void checkQuantizedTower(MetalBackend &backend, const std::string &format, const ops::VisionWeights &quantized,
+                         const ops::VisionWeights &bf16, ops::ImageGrid grid, double bound) {
   const MetalBuffer pixels = test::sharedBuffer(backend, grid.pixelBytes(kPatch));
   std::mt19937 random(5);
   for (uint64_t i = 0; i < grid.pixelBytes(kPatch); ++i)
@@ -445,25 +413,23 @@ void checkQ8Tower(MetalBackend &backend, const ops::VisionWeights &q8, const ops
     for (uint64_t i = 0; i < count; ++i) values[i] = bf16ToFloat(words(embeddings)[i]);
     return values;
   };
-  const std::vector<double> got = encode(q8), expected = encode(bf16);
+  const std::vector<double> got = encode(quantized), expected = encode(bf16);
   double difference = 0.0, magnitude = 0.0;
   for (uint64_t i = 0; i < count; ++i) {
-    require(std::isfinite(got[i]), "the Q8_0 tower's embedding is not finite");
+    require(std::isfinite(got[i]), "the " + format + " tower's embedding is not finite");
     difference += (got[i] - expected[i]) * (got[i] - expected[i]);
     magnitude += expected[i] * expected[i];
   }
   const double relative = std::sqrt(difference / magnitude);
-  const std::string label = "Q8_0 tower " + std::to_string(grid.height) + "x" + std::to_string(grid.width);
+  const std::string label = format + " tower " + std::to_string(grid.height) + "x" + std::to_string(grid.width);
   std::printf("%s: relative RMS difference %.2e (bound %.0e)\n", label.c_str(), relative, bound);
   require(relative <= bound, label + ": the embeddings differ from the bf16 tower's");
 }
 
-// The production image's tower (vision::writeVision, readInklingVision) of a
-// Q8_0 mmproj, its q, k and v three tensors stacked into one projection's
-// planes, against the image of the same values, every one BF16 (power-of-two
-// scales), from the same writer and reader.
-void checkPreparedQ8Tower(MetalBackend &backend) {
-  const test::TemporaryDirectory directory("inkling-q8-image");
+// The tower an image is written and read as, of a Q8_0 mmproj or `affine` of an MLX checkpoint whose q, k and v are of
+// three formats, against the same values in BF16. The images are small enough for a validated run to judge.
+void checkPreparedTower(MetalBackend &backend, bool affine) {
+  const test::TemporaryDirectory directory("inkling-quantized-image");
   const model::vision::Plan base = model::inklingVisionPlan(kLayout);
   std::mt19937 random(9);
   std::normal_distribution<float> normal(0.0F, 1.0F);
@@ -474,13 +440,15 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
     file.insert(file.end(), static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + bytes);
     return at;
   };
-  // Each section's tensors: a projection's as Q8_0 blocks and as the same
-  // values in BF16, the others in BF16 for both; the zero biases none.
+  // The same values in BF16 beside each quantized projection; the zero biases in none.
   struct Tensor {
     size_t section;
     uint32_t rows, columns;
-    uint64_t q8 = 0, bf16 = 0;
+    uint32_t format = GGUF_FMT_COUNT;
+    uint64_t quantized = 0, scales = 0, biases = 0, bf16 = 0;
   };
+  constexpr uint32_t kAffine[] = {GGUF_FMT_AF4G32, GGUF_FMT_AF8G64, GGUF_FMT_AF6G128};
+  size_t modules = 0;
   std::vector<Tensor> tensors;
   for (size_t index = 0; index < base.sections.size(); ++index) {
     const model::vision::Section &s = base.sections[index];
@@ -491,7 +459,28 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
     for (uint32_t part = 0; part < parts; ++part) {
       Tensor t{index, s.rows / parts, s.columns};
       std::vector<uint16_t> values(uint64_t{t.rows} * t.columns);
-      if (s.projection) {
+      if (s.projection && affine) {
+        t.format = kAffine[modules++ % std::size(kAffine)];
+        // Codes of b bits over a bias of -2^(b - 1) scales: each value is exact in bf16 and fp16.
+        const uint32_t bits = quant_affine_bits(t.format), group = kQuantFormats[t.format].block_elements;
+        const float scale = std::ldexp(t.columns > 1024 ? 0x1p-12F : 0x1p-11F, static_cast<int>(8 - bits));
+        const float bias = -std::ldexp(scale, static_cast<int>(bits - 1));
+        std::uniform_int_distribution<uint32_t> any(0, (1U << bits) - 1);
+        std::vector<uint8_t> codes(values.size() * bits / 8);
+        for (uint64_t i = 0; i < values.size(); ++i) {
+          const uint32_t q = any(random);
+          const uint64_t at = i * bits;
+          codes[at / 8] |= static_cast<uint8_t>(q << (at % 8));
+          if (at % 8 + bits > 8) codes[at / 8 + 1] |= static_cast<uint8_t>(q >> (8 - at % 8));
+          values[i] = floatToBf16(scale * static_cast<float>(q) + bias);
+        }
+        t.quantized = append(codes.data(), codes.size());
+        const std::vector<uint16_t> scales(values.size() / group, floatToBf16(scale)),
+            biases(values.size() / group, floatToBf16(bias));
+        t.scales = append(scales.data(), scales.size() * 2);
+        t.biases = append(biases.data(), biases.size() * 2);
+      } else if (s.projection) {
+        t.format = GGUF_FMT_Q80;
         const float d = t.columns > 1024 ? 0x1p-12F : 0x1p-11F;
         const _Float16 scale = static_cast<_Float16>(d);
         std::vector<uint8_t> blocks;
@@ -503,7 +492,7 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
             values[i + e] = floatToBf16(d * static_cast<float>(q));
           }
         }
-        t.q8 = append(blocks.data(), blocks.size());
+        t.quantized = append(blocks.data(), blocks.size());
       } else {
         for (uint16_t &v : values)
           v = floatToBf16(norm ? 1.0F + 0.05F * normal(random) : layerScale ? 0.2F : 0.05F * normal(random));
@@ -515,15 +504,26 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
   const std::filesystem::path path = directory.path() / "mmproj.bin";
   test::writeFile(path, file);
   const model::WeightSource source(path);
-  const auto tower = [&](bool q8) {
+  const auto tower = [&](bool stored) {
     model::vision::Plan plan = base;
     for (const Tensor &t : tensors) {
-      const bool quantized = q8 && base.sections[t.section].projection;
-      const uint64_t bytes = quantized ? uint64_t{t.rows} * t.columns / 32 * 34 : uint64_t{t.rows} * t.columns * 2;
-      plan.sections[t.section].inputs.push_back(
-          {"tensor", {&source, quantized ? "Q8_0" : "BF16", {t.columns, t.rows}, quantized ? t.q8 : t.bf16, bytes}});
+      const uint64_t count = uint64_t{t.rows} * t.columns;
+      model::vision::Input input{"tensor", {&source, "BF16", {t.columns, t.rows}, t.bf16, count * 2}};
+      if (stored && t.format == GGUF_FMT_Q80) {
+        input = {"tensor", {&source, "Q8_0", {t.columns, t.rows}, t.quantized, count / 32 * 34}, t.format};
+      } else if (stored && t.format != GGUF_FMT_COUNT) {
+        const uint32_t bits = quant_affine_bits(t.format), group = kQuantFormats[t.format].block_elements;
+        const std::vector<uint64_t> groups{t.rows, t.columns / group};
+        input = {"tensor",
+                 {&source, "U32", {t.rows, t.columns * bits / 32}, t.quantized, count * bits / 8},
+                 t.format,
+                 {&source, "BF16", groups, t.scales, count / group * 2},
+                 {&source, "BF16", groups, t.biases, count / group * 2},
+                 group};
+      }
+      plan.sections[t.section].inputs.push_back(std::move(input));
     }
-    model::vision::placeQuantizedMatrices(plan, model::kInklingVisionFormats);
+    model::vision::placeQuantizedMatrices(plan);
     MetalBuffer image = backend.allocateBuffer(plan.bytes, metal::BufferStorage::Shared, "vision image");
     model::vision::writeVision({static_cast<uint8_t *>(image.contents()), plan.bytes}, plan);
     model::WeightFile weights(backend, image, "vision/model.bin", model::kVisionMagic, kLayout.depth, 0, plan.bytes,
@@ -532,14 +532,17 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
     weights.finish();
     return std::pair{plan, std::move(result)};
   };
-  const auto [q8Plan, q8] = tower(true);
+  const auto [plan, stored] = tower(true);
   const auto [bf16Plan, bf16] = tower(false);
   uint32_t planes = 0;
-  for (const model::vision::Section &s : q8Plan.sections) planes += s.quantizedPlanes;
-  require(planes == 4 * kLayout.depth + 2 && q8.blocks.front().qkv.isQuantized() && !bf16.blocks.front().qkv.isQuantized(),
-          "the prepared Q8_0 tower does not hold its projections as planes");
-  for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, ops::ImageGrid{10, 10}})
-    checkQ8Tower(backend, q8, bf16, grid, 1e-2);
+  for (const model::vision::Section &s : plan.sections) planes += s.quantizedPlanes();
+  // Q8_0's q, k and v are one tensor, affine ones of three formats three.
+  const uint32_t expected = (affine ? 6 : 4) * kLayout.depth + 2;
+  require(planes == expected && stored.blocks.front().qkv.quantized.size() == (affine ? 3 : 1) &&
+              !bf16.blocks.front().qkv.isQuantized(),
+          "the prepared tower does not hold its projections as their source stores them");
+  for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, affine ? ops::ImageGrid{6, 8} : ops::ImageGrid{10, 10}})
+    checkQuantizedTower(backend, affine ? "MLX affine" : "Q8_0", stored, bf16, grid, 1e-2);
 }
 
 } // namespace
@@ -549,13 +552,11 @@ int main(int argc, char **argv) {
     try {
       require(argc == 2, "usage: inkling-vision-metal METALLIB");
       MetalBackend backend(argv[1]);
-      // Whole grids, and images padded right, bottom or both.
       for (const ops::ImageGrid grid : {ops::ImageGrid{2, 2}, ops::ImageGrid{4, 6}, ops::ImageGrid{10, 2},
                                         ops::ImageGrid{2, 2, 33, 37}, ops::ImageGrid{4, 6, 61, 120},
                                         ops::ImageGrid{10, 2, 200, 21}, ops::ImageGrid{2, 2, 1, 1}})
         checkPatchify(backend, grid);
-      // Smaller than the table (downsampled), larger (upsampled), its size
-      // and thin.
+      // Smaller than the table, larger, its size and thin.
       for (const ops::ImageGrid grid :
            {ops::ImageGrid{6, 10}, ops::ImageGrid{36, 40}, ops::ImageGrid{32, 32}, ops::ImageGrid{2, 64}})
         checkPositions(backend, grid);
@@ -565,9 +566,9 @@ int main(int argc, char **argv) {
       {
         const ops::VisionWeights q8 = randomTower(backend, true, 3), bf16 = randomTower(backend, false, 3);
         for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, ops::ImageGrid{10, 10}})
-          checkQ8Tower(backend, q8, bf16, grid, 1e-2);
+          checkQuantizedTower(backend, "Q8_0", q8, bf16, grid, 1e-2);
       }
-      checkPreparedQ8Tower(backend);
+      for (const bool affine : {false, true}) checkPreparedTower(backend, affine);
       std::cout << "inkling_vision_metal_test: PASS\n";
       return 0;
     } catch (const std::exception &error) {

@@ -1,39 +1,4 @@
-// The prefill FFN's Neural Engine split (ops/AneFfn.cpp, kernels/prefill/ane_ffn.metal):
-// - inputs: ane_ffn_rotate and ane_ffn_pack turn bf16 rows into the ANE's channel-major int8 segments at their stride
-//   and the rows' scales, as a CPU rotation of the rows does, rows of 5,120 values and Muse Glimmer's of 6,656;
-// - weights: ane_ffn_row_scale_gguf and ane_ffn_weights_gguf turn the rows of every image format (the GGUF formats
-//   and MLX's affine ones) into int8 rows at their stride and their scales at theirs, rotated in either block, as a
-//   CPU rotation of their dequantized values does; rows of zeros take a normal scale and codes of 0;
-// - join: ane_ffn_join adds the ANE's channel-major partial rows, scaled in fp32, to the chunk's output rows and to no
-//   others, and flags a value of the chunk's rows that is not finite;
-// - the split: which layers, units and chunks it takes; for three layers of MLX af4g64 and of mixed GGUF formats,
-//   Metal allocates what plannedBytes plans, and chunks of the fewest rows, of a count between two functions and of the
-//   most rows compute what the GPU computes alone within int8's error, as do quiet rows, whose intermediate values
-//   fp16 barely holds, and rows of a hidden channel of about 1e5; commands in two pipelined steps compute bit for bit
-//   what their halves compute as commands of one step, and within int8's error what the GPU computes alone, and a
-//   step joins before the next and the commit; verify() passes every function of either
-//   model and fails a function bound to another's procedure; layers it is given out of order are refused, and it keeps
-//   what it needs of the layers it was built from; an infinity in the ANE's output stops it; its program unloaded for
-//   the idle release and loaded again computes what it computed before, and a command encoded or in flight refuses the
-//   release; layers of Muse Glimmer's shape whose outputs pass a post norm compute through the split what the GPU
-//   computes alone with the same norms within int8's error, in one step and two;
-// - faults: each fault of the ANE's evaluations (ane/ProgramInstrumentation.hpp) at each layer of chunks of three
-//   sizes, and a program that does not load again after the idle release, stop the split without failing the Metal
-//   command or throwing, and the GPU alone then computes what it computes on its own; a failed evaluation in
-//   calibration's timing throws the Neural Engine's refusal, as verify() does; a Neural Engine slower than the
-//   GPU alone pauses the split at its first command, whose results stay usable, and the probe after the pause stops
-//   it; a command whose submission throws starts no evaluation and stops the split; an evaluation that signals the
-//   shared event below its value leaves the value as it is;
-// - the program (runtime/ane/Program.mm): an invalid MIL, a function it lacks and a binding short of an input fail as
-//   std::exceptions; a limit that runs out and an interrupted wait end the wait, after which a program still comes up;
-//   unload() and load() round-trip, and load() does not compile; the cache writes a file of other bytes again and
-//   leaves no partial file when it cannot write one.
-// The kernels round where the CPU may not (fast-math rsqrt and division, fused multiply-adds), so an int8 value may
-// differ by one and a scale by its last bit. The split runs on the Neural Engine, which every Apple Silicon Mac has.
-// Metal's validation layer wraps the shared event that orders the split's GPU and ANE work in one the ANE cannot
-// share, so `kernels` runs the first three checks, which test-engine-metal validates, and `split`, `faults` and
-// `program` the others. The binary links the instrumented Program, whose faults only `faults` and two checks of
-// `split` arm.
+// The prefill FFN's Neural Engine split (ops/AneFfn.cpp) against CPU references and the GPU alone.
 #include "AneProgramFixture.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
@@ -73,8 +38,7 @@
 #include <utility>
 #include <vector>
 
-// What the program checks send the private AppleNeuralEngine client beside
-// ane::Program.
+// What the program checks send the private AppleNeuralEngine client beside ane::Program.
 @protocol AneTestModel
 + (id)modelAtURL:(NSURL *)url key:(NSString *)key;
 @end
@@ -93,18 +57,13 @@ using splash::test::floatToBf16;
 
 namespace {
 
-// A hidden size of two segments of the ANE programs (2560 channels each) in whole groups of ane_ffn_rotate (1024),
-// and an intermediate size whose ANE share, kAneUnits of its 12 channel units, spans two segments of down's inputs.
+// Two segments of the ANE programs, and an intermediate size whose ANE share spans two segments of down's inputs.
 constexpr uint32_t kHidden = 5120, kSegment = 2560, kIntermediate = 6144, kLayers = 3, kAneUnits = 6;
-// Muse Glimmer's hidden size: 52 rotation blocks, which ane_ffn_rotate's 13 simdgroups take 4 each of, and segments of
-// 2560, 2560 and 1536 channels.
+// Muse Glimmer's: 13 simdgroups of ane_ffn_rotate, and a last segment of 1536 channels.
 constexpr uint32_t kMuseHidden = 6656;
-// The most the split's output may differ from the GPU's alone, as the RMS of their difference relative to the GPU's:
-// int8 leaves about 1%.
+// The most the RMS difference from the GPU alone may be, relative to the GPU's: int8 leaves about 1%.
 constexpr double kMaximumError = 0.05;
-// The most the GPU alone's rows of one chunk may lie from the same rows of another, as a relative RMS: 2^-8, about a
-// bf16 rounding of every output. Two orders of one sum lie far closer (a 1,024-row command in two steps 3.3e-5 from
-// one step on a 20-core M5 Pro), and rows computed wrong near 1.
+// The most one chunk's rows may lie from the same rows of another: about a bf16 rounding of every output.
 constexpr double kChunkRounding = 0x1p-8;
 // What a kernel must leave as it was.
 constexpr uint8_t kUntouched = 0x5A;
@@ -114,7 +73,6 @@ std::mt19937 rng(20261003);
 int failures = 0;
 int sectionFailures = 0;
 
-// Names one failure; the first few of a section are printed.
 void fail(const std::string &what) {
   constexpr int kShown = 8;
   if (sectionFailures++ < kShown) std::cout << "  FAIL " << what << '\n';
@@ -152,8 +110,7 @@ int8_t toInt8(float value) {
 bool near(int8_t got, int8_t expected) { return std::abs(int(got) - int(expected)) <= 1; }
 bool near(float got, float expected) { return std::fabs(got - expected) <= 0x1p-9f * std::fabs(expected); }
 
-// v -> sign (H v) / sqrt(n) on each block of n values, H the Sylvester Hadamard matrix: the kernels' fp32 butterflies
-// in their order.
+// v -> sign (H v) / sqrt(n) on each block of n values, as the kernels' fp32 butterflies order it.
 void rotate(std::span<float> values, uint32_t n, const std::vector<float> &sign) {
   const float norm = 1.0f / std::sqrt(float(n));
   for (size_t begin = 0; begin < values.size(); begin += n) {
@@ -174,18 +131,14 @@ float peak(std::span<const float> values) {
   return result;
 }
 
-// ---------------------------------------------------------------- inputs
-// Rows of `hidden` normal values, one in 997 forty times larger, and a row of zeros, which takes the least scale and
-// codes of 0, as the ANE's int8 input segments (kSegment channels each, the last the rest), each channel's rows at a
-// stride past them: 5,120 values on ane_ffn_rotate's 8 simdgroups, as every size of whole 1,024s, and Muse
-// Glimmer's 6,656 on 13 (AneFfn::rotateThreads).
+// Normal values with a few outliers, and a row of zeros, which takes the least scale and codes of 0.
 void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign, uint32_t hidden) {
   constexpr uint32_t kRows = 64, kStride = 96, kZeroRow = 7;
   std::normal_distribution<float> normal;
   std::vector<uint16_t> x(uint64_t{kRows} * hidden);
   for (uint64_t i = 0; i < x.size(); ++i)
     x[i] = i / hidden == kZeroRow ? 0 : floatToBf16(normal(rng) * (i % 997 ? 1.0f : 40.0f));
-  const MetalBuffer rotated = test::sharedBuffer(backend, x.size() * sizeof(uint16_t));
+  const MetalBuffer rotated = test::sharedBuffer(backend, x.size());
   const MetalBuffer scales = filled(backend, kRows * sizeof(uint16_t), kUntouched);
   CommandGraph graph;
   graph.add("ane_ffn_rotate", {upload(backend, x), signs, rotated, scales}, AneFfnRotateParams{hidden},
@@ -228,9 +181,7 @@ void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<f
           " int8 segments and the rows' scales");
 }
 
-// ---------------------------------------------------------------- weights
 constexpr uint32_t kWeightRows = 1536, kWeightInputs = 2048;
-// A [kWeightRows, kWeightInputs] projection's planes as the weight kernels bind them, its parameters and its values.
 struct Source {
   std::string name;
   std::array<MetalBuffer, 3> planes;
@@ -238,7 +189,7 @@ struct Source {
   std::vector<float> values;
 };
 
-// A row of zero weights, which takes the least scale and codes of 0: native blocks of zero bytes, whose scales are 0.
+// A row of zero weights takes the least scale and codes of 0.
 constexpr uint32_t kZeroWeightRow = 700;
 
 Source ggufSource(MetalBackend &backend, gguf_reference::Fmt format) {
@@ -258,11 +209,7 @@ Source ggufSource(MetalBackend &backend, gguf_reference::Fmt format) {
   return source;
 }
 
-// Rows [row, kWeightRows) of `source` under their scales over inputs [scaled, kWeightInputs), and their int8 values
-// over inputs [input, kWeightInputs), rotated in blocks of `block` from `scaled`: as the split stages the rows of
-// gate and up the ANE takes over a segment of the hidden inputs (block 128), or the rows of down over a segment of
-// the ANE's inputs (block 512). Each row's values lie a stride apart, and its scales' copies another. The ANE's
-// channels lie in descending units of 512, the last first: gate's and up's rows, and down's inputs.
+// The ANE's channels lie in descending units of 512, the last first.
 uint32_t descending(uint32_t index, uint32_t span) {
   constexpr uint32_t block = ANE_FFN_INTERMEDIATE_BLOCK;
   return span - (index / block + 1) * block + index % block;
@@ -277,11 +224,14 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
   const auto &[a, b, c] = source.planes;
   CommandGraph graph;
   graph.add("ane_ffn_row_scale_gguf" + variant, {a, b, c, rowScales, signs},
-            AneFfnWeightParams{source.groups, row, scaled, kWeightInputs - scaled, 0, 0, source.format, rows},
+            AneFfnWeightParams{source.groups, row, scaled, kWeightInputs - scaled, 0, 0, rows},
             {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+  graph.specialize({{ANE_FFN_CONSTANT_FORMAT, source.format}});
   graph.add("ane_ffn_weights_gguf" + variant, {a, b, c, rowScales, output, scales, signs},
-            AneFfnWeightParams{source.groups, row, input, width, stride, scaleStride, source.format, rows},
-            {rows / ANE_FFN_WEIGHT_ROWS, width / block, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+            AneFfnWeightParams{source.groups, row, input, width, stride, scaleStride, rows},
+            {rows / ANE_FFN_WEIGHT_ROWS, (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK, 1},
+            {ANE_FFN_WEIGHT_THREADS, 1, 1});
+  graph.specialize({{ANE_FFN_CONSTANT_FORMAT, source.format}});
   run(backend, graph);
 
   const std::string label = source.name + variant;
@@ -320,7 +270,7 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
 void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign) {
   for (int format = 0; format < gguf_reference::FMT_COUNT; ++format) {
     const Source source = ggufSource(backend, gguf_reference::Fmt(format));
-    weights(backend, signs, sign, source, ANE_FFN_INPUT_BLOCK, 512, 0, 512);
+    weights(backend, signs, sign, source, ANE_FFN_INPUT_BLOCK, 512, 0, 640);
     weights(backend, signs, sign, source, ANE_FFN_INTERMEDIATE_BLOCK, 0, 512, 1024);
   }
   section("weights: " + std::to_string(gguf_reference::FMT_COUNT) +
@@ -328,11 +278,9 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
           "units; a row of zeros as codes of 0");
 }
 
-// ---------------------------------------------------------------- join
 constexpr uint16_t kHalfInfinity = 0x7c00, kHalfNaN = 0x7e00;
 
-// ane_ffn_join of `partial` ([kHidden + 1][stride] fp16, its last row the tokens' intermediate scales) and the
-// tokens' input scales into `output`, over a chunk of `rows` rows: the status word it leaves.
+// Returns the status word ane_ffn_join leaves; `partial`'s last row holds the tokens' intermediate scales.
 uint32_t joined(MetalBackend &backend, const MetalBuffer &output, const std::vector<uint16_t> &partial,
                 const std::vector<uint16_t> &tokenScale, uint32_t stride, uint32_t rows) {
   const MetalBuffer status = filled(backend, sizeof(uint32_t), 0);
@@ -345,8 +293,7 @@ uint32_t joined(MetalBackend &backend, const MetalBuffer &output, const std::vec
   return *contents<uint32_t>(status);
 }
 
-// The partial rows of a chunk, times each token's intermediate and input scales in fp32, added to its output rows and
-// to no others; a value of the chunk's rows that is not finite sets the status word, and one past them does not.
+// A value that is not finite sets the status word within the chunk's rows, and not past them.
 void join(MetalBackend &backend) {
   constexpr uint32_t kRows = 70, kTiles = (kRows + ANE_FFN_TILE - 1) / ANE_FFN_TILE, kStride = 128;
   std::normal_distribution<float> normal;
@@ -375,8 +322,6 @@ void join(MetalBackend &backend) {
              (row < kRows ? ": not the scaled sum" : ": past the chunk, changed"));
     }
 
-  // A value that is not finite: of the chunk's rows, a partial value, an intermediate scale and an input scale each
-  // set the status word; past them, none does.
   const auto poisoned = [&](uint64_t index, uint16_t bits, bool token) {
     std::vector<uint16_t> values = token ? tokenScale : partial;
     values[index] = bits;
@@ -395,10 +340,6 @@ void join(MetalBackend &backend) {
           "is not finite sets the status word");
 }
 
-// ---------------------------------------------------------------- the split
-// Three FFN layers: gate and up [intermediate, hidden], down [hidden, intermediate], kIntermediate and kHidden
-// but for Muse Glimmer's shape; and the post norm each layer's output passes before it adds to the residual, where
-// its layers end in one (AneFfn::End::PostNorm).
 struct Model {
   std::string name;
   std::vector<Projection> projections;
@@ -407,7 +348,7 @@ struct Model {
   std::vector<NormWeights> postNorms{};
   [[nodiscard]] AneFfn::End end() const { return postNorms.empty() ? AneFfn::End::Residual : AneFfn::End::PostNorm; }
 };
-// The layers over the model's projections, which stay where they are.
+// The layers hold pointers to the model's projections.
 Model withLayers(Model model) {
   for (uint32_t layer = 0; layer < kLayers; ++layer)
     model.layers.push_back(
@@ -415,11 +356,7 @@ Model withLayers(Model model) {
   return model;
 }
 
-// Layers of `formats`, gate's, up's and down's of each, of weights of a model's magnitude, whose FFN values the
-// ANE's fp16 holds as it holds a model's: an MLX format's scales from its range (scaleRange), a GGUF format's a 32nd
-// of it. The fixture's random sub-block scales spread a row's values over a range no model's weights span, more so in
-// other formats (Q6_K's split error is 4.8% on them, against 0.6% for Q5_K); `weights` checks every format's int8
-// rows.
+// Weights of a model's magnitude: random GGUF sub-block scales spread a row further than any model's weights do.
 Model blockModel(MetalBackend &backend, std::string name,
                  const std::array<std::array<gguf_reference::Fmt, 3>, kLayers> &formats, uint32_t hidden = kHidden) {
   using namespace gguf_reference;
@@ -444,13 +381,11 @@ Model blockModel(MetalBackend &backend, std::string name,
     }
   return withLayers(std::move(model));
 }
-// An MLX 4-bit target's layers.
 Model mlxModel(MetalBackend &backend) {
   using gguf_reference::Fmt;
   constexpr auto kAf4 = Fmt(GGUF_FMT_AF4G64);
   return blockModel(backend, "MLX af4g64", {{{kAf4, kAf4, kAf4}, {kAf4, kAf4, kAf4}, {kAf4, kAf4, kAf4}}});
 }
-// Layers of mixed GGUF formats.
 Model ggufModel(MetalBackend &backend) {
   using namespace gguf_reference;
   return blockModel(backend, "GGUF", {{{Q4K, Q4K, Q5K}, {Q5K, Q5K, Q4K}, {Q4K, Q5K, Q80}}});
@@ -461,9 +396,7 @@ void takes(const Model &mlx, const Model &gguf) {
   if (AneFfn::unsupported(mlx.layers) || AneFfn::unsupported(gguf.layers))
     fail("the split does not take the models");
   if (!AneFfn::unsupported({})) fail("the split takes no layers");
-  // Hidden sizes in whole runs of ane_ffn_rotate's simdgroups, a last segment of the rest among them, but not
-  // others, and layers of two shapes. Every multiple of 1,024 up to the most runs the threadgroup it ran before
-  // sizes of other runs, and Muse Glimmer's 13 simdgroups of 4 blocks.
+  // Hidden sizes in whole runs of ane_ffn_rotate's simdgroups are taken, others and layers of two shapes are not.
   const auto projection = [](uint32_t outputs, uint32_t inputs) {
     return Projection(outputs, inputs,
                       BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, outputs, inputs, {}, {}, {})}});
@@ -473,7 +406,7 @@ void takes(const Model &mlx, const Model &gguf) {
   };
   const auto [gate, down] = layer(4096);
   const std::vector<SwiGluProjections> narrow{{&gate, &gate, &down}}, mixed{mlx.layers[0], narrow[0]};
-  // 4,608: 36 blocks, 9 runs of 4; 4,736: 37 blocks, no runs; 4,160: no whole blocks; 9,216: past the most.
+  // 4,608: 9 runs of 4 blocks; 4,736: no runs; 4,160: no whole blocks; 9,216: past the most.
   for (const auto &[hidden, takes] : {std::pair{4096u, true}, std::pair{4608u, true}, std::pair{kMuseHidden, true},
                                       std::pair{4736u, false}, std::pair{4160u, false}, std::pair{9216u, false}}) {
     const auto [g, d] = layer(hidden);
@@ -506,8 +439,7 @@ void takes(const Model &mlx, const Model &gguf) {
   section("takes: models of one splittable shape, and units that leave each part channels");
 }
 
-// A calibration is remembered under the layers' shapes and formats and the int8 activations the GPU's part plans with
-// (AneFfn::calibrationKey): each setting and each model's layers have a key of their own, and a key repeats.
+// Each setting and each model's layers have a calibration key of their own.
 void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf) {
   const Linear on(device, Int8Activations::On, StepKind::Prefill), off(device, Int8Activations::Off, StepKind::Prefill);
   const std::string mlxOn = AneFfn::calibrationKey(mlx.layers, on);
@@ -519,7 +451,7 @@ void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf)
   if (mlxOn == AneFfn::calibrationKey(gguf.layers, on)) fail("two models' layers share a calibration key");
   auto gate = QuantizedSegment::planes(GGUF_FMT_Q4K, kIntermediate, kHidden, {}, {}, {});
   const Projection ordinary(kIntermediate, kHidden, BlockWeights{{gate}});
-  gate.uniformQ4K = true;
+  gate.codes = QuantizedSegment::Codes::Uniform;
   const Projection compact(kIntermediate, kHidden, BlockWeights{{gate}});
   const auto key = [&](const Projection &p) {
     return AneFfn::calibrationKey(std::array{SwiGluProjections{&p, &p, gguf.layers.front().down}}, on);
@@ -530,17 +462,13 @@ void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf)
   section("keys: a calibration's key holds its layers and the int8-activation setting");
 }
 
-// The chunk's buffers of `rows` rows at most: the normalized rows and the FFN's scratch, and the hidden rows the
-// layers' residuals and outputs alternate between, each with room for fp32 rows: a model whose layers end in a post
-// norm holds its residual stream fp32 in the first, in place, and its FFN's output rows in the second.
+// Hidden rows have room for fp32: a model whose layers end in a post norm keeps its residual stream in the first.
 struct Chunk {
   PrefillFfnBuffers ffn;
   std::array<MetalBuffer, 2> hidden;
 };
 Chunk chunk(MetalBackend &backend, uint32_t rows, uint32_t hidden = kHidden) {
   const auto bf16Rows = [&](uint32_t width) { return test::sharedBuffer(backend, uint64_t{rows} * width * 2); };
-  // Chunks of at least kMinimumRows rows take no split scratch, but where the family runs the int8 prefill tile its
-  // codes and scales (Linear::scratchSize).
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   LinearScratchSize size = linear.scratchSize({kIntermediate, hidden}, SPLASH_PREFILL_TOKEN_BUDGET);
   size.include(linear.scratchSize({hidden, kIntermediate}, SPLASH_PREFILL_TOKEN_BUDGET));
@@ -549,7 +477,7 @@ Chunk chunk(MetalBackend &backend, uint32_t rows, uint32_t hidden = kHidden) {
            {.input = bytes(size.input), .sums = bytes(size.sums)}},
           {bf16Rows(2 * hidden), bf16Rows(2 * hidden)}};
 }
-// Normal values scaled by row(r) into the leading rows of `hidden` values of the chunk's normalized rows.
+// Normal values scaled by row(r) into the leading rows of the chunk's normalized rows.
 template <class Scale>
 void fillRows(const Chunk &chunk, uint32_t rows, Scale row, uint32_t hidden = kHidden) {
   std::normal_distribution<float> normal;
@@ -557,8 +485,7 @@ void fillRows(const Chunk &chunk, uint32_t rows, Scale row, uint32_t hidden = kH
   for (uint64_t i = 0; i < uint64_t{rows} * hidden; ++i) values[i] = floatToBf16(normal(rng) * row(i / hidden));
 }
 
-// The chunk's rows from row `first` on, of `hidden` values: its normalized and hidden rows, the first hidden rows
-// fp32 where `floatStream` (Model::postNorms); the FFN's scratch is the chunk's.
+// The chunk's rows from `first` on; the FFN's scratch is the chunk's.
 Chunk rowsFrom(MetalBackend &backend, const Chunk &chunk, uint32_t first, uint32_t hidden = kHidden,
                bool floatStream = false) {
   const auto view = [&](const MetalBuffer &buffer, uint64_t elementBytes = 2) {
@@ -571,13 +498,7 @@ Chunk rowsFrom(MetalBackend &backend, const Chunk &chunk, uint32_t first, uint32
   return rows;
 }
 
-// A forward of every layer's FFN of a chunk's `rows` normalized rows from a zero residual, split where `split` takes
-// the chunk and on the GPU alone otherwise, as the target's prefill encodes it (QwenTarget::addPrefillDenseFfn, and
-// addPrefillPostNormedFfn through the model's post norms where it has them): in the two steps the split's first step's
-// rows cut it into (AneFfn::firstStepRows), each step's buffers its rows of the chunk's, a step's join after the other
-// step's FFN layer and before its own next (QwenTarget::addPrefillLayers): its output's bits, bf16, or fp32 (two words
-// a value) on the fp32 stream of a model whose layers end in a post norm, whether the split's results were usable, and
-// the command's milliseconds.
+// Every layer's FFN from a zero residual as QwenTarget encodes it, split where `split` takes the chunk.
 struct Forward {
   std::vector<uint16_t> bits;
   bool float32 = false;
@@ -593,10 +514,7 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
                 uint32_t rows) {
   const auto &[ffn, hidden] = chunk;
   std::memset(hidden[0].contents(), 0, hidden[0].sizeBytes());
-  CommandGraph graph;
   const bool splits = split && split->splits(rows);
-  if (split) static_cast<void>(split->begin(split->steps(rows)));
-  // Each step's rows from `first` of the chunk's (rowsFrom).
   struct Step {
     uint32_t first, rows;
     PrefillFfnBuffers ffn;
@@ -609,17 +527,20 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
     const Chunk at = rowsFrom(backend, chunk, first, model.hidden, !model.postNorms.empty());
     steps.push_back({first, count, at.ffn, at.hidden});
   }
-  // A model whose layers end in a post norm adds each layer's to its fp32 stream in hidden[0], in place, from its
-  // FFN's output rows in hidden[1].
+  // A post norm adds each layer to the fp32 stream in hidden[0], from the FFN's output rows in hidden[1].
   const bool postNormed = !model.postNorms.empty();
+  Forward result;
+  CommandGraph graph;
+  if (split) static_cast<void>(split->begin(split->steps(rows)));
   for (uint32_t layer = 0; layer < kLayers; ++layer) {
-    for (const Step &step : steps) {
+    for (uint32_t at = 0; at < steps.size(); ++at) {
+      const Step &step = steps[at];
       const MetalBuffer &residual = step.hidden[postNormed ? 0 : layer & 1],
                         &output = step.hidden[postNormed ? 0 : (layer & 1) ^ 1];
       const std::optional<PostNorm> postNorm =
           postNormed ? std::optional<PostNorm>{{model.postNorms[layer], step.hidden[1]}} : std::nullopt;
       if (splits) {
-        split->join(graph);
+        split->join(graph, at);
         split->add(graph, layer, step.ffn, residual, output, step.rows, postNorm ? &*postNorm : nullptr);
       } else if (!postNorm) {
         linear.addSwiGlu(graph, model.layers[layer], step.ffn, residual, output, step.rows);
@@ -630,9 +551,8 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
         Normalization::addRmsResidual(graph, postNorm->rows, postNorm->weights, output, model.hidden, step.rows);
       }
     }
-    if (splits && (steps.size() == 1 || layer + 1 == kLayers)) split->join(graph);
   }
-  Forward result;
+  for (uint32_t at = 0; splits && at < steps.size(); ++at) split->join(graph, at);
   const auto start = AwakeClock::now();
   metal::CommandTiming timing;
   if (split)
@@ -647,8 +567,8 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   return result;
 }
 
-// The RMS of the split's output's difference from the GPU's alone, relative to the GPU's, over the elements `counts`
-// takes, and whether the split's are finite.
+// The RMS difference from the GPU alone over the elements `counts` takes, relative to the GPU's, and whether all are
+// finite.
 template <class Counts>
 std::pair<double, bool> difference(const Forward &expected, const Forward &got, Counts counts) {
   double difference = 0.0, magnitude = 0.0;
@@ -666,12 +586,9 @@ std::pair<double, bool> difference(const Forward &expected, const Forward &got) 
   return difference(expected, got, [](uint64_t, uint64_t) { return true; });
 }
 
-// The split's layers, built from copies of the model's projections that are gone before it runs: it keeps what it
-// needs of them. By default the ANE takes kAneUnits in both kinds of command, one step from the least rows and two
-// from twice them.
+// Built from copies of the projections that are gone before it runs.
 constexpr AneFfn::Shares kShares{kAneUnits, kAneUnits};
 constexpr AneFfn::Rows kBothRows{AneFfn::kMinimumRows, 2 * AneFfn::kMinimumRows};
-// One step alone, from the least rows: a function of every rows.
 constexpr AneFfn::Rows kOneStep{AneFfn::kMinimumRows, 0};
 std::unique_ptr<AneFfn> splitOf(MetalBackend &backend, const Model &model, AneFfn::Shares shares = kShares,
                                 AneFfn::Rows rows = kBothRows, std::optional<bool> blocks = std::nullopt) {
@@ -690,7 +607,7 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
   if (split->splits(AneFfn::kMinimumRows - 1) || !split->splits(AneFfn::kMinimumRows) ||
       !split->splits(AneFfn::kMaximumRows) || split->splits(AneFfn::kMaximumRows + 1))
     fail(model.name + ": the split takes other commands than those of 512 to 2048 rows");
-  // The plan takes whole pages of each of its four buffers, of which Metal may report less.
+  // The plan takes whole pages of each buffer, of which Metal may report less.
   const uint64_t planned = AneFfn::plannedBytes(model.layers, kShares), allocated = split->allocatedBytes();
   if (allocated > planned || planned - allocated >= 4 * kHostPageBytes)
     fail(model.name + ": allocated " + std::to_string(allocated) + " bytes, planned " + std::to_string(planned));
@@ -709,9 +626,7 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
   section("split: " + model.name + " layers at share 0.5 from layers gone before it runs, its planned memory, "
           "chunks of 2048, 512 and 700 rows");
 
-  // Least rows of more leave the smaller commands to the GPU, as two steps alone leave those below 1,024 rows; rows no
-  // function holds are refused: of one step below the least function or past the most, or of a program of both kinds
-  // one step past 1,023 rows or two steps from other rows than 1,024, where only the halves have functions.
+  // The split leaves smaller commands to the GPU, and refuses least rows that no function holds.
   {
     const std::unique_ptr<AneFfn> oneStep = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
     oneStep->setRows({640, 0});
@@ -734,7 +649,6 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
     split->setRows({640, AneFfn::kTwoStepRows});
     if (split->minimumRows() != 640 || split->splits(639) || split->steps(1023) != AneFfn::Steps::One)
       fail(model.name + ": least rows of 640 beside two steps took other commands than those of 640 rows or more");
-    // Two steps alone take the commands from 1,024 rows, in two steps, and leave those below to the GPU alone.
     split->setRows({0, AneFfn::kTwoStepRows});
     if (split->minimumRows() != AneFfn::kTwoStepRows || split->splits(AneFfn::kTwoStepRows - 1) ||
         !split->splits(AneFfn::kTwoStepRows) || !split->splits(AneFfn::kMaximumRows) ||
@@ -752,10 +666,7 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
     }
     split->setRows(kBothRows);
   }
-  // verify() checks every function, and both weight sets, against the leading rows of a full chunk on the GPU
-  // alone, which computes every row within its bf16 rounding of what any other chunk computes for it. Not bit for
-  // bit: a projection's tile goes by its command's rows and the grid, and on a 32-core M5 Max the GGUF
-  // model's gate and up of 512 rows take another tile than those of 2048, which sums in another order.
+  // Within rounding, not bit for bit: a projection's tile goes by its command's rows.
   const Forward full = forward(backend, linear, model, nullptr, chunk, AneFfn::kMaximumRows);
   for (const uint32_t rows : {AneFfn::kMinimumRows, 700u}) {
     const Forward fewer = forward(backend, linear, model, nullptr, chunk, rows);
@@ -771,8 +682,7 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
   std::cout << "  " << model.name << ": verified in " << millisecondsSince(started) << " ms, " << 100.0 * error
             << "% from the GPU alone on the Neural Engine's part\n";
   if (split->retired()) fail(model.name + ": verify stopped the split: " + split->reason());
-  // Gate and up whole and in blocks, the form this chip does not run too (AneFfn.cpp): every function of each
-  // within verify()'s bound of the GPU alone.
+  // Both forms of gate and up, the one this chip does not run too.
   for (const bool blocks : {false, true}) {
     const std::unique_ptr<AneFfn> form = splitOf(backend, model, kShares, kBothRows, blocks);
     const double formError = form->verify(model.layers, chunk.ffn, chunk.hidden);
@@ -783,17 +693,8 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
           "verify() of every function, gate and up whole and in blocks");
 }
 
-// A command the split takes from 1,024 rows runs as two steps, its halves, each on the function of its rows, whose layers
-// interleave: every row computes, bit for bit, what its half computes as a command of one step, and the command lies
-// within int8's error of the GPU alone. It need not compute what one step of the command's rows does: the GPU's part of
-// a step plans its tiles at the step's rows (ops::prefillTakes), as the target plans each prefill step's, so that a
-// half may run another tile than the whole command, whose sums go in another order. On Apple10 the GGUF model's Q4_K
-// gate and up (layer 0's, and layer 2's gate) run the matrix tile at 512 rows on 20 and 32 cores, where 48 column
-// tiles of 11 row groups are fewer than 28 threadgroups a core, and the prefill tile at 1024: the command of 1024
-// rows came 0.0033% RMS from one step on a 20-core M5 Pro. 32 cores run the matrix tile at 550 rows too, and 40 cores
-// at 1024. A share of one step beside a larger share of two, which reads the leading rows of the same surfaces,
-// computes what a split of that share alone computes, the larger share's two steps what that share's do alone. A
-// step's join must come before the next add and before the commit.
+// Two steps compute, bit for bit, what each half computes as a command of one step; one step of all the rows may run
+// another tile.
 void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   const std::unique_ptr<AneFfn> two = splitOf(backend, model), one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
   if (two->firstStepRows(AneFfn::kMaximumRows) != AneFfn::kMaximumRows / 2 || two->firstStepRows(1100) != 550 ||
@@ -817,7 +718,7 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
       fail(model.name + ", " + std::to_string(rows) + " rows: two steps computed other rows than their halves in " +
            "one step each, or " + std::to_string(100.0 * error) + "% RMS from the GPU alone");
   }
-  // Shares of 4 units in one step to 1,023 rows and of 6 in two from 1,024, against each share alone.
+  // Shares that differ by the kind of command, against each share alone.
   constexpr uint32_t kSmall = 4;
   const std::unique_ptr<AneFfn> both = splitOf(backend, model, {kSmall, kAneUnits}, {AneFfn::kMinimumRows, 1024}),
                                 small = splitOf(backend, model, {kSmall, 0}, kOneStep);
@@ -833,9 +734,9 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
   const auto &[ffn, hidden] = chunk;
   CommandGraph graph;
   static_cast<void>(two->begin(AneFfn::Steps::Two));
-  two->add(graph, 0, ffn, hidden[0], hidden[1], AneFfn::kMinimumRows);
-  test::rejects([&] { two->add(graph, 0, ffn, hidden[0], hidden[1], AneFfn::kMinimumRows); }, "before it joined",
-                model.name + ": a step was added before the one before it joined");
+  for (int step = 0; step < 2; ++step) two->add(graph, 0, ffn, hidden[0], hidden[1], AneFfn::kMinimumRows);
+  test::rejects([&] { two->add(graph, 1, ffn, hidden[1], hidden[0], AneFfn::kMinimumRows); }, "before it joined",
+                model.name + ": a step was added before its layer before joined");
   test::rejects([&] { static_cast<void>(two->commit(graph, {})); }, "did not join",
                 model.name + ": a command whose step did not join was committed");
   static_cast<void>(one->begin(AneFfn::Steps::Two));
@@ -844,11 +745,10 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
   static_cast<void>(two->begin(AneFfn::Steps::Two));
   section("pipelined: " + model.name + " commands of 2048, 1100 and 1024 rows in two steps compute what their halves "
           "do in one step each and within int8's error of the GPU alone, two shares in one program what each computes "
-          "alone, and a step joins before the next and the commit");
+          "alone, and a step joins before its next and the commit");
 }
 
-// A program whose function of 640 rows is bound to the procedure of 512 rows leaves rows of the ANE's output
-// unwritten, which verify() fails, and the split stops.
+// A function bound to a procedure of fewer rows leaves output rows unwritten, which verify() fails.
 void misbound(MetalBackend &backend, const Model &model, const Chunk &chunk) {
   ane::ProgramInstrumentation::arm({.swappedBinding = {"ffn3072_640", "ffn3072_512"}});
   AneFfn split(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill), model.layers,
@@ -859,7 +759,7 @@ void misbound(MetalBackend &backend, const Model &model, const Chunk &chunk) {
   section("verify: a function bound to the procedure of fewer rows fails it");
 }
 
-// Layers added out of order and buffers short of a chunk's rows are refused before anything is encoded.
+// Refused before anything is encoded.
 void refusals(MetalBackend &backend, const Model &model, const Chunk &chunk) {
   AneFfn split(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill), model.layers,
                {kAneUnits, 0}, kOneStep, nullptr);
@@ -887,14 +787,8 @@ void refusals(MetalBackend &backend, const Model &model, const Chunk &chunk) {
   section("refusals: layers out of order and buffers short of the chunk's rows");
 }
 
-// Rows whose FFN intermediate peaks at about 2^-12 of their input's peak, and louder ones: rows of normal values
-// scaled by 2^-j, j = row % 16. The ANE quantizes the intermediate rows against their peak or a floor
-// (kIntermediateFloor in AneFfn.cpp) whose inverse fp16 holds. Every output is finite; the rows of each scale whose
-// intermediate peaks at kQuietRatio of their input's or more are within the bound, which small gate pre-activations
-// broke while the ANE took sigmoid's value (6.5% at 2^-2.6). Quieter rows' intermediate values approach fp16's least
-// normal value, below which the ANE's share of them fades (to 70% of their output from the GPU alone at 2^-11), so
-// their difference from the GPU alone is bounded against their input, as the residual stream they join holds it:
-// within kQuietError.
+// Rows from loud to quiet: the ANE quantizes intermediate rows against their peak or kIntermediateFloor, whose inverse
+// fp16 holds.
 constexpr double kQuietRatio = 0x1p-5, kQuietError = 0x1p-8;
 void quietRows(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   constexpr uint32_t kRows = AneFfn::kMaximumRows, kScales = 16;
@@ -921,7 +815,7 @@ void quietRows(MetalBackend &backend, const Linear &linear, const Model &model, 
     const double ratio = ratios[scale][ratios[scale].size() / 2];
     const auto rows = [&](uint64_t row, uint64_t) { return row % kScales == scale; };
     const auto [error, finite] = difference(expected, got, rows);
-    // The difference against the rows' inputs, which the residual stream they join holds at their scale.
+    // Against the rows' inputs, which the residual stream holds at their scale.
     double difference = 0.0, input = 0.0;
     for (uint64_t i = 0; i < got.size(); ++i) {
       if (!rows(i / kHidden, 0)) continue;
@@ -943,16 +837,13 @@ void quietRows(MetalBackend &backend, const Linear &linear, const Model &model, 
           "ones within 2^-8 of their input");
 }
 
-// A hidden channel of about 1e5 on every row, from four of the ANE's intermediate channels of the last layer whose up
-// rows are 1000 times larger, and the group of down's row of that channel over them larger to match: the ANE leaves
-// its tokens' scales to the join's fp32, where its fp16 output at full scale overflowed.
+// A channel of about 1e5 on every row, past fp16's range: the join applies the tokens' scales in fp32.
 void massiveChannel(MetalBackend &backend, const Linear &linear, const Chunk &chunk) {
   constexpr uint32_t kRows = AneFfn::kMaximumRows, kChannel = 1234, kFirst = 4096, kCount = 4;
   static_assert(kFirst >= kIntermediate / 2 && kFirst % 64 + kCount <= 64,
                 "the channels are the ANE's at share 0.5 and lie in one group of down's inputs");
   const Model model = mlxModel(backend);
-  // Scales the bf16 scales and biases of `row`'s 64-input groups [first, last) of the af4g64 `projection` by
-  // `factor`: its meta holds a scale and a bias per row and group (metal/abi/QuantFormat.h).
+  // Scales the bf16 scales and biases of `row`'s 64-input groups [first, last) of an af4g64 projection.
   const auto scale = [](const Projection &projection, uint32_t row, uint32_t first, uint32_t last, float factor) {
     auto *meta = static_cast<uint16_t *>(projection.blocks().segments.front().meta.contents());
     for (uint32_t group = first; group < last; ++group) {
@@ -988,14 +879,7 @@ void massiveChannel(MetalBackend &backend, const Linear &linear, const Chunk &ch
   section("massive channel: a hidden channel of about 1e5 from the ANE's channels finite and within the bound");
 }
 
-// Muse Glimmer's FFNs: rows of 6,656 values (13 simdgroups of ane_ffn_rotate, segments of 2560, 2560 and 1536 channels)
-// through Q4_K and Q5_K layers, each of whose outputs passes a post norm of epsilon 1e-8 and F32 weights before it adds
-// to the residual (AneFfn::End::PostNorm): the split adds its GPU part's down projection to rows of zeros and runs the
-// norm after its join. Metal allocates what plannedBytes plans, those rows of zeros more than a split of FFNs that end
-// on their residual; chunks of the least, a between, a two-step and the most rows lie within int8's error of the GPU
-// alone, which runs the same norm after its down projection (QwenTarget::addPrefillPostNormedFfn); two steps compute
-// bit for bit what their halves compute as commands of one step each, so that each step's norm follows its own join;
-// verify() passes every function; and a split of either end refuses an add of the other.
+// Muse Glimmer's FFNs end in a post norm: the split adds its GPU part to zeros and runs the norm after its join.
 void postNormed(MetalBackend &backend, const Linear &linear) {
   using namespace gguf_reference;
   Model model = blockModel(backend, "Muse Glimmer's shape", {{{Q4K, Q4K, Q4K}, {Q4K, Q4K, Q4K}, {Q5K, Q5K, Q4K}}},
@@ -1009,7 +893,7 @@ void postNormed(MetalBackend &backend, const Linear &linear) {
   const Chunk buffers = chunk(backend, AneFfn::kMaximumRows, kMuseHidden);
   const std::unique_ptr<AneFfn> two = splitOf(backend, model), one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
   const uint64_t planned = AneFfn::plannedBytes(model.layers, kShares, AneFfn::End::PostNorm),
-                 zeros = uint64_t{AneFfn::kMaximumRows} * kMuseHidden * sizeof(uint16_t),
+                 zeros = uint64_t{kShares.stepRows()} * kMuseHidden * sizeof(uint16_t),
                  allocated = two->allocatedBytes();
   if (allocated > planned || planned - allocated >= 4 * kHostPageBytes ||
       planned - AneFfn::plannedBytes(model.layers, kShares) < zeros)
@@ -1042,7 +926,7 @@ void postNormed(MetalBackend &backend, const Linear &linear) {
   std::cout << "  " << model.name << ": verified, " << 100.0 * error
             << "% from the GPU alone on the Neural Engine's part\n";
   if (two->retired()) fail(model.name + ": verify stopped the split: " + two->reason());
-  // An add of the other end, refused before it encodes anything.
+  // An add of the other end is refused before it encodes anything.
   const auto &[ffn, hidden] = buffers;
   CommandGraph graph;
   static_cast<void>(one->begin(AneFfn::Steps::One));
@@ -1063,8 +947,7 @@ void postNormed(MetalBackend &backend, const Linear &linear) {
           "other end refused");
 }
 
-// The idle release: the program unloaded (release()) and loaded again (restore()) computes what it computed before,
-// bit for bit; a release while a command is encoded, or committed and not finished, is refused.
+// A release and a restore change no bit; a release while a command is encoded or in flight is refused.
 void idle(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   constexpr uint32_t kRows = AneFfn::kMaximumRows;
   const std::unique_ptr<AneFfn> split = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
@@ -1102,9 +985,8 @@ void idle(MetalBackend &backend, const Linear &linear, const Model &model, const
   section("idle: the program unloaded and loaded again computes the same values; a command encoded, in flight or "
           "not finished refuses a release");
 }
-// A fault armed for the next split's program at the evaluation `faults` names in its first forward of `rows` rows: the
-// forward's results are unusable and the split stops, without failing its command, within the handoff's bound of
-// the evaluation's start, and the GPU alone then computes, bit for bit, what it computes on its own.
+// A fault stops the split within the handoff's bound without failing its command, and the GPU alone then computes what
+// it does on its own.
 void stops(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk,
            ane::ProgramInstrumentation::Faults faults, const std::string &what, uint32_t rows,
            std::string_view reason) {
@@ -1124,14 +1006,7 @@ void stops(MetalBackend &backend, const Linear &linear, const Model &model, cons
     fail(label + ": the GPU's forward after the split stopped differs from the GPU's alone");
 }
 
-// A Neural Engine slower than the GPU alone: every evaluation starts a lag after its event reaches its wait, twice the
-// longer of the GPU alone's layer of its rows and the Neural Engine's own evaluation of them as timed here, so that on
-// a fast GPU as on a slow one the lag is most of the time the evaluations take and alone makes them take twice what
-// trips the breaker, the GPU alone's layers. The breaker given those timings, its pause none long, pauses the split
-// at its first command, whose results are usable; the GPU alone runs the next command, computing, bit for bit, what
-// it computes on its own, and ends the pause; the probe after it loses too and stops the split for losing to the GPU
-// alone, with the Neural Engine's time over both split commands counted, lag and all; idle, the stopped split unloads
-// its program for good.
+// A lag at every evaluation makes the split lose on any GPU: it pauses at once and stops at the losing probe.
 void loses(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   constexpr uint32_t kRows = AneFfn::kMaximumRows;
   ane_ffn::ChunkTimings timings;
@@ -1170,24 +1045,22 @@ void loses(MetalBackend &backend, const Linear &linear, const Model &model, cons
   if (!split->reason().starts_with("losing to the GPU alone ("))
     fail("a slow Neural Engine: stopped for " + split->reason());
   const AneFfn::Served served = split->served();
-  // Each layer of a full chunk's command runs its two steps' evaluations.
+  // Each layer of a full chunk runs two evaluations.
   if (served.commands != 2 || served.evaluations != 2 * 2 * kLayers ||
-      !(served.milliseconds >= 0.9 * 2 * 2 * kLayers * lag.count()))
+      !(served.milliseconds >= 0.9 * 2 * kLayers * lag.count()))
     fail("a slow Neural Engine: served " + std::to_string(served.commands) + " commands, " +
          std::to_string(served.evaluations) + " evaluations in " + std::to_string(served.milliseconds) + " ms");
   const Forward after = forward(backend, linear, model, split.get(), chunk, kRows);
   if (!after.usable || after.bits != alone.bits)
     fail("a slow Neural Engine: the GPU's forward after the split stopped differs from the GPU's alone");
   if (split->served().commands != 2) fail("a slow Neural Engine: the stopped split counted a command");
-  // Its evaluations all reported, the stopped split unloads its program while idle, once, and keeps it unloaded.
+  // The stopped split unloads its program while idle, once.
   if (!split->release()) fail("a slow Neural Engine: the stopped split did not unload its program while idle");
   split->restore();
   if (split->release()) fail("a slow Neural Engine: the stopped split loaded its program again");
 }
 
-// A command whose submission throws starts none of its evaluations (AneFfn::commit submits it first): the split
-// stops for that, not for the evaluation armed to fail at the program's first enqueue, the backend stays healthy, and
-// the GPU alone then computes what it computes on its own.
+// A command whose submission throws starts none of its evaluations, and stops the split for that alone.
 void unsubmitted(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   constexpr uint32_t kRows = AneFfn::kMaximumRows;
   ane::ProgramInstrumentation::arm({.throwingEnqueue = 1});
@@ -1212,12 +1085,8 @@ void unsubmitted(MetalBackend &backend, const Linear &linear, const Model &model
     fail("unsubmitted: the GPU's forward after the split stopped differs from the GPU's alone");
 }
 
-// A split's program holds the functions of its shares alone (AneFfn::programRows): of one, one step's 13 from 512 to
-// 2048 rows; of both, one step's 5 to 1,024, whose last holds the chunks below two steps', and the halves' 5, which
-// Apple9's compiler takes. A command queues every evaluation before the GPU starts, which the ANE's client holds at
-// most 127 of (AneFfn::fits): a model's last layer runs on the GPU alone, so a split of 64 layers takes commands of two
-// steps, 126 evaluations, and one of 65 does not; one of 128 takes commands of one step, 127, and one of 129 none
-// (AneFfn::unsupported). A command of more is refused before any evaluation starts, not left to wait on the client.
+// A program holds its shares' functions alone (AneFfn::programRows). A command queues every evaluation once it is
+// submitted, and the ANE's client holds at most 127 (AneFfn::fits).
 void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   using Steps = AneFfn::Steps;
   const auto every = [](uint32_t least, uint32_t most) {
@@ -1233,7 +1102,6 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
   if (!AneFfn::fits(64, Steps::Two) || AneFfn::fits(65, Steps::Two) || !AneFfn::fits(128, Steps::One) ||
       AneFfn::fits(129, Steps::One) || AneFfn::fits(0, Steps::One))
     fail("the evaluations in flight bound commands other than those of (layers - 1) * steps <= 127");
-  // The model's three layers, again and again.
   const auto repeated = [&](uint32_t count) {
     std::vector<SwiGluProjections> layers;
     for (uint32_t layer = 0; layer < count; ++layer) layers.push_back(model.layers[layer % kLayers]);
@@ -1263,8 +1131,6 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
           "are the most the ANE holds in flight, and a command of 127 evaluations runs, one of 128 is refused");
 }
 
-// The split of the MLX and the GGUF model over normalized rows of normal values, and the numerics of rows the ANE's
-// fp16 barely holds.
 void split(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   const Model mlx = mlxModel(backend), gguf = ggufModel(backend);
@@ -1288,10 +1154,7 @@ void split(MetalBackend &backend) {
   section("stops: an infinity in the ANE's output stops the split");
 }
 
-// ---------------------------------------------------------------- faults
-// Each fault of an evaluation at layer 0, 1 and 2 of chunks of 512 and 700 rows, one step, and of 2048 rows, two
-// steps, the first step's evaluation of the layer, stops the split (stops()); an evaluation that signals the event
-// below its value leaves it there.
+// Each fault, at each layer, stops the split; an evaluation that signals its event below its value leaves it there.
 void faults(MetalBackend &backend) {
   using Faults = ane::ProgramInstrumentation::Faults;
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
@@ -1322,8 +1185,7 @@ void faults(MetalBackend &backend) {
     section(std::string("faults: ") + kind.name + " at each layer of chunks of 512, 700 and 2048 rows");
   }
 
-  // Calibration's timing (ane_ffn::Measurement) of a split whose evaluation fails, on the program of a split of one
-  // step, throws the Neural Engine's refusal, as verify() does, which a start counts (engine::finishAneFfn).
+  // Calibration's timing of a split whose evaluation fails throws the Neural Engine's refusal, as verify() does.
   ane::ProgramInstrumentation::arm({.failingEvaluation = 1});
   const std::string timed = test::thrown<ane::Refused>([&] {
     static_cast<void>(ane_ffn::Measurement(backend, linear, model.layers, buffers.ffn, buffers.hidden, nullptr)
@@ -1347,7 +1209,7 @@ void faults(MetalBackend &backend) {
   const Forward after = forward(backend, linear, model, split.get(), buffers, AneFfn::kMaximumRows);
   if (!after.usable || after.bits != alone.bits)
     fail("a failed reload: the GPU's forward after the split stopped differs from the GPU's alone");
-  // Idle, the stopped split unloads what a load that ran late may have left loaded, once, and keeps it unloaded.
+  // The stopped split unloads what a late load may have left loaded, once.
   if (!split->release()) fail("a failed reload: the stopped split did not unload its program while idle");
   split->restore();
   if (split->release()) fail("a failed reload: the stopped split loaded its program again");
@@ -1388,7 +1250,6 @@ void faults(MetalBackend &backend) {
   section("faults: an evaluation's signal below the event's value leaves it there");
 }
 
-// ---------------------------------------------------------------- the program
 using ane::Program;
 using test::AneSum;
 using test::thrown;
@@ -1396,8 +1257,7 @@ using test::thrown;
 const Program::Limits kLimits{std::chrono::seconds(120), {}};
 constexpr auto kEvaluationTimeout = std::chrono::seconds(10);
 
-// Purges the service's compilation of the program whose files are in
-// `directory`, as the service may on its own: its name is the service's key.
+// Purges the service's compilation of a program, as the service may on its own; the directory's name is its key.
 void purge(const std::filesystem::path &directory) {
   @autoreleasepool {
     id model = [(Class<AneTestModel>)NSClassFromString(@"_ANEModel")
@@ -1407,7 +1267,6 @@ void purge(const std::filesystem::path &directory) {
   }
 }
 
-// One evaluation of `binding` that reports success and sums the inputs.
 void evaluates(AneSum &sum, Program &program, const Program::Binding &binding, const std::string &what) {
   sum.fill(rng);
   const std::optional<bool> result = sum.evaluate(program, binding, kEvaluationTimeout);
@@ -1417,7 +1276,6 @@ void evaluates(AneSum &sum, Program &program, const Program::Binding &binding, c
     fail(what + ": the output is not the inputs' sum");
 }
 
-// What fails as a std::exception, an evaluation, and unload() and load().
 void programs(AneSum &sum, const std::filesystem::path &cache) {
   std::string message = thrown<std::runtime_error>([&] { Program broken("not a MIL program", {}, kLimits, cache); });
   if (message.find("ANE compilation failed") == std::string::npos) fail("an invalid MIL: " + message);
@@ -1470,8 +1328,7 @@ void limits(AneSum &sum, const std::filesystem::path &cache) {
   section("limits: 1 ns runs out, and a program comes up after it; an interrupted wait throws Interrupted");
 }
 
-// The cache's files: one of other bytes is written again, and one that cannot
-// be written leaves no partial file.
+// A cache file of other bytes is written again; one that cannot be written leaves no partial file.
 void cacheFiles(AneSum &sum) {
   const test::TemporaryDirectory cache("splash-ane-program");
   const std::string mil = sum.mil("sum_cached");

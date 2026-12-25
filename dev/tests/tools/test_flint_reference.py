@@ -21,9 +21,7 @@ F32 = gguf.GGMLQuantizationType.F32
 
 class LayoutTest(unittest.TestCase):
     def test_a_router_bias_as_llama_cpp_names_it_is_refused(self):
-        # The forward pass routes by the router's logits alone, so a router
-        # with a correction bias is not the model it computes. llama.cpp's
-        # converter writes that bias as gguf-py names it.
+        # The forward pass routes by the router's logits alone.
         bias = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.FFN_EXP_PROBS_B].format(bid=2)
         values = json.loads(METADATA.read_text())
         head = ("output.weight", [2, 3], F32, bytes(4 * 6))
