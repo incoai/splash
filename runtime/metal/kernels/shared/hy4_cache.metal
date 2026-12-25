@@ -34,7 +34,7 @@ inline void hy4_write_latent(device const bfloat *latents, constant Hy4CachePara
   if constexpr (is_same<CacheElement, bfloat>::value) {
     if (tid >= HY4_KEY_WIDTH / 4) return;
     device bfloat *base = reinterpret_cast<device bfloat *>(splash_kv_extent(entry, page) + p.kv.offset);
-    const ulong i = splash_kv_key_index<1, HY4_KEY_WIDTH>(page, 0, position % SplashKvPageTokens, tid * 4);
+    const ulong i = splash_kv_shared_index<HY4_KEY_WIDTH>(page, position % SplashKvPageTokens, tid * 4);
     *reinterpret_cast<device bfloat4 *>(base + i) = *reinterpret_cast<device const bfloat4 *>(latent + tid * 4);
   } else {
     using Row = SplashKvLatentRow<CacheElement, HY4_LATENT_WIDTH>;

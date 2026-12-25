@@ -3,19 +3,9 @@
 #include "metal/kernels/common/relative_attention_part.h"
 #include "metal/kernels/common/relative_attention_store.h"
 
-// Relative attention (ops::RelativeAttention): a prompt chunk's store of its
-// K/V, then its rows' attention; a decode step's attention, which stores its
-// lanes' own; and the commit of a step's accepted paths. The geometry is
-// Inkling-2-Mini's: 24 query heads over 8 KV heads of 128 dimensions. Each is
-// compiled for INT8 and BF16 pages and the rotated formats' (kv_paging.h
-// SPLASH_KV_ROTATED_FORMATS), whose parts rotate their queries, read 4-bit
-// codes expanded to int8 levels and turn their rows back from the values'
-// rotation before they round them (relative_attention_part.h).
+// The geometry is fixed: 24 query heads over 8 KV heads of 128 dimensions.
 
-// Bindings: the convolved K and V rows, the command's layout, the parameters
-// and its page tables (splash_attention_page_table). StagedCodes: the bytes
-// an INT8 page's codes stage in (RelativeAttentionStored::StagedBytes), a word
-// where BF16 and the rotated formats' pages stage none.
+// INT8 codes are staged in bytes; BF16 needs no stage, but the array may not be empty.
 #define RELATIVE_ATTENTION_STORE(Name, CacheElement, StagedCodes)                                              \
   kernel void Name(device const bfloat *keys [[buffer(0)]], device const bfloat *values [[buffer(1)]],        \
                    device const SplashLaneRows *layout [[buffer(2)]],                                         \
@@ -36,23 +26,8 @@ SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_STORE)
 #undef RELATIVE_ATTENTION_ROTATED_STORE
 #undef RELATIVE_ATTENTION_STORE
 
-// The attention: threadgroup splash_relative_attention_place's of a dispatch's
-// sequences, a split of a part of one KV head. It stages its part's queries
-// and states, reads its pages and ends its part (relative_attention_part.h).
-// Each part runs in the first of Forms that holds its rows, so that a lane's
-// few rows cost no more beside a wider lane's.
-//
-// For a decode step's lanes of one part a KV head it first stores, plainly,
-// the K/V of the lane's rows that lie on its pages. No other threadgroup of
-// the dispatch reads those slots, so nothing is handed over: the lane's part
-// is the only one of its KV head that reads the lane's pages (lanes of more
-// parts have theirs stored by a dispatch before,
-// ops::RelativeAttentionPlan::storesApart), a page is in one split's run alone,
-// by which the rows are taken here too (splash_relative_attention_run and
-// _stores, which execution_plans_test.cc walks), and the page is no other
-// lane's: lanes share whole pages of an earlier command's, which no command
-// writes (Cache::publishCommittedBlocks). Its own threads load them past
-// relative_attention_pages' device barrier.
+// One split of a part of one KV head. In a decode step it first stores the lane's own K/V without synchronisation: no
+// other threadgroup of the dispatch may read or write those slots.
 template <bool Decode, uint Window, typename CacheElement, class Lanes, class Scratch, class... Forms>
 inline void relative_attention_phase(
     device const bfloat *projection, device const bfloat *keys, device const bfloat *values,
@@ -70,8 +45,6 @@ inline void relative_attention_phase(
       group - sequence.first_slot, SPLASH_RELATIVE_ATTENTION_PARTS(sequence.row_bound), sequence.split_count);
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
   const uint fused = rows.rows * SplashRelativeGroup, first = place.part * MostRows;
-  // A part's merge holds SPLASH_RELATIVE_ATTENTION_SPLITS splits, fewer than
-  // the paged attention's contract allows.
   if (!splash_attention_contract_valid(params, sequence) || sequence.split_count > SPLASH_RELATIVE_ATTENTION_SPLITS ||
       place.kv_head >= SplashRelativeKvHeads || first >= fused)
     return;
@@ -81,8 +54,7 @@ inline void relative_attention_phase(
       relative_attention_run<Window>(part, sequence.split_count, place.split, relative.pass, relative.pass_pages,
                                      relative.passes[s]);
   if (run.begin >= run.end) return;
-  // The part's slots, its splits' partials, which the last of them to finish
-  // reads (split_reduce.h): no pointer but these coherent ones reaches them.
+  // The last split to finish reads the others' partials: reach them only through these coherent pointers.
   const uint index = place.kv_head * SPLASH_RELATIVE_ATTENTION_PARTS(sequence.row_bound) + place.part;
   const ulong slot = ulong(sequence.first_slot) + ulong(index) * sequence.split_count;
   device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
@@ -113,33 +85,27 @@ inline void relative_attention_phase(
   ((attended = attended || (part.active <= Forms::Rows && (attend(Forms()), true))), ...);
 }
 
-// The most rows of a step's pages, of one page after another, that any of
-// Forms takes.
+// The most rows of pages that a step of any of Forms takes.
 template <class... Forms> constexpr ushort relative_attention_page_rows() {
   ushort most = 0;
   ((most = Forms::Rows * Forms::Pages > most ? Forms::Rows * Forms::Pages : most), ...);
   return most;
 }
-// The most pages a step of any of Forms takes.
+// The most pages that a step of any of Forms takes.
 template <class... Forms> constexpr ushort relative_attention_most_pages() {
   ushort most = 0;
   ((most = Forms::Pages > most ? Forms::Pages : most), ...);
   return most;
 }
-// The fewest pages a step of any of Forms takes.
+// The fewest pages that a step of any of Forms takes.
 template <class... Forms> constexpr ushort relative_attention_step_pages() {
   ushort fewest = 0xffff;
   ((fewest = Forms::Pages < fewest ? Forms::Pages : fewest), ...);
   return fewest;
 }
 
-// Bindings: the projection rows, the convolved K and V rows and the learned
-// scales of the queries and states, the bias table
-// (SPLASH_RELATIVE_ATTENTION_TABLE_ROWS), the workspace's partials, statistics
-// and counters (zero before and after), the out-projection's input rows, its
-// table and the table's sums (other buffers of the dispatch without a table),
-// the command's tree rows (another buffer of the dispatch without), its
-// layout, the parameters and its page tables.
+// partials, statistics and counters: scratch; the counters must be zero before and are zero after.
+// out_table, out_sums and tree: when unused, bind any other buffer of the dispatch.
 #define RELATIVE_ATTENTION(Name, Decode, Window, CacheElement, QueryElement, Lanes, ...)                      \
   kernel void Name(device const bfloat *projection [[buffer(0)]], device const bfloat *keys [[buffer(1)]],    \
                    device const bfloat *values [[buffer(2)]], device const float *query_scale [[buffer(3)]],  \
@@ -153,35 +119,27 @@ template <class... Forms> constexpr ushort relative_attention_step_pages() {
                    constant SplashRelativeAttentionParams &params [[buffer(14)]],                             \
                    constant ulong *page_tables [[buffer(15)]], uint group [[threadgroup_position_in_grid]],   \
                    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { \
-    using Scratch = RelativeAttentionScratchOf<CacheElement, relative_attention_page_rows<__VA_ARGS__>(),       \
+    using Scratch = RelativeAttentionScratchOf<CacheElement, relative_attention_page_rows<__VA_ARGS__>(),      \
                                                QueryElement, relative_attention_most_pages<__VA_ARGS__>()>;   \
     threadgroup Scratch scratch;                                                                              \
     relative_attention_phase<Decode, Window, CacheElement, Lanes, Scratch, __VA_ARGS__>(                      \
         projection, keys, values, query_scale, relative_scale, table, partials, statistics, counters, hidden, \
         out_table, out_sums, tree, layout, params, page_tables, scratch, group, lane, sg);                    \
   }
-// For a full layer's whole history, its queries and states position-scaled,
-// and, _w1023, a sliding layer's window, unscaled; for prompt chunks and,
-// _lanes, for decode steps; INT8 pages with bf16 or INT8 queries and BF16
-// pages, in the lane layout of Apple10 and Apple11; and in Apple9's (_pairs),
-// whose GPUs score no INT8 queries. Each layout's forms are those that took
-// the least time on its GPUs. The rotated formats' pages take bf16 queries in
-// either layout: rot8's the forms of INT8's, and a format with a plane of
-// 4-bit codes (rot-k8v4, rot4) forms of two pages a step, whose plane tile
-// (RelativeAttentionPlaneScratch) fits threadgroup memory beside the rest.
+// _w1023: a sliding window. _lanes: decode steps. _pairs: Apple9's lane layout. q8q: INT8 queries. Each layout has the
+// forms that are fastest on its GPUs.
 #define RELATIVE_QUAD_FORMS RelativeAttentionForm<8, 4>, RelativeAttentionForm<16, 2>, RelativeAttentionForm<32, 2>
 #define RELATIVE_PAIR_FORMS \
   RelativeAttentionForm<8, 4>, RelativeAttentionForm<16, 4>, RelativeAttentionForm<24, 4>, RelativeAttentionForm<32, 2>
-#define RELATIVE_PLANE_FORMS RelativeAttentionForm<16, 2>, RelativeAttentionForm<32, 2>
+#define RELATIVE_LEVEL_FORMS RelativeAttentionForm<16, 2>, RelativeAttentionForm<32, 2>
 static_assert(relative_attention_step_pages<RELATIVE_QUAD_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES &&
                   relative_attention_step_pages<RELATIVE_PAIR_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES &&
-                  relative_attention_step_pages<RELATIVE_PLANE_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES,
+                  relative_attention_step_pages<RELATIVE_LEVEL_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES,
               "a plan counts a step's pages as the fewest any form takes");
-// A rotated format's forms in a layout, by whether it has a plane of 4-bit
-// codes.
+// Formats of 4-bit codes take two pages a step, whose levels fit threadgroup memory beside the rest.
 #define RELATIVE_ROTATED_FORMS_SplashKvR8(Layout) RELATIVE_##Layout##_FORMS
-#define RELATIVE_ROTATED_FORMS_SplashKvRK8V4(Layout) RELATIVE_PLANE_FORMS
-#define RELATIVE_ROTATED_FORMS_SplashKvR4(Layout) RELATIVE_PLANE_FORMS
+#define RELATIVE_ROTATED_FORMS_SplashKvRK8V4(Layout) RELATIVE_LEVEL_FORMS
+#define RELATIVE_ROTATED_FORMS_SplashKvR4(Layout) RELATIVE_LEVEL_FORMS
 #define RELATIVE_ATTENTION_ROTATED(Format, CacheElement, Suffix, Decode, Window)                              \
   RELATIVE_ATTENTION(relative_attention_##Format##Suffix, Decode, Window, CacheElement, bfloat, MatmulLaneQuads, \
                      RELATIVE_ROTATED_FORMS_##CacheElement(QUAD))                                             \
@@ -208,14 +166,12 @@ RELATIVE_ATTENTION_FORMATS(_lanes_w1023, true, 1023)
 #undef RELATIVE_ROTATED_FORMS_SplashKvR4
 #undef RELATIVE_ROTATED_FORMS_SplashKvRK8V4
 #undef RELATIVE_ROTATED_FORMS_SplashKvR8
-#undef RELATIVE_PLANE_FORMS
+#undef RELATIVE_LEVEL_FORMS
 #undef RELATIVE_PAIR_FORMS
 #undef RELATIVE_QUAD_FORMS
 #undef RELATIVE_ATTENTION
 
-// The path commit (kernels/common/kv_path_commit.h) of the pages relative
-// attention stores: its KV heads, values dimension-major
-// (ops::RelativeAttention::addPathCommit).
+// These pages store values dimension-major.
 PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, SplashRelativeKvHeads, SplashRelativeHeadDim, int8_t, false)
 PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, SplashRelativeKvHeads, SplashRelativeHeadDim, bfloat, false)
 #define RELATIVE_ATTENTION_ROTATED_COMMIT(Format, CacheElement, ...)                                           \

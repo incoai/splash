@@ -7,6 +7,7 @@
 #include "ops/KernelSelection.hpp"
 #include "ops/LaneTable.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -147,7 +148,8 @@ void Hy4MtpOps::addResidual(metal::CommandGraph &graph, metal::MetalBuffer branc
 
 void Hy4DflyOps::addBlock(metal::CommandGraph &graph, metal::MetalBuffer anchors, metal::MetalBuffer tokens,
                           metal::MetalBuffer positions, const Hy4DflyParams &p) {
-  if (!p.lanes || p.lanes > SPLASH_MAXIMUM_BATCH_WIDTH || p.rows != p.lanes * HY4_DFLY_BLOCK)
+  if (!p.lanes || p.lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !p.block || p.block > HY4_DFLY_BLOCK ||
+      p.rows != p.lanes * p.block)
     throw std::invalid_argument("invalid Hy4 DFly block");
   requireBytes(anchors, uint64_t{p.lanes} * 4, "Hy4 DFly anchors");
   requireBytes(tokens, uint64_t{p.rows} * 4, "Hy4 DFly tokens");
@@ -159,10 +161,12 @@ void Hy4DflyOps::addBlock(metal::CommandGraph &graph, metal::MetalBuffer anchors
 void Hy4DflyOps::addFuse(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer fused,
                          metal::MetalBuffer gate, metal::MetalBuffer x, const Hy4DflyParams &p) {
   const uint64_t values = uint64_t{p.rows} * p.width;
-  if (!values) throw std::invalid_argument("invalid Hy4 DFly input");
+  if (!values || !p.fusion_slots || p.fusion_slots > HY4_DFLY_FUSION_SLOTS || p.rows % p.lanes)
+    throw std::invalid_argument("invalid Hy4 DFly input");
   requireBytes(embedding, values * sizeof(uint16_t), "Hy4 DFly embedding");
   requireBytes(fused, uint64_t{p.lanes} * p.width * sizeof(uint16_t), "Hy4 DFly fusion");
-  requireBytes(gate, uint64_t{p.width} * sizeof(float), "Hy4 DFly fusion gate");
+  requireBytes(gate, uint64_t{std::min(p.fusion_slots, p.rows / p.lanes)} * p.width * sizeof(float),
+               "Hy4 DFly fusion gate");
   requireBytes(x, values * sizeof(float), "Hy4 DFly residual");
   graph.add("hy4_dfly_fuse", {std::move(embedding), std::move(fused), std::move(gate), std::move(x)}, p,
             {roundedGroups(p.width, 256), p.rows, 1}, {256, 1, 1});
@@ -232,6 +236,18 @@ void Hy4DflyOps::addCorrect(metal::CommandGraph &graph, metal::MetalBuffer block
             {roundedGroups(p.width, 256), p.lanes, 1}, {256, 1, 1});
 }
 
+void Hy4DflyOps::addLogits(metal::CommandGraph &graph, metal::MetalBuffer out, metal::MetalBuffer low,
+                           metal::MetalBuffer logits, const Hy4DflyParams &p) {
+  if (!p.lanes || !p.vocabulary || !p.rank || p.rank > HY4_DFLY_MOST_RANK || p.rank % 4)
+    throw std::invalid_argument("invalid Hy4 DFly logit correction");
+  requireBytes(out, uint64_t{p.vocabulary} * p.rank * sizeof(uint16_t), "Hy4 DFly correction rows");
+  requireBytes(low, uint64_t{p.lanes} * p.rank * sizeof(uint16_t), "Hy4 DFly correction rank");
+  requireBytes(logits, uint64_t{p.lanes} * p.vocabulary * sizeof(float), "Hy4 DFly logits");
+  constexpr uint32_t threads = 256, rows = threads / 32 * HY4_DFLY_LOGIT_ROWS;
+  graph.add("hy4_dfly_logits", {std::move(out), std::move(low), std::move(logits)}, p,
+            {roundedGroups(p.vocabulary, rows), 1, 1}, {threads, 1, 1});
+}
+
 void Hy4Latent::addKv(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer norm,
                       metal::MetalBuffer output, uint32_t rows, uint32_t first, float epsilon, float theta,
                       metal::MetalBuffer positions, bool bf16Input) {
@@ -262,7 +278,7 @@ void Hy4Latent::addQueryRope(metal::CommandGraph &graph, metal::MetalBuffer inpu
 
 void Hy4Latent::addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weight,
                            metal::MetalBuffer output, FloatOutput destination, Hy4PerHeadParams p,
-                           const KernelCalibration &calibration, metal::MetalBuffer gate) {
+                           const KernelCalibration &calibration, metal::MetalBuffer gate, bool prefill) {
   const uint64_t vectors = uint64_t{p.rows} * p.heads;
   if (!vectors || !p.input_width || p.input_width % 8 || !p.output_width || p.output_width % 8 ||
       p.input_stride < p.input_width || p.output_stride < p.output_width ||
@@ -279,8 +295,10 @@ void Hy4Latent::addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input,
                          "Hy4 gate logits");
   const std::string_view suffix = gate ? "_gate" : destination == FloatOutput::BFloat16 ? "_bf16" : "_f32";
   const bool mma = selectPerHeadProjection(calibration, p.rows) == PerHeadProjectionTile::Mma;
+  // A prompt chunk's attention tiles take 256 rows, fewer than a decode
+  // step of the most lanes may hold, so the chunk says so.
   constexpr uint32_t maxDecodeRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
-  const bool wide = p.rows > maxDecodeRows;
+  const bool wide = p.rows > maxDecodeRows || (prefill && p.rows >= HY4_HEAD_MPP_ROWS);
   // A prefill tile of bf16 activations runs on the matmul units of a device
   // with neural accelerators, reading whole HY4_HEAD_MPP_ROWS-row tiles of its
   // input; elsewhere it takes the simdgroup tile of 16 rows.
@@ -445,7 +463,7 @@ void Hy4Indexer::addPool(metal::CommandGraph &graph, const Hy4IndexBindings &bin
   requireBytes(gate, bytes, "Hy4 index gate");
   requireBytes(ape, HY4_INDEX_GROUP * HY4_INDEX_WIDTH * sizeof(float), "Hy4 index APE");
   requireBytes(norm, HY4_INDEX_WIDTH * sizeof(float), "Hy4 index compressor norm");
-  std::vector<metal::MetalBuffer> bindings{value, gate, ape, norm};
+  metal::BufferList bindings{value, gate, ape, norm};
   const LaneTable tables =
       laneTable({checkLanes(pending, bind.params.sequence_count, pendingBytes, "Hy4 index pending rows"),
                  checkLanes(bind.indices, bind.params.sequence_count, sizeof(SplashKvPage), "Hy4 index tables")});
@@ -467,7 +485,7 @@ void Hy4Indexer::addPending(metal::CommandGraph &graph, const Hy4IndexBindings &
   requireBytes(value, bytes, "Hy4 index value");
   requireBytes(gate, bytes, "Hy4 index gate");
   if (retained) requireBytes(retained, bind.params.sequence_count * sizeof(uint32_t), "Hy4 index retained rows");
-  std::vector<metal::MetalBuffer> bindings{value, gate, retained ? retained : value};
+  metal::BufferList bindings{value, gate, retained ? retained : value};
   const LaneTable tables =
       laneTable({checkLanes(pendingIn, bind.params.sequence_count, pendingBytes, "Hy4 index pending input"),
                  checkLanes(pendingOut, bind.params.sequence_count, pendingBytes, "Hy4 index pending output")});
@@ -488,7 +506,7 @@ void Hy4Indexer::addScores(metal::CommandGraph &graph, const Hy4IndexBindings &b
   requireBytes(queries, uint64_t{p.rows} * HY4_INDEX_HEADS * HY4_INDEX_WIDTH * sizeof(uint16_t), "Hy4 index queries");
   requireBytes(weights, uint64_t{p.rows} * HY4_INDEX_HEADS * sizeof(float), "Hy4 index weights");
   requireBytes(scores, uint64_t{p.rows} * p.score_stride * sizeof(float), "Hy4 index scores");
-  std::vector<metal::MetalBuffer> bindings{queries, weights};
+  metal::BufferList bindings{queries, weights};
   const LaneTable tables = laneTable({checkLanes(bind.indices, p.sequence_count, sizeof(SplashKvPage), "Hy4 index tables")});
   bindings.push_back(scores);
   bindings.push_back(bind.laneRows ? bind.laneRows : scores);

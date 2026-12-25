@@ -30,7 +30,7 @@ void Engram::addHash(metal::CommandGraph &graph, metal::MetalBuffer tokens, meta
   requireBytes(offsets, uint64_t{params.layers} * per * sizeof(int64_t), "Engram hash offsets");
   requireBytes(rows, uint64_t{params.rows} * params.layers * per * sizeof(uint32_t), "Engram hash rows");
   requireBytes(tokenMap, uint64_t{params.vocabulary} * sizeof(int32_t), "Engram token map");
-  std::vector<metal::MetalBuffer> buffers{std::move(tokens), std::move(prior), std::move(tokenMap),
+  metal::BufferList buffers{std::move(tokens), std::move(prior), std::move(tokenMap),
       std::move(multipliers), std::move(primes), std::move(offsets), std::move(rows)};
   if (packedLanes) buffers.push_back(std::move(packedLanes));
   const char *pipeline = buffers.size() == 8 ? "hy4_engram_hash_packed" : "hy4_engram_hash";

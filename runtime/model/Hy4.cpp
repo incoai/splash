@@ -77,7 +77,7 @@ Hy4LayerWeights readLayer(WeightFile &file, const Hy4Layout &layout, const MoeEx
          format.projection(file, hidden, layout.expertIntermediateSize, "ffn-shared-down")},
     };
   } else {
-    layer.ffn = Hy4DenseWeights{
+    layer.ffn = QwenDenseFfnWeights{
         format.projection(file, layout.intermediateSize, hidden, "ffn-gate"),
         format.projection(file, layout.intermediateSize, hidden, "ffn-up"),
         format.projection(file, hidden, layout.intermediateSize, "ffn-down"),
@@ -95,8 +95,7 @@ Hy4Weights loadHy4LayersAndHead(Hy4Layout layout, GgufTargetLoader &loader, cons
   for (uint32_t index = 0; index < layout.layers; ++index) {
     WeightFile file = loader.layer(index);
     result.layers.push_back(readLayer(file, layout, experts, index));
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.head();
@@ -104,8 +103,7 @@ Hy4Weights loadHy4LayersAndHead(Hy4Layout layout, GgufTargetLoader &loader, cons
     result.finalNorm = format.norm(file, layout.hiddenSize, "final-norm");
     result.logitsProjection = format.projection(file, layout.vocabularySize, layout.hiddenSize, "logits");
     result.logitsProjection.destination = ops::FloatOutput::Float32;
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   return result;
 }
@@ -234,7 +232,7 @@ SparseRowStoreOptions streamedTableRows(const Hy4Layout &layout) {
   return {.prefetchRows = (kPrefillGroupChunks + 1) * stageRows, .stageRows = stageRows};
 }
 
-Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const QwenTargetFiles &files) {
+Hy4Weights loadTargetWeights(metal::MetalBackend &backend, Hy4Layout layout, const QwenTargetFiles &files) {
   requireHy4Layout(layout);
   const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files);
   if (!gguf) throw WeightStoreError("Hy4-flash loads from a GGUF only");
@@ -247,8 +245,7 @@ Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const 
   {
     WeightFile file = loader.embedding();
     result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   result.experts = experts.store;
   if (const SparseRowStoreOptions &rows = loader.tableOptions(); rows.cacheBytes) {
@@ -286,21 +283,18 @@ void loadHy4MtpWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTar
     mtp.inputProjection = format.projection(file, hidden, 2 * hidden, "mtp-eh-proj");
     mtp.headNorm = format.norm(file, hidden, "mtp-head-norm");
     mtp.layer = readLayer(file, layout, &experts, layout.layers);
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   if (result.layers.empty()) {
     WeightFile file = loader.head();
     result.logitsProjection = format.projection(file, layout.vocabularySize, layout.hiddenSize, "logits");
     result.logitsProjection.destination = ops::FloatOutput::Float32;
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   if (result.layers.empty()) {
     WeightFile file = loader.embedding();
     result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
   result.mtp->actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
@@ -316,11 +310,21 @@ void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTa
   const uint32_t hidden = layout.hiddenSize, heads = Hy4DflyLayout::heads;
   const uint32_t headOutput = heads * d.valueHeadDimension;
   auto &dfly = result.dfly.emplace();
+  uint32_t correctionWidth = hidden;
   {
     const GgufTensor *gate = loader.file().find("blk.0.ffn_gate.weight");
     if (!gate) throw WeightStoreError("the Hy4 DFly GGUF has no blk.0.ffn_gate");
     dfly.intermediateSize = static_cast<uint32_t>(gate->rows());
+    if (const GgufTensor *correction = loader.file().find("dfly.correction_gate.weight"))
+      correctionWidth = static_cast<uint32_t>(correction->rows());
+    const Hy4DflyVariant variant = hy4DflyVariant(loader.file());
+    dfly.blockSlots = variant.blockSlots;
+    dfly.fusionSlots = variant.fusionSlots;
+    dfly.sampleFromAnchor = variant.sampleFromAnchor;
+    dfly.correctionRank = variant.correctionRank;
+    dfly.confidenceWithCorrection = variant.confidenceWithCorrection;
   }
+  const uint32_t rank = dfly.correctionRank;
   for (uint32_t index = 0; index < Hy4DflyLayout::layers; ++index) {
     WeightFile file = loader.layer(index);
     Hy4LayerWeights &layer = dfly.layers.emplace_back();
@@ -337,35 +341,37 @@ void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTa
     layer.attentionSinks = floats(file, heads, "dfly-attention-sinks");
     layer.postAttentionNorm = format.norm(file, hidden, "dfly-post-attention-norm");
     layer.ffnNorm = format.norm(file, hidden, "dfly-ffn-norm");
-    layer.ffn = Hy4DenseWeights{
+    layer.ffn = QwenDenseFfnWeights{
         format.projection(file, dfly.intermediateSize, hidden, "dfly-ffn-gate"),
         format.projection(file, dfly.intermediateSize, hidden, "dfly-ffn-up"),
         format.projection(file, hidden, dfly.intermediateSize, "dfly-ffn-down"),
     };
-    file.finish();
-    dfly.files.push_back(file.record());
+    dfly.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.head();
     dfly.fusionEmbeddingNorm = format.norm(file, hidden, "dfly-fusion-enorm");
     dfly.fusionHiddenNorm = format.norm(file, hidden, "dfly-fusion-hnorm");
     dfly.fusionProjection = format.projection(file, hidden, 2 * hidden, "dfly-fusion-eh-proj");
-    dfly.fusionGate = floats(file, hidden, "dfly-fusion-gate");
+    dfly.fusionGate = floats(file, uint64_t{dfly.fusionSlots} * hidden, "dfly-fusion-gate");
     dfly.correctionHiddenNorm = format.norm(file, hidden, "dfly-correction-hidden-norm");
     dfly.correctionEmbeddingNorm = format.norm(file, hidden, "dfly-correction-embed-norm");
-    dfly.correctionGate = format.projection(file, hidden, 2 * hidden, "dfly-correction-gate");
-    dfly.correctionUp = format.projection(file, hidden, 2 * hidden, "dfly-correction-up");
-    dfly.correctionDown = format.projection(file, hidden, hidden, "dfly-correction-down");
+    dfly.correctionGate = format.projection(file, correctionWidth, 2 * hidden, "dfly-correction-gate");
+    dfly.correctionUp = format.projection(file, correctionWidth, 2 * hidden, "dfly-correction-up");
+    dfly.correctionDown = format.projection(file, rank ? rank : hidden, correctionWidth, "dfly-correction-down");
+    if (rank) {
+      dfly.correctionOut = readFloatSegment(file, "dfly-correction-out");
+      dfly.correctionScale = floats(file, HY4_DFLY_BLOCK - 1, "dfly-correction-scale");
+    }
     dfly.finalNorm = format.norm(file, hidden, "dfly-final-norm");
-    file.finish();
-    dfly.files.push_back(file.record());
+    dfly.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.embedding();
-    dfly.confidence = floats(file, hidden, "dfly-confidence");
+    dfly.confidence =
+        floats(file, hidden + (dfly.confidenceWithCorrection ? rank : 0), "dfly-confidence");
     dfly.confidenceBias = floats(file, 1, "dfly-confidence-bias");
-    file.finish();
-    dfly.files.push_back(file.record());
+    dfly.files.push_back(file.finish());
   }
   dfly.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
 }

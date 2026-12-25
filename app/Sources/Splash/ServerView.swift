@@ -4,11 +4,7 @@ import UniformTypeIdentifiers
 /// The width of the Server screen's column.
 private let column: CGFloat = 640
 
-/// The Server screen, where the window opens: the models on this Mac to pick from, how they
-/// start, the suggested ones this Mac can run to download, and, under them all, what runs with
-/// Start, Stop and Switch. Models start and change here, from the menu bar's panel
-/// (`MenuBarPanel`) and from the composer (`EngineSlot`), with the same launch options and by the
-/// same rule (`AppState.canStart`).
+/// The models on this Mac, how they start, the suggested ones to download, and what runs.
 struct ServerView: View {
     @Environment(AppState.self) private var state
     @State private var download: DownloadTarget?
@@ -33,10 +29,7 @@ struct ServerView: View {
     }
 }
 
-/// The Server screen's sections, in the hierarchy of its page (`GroupedPage`), where they change
-/// shape as one: rows and sections fade in and out as the models, downloads and options change, the
-/// rows after them moving along; as the server's stage changes too, as the rest of the window does
-/// (`MainView`).
+/// The sections change shape as one: rows fade in and out, and the rows after them move along.
 private struct ServerSections: View {
     @Environment(AppState.self) private var state
     let advanced: Bool
@@ -45,8 +38,10 @@ private struct ServerSections: View {
     var body: some View {
         let suggestions = state.catalog.suggestions(memory: Catalog.memory)
         let installedNames = Set(state.installed.map { state.catalog.name(of: $0.id) })
-        let available = suggestions.filter {
-            !installedNames.contains($0.name) && $0.id != state.installer.model && $0.id != state.arriving
+        let incomplete = state.incomplete
+        let available = suggestions.filter { variant in
+            !installedNames.contains(variant.name) && variant.id != state.installer.model && variant.id != state.arriving
+                && !incomplete.contains { $0.id == variant.id }
         }
         let first = state.installed.isEmpty
         let failed = if case .failed = state.server.phase { true } else { false }
@@ -67,9 +62,7 @@ private struct ServerSections: View {
                                   action: ("Try Again", state.retryKey))
                     }
                     if case .failed(let message) = state.server.phase, let model = state.server.model {
-                        // What its failure says would help: a start that would fit, or, for files on
-                        // this Mac Splash can't serve, the start without the projector or draft
-                        // chosen for them, else taking them off the list.
+                        // Offers what its failure says would help.
                         NoticeRow(title: "\(state.displayName(of: model)) ran into a problem", message: message,
                                   log: .server, dismiss: state.server.dismissFailure,
                                   action: state.server.remedy.map { remedy in (remedy.title, { state.retry(model, with: remedy) }) })
@@ -80,21 +73,21 @@ private struct ServerSections: View {
                         switch state.installer.work {
                         case .download:
                             NoticeRow(title: "\(name) couldn’t download", message: failure.message, log: .downloads,
-                                      dismiss: state.installer.dismissFailure,
+                                      dismiss: state.installer.dismiss,
                                       action: ("Download Again", { state.download(failure.model) }))
                         case .component(let kind, let model):
                             NoticeRow(title: "Couldn’t download \(failure.model) for \(state.displayName(of: model))",
-                                      message: failure.message, log: .downloads, dismiss: state.installer.dismissFailure,
+                                      message: failure.message, log: .downloads, dismiss: state.installer.dismiss,
                                       action: state.isInstalled(model) ? ("Download Again", {
                                           state.downloadComponent(kind, repo: failure.model, for: model)
                                       }) : nil)
                         case .check:
                             NoticeRow(title: "Splash couldn’t check \(name) for updates", message: failure.message,
-                                      log: .downloads, dismiss: state.installer.dismissFailure,
+                                      log: .downloads, dismiss: state.installer.dismiss,
                                       action: ("Check Again", { state.checkForUpdates(failure.model) }))
                         case .removal:
                             NoticeRow(title: "Splash couldn’t delete \(name)", message: failure.message, log: .downloads,
-                                      dismiss: state.installer.dismissFailure)
+                                      dismiss: state.installer.dismiss)
                         }
                     }
                     if let finished = state.installer.finished {
@@ -102,9 +95,12 @@ private struct ServerSections: View {
                     }
                     ForEach(awaitingVision) { model in
                         // One download at a time, and the model that runs is updated once stopped.
-                        let serving = state.serving(model.id)
+                        let serving = state.serving(model.id), update = serving ? "Stop it, then update" : "Update"
+                        // Whether these towers read the one an earlier release refused shows once it is inspected.
                         NoticeRow(quietSymbol: "photo", title: "\(state.displayName(of: model.id)) is installed text only",
-                                  message: "Splash serves its images now. \(serving ? "Stop it, then update" : "Update") it to add its vision tower.",
+                                  message: model.refusedTowerSources == nil
+                                      ? "Splash serves its images now. \(update) it to add its vision tower."
+                                      : "Splash reads more vision towers now. \(update) it to check whether it can serve images.",
                                   action: serving || !state.ready || state.installer.running
                                       ? nil : ("Update", { state.checkForUpdates(model.id) }))
                     }
@@ -120,16 +116,19 @@ private struct ServerSections: View {
                     if first && state.findingCachedModels { findingModels }
                 }
             }
-            if !first {
+            if !first || !incomplete.isEmpty {
                 GroupedSection {
                     ForEach(state.installed) { model in
                         ModelRow(model: model) { download = .component($0, model: model.id) }
                     }
+                    ForEach(incomplete) { IncompleteRow(model: $0) }
                 } header: {
                     SectionTitle(text: "Models on This Mac")
                 } footer: {
-                    otherModels
+                    if !first { otherModels }
                 }
+            }
+            if !first {
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
             }
             GroupedSection {
@@ -147,7 +146,7 @@ private struct ServerSections: View {
             }
         }
         .transition(Motion.comingAndGoing)
-        .animation(Motion.settle, value: Layout(installed: state.installed.map(\.id), downloading: state.installer.running,
+        .animation(Motion.settle, value: Layout(installed: (state.installed + incomplete).map(\.id), downloading: state.installer.running,
                                                 warming: warming, failure: state.installer.failure?.message,
                                                 finished: state.installer.finished != nil,
                                                 keyProblem: state.keyProblem, finding: state.findingCachedModels,
@@ -155,10 +154,7 @@ private struct ServerSections: View {
         .animation(Motion.settle, value: state.server.stage)
     }
 
-    /// What the screen holds besides the server's stage: the models, a download, a start's warm-up,
-    /// a problem or what a check or a deletion did, and the launch options, those the family of the
-    /// model picked uses; the model picked is not in it, so that picking one of the same family is
-    /// immediate.
+    /// Not the model picked, so that picking one of the same family is immediate.
     private struct Layout: Equatable {
         var installed: [String]
         var downloading: Bool
@@ -214,9 +210,7 @@ private struct ServerSections: View {
     }
 }
 
-/// Under the screen, in two lines: the model running, or the one picked, and what it does, with
-/// what to do next: start it or try again, cancel, stop, switch to the one picked, restart with
-/// changed options, open a coding agent, or chat.
+/// Under the screen: the model that runs or is picked, what it does, and what to do next.
 private struct ControlBar: View {
     @Environment(AppState.self) private var state
 
@@ -410,10 +404,7 @@ struct RequestLog: View {
         }
     }
 
-    /// How many requests the model answered, as the status counts them and the menu bar's panel
-    /// says, the tokens they wrote and read, those taken from the cache, and the rows of `requests`
-    /// running; none before the first. The rows are no count of the requests answered: they keep
-    /// the latest 1,000 (`ServedRequest.kept`), and those refused too.
+    /// Nil before the first request. The rows are no count of the answered: they keep the latest 1,000 (`ServedRequest.kept`).
     static func totals(_ activity: Server.Activity, requests: [ServedRequest]) -> String? {
         guard activity.served > 0 || !requests.isEmpty else { return nil }
         let running = requests.count(where: \.running)
@@ -424,11 +415,7 @@ struct RequestLog: View {
     }
 }
 
-/// A request as a line: when it came; while it runs, a spinner and how far it has got, reading
-/// its prompt or answering, or why it waits; once it ended, the tokens it wrote, how fast, how soon
-/// and from how much prompt, or that it was cancelled, or why it failed, or that it runs again on
-/// the restarted engine, in a row of its own, the server's line a hover away, or that it ended,
-/// where that line never came.
+/// How far a request has got or why it waits; once it ended, its tokens and speed, or why it failed or runs again.
 private struct RequestRow: View {
     let request: ServedRequest
 
@@ -535,8 +522,7 @@ struct SectionTitle: View {
     }
 }
 
-/// Something that ended: why it failed, or how it went, in a line or three, with any log and a way
-/// out.
+/// Something that ended: why it failed, or how it went, with any log and a way out.
 private struct NoticeRow: View {
     @Environment(AppState.self) private var state
     /// In place of the warning sign, the quieter symbol of something that only says how it went.
@@ -562,7 +548,7 @@ private struct NoticeRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                    .lineLimit(3)
+                    .lineLimit(4)
                     .help(message)
             }
             Spacer(minLength: 12)
@@ -655,9 +641,7 @@ private struct WarmupRow: View {
     }
 }
 
-/// A model on this Mac, to pick for Start: its name, and under it its Hugging Face ID, which tells its
-/// variants apart, and its size; what the server does with it and the check of the one picked at
-/// the right.
+/// A model to pick for Start, with its Hugging Face ID, which tells its variants apart.
 private struct ModelRow: View {
     @Environment(AppState.self) private var state
     let model: InstalledModel
@@ -697,12 +681,7 @@ private struct ModelRow: View {
                     .opacity(selected ? 1 : 0)
                     .animation(selected ? Motion.quick : nil, value: selected)
             }
-            // Its words change in place, and the room they take from the name and the ID with
-            // them: animated with the page, a phrase that came or grew (Starting…, Warming up ·
-            // 3 of 10) slid in over the check, the ID's line, cut anew, morphed off its row over
-            // the next one, and a phrase that faded drew over the rows moving past it. The row
-            // moves with the page as one (`geometryGroup`), its content laid out in it at once;
-            // without the group, its content would leave the row for where it ends up.
+            // Its words change in place and the row moves as one: animated apart, a phrase would slide over the check.
             .transaction { $0.animation = nil }
             .geometryGroup()
         }
@@ -719,15 +698,7 @@ private struct ModelRow: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(state.catalog.about(of: model.id) ?? model.id)
         .contextMenu { actions }
-        // The question goes where its answer no longer could, as a start begun from the menu bar.
-        .onChange(of: state.canDelete(model.id)) { _, can in if !can { deleting = false } }
-        .confirmationDialog("Delete \(state.displayName(of: model.id))?", isPresented: $deleting) {
-            Button("Delete", role: .destructive) { state.delete(model.id) }
-        } message: {
-            Text("This removes the model’s files\(model.bytes.map { " (\(Format.size($0)))" } ?? "") from the Hugging Face cache "
-                + "used by the splash command and other apps. Splash keeps files shared with other models "
-                + "and any drafts or LoRA adapters downloaded separately.")
-        }
+        .modifier(Deletion(model: model, asks: $deleting))
     }
 
     /// The row menu and right click offer the same per-model choices.
@@ -837,6 +808,59 @@ private struct ModelRow: View {
     }
 }
 
+/// The question to delete a model, asked of its row.
+private struct Deletion: ViewModifier {
+    @Environment(AppState.self) private var state
+    let model: InstalledModel
+    @Binding var asks: Bool
+
+    func body(content: Content) -> some View {
+        content
+            // The question goes where its answer no longer could, as a start begun from the menu bar.
+            .onChange(of: state.canDelete(model.id)) { _, can in if !can { asks = false } }
+            .confirmationDialog("Delete \(state.displayName(of: model.id))?", isPresented: $asks) {
+                Button("Delete", role: .destructive) { state.delete(model.id) }
+            } message: {
+                let files = model.missingFrom == nil ? "the model’s files\(model.bytes.map { " (\(Format.size($0)))" } ?? "")"
+                    : "what is left of the model’s files"
+                Text("This removes \(files) from the Hugging Face cache "
+                    + "used by the splash command and other apps. Splash keeps files shared with other models "
+                    + "and any drafts or LoRA adapters downloaded separately.")
+            }
+    }
+}
+
+/// A model installed here whose files are gone, to download again.
+struct IncompleteRow: View {
+    @Environment(AppState.self) private var state
+    let model: InstalledModel
+    @State private var deleting = false
+
+    func words(_ catalog: Catalog) -> (title: String, message: String) {
+        let folder = ((model.missingFrom ?? "") as NSString).abbreviatingWithTildeInPath
+        return ("\(catalog.name(of: model.id)) · Files missing",
+                "\(model.id): files are gone from \(folder). Download it again, or connect the disk it was on.")
+    }
+
+    var body: some View {
+        let words = words(state.catalog)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            NoticeRow(title: words.title, message: words.message,
+                      action: state.ready && !state.installer.running ? ("Download Again", { state.download(model.id) }) : nil)
+            RowMenuButton(trailing: 0) { actions }
+        }
+        .contextMenu { actions }
+        .modifier(Deletion(model: model, asks: $deleting))
+    }
+
+    @ViewBuilder private var actions: some View {
+        CopyModelID(id: model.id)
+        Divider()
+        Button("Delete…", role: .destructive) { deleting = true }
+            .disabled(!state.canDelete(model.id))
+    }
+}
+
 private struct SuggestedRow: View {
     @Environment(AppState.self) private var state
     let variant: Catalog.Variant
@@ -864,10 +888,7 @@ private struct SuggestedRow: View {
     }
 }
 
-/// What a check for updates or a deletion did, as the installer reported it: the model downloaded
-/// what had moved on, which its next start uses, had it all, couldn't be checked or updated, where
-/// the log says why, or was deleted, freeing the space its files took unless other models or tools
-/// use them.
+/// What a check for updates or a deletion did, as the installer reported it.
 private struct FinishedRow: View {
     @Environment(AppState.self) private var state
     let model: String
@@ -876,7 +897,7 @@ private struct FinishedRow: View {
     var body: some View {
         let words = Installer.words(result, name: state.displayName(of: model))
         NoticeRow(quietSymbol: words.done ? "checkmark.circle.fill" : "exclamationmark.circle.fill", title: words.title,
-                  message: words.detail, log: words.done ? nil : .downloads, dismiss: state.installer.dismissFinished)
+                  message: words.detail, log: words.done ? nil : .downloads, dismiss: state.installer.dismiss)
     }
 }
 

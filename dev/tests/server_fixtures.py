@@ -141,15 +141,6 @@ class TextTokenizer:
         return "".join(self.texts[token] for token in token_ids)
 
 
-def streamed(tokenizer, token_ids, tags=()):
-    """The CallbackStreamer of an output of token_ids that ended, through
-    `tokenizer`, its chat format's `tags` read as tags."""
-    streamer = backend_api.CallbackStreamer(tokenizer, lambda _text: None, tags=tags)
-    streamer.put_tokens(token_ids)
-    streamer.end()
-    return streamer
-
-
 def grammar_tokenizers():
     """A tokenizer with a token per byte, the call and thinking delimiters
     and <eos>, and its llguidance tokenizer, to compile and match grammars."""
@@ -329,6 +320,7 @@ class PassthroughStreamer:
         self.tokenizer = tokenizer
         self.callback = callback
         self.stop_sequence = None
+        self.text_starts = ()
 
     def put_tokens(self, token_ids):
         text = self.tokenizer.decode(token_ids)
@@ -337,16 +329,6 @@ class PassthroughStreamer:
 
     def end(self):
         pass
-
-    @staticmethod
-    def count_reasoning_tokens(
-        _chat_format, _thinking, _tool_calls=False, _answering=False
-    ):
-        return 0
-
-    @staticmethod
-    def reasoning_open(_chat_format, _thinking, _tool_calls=False, _answering=False):
-        return False
 
 
 class Plan:
@@ -441,8 +423,8 @@ class FakeCall:
         try:
             self.on_event(self, event)
         except Exception as error:
-            if self.callback_error is None:
-                self.callback_error = error
+            self.callback_error = engine_runtime._without_frames(error)
+            self.on_event = None
             self.cancel()
 
     def complete(self, *, result=None, error=None):
@@ -1199,7 +1181,7 @@ class Harness:
         runtime,
         tokenizer=None,
         queue_size=4,
-        timeout=2,
+        timeout=15,
         max_context=128,
         lanes=2,
         model="test-model",
@@ -1265,8 +1247,14 @@ class Harness:
         )
         self.thread.start()
 
+    def connection(self):
+        """A client that waits longer than the server lets a request take."""
+        return http.client.HTTPConnection(
+            *self.server.server_address, timeout=self.app.request_timeout + 3
+        )
+
     def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self.connection()
         if headers is None:
             headers = {"Content-Type": "application/json"} if body is not None else {}
         data = json.dumps(body) if body is not None else None
@@ -1277,7 +1265,7 @@ class Harness:
         return response.status, response.getheader("Content-Type"), payload
 
     def raw_post(self, payload, length):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self.connection()
         connection.putrequest("POST", "/v1/chat/completions")
         connection.putheader("Content-Type", "application/json")
         connection.putheader("Content-Length", str(length))
@@ -1288,7 +1276,7 @@ class Harness:
         return response.status, body
 
     def open_stream(self, path, body):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self.connection()
         connection.request(
             "POST",
             path,
@@ -1584,18 +1572,6 @@ def document_block(payload=None, **fields):
         },
         **fields,
     }
-
-
-def full_render_limits():
-    """The worker's limits for a request whose budget is untouched."""
-    return documents.RenderLimits(
-        documents.MAX_PAGES,
-        documents.MAX_PAGE_PIXELS,
-        documents.MAX_TEXT_CHARACTERS,
-        documents.MAX_RENDERED_BYTES,
-        documents.MAX_REQUEST_DOCUMENT_BYTES,
-        documents.MAX_PAGES,
-    )
 
 
 def empty_page_cache():

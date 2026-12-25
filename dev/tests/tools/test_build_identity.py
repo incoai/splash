@@ -153,9 +153,7 @@ class CompileConfigurationTests(unittest.TestCase):
     FLAG_SETS = (
         ("ENGINE_CXXFLAGS", "engine/engine/Status.o"),
         ("PROD_METALFLAGS", "metal/shared/rope.air"),
-        ("ENGINE_TEST_CXXFLAGS", "engine-tests/ane-ffn-calibration"),
-        ("TEST_METALFLAGS", "engine-tests/metal-backend.air"),
-        ("ENGINE_SANITIZER_CXXFLAGS", "sanitizers/ane-ffn-calibration-asan-ubsan"),
+        ("PROD_METALFLAGS", "engine-tests/metal_backend_test.air"),
     )
 
     def make(self, *arguments):
@@ -201,6 +199,12 @@ class CompileConfigurationTests(unittest.TestCase):
             "    stream.write(str(output) + '\\n')\n"
         )
         return compiler, log
+
+    def tools(self, compiler):
+        return [
+            f"{name}={sys.executable} {compiler}"
+            for name in ("CXX", "METAL", "METALLIB", "AR")
+        ]
 
     def build_files(self, root):
         """Copy the build's own files into root, a checkout of only the
@@ -252,17 +256,13 @@ class CompileConfigurationTests(unittest.TestCase):
                     self.assertEqual(self.query(build_arg, target), 0)
 
     def test_partial_builds_and_links_with_one_output_timestamp(self):
-        # Exercise the actual Make graph without compiling the whole engine.
-        # This tool records invocations and pins every output to the same time,
-        # making configuration tests independent of the host's timestamp tick.
+        # The actual Make graph, with a tool that records invocations and pins every
+        # output to one time.
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             build = directory / "build"
             compiler, log = self.recording_compiler(directory)
-            options = [f"BUILD={build}"] + [
-                f"{name}={sys.executable} {compiler}"
-                for name in ("CXX", "METAL", "METALLIB", "AR")
-            ]
+            options = [f"BUILD={build}", *self.tools(compiler)]
 
             def calls():
                 return log.read_text().splitlines()
@@ -272,7 +272,6 @@ class CompileConfigurationTests(unittest.TestCase):
                 "engine-tests/vision-encoder",
                 "engine-tests/attention-sweep",
                 "engine-tests/metal-backend.metallib",
-                "sanitizers/ane-ffn-calibration-asan-ubsan",
                 "engine-tests/backend-benchmark",
             )
             targets = [str(build / name) for name in outputs]
@@ -296,7 +295,10 @@ class CompileConfigurationTests(unittest.TestCase):
 
             splash, engine = targets[0], str(build / "engine/libsplash.a")
             kernels = str(build / "splash.metallib")
-            test_kernels = (targets[3], str(build / "engine-tests/metal-backend.air"))
+            test_kernels = (
+                targets[3],
+                str(build / "engine-tests/metal_backend_test.air"),
+            )
             # A C++ flag leaves the kernels' recorded configuration current,
             # and a Metal flag the engine's.
             for flags, target, rebuilds, keeps in (
@@ -307,8 +309,7 @@ class CompileConfigurationTests(unittest.TestCase):
                     (kernels,),
                 ),
                 ("PROD_METALFLAGS=-O0", splash, (kernels,), (engine,)),
-                ("TEST_METALFLAGS=-O0", targets[3], test_kernels, ()),
-                ("ENGINE_SANITIZER_CXXFLAGS=-O0", targets[4], (targets[4],), ()),
+                ("PROD_METALFLAGS=-O0", targets[3], test_kernels, ()),
             ):
                 with self.subTest(flags=flags):
                     for configuration in ([flags], []):
@@ -335,10 +336,7 @@ class CompileConfigurationTests(unittest.TestCase):
                 path.write_text("// fixture\n")
             build = root / "build"
             compiler, log = self.recording_compiler(root)
-            options = ["-C", str(root), f"BUILD={build}"] + [
-                f"{name}={sys.executable} {compiler}"
-                for name in ("CXX", "METAL", "METALLIB", "AR")
-            ]
+            options = ["-C", str(root), f"BUILD={build}", *self.tools(compiler)]
             startup = str(build / "engine/main.o")
             status = str(build / "engine/engine/Status.o")
             header = build / "engine/BuildIdentity.hpp"
@@ -362,164 +360,88 @@ class CompileConfigurationTests(unittest.TestCase):
             arguments = json.loads(Path(startup).read_text())
             self.assertEqual(arguments[arguments.index("-include") + 1], str(header))
 
+    def test_a_package_ships_a_carried_engine_of_its_own_sources_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_files(root)
+            engine = root / "build/splash"
+            engine.parent.mkdir()
+            carried = ["-o", "install-environment", "-o", "build/splash"]
+            package = ["-C", str(root), *carried, "PYTHON=true", "package"]
+            engine.write_text("src-" + "0" * 64)
+            refused = self.make(*package)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("build/splash embeds build identities", refused.stderr)
+            stamp = json.loads((root / "build/engine/build-identity.json").read_text())
+            engine.write_text(stamp["build_id"])
+            self.build(*package)
+
     def test_metal_input_removal_and_restore_rebuild_only_affected_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.build_files(root)
-            kernel_root = Path("runtime/metal/kernels")
-            # The Q8 tests' kernels: the attention, a prompt chunk's, the list
-            # of a step's splits, the path commit and the sparse ones, beside
-            # the tests' own K/V store.
-            q8_sources = [
-                kernel_root / name
-                for name in (
-                    "shared/paged_attention.metal",
-                    "prefill/chunk_attention.metal",
-                    "shared/attention_splits.metal",
-                    "shared/kv_path_commit.metal",
-                    "shared/sparse_attention.metal",
-                )
-            ]
-            # Every test library a MetalBackend loads links the kernel that
-            # ends residency; q8-attention.metallib is loaded by raw MTLDevice
-            # tests.
-            residency_source = kernel_root / "shared/residency.metal"
-            removed_source = kernel_root / "shared/removed.metal"
-            removed_header = kernel_root / "common/removed.h"
-            store_source = Path("dev/tests/engine/attention_store_test.metal")
-            for relative in (
-                *q8_sources,
-                residency_source,
+            removed_source = root / "runtime/metal/kernels/shared/removed.metal"
+            removed_header = root / "runtime/metal/kernels/common/removed.h"
+            for path in (
                 removed_source,
                 removed_header,
-                store_source,
-                Path("runtime/engine/Status.cpp"),
-                Path("dev/tests/engine/metal_backend_test.metal"),
+                root / "runtime/metal/kernels/shared/residency.metal",
+                root / "runtime/engine/Status.cpp",
+                root / "dev/tests/engine/metal_backend_test.metal",
             ):
-                path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("// fixture\n")
 
             build = root / "build"
             compiler, log = self.recording_compiler(root)
-            options = ["-C", str(root), f"BUILD={build}"] + [
-                f"{name}={sys.executable} {compiler}"
-                for name in ("CXX", "METAL", "METALLIB", "AR")
-            ]
-            library = str(build / "splash.metallib")
-            attention = str(build / "engine-tests/q8-attention.metallib")
+            options = ["-C", str(root), f"BUILD={build}", *self.tools(compiler)]
             native = str(build / "engine/engine/Status.o")
-            unrelated = str(build / "engine-tests/metal-backend.metallib")
-            targets = (library, attention, native, unrelated)
-            production_airs = {
-                str(
-                    build
-                    / "metal"
-                    / source.relative_to(kernel_root).with_suffix(".air")
-                )
-                for source in (*q8_sources, residency_source, removed_source)
-            }
-            # The tests' store includes the kernel headers too.
-            test_airs = {
-                str(
-                    build
-                    / "engine-tests/kernels"
-                    / source.relative_to(kernel_root).with_suffix(".air")
-                )
-                for source in q8_sources
-            } | {str(build / "engine-tests/attention-store-test.air")}
-            residency_air = str(build / "engine-tests/kernels/shared/residency.air")
+            library = str(build / "splash.metallib")
+            removed_air = str(build / "metal/shared/removed.air")
+            airs = {removed_air, str(build / "metal/shared/residency.air")}
+            # It links the tests' kernels beside production's.
+            test_library = str(build / "engine-tests/production-and-test.metallib")
+            tests = {str(build / "engine-tests/metal_backend_test.air"), test_library}
+            targets = (native, library, test_library)
 
             def rebuild(*selected):
                 before = log.read_text().splitlines() if log.exists() else []
                 self.build(*options, *selected)
                 return set(log.read_text().splitlines()[len(before) :])
 
-            rebuild(*targets)
+            self.assertEqual(rebuild(*targets), {native, library, *airs, *tests})
             self.assertEqual(rebuild(*targets), set())
             # A test rule's change leaves production current.
             with (root / "dev/native.mk").open("a") as rules:
                 rules.write("# test rule\n")
-            self.assertEqual(self.query(*options, library, native), 0)
-            self.assertEqual(self.query(*options, unrelated), 1)
-            self.assertIn(unrelated, rebuild(*targets))
-            (root / removed_source).unlink()
-            before = self.snapshot(build)
-            self.assertEqual(self.query(*options, library), 1)
-            self.assertEqual(self.query(*options, native, unrelated), 0)
-            dry = self.make("-n", *options, *targets)
-            self.assertEqual(dry.returncode, 0, dry.stderr)
-            self.assertEqual(self.snapshot(build), before)
-            self.assertEqual(rebuild(*targets), {library})
-            removed_air = str(build / "metal/shared/removed.air")
-            self.assertNotIn(removed_air, json.loads(Path(library).read_text()))
+            self.assertEqual(self.query(*options, native, library), 0)
+            self.assertEqual(rebuild(*targets), tests)
 
-            (root / removed_source).write_text("// fixture\n")
-            self.assertEqual(rebuild(*targets), {library})
-            self.assertIn(removed_air, json.loads(Path(library).read_text()))
-            (root / removed_header).unlink()
-            self.assertEqual(self.query(*options, library, attention), 1)
-            self.assertEqual(rebuild(attention), test_airs | {attention})
-            # Updating the shared test library must not mark the production
-            # library current, even with identical output timestamps.
-            self.assertEqual(self.query(*options, library), 1)
-            self.assertEqual(rebuild(library), production_airs | {library})
-            self.assertEqual(rebuild(native, unrelated), {residency_air})
+            for restore in (False, True):
+                if restore:
+                    removed_source.write_text("// fixture\n")
+                else:
+                    removed_source.unlink()
+                before = self.snapshot(build)
+                self.assertEqual(self.query(*options, library), 1)
+                self.assertEqual(self.query(*options, native), 0)
+                dry = self.make("-n", *options, *targets)
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                self.assertEqual(self.snapshot(build), before)
+                self.assertEqual(rebuild(*targets), {library, *tests})
+                for linked in (library, test_library):
+                    inputs = json.loads(Path(linked).read_text())
+                    self.assertEqual(removed_air in inputs, restore)
 
-            (root / removed_header).write_text("// fixture\n")
-            self.assertEqual(rebuild(library), production_airs | {library})
-            self.assertEqual(self.query(*options, attention), 1)
-            self.assertEqual(rebuild(attention), test_airs | {attention})
-            self.assertEqual(rebuild(native, unrelated), {residency_air})
-            self.assertEqual(self.query(*options, *targets), 0)
+            removed_header.unlink()
+            self.assertEqual(rebuild(test_library), {*airs, *tests})
+            # Updating the test library must not mark the production library
+            # current, even with identical output timestamps.
+            self.assertEqual(rebuild(*targets), {library})
+            removed_header.write_text("// fixture\n")
+            self.assertEqual(rebuild(library), {*airs, library})
+            self.assertEqual(rebuild(*targets), tests)
             self.assertEqual(rebuild(*targets), set())
-
-    def test_a_removed_kernel_header_recompiles_every_test_air_over_the_headers(self):
-        # Every test AIR whose own rule lists the kernel headers, as the make
-        # database names it; the Q8 and residency AIRs, which the kernels'
-        # pattern rule builds, are the test above's.
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.build_files(root)
-            header = Path("runtime/metal/kernels/common/removed.h")
-            (root / header).parent.mkdir(parents=True)
-            (root / header).write_text("// fixture\n")
-            build = root / "build"
-            compiler, log = self.recording_compiler(root)
-            options = ["-C", str(root), f"BUILD={build}"] + [
-                f"{name}={sys.executable} {compiler}"
-                for name in ("CXX", "METAL", "METALLIB", "AR")
-            ]
-            database = self.make("-pn", *options, "platform-check")
-            self.assertEqual(database.returncode, 0, database.stderr)
-            outputs = set()
-            for target, prerequisites in re.findall(
-                r"^(\S+): (.*)$", database.stdout, re.MULTILINE
-            ):
-                prerequisites = prerequisites.split("|")[0].split()
-                if (
-                    target.startswith(str(build / "engine-tests"))
-                    and target.endswith(".air")
-                    and "%" not in target
-                    and str(header) in prerequisites
-                ):
-                    outputs.add(target)
-                    for source in prerequisites:
-                        if source.startswith("dev/"):
-                            path = root / source
-                            path.parent.mkdir(parents=True, exist_ok=True)
-                            path.write_text("// fixture\n")
-            self.assertTrue(outputs)
-
-            def rebuild():
-                before = log.read_text().splitlines() if log.exists() else []
-                self.build(*options, *sorted(outputs))
-                return set(log.read_text().splitlines()[len(before) :])
-
-            self.assertEqual(rebuild(), outputs)
-            self.assertEqual(rebuild(), set())
-            (root / header).unlink()
-            self.assertEqual(rebuild(), outputs)
 
     def test_refused_host_step_kernel_leaves_the_build_a_warning(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -574,16 +496,12 @@ class CompileConfigurationTests(unittest.TestCase):
         ("METAL_CONFIG_DIGEST", "HOST_STEP_LIB"),
         ("PRODUCTION_AIR_CONFIG", "PRODUCTION_AIRS"),
         ("PRODUCTION_LIB_CONFIG", "LIB"),
-        ("NATIVE_CONFIG_DIGEST", "PRODUCTION_FLAG_TOOLS"),
         ("TEST_CONFIG_DIGEST", "TEST_CONFIG_TARGETS"),
-        ("SANITIZER_CONFIG_DIGEST", "SANITIZER_CONFIG_TARGETS"),
         ("TEST_KERNEL_CONFIG", "TEST_KERNEL_CONFIG_TARGETS"),
     )
 
     def test_every_groups_outputs_are_judged_against_their_own_configuration(self):
-        # One tool call judges every group's outputs: every output recorded
-        # with its own group's configuration is current, and every output
-        # recorded with the previous group's is stale.
+        # In one tool call.
         def database(build):
             result = self.make("-pn", f"BUILD={build}", "platform-check")
             self.assertEqual(result.returncode, 0, result.stderr)

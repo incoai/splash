@@ -109,19 +109,9 @@ std::string familyValues(const std::filesystem::path &fixtures) {
         formats.push_back(facts.format);
         continue;
       }
-      // A rotated format a family refuses: one of two widths, which
-      // Hy4-flash's latent rows, a token's key and value at once, cannot
-      // hold, or any where its attention kernels do not read them (Muse
-      // Glimmer's).
       if (kv::rotated(facts.format)) {
-        const std::string why =
-            kv.sharedKeyValue
-                ? " stores keys and values at two widths, and " + std::string(family.family) +
-                      " keeps one row a token as both its key and its value"
-                : std::string(" takes KV heads a power of two of at least 32 dimensions wide and attention kernels "
-                              "that read them rotated");
-        require(refusal == "--kv-format " + std::string(facts.name) + why + "; " + std::string(family.family) +
-                               " takes " + kv::formatChoices(own.kvFormats),
+        require(refusal == "--kv-format " + std::string(facts.name) + " has no attention kernels for " +
+                               std::string(family.family) + ", which takes " + kv::formatChoices(own.kvFormats),
                 std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " +
                     refusal.value_or("none"));
         continue;

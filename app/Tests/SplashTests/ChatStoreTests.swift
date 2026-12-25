@@ -3,13 +3,11 @@ import Testing
 
 @testable import Splash
 
-/// The chats as the app keeps them: what a message the server refuses takes back of its chat and
-/// gives back to the composer, and what an earlier app reads of their files.
+/// The chats as the app keeps them, through every outcome of a message sent.
 @MainActor
 @Suite(.serialized)
 struct ChatStoreTests {
-    /// A chat this app writes, the 1.6.0 app reads, which requires every message's images: an
-    /// empty list, once they are files of their own.
+    /// The 1.6.0 app requires every message's `images`, though images are now files of their own.
     @Test func the160AppReadsTheChatsThisOneWrites() throws {
         struct Message160: Decodable {
             let id: UUID
@@ -41,8 +39,6 @@ struct ChatStoreTests {
         #expect(read.title == "Renamed" && read.messages.map(\.images) == [[]] && read.messages.map(\.text) == ["Read this"])
     }
 
-    /// A message the server refuses goes back to the composer before what was typed there since,
-    /// which stays; a reply asked again gives no text back.
     @Test func aRefusedMessageGoesBackBeforeWhatWasTypedSince() {
         let files = FileManager.default.temporaryDirectory.appending(path: "splash-draft-\(UUID().uuidString)")
         let draft = Draft(files: files, kept: files.appending(path: "Drafts.plist")) { nil }
@@ -58,8 +54,6 @@ struct ChatStoreTests {
         #expect(draft.text == "Summarize this")
     }
 
-    /// A message the server refuses comes out of its chat as the chat is now: a pin and a name
-    /// given while the server read it stay, on disk too, and the chat goes back to its place.
     @Test func aRefusalTakesBackItsMessageAndKeepsWhatChangedMeanwhile() async throws {
         let fake = try RefusingServer(["answer", "refuse"])
         defer { fake.close() }
@@ -82,8 +76,6 @@ struct ChatStoreTests {
         #expect(read.messages == chat.messages && read.title == "Renamed" && read.pinned != nil)
     }
 
-    /// A refusal that comes once its chat is deleted leaves the chat deleted, on disk too, and
-    /// gives nothing back to the composer: the message went with the chat.
     @Test func aRefusalAfterADeleteLeavesTheChatDeleted() async throws {
         let fake = try RefusingServer(["answer", "refuse"])
         defer { fake.close() }
@@ -95,8 +87,7 @@ struct ChatStoreTests {
         store.send("refuse this", attachments: [], to: fake.target) { _ in refusals += 1 }
         try await waitFor(fake.holding, "the server to hold the message")
         fake.release()
-        // The main thread, where the reply takes the refusal in, held until the chat is deleted:
-        // the refusal has come by then, as it can just before a Delete.
+        // Holds the main thread, which takes the refusal in, until the chat is deleted.
         let deadline = ContinuousClock.now + .seconds(10)
         while !fake.refused && ContinuousClock.now < deadline { usleep(10_000) }
         try #require(fake.refused)
@@ -108,8 +99,6 @@ struct ChatStoreTests {
         #expect(ChatStore(folder: fake.chats).conversations.isEmpty)
     }
 
-    /// An answer asked again that the server refuses gives the earlier one back, in the chat as it
-    /// is now: a pin given meanwhile stays.
     @Test func aRefusedRetryGivesTheEarlierAnswerBack() async throws {
         let fake = try RefusingServer(["answer", "refuse"])
         defer { fake.close() }
@@ -131,24 +120,20 @@ struct ChatStoreTests {
     }
 }
 
-/// A new chat is no chat until the server takes its first message, and a message is its chat's from
-/// then on: every state the chats go through as a message is sent, held by the server, and then
-/// refused, lost, stopped, taken or failed.
 extension ChatStoreTests {
-    /// What the chats show: those listed, in the list's order, the open one, and its messages.
     struct Shown: Equatable {
         var listed: [UUID] = []
         var open: UUID?
         var messages: [String] = []
     }
 
-    /// The chats on disk in `folder`, once `store` has written what it changed so far.
+    /// The chats on disk, once `store` has written its changes.
     private func written(_ store: ChatStore, in folder: URL) -> [Conversation] {
         store.flush()
         return ChatStore(folder: folder).conversations
     }
 
-    /// A chat with one exchange, last changed `ago` seconds ago, written in `folder`.
+    /// A chat with one exchange, last changed `ago` seconds ago.
     private func saved(_ title: String, ago: Double, in folder: URL) throws -> Conversation {
         let chat = Conversation(title: title, updated: .now - ago, messages: [
             ChatMessage(role: .user, text: title), ChatMessage(role: .assistant, text: "Yes."),
@@ -158,10 +143,31 @@ extension ChatStoreTests {
         return chat
     }
 
-    /// The first message of a new chat the server refuses leaves no chat: none is listed, open or
-    /// written while the server holds the message, nor once it has refused it, and the refusal
-    /// gives the composer, which still holds the message, only why. Sent again and taken, the
-    /// chat is listed once, open and written, from when the server takes it.
+    @Test func aChatTheDiskDidNotTakeIsWrittenLater() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let chats = try ["Bread", "Kyoto", "Rye"].map { try saved($0, ago: 0, in: folder) }
+        let store = ChatStore(folder: folder)
+        func writable(_ writable: Bool) throws {
+            try FileManager.default.setAttributes([.posixPermissions: writable ? 0o700 : 0o500], ofItemAtPath: folder.path)
+        }
+        try writable(false)
+        for chat in chats.prefix(2) { store.rename(chat.id, to: "Renamed") }
+        try await waitFor(store.unsaved == Set(chats.prefix(2).map(\.id)), "both chats told unsaved")
+        #expect(written(store, in: folder).allSatisfy { $0.title != "Renamed" })
+
+        try writable(true)
+        store.delete([chats[1].id])
+        try await waitFor(store.unsaved.isEmpty, "the one left to be saved as room came")
+        #expect(written(store, in: folder).map(\.title).sorted() == ["Renamed", "Rye"], "a deleted chat stays gone")
+
+        try writable(false)
+        store.rename(chats[2].id, to: "Renamed")
+        try await waitFor(!store.unsaved.isEmpty, "the third chat told unsaved")
+        try writable(true)
+        #expect(written(store, in: folder).map(\.title) == ["Renamed", "Renamed"], "the quit writes it")
+    }
+
     @Test func aNewChatIsNoChatUntilTheServerTakesItsFirstMessage() async throws {
         let fake = try RefusingServer(["refuse", "take"])
         defer { fake.close() }
@@ -190,9 +196,7 @@ extension ChatStoreTests {
         #expect(written(store, in: fake.chats).map(\.id) == [chat.id])
     }
 
-    /// The server takes a request by starting its response: a request that waits for the engine
-    /// gets the response's start and a keepalive, and its new chat is kept from then on, though
-    /// the reply has not begun.
+    /// Starting the response takes the request, though the reply has not begun.
     @Test func aNewChatIsKeptOnceTheServerStartsItsResponse() async throws {
         let fake = try RefusingServer(["wait"])
         defer { fake.close() }
@@ -213,15 +217,12 @@ extension ChatStoreTests {
         #expect(shown.each(\.listed) == [[], [id]] && shown.each(\.open) == [nil, id])
     }
 
-    /// A first message that never reaches the server, or whose connection goes without a byte of
-    /// a response, leaves no chat either, and says why.
     @Test func aNewChatTheServerNeverAnswersWasNeverKept() async throws {
         let fake = try RefusingServer(["drop"])
         defer { fake.close() }
         let store = ChatStore(folder: fake.chats)
         let shown = Seen { Shown(of: store) }
         var refusals: [ChatStore.Refused] = []
-        // A port nothing listens on, as a server that has just gone leaves it.
         let nowhere = ChatTarget(url: URL(string: "http://127.0.0.1:\(freePort())")!, model: "a/b", acceptsImages: false, effort: "")
         store.send("Hello", attachments: [], to: nowhere) { refusals.append($0) }
         try await waitFor(store.streaming == nil, "the connection to fail")
@@ -233,8 +234,6 @@ extension ChatStoreTests {
         #expect(shown.values == [Shown()] && written(store, in: fake.chats).isEmpty)
     }
 
-    /// A request that fails once the server has taken it leaves its chat, the new one too, with
-    /// the answer saying why, as it does a later message: nothing goes back to the composer.
     @Test func aFailureOnceTheServerTookItStaysInTheChat() async throws {
         let fake = try RefusingServer(["fail"])
         defer { fake.close() }
@@ -253,9 +252,6 @@ extension ChatStoreTests {
         #expect(written(store, in: fake.chats).first?.messages.last?.error == "The engine stopped")
     }
 
-    /// Stopped while the server holds it, as Stop, a switch of models and a quit stop it, a first
-    /// message leaves no chat, in the list or on disk, and gives the composer, which still holds
-    /// it, nothing: nor why, as there is no why.
     @Test func aFirstMessageStoppedBeforeTheServerTakesItLeavesNoChat() async throws {
         let fake = try RefusingServer(["take"])
         defer { fake.close() }
@@ -267,13 +263,9 @@ extension ChatStoreTests {
         store.stop()
         try await waitFor(store.streaming == nil, "the stop")
         #expect(refusals == 0 && shown.values == [Shown()])
-        // As the app quits: what it has written is all there is.
         #expect(written(store, in: fake.chats).isEmpty)
     }
 
-    /// Another chat opened while the server holds a new chat's first message stays open as the
-    /// server takes it: the new chat joins the list at its top. The new chat open again by then,
-    /// as New Chat leaves it, the chat taken opens.
     @Test func anotherChatOpenedMeanwhileStaysOpen() async throws {
         let fake = try RefusingServer(["take", "take"])
         defer { fake.close() }
@@ -289,11 +281,9 @@ extension ChatStoreTests {
         #expect(store.selection == other.id)
         let new = try #require(store.conversations.first { $0.id != other.id })
         #expect(store.conversations.map(\.id) == [new.id, other.id] && new.messages.map(\.text) == ["Hello", "Answer"])
-        // Only ever the other chat's two states, a new chat open or it, until the new one is listed.
         #expect(shown.values.filter { $0.listed == [other.id] }.allSatisfy { $0 == there || $0 == Shown(listed: [other.id]) })
         #expect(shown.values.filter { $0.listed != [other.id] }.allSatisfy { $0.listed == [new.id, other.id] && $0.open == other.id })
 
-        // New Chat again while the server holds the message: one new chat, which the chat taken opens.
         store.newChat()
         store.send("Again", attachments: [], to: fake.target)
         try await waitFor(fake.holding, "the server to hold the message")
@@ -306,12 +296,6 @@ extension ChatStoreTests {
         #expect(store.current?.messages.map(\.text) == ["Again", "Answer"])
     }
 
-    /// A new chat's first message that comes to nothing opens the new chat again, where the
-    /// composer, which still holds it, says why: refused once another chat is open, its server
-    /// not to be reached, the other chat opened before the connection fails, and stopped from
-    /// elsewhere, as a switch of models stops it, which gives the composer nothing but the
-    /// message it holds, to edit. No chat is kept of it, in the list or on disk. Left under the
-    /// other chat, the message was that chat's to send, its reason unsaid there.
     @Test func aFirstMessageThatComesBackOpensTheNewChat() async throws {
         let fake = try RefusingServer(["refuse", "take"])
         defer { fake.close() }
@@ -327,7 +311,6 @@ extension ChatStoreTests {
         try await waitFor(store.streaming == nil, "the refusal")
         #expect(store.selection == nil && refusals.map(\.reason) == ["Request body too large"])
 
-        // A port nothing listens on, as a server that has just gone leaves it.
         let nowhere = ChatTarget(url: URL(string: "http://127.0.0.1:\(freePort())")!, model: "a/b", acceptsImages: false, effort: "")
         store.send("Hello", attachments: [], to: nowhere) { refusals.append($0) }
         store.selection = other.id
@@ -341,17 +324,10 @@ extension ChatStoreTests {
         store.stop()
         try await waitFor(store.streaming == nil, "the stop")
         #expect(store.selection == nil && refusals.count == 2)
-        // Only ever the other chat as it was, open or under the new chat.
         #expect(shown.values.allSatisfy { $0 == there || $0 == Shown(listed: [other.id]) })
         #expect(shown.values.last == Shown(listed: [other.id]) && written(store, in: fake.chats) == [other])
     }
 
-    /// A later message that comes to nothing comes back to its chat, which opens again where
-    /// another was opened meanwhile, for the composer to hold it there, and say why: refused, its
-    /// server not to be reached, the other chat opened before the connection fails, and stopped
-    /// from elsewhere, as a switch of models stops it. Left under the chat opened meanwhile, the
-    /// message was that chat's to send, its reason unsaid there. Stopped in its own chat, as Stop
-    /// stops it, its chat stays open. Each time its chat is as it was, in the list and on disk.
     @Test func aLaterMessageThatComesBackOpensItsChat() async throws {
         let fake = try RefusingServer(["refuse", "take", "take"])
         defer { fake.close() }
@@ -366,14 +342,12 @@ extension ChatStoreTests {
         try await waitFor(store.streaming == nil, "the refusal")
         #expect(store.selection == older.id && store.current == older)
 
-        // A port nothing listens on, as a server that has just gone leaves it.
         let nowhere = ChatTarget(url: URL(string: "http://127.0.0.1:\(freePort())")!, model: "a/b", acceptsImages: false, effort: "")
         store.send("And rye?", attachments: [], to: nowhere) { refusals.append($0) }
         store.selection = newer.id
         try await waitFor(store.streaming == nil, "the connection to fail")
         #expect(store.selection == older.id && store.current == older)
 
-        // Stopped once another chat is open, then in its own chat.
         for elsewhere in [true, false] {
             store.send("And rye?", attachments: [], to: fake.target) { refusals.append($0) }
             try await waitFor(fake.holding, "the server to hold the message")
@@ -381,7 +355,6 @@ extension ChatStoreTests {
             store.stop()
             try await waitFor(store.streaming == nil, "the stop")
             #expect(store.selection == older.id && store.current == older)
-            // The request stopped, which the server held, goes on to nothing.
             try await fake.proceed()
         }
         #expect(refusals.map(\.text) == ["And rye?", "And rye?", "And rye?", "And rye?"])
@@ -390,11 +363,6 @@ extension ChatStoreTests {
         #expect(store.conversations == [newer, older] && written(store, in: fake.chats) == [newer, older])
     }
 
-    /// An answer asked again gives back only why it came to nothing: refused once another chat is
-    /// open, it opens its chat again, where the composer says why and the earlier answer shows.
-    /// Stopped from elsewhere, as a switch of models stops it, the chat open by then stays open,
-    /// and nothing goes to the composer, which keeps what it holds and says: the request's end
-    /// alone tells of the stop.
     @Test func anAnswerAskedAgainOpensItsChatOnlyToSayWhy() async throws {
         let fake = try RefusingServer(["refuse", "take"])
         defer { fake.close() }
@@ -420,11 +388,6 @@ extension ChatStoreTests {
         #expect(store.conversations == [newer, older] && written(store, in: fake.chats) == [newer, older])
     }
 
-    /// A later message shows in its chat at once, and changes nothing the app keeps until the
-    /// server takes it: the list keeps its order and the chat's file its content while the server
-    /// holds the message, and for good where the server refuses it, its connection goes without a
-    /// byte or it is stopped. Each time the message goes back to the composer, with why but for
-    /// the stop.
     @Test func aLaterMessageChangesNothingKeptUntilTheServerTakesIt() async throws {
         let fake = try RefusingServer(["refuse", "drop", "take", "take"])
         defer { fake.close() }
@@ -446,7 +409,6 @@ extension ChatStoreTests {
         #expect(refusals.first?.reason == "Request body too large" && refusals.dropFirst().first?.reason?.isEmpty == false
             && refusals.last?.reason == nil)
         #expect(shown.values.allSatisfy { $0.listed == [newer.id, older.id] }, "the list's order, through them")
-        // The request stopped, which the server held, goes on to nothing.
         try await fake.proceed()
 
         store.send("And rye?", attachments: [], to: fake.target) { refusals.append($0) }
@@ -460,14 +422,12 @@ extension ChatStoreTests {
 }
 
 extension ChatStoreTests.Shown {
-    /// What `store` shows now.
     @MainActor init(of store: ChatStore) {
         self.init(listed: store.conversations.map(\.id), open: store.selection, messages: store.current?.messages.map(\.text) ?? [])
     }
 }
 
-/// The fake server that holds requests and answers them as a test lets it
-/// (Fakes/refusing_server.py), with a folder of its own, which holds the chats too.
+/// A server that holds requests and answers them as a test lets it (Fakes/refusing_server.py).
 @MainActor
 private final class RefusingServer {
     let folder = FileManager.default.temporaryDirectory.appending(path: "splash-refusals-\(UUID().uuidString)")
@@ -476,7 +436,6 @@ private final class RefusingServer {
 
     var chats: URL { folder.appending(path: "chats") }
 
-    /// Whether it holds a request, and whether it has sent a refusal.
     var holding: Bool { FileManager.default.fileExists(atPath: folder.appending(path: "holding").path) }
     var refused: Bool { FileManager.default.fileExists(atPath: folder.appending(path: "refused").path) }
 
@@ -493,13 +452,11 @@ private final class RefusingServer {
         target = ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: "")
     }
 
-    /// Lets it go on with the request it holds.
     func release() {
         FileManager.default.createFile(atPath: folder.appending(path: "release").path, contents: nil)
     }
 
-    /// Lets it go on with the request it holds, and waits until it has: what it holds from then
-    /// on is another request, or the same one again.
+    /// Releases the request held, and waits until the server has gone on from it.
     func proceed() async throws {
         release()
         try await waitFor(!FileManager.default.fileExists(atPath: folder.appending(path: "release").path), "the server to go on")

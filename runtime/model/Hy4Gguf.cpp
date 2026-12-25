@@ -249,6 +249,31 @@ std::vector<gguf::Image> planHy4MtpImages(const GgufFile &file, const QwenTarget
                                    {{Kind::Embedding, "token_embd.weight"}}}});
 }
 
+Hy4DflyVariant hy4DflyVariant(const GgufFile &file) {
+  const GgufMetadata &metadata = file.metadata();
+  const std::string arch(Hy4DflyLayout::ggufArchitecture);
+  Hy4DflyVariant v;
+  v.sampleFromAnchor = metadata.unsignedValue(arch + ".sample_from_anchor").value_or(0) != 0;
+  v.fusionSlots = static_cast<uint32_t>(metadata.unsignedValue(arch + ".fusion_slots").value_or(1));
+  v.correctionRank = static_cast<uint32_t>(metadata.unsignedValue(arch + ".logit_correction_rank").value_or(0));
+  v.confidenceWithCorrection = metadata.unsignedValue(arch + ".confidence_with_correction").value_or(0) != 0;
+  const uint64_t block = metadata.unsignedValue(arch + ".block_size").value_or(0);
+  // A drafter that samples its first draft from its anchor's slot verifies a
+  // block of its anchor and HY4_DFLY_BLOCK - 1 drafts from as many slots; the
+  // others run the trained block whichever they record (recordedBlock).
+  if (v.sampleFromAnchor ? block != HY4_DFLY_BLOCK : !Hy4DflyLayout::recordedBlock(block))
+    throw GgufError("Hy4 DFly GGUF block_size does not match the drafter this build serves");
+  v.blockSlots = v.sampleFromAnchor ? HY4_DFLY_BLOCK - 1 : HY4_DFLY_BLOCK;
+  if (!v.fusionSlots || v.fusionSlots > HY4_DFLY_FUSION_SLOTS)
+    throw GgufError("Hy4 DFly GGUF fusion_slots is not 1 to " + std::to_string(HY4_DFLY_FUSION_SLOTS));
+  if (v.correctionRank > HY4_DFLY_MOST_RANK || v.correctionRank % 4)
+    throw GgufError("Hy4 DFly GGUF logit_correction_rank is not a multiple of 4 up to " +
+                    std::to_string(HY4_DFLY_MOST_RANK));
+  if (v.confidenceWithCorrection && !v.correctionRank)
+    throw GgufError("a Hy4 DFly confidence head with the correction needs a logit correction");
+  return v;
+}
+
 std::vector<gguf::Image> planHy4DflyImages(const GgufFile &file, const QwenTargetDimensions &g,
                                            gguf::PlanOptions options) {
   const GgufMetadata &metadata = file.metadata();
@@ -257,10 +282,10 @@ std::vector<gguf::Image> planHy4DflyImages(const GgufFile &file, const QwenTarge
     throw GgufError("GGUF architecture is " + metadata.architecture() + ", but a Hy4 DFly draft's is " + arch);
   if (metadata.unsignedValue(arch + ".block_count") != Hy4DflyLayout::layers ||
       metadata.unsignedValue(arch + ".attention.head_count") != Hy4DflyLayout::heads ||
-      !Hy4DflyLayout::recordedBlock(metadata.unsignedValue(arch + ".block_size").value_or(0)) ||
       metadata.unsignedValue(arch + ".mask_token_id") != Hy4DflyLayout::maskToken ||
       metadata.unsignedValue(arch + ".target_index_topk") != g.hy4.indexerTopK)
     throw GgufError("Hy4 DFly GGUF metadata does not match the drafter this build serves");
+  const Hy4DflyVariant v = hy4DflyVariant(file);
   const auto targets = file.numericArray(arch + ".target_kv_layers");
   bool same = targets && targets->size() == Hy4DflyLayout::layers;
   for (uint32_t i = 0; same && i < Hy4DflyLayout::layers; ++i)
@@ -270,7 +295,9 @@ std::vector<gguf::Image> planHy4DflyImages(const GgufFile &file, const QwenTarge
     throw GgufError("the Hy4 DFly draft's target layers are not the target's sparse layers it was built for");
   const GgufTensor *gate = file.find("blk.0.ffn_gate.weight");
   if (!gate) throw GgufError("GGUF tensors required for Hy4 DFly: blk.0.ffn_gate.weight");
-  const uint64_t hidden = g.hiddenSize, intermediate = gate->rows();
+  const GgufTensor *correction = file.find("dfly.correction_gate.weight");
+  if (!correction) throw GgufError("GGUF tensors required for Hy4 DFly: dfly.correction_gate.weight");
+  const uint64_t hidden = g.hiddenSize, intermediate = gate->rows(), correctionWidth = correction->rows();
   std::vector<gguf::SectionImage> images;
   for (uint32_t index = 0; index < Hy4DflyLayout::layers; ++index) {
     const std::string p = "blk." + std::to_string(index) + ".";
@@ -282,25 +309,31 @@ std::vector<gguf::Image> planHy4DflyImages(const GgufFile &file, const QwenTarge
     sections.push_back({Kind::Quantized, p + "ffn_down.weight", hidden, intermediate});
     images.push_back({"dfly-layer-" + std::to_string(index) + ".bin", index, 1, std::move(sections)});
   }
-  images.push_back({"dfly-head.bin",
-                    Hy4DflyLayout::layers,
-                    2,
-                    {{Kind::Norm, "dfly.fusion_enorm.weight", hidden},
-                     {Kind::Norm, "dfly.fusion_hnorm.weight", hidden},
-                     {Kind::Quantized, "dfly.fusion_eh_proj.weight", hidden, 2 * hidden},
-                     {Kind::Norm, "dfly.fusion_gate.weight", hidden},
-                     {Kind::Norm, "dfly.correction_hidden_norm.weight", hidden},
-                     {Kind::Norm, "dfly.correction_embed_norm.weight", hidden},
-                     {Kind::Quantized, "dfly.correction_gate.weight", hidden, 2 * hidden},
-                     {Kind::Quantized, "dfly.correction_up.weight", hidden, 2 * hidden},
-                     {Kind::Quantized, "dfly.correction_down.weight", hidden, hidden},
-                     {Kind::Norm, "dfly.final_norm.weight", hidden}}});
+  // The hidden correction maps back to the hidden width, the logit
+  // correction to its rank and on to the vocabulary, scaled per draft.
+  const uint64_t correctionOut = v.correctionRank ? v.correctionRank : hidden;
+  std::vector<gguf::Section> head{{Kind::Norm, "dfly.fusion_enorm.weight", hidden},
+                                  {Kind::Norm, "dfly.fusion_hnorm.weight", hidden},
+                                  {Kind::Quantized, "dfly.fusion_eh_proj.weight", hidden, 2 * hidden},
+                                  {Kind::Norm, "dfly.fusion_gate.weight", v.fusionSlots * hidden},
+                                  {Kind::Norm, "dfly.correction_hidden_norm.weight", hidden},
+                                  {Kind::Norm, "dfly.correction_embed_norm.weight", hidden},
+                                  {Kind::Quantized, "dfly.correction_gate.weight", correctionWidth, 2 * hidden},
+                                  {Kind::Quantized, "dfly.correction_up.weight", correctionWidth, 2 * hidden},
+                                  {Kind::Quantized, "dfly.correction_down.weight", correctionOut, correctionWidth}};
+  if (v.correctionRank) {
+    head.push_back({Kind::Bfloat16Rows, "dfly.correction_out.weight", g.vocabularySize, v.correctionRank});
+    head.push_back({Kind::Norm, "dfly.correction_scale.weight", HY4_DFLY_BLOCK - 1});
+  }
+  head.push_back({Kind::Norm, "dfly.final_norm.weight", hidden});
+  images.push_back({"dfly-head.bin", Hy4DflyLayout::layers, 2, std::move(head)});
   // The confidence head, in the embedding's place (the drafter borrows the
   // target's embedding).
   images.push_back({"dfly-confidence.bin",
                     Hy4DflyLayout::layers + 1,
                     2,
-                    {{Kind::Norm, "dfly.confidence.weight", hidden}, {Kind::Norm, "dfly.confidence_bias.weight", 1}}});
+                    {{Kind::Norm, "dfly.confidence.weight", hidden + (v.confidenceWithCorrection ? v.correctionRank : 0)},
+                     {Kind::Norm, "dfly.confidence_bias.weight", 1}}});
   return gguf::planSectionImages(file, g, options, "Hy4 DFly", images);
 }
 
@@ -311,8 +344,7 @@ void addGgufParts(StreamableWeights &weights, const std::filesystem::path &root,
   const SparseRowTable table = hy4EngramTable(target, layout.hy4).table;
   if (streams.streamTable) {
     weights.tableBytes = table.rows * table.rowBytes;
-    weights.tableRowBytes = table.rowBytes;
-    sizeTableStores(weights, table.rowBytes, streamedTableRows(layout));
+    sizeTableStores(weights, static_cast<uint32_t>(table.rowBytes), streamedTableRows(layout));
   } else {
     weights.loadedBytes += table.rows * table.rowBytes;
   }
@@ -329,7 +361,7 @@ void addGgufParts(StreamableWeights &weights, const std::filesystem::path &root,
   if (layout.hy4.dflyEnabled) {
     const OpenGguf dfly(std::vector<std::filesystem::path>{root / Hy4DflyLayout::directory / Hy4DflyLayout::fileName});
     for (const gguf::Image &image : planHy4DflyImages(dfly.file(), layout, options))
-      weights.loadedBytes += gguf::loadedBytes(image);
+      weights.draftBytes += gguf::loadedBytes(image);
   }
 }
 

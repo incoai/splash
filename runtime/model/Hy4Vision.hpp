@@ -24,6 +24,6 @@ namespace splash::model {
 void bindHy4Mmproj(const GgufFile &gguf, const ops::VisionLayout &layout, vision::Plan &plan);
 
 // The tower's weights as views of its image.
-[[nodiscard]] ops::VisionWeights readHy4Vision(WeightFile &file, const ops::VisionLayout &layout);
+[[nodiscard]] ops::VisionWeights readHy4Vision(WeightFile &file, const ops::VisionLayout &layout, const vision::Plan &plan);
 
 } // namespace splash::model

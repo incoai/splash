@@ -98,10 +98,6 @@ std::optional<CompositeStateLease> StateCache::acquireBlock(uint64_t kvBlock) {
   return CompositeStateLease(*this, kvBlock, boundary, copy(entry));
 }
 
-bool StateCache::reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
-  return stateResident(kvBlock) && reuseStoredState(kvBlock, checkpoint);
-}
-
 bool StateCache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
   auto found = entries_.find(kvBlock);
   if (found == entries_.end() || found->second.invalid)
@@ -110,7 +106,6 @@ bool StateCache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
     throw std::logic_error("composite state outlived its target KV block");
   }
   Entry &entry = found->second;
-  // A checkpoint's reuse leaves its reply as it was; makeOrdinary clears an ordinary one's.
   if (!checkpoint)
     makeOrdinary(kvBlock, entry);
   if (!entry.pins)
@@ -126,8 +121,7 @@ StateUse StateCache::useState(uint64_t kvBlock) {
   uint32_t &uses = uses_[kvBlock];
   if (uses == std::numeric_limits<uint32_t>::max())
     throw std::overflow_error("composite state use count overflowed");
-  // Recency is set when the last use ends (unuse): until then the class
-  // alone keeps the state.
+  // Until the last use ends the class alone keeps the state, whatever its recency.
   if (!uses++) {
     if (auto found = entries_.find(kvBlock); found != entries_.end()) {
       kv_.countStateInUse(kvBlock, true);
@@ -145,11 +139,10 @@ void StateCache::unuse(uint64_t kvBlock) noexcept {
   if (--found->second)
     return;
   uses_.erase(found);
-  // The block may have left after its state; a state never outlives it.
+  // The block may have left after its state.
   if (auto entry = entries_.find(kvBlock); entry != entries_.end()) {
     kv_.countStateInUse(kvBlock, false);
-    // The conversation resumes here next: the point becomes the newest of
-    // its class, newer than the finished KV tail endRequest released.
+    // The conversation resumes here next, so the point becomes the newest of its class.
     if (!entry->second.pins)
       entry->second.lastUsed = recency_.next();
     reindex(kvBlock, entry->second);
@@ -173,7 +166,7 @@ void StateCache::publishCompositeState(uint64_t kvBlock,
   if (bytes_ > std::numeric_limits<uint64_t>::max() - stateBytes) {
     throw std::overflow_error("composite state byte count overflowed");
   }
-  // A valid RAM copy is reused instead; a condemned one is taken over.
+  // A valid RAM copy is reused instead; an invalid one is taken over.
   if (contains(kvBlock) && stateResident(kvBlock))
     throw std::logic_error("duplicate composite state key");
 
@@ -198,8 +191,7 @@ bool StateCache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write,
     throw std::overflow_error("composite state publication count overflowed");
   if (contains(kvBlock))
     throw std::logic_error("a block's state is published once; reuse it through reuseStoredState");
-  // A checkpoint replaces older copies like any state: it is the only
-  // progress a suspended request keeps once the tier is at its limit.
+  // Even a checkpoint may replace older copies: it can be all the progress a suspended request keeps.
   std::unique_ptr<StateOffload> transfer = startWrite(kvBlock, write, true, false, units);
   if (!transfer)
     return false;
@@ -228,28 +220,16 @@ bool StateCache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
   return erase(checkpoint.kvBlock, true).evicted;
 }
 
-void StateCache::markReply(StateCheckpoint checkpoint) noexcept {
+void StateCache::markReply(StateCheckpoint checkpoint, Reply kind, bool spare) noexcept {
   const auto found = entries_.find(checkpoint.kvBlock);
-  if (found == entries_.end() || !found->second.checkpoint || found->second.publication != checkpoint.publication)
+  if (found == entries_.end() || !found->second.checkpoint || found->second.publication != checkpoint.publication ||
+      (kind == Reply::Kept && found->second.reply == Reply::None))
     return;
-  found->second.reply = Reply::Opportunistic;
-  // A reclaim no longer writes it: it leaves its order of writes.
+  found->second.reply = kind;
+  if (spare)
+    found->second.lastUsed = 0;
+  // A reply's kind also decides whether a reclaim writes it.
   reindex(checkpoint.kvBlock, found->second);
-}
-
-void StateCache::keepReply(StateCheckpoint checkpoint) noexcept {
-  const auto found = entries_.find(checkpoint.kvBlock);
-  if (found == entries_.end() || found->second.publication != checkpoint.publication ||
-      found->second.reply != Reply::Opportunistic)
-    return;
-  found->second.reply = Reply::Kept;
-  reindex(checkpoint.kvBlock, found->second);
-}
-
-bool StateCache::checkpointPinned(StateCheckpoint checkpoint) const noexcept {
-  const auto found = entries_.find(checkpoint.kvBlock);
-  return found != entries_.end() && found->second.checkpoint &&
-         found->second.publication == checkpoint.publication && found->second.pins;
 }
 
 void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
@@ -260,32 +240,17 @@ void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
   checkpointBytes_ -= entry.ram ? entry.ram->bytes() : 0;
   entry.checkpoint = false;
   entry.reply = Reply::None;
-  // A crash before the next clean stop must not leave it a checkpoint the
-  // next process retires.
+  // After a crash the next process would otherwise retire it as a checkpoint.
   if (entry.disk && !entry.invalid)
     labelDisk(kvBlock, entry);
 }
 
-bool StateCache::contains(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && !found->second.invalid;
-}
-
 uint64_t StateCache::resumePoint() const noexcept {
-  // Speculative protection keeps the newest ordinary publication, such as
-  // the point of a request that just finished, and a checkpoint only without
-  // one: checkpoints can survive cancellation but remain disposable. A state
-  // in use needs no such protection: only a claim that reaches InUse takes
-  // it (ReclaimClass), after everything else.
+  // A checkpoint is protected only without an ordinary state, as it stays disposable.
   std::optional<CacheEvictionCandidate> newest = ordinary_.newest();
   if (!newest)
     newest = checkpoints_.newest();
   return newest ? newest->id : 0;
-}
-
-bool StateCache::ordinary(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && !found->second.invalid && !found->second.checkpoint;
 }
 
 uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
@@ -294,16 +259,6 @@ uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
     return 0;
   const auto &state = copy(found->second);
   return state ? state->bytes() : 0;
-}
-
-bool StateCache::stateResident(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && found->second.ram != nullptr;
-}
-
-bool StateCache::onDisk(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && found->second.disk != nullptr;
 }
 
 PersistStatus StateCache::persist(uint64_t kvBlock, bool makeRoom) {
@@ -315,8 +270,6 @@ PersistStatus StateCache::persist(uint64_t kvBlock, bool makeRoom) {
     return writing(kvBlock) ? PersistStatus::Started : PersistStatus::Durable;
   if (pending_)
     return PersistStatus::Busy;
-  // The cache asked the write budget first (Cache::persist): a file that
-  // takes no write now keeps nothing more.
   if (!entry.ram->canPersist())
     return PersistStatus::Refused;
   std::shared_ptr<const CompositeState> source = entry.ram;
@@ -339,26 +292,6 @@ void StateCache::relabel() const {
 }
 
 std::optional<CacheEvictionCandidate>
-StateCache::oldestOf(const RecencyOrder &order, const std::optional<CacheEvictionCandidate> &after) noexcept {
-  return after ? order.next(*after) : order.oldest();
-}
-
-std::optional<CacheEvictionCandidate>
-StateCache::checkpointCandidate(const std::optional<CacheEvictionCandidate> &after) const noexcept {
-  return oldestOf(checkpoints_, after);
-}
-
-std::optional<CacheEvictionCandidate>
-StateCache::ordinaryCandidate(const std::optional<CacheEvictionCandidate> &after) const noexcept {
-  return oldestOf(ordinary_, after);
-}
-
-std::optional<CacheEvictionCandidate>
-StateCache::inUseCandidate(const std::optional<CacheEvictionCandidate> &after) const noexcept {
-  return oldestOf(inUse_, after);
-}
-
-std::optional<CacheEvictionCandidate>
 StateCache::newestCandidate(bool checkpoint, const std::optional<CacheEvictionCandidate> &before) const noexcept {
   const RecencyOrder &order = checkpoint ? checkpoints_ : ordinary_;
   return before ? order.previous(*before) : order.newest();
@@ -375,18 +308,12 @@ StateCache::Order StateCache::orderOf(uint64_t kvBlock) const noexcept {
                                                                                             : Order::None;
 }
 
-std::optional<CacheEvictionCandidate>
-StateCache::diskCandidate(bool duplicate, const std::optional<CacheEvictionCandidate> &after) const noexcept {
-  return oldestOf(duplicate ? duplicates_ : diskOnly_, after);
-}
-
 void StateCache::refreshCopy(uint64_t kvBlock) noexcept {
   const auto found = entries_.find(kvBlock);
   if (found == entries_.end() || !found->second.disk)
     return;
   Entry &target = found->second;
   target.copyUsed = recency_.next();
-  // Its place in the order of disk copies, the only one that reads it.
   if (!writing(kvBlock) && !target.pins && !target.invalid) {
     RecencyOrder &order = target.ram ? duplicates_ : inUse(kvBlock) ? inUseOnDisk_ : diskOnly_;
     RecencyOrder::unlink(target.diskNode);
@@ -394,46 +321,31 @@ void StateCache::refreshCopy(uint64_t kvBlock) noexcept {
   }
 }
 
-std::optional<CacheEvictionCandidate> StateCache::inUseDiskCandidate() const noexcept {
-  return inUseOnDisk_.oldest();
-}
-
 StateEviction StateCache::reclaim(uint64_t kvBlock) {
   auto found = entries_.find(kvBlock);
   if (found == entries_.end() || found->second.pins || !found->second.ram)
     throw std::logic_error("state eviction candidate became pinned");
   Entry &entry = found->second;
-  // A write in flight reads this RAM copy: it frees nothing until it lands.
-  if (persisting(kvBlock))
-    return {false, true};
-  // One write at a time, of a class the tier takes now.
-  const bool writable = reclaimWrites(kvBlock);
-  if (writable && pending_)
+  // A write in flight reads this RAM copy, which frees nothing until the write lands.
+  const bool writable = reclaimWrites(kvBlock), staged = stages(kvBlock);
+  if (persisting(kvBlock) || (writable && pending_))
     return {false, true};
   if (writable) {
-    if (auto transfer = startWrite(kvBlock, [state = entry.ram](std::function<void()> done) {
-          return state->offload(std::move(done));
+    if (auto transfer = startWrite(kvBlock, [state = entry.ram, staged](std::function<void()> done) {
+          return staged ? state->offload(std::move(done)) : state->persist(std::move(done));
         })) {
-      beginWrite(kvBlock, entry, std::move(transfer), nullptr);
+      beginWrite(kvBlock, entry, std::move(transfer), staged ? nullptr : entry.ram);
       labelDisk(kvBlock, entry);
     }
   }
   if (!entry.disk)
     return erase(kvBlock, false);
-  // A write reads its own copy, so the RAM copy is free at once.
-  discardRam(kvBlock, entry);
+  // A staged write reads its own copy, so the RAM copy is free at once.
+  const bool freed = !persisting(kvBlock);
+  if (freed)
+    discardRam(kvBlock, entry);
   reindex(kvBlock, entry);
-  return {true};
-}
-
-bool StateCache::reclaimable(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && found->second.ram && !found->second.pins && !found->second.invalid;
-}
-
-bool StateCache::pinned(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && found->second.pins;
+  return {freed, !freed};
 }
 
 std::vector<uint64_t> StateCache::blocksInUse() const {
@@ -459,20 +371,16 @@ uint64_t StateCache::lastUsed(uint64_t kvBlock) const noexcept {
   return found == entries_.end() ? 0 : found->second.lastUsed;
 }
 
-bool StateCache::reclaimWrites(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found != entries_.end() && writer(found->second) && found->second.ram->canOffload();
-}
-
 bool StateCache::takesWrite(bool inUse) const noexcept {
   std::optional<CacheEvictionCandidate> oldest = inUse ? inUseWrites_.oldest() : checkpointWrites_.oldest();
   if (!oldest && !inUse)
     oldest = ordinaryWrites_.oldest();
   const auto found = oldest ? entries_.find(oldest->id) : entries_.end();
-  return found != entries_.end() && found->second.ram->canOffload();
+  return found != entries_.end() && tierTakes(*found->second.ram);
 }
 
-StateCache::Reclaims StateCache::reclaims(bool inUse, std::span<const uint64_t> kept) const {
+StateCache::Reclaims StateCache::reclaims(bool inUse, std::span<const uint64_t> kept,
+                                          const std::function<bool(uint64_t)> &drops) const {
   Reclaims result{.writes = takesWrite(false), .usedWrites = inUse && takesWrite(true)};
   std::vector<uint64_t> keeps(kept.begin(), kept.end());
   std::ranges::sort(keeps);
@@ -488,22 +396,28 @@ StateCache::Reclaims StateCache::reclaims(bool inUse, std::span<const uint64_t> 
     --candidates;
     writers -= result.writes && writer(found->second) ? 1 : 0;
   }
-  // The walk's order: checkpoints, ordinary states, states in use.
-  if (!pending_ && writers) {
-    for (const RecencyOrder *order : {&checkpointWrites_, &ordinaryWrites_, &inUseWrites_}) {
-      if (order == &inUseWrites_ ? !result.usedWrites : !result.writes)
+  for (const RecencyOrder *order : {&checkpointWrites_, &ordinaryWrites_, &inUseWrites_}) {
+    if (order == &inUseWrites_ ? !result.usedWrites : !result.writes)
+      continue;
+    for (auto state = order->oldest(); state && (drops || (!pending_ && !result.staged)); state = order->next(*state)) {
+      ++reclaimVisits_;
+      if (order != &inUseWrites_ && std::ranges::binary_search(keeps, state->id))
         continue;
-      for (auto state = order->oldest(); state && !result.staged; state = order->next(*state)) {
-        ++reclaimVisits_;
-        if (order == &inUseWrites_ || !std::ranges::binary_search(keeps, state->id))
-          result.staged = state->id;
-      }
-      if (result.staged)
-        break;
+      if (drops && drops(state->id))
+        result.dropped.push_back(state->id);
+      else if (!result.staged)
+        result.staged = state->id;
     }
   }
+  if (!stages(result.staged))
+    result.staged = 0;
+  writers -= static_cast<uint32_t>(result.dropped.size());
   result.now = candidates - writers;
   result.later = writers - (result.staged ? 1 : 0);
+  // The RAM copy that a write reads in place is in no order until the write lands.
+  if (const uint64_t block = persistingBytes() ? writingBlock() : 0;
+      block && reclaimable(block) && (this->inUse(block) ? inUse : !std::ranges::binary_search(keeps, block)))
+    ++result.later;
   return result;
 }
 
@@ -519,13 +433,14 @@ bool StateCache::candidate(uint64_t kvBlock, const Entry &target) const noexcept
 KvCache::StateMarks StateCache::marks(uint64_t kvBlock, const Entry &target) const noexcept {
   using Keep = KvCache::Keep;
   const bool used = target.pins || (inUse(kvBlock) && !target.invalid);
-  // A RAM copy a reclaim may take without a disk copy leaves through a write
-  // where the tier can take one, and else with no copy: in neither case
-  // does it need its KV as it is.
+  // A state that leaves RAM without a disk copy needs no KV kept for it.
   const bool leaves = candidate(kvBlock, target) && !target.disk;
   KvCache::Keeps keeps = used ? KvCache::keepBit(Keep::Used) : 0;
   if (leaves && writer(target))
     keeps |= KvCache::keepBit(used ? Keep::UsedWriter : Keep::Writer);
+  // A write reads the RAM copy in place: until it lands neither the copy nor the KV under it may leave.
+  if (persisting(kvBlock))
+    keeps |= KvCache::keepBit(Keep::Moving);
   return {.keeps = keeps, .needed = !leaves, .candidate = candidate(kvBlock, target)};
 }
 
@@ -536,8 +451,8 @@ void StateCache::markResumePoint() noexcept {
 }
 
 StateEviction StateCache::reclaimOutcome(uint64_t kvBlock) const noexcept {
-  // As reclaim() decides it.
-  if (persisting(kvBlock) || (reclaimWrites(kvBlock) && pending_))
+  // Must decide as reclaim() does.
+  if (persisting(kvBlock) || (reclaimWrites(kvBlock) && !stages(kvBlock)))
     return {false, true};
   return {true};
 }
@@ -562,7 +477,6 @@ void StateCache::discardState(uint64_t kvBlock, const CompositeState *state) noe
     return;
   Entry &target = found->second;
   if (target.ram && target.disk.get() == state) {
-    // The RAM copy stands; only the copy that failed to read leaves.
     discardDisk(kvBlock, target);
     ++invalidations_;
     reindex(kvBlock, target);
@@ -633,7 +547,7 @@ bool StateCache::pollOffload() {
   PendingOffload done = std::move(*pending_);
   pending_.reset();
   const bool written = done.transfer->finish();
-  // A failure counts even when its entry left or changed meanwhile.
+  // A failure counts even when its entry has left or changed.
   if (!written)
     ++offloadFailures_;
   auto found = entries_.find(done.kvBlock);
@@ -644,8 +558,7 @@ bool StateCache::pollOffload() {
     if (!written)
       discardDisk(done.kvBlock, target);
     if (!target.ram && !target.disk) {
-      // Nothing is left of the state; a pinned reader releases it, and a
-      // publication meanwhile takes the entry over.
+      // Nothing is left of the state; a pinned reader releases the entry.
       target.invalid = true;
       reindex(done.kvBlock, target);
       evict(done.kvBlock);
@@ -672,7 +585,6 @@ StateEviction StateCache::erase(uint64_t kvBlock, bool retirement) noexcept {
     if (!retirement)
       ++checkpointEvictions_;
   }
-  // A copy that failed is not the protection giving way.
   if (!target.invalid && inUse(kvBlock))
     ++inUseEvictions_;
   RecencyOrder::unlink(target.ramNode);
@@ -775,14 +687,12 @@ StateCache::Entry &StateCache::entryFor(uint64_t kvBlock) {
 StateCache::Entry &StateCache::publicationEntry(uint64_t kvBlock, bool checkpoint) {
   const bool fresh = !entries_.contains(kvBlock);
   Entry &entry = entryFor(kvBlock);
-  // A condemned entry gives up whatever copies it still holds; its readers
-  // keep their own handle to them.
+  // Readers keep their own handle to the copies of an invalid entry.
   if (entry.invalid) {
     const uint64_t publication = nextPublication();
     discardRam(kvBlock, entry);
     discardDisk(kvBlock, entry);
-    // Readers still pin this entry. Their checkpoint handles must not
-    // retire the new publication, nor does it inherit a reply's priority.
+    // Readers may still pin this entry, and their checkpoint handles must not retire the new publication.
     entry.publication = publication;
     entry.reply = Reply::None;
     entry.invalid = false;
@@ -801,14 +711,12 @@ std::unique_ptr<StateOffload> StateCache::startWrite(uint64_t kvBlock, const Sta
                                                      bool makeRoom, bool ahead, const KvCache::TailUnits &units) {
   if (pending_)
     return {};
-  // A publication at a used block is in use before its entry exists.
+  // A block can be in use before its entry exists.
   const bool used = inUse(kvBlock);
-  // The copy counts from the first attempt: making room for it gives up
-  // none of the KV copies it restores through.
+  // Counted first, so that making room gives up none of the KV copies this state restores through.
   kv_.countDiskState(kvBlock, true, units);
   std::unique_ptr<StateOffload> transfer = write(completion_);
-  // The write is worth its point: an entry's last use, a new publication's
-  // now, newer than any point.
+  // What the write may displace: only points older than this entry's last use.
   const auto found = entries_.find(kvBlock);
   const uint64_t worth = found != entries_.end() ? found->second.lastUsed : std::numeric_limits<uint64_t>::max();
   while (!transfer && makeRoom && makeRoom_(kvBlock, used, ahead, worth))
@@ -836,12 +744,7 @@ void StateCache::labelDisk(uint64_t kvBlock, const Entry &target) const {
       target.checkpoint ? 1u : 0u}));
 }
 
-// RAM copies wait for eviction in one order per class: checkpoints,
-// ordinary states, states in use, those a reclaim writes (writer) in an
-// order of the class's writes too. Disk copies wait for replacement as
-// redundant copies or as the only copy, of a state in use or not. A pinned
-// or invalid entry, a copy being written, or a RAM copy a write reads, is in
-// no order.
+// A pinned or invalid entry, a copy being written and a RAM copy that a write reads are in no order.
 void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
   RecencyOrder::unlink(target.ramNode);
   RecencyOrder::unlink(target.diskNode);
@@ -857,8 +760,7 @@ void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
     (target.ram ? duplicates_ : used ? inUseOnDisk_ : diskOnly_)
         .link(target.diskNode, std::max(target.lastUsed, target.copyUsed), kvBlock);
   kv_.setStateMarks(kvBlock, marks(kvBlock, target), target.ram != nullptr);
-  // Every change of an entry ends here or in erase(): its class, its
-  // copies, its write (Cache::superseded reads them).
+  // Every change of an entry must end here or in erase().
   kv_.historyChanged(kvBlock, KvCache::Change::State);
   markResumePoint();
 }

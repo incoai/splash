@@ -104,8 +104,6 @@ def grade(lattice: dict, ref: dict, block: int, cap: float, vocabulary: int) -> 
             d = np.array([unary[p][i] - ref_unary[p][j] for i, j in shared])
             worst_logit = max(worst_logit, float(np.abs(d).max()))
             worst_rms = max(worst_rms, float(np.sqrt((d**2).mean())))
-    # Softcapped scores along the reference's chain: the anchor, then each
-    # position's reference predecessor where the draft holds it.
     predecessors, capped = (
         ref["selector_predecessor_ids"][block],
         ref["selector_capped"][block],
@@ -130,7 +128,6 @@ def grade(lattice: dict, ref: dict, block: int, cap: float, vocabulary: int) -> 
         )
     if worst_capped > CAPPED_TOL:
         failures.append(f"softcapped scores off by {worst_capped:.3f}")
-    # The draft's greedy chain against the reference's proposals.
     proposals, margins = ref["proposals"][block], ref["selector_margin"][block]
     graded = equal = skipped = 0
     row, matched = 0, True
@@ -159,10 +156,7 @@ def grade(lattice: dict, ref: dict, block: int, cap: float, vocabulary: int) -> 
 
 
 def target_tokens(model_root: Path, flash: dict) -> int:
-    """The tokens a draft's candidates may name: its config's valid_vocab_size
-    where the config states it, else its target's, the target text config's
-    unpadded_vocab_size or, where every head row is a token, its vocab_size, as
-    the engine takes them (ModelDescriptor.mm, readDraftLayout)."""
+    """The tokens a candidate may name, as readDraftLayout (ModelDescriptor.mm)."""
     if (size := flash.get("valid_vocab_size")) is not None:
         return int(size)
     config = json.loads((model_root / "config.json").read_text())

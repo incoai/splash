@@ -56,8 +56,9 @@ struct Hy4DflyOps final {
   // anchor (uint32 [lanes]) and mask tokens, at p.positions[lane] + slot.
   static void addBlock(metal::CommandGraph &graph, metal::MetalBuffer anchors, metal::MetalBuffer tokens,
                        metal::MetalBuffer positions, const Hy4DflyParams &p);
-  // x (fp32 [rows][width]) = embedding (bf16), slot 0 adding gate (fp32
-  // [width]) * fused (bf16 [lanes][width]).
+  // x (fp32 [rows][width]) = embedding (bf16), each slot s below
+  // p.fusion_slots adding gate row s (fp32 [slots][width]) times its lane's
+  // fused anchor (bf16 [lanes][width]).
   static void addFuse(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer fused,
                       metal::MetalBuffer gate, metal::MetalBuffer x, const Hy4DflyParams &p);
   // `rows` key lists of a step (uint32 [rows][p.source_stride], counts
@@ -79,6 +80,11 @@ struct Hy4DflyOps final {
   // out (bf16 [lanes][width]) = block slot p.slot + delta (bf16 [lanes][width]).
   static void addCorrect(metal::CommandGraph &graph, metal::MetalBuffer block, metal::MetalBuffer delta,
                          metal::MetalBuffer out, const Hy4DflyParams &p);
+  // logits (fp32 [lanes][p.vocabulary]) += p.scale * out (bf16
+  // [p.vocabulary][p.rank]) . low (bf16 [lanes][p.rank]): DFly2.1's logit
+  // correction.
+  static void addLogits(metal::CommandGraph &graph, metal::MetalBuffer out, metal::MetalBuffer low,
+                        metal::MetalBuffer logits, const Hy4DflyParams &p);
 };
 
 struct Hy4Latent final {
@@ -94,10 +100,12 @@ struct Hy4Latent final {
   // One projection over all rows and all heads. BF16-rounded activations
   // and BF16 weights, FP32 accumulation. Strides are per head, allowing
   // the k_b projection to leave the RoPE tail for addQueryRope. The tile
-  // follows the device's `calibration` (selectPerHeadProjection).
+  // follows the device's `calibration` (selectPerHeadProjection). A prompt
+  // chunk's rows (`prefill`) of at least a prefill tile's take that tile, as
+  // do any rows past the most a decode step holds.
   static void addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weight,
                          metal::MetalBuffer output, FloatOutput destination, Hy4PerHeadParams shape,
-                         const KernelCalibration &calibration, metal::MetalBuffer gate = {});
+                         const KernelCalibration &calibration, metal::MetalBuffer gate = {}, bool prefill = false);
   // Normalization::addRmsWithEpsilon of the query's bf16 rank rows into bf16
   // and addKv of the bf16 KV rows, in one dispatch, bit for bit the two.
   static void addQueryNormKv(metal::CommandGraph &graph, metal::MetalBuffer query, const NormWeights &queryNorm,

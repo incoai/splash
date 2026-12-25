@@ -11,8 +11,6 @@ namespace splash::ops {
 
 namespace {
 
-// The target table kernel `name` of a target of `pairs` rotary pairs a row
-// (kernels/shared/rope.metal).
 std::string tableKernel(std::string name, uint32_t pairs) {
   if (pairs == SPLASH_TARGET_ROPE_PAIRS) return name;
   if (pairs == 64) return name + "_p64";
@@ -29,8 +27,7 @@ void RoPE::addTables(
     metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine,
     metal::MetalBuffer draftCosine, metal::MetalBuffer draftSine,
     RopeTableParams rows, uint32_t maximumRows, uint32_t targetPairs) {
-  // A target's pairs choose the kernel of its rows; draft rows alone, of a
-  // target without RoPE among them, take the default kernel's.
+  // Draft rows alone take the default kernel.
   const std::string kernel = tableKernel("rope_build_tables", rows.target_rows ? targetPairs : SPLASH_TARGET_ROPE_PAIRS);
   if ((!rows.target_rows && !rows.draft_rows) || rows.target_rows > maximumRows ||
       rows.draft_rows > maximumRows) {
@@ -40,7 +37,7 @@ void RoPE::addTables(
     throw std::invalid_argument("invalid target RoPE scale");
   const uint64_t targetTable = uint64_t{rows.target_rows} * targetPairs * sizeof(float);
   const uint64_t draftTable = uint64_t{rows.draft_rows} * SPLASH_DRAFT_ROPE_PAIRS * sizeof(float);
-  // Target rows carry three positions (t, h, w): Qwen3.5's M-RoPE.
+  // Three positions (t, h, w) a row: M-RoPE.
   requireBytes(targetPositions, uint64_t{rows.target_rows} * 3 * sizeof(uint32_t), "target RoPE position");
   requireBytes(draftPositions, uint64_t{rows.draft_rows} * sizeof(uint32_t), "draft RoPE position");
   requireBytes(targetInverseFrequencies, rows.target_rows ? targetPairs * sizeof(float) : 0,
@@ -51,8 +48,7 @@ void RoPE::addTables(
   requireBytes(targetSine, targetTable, "target RoPE sine");
   requireBytes(draftCosine, draftTable, "draft RoPE cosine");
   requireBytes(draftSine, draftTable, "draft RoPE sine");
-  // Without target rows the kernel reads no target buffer: the draft's
-  // stand in their places.
+  // The kernel then reads no target buffer: the draft's stand in their places.
   if (!rows.target_rows) {
     targetPositions = draftPositions;
     targetInverseFrequencies = draftInverseFrequencies;

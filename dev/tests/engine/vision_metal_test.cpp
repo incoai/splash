@@ -1,9 +1,5 @@
-// The vision encoder's checks of what it reads, each buffer at its extent and
-// refused one element short: every weight of the tower when the encoder is
-// built, and an image's pixels and embedding rows when it encodes; the
-// tower's blocks, refused one fewer or one more than its layout names; and
-// the pipelines a start prepares, which an image of any size encodes with.
-// The test only encodes; every tensor is a view of one unwritten buffer.
+// The vision encoder's checks of what it reads, each buffer at its extent and refused one element short. The test only
+// encodes; every tensor is a view of one unwritten buffer.
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
@@ -59,8 +55,6 @@ void run(metal::MetalBackend &backend) {
     vision.encode(graph, kGrid, image, output);
   };
 
-  // A weight `with` puts in place of its buffer, the last block's for each
-  // block's.
   const auto requireWeightExtent = [&](const metal::MetalBuffer &buffer, uint64_t elements, const std::string &name,
                                        const auto &with) {
     requireExtent(backend, buffer, elements * kBf16Bytes, kBf16Bytes, name,
@@ -108,8 +102,7 @@ void run(metal::MetalBackend &backend) {
   requireAffineExtent(&VisionWeights::mergerUpProjection, merged, merged, "vision merger up projection");
   requireAffineExtent(&VisionWeights::mergerDownProjection, layout.outputHiddenSize, merged,
                       "vision merger down projection");
-  // Every encoder's scratch (ops::ScratchArena): a positive multiple of four
-  // patches, and sizes whose pages do not overflow.
+  // A positive multiple of four patches, and sizes whose pages do not overflow.
   for (const uint32_t patches : {0U, 6U})
     test::rejects([&] { const ops::Vision vision(backend, model, patches); },
                   "vision scratch must cover a positive multiple of four patches",
@@ -135,9 +128,7 @@ void run(metal::MetalBackend &backend) {
                   encode(graph, model, pixels, view);
                 });
 
-  // Once a start prepared them (ImageEncoder::preparePipelines), an image
-  // creates no pipeline while serving: neither one of the fewest patches nor
-  // one of 64 x 64, whose projections take the other tiles (DenseLinear::add).
+  // Once a start prepared them, no image creates a pipeline: neither one of the fewest patches nor one of 64 x 64.
   ops::ImageEncoder::preparePipelines(backend, model);
   backend.beginServing();
   for (const ops::ImageGrid grid : {kGrid, ops::ImageGrid{64, 64}}) {

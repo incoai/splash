@@ -6,60 +6,29 @@
 #include "metal/kernels/common/matmul_lanes.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
-// A prompt chunk's attention over every page of its history
-// (ops::PagedAttention, kernels/prefill/chunk_attention.metal): the pages,
-// masks and reduce of paged_attention_tile.h, in tiles whose shape the
-// accelerator's products set rather than a decode lane's rows.
-//
-// A threadgroup owns a part of a sequence, SPLASH_ATTENTION_CHUNK_PART_ROWS
-// fused rows of one KV head, and a run of its pages. Its simdgroups, one per 32
-// dimensions of a head, each run matmul2d on a shape the accelerator
-// multiplies near its rate: 32 rows by a page's 32 tokens for the scores, 32
-// rows by 32 dimensions for the values. A step takes a page a simdgroup: each
-// scores its own page and takes its softmax in registers, the lanes' elements
-// of the product as they lie, and leaves the weights in threadgroup memory,
-// from which every simdgroup then adds all the step's pages to its dimensions
-// of the running output: two barriers a step, a page a simdgroup, where the
-// decode tile's loop takes three a page.
-//
-// A row's weights are 2^(score - reference), FP16. Its reference sets the
-// largest weight of the split's first step, its value scale's power of two
-// counted in, at 2^SplashChunkHead; a later weight may pass that until
-// SplashChunkMostWeight, within FP16's range, where the row alone takes a
-// reference from the step's largest and rescales what it holds. So a row's
-// bits follow its own scores, whatever rows share its part, and the running
-// maximum of the decode tile, whose every growth rescales the output, is not
-// kept. FP16 holds three bits more of a weight than the BF16 the accelerator
-// multiplies as fast. A weight more than 2^18 below the first step's largest
-// keeps fewer bits, and one 2^29 below it none.
+// A threadgroup owns SPLASH_ATTENTION_CHUNK_PART_ROWS fused rows of one KV head and a run of its pages; a step reads a
+// page a simdgroup.
 
 constant constexpr uint SplashChunkRows = SPLASH_ATTENTION_CHUNK_PART_ROWS;
 
-// A part's threadgroup memory: the step's weights [page][row][token], each
-// row's reference, running sum of weights, rescale and score scale, a value a
-// (page, row) for the rows' reductions over the step's simdgroups, and the rows
-// whose reference a step raises, a bit each. The sums lie here, as the
-// references do, and not in the lanes that score a row, whose registers lost
-// some of them over the steps under macOS 27's shader validation.
+// The sums lie here and not in the lanes, whose registers lose some of them under macOS 27's shader validation.
 template <uint HeadDim> struct SplashChunkScratch {
   static constexpr constant uint Simdgroups = HeadDim / 32, Pages = Simdgroups;
   alignas(16) half weights[Pages * SplashChunkRows * SplashKvPageTokens];
+  // Weights are 2^(score - reference) in FP16, so a row's reference must keep its largest weight within range.
   float reference[SplashChunkRows];
   float sums[SplashChunkRows];
   float rescale[SplashChunkRows];
   float scales[SplashChunkRows];
-  float reduced[Simdgroups * SplashChunkRows];
-  atomic_uint raised[1];
+  float reduced[Simdgroups * SplashChunkRows];  // [simdgroup][row]
+  atomic_uint raised[1];                        // a bit per row whose reference a step raises
   static_assert(SplashChunkRows <= 32, "a word holds the raised bit of each of a part's rows");
 };
 
-// What the chunk's tiles share from here to splash_chunk_write_rows is inlined
-// into each: a call would take the running output, a lane's registers, by its
-// address.
+// Everything down to splash_chunk_write_rows must be inlined: a call would take the running output, a lane's
+// registers, by its address.
 
-// The word of `raised` and the place in it of the bit of one of a part's M
-// rows, in the row's own type, which leaves a caller's arithmetic as it was;
-// and every word set to `value`, by a thread each.
+// In the row's own type, which leaves a caller's arithmetic as it was.
 template <ushort M, class Row> constexpr Row splash_chunk_raised_word(Row row) { return M > 32 ? row / 32 : 0; }
 template <ushort M, class Row> constexpr Row splash_chunk_raised_place(Row row) { return M > 32 ? row % 32 : row; }
 template <ushort M, class Scratch>
@@ -70,7 +39,6 @@ __attribute__((always_inline)) inline void splash_chunk_set_raised(threadgroup S
     if (thread_index == word)
       atomic_store_explicit(&scratch.raised[word], value, memory_order_relaxed);
 }
-// Whether a step raises some row's reference.
 template <ushort M, class Scratch>
 __attribute__((always_inline)) inline bool splash_chunk_raises(threadgroup const Scratch &scratch) {
   uint any = atomic_load_explicit(&scratch.raised[0], memory_order_relaxed);
@@ -79,9 +47,7 @@ __attribute__((always_inline)) inline bool splash_chunk_raises(threadgroup const
   return any;
 }
 
-// Raises the references a step asks for: each row of `raised` takes the largest
-// its simdgroups left in `reduced`, no lower than it was, and what the part
-// holds of every row, its sum and its running output, rescales to it.
+// Rescales each raised row's sum and running output to its new reference.
 template <ushort M, class Scratch, class Running>
 __attribute__((always_inline)) inline void splash_chunk_raise(threadgroup Scratch &scratch, thread Running &running,
                                                               ushort thread_index) {
@@ -106,9 +72,7 @@ __attribute__((always_inline)) inline void splash_chunk_raise(threadgroup Scratc
     running[e] *= scratch.rescale[running.get_multidimensional_index(e)[1]];
 }
 
-// The rows' weights of a step: what a lane summed of each of its rows
-// (`added`), over its simdgroup to `reduced`; and past a barrier, over the
-// simdgroups to the rows' sums.
+// Each simdgroup's sums into `reduced`, then, past a barrier, all of them into `sums`.
 template <ushort M, class Scratch>
 __attribute__((always_inline)) inline void splash_chunk_reduce_weights(threadgroup Scratch &scratch,
                                                                        thread const float *added, ushort2 at,
@@ -131,8 +95,7 @@ __attribute__((always_inline)) inline void splash_chunk_sum_weights(threadgroup 
   }
 }
 
-// A simdgroup's 32 dimensions of the running output as partials, [row]
-// [dimension].
+// A simdgroup's 32 dimensions as partials, [row][dimension].
 template <ushort M, ushort D, class Running>
 __attribute__((always_inline)) inline void splash_chunk_store_partials(device float *partials, thread Running &running,
                                                                        ushort simd_group) {
@@ -148,12 +111,22 @@ __attribute__((always_inline)) inline void splash_chunk_store_partials(device fl
   }
 }
 
-// A simdgroup's 32 dimensions of the running output as rows of the
-// out-projection's input, of the `active` fused rows of sequence s of one KV
-// head from `first` on: each times its weight in `scales` over its denominator
-// in `rescale`, and gated by its query head's gate in its packed row where the
-// layer is Gated, after the head's queries or with GatesAfterQueries after
-// every head's (splash_attention_output_row).
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, bool GatesAfterQueries, int Run>
+__attribute__((always_inline)) inline void
+splash_chunk_write_gated(device bfloat *hidden, device const bfloat *packed_qkv, SplashAttentionOutput output,
+                         uint head, uint column, vec<bfloat, Run> value) {
+  constexpr uint QHeads = KVHeads * QueryHeadsPerKVHead, PackedStride = (QHeads * 2 + 2 * KVHeads) * HeadDim;
+  const vec<bfloat, Run> gates = *reinterpret_cast<device const vec<bfloat, Run> *>(
+      packed_qkv + output.packed * PackedStride +
+      (GatesAfterQueries ? (QHeads + head) * HeadDim : (head * 2 + 1) * HeadDim) + column);
+#pragma unroll
+  for (ushort i = 0; i < Run; ++i)
+    value[i] = bfloat(float(value[i]) * splash_sigmoid(float(gates[i])));
+  *reinterpret_cast<device vec<bfloat, Run> *>(hidden + (output.output * QHeads + head) * HeadDim + column) = value;
+}
+
+// A simdgroup's 32 dimensions as the out-projection's input. By now `scales` holds the rows' weights and `rescale`
+// their denominators.
 template <ushort M, uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, bool Gated, bool GatesAfterQueries = false,
           class Scratch, class Running>
 __attribute__((always_inline)) inline void splash_chunk_write_rows(
@@ -179,53 +152,37 @@ __attribute__((always_inline)) inline void splash_chunk_write_rows(
 #pragma unroll
     for (ushort i = 0; i < Run; ++i)
       value[i] = bfloat(denominator > 0.0f ? weight * running[e + i] / denominator : 0.0f);
-    if constexpr (Gated) {
-      constexpr uint PackedStride = (QHeads * 2 + 2 * KVHeads) * HeadDim;
-      const vec<bfloat, Run> gates = *reinterpret_cast<device const vec<bfloat, Run> *>(
-          packed_qkv + output.packed * PackedStride +
-          (GatesAfterQueries ? (QHeads + head) * HeadDim : (head * 2 + 1) * HeadDim) + column);
-#pragma unroll
-      for (ushort i = 0; i < Run; ++i)
-        value[i] = bfloat(float(value[i]) * splash_sigmoid(float(gates[i])));
-    }
-    *reinterpret_cast<device vec<bfloat, Run> *>(hidden + (output.output * QHeads + head) * HeadDim + column) = value;
+    if constexpr (Gated)
+      splash_chunk_write_gated<KVHeads, QueryHeadsPerKVHead, HeadDim, GatesAfterQueries>(hidden, packed_qkv, output,
+                                                                                         head, column, value);
+    else
+      *reinterpret_cast<device vec<bfloat, Run> *>(hidden + (output.output * QHeads + head) * HeadDim + column) = value;
   }
 }
 
-// The parts of a sequence of a KV head: its bound's, or with last_rows one, of
-// its last fused rows, which hold its last row's.
+// Of a KV head; with last_rows only one, of the last fused rows.
 template <uint QueryHeadsPerKVHead>
 inline uint splash_chunk_parts(constant SplashAttentionParams &params, constant SplashAttentionSequence &sequence) {
   static_assert(QueryHeadsPerKVHead <= SplashChunkRows, "a part holds a row's query heads");
   return params.last_rows ? 1 : SPLASH_ATTENTION_CHUNK_PARTS(sequence.row_bound, QueryHeadsPerKVHead);
 }
 
-// Part `part` of sequence s of one KV head (splash_chunk_parts): the
-// sequence's fused rows (`rows`, its layout entry's) from `first` on, `active`
-// of them, none of a part past its rows or of a sequence that fails the
-// contract, at positions from first_position to last_position; its partial
-// slots from `slot` on, a split's splash_chunk_slot_stride apart; and the pages
-// its rows see, whose balanced runs of pages_per_split the splits read
-// (`written` of them read any), or of them the pass's, with whether an earlier
-// pass left the part's state in its slot (`resumes`) and whether a later one
-// takes it from there (`pauses`). Split and reduce take their parts from here,
-// so they agree on every offset.
+// Split and reduce both take a part from splash_chunk_part, so that they agree on every offset.
 struct SplashChunkPart {
-  ulong slot;
-  uint first;
-  uint active;
+  ulong slot;    // of its query codes or partials
+  uint first;    // among the sequence's fused rows
+  uint active;   // fused rows; 0 for a part that runs nothing
   uint first_position;
   uint last_position;
   uint page_begin;
   uint page_end;
   uint pages_per_split;
-  uint written;
+  uint written;  // splits that read any page
   bool writes_rows;
-  bool resumes;
-  bool pauses;
+  bool resumes;  // an earlier pass left its state in the slot
+  bool pauses;   // a later pass takes its state from the slot
 };
-// The slots a split takes, of the INT8 query codes of a part or, with partials,
-// of their four times as many bytes.
+// One for a part's INT8 query codes, more for its partials.
 inline uint splash_chunk_slot_stride(bool writes_rows) { return writes_rows ? 1 : SPLASH_ATTENTION_CHUNK_CODE_SLOTS; }
 
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint Window>
@@ -260,9 +217,7 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
   return result;
 }
 
-// The prompt tile runs on MatmulLaneQuads. A lane owns dimensions x to
-// x + 3 of every 16, of the four tokens y + 8 j. Expand the page directly
-// into the right operand, sharing each scale between its two runs.
+// A lane owns dimensions x to x + 3 of every 16, of the four tokens y + 8 j.
 template <uint D, class Keys>
 inline void splash_q4_chunk_keys(SplashKvPageTensors<SplashKvQ4> page, ushort group, ushort x, ushort y,
                                  thread Keys &keys) {
@@ -284,10 +239,8 @@ inline void splash_q4_chunk_keys(SplashKvPageTensors<SplashKvQ4> page, ushort gr
   }
 }
 
-// In the transposed value plane the same lane holds four adjacent tokens
-// for each of four dimensions, all sharing the simdgroup's 32-wide block.
-// A token past the end of a partial page cannot contribute even if a
-// previous occupant left a non-finite scale there.
+// The same lane here holds four adjacent tokens for each of four dimensions. Tokens past a partial page's end take no
+// scale, because a previous occupant may have left a non-finite one there.
 template <uint D, class Values>
 inline void splash_q4_chunk_values(SplashKvPageTensors<SplashKvQ4> page, uint live, ushort simd_group,
                                    ushort x, ushort y, thread Values &values) {
@@ -297,8 +250,7 @@ inline void splash_q4_chunk_values(SplashKvPageTensors<SplashKvQ4> page, uint li
 #pragma unroll
   for (ushort t = 0; t < 2; ++t) {
     const ushort token = 16 * t + x;
-    // One word holds four tokens at a dimension pair. Fetch the words
-    // before the scales and select the same nibble of all four bytes at once.
+    // One word holds four tokens at a dimension pair.
     uint packed[4];
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
@@ -323,23 +275,14 @@ inline void splash_q4_chunk_values(SplashKvPageTensors<SplashKvQ4> page, uint li
   }
 }
 
-// Split `split` of a part (`part`), of dispatch sequence s and KV head kv_head,
-// over its pages. A part that writes rows puts them in the
-// out-projection's input as a reduce does: gated by its query head's gate in
-// its packed row where the layer is Gated (GatesAfterQueries: where the
-// gates follow every head's queries), with the layer's sinks, one a query
-// head, where the layer has them; another's partials and statistics
-// ({reference, sum}, in the scores' natural units) go to its slot for the
-// reduce, and where the part pauses, the reference in its own units, for the
-// next pass. Int8Queries scores the rows' INT8 codes against INT8 keys, exact in
-// int32; the codes lie in the part's own slot, which nothing else reads
-// before its output.
+// A part that writes rows does the reduce's work too; another leaves its partials and statistics, {reference, sum}, in
+// its slot for the reduce or the next pass. `tree`: a decode lane's part's.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
-          bool Int8Queries, bool GatesAfterQueries = false, class... Sinks>
+          bool Int8Queries, bool GatesAfterQueries = false, bool Tree = false, class... Sinks>
 inline void splash_attention_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
-    device bfloat *hidden, constant SplashAttentionChunkParams &chunk, constant ulong *page_tables, uint s,
-    SplashAttentionRows rows, uint kv_head, SplashChunkPart part, uint split,
+    device bfloat *hidden, constant SplashAttentionParams &params, constant ulong *page_tables, uint s,
+    SplashAttentionRows rows, uint kv_head, SplashChunkPart part, uint split, SplashAttentionTree tree,
     threadgroup SplashChunkScratch<HeadDim> &scratch, ushort lane, ushort simd_group, Sinks... sinks) {
   using Lanes = MatmulLaneQuads;
   constexpr ushort N = SplashKvPageTokens, M = SplashChunkRows, D = HeadDim;
@@ -355,7 +298,6 @@ inline void splash_attention_chunk_split(
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
   using Score = conditional_t<Int8Queries, int, float>;
   using Few = vec<float, Run>;
-  constant SplashAttentionParams &params = chunk.attention;
   constant SplashAttentionSequence &sequence = params.sequence[s];
   const uint page_begin = part.page_begin + split * part.pages_per_split;
   const uint page_end = min(page_begin + part.pages_per_split, part.page_end);
@@ -384,8 +326,7 @@ inline void splash_attention_chunk_split(
   const auto value_columns = [](device Staged *values) __attribute__((always_inline)) {
     return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
   };
-  // The output as it runs, from an earlier pass the part's state, read before
-  // the codes below take its place in the slot.
+  // An earlier pass's state must be read before the query codes below take its place in the slot.
   auto running = pv.template get_destination_cooperative_tensor<
       decltype(page_weights(nullptr)), decltype(value_columns(nullptr)), float>();
   device float *state = reinterpret_cast<device float *>(slot);
@@ -405,8 +346,7 @@ inline void splash_attention_chunk_split(
   if (Int8Queries && part.resumes)
     threadgroup_barrier(mem_flags::mem_device);
 
-  // The rows' queries, and each row's score scale in powers of two. A row past
-  // the chunk's scores nothing.
+  // Each row's score scale, in powers of two. A row past the chunk's scores nothing.
   device bfloat *part_queries =
       queries + ((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride) * QueryHeadsPerKVHead +
                  part.first) * D;
@@ -454,13 +394,21 @@ inline void splash_attention_chunk_split(
   device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(params.kv, kv_head);
   const SplashAttentionWholePages whole = splash_attention_whole_pages<Window>(
-      part.first_position, part.last_position - part.first_position + 1, false, 0);
-  // One step, a page a simdgroup from page `first` on, and whether it added
-  // its pages: a step one of whose weights passed the limit adds none, and runs
-  // again with `raise`. A plain step takes whole pages, each held and seen by
-  // every row, and raises nothing. With every step the general one a chunk took
-  // 1.4% longer on average on a 16-core M5 Pro (1 to 2,048 rows of the 35B's
-  // shape), at most 4%.
+      part.first_position, part.last_position - part.first_position + 1, Tree, tree.anchor);
+  // The rows of a decode lane's block that each of the simdgroup lane's rows sees, and its place on its path.
+  uint ancestors[OwnRows], places[OwnRows];
+#pragma unroll
+  for (ushort r = 0; r < OwnRows; ++r) {
+    places[r] = position(y + 8 * r);
+    ancestors[r] = ~0u;
+    if (Tree && tree.rows) {
+      const SplashTreeRow own = tree.rows[places[r] - tree.anchor];
+      ancestors[r] = own.ancestors;
+      places[r] = tree.anchor + own.depth;
+    }
+  }
+  // False if a weight passed the limit: the step added no page and must run again with `raise`. A plain step takes only
+  // whole pages that every row sees.
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
     const uint page = first + simd_group;
@@ -471,7 +419,7 @@ inline void splash_attention_chunk_split(
     if (held) {
       tensors = addressing.page(page_table[page]);
       if constexpr (Packed) {
-        // Bound each lane's live keys to one 32-dimension group.
+        // Bounds each lane's live keys to one 32-dimension group.
 #pragma unroll
         for (ushort e = 0; e < M; ++e)
           scores[e] = 0.0f;
@@ -487,15 +435,14 @@ inline void splash_attention_chunk_split(
         qk.run(query_rows, keys, scores);
       }
     }
-    // The scales of the keys or values of run j of the lane's columns.
+    // The scales of run j of the lane's columns.
     const auto token_scales = [&](auto scales, ushort j) __attribute__((always_inline)) {
       if constexpr (Quantized)
         return *reinterpret_cast<device const Few *>(scales + x + Stride * j);
       else
         return Few(1.0f);
     };
-    // Run j of the lane's scores of its row r, the part's row `row`, times
-    // their keys' scales, plus `offset`, in powers of two.
+    // Run j of the lane's scores of its row r, which is the part's row `row`, in powers of two.
     const auto scaled = [&](ushort row, ushort r, ushort j, Few scales, Few offset) __attribute__((always_inline)) {
       Few raw;
 #pragma unroll
@@ -503,21 +450,20 @@ inline void splash_attention_chunk_split(
         raw[i] = float(scores[Lanes::element(r, j, Runs) + i]);
       return fma(raw, scales * scratch.scales[row], offset);
     };
-    // The tokens of run j row `row` sees.
     const auto seen = [&](ushort row, ushort j) __attribute__((always_inline)) {
-      const uint last = position(row), start = splash_attention_window_start<Window>(last);
+      const uint last = position(row), start = splash_attention_window_start<Window>(Tree ? places[row / 8] : last);
       vec<bool, Run> result;
 #pragma unroll
       for (ushort i = 0; i < Run; ++i) {
         const uint token = page * N + x + Stride * j + i;
-        result[i] = token - start <= last - start;
+        result[i] = token - start <= last - start &&
+                    (!Tree || token < tree.anchor || ((ancestors[row / 8] >> min(token - tree.anchor, 31u)) & 1u));
       }
       return result;
     };
     if constexpr (General) {
       if (raise) {
-        // A reference for each row that takes one, from the step's largest
-        // weight of it.
+        // From the step's largest weight of the row.
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r) {
           const ushort row = y + 8 * r;
@@ -539,9 +485,7 @@ inline void splash_attention_chunk_split(
         splash_chunk_raise<M>(scratch, running, thread_index);
       }
     }
-    // A row's weights summed, and the largest value scale among the tokens it
-    // sees: all of a plain step's, and of a general one's its own, so that no
-    // token past its end moves its bits.
+    // A general step's largest value scale counts only the tokens a row sees, so that no other token moves its bits.
     float added[OwnRows], largest_scale[General ? OwnRows : 1];
 #pragma unroll
     for (ushort r = 0; r < OwnRows; ++r) {
@@ -564,9 +508,8 @@ inline void splash_attention_chunk_split(
           if constexpr (General) {
             const vec<bool, Run> visible = seen(row, j);
             weight = select(Few(0.0f), weight, visible);
-            // A token a row does not see weighs nothing whatever its scales
-            // hold, a NaN of a request before too: by its bits, as fast math
-            // may take 0 x NaN for 0.
+            // An unseen token's scales may hold a NaN. Clear its weight by its bits, as fast math may take 0 x NaN
+            // for 0.
             weighted = as_type<vec<half, Run>>(
                 select(vec<ushort, Run>(0), as_type<vec<ushort, Run>>(weighted), visible));
             if constexpr (Quantized)
@@ -593,7 +536,7 @@ inline void splash_attention_chunk_split(
     if (!raise && splash_chunk_raises<M>(scratch))
       return false;
     splash_chunk_sum_weights<M>(scratch, thread_index);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort p = 0; p < Pages; ++p) {
       if (General && first + p >= page_end)
         break;
@@ -609,11 +552,8 @@ inline void splash_attention_chunk_split(
         pv.run(weights, values, running);
       }
     }
-    // Past the products a barrier, before the lanes go on: the next step's
-    // weights take these' place, and without it the driver of macOS 26.5
-    // (Apple10) gave whole rows of a part wrong outputs, though nothing else
-    // the lanes do from here on races by the language's rules. The step's
-    // scores, of device operands, need none before their weights.
+    // The next step's weights take these' place. Without this barrier the driver of macOS 26.5 (Apple10) gives whole
+    // rows of a part wrong outputs, though nothing races by the language's rules.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return true;
   };
@@ -627,7 +567,7 @@ inline void splash_attention_chunk_split(
       first += Pages;
   }
 
-  // Below, partials take the codes' place, which no simdgroup then still reads.
+  // Partials take the codes' place below, so every simdgroup must be done reading them.
   if (Int8Queries)
     threadgroup_barrier(mem_flags::mem_device);
   if (thread_index < M) {
@@ -636,7 +576,6 @@ inline void splash_attention_chunk_split(
     if (part.pauses) {
       state_statistics[thread_index] = float2(scratch.reference[thread_index], sum);
     } else if (part.writes_rows) {
-      // The row's weight and denominator beside its sink, as the reduce's.
       float weight = 1.0f, denominator = sum;
       if constexpr (sizeof...(Sinks) != 0) {
         const float sink = splash_row_sink<QueryHeadsPerKVHead>(
@@ -658,15 +597,8 @@ inline void splash_attention_chunk_split(
         hidden, packed_qkv, params, s, rows, kv_head, part.first, part.active, scratch, running, simd_group);
 }
 
-// The KV head, part and split of threadgroup `group` of a sequence of `parts`
-// parts (metal/abi/PagedAttention.h), which count the parts of a KV head first,
-// then the KV heads, then the splits. Each part reads all its split's pages, so
-// a chunk after a long history asks for far more than the memory gives unless
-// the threadgroups that run at once read the same pages, out of the GPU's
-// caches: those beside each other are parts of one KV head. With the KV heads of
-// each part in turn the 27B's 2,048 rows after 32K tokens took a 12-core M6 129
-// ms against 76, and its 56 rows after 128K, in six splits over BF16 pages, 29.5
-// against 12.6.
+// Threadgroups count a KV head's parts first, then the KV heads, then the splits: those that run side by side must read
+// the same pages, or a long history asks for more than the memory gives.
 struct SplashChunkPlace {
   uint kv_head;
   uint part;
@@ -680,7 +612,6 @@ __attribute__((always_inline)) inline SplashChunkPlace splash_chunk_place(consta
   return {.kv_head = kv_head, .part = place % parts, .split = split};
 }
 
-// The split of a chunk's dispatch.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
           bool Int8Queries, bool GatesAfterQueries = false, class... Sinks>
 inline void splash_attention_chunk_phase(
@@ -701,15 +632,11 @@ inline void splash_attention_chunk_phase(
     return;
   splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, Gated, CacheElement, Int8Queries,
                                GatesAfterQueries>(
-      queries, partials, statistics, packed_qkv, hidden, chunk, page_tables, s, rows, kv_head, part, split, scratch,
-      lane, simd_group, sinks...);
+      queries, partials, statistics, packed_qkv, hidden, params, page_tables, s, rows, kv_head, part, split, {},
+      scratch, lane, simd_group, sinks...);
 }
 
-// The reduce of sequence chunk.sequence of the dispatch, whose parts left
-// partials: a threadgroup of HeadDim threads per KV head and fused row of the
-// sequence's, or with last_rows of its last row's alone, which combines the
-// splits of the row's part and writes the row as the out-projection's input,
-// as splash_attention_reduce_phase.
+// A threadgroup of HeadDim threads per KV head and fused row, or with last_rows per fused row of the sequence's last.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool GatesAfterQueries = false,
           class... Sinks>
 inline void splash_attention_chunk_reduce_phase(
@@ -728,8 +655,8 @@ inline void splash_attention_chunk_reduce_phase(
     return;
   const SplashAttentionOutput output = splash_attention_output(params, s, rows, fused / QueryHeadsPerKVHead);
   const uint head = kv_head * QueryHeadsPerKVHead + fused % QueryHeadsPerKVHead;
-  // To the combine a part is a tile of SplashChunkRows rows of one query head,
-  // whose sink is this row's, and a row not written one past its active rows.
+  // To the combine a part is a tile of SplashChunkRows rows of one query head. A row that is not written counts as one
+  // past its active rows.
   const bfloat value = splash_attention_combine_splits<1, SplashChunkRows, HeadDim>(
       partials, statistics, output.writes ? SplashChunkRows : 0, part.written,
       part.slot / SPLASH_ATTENTION_CHUNK_CODE_SLOTS, row, thread_index, weights, group_values, (sinks + head)...);

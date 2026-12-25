@@ -123,7 +123,6 @@ struct Hy4Target::Scratch {
   metal::MetalBuffer mtpHistory, mtpDraftPending;
   metal::MetalBuffer mtpEmbedding, mtpInput, mtpProjected, mtpResidual;
 
-
   static uint32_t moeTileRows(uint32_t chunks) { return chunks == 1 ? kPrefillRows : kTile; }
   // The rows whose attention projections one dispatch runs: the resident
   // chunk's, as its experts group across it; a streamed target's tile.
@@ -208,8 +207,10 @@ struct Hy4Target::Scratch {
     return uint64_t{kDecodeStepRows} * std::popcount(layout.hy4.engramLayers) * layout.hy4.engramColumns() *
            sizeof(uint32_t);
   }
-  // The DFly drafter's kept key lists, its blocks' tokens, positions and hidden rows.
+  // The DFly drafter's kept key lists, its blocks' tokens, positions and
+  // hidden rows, and DFly2.1's drafts' correction ranks and tokens.
   static constexpr uint32_t kDflyRows = kLanes * HY4_DFLY_BLOCK;
+  static constexpr uint32_t kDflyDraftRows = kLanes * (HY4_DFLY_BLOCK - 1);
   static uint64_t dflyKeptBytes(const Hy4Layout &layout) {
     return uint64_t{HY4_DFLY_LAYERS} * kDecodeStepRows * (layout.hy4.indexerTopK + 1) * sizeof(uint32_t);
   }
@@ -218,7 +219,8 @@ struct Hy4Target::Scratch {
   }
   static uint64_t dflyBytes(const Hy4Layout &layout) {
     return dflyKeptBytes(layout) + dflyLaneBytes(layout) + 2 * uint64_t{kDflyRows} * sizeof(uint32_t) +
-           uint64_t{kDflyRows} * layout.hiddenSize * sizeof(uint16_t);
+           uint64_t{kDflyRows} * layout.hiddenSize * sizeof(uint16_t) +
+           uint64_t{kDflyDraftRows} * (HY4_DFLY_MOST_RANK * sizeof(uint16_t) + sizeof(uint32_t));
   }
   static QwenTargetScratchBytes bytes(const Hy4Layout &layout, uint32_t chunks, uint64_t tableRowBytes,
                                       uint32_t contextTokens, uint64_t partBytes) {
@@ -303,6 +305,8 @@ Hy4Target::Hy4Target(const Hy4Weights &weights, const QwenTargetGeometry &geomet
     dflyTokens_ = allocate(uint64_t{Scratch::kDflyRows} * sizeof(uint32_t), "hy4/dfly-tokens");
     dflyPositions_ = allocate(uint64_t{Scratch::kDflyRows} * sizeof(uint32_t), "hy4/dfly-positions");
     dflyHidden_ = allocate(uint64_t{Scratch::kDflyRows} * layout.hiddenSize * sizeof(uint16_t), "hy4/dfly-hidden");
+    dflyLow_ = allocate(uint64_t{Scratch::kDflyDraftRows} * HY4_DFLY_MOST_RANK * sizeof(uint16_t), "hy4/dfly-low");
+    dflyDrafts_ = allocate(uint64_t{Scratch::kDflyDraftRows} * sizeof(uint32_t), "hy4/dfly-drafts");
   }
 }
 
@@ -399,7 +403,7 @@ void Hy4Target::addAttentionTile(metal::CommandGraph &graph, uint32_t index, std
         !ops::Hy4Latent::addPerHeadRope(graph, s.q, layer.keyB, s.absorbed, keyB, heads, d.qkHeadDimension, theta,
                                         s.positions, operators_.calibration())) {
       ops::Hy4Latent::addPerHead(graph, s.q, layer.keyB, s.absorbed, ops::FloatOutput::BFloat16, keyB,
-                                 operators_.calibration());
+                                 operators_.calibration(), {}, prefillRows_);
       ops::Hy4Latent::addQueryRope(graph, s.q, s.absorbed, rows, heads, d.qkHeadDimension, 0, theta, s.positions,
                                    true);
     }
@@ -512,7 +516,7 @@ void Hy4Target::addAttentionTile(metal::CommandGraph &graph, uint32_t index, std
   ops::Hy4Latent::addPerHead(graph, s.value, layer.valueB, s.gated, ops::FloatOutput::BFloat16,
                              {rows, heads, HY4_LATENT_WIDTH, d.valueHeadDimension, HY4_LATENT_WIDTH,
                               d.valueHeadDimension, bf16Values, 1},
-                             operators_.calibration(), s.gate);
+                             operators_.calibration(), s.gate, prefillRows_);
   if (!whole) updateRing();
   }
   if (part(kAttentionProjectOutput))
@@ -636,7 +640,7 @@ void Hy4Target::addDenseFfnHalf(metal::CommandGraph &graph, uint32_t index, uint
                                 metal::MetalBuffer output, const ops::LinearScratch &linearScratch) {
   const auto &layout = weights_.layout;
   const auto &layer = weights_.layers.at(index);
-  const auto &weights = std::get<Hy4DenseWeights>(layer.ffn);
+  const auto &weights = std::get<QwenDenseFfnWeights>(layer.ffn);
   const Scratch &s = *scratch_;
   const auto &linear = operators_.linear();
   const uint32_t width = layout.hiddenSize * HY4_HC_STREAMS;
@@ -702,15 +706,8 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
       addMixNorm(graph, x, layer.ffnMix, s.mix, layer.ffnNorm, s.normalized, layout, count);
     // Larger batches reuse the 256-row router's accumulation path. Only the
     // grouping spans more rows, with the same M32 expert tile configuration.
-    // A step of the decode tiles chains its expert passes (ops::MoeChaining) where its scratch holds their
-    // counters, as the decode arena's does; the prefill arena's, sized for prefill's plans, runs them apart.
-    const uint32_t planned = std::min(count, kTile);
-    const auto original = [&] {
-      auto chained = operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep);
-      if (moeScratch.tileCount.sizeBytes() >= chained.workspace().tileCountBytes) return chained;
-      return operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep, ops::MoeChaining::Off);
-    }();
-    const auto plan = count > kTile ? ops::MoE::plan(shape, count, original.configuration()) : original;
+    const auto plan = ops::MoE::plan(operators_.moe(shape, geometry_.moeRouterFormat, std::min(count, kTile), kMoeStep),
+                                     count, moeScratch);
     const ops::MoeBuffers buffers{.input = s.routedInput, .residual = s.zeros, .output = s.routedOutput,
                                   .scratch = moeScratch, .routerInput = s.normalized};
     // The routed experts' down projection into latent space.
@@ -784,7 +781,8 @@ void Hy4Target::addMtpPrefill(metal::CommandGraph &graph, uint32_t batch, const 
   for (const auto &seq : chunk.sequences) {
     const uint32_t position = static_cast<uint32_t>(seq.chunk.committed_tokens);
     const uint32_t skip = position == 0;
-    std::memcpy(static_cast<uint32_t *>(tokens.contents()) + seq.rowBegin, seq.tokens.data(), seq.tokens.size_bytes());
+    std::memcpy(static_cast<uint32_t *>(tokens.contents()) + seq.rowBegin, seq.request.tokens.data() + position,
+                seq.rows * sizeof(uint32_t));
     const auto output = pending(seq.auxiliaryOut, layer);
     for (uint32_t first = skip; first < seq.rows; first += kTile) {
       const uint32_t rows = std::min(kTile, seq.rows - first), begin = seq.rowBegin + first;
@@ -873,12 +871,14 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
   const auto &d = layout.hy4;
   const Scratch &s = *scratch_;
   const auto &linear = operators_.linear();
-  const uint32_t count = static_cast<uint32_t>(lanes.size()), rows = count * HY4_DFLY_BLOCK;
+  const uint32_t count = static_cast<uint32_t>(lanes.size()), rows = count * dfly.blockSlots;
   const uint32_t width = layout.hiddenSize, heads = Hy4DflyLayout::heads, topK = d.indexerTopK;
   const float epsilon = d.normEpsilon, theta = layout.rotaryTheta;
   Hy4DflyParams p{};
   p.lanes = count;
   p.rows = rows;
+  p.block = dfly.blockSlots;
+  p.fusion_slots = dfly.fusionSlots;
   p.mask_token = Hy4DflyLayout::maskToken;
   p.top_k = topK;
   p.key_stride = topK + HY4_DFLY_BLOCK;
@@ -892,8 +892,9 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
   dflyLanes_ = count;
   ops::Hy4DflyOps::addBlock(graph, anchors, dflyTokens_, dflyPositions_, p);
   addEmbedding(graph, dflyTokens_, s.mtpEmbedding, rows);
-  // Slot 0 (the block's first `count` rows) adds the MTP fusion of its
-  // anchor's embedding and the trunk's hidden before it.
+  // The block's first fusionSlots slots add the MTP fusion of each lane's
+  // anchor's embedding (slot 0's) and the trunk's hidden before it, each
+  // through its own gate.
   ops::Hy4MtpOps::addInput(graph, s.mtpEmbedding, dfly.fusionEmbeddingNorm, hidden, dfly.fusionHiddenNorm,
                            s.mtpInput, width, count, epsilon);
   linear.addProjection(graph, s.mtpInput, dfly.fusionProjection, s.mtpProjected, count, linearScratch);
@@ -940,7 +941,7 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
     ops::Hy4MtpOps::addResidual(graph, s.branch, layer.postAttentionNorm, x, x, width, rows, epsilon);
     ops::Normalization::addRmsWithEpsilon(graph, x, layer.ffnNorm, s.normalized, width, rows, epsilon,
                                           ops::FloatOutput::BFloat16);
-    const auto &ffn = std::get<Hy4DenseWeights>(layer.ffn);
+    const auto &ffn = std::get<QwenDenseFfnWeights>(layer.ffn);
     linear.addGateUp(graph, {&ffn.gate, &ffn.up, &ffn.down}, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch},
                      rows, rows);
     project(linear, graph, s.ffnProduct, ffn.down, s.branch, rows, linearScratch);
@@ -950,38 +951,104 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
                                         ops::FloatOutput::BFloat16);
 }
 
-void Hy4Target::addDflyCorrection(metal::CommandGraph &graph, uint32_t lanes, uint32_t slot, metal::MetalBuffer previous,
-                                  metal::MetalBuffer out, const ops::LinearScratch &linearScratch) {
-  if (!weights_.dfly || lanes != dflyLanes_ || !slot || slot >= HY4_DFLY_BLOCK)
-    throw std::invalid_argument("invalid Hy4 DFly correction");
+void Hy4Target::addDflyLogits(metal::CommandGraph &graph, uint32_t lanes, uint32_t draft, metal::MetalBuffer previous,
+                              metal::MetalBuffer corrected, metal::MetalBuffer logits,
+                              const ops::LinearScratch &linearScratch, bool headed) {
+  if (!weights_.dfly || lanes != dflyLanes_ || draft + 1 >= HY4_DFLY_BLOCK ||
+      weights_.dfly->draftSlot(draft) >= weights_.dfly->blockSlots || (headed && !weights_.dfly->correctionRank))
+    throw std::invalid_argument("invalid Hy4 DFly draft");
   const auto &dfly = *weights_.dfly;
   const auto &layout = weights_.layout;
   const Scratch &s = *scratch_;
   const auto &linear = operators_.linear();
-  const uint32_t width = layout.hiddenSize;
+  const uint32_t width = layout.hiddenSize, slot = dfly.draftSlot(draft);
+  const auto row = rowsOf<uint16_t>(dflyHidden_, slot * lanes, lanes, width);
   addEmbedding(graph, previous, s.mtpEmbedding, lanes);
   // [hidden_norm(h_slot) :: embed_norm(embedding of the token before it)]
-  ops::Hy4MtpOps::addInput(graph, rowsOf<uint16_t>(dflyHidden_, slot * lanes, lanes, width), dfly.correctionHiddenNorm,
-                           s.mtpEmbedding, dfly.correctionEmbeddingNorm, s.mtpInput, width, lanes,
-                           layout.hy4.normEpsilon);
+  ops::Hy4MtpOps::addInput(graph, row, dfly.correctionHiddenNorm, s.mtpEmbedding, dfly.correctionEmbeddingNorm,
+                           s.mtpInput, width, lanes, layout.hy4.normEpsilon);
   linear.addGateUp(graph, {&dfly.correctionGate, &dfly.correctionUp, &dfly.correctionDown},
                    {s.mtpInput, s.ffnGate, s.ffnProduct, linearScratch}, lanes, lanes);
-  project(linear, graph, s.ffnProduct, dfly.correctionDown, s.branch, lanes, linearScratch);
   Hy4DflyParams p{};
   p.lanes = lanes;
-  p.rows = lanes * HY4_DFLY_BLOCK;
-  p.width = width;
-  p.slot = slot;
-  ops::Hy4DflyOps::addCorrect(graph, dflyHidden_, s.branch, out, p);
+  if (!dfly.correctionRank) {
+    // DFly2: the head over h + down(...), rounded to bf16.
+    project(linear, graph, s.ffnProduct, dfly.correctionDown, s.branch, lanes, linearScratch);
+    p.rows = lanes * dfly.blockSlots;
+    p.width = width;
+    p.slot = slot;
+    ops::Hy4DflyOps::addCorrect(graph, dflyHidden_, s.branch, corrected, p);
+    addHeadBatch(graph, corrected, corrected, logits, lanes, linearScratch);
+    return;
+  }
+  // DFly2.1: the head over h, plus scale_k * out(down(...)), the rank kept
+  // for the draft's confidence. A projection reads and writes whole row
+  // tiles, so each draft's ranks take kLanes rows, and the head reads the
+  // slot's rows to the end of the block.
+  const auto low = rowsOf<uint16_t>(dflyLow_, draft * kLanes, kLanes, dfly.correctionRank);
+  project(linear, graph, s.ffnProduct, dfly.correctionDown, low, lanes, linearScratch);
+  if (!headed) {
+    const auto tail = rowsOf<uint16_t>(dflyHidden_, slot * lanes, Scratch::kDflyRows - slot * lanes, width);
+    addHeadBatch(graph, tail, tail, logits, lanes, linearScratch);
+  }
+  p.vocabulary = geometry_.vocabularySize;
+  p.rank = dfly.correctionRank;
+  p.scale = static_cast<const float *>(dfly.correctionScale.contents())[draft];
+  ops::Hy4DflyOps::addLogits(graph, dfly.correctionOut.plane0, low, logits, p);
 }
 
-float Hy4Target::dflyConfidence(uint32_t lane, uint32_t slot) const {
-  if (lane >= dflyLanes_ || !slot || slot >= HY4_DFLY_BLOCK) throw std::invalid_argument("invalid Hy4 DFly confidence");
+uint32_t Hy4Target::dflyHeadDrafts(uint32_t lanes, uint32_t first, uint32_t most,
+                                   const metal::MetalBuffer &logits) const {
+  if (!weights_.dfly || !weights_.dfly->correctionRank || lanes != dflyLanes_) return 0;
+  const auto &dfly = *weights_.dfly;
+  const uint64_t rowBytes = uint64_t{geometry_.vocabularySize} * sizeof(float);
+  const uint32_t slot = dfly.draftSlot(first);
+  // The drafts the block holds from `first`, and of those the most whose
+  // pass's storage rows the block's rows past the first's and `logits` hold.
+  uint32_t count = std::min(most, slot < dfly.blockSlots ? dfly.blockSlots - slot : 0U);
+  count = std::min(count, HY4_DFLY_BLOCK - 1 - std::min(first, HY4_DFLY_BLOCK - 1));
+  for (; count > 1; --count) {
+    const uint32_t storage = operators_.linear().storageRows(count * lanes, vocabularyProjection().shape());
+    if (uint64_t{storage} * rowBytes <= logits.sizeBytes() && slot * lanes + storage <= Scratch::kDflyRows) break;
+  }
+  return count;
+}
+
+void Hy4Target::addDflyHeads(metal::CommandGraph &graph, uint32_t lanes, uint32_t first, uint32_t count,
+                             metal::MetalBuffer logits, const ops::LinearScratch &linearScratch) const {
+  if (!count || dflyHeadDrafts(lanes, first, count, logits) < count)
+    throw std::invalid_argument("invalid Hy4 DFly heads");
+  const uint32_t slot = weights_.dfly->draftSlot(first);
+  const auto rows = rowsOf<uint16_t>(dflyHidden_, slot * lanes, Scratch::kDflyRows - slot * lanes,
+                                     geometry_.hiddenSize);
+  addHeadBatch(graph, rows, rows, logits, count * lanes, linearScratch);
+}
+
+metal::MetalBuffer Hy4Target::dflyDraftLogits(const metal::MetalBuffer &logits, uint32_t lanes, uint32_t index) const {
+  const uint64_t offset = uint64_t{index} * lanes * geometry_.vocabularySize * sizeof(float);
+  if (offset >= logits.sizeBytes()) throw std::invalid_argument("invalid Hy4 DFly draft logits");
+  return backend_.view(logits, offset, logits.sizeBytes() - offset);
+}
+
+float Hy4Target::dflyConfidence(uint32_t lane, uint32_t draft) const {
+  if (!weights_.dfly || lane >= dflyLanes_ || draft + 1 >= HY4_DFLY_BLOCK ||
+      weights_.dfly->draftSlot(draft) >= weights_.dfly->blockSlots)
+    throw std::invalid_argument("invalid Hy4 DFly confidence");
+  const auto &dfly = *weights_.dfly;
   const uint32_t width = weights_.layout.hiddenSize;
-  const auto *row = static_cast<const uint16_t *>(dflyHidden_.contents()) + (uint64_t{slot} * dflyLanes_ + lane) * width;
-  const auto *weight = static_cast<const float *>(weights_.dfly->confidence.contents());
-  float logit = *static_cast<const float *>(weights_.dfly->confidenceBias.contents());
-  for (uint32_t at = 0; at < width; ++at) logit += std::bit_cast<float>(uint32_t{row[at]} << 16) * weight[at];
+  const auto bf16 = [](uint16_t value) { return std::bit_cast<float>(uint32_t{value} << 16); };
+  const auto *row =
+      static_cast<const uint16_t *>(dflyHidden_.contents()) + (uint64_t{dfly.draftSlot(draft)} * dflyLanes_ + lane) * width;
+  const auto *weight = static_cast<const float *>(dfly.confidence.contents());
+  float logit = *static_cast<const float *>(dfly.confidenceBias.contents());
+  for (uint32_t at = 0; at < width; ++at) logit += bf16(row[at]) * weight[at];
+  if (dfly.confidenceWithCorrection) {
+    // Beside the row, the draft's correction rank as its logits scale it.
+    const uint32_t rank = dfly.correctionRank;
+    const auto *low = static_cast<const uint16_t *>(dflyLow_.contents()) + (uint64_t{draft} * kLanes + lane) * rank;
+    const float scale = static_cast<const float *>(dfly.correctionScale.contents())[draft];
+    for (uint32_t at = 0; at < rank; ++at) logit += scale * bf16(low[at]) * weight[width + at];
+  }
   return logit;
 }
 
@@ -1017,7 +1084,7 @@ void Hy4Target::stageEngram(uint32_t batch, std::span<const uint32_t> ids, Spars
   EngramBatch &stage = engramBatches_.at(batch);
   weights_.streamedTable->stage(ids, {static_cast<uint8_t *>(stage.rows.contents()), stage.rows.sizeBytes()},
                                 {static_cast<uint32_t *>(stage.slots.contents()), stage.slots.sizeBytes() / 4},
-                                use, use == SparseRowUse::Prefill);
+                                use);
   stage.count = static_cast<uint32_t>(ids.size());
 }
 
@@ -1065,7 +1132,7 @@ void Hy4Target::addVerifyEngramStage(metal::CommandGraph &graph, uint32_t batch)
     store->stage({static_cast<const uint32_t *>(ids.contents()), count},
                  {static_cast<uint8_t *>(rows.contents()), rows.sizeBytes()},
                  {static_cast<uint32_t *>(slots.contents()), slots.sizeBytes() / sizeof(uint32_t)},
-                 SparseRowUse::Decode, false);
+                 SparseRowUse::Decode);
   }, {}, metal::HostStepGpu::Awake);
 }
 
@@ -1182,6 +1249,7 @@ std::vector<metal::MetalBuffer> Hy4Target::addPrefill(metal::CommandGraph &graph
       throw std::invalid_argument("invalid Hy4 verify chunk");
     const auto laneRows = packed ? chunk.buffers.laneRows : metal::MetalBuffer{};
     dflyCapture_ = decode && dfly();
+    prefillRows_ = !decode;
     if (!range.first) {
       if (packed) {
         engramBatches_[batch].count = chunk.rows * std::popcount(layout.hy4.engramLayers) * layout.hy4.engramColumns();
@@ -1249,6 +1317,7 @@ std::vector<metal::MetalBuffer> Hy4Target::addPrefill(metal::CommandGraph &graph
       result.push_back(hidden);
     }
     dflyCapture_ = false;
+    prefillRows_ = false;
   }
   if (!range.first && !chunks.front().decode) readAhead(chunks);
   return result;
@@ -1312,7 +1381,7 @@ QwenTargetGeometry qwenTargetGeometry(const Hy4Weights &weights, std::span<const
          {&layer.queryA, &layer.queryB, &layer.kvA, &layer.attentionGate, &layer.attentionOutput})
       geometry.include(*projection);
     if (layer.engram) geometry.include(layer.engram->kv);
-    if (const auto *dense = std::get_if<Hy4DenseWeights>(&layer.ffn)) {
+    if (const auto *dense = std::get_if<QwenDenseFfnWeights>(&layer.ffn)) {
       includeDenseFfn(geometry, {&dense->gate, &dense->up, &dense->down});
     } else if (const auto *moe = std::get_if<Hy4MoeWeights>(&layer.ffn)) {
       geometry.include(moe->routedDown);

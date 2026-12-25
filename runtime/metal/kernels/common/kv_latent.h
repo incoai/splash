@@ -8,6 +8,11 @@
 
 using namespace metal;
 
+// The index of a value of a page's BF16 row in its layer's region of keys (abi/KvExtent.h splash_kv_offset).
+template <uint HeadDim> inline ulong splash_kv_shared_index(uint page, uint token, uint dimension) {
+  return ulong(page) * SplashKvPageTokens * HeadDim + splash_kv_key_element(0, token, dimension, HeadDim);
+}
+
 // The page formats that store latent rows, as X(name, CacheElement, ...):
 // INT8 and the rotated formats of one width for keys and values (kv_paging.h
 // SPLASH_KV_ROTATED_FORMATS, SplashKvPlanes), since a latent row is its key
@@ -46,7 +51,7 @@ template <typename CacheElement, uint Latent> struct SplashKvLatentRow {
 
 // The int8 levels of latent values d to d + 3 (d a multiple of 4) of a row:
 // an 8-bit row's codes, or a 4-bit row's codes' levels at their group's
-// factor (splash_kv_packed_levels); the scale of value d's group; the RoPE part.
+// factor (splash_kv_packed_level); the scale of value d's group; the RoPE part.
 template <typename CacheElement, uint Latent>
 inline char4 splash_kv_latent_levels(device const uchar *row, uint d) {
   using Row = SplashKvLatentRow<CacheElement, Latent>;
@@ -54,7 +59,9 @@ inline char4 splash_kv_latent_levels(device const uchar *row, uint d) {
     return *reinterpret_cast<device const char4 *>(row + d);
   } else {
     const uint codes = *reinterpret_cast<device const ushort *>(row + d / 2);
-    return splash_kv_packed_levels(codes, 0, reinterpret_cast<device const char *>(row + Row::Factors)[d / SplashKvCodeGroup]);
+    const int factor = reinterpret_cast<device const char *>(row + Row::Factors)[d / SplashKvCodeGroup];
+    return char4(splash_kv_packed_level(codes, factor), splash_kv_packed_level(codes >> 4, factor),
+                 splash_kv_packed_level(codes >> 8, factor), splash_kv_packed_level(codes >> 12, factor));
   }
 }
 template <typename CacheElement, uint Latent> inline float splash_kv_latent_scale(device const uchar *row, uint d) {
@@ -131,7 +138,8 @@ inline void splash_kv_latent_store(device uchar *row, thread float *x, uint lane
         extreme = peer;
       }
     }
-    const int factor = splash_kv_packed_factor(extreme, maximum);
+    // The group's extreme takes the code -8 (kv_packed.h).
+    const int factor = maximum == 0.0f ? 0 : int(rint(-127.0f * extreme / maximum));
     if (lane % FactorLanes == 0)
       reinterpret_cast<device char *>(row + Row::Factors)[lane / FactorLanes] = char(factor);
     for (uint i = 0; i < Values; i += 2)

@@ -2,12 +2,12 @@
 
 #include "metal/abi/Hy4Forward.h"
 #include "model/EngramHash.hpp"
-
-#include <array>
-#include <string_view>
 #include "model/QwenTarget.hpp"
 #include "model/QwenTargetFiles.hpp"
 #include "model/SparseRowStore.hpp"
+
+#include <array>
+#include <string_view>
 
 namespace splash::model {
 
@@ -114,17 +114,11 @@ struct Hy4IndexerWeights final {
   ops::NormWeights compressorNorm;
 };
 
-struct Hy4DenseWeights final {
-  ops::Projection gate;
-  ops::Projection up;
-  ops::Projection down;
-};
-
 struct Hy4MoeWeights final {
   ops::Projection routedDown;
   ops::Projection routedUp;
   ops::BlockMoeWeights block;
-  Hy4DenseWeights shared;
+  QwenDenseFfnWeights shared;
 };
 
 struct Hy4LayerWeights final {
@@ -146,9 +140,15 @@ struct Hy4LayerWeights final {
   std::optional<Hy4IndexerWeights> indexer;
   Hy4MixWeights ffnMix;
   ops::NormWeights ffnNorm;
-  std::variant<std::monostate, Hy4DenseWeights, Hy4MoeWeights> ffn;
+  std::variant<std::monostate, QwenDenseFfnWeights, Hy4MoeWeights> ffn;
   ops::NormWeights postFfnNorm;
 };
+
+// Its routed experts beside its shared one, which the family templates find in no other place.
+[[nodiscard]] inline const ops::BlockMoeWeights *qwenMoeBlock(const Hy4LayerWeights &layer) noexcept {
+  const auto *moe = std::get_if<Hy4MoeWeights>(&layer.ffn);
+  return moe ? &moe->block : nullptr;
+}
 
 struct Hy4MtpWeights final {
   ops::NormWeights embeddingNorm, hiddenNorm;
@@ -185,7 +185,8 @@ struct Hy4MtpSource final {
 // Markov head, on DFlash's backbone): five dense layers of the trunk's gated
 // absorbed MLA with sinks, each reading a target layer's latents at that
 // layer's indexer picks for the last accepted token, as the GGUF
-// dev/tools/hy4_dfly_gguf.py writes from the checkpoint's last shard.
+// dev/tools/hy4_dfly_gguf.py writes from the checkpoint's last shard. Its
+// GGUF's metadata tells DFly2 from Hy4.1-flash's DFly2.1 (Hy4DflyWeights).
 struct Hy4DflyLayout final {
   static constexpr std::string_view ggufArchitecture = "hy4-dfly";
   // Its GGUF in the model's draft/, as --draft-model installs it.
@@ -203,12 +204,32 @@ struct Hy4DflyWeights final {
   std::vector<Hy4LayerWeights> layers;
   ops::NormWeights fusionEmbeddingNorm, fusionHiddenNorm;
   ops::Projection fusionProjection;
+  // A gate (fp32 [width]) a slot the fused anchor joins, slot-major.
   metal::MetalBuffer fusionGate;
+  // [hidden_norm(h) :: embed_norm(embedding of the token before)] through a
+  // SwiGLU: DFly2's hidden correction adds its down projection to h, DFly2.1's
+  // logit correction projects it to `correctionRank` (correctionDown) and
+  // that to the vocabulary (correctionOut, bf16 [vocabulary][rank]), scaled
+  // per draft (correctionScale, fp32 [drafts]), onto h's logits.
   ops::NormWeights correctionHiddenNorm, correctionEmbeddingNorm;
   ops::Projection correctionGate, correctionUp, correctionDown;
+  ops::QuantizedSegment correctionOut;
+  metal::MetalBuffer correctionScale;
   ops::NormWeights finalNorm;
+  // The confidence head over a draft's hidden row, beside its scaled
+  // correction rank where confidenceWithCorrection.
   metal::MetalBuffer confidence, confidenceBias;
   uint32_t intermediateSize = 0;
+  // The block's slots a lane (its anchor's and its masks'); the first slots
+  // the fused anchor joins; whether a block's draft k reads its slot k (DFly2.1
+  // samples its first draft from its anchor's slot) or k + 1; the logit
+  // correction's rank, 0 for DFly2's hidden correction.
+  uint32_t blockSlots = HY4_DFLY_BLOCK, fusionSlots = 1;
+  bool sampleFromAnchor = false;
+  uint32_t correctionRank = 0;
+  bool confidenceWithCorrection = false;
+  // The block's slot of draft k (0 for the first).
+  [[nodiscard]] uint32_t draftSlot(uint32_t draft) const noexcept { return sampleFromAnchor ? draft : draft + 1; }
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
 };
@@ -236,7 +257,8 @@ struct Hy4EngramTable final {
 
 [[nodiscard]] Hy4EngramTable hy4EngramTable(const GgufFile &target, const Hy4Dimensions &dims);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Hy4Layout &layout);
-[[nodiscard]] Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const QwenTargetFiles &files);
+[[nodiscard]] Hy4Weights loadTargetWeights(metal::MetalBackend &backend, Hy4Layout layout,
+                                           const QwenTargetFiles &files);
 // Its GGUFs' plan (model/Hy4Gguf.cpp); its drafts' are in model/Hy4Gguf.hpp.
 [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Hy4Layout &layout);
 

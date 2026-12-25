@@ -128,8 +128,8 @@ void bindHy4Mmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &
                            gguf.source().path().string() + ")");
 }
 
-ops::VisionWeights readHy4Vision(WeightFile &file, const ops::VisionLayout &layout) {
-  ops::VisionWeights result = readQwenVision(file, layout);
+ops::VisionWeights readHy4Vision(WeightFile &file, const ops::VisionLayout &layout, const Plan &plan) {
+  ops::VisionWeights result = readQwenVision(file, layout, plan);
   result.newline = file.section(
       checkedMultiply<WeightStoreError>(layout.outputHiddenSize, kBFloat16Bytes, "vision newline bytes"), "newline");
   return result;

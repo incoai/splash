@@ -5,6 +5,7 @@
 #include <array>
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <random>
 #include <unordered_map>
@@ -24,6 +25,11 @@ std::array<uint32_t, KvCache::pageTokens> page(uint32_t token) {
   return result;
 }
 
+// The leaves of these tests hold no state, so all are of the dead kind.
+std::optional<CacheEvictionCandidate> oldestLeaf(const KvCache &cache, uint64_t after = 0) {
+  return cache.leafCandidate({.dead = true}, after);
+}
+
 void testImageIdentityKeysBlocks() {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
@@ -33,8 +39,7 @@ void testImageIdentityKeysBlocks() {
   require(acquired.granted() && acquired.pages.size() == 2,
           "test pages were not acquired");
 
-  // Two images with the same grid and placeholder tokens differ only by
-  // content digest; text-only lookups carry the zero identity.
+  // Text-only lookups carry the zero identity.
   const ImageSpan red{8, 16, 8, 8, 0x1111, 0x2222};
   const ImageSpan blue{8, 16, 8, 8, 0x3333, 0x4444};
   const std::array<ImageSpan, 1> redSpans{red};
@@ -51,8 +56,7 @@ void testImageIdentityKeysBlocks() {
   const std::array<ImageSpan, 1> laterSpans{redLater};
   require(blockImageIdentity(32, 32, laterSpans) != redIdentity,
           "image identity ignores the block's alignment inside the image");
-  // Of sorted spans, only those that overlap the block make its identity:
-  // not those that end before it, nor those that start after it.
+  // Spans that end before the block or start after it do not make its identity.
   const ImageSpan first{0, 8, 4, 8, 0x5555, 0x6666};
   const std::array<ImageSpan, 3> threeSpans{first, blue, redLater};
   const std::array<ImageSpan, 1> firstSpan{first};
@@ -60,11 +64,7 @@ void testImageIdentityKeysBlocks() {
               blockImageIdentity(0, 8, threeSpans) == blockImageIdentity(0, 8, firstSpan),
           "a span outside the block changed its identity");
 
-  // A span of the whole grid (no own size: Qwen's) keeps the identity 1.7.2
-  // gave it, which persistent caches key their blocks by; an image's own
-  // size, where its grid pads past it (Inkling 2's), keys its blocks too, as
-  // the image cache keys it: its height and its width each, here inside the
-  // 160 pixels of the grid's eight 20-pixel patches.
+  // Persistent caches key blocks by the first; an image's own size keys them too where its grid pads past it.
   require(redIdentity == BlockIdentity{0xc60913e5f84283c3ULL, 0x56e7824f2a3d7489ULL},
           "a span of the whole grid changed its identity");
   const auto ofSize = [](uint32_t height, uint32_t width) {
@@ -89,8 +89,7 @@ void testImageIdentityKeysBlocks() {
   std::cout << "KV image identity ok\n";
 }
 
-// A persistent tier's recorded block identities must match a later process's lookups; a change to
-// blockIdentity bumps kPersistentCacheFormat and pins the new values here.
+// A later process must find what an earlier one recorded: a change to blockIdentity bumps kPersistentCacheFormat.
 void testBlockIdentitiesArePinned() {
   const CacheSalt salt{0x0123456789abcdefULL, 0xfedcba9876543210ULL};
   // Two images in the first block, the second through the third.
@@ -161,21 +160,21 @@ void testExactChainedBlocksAndPhysicalOwnership() {
   rejects([&] { cache.erase(root.id); }, "cannot evict a referenced KV cache block",
           "parent block was evicted before children");
   cache.retainActive(left.id);
-  require(cache.evictionCandidate(0).value().id == right.id &&
-              cache.evictionCandidate(right.id).value().id == other.id &&
-              !cache.evictionCandidate(other.id),
+  require(oldestLeaf(cache).value().id == right.id &&
+              oldestLeaf(cache, right.id).value().id == other.id &&
+              !oldestLeaf(cache, other.id),
           "active page block remained evictable");
   cache.releaseActive(left.id);
-  require(cache.evictionCandidate(0).value().id == right.id &&
-              cache.evictionCandidate(right.id).value().id == other.id &&
-              cache.evictionCandidate(other.id).value().id == left.id &&
-              !cache.evictionCandidate(left.id),
+  require(oldestLeaf(cache).value().id == right.id &&
+              oldestLeaf(cache, right.id).value().id == other.id &&
+              oldestLeaf(cache, other.id).value().id == left.id &&
+              !oldestLeaf(cache, left.id),
           "leaf eviction did not follow deterministic LRU order");
   cache.touch(right.id);
-  require(cache.evictionCandidate(0).value().id == other.id &&
-              cache.evictionCandidate(other.id).value().id == left.id &&
-              cache.evictionCandidate(left.id).value().id == right.id &&
-              !cache.evictionCandidate(right.id),
+  require(oldestLeaf(cache).value().id == other.id &&
+              oldestLeaf(cache, other.id).value().id == left.id &&
+              oldestLeaf(cache, left.id).value().id == right.id &&
+              !oldestLeaf(cache, right.id),
           "touch did not refresh the matched leaf without walking its chain");
 
   cache.erase(right.id);
@@ -205,20 +204,20 @@ void testErasedLeafParentInheritsRecency() {
   auto b0 = cache.insert(0, b0Tokens, acquired.pages[2], {});
   auto b1 = cache.insert(b0.id, b1Tokens, acquired.pages[3], {});
   for (uint32_t physical : acquired.pages) pool.releasePage(physical, false);
-  require(cache.evictionCandidate(0).value().id == a1.id &&
-              cache.evictionCandidate(a1.id).value().id == b1.id,
+  require(oldestLeaf(cache).value().id == a1.id &&
+              oldestLeaf(cache, a1.id).value().id == b1.id,
           "leaf order did not start with the cold chain");
 
-  // Erasing A's leaf exposes A's root, which is still colder than B's leaf.
+  // A's root, now a leaf, is still colder than B's leaf.
   cache.erase(a1.id);
-  require(cache.evictionCandidate(0).value().id == a0.id &&
-              cache.evictionCandidate(a0.id).value().id == b1.id &&
-              !cache.evictionCandidate(b1.id),
+  require(oldestLeaf(cache).value().id == a0.id &&
+              oldestLeaf(cache, a0.id).value().id == b1.id &&
+              !oldestLeaf(cache, b1.id),
           "exposed parent jumped ahead of a warmer chain");
   cache.erase(a0.id);
   cache.erase(b1.id);
-  require(cache.evictionCandidate(0).value().id == b0.id &&
-              !cache.evictionCandidate(b0.id),
+  require(oldestLeaf(cache).value().id == b0.id &&
+              !oldestLeaf(cache, b0.id),
           "last exposed parent was not the sole candidate");
   cache.erase(b0.id);
   require(pool.snapshot().pagesPrefix == 0 &&
@@ -249,8 +248,7 @@ void testInputValidation() {
       "KV cache parent block is unknown",
       "nonresident parent was accepted");
   pool.releasePage(acquired.pages[0], false);
-  // The pool tells one cache of its pages' activity: a second cache on it
-  // would leave the first's counts behind.
+  // A second cache would leave the first's counts of the pages' activity behind.
   CacheRecency otherRecency;
   rejects([&] { KvCache second(pool, otherRecency); }, "already has its observer",
           "a second KV cache on one pool was accepted");
@@ -291,12 +289,12 @@ void testCandidateOrderThroughChurn() {
         expected.emplace_back(entry.lastUsed, id);
     }
     std::sort(expected.begin(), expected.end());
-    auto candidate = cache.evictionCandidate(0);
+    auto candidate = oldestLeaf(cache);
     for (const auto &[lastUsed, id] : expected) {
       require(candidate && candidate->id == id &&
                   candidate->lastUsed == lastUsed,
               "candidate index disagrees with exact reference recency");
-      candidate = cache.evictionCandidate(id);
+      candidate = oldestLeaf(cache, id);
     }
     require(!candidate, "candidate index retained a pinned/non-leaf block");
   };
@@ -338,13 +336,12 @@ void testCandidateOrderThroughChurn() {
     if (entries[id].resident && entries[id].activeUsers)
       cache.releaseActive(id);
   }
-  while (auto candidate = cache.evictionCandidate(0)) cache.erase(candidate->id);
+  while (auto candidate = oldestLeaf(cache)) cache.erase(candidate->id);
   require(pool.snapshot().pagesPrefix == 0 && pool.freePageCount() == count,
           "candidate churn leaked a block or physical reference");
 }
 
-// On random trees grown by inserts and shrunk by leaf erasures, subtree() returns every block below
-// a block, each before its parent, or nothing while one of them is in use.
+// subtree() returns every block below a block, parents first, or nothing while one of them is in use.
 void testSubtreeThroughChurn() {
   constexpr uint32_t steps = 1000;
   test::TestKvStorage storage(steps, 100, 1);
@@ -365,8 +362,7 @@ void testSubtreeThroughChurn() {
     switch (random() % 5) {
     case 0:
     case 1: {
-      // A resident block owns its page, so each block takes the next one;
-      // only the shape of the tree matters here.
+      // A resident block owns its page, so each takes the next one; only the tree's shape matters.
       const uint64_t parent = live ? pick : 0;
       const auto result =
           cache.insert(parent, page(step + 1), static_cast<uint32_t>(inserted), {});
@@ -417,12 +413,11 @@ void testSubtreeThroughChurn() {
   }
   for (uint64_t id = 1; id <= inserted; ++id)
     if (blocks[id].live && blocks[id].used) cache.releaseActive(id);
-  while (auto candidate = cache.evictionCandidate(0)) cache.erase(candidate->id);
+  while (auto candidate = oldestLeaf(cache)) cache.erase(candidate->id);
   require(pool.snapshot().pagesPrefix == 0 && pool.freePageCount() == pool.pageCount(),
           "subtree churn leaked a block or a page reference");
 }
 
-// A copy of a base part alone that takes 100 of the quota, landed.
 struct FakeSlot final : engine::KvDiskSlot {
   uint64_t bytes() const noexcept override { return 100; }
   uint64_t bytes(kv::Component part) const noexcept override { return part == kv::Component::Base ? 100 : 0; }
@@ -431,8 +426,7 @@ struct FakeSlot final : engine::KvDiskSlot {
   }
 };
 
-// A window waits for its write, leaves the order during the transfer and,
-// after a successful write and the last pin, becomes a redundant disk copy.
+// A window leaves the order during its transfer, and is a redundant disk copy after its write and last pin.
 void testWindowWriteOrders() {
   struct WindowSlot final : KvDiskSlot {
     uint64_t bytes() const noexcept override { return 200; }
@@ -478,8 +472,35 @@ void testWindowWriteOrders() {
   check(false, false);
 }
 
-// An active page already holds its prefix. Changes at and below it
-// must survive until its last holder lets go, in either release order.
+// A unit may be written once no lane holds it, though one holds the base page; a compaction that moves both is no release.
+void testAUnitIsWrittenOnceNoLaneHoldsIt() {
+  test::TestKvStorage storage(16, 100, 8);
+  KvPool pool(storage, 16);
+  CacheRecency recency;
+  KvCache cache(pool, recency, false, false, 1, 2);
+  const auto pages = pool.acquirePages(11);
+  require(pages.granted(), "test pages were not acquired");
+  const auto held = [&](uint32_t index) { return cache.blockOn(pages.pages[index]); };
+  const uint64_t id = cache.insert(0, page(43), pages.pages[8], {}).id;
+  cache.countState(id, true, false);
+  cache.countDiskState(id, true, {{id, {pages.pages[9], pages.pages[10]}}});
+  for (uint32_t index = 0; index < 4; ++index)
+    pool.releasePage(pages.pages[index], false);
+  const auto check = [&](bool unwritten) {
+    cache.checkInvariants([&](uint64_t block) { return block == id; });
+    require(cache.unwrittenUnitCandidate(0).has_value() == unwritten, "a unit's write does not wait for its holders alone");
+  };
+  check(false);
+  cache.followPages(pool.compactExtent({}));
+  require(!held(8) && !held(9) && pool.pageActive(cache.page(id)), "fixture: the block's pages did not move");
+  check(false);
+  pool.releasePage(cache.window(id)[0], false);
+  check(false);
+  pool.releasePage(cache.window(id)[1], false);
+  check(true);
+}
+
+// Changes at and below an active page must survive until its last holder lets go, in either order.
 void testActivePageRestoresTheLatestReasons() {
   using Keep = KvCache::Keep;
   constexpr auto busy = KvCache::keepBit(Keep::Busy), writer = KvCache::keepBit(Keep::Writer),
@@ -489,7 +510,7 @@ void testActivePageRestoresTheLatestReasons() {
     KvPool pool(storage, 3);
     CacheRecency recency;
     KvCache cache(pool, recency);
-    cache.checkReaches(true);
+    cache.checkReaches();
     const auto acquired = pool.acquirePages(3);
     require(acquired.granted(), "test pages were not acquired");
     const auto &pages = acquired.pages;
@@ -505,12 +526,11 @@ void testActivePageRestoresTheLatestReasons() {
     cache.unholdPage(pages[1]);
     const auto reach = [&] {
       cache.checkInvariants();
-      return cache.pageReach(busy | writer | uncopied, {}, {}, leaf);
+      return cache.pageReach({.mask = busy | writer | uncopied, .written = leaf});
     };
     require(cache.keeps(root) == busy && cache.keeps(branch) == busy && reach().reachable[0] == 1,
             "an active page propagated temporary state marks or let its prefix go");
-    // Drop the local pin while the branch is active. The child's writer
-    // and the missing copy on the branch still hold the prefix after it.
+    // The child's writer and the missing copy on the branch still hold the prefix after the local pin goes.
     cache.setStateMarks(branch, {}, false);
     cache.setSlot(leaf, std::make_shared<FakeSlot>());
     require(reach().written[0] == 1, "a write reached through a held page");
@@ -525,22 +545,12 @@ void testActivePageRestoresTheLatestReasons() {
     require(cache.keeps(root) == uncopied && cache.keeps(branch) == uncopied,
             "a needed chain was not restored on release");
     cache.setStateMarks(leaf, {}, false);
-    require(cache.pageReach(busy | writer | uncopied, {}, {}, 0).now[0] == 3,
+    require(cache.pageReach({.mask = busy | writer | uncopied}).now[0] == 3,
             "the retired state left a permanent keep on an idle prefix");
     cache.checkInvariants();
   }
 }
 
-// On random trees, as blocks, states, holders, transfers, waiting chains and the resume point change, the counts the
-// cache keeps give what its rule names (pageReach): for a walk's reasons `mask`, a resident block frees now unless
-// one of the reasons sits at it or below it (it or a resident block below is used, has a page a request holds, a
-// restore fills or a write drains, or lacks a copy below a state that needs its KV; a state, a waiting chain's end
-// or the resume point below it has a reason `mask` names), or it is on the chain of a `kept` state or above a write
-// no reclaim waits for (`unwaited`); the written state's chain frees once that state has left RAM and needs its KV;
-// a block is reachable at all unless it or one below is used, held or filled, it is above a write no reclaim waits
-// for, or, idle, it has a chain reason `mask` names at it or below or is on a kept chain; and the RAM copies a
-// reclaim may take count at the blocks that free now. Every step checks the counts against a recount
-// (checkInvariants).
 void testPageReachFollowsItsRule() {
   using Keep = KvCache::Keep;
   constexpr uint32_t count = 48;
@@ -585,8 +595,8 @@ void testPageReachFollowsItsRule() {
   for (uint32_t step = 0; step < 6000; ++step) {
     const uint64_t id = blocks.size() > 1 ? 1 + pick(blocks.size() - 2) : 0;
     Reference *entry = id && blocks[id].live ? &blocks[id] : nullptr;
-    // A use, a held page or a transfer ends whenever drawn and starts a
-    // third of the time, so that most blocks have none.
+    // A use, a held page or a transfer ends whenever drawn and starts a third of the time, so that most blocks have
+    // none.
     const bool flip = !pick(2);
     switch (pick(9)) {
     case 0:
@@ -645,9 +655,7 @@ void testPageReachFollowsItsRule() {
       }
       break;
     case 7:
-      // A state comes or goes, or changes what it asks of its KV: a RAM
-      // copy that leaves only through a write (sitting on a page), in use or
-      // not, or one that needs its KV, in use or not.
+      // A state comes, goes or changes what it asks of its KV.
       if (entry && (!entry->state || pick(1))) {
         entry->state = !entry->state || pick(1);
         const bool use = pick(1);
@@ -699,8 +707,7 @@ void testPageReachFollowsItsRule() {
         writers.push_back(block);
     }
     const uint64_t stateWritten = !writers.empty() && pick(1) ? writers[pick(writers.size() - 1)] : 0;
-    // The rule, block by block, with the written state as it is or once it
-    // has left RAM.
+    // The rule block by block, with the written state as it is or once it has left RAM.
     const auto filled = [&](const Reference &at) { return at.moving && !at.copied; };
     const auto drained = [&](const Reference &at) { return at.moving && at.copied; };
     const auto staysHere = [&](uint64_t block, bool afterWrite) {
@@ -712,8 +719,7 @@ void testPageReachFollowsItsRule() {
         const Reference &state = blocks[below];
         if (!state.live || !atOrBelow(below, block))
           continue;
-        // Once written, a state no longer waits for its write; one in use
-        // stays in use.
+        // Once written, a state no longer waits for its write; one in use stays in use.
         const bool gone = afterWrite && below == stateWritten;
         const KvCache::Keeps keeps = static_cast<KvCache::Keeps>(
             (gone ? state.keeps & ~(bit(Keep::Writer) | bit(Keep::UsedWriter)) : state.keeps) |
@@ -741,9 +747,7 @@ void testPageReachFollowsItsRule() {
           return false;
       return true;
     };
-    // Reachable: nothing at or below it used, held or filled; and for an
-    // idle page, which no write drains, not on a kept chain and no chain
-    // reason `mask` names there. Above a write no reclaim waits for, none.
+    // Unless used, held or filled at or below it, above a write no reclaim waits for, or, if idle, on a kept chain.
     const KvCache::Keeps chains = mask & KvCache::kChainKeeps;
     const auto reaches = [&](uint64_t block) {
       if (!resident(block))
@@ -777,7 +781,8 @@ void testPageReachFollowsItsRule() {
       expectedReachable += reaches(block);
       expectedCandidates += now && blocks[block].candidate;
     }
-    const KvCache::PageReach reach = cache.pageReach(mask, keptStates, unwaited, stateWritten);
+    const KvCache::PageReach reach =
+        cache.pageReach({.mask = mask, .kept = keptStates, .unwaited = unwaited, .written = stateWritten});
     require(reach.now == std::array<uint32_t, kv::kPageForms>{expectedNow, 0} &&
                 reach.written == std::array<uint32_t, kv::kPageForms>{expectedWritten, 0} &&
                 reach.reachable == std::array<uint32_t, kv::kPageForms>{expectedReachable, 0} &&
@@ -807,8 +812,6 @@ void testPageReachFollowsItsRule() {
   std::cout << "pageReach follows its rule: " << checks << " counts\n";
 }
 
-// A resident block gains a disk copy, gives up its page, and takes a page
-// back; the orders and the parent follow each step.
 void testDiskTierTransitions() {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
@@ -822,7 +825,7 @@ void testDiskTierTransitions() {
   auto leaf = cache.insert(root.id, leafTokens, acquired.pages[1], {});
   pool.releasePage(acquired.pages[0], false);
   pool.releasePage(acquired.pages[1], false);
-  require(cache.evictionCandidate(0).value().id == leaf.id &&
+  require(oldestLeaf(cache).value().id == leaf.id &&
               !cache.diskCandidate(true) && !cache.diskCandidate(false),
           "fresh blocks hold disk copies");
   rejects([&] { cache.dropPage(leaf.id); }, "KV cache block has no page to drop or no disk copy",
@@ -832,7 +835,7 @@ void testDiskTierTransitions() {
   cache.setSlot(leaf.id, std::make_shared<FakeSlot>());
   require(cache.diskCandidate(true).value().id == leaf.id &&
               !cache.diskCandidate(false) &&
-              cache.evictionCandidate(0).value().id == leaf.id &&
+              oldestLeaf(cache).value().id == leaf.id &&
               pool.snapshot().pagesPrefix == 2 && cache.diskBlocks() == 1,
           "a resident block with a disk copy is not a duplicate");
   cache.setSlot(leaf.id, nullptr);
@@ -840,18 +843,17 @@ void testDiskTierTransitions() {
           "a resident block could not drop its copy");
   cache.setSlot(leaf.id, std::make_shared<FakeSlot>());
 
-  // Dropping the page leaves a disk-only leaf. The parent is the RAM leaf
-  // now, no newer than the child was.
+  // The parent is the RAM leaf now, no newer than the child was.
   cache.touch(leaf.id);
-  const uint64_t leafUsed = cache.evictionCandidate(0).value().lastUsed;
+  const uint64_t leafUsed = oldestLeaf(cache).value().lastUsed;
   const uint32_t freePages = pool.freePageCount();
   cache.dropPage(leaf.id);
   require(pool.freePageCount() == freePages + 1 && pool.snapshot().pagesPrefix == 1 &&
               cache.diskBlocks() == 1 && cache.page(leaf.id) == KvCache::noPage,
           "dropped page did not return to the pool");
-  require(cache.evictionCandidate(0).value().id == root.id &&
-              cache.evictionCandidate(0).value().lastUsed == leafUsed &&
-              !cache.evictionCandidate(root.id) && cache.hasDiskChildren(root.id),
+  require(oldestLeaf(cache).value().id == root.id &&
+              oldestLeaf(cache).value().lastUsed == leafUsed &&
+              !oldestLeaf(cache, root.id) && cache.hasDiskChildren(root.id),
           "parent did not become the RAM leaf with the child's recency");
   require(cache.diskCandidate(false).value().id == leaf.id && !cache.diskCandidate(true),
           "disk-only leaf is not replaceable");
@@ -866,7 +868,6 @@ void testDiskTierTransitions() {
   rejects([&] { cache.erase(root.id); }, "cannot evict a referenced KV cache block",
           "a parent with a disk child was erased");
 
-  // A user protects a disk copy; a transfer hides the block from every order.
   cache.retainActive(leaf.id);
   require(!cache.diskCandidate(false), "a used disk block stayed replaceable");
   cache.releaseActive(leaf.id);
@@ -879,12 +880,11 @@ void testDiskTierTransitions() {
   rejects([&] { cache.erase(leaf.id); }, "cannot evict a referenced KV cache block",
           "a block in transfer was erased");
 
-  // Adopting a page makes the block resident again while its content is on
-  // the way; a writer that recomputes it meanwhile keeps its own page.
+  // A writer that recomputes a block whose content is on the way keeps its own page.
   cache.adoptPage(leaf.id, acquired.pages[2]);
   const uint32_t adoptedFreePages = pool.freePageCount();
   pool.releasePage(acquired.pages[2], false);
-  require(cache.page(leaf.id) == acquired.pages[2] && !cache.evictionCandidate(0) &&
+  require(cache.page(leaf.id) == acquired.pages[2] && !oldestLeaf(cache) &&
               pool.snapshot().pagesPrefix == 2 && pool.freePageCount() == adoptedFreePages,
           "adopted page was not retained by the block");
   auto writer = cache.insert(root.id, leafTokens, acquired.pages[3], {});
@@ -892,7 +892,7 @@ void testDiskTierTransitions() {
           "a writer was switched to a page still being filled");
   pool.releasePage(acquired.pages[3], false);
   cache.setTransfer(leaf.id, KvCache::Transfer::None);
-  require(cache.evictionCandidate(0).value().id == leaf.id &&
+  require(oldestLeaf(cache).value().id == leaf.id &&
               cache.diskCandidate(true).value().id == leaf.id,
           "restored block did not rejoin the orders");
   rejects([&] { cache.adoptPage(leaf.id, acquired.pages[3]); }, "KV cache block already has a page",
@@ -905,8 +905,7 @@ void testDiskTierTransitions() {
           "erasing both tiers leaked a page or a copy");
 }
 
-// A disk-only block whose content is published takes the writer's page; a poisoned block matches
-// nothing and leaves with its last user, taking a poisoned parent once its subtree is gone.
+// A poisoned block leaves with its last user, taking a poisoned parent once its subtree is gone.
 void testDiskOnlyAdoptionAndPoison() {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
@@ -933,8 +932,7 @@ void testDiskOnlyAdoptionAndPoison() {
   pool.releasePage(acquired.pages[2], false);
   require(pool.freePageCount() == freePages, "adopted page was not retained");
 
-  // A restore that fails: the block is unmatchable at once, keeps nothing
-  // on disk, and a fresh publication of the same content stands beside it.
+  // After a failed restore a fresh publication of the same content stands beside the block.
   cache.dropPage(leaf.id);
   cache.adoptPage(leaf.id, acquired.pages[2]);
   cache.retainActive(leaf.id);
@@ -942,7 +940,7 @@ void testDiskOnlyAdoptionAndPoison() {
   cache.setTransfer(leaf.id, KvCache::Transfer::None);
   cache.poison(leaf.id);
   require(!cache.find(root.id, leafTokens, {}) && cache.contains(leaf.id) &&
-              cache.diskBlocks() == 0 && !cache.evictionCandidate(0) &&
+              cache.diskBlocks() == 0 && !oldestLeaf(cache) &&
               !cache.diskCandidate(true) && !cache.diskCandidate(false),
           "poisoned block still matched or waited in an order");
   auto fresh = cache.insert(root.id, leafTokens, acquired.pages[3], {});
@@ -963,8 +961,6 @@ void testDiskOnlyAdoptionAndPoison() {
           "a poisoned parent outlived its subtree");
 }
 
-// A block is matchable while find() can return it; a poisoned block its user still holds stays in
-// the graph but is not matchable.
 void testMatchableExcludesPoisonedBlocks() {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
@@ -989,8 +985,7 @@ void testMatchableExcludesPoisonedBlocks() {
 }
 
 
-// With spilling, a block a request's page reference holds is in no order, so neither RAM reclaim
-// nor quota takes it or its copy; without a spill policy nothing is held.
+// Neither RAM reclaim nor quota takes a held block or its copy; without a spill policy nothing is held.
 void testRequestsHoldTheirBlocks() {
   for (const bool spill : {true, false}) {
     test::TestKvStorage storage(8, 100, 1, 10);
@@ -1005,7 +1000,7 @@ void testRequestsHoldTheirBlocks() {
     cache.setSlot(leaf.id, std::make_shared<FakeSlot>());
     require(cache.held(root.id) == spill && cache.held(leaf.id) == spill &&
                 cache.heldCopyBytes() == (spill ? 200u : 0u) && cache.diskCandidate(true).has_value() == !spill &&
-                cache.evictionCandidate(0).has_value() == !spill,
+                oldestLeaf(cache).has_value() == !spill,
             "a block a request holds was not held, or held without a spill policy");
     // A second reference keeps the mark when the first goes.
     cache.holdPage(acquired.pages[1]);
@@ -1014,7 +1009,7 @@ void testRequestsHoldTheirBlocks() {
     cache.unholdPage(acquired.pages[0]);
     cache.unholdPage(acquired.pages[1]);
     require(!cache.held(root.id) && !cache.held(leaf.id) && cache.heldCopyBytes() == 0 &&
-                cache.diskCandidate(true).has_value() && cache.evictionCandidate(0).value().id == leaf.id,
+                cache.diskCandidate(true).has_value() && oldestLeaf(cache).value().id == leaf.id,
             "a block nothing holds did not rejoin the orders");
     cache.holdPage(acquired.pages[1]);
     require(cache.held(leaf.id) == spill && cache.heldCopyBytes() == (spill ? 100u : 0u),
@@ -1027,8 +1022,7 @@ void testRequestsHoldTheirBlocks() {
   }
 }
 
-// A spilled block keeps its index in RAM and its K/V only in its copy, which quota takes only with
-// the block; back on a Full page its copy is redundant again.
+// Quota takes the copy only with the block; back on a Full page the copy is redundant again.
 void testSpilledBlocksTakeTheirPagesForm() {
   test::TestKvStorage storage(16, 100, 4, 10);
   KvPool pool(storage, 4);
@@ -1051,7 +1045,7 @@ void testSpilledBlocksTakeTheirPagesForm() {
   cache.unholdPage(acquired.pages[0]);
   cache.unholdPage(indexPage);
   require(!cache.diskCandidate(true) && cache.diskCandidate(false).value().id == leaf.id &&
-              cache.evictionCandidate(0).value().id == leaf.id,
+              oldestLeaf(cache).value().id == leaf.id,
           "an idle spilled leaf was a redundant copy, or not the only copy or a RAM leaf");
   cache.holdPage(indexPage);
   const KvPageMoveResult restored = pool.movePages(std::array{indexPage}, kv::PageForm::Full);
@@ -1064,8 +1058,7 @@ void testSpilledBlocksTakeTheirPagesForm() {
   cache.checkInvariants();
 }
 
-// A state with a RAM copy at the block, counted in or out as StateCache
-// counts it: its entry, its RAM copy's tail, and its marks.
+// As StateCache counts it: its entry, its RAM copy's tail, and its marks.
 void countRamState(KvCache &cache, uint64_t block, bool added, const KvCache::TailUnits &units = {}) {
   if (added) {
     cache.countState(block, true, false);
@@ -1078,9 +1071,6 @@ void countRamState(KvCache &cache, uint64_t block, bool added, const KvCache::Ta
   }
 }
 
-// With a window of three pages a state's tail counts on the three blocks that end at its block, and a state's
-// removal takes its count off what its tail alone held; a block takes the page of a writer that computed it
-// again, its copy then one of another command's K/V, unless a write is reading its own.
 void testStateTailsCountOnBoundedWindows() {
   test::TestKvStorage storage(32, 100, 4);
   KvPool pool(storage, 4);
@@ -1100,11 +1090,11 @@ void testStateTailsCountOnBoundedWindows() {
   require(cache.previousState(chain[9], 2) == chain[8], "an inserted intermediate state was skipped");
   countRamState(cache, chain[8], false);
   require(cache.previousState(chain[9], 2) == chain[7], "a removed state remained a predecessor");
-  require(cache.pinnedBlocks() == 5 && cache.tailHeld(chain[5]) && !cache.tailHeld(chain[4]),
+  require(cache.pinnedBlocks() == 5 && cache.windowPins(chain[5]) && !cache.windowPins(chain[4]),
           "two states two blocks apart did not count on five blocks");
   countRamState(cache, chain[9], false);
-  require(cache.pinnedBlocks() == 3 && !cache.tailHeld(chain[8]) && cache.tailHeld(chain[7]) &&
-              cache.tailHeld(chain[5]),
+  require(cache.pinnedBlocks() == 3 && !cache.windowPins(chain[8]) && cache.windowPins(chain[7]) &&
+              cache.windowPins(chain[5]),
           "a state's removal did not take its count off what its tail alone held");
   cache.checkInvariants();
 
@@ -1121,14 +1111,23 @@ void testStateTailsCountOnBoundedWindows() {
               cache.page(chain[4]) != acquired.pages[11] && cache.upgrades() == 1,
           "a block being written took the writer's page");
   cache.setTransfer(chain[4], KvCache::Transfer::None);
+
+  // A state published above others has the nearest below it search again; a point that found none does not look twice.
+  countRamState(cache, chain[8], true);
+  countRamState(cache, chain[9], true);
+  require(cache.previousState(chain[9], 2) == chain[8], "a state published again kept what it had found before");
+  countRamState(cache, chain[8], false);
+  require(!cache.previousState(chain[7], 3) && cache.previousState(chain[9], 2) == chain[7], "a state found one gone");
+  const uint64_t searched = cache.reachVisits();
+  require(!cache.previousState(chain[7], 3) && cache.reachVisits() == searched, "a point looked twice for none");
+  countRamState(cache, chain[6], true);
+  require(cache.previousState(chain[7], 3) == chain[6] && cache.previousState(chain[9], 2) == chain[7] &&
+              cache.reachVisits() == searched,
+          "a publication was missed just below it, or had a state further down search again");
   cache.checkInvariants();
 }
 
-// A block holds its window unit while a state's tail holds it: with a window of two blocks and units of two pages,
-// a new block takes its base page alone; the first pin takes its lane's unit and the last gives it up,
-// its pages free once no request holds them; a transfer keeps a unit past its last pin until it ends; a writer
-// that computes a block again gives it its unit only where a tail holds it; and freedBy names, release by
-// release, the units each frees, a unit two tails share at the second.
+// A transfer keeps a unit past its last pin until it ends.
 void testWindowUnitsLiveWhileATailHoldsThem() {
   test::TestKvStorage storage(64, 100, 4);
   KvPool pool(storage, 4);
@@ -1145,7 +1144,6 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
     chain.push_back(cache.insert(index ? chain.back() : 0, page(200 + index), acquired.pages[index], {}, window).id);
   }
   require(cache.windowUnits() == 0 && !cache.holdsUnit(chain[3]), "a new block took its writer's unit");
-  // The requests let go of every page; the blocks own their base pages.
   for (const uint32_t each : acquired.pages)
     pool.releasePage(each, false);
   countRamState(cache, chain[3], true, {{chain[2], unit(2)}, {chain[3], unit(3)}});
@@ -1158,8 +1156,7 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
               std::ranges::count(owners, chain[3]) == 1 && !cache.hasTailUnit(chain[2], true),
           "overlapping states did not share one idle unit");
   cache.checkInvariants();
-  // Releases in turn: the state at 3 frees block 3's unit; block 2's two
-  // tails share, so the second release frees it, with block 1's.
+  // The state at 3 frees block 3's unit; block 2's two tails share, so the second release frees it, with block 1's.
   KvCache::Gone gone;
   require(cache.freedBy(chain[3], gone, {.ram = true}).now == std::vector<uint64_t>{chain[3]} &&
               cache.freedBy(chain[2], gone, {.ram = true}).now == std::vector<uint64_t>{chain[2], chain[1]},
@@ -1177,8 +1174,7 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
   require(!cache.holdsUnit(chain[3]) && pool.freePageCount() == free + 2 && cache.unitsFreed() == 1,
           "the unit did not go free as its transfer ended");
   cache.checkInvariants();
-  // A writer computes blocks 2 and 3 again: block 2, which a tail holds,
-  // takes its unit; block 3 its base page alone.
+  // Block 2, which a tail holds, takes its unit; block 3 its base page alone.
   auto writer = pool.acquirePages(6);
   require(writer.granted(), "writer pages were not acquired");
   const std::vector<uint32_t> writerUnit2{writer.pages[2], writer.pages[3]}, writerUnit3{writer.pages[4], writer.pages[5]};
@@ -1194,8 +1190,7 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
   cache.checkInvariants();
 }
 
-// A writer moves onto its block's page while a write reads it and keeps its own while a restore
-// fills it; an adopted disk-only block's copy of another command's K/V is no active KV.
+// A writer moves onto its block's page while a write reads it, and keeps its own while a restore fills it.
 void testWritersAndTheContentOfABlock() {
   for (const bool spill : {true, false}) {
     test::TestKvStorage storage(8, 100, 1, 10);
@@ -1244,8 +1239,7 @@ void testWritersAndTheContentOfABlock() {
   }
 }
 
-// A copy leaves with its block once the last request holding it lets go; a reader that outlives
-// them, as a command's cut does, keeps the slot until it lets go.
+// A reader that outlives the block's last request, as a command's cut does, keeps the slot until it lets go.
 void testCopiesLeaveWithTheirBlocks() {
   test::TestKvStorage storage(8, 100, 1, 10);
   KvPool pool(storage, 8);
@@ -1301,6 +1295,7 @@ int main() {
     testStateTailsCountOnBoundedWindows();
     testWindowUnitsLiveWhileATailHoldsThem();
     testWindowWriteOrders();
+    testAUnitIsWrittenOnceNoLaneHoldsIt();
     testWritersAndTheContentOfABlock();
     testCopiesLeaveWithTheirBlocks();
     std::cout << "KV page cache tests passed\n";

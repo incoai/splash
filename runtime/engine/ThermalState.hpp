@@ -6,11 +6,6 @@
 
 namespace splash::engine {
 
-// The Mac's thermal state as macOS reports it (NSProcessInfo.thermalState).
-// As the state rises, the CPU and GPU clocks drop, on some Macs already at
-// fair, so prefill and decode slow down with nothing in the engine having
-// changed. The engine reports it and goes on serving: heat is not a resource
-// it can free.
 enum class ThermalState : uint8_t {
   Nominal,
   Fair,
@@ -18,7 +13,6 @@ enum class ThermalState : uint8_t {
   Critical,
 };
 
-// One spelling of the states for status JSON and the log.
 [[nodiscard]] inline const char *thermalStateName(ThermalState state) noexcept {
   switch (state) {
   case ThermalState::Nominal:
@@ -33,13 +27,10 @@ enum class ThermalState : uint8_t {
   return "critical";
 }
 
-// The state macOS reports now; a state this build does not know reads as
-// critical.
+// A state this build does not know reads as critical.
 [[nodiscard]] ThermalState queryThermalState() noexcept;
 
-// Emits only transitions, as MemoryStatusReporter does: the first state when
-// it is not nominal, then each change. macOS changes the state over seconds
-// to minutes of load, so the lines stay few.
+// Returns a line for each transition, and none for a nominal first state.
 class ThermalStateReporter final {
 public:
   [[nodiscard]] std::string update(ThermalState state) {
@@ -52,7 +43,6 @@ public:
       line = line + thermalStateName(*previous) + " → ";
     return line + thermalStateName(state);
   }
-  // The last state given, nominal before the first.
   [[nodiscard]] ThermalState state() const noexcept {
     return state_.value_or(ThermalState::Nominal);
   }

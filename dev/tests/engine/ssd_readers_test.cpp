@@ -211,18 +211,13 @@ void haltLeavesTheTakenRunning() {
   for (size_t index = 0; index < taken; ++index)
     require(!batch->ended(index) && !runs.counts[index].load(), "a halted batch waited for a task a reader took");
   gate.open();
-  for (size_t index = 0; index < taken; ++index)
-    while (!batch->ended(index)) std::this_thread::yield();
+  for (size_t index = 0; index < taken; ++index) batch->wait(index);
   require(runs.eachOnce(0, taken), "a task a reader took did not end after halt()");
   pool.stop(*batch);
   require(batch->taken() == taken && runs.noneFrom(taken), "a halted batch ran more tasks, or stop() changed it");
 }
 
-// The finish() that runs a batch now, and one that waits while it runs,
-// return once stop() ended the batch, though the last task taken may end
-// before stop() lowers the count they wait for. Without readers, the thread
-// that runs the batch runs every task, each ending at once, so its last
-// usually ended first, and a halt that woke no one left the waiter waiting.
+// The last task may end before stop() lowers the count that finish() waits for.
 void finishReturnsOnceStopped() {
   SsdReaders pool(0);
   for (int round = 0; round < 100; ++round) {
@@ -273,9 +268,7 @@ void runNowPassesTheBackground() {
   });
   const int during = backgroundStarted.load() - before;
   require(now.eachOnce(0, now.counts.size()), "a batch run beside a background batch did not run every task once");
-  // A reader starts at most the background task it was about to take as the
-  // batch began and one as it ended; waiting behind the background, the batch
-  // would see hundreds start.
+  // A reader finishes the task it was about to take; waiting behind the background, it would start hundreds.
   require(during <= 8, "a batch run now waited behind a background batch (" + std::to_string(during) +
                            " background tasks started while it ran)");
   pool.stop(*batch);
@@ -283,7 +276,7 @@ void runNowPassesTheBackground() {
           "a background batch ran a task other than once");
 }
 
-// One reader runs background batches in the order they came, batch by batch.
+// One reader runs background batches in the order they came, batch by batch, and an idle one last.
 void backgroundRunsTheOldestFirst() {
   SsdReaders pool(1);
   Gate gate;
@@ -300,7 +293,7 @@ void backgroundRunsTheOldestFirst() {
   std::vector<size_t> order;
   std::atomic<size_t> ran = 0;
   std::vector<std::shared_ptr<SsdReaders::Batch>> batches;
-  for (size_t batch = 0; batch < 3; ++batch)
+  for (const size_t batch : {2, 0, 1})
     batches.push_back(pool.start(
         4,
         [&, batch](size_t index) {
@@ -308,7 +301,7 @@ void backgroundRunsTheOldestFirst() {
           order.push_back(batch * 4 + index);
           ++ran;
         },
-        1));
+        1, {}, batch == 2));
   gate.open();
   while (ran.load() < 12) std::this_thread::yield();
   for (const auto &batch : batches) pool.stop(*batch);

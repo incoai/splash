@@ -1,12 +1,7 @@
 #pragma once
 
-// CPU reference for the GGUF image formats (metal/abi/QuantFormat.h): native
-// blocks, their fp32 values with llama.cpp's dequantize_row_* semantics (MIT
-// notice in THIRD_PARTY_NOTICES), MLX's for the affine formats, or those of
-// NVFP4's, FP8's and MXFP8's definitions in the kernels' order of operations, and the
-// planes the load-time repack writes,
-// and the fp64 bound a GGUF projection's result lies within, and Prism ML's
-// input rotation. Shared by the GGUF tests.
+// CPU reference for the GGUF image formats, shared by the GGUF tests: native blocks, their fp32 values as llama.cpp
+// (MIT notice in THIRD_PARTY_NOTICES) and MLX dequantize them, the planes, a projection's error bound and the rotation.
 
 #include "LinearNumerics.hpp"
 #include "metal/abi/Gguf.h"
@@ -28,7 +23,8 @@
 
 namespace gguf_reference {
 
-enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q5K = GGUF_FMT_Q5K, Q6K = GGUF_FMT_Q6K,
+enum Fmt : int {
+           Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q5K = GGUF_FMT_Q5K, Q6K = GGUF_FMT_Q6K,
            Q3K = GGUF_FMT_Q3K, Q80 = GGUF_FMT_Q80, IQ3S = GGUF_FMT_IQ3S, Q2K = GGUF_FMT_Q2K, IQ3XXS = GGUF_FMT_IQ3XXS,
            IQ2XXS = GGUF_FMT_IQ2XXS, IQ2XS = GGUF_FMT_IQ2XS, IQ2S = GGUF_FMT_IQ2S, IQ1S = GGUF_FMT_IQ1S,
            IQ1M = GGUF_FMT_IQ1M, Q40 = GGUF_FMT_Q40, Q41 = GGUF_FMT_Q41, MXFP4 = GGUF_FMT_MXFP4,
@@ -36,18 +32,15 @@ enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
            FMT_COUNT = GGUF_FMT_COUNT };
-inline const char *fmtName(uint32_t f) { return kQuantFormats[f].name; }
+inline constexpr Fmt Q4KU = Fmt(GGUF_FMT_Q4K_UNIFORM);
+inline const char *fmtName(uint32_t f) { return f == Q4KU ? "q4ku" : kQuantFormats[f].name; }
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
 inline Fmt fmtNamed(const std::string &name) {
   int f = 0;
   while (f < FMT_COUNT && name != fmtName(f)) ++f;
   return Fmt(f);
 }
-// Whether a run covers format f: every format, or those SPLASH_TEST_FORMATS
-// names (their kQuantFormats names, comma-separated, spaces around each
-// ignored), so that a format's suites fit one hold of a shared GPU. An empty
-// list covers every format; a name of no format throws, so that a mistyped
-// list never passes having run none.
+// All formats, or those SPLASH_TEST_FORMATS names; a name of no format throws, so that a mistyped list never passes.
 inline bool testedFormat(uint32_t f) {
   static const std::vector<bool> tested = [] {
     const char *names = std::getenv("SPLASH_TEST_FORMATS");
@@ -66,10 +59,9 @@ inline bool testedFormat(uint32_t f) {
     }
     return named;
   }();
-  return tested[f];
+  return tested[f == Q4KU ? Q4K : f];
 }
-// How many of `all` formats a run covers, as a section says it: "55", or "3 of 55" where SPLASH_TEST_FORMATS names
-// some of them.
+// "55", or "3 of 55" where SPLASH_TEST_FORMATS names some of them.
 inline std::string formatCount(size_t covered, size_t all) {
   return covered == all ? std::to_string(all) : std::to_string(covered) + " of " + std::to_string(all);
 }
@@ -81,8 +73,7 @@ inline std::string formatCount() {
 }
 inline uint16_t f2h(float f) { __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
 inline float h2f(uint16_t u) { __fp16 h; memcpy(&h, &u, 2); return (float)h; }
-// A row of K values as a GGUF stores it: BF16's and F16's two bytes a value,
-// at any K; any other format's native blocks.
+// BF16's and F16's rows are two bytes a value at any K, any other format's whole native blocks.
 inline uint32_t rowBytes(Fmt f, uint32_t K) {
   if (f == BF16 || f == F16 || f == BF1664 || f == F1664) return K * 2;
   const QuantFormat &i = kQuantFormats[f];
@@ -92,11 +83,8 @@ inline uint32_t rowBytes(Fmt f, uint32_t K) {
   throw std::invalid_argument("no GGUF reference for format " + std::to_string(int(f)));
 }
 
-// Field offsets of the GGML blocks whose half scale d is not their first field:
-// block_q6_K {ql[128], qh[64], scales[16], d}, block_q3_K {hmask[32], qs[64],
-// scales[12], d} and block_q2_K {scales[16], qs[64], d, dmin}; block_iq1_m
-// {qs[32], qh[16], scales[8]} spreads its d over the top nibbles of the four
-// halfwords of its scales.
+// Field offsets of the GGML blocks whose half scale d is not their first field. block_iq1_m spreads its d over the top
+// nibbles of its scales' four halfwords.
 constexpr uint32_t kQ6KScales = 128 + 64, kQ6KD = kQ6KScales + 16;
 constexpr uint32_t kQ3KScales = 32 + 64, kQ3KD = kQ3KScales + 12;
 constexpr uint32_t kQ2KD = 16 + 64, kIQ1MScales = 32 + 16;
@@ -113,22 +101,16 @@ inline float e4m3(uint8_t b) {
   const float magnitude = exponent ? std::ldexp(1.0f + mantissa / 8.0f, exponent - 7) : std::ldexp(mantissa / 8.0f, -6);
   return b & 0x80 ? -magnitude : magnitude;
 }
-// NVFP4's, FP8's and MXFP8's native blocks (metal/abi/QuantFormat.h): an NVFP4 block's 16 E4M3 scales, its tensor
-// scale g and its 128 code bytes (element e in bits 4 (e % 2) of byte e / 2); an FP8 block's g and its 256 E4M3
-// values (FP8_128's 128); an MXFP8 block's E8M0 exponent e and its 32 E4M3 values.
-constexpr uint32_t kNvfp4Scale = QUANT_NVFP4_G, kNvfp4Codes = QUANT_NVFP4_CODES, kFp8Values = QUANT_FP8_VALUES;
-// Either NVFP4 form: of 256-element blocks, or of 64 (NVFP464), its meta unit (its E4M3 scales, then g) leading
-// each block and its codes after it.
+// The fields of NVFP4's, FP8's and MXFP8's native blocks (metal/abi/QuantFormat.h).
+constexpr uint32_t kNvfp4Scale = 16, kNvfp4Codes = 20, kFp8Values = QUANT_FP8_VALUES;
+// Either form: a block is its meta unit (the E4M3 scales, then g), then its codes.
 inline bool nvfp4(uint32_t f) { return f == NVFP4 || f == NVFP464; }
 // Either FP8 form: of 256-element blocks, or of 128 (FP8128), g leading each block and its values after it.
 inline bool fp8(uint32_t f) { return f == FP8 || f == FP8128; }
 inline uint32_t nvfp4Scale(uint32_t f) { return kQuantFormats[f].meta_bytes - 4; }
 inline uint32_t nvfp4Codes(uint32_t f) { return kQuantFormats[f].meta_bytes; }
 inline float blockScale(const uint8_t *blk, uint32_t at) { float g; memcpy(&g, blk + at, 4); return g; }
-// N native rows of random codes and random positive E4M3 scales (NVFP4) or random E4M3 values (FP8 and MXFP8, NaN
-// left out), whose tensor scale g, FP8_128's g per block (as a block-scaled tensor's differ from block to block), or
-// MXFP8's power of two at or below it per block, is drawn from `scale`, so the weights take a model's magnitudes (a
-// few hundredths).
+// Random codes and scales or E4M3 values, NaN left out, whose tensor, block or power-of-two scale is `scale`'s.
 template <class Scale>
 std::vector<uint8_t> makeFloatNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng, Scale scale) {
   const QuantFormat &fi = kQuantFormats[f];
@@ -154,8 +136,7 @@ std::vector<uint8_t> makeFloatNative(Fmt f, uint32_t N, uint32_t K, std::mt19937
   }
   return v;
 }
-// Sets the tensor scale g of each native block b of each row r of native NVFP4 or FP8 rows of K elements to g(r, b)
-// (FP8_128's block scales), or with setTensorScales each row's to g(r).
+// Sets the scale g of each native block b of row r to g(r, b); setTensorScales sets each row's to g(r).
 template <class G> void setBlockScales(std::vector<uint8_t> &native, Fmt f, uint32_t K, G g) {
   const QuantFormat &fi = kQuantFormats[f];
   const uint32_t blocks = K / fi.block_elements;
@@ -168,9 +149,8 @@ template <class G> void setTensorScales(std::vector<uint8_t> &native, Fmt f, uin
   setBlockScales(native, f, K, [&](uint32_t r, uint32_t) { return g(r); });
 }
 
-// llama.cpp's NVFP4 tensor type (ggml type 40), which the loader converts into NVFP4's native rows
-// (model/GgufPreparation.cpp): block_nvfp4 of 64 elements, the UE4M3 scales of its four 16s, then 32 code bytes,
-// element j of each 16 in the low nibble of the 16's byte j and element j + 8 in its high one.
+// llama.cpp's block_nvfp4: the UE4M3 scales of its four 16s, then 32 code bytes, element j of each 16 in the low nibble
+// of byte j and j + 8 in its high one.
 constexpr uint32_t kBlockNvfp4Bytes = 36;
 // The block_nvfp4 rows of native NVFP4 rows whose E4M3 scales are positive and below 0x7F, as UE4M3 reads them;
 // their tensor scale g, which a .scale tensor holds in llama.cpp, is left out.
@@ -206,9 +186,7 @@ inline std::vector<float> blockNvfp4Values(const std::vector<uint8_t> &rows) {
   return values;
 }
 
-// The block_q8_0 rows the reference GGUF quantization of Q8_0 (quantize_row_q8_0_ref) writes from
-// fp32 values, as it computes them: per 32, d = amax / 127 of their largest magnitude, stored by
-// GGML_FP32_TO_FP16, and each q = roundf(x * id) with id = 1 / d of the fp32 d, or 0 when d is 0.
+// As quantize_row_q8_0_ref computes them: d = amax / 127 of each 32, q = roundf(x * (1 / d)) in fp32, 0 when d is 0.
 inline std::vector<uint8_t> quantizeQ8_0(const std::vector<float> &x) {
   std::vector<uint8_t> blocks(x.size() / 32 * kQuantFormats[Q80].block_bytes);
   for (size_t i = 0; i < x.size() / 32; ++i) {
@@ -230,9 +208,7 @@ inline std::vector<uint8_t> quantizeQ8_0(const std::vector<float> &x) {
 // Whether a format holds 16-bit float values, BF16 or F16 (either form), and whether they are bf16's.
 inline bool float16(Fmt f) { return f == BF16 || f == F16 || f == BF1664 || f == F1664; }
 inline bool bfloat16(Fmt f) { return f == BF16 || f == BF1664; }
-// N native rows of BF16 or F16 values: per 256 a normal draw of deviation 8 h2f(scale()), the magnitudes of a
-// quantized format of that scale, every 61st value of BF16 a ten-thousandth of that, below half's normal range,
-// so the staged tile's half rounds it.
+// Normal draws in the format's magnitudes; every 61st BF16 value lies below half's normal range.
 template <class Scale>
 std::vector<uint8_t> makeFloat16Native(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng, Scale scale) {
   std::vector<uint8_t> v((size_t)N * rowBytes(f, K));
@@ -290,12 +266,8 @@ inline uint32_t affineCode(const uint8_t *codes, uint32_t bits, uint32_t l) {
   if (shift + bits > 8) word |= uint32_t(codes[at / 8 + 1]) << 8;
   return (word >> shift) & ((1u << bits) - 1);
 }
-// The native rows (metal/abi/QuantFormat.h) of `rows` MLX rows of K weights of format f: codes packed as MLX packs a
-// row's, a little-endian bit string of `bits` bits each, and per group of `group` its scale (bf16, mxfp4's and
-// mxfp8's E8M0 byte or nvfp4's E4M3 byte) and an affine tensor's bf16 bias. An affine group is its scale, its bias and
-// its codes; an mxfp4 group a block_mxfp4, its exponent and its codes with element j < 16 in the low nibble of byte j
-// and j + 16 in its high nibble; an mxfp8 group its exponent and its E4M3 bytes; 256 nvfp4 elements their 16 scales, a
-// tensor scale of 1 and their codes as MLX packs them.
+// The native rows of MLX rows of format f: codes as MLX's little-endian bit string, and a scale and an affine bias a
+// group. An mxfp4 group's element j + 16 goes to the high nibble of byte j.
 inline std::vector<uint8_t> mlxNative(Fmt f, uint32_t rows, uint32_t K, const std::vector<uint8_t> &weight,
                                       const std::vector<uint8_t> &scales, const std::vector<uint8_t> &biases) {
   std::vector<uint8_t> native;
@@ -351,9 +323,7 @@ std::vector<uint8_t> makeAffineNative(Fmt f, uint32_t N, uint32_t K, std::mt1993
   return v;
 }
 
-// The zero-point formats (metal/abi/QuantFormat.h): the loader's native block {meta, codes}, the meta the FP32 of
-// an fp16 or bf16 scale s with the zero point z in its low bits, the codes as an affine block's; value = s * (code -
-// z), exact in fp32, as compressed-tensors' dequantize, vLLM's GPTQ q_gemm.cu and its awq_triton.py compute it.
+// The meta is an fp16 or bf16 scale s as FP32 with the zero point z in its low bits; s * (code - z) is exact in fp32.
 inline bool zeroPoint(Fmt f) { return quant_zero_point_format(f); }
 inline uint32_t zeroPointMeta(float s, uint32_t z) {
   uint32_t bits; memcpy(&bits, &s, 4);
@@ -364,9 +334,7 @@ inline float zeroPointValue(uint32_t meta, uint32_t code) {
   float s; memcpy(&s, &bits, 4);
   return s * float(int(code) - int(meta & QUANT_ZERO_POINT_BITS));
 }
-// N native rows of random codes whose scales s are drawn from `scale`, rounded to fp16 in even blocks and to bf16
-// in odd ones (the two scale types checkpoints hold), each zero point z drawn from 0 to 2^b, the range GPTQ's v1
-// zeros reach (2^b - 1 stored, 1 below).
+// The scales are fp16 in even blocks and bf16 in odd ones, the zero points from 0 to 2^b, as far as GPTQ's reach.
 template <class Scale>
 std::vector<uint8_t> makeZeroPointNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng, Scale scale) {
   const QuantFormat &fi = kQuantFormats[f];
@@ -382,9 +350,7 @@ std::vector<uint8_t> makeZeroPointNative(Fmt f, uint32_t N, uint32_t K, std::mt1
   return v;
 }
 
-// The range of a format's half scales that gives its weights the magnitudes a
-// model's have (a few hundredths), so the GEMM checks see realistic sums; an
-// MLX affine or zero-point format's, its bf16 or fp16 scales'.
+// The scales that give a format's weights a model's magnitudes, so that the checks see realistic sums.
 inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
   if (affine(f) || zeroPoint(f)) {
     const float top = 0.064f / float(1u << quant_affine_bits(f));
@@ -439,6 +405,16 @@ inline void packPairs(const uint8_t *slots, uint8_t *dst) {
 }
 // llama.cpp's ksigns_iq2xs: the eight signs of a 7-bit sign index, bit 7 their parity.
 inline uint8_t signs7(uint32_t index) { return uint8_t(index | (__builtin_popcount(index) & 1) << 7); }
+// The sign word of an IQ3_XXS or IQ2_XXS group (quant_xxs_signs, kernels/common/quant_formats.h) of the file's.
+inline void packXxsWord(uint32_t native, uint8_t *dst) {
+  uint32_t word = 0;
+  for (int l = 0; l < 4; ++l) {
+    uint32_t bit = (native >> (28 + l)) & 1, at = l;
+    word |= bit << at;
+    for (const int k : {2, 4, 6, 1, 3, 5, 7}) word |= (bit ^= (signs7((native >> 7 * l) & 127) >> k) & 1) << (at += 4);
+  }
+  memcpy(dst, &word, 4);
+}
 // The grid value (-1, 0 or 1) of element k of a kIQ1SGrid entry.
 inline int iq1Value(uint32_t entry, int k) { return int((entry >> (8 * (k % 4) + 4 * (k / 4))) & 0xF) - 1; }
 // reference values (llama.cpp dequantize_row_* semantics) + plane bytes for group g of one row
@@ -605,9 +581,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       }
       packBits(lo, 4, p0); return;
     }
-    // (e4m3 / 2^8) (256 g), the value transformers' fine-grained FP8 dequantizes, e4m3 * g in fp32 (its
-    // Fp8Dequantize._dequantize_one, of FP8_128's g a 128 x 128 block's scale_inv): the powers of two that scale
-    // both factors leave the product's rounding unchanged. Or MXFP8's (e4m3 / 2^8) 2^(e - 119).
+    // The powers of two that scale both factors leave the product's rounding unchanged.
     case FP8: case FP8128: case MXFP8: {
       const float s = fp8(f) ? 256.0f * blockScale(blk, 0) : std::ldexp(1.0f, int(blk[0]) - 119);
       for (int k = 0; k < 32; ++k) {
@@ -648,7 +622,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       }
       packPairs(lo, p0); packBits(hi, 1, p1); return;
     }
-    // The IQ3_XXS, IQ2 and IQ1 planes are the group's native bytes (metal/abi/QuantFormat.h).
+    // The IQ2_XS, IQ2_S and IQ1 planes are the group's native bytes (metal/abi/QuantFormat.h).
     case IQ3XXS: {
       const uint8_t *qs = blk + 2 + 8 * j;
       uint16_t d16; memcpy(&d16, blk, 2);
@@ -662,7 +636,8 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
           vals[8 * l + 4 + k] = db * g2[k] * (signs & (1 << (4 + k)) ? -1.f : 1.f);
         }
       }
-      memcpy(p0, qs, 8); memcpy(p1, &aux, 4); return;
+      for (int c = 0; c < 4; ++c) { p0[2 * c] = qs[c]; p0[2 * c + 1] = qs[4 + c]; }
+      packXxsWord(aux, p0 + 8); return;
     }
     case IQ2XXS: {
       uint16_t d16; memcpy(&d16, blk, 2);
@@ -673,7 +648,8 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
         const uint8_t signs = signs7((aux[1] >> 7 * l) & 127);
         for (int k = 0; k < 8; ++k) vals[8 * l + k] = db * grid[k] * (signs & (1 << k) ? -1.f : 1.f);
       }
-      memcpy(p0, aux, 8); return;
+      for (int h = 0; h < 2; ++h) { p0[2 * h] = uint8_t(aux[0] >> 8 * h); p0[2 * h + 1] = uint8_t(aux[0] >> (16 + 8 * h)); }
+      packXxsWord(aux[1], p0 + 4); return;
     }
     case IQ2XS: case IQ2S: {
       uint16_t d16; memcpy(&d16, blk, 2);
@@ -772,11 +748,8 @@ inline Packed repack(Fmt f, const std::vector<uint8_t> &native, uint32_t N, uint
   }
   return p;
 }
-// Upstream GGML's fp32 dequantization of native rows from an unmodified libggml-base (for example
-// llama.cpp 7ab4ee7) loaded with dlopen; false and a message when it lacks the format's symbol, as for every MLX
-// affine format. PQ2_0's symbol needs PrismML-Eng/llama.cpp 01ae597's libggml.
-// GGML's fp32 values of the first `elements` elements of blocks, through its function `symbol`
-// (dequantize_row_<type>).
+// GGML's fp32 dequantization from an unmodified libggml-base loaded with dlopen (PQ2_0 needs PrismML's); false and a
+// message where it lacks the format's symbol.
 inline bool ggmlDequantizeRows(void *ggml, const char *symbol, const std::vector<uint8_t> &blocks, size_t elements,
                                std::vector<float> &values, std::string &error) {
   using Dequantize = void (*)(const void *, float *, int64_t);
@@ -811,8 +784,7 @@ inline bool ggmlDequantize(void *ggml, Fmt f, const std::vector<uint8_t> &native
                             error);
 }
 
-// The fp64 dot product of a bf16 row with a weight row and the magnitudes its
-// error bounds scale with.
+// The fp64 dot product of a bf16 row with a weight row and the magnitudes its error bounds scale with.
 struct Dot {
   double value = 0, magnitude = 0, inputs = 0, largest = 0;
 };
@@ -827,25 +799,14 @@ inline Dot dot(const float *x, const float *w, uint32_t K) {
   return d;
 }
 
-// The distance from the fp64 dot product within which a GGUF projection's
-// fp32 result lies, before its epilogue and bf16 rounding. Both tiles
-// multiply bf16 inputs by exactly represented weight operands and accumulate
-// in fp32: 2^-16 sum|x| max|w| = 256 u sum|x| max|w| (u = 2^-24) bounds a
-// chain of 256 fp32 additions over sum|x w| <= sum|x| max|w|; the longer
-// chains of a large K round independently, so their error grows with the
-// square root of their length. The register tile (Apple9) is exact up to that
-// accumulation, but for Q2_K's mins, which it adds as m / -160 times the seed
-// (-160 times the sum of 16 inputs): two more roundings of |m| sum|x| <=
-// max|w| sum|x|. The staged tile rounds every weight once to half: 2^-11 of
-// each product, and 2^-25 of each |x| for weights below half's normal range.
+// 2^-16 sum|x| max|w| bounds a chain of 256 fp32 additions, and longer ones, whose roundings are independent. The staged
+// tile also rounds each weight to half: 2^-11 of each product, and 2^-25 of each |x| for one below its normal range.
 inline double projectionBound(const Dot &d, bool staged) {
   const double accumulation = std::ldexp(d.inputs * d.largest, -16);
   return staged ? accumulation + std::ldexp(d.magnitude, -11) + std::ldexp(d.inputs, -25) : accumulation;
 }
 
-// Prism ML's input rotation (kernels/shared/gguf_rotation.metal): the
-// unnormalized transform of one block of GGUF_ROTATION_BLOCK values, stage by
-// stage as the kernels compute it, and its normalization.
+// One block of GGUF_ROTATION_BLOCK values, stage by stage as the kernels compute it.
 template <class T> void rotationButterflies(T *v) {
   for (uint32_t stride = 1; stride < GGUF_ROTATION_BLOCK; stride *= 2)
     for (uint32_t a = 0; a < GGUF_ROTATION_BLOCK; ++a)
