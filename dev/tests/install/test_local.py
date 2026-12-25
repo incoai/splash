@@ -238,14 +238,14 @@ class LocalModelTest(unittest.TestCase):
         self.assertEqual(record["vision_format"], "gguf")
         self.assertEqual((prepared / assembly.GGUF_VISION).readlink(), mmproj)
         self.assertIn("vision_config", models.read_json(prepared / "config.json"))
-        # Only a clip GGUF of BF16, F32 or F16 weights is one; and a model that
-        # serves text only loads none.
-        quantized = self.projector(self.root / "vision" / "q8.gguf", "Q8_0")
+        # Only a clip GGUF of weight types the family's tower takes is one; and
+        # a model that serves text only loads none.
+        quantized = self.projector(self.root / "vision" / "q4k.gguf", "Q4_K")
         text = self.gguf(self.root / "vision" / "text.gguf")
         for mmproj_path, refusal in (
             (
                 quantized,
-                rf"{quantized} \(clip: Q8_0\) is not a vision projector Splash "
+                rf"{quantized} \(clip: Q4_K\) is not a vision projector Splash "
                 "loads.*; omit mmproj to serve text only",
             ),
             (text, rf"{text} \(qwen35moe: F32, Q4_K, .*\) is not a vision projector"),

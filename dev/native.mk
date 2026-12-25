@@ -361,7 +361,7 @@ test-vision-real: preflight $(TARGET) $T/vision-encoder $(LIB)
 				$(METAL_TEST_ENV) $T/vision-encoder $(LIB) "$(MODEL_ROOT)" "$$fixture" && \
 				$T/vision-encoder $(LIB) "$(MODEL_ROOT)" "$$fixture" || exit 1; \
 			done; \
-		else echo "vision parity: skipped, no reference for a text-only installation or an MLX affine tower"; fi
+		else echo "vision parity: skipped, no reference for a text-only installation, an MLX affine tower or a Qwen Q4_1 projector"; fi
 
 test-real: test-vision-real $T/model-runtime-oracle
 	$T/model-runtime-oracle $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)

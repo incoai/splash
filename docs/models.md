@@ -1623,8 +1623,11 @@ projector, a GGUF whose name holds `mmproj` (as `mmproj-BF16.gguf` or
 family's tower's type (`clip.projector_type` or `clip.vision.projector_type`;
 `projector_type` in `install/families.py`: `qwen3vl_merger` for the Qwen
 families), whose weights are a type that tower takes, in its order of
-preference (`projectors`): BF16, F32 or F16 for the Qwen families. A
-projector of another type is passed over, whatever its weights. An F16
+preference (`projectors`): BF16, F32, F16, Q8_0 or Q4_1 for the Qwen families. A
+projector of another type is passed over, whatever its weights. A Q8_0 or Q4_1
+projector's matrices keep their formats' planes, but for the MLP down
+projections, whose rows of 4,304 values are not whole blocks of 32: a quantized
+projector holds them in BF16, F16 or F32. An F16
 projector made
 from a BF16 tower, llama.cpp's default output, loads exactly: F16 rounds the
 smallest BF16 weights onto its subnormal grid, and what that keeps is still a
@@ -2316,8 +2319,7 @@ own, which the next start takes. A missing draft is refused with its download
 instruction; it is never downloaded implicitly.
 
 `--mmproj` supplies a local GGUF vision projector of the family's tower's
-type, BF16, F32 or F16 (or Q8_0, for Inkling 2; Q8_0 or Q4_1, for Muse
-Glimmer). Without
+type, BF16, F32, F16 or Q8_0, or, but for Inkling 2, Q4_1. Without
 one, a GGUF serves text only. An MLX target uses its own vision tower unless
 `--language-only` is set. `--revision` and `--draft-revision` cannot be
 combined with `--model-dir`, and `--mmproj` requires `--model-dir` and cannot be combined with

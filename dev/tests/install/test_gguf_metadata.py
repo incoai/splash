@@ -482,6 +482,8 @@ class GgufMetadataTests(unittest.TestCase):
         f16 = (vision_fixture(), [(tensors[0][0], GGML["F16"]), tensors[1]])
         text = (fixture(), tensors)
         quantized = (vision_fixture(), [(tensors[0][0], GGML["Q8_0"]), tensors[1]])
+        q4_1 = (vision_fixture(), [(tensors[0][0], GGML["Q4_1"]), tensors[1]])
+        q4_k = (vision_fixture(), [(tensors[0][0], GGML["Q4_K"]), tensors[1]])
         # Other publishers' names; BF16 is preferred to F32 and F32 to F16, and
         # non-vision files never count.
         qwen, inkling = families.named("Qwen3.8-27B"), families.named("Inkling-2-Mini")
@@ -499,15 +501,25 @@ class GgufMetadataTests(unittest.TestCase):
         )
         only_f16 = projectors(**{"mmproj-f16": f16, "mmproj-x": text})
         self.assertEqual(upstream.select_vision(only_f16, qwen)[0], "mmproj-f16.gguf")
+        # Quantized ones come after the exact ones, Q8_0 first.
+        for files, chosen in (
+            ({"mmproj-q4": q4_1, "mmproj-q8": quantized, "mmproj-f16": f16}, "f16"),
+            ({"mmproj-q4": q4_1, "mmproj-q8": quantized}, "q8"),
+            ({"mmproj-q4": q4_1, "mmproj-q4k": q4_k}, "q4"),
+        ):
+            self.assertEqual(
+                upstream.select_vision(projectors(**files), qwen)[0],
+                f"mmproj-{chosen}.gguf",
+            )
         # Text only, the model is served: the caller says how to ask for it.
         with self.assertRaisesRegex(
             models.VisionError,
-            r"no qwen3vl_merger vision projector of BF16, F32 or F16 weights "
-            r"\(mmproj-q8.gguf \(clip: F32, Q8_0\); "
+            r"no qwen3vl_merger vision projector of BF16, F32, F16, Q8_0 or Q4_1 weights "
+            r"\(mmproj-q4k.gguf \(clip: F32, Q4_K\); "
             r"mmproj-x.gguf \(qwen35moe: BF16, F32\)\)$",
         ):
             upstream.select_vision(
-                projectors(**{"mmproj-q8": quantized, "mmproj-x": text}), qwen
+                projectors(**{"mmproj-q4k": q4_k, "mmproj-x": text}), qwen
             )
         # Inkling's tower takes a Q8_0 projector too, after an exact one, of
         # its own type; another tower's of a type it takes is none it loads.
@@ -554,7 +566,7 @@ class GgufMetadataTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             models.VisionError,
-            r"no qwen3vl_merger vision projector of BF16, F32 or F16 weights "
+            r"no qwen3vl_merger vision projector of BF16, F32, F16, Q8_0 or Q4_1 weights "
             r"\(mmproj-a.gguf \(.+\)\)$",
         ):
             upstream.select_vision(projectors(**{"mmproj-a": unreadable}), qwen)
@@ -1124,14 +1136,14 @@ class GgufMetadataTests(unittest.TestCase):
         output, warnings = self.prepare_warned(chosen)
         self.assertIn(
             "vision disabled (the GGUF repository has no qwen3vl_merger vision "
-            "projector of BF16, F32 or F16 weights",
+            "projector of BF16, F32, F16, Q8_0 or Q4_1 weights",
             output,
         )
         self.assertEqual(warnings, "")
         record = assembly.verify(chosen.link)
         self.assertEqual(record["vision_format"], "none")
         self.assertIn(
-            "no qwen3vl_merger vision projector of BF16, F32 or F16 weights",
+            "no qwen3vl_merger vision projector of BF16, F32, F16, Q8_0 or Q4_1 weights",
             record["vision_unavailable"],
         )
         # Its commit's listing had none: later starts ask nothing more.

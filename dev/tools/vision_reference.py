@@ -276,7 +276,7 @@ def read_tensors(directory: Path, names, *, codes=False) -> dict:
 
 def fixture_family(root: Path) -> str:
     """The pinned reference of the vision weights; empty without a tower, or for one
-    MLX quantized, which has none."""
+    MLX quantized or a Qwen projector's in Q4_1, which have none."""
     model = json.loads((root / "model.json").read_text())
     if model["vision_format"] == "none":
         return ""
@@ -289,7 +289,12 @@ def fixture_family(root: Path) -> str:
         return ""
     family = model["family"].lower()
     if family != "muse-glimmer-1.5-30b":
-        return family
+        types = (
+            gguf.Metadata(vision / "mmproj.gguf", tensors=True).tensors.values()
+            if model["vision_format"] == "gguf"
+            else ()
+        )
+        return "" if any(GGUF_TYPES[kind][0] == "Q4_1" for kind in types) else family
     if model["vision_format"] == "safetensors":
         packed = any(
             name.removeprefix("model.")

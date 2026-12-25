@@ -158,8 +158,8 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
             re.escape(
                 f"{mmproj} (clip: BF16, F32, Q4_1, Q8_0, projector type "
                 "muse-glimmer-1.5) is not a vision projector Splash loads for "
-                "Qwen3.8-27B, a qwen3vl_merger vision projector of BF16, F32 or "
-                "F16 weights"
+                "Qwen3.8-27B, a qwen3vl_merger vision projector of BF16, F32, "
+                "F16, Q8_0 or Q4_1 weights"
             ),
         ):
             local._projector(mmproj, repo, families.named("Qwen3.8-27B"))

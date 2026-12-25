@@ -1,4 +1,4 @@
-// vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED: prepares run_vision_preparation.py's source
+// vision-preparation [qwen-|inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED: prepares run_vision_preparation.py's source
 // and compares the image. vision-preparation padding DIRECTORY: checkPadding.
 
 #include "TestFiles.hpp"
@@ -54,11 +54,13 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [qwen-|inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED | padding DIRECTORY");
     std::string_view format = argv[1];
-    const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-");
+    const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-"),
+               qwen = format.starts_with("qwen-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
     if (muse) format.remove_prefix(std::string_view("muse-").size());
+    if (qwen) format.remove_prefix(std::string_view("qwen-").size());
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -92,6 +94,14 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    // 64 wide, so that the matrices but the MLP down are whole plane tiles, the MLP up once padded.
+    if (qwen) {
+      layout.hiddenSize = layout.outputHiddenSize = 64;
+      layout.intermediateSize = 100;
+      layout.paddedIntermediateSize = 128;
+      layout.mergedHiddenSize = 256;
+      layout.headDimension = 32;
+    }
     // 64 wide, so that q, k and MLP rows are whole plane tiles.
     if (muse)
       layout = {.tower = ops::VisionTower::MuseGlimmer,
