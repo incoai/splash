@@ -150,7 +150,7 @@ check-python: install-development test-python
 		install/*.py dev/tools dev/tests dev/benchmarks
 
 # It parses the server's sources, which need the environment's Python
-# (3.12-3.14); BUILD_ID_PYTHON, the build tools' python3, may be Xcode's 3.9.
+# (3.12-3.15); BUILD_ID_PYTHON, the build tools' python3, may be Xcode's 3.9.
 architecture-check: install-environment
 	$(PYTHON) dev/tools/check_architecture.py
 
