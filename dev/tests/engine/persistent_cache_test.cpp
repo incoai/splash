@@ -1447,6 +1447,64 @@ void testPointsFallDueByProgress() {
           "the clean stop did not leave the newest point durable");
 }
 
+// A release flush copies a waiting point in a temporary tier, where a clean stop copies nothing:
+// the temporary tier's copies serve the release's drain, which takes only units whose copies landed.
+// It reports incomplete while the copy is in flight, and complete once it lands.
+void testReleaseFlushCopiesATemporaryTier() {
+  Process process(false, 8 * kStridePages);
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompt;
+  static_cast<void>(nextTurn(process, writes, prompt, 1, 0.0));
+  static_cast<void>(nextTurn(process, writes, prompt, 2, 0.0));
+  require(writes.snapshot().waiting == 1, "a point a stride deep was not queued");
+  require(writes.flush() && process.tier.demotions == 0 && writes.snapshot().waiting == 1,
+          "a clean stop wrote a temporary tier's point, or dropped it");
+  require(!writes.flushForRelease() && process.tier.demotions > 0,
+          "a release flush reported complete while its copy was in flight");
+  for (int step = 0; step < 64 && !writes.flushForRelease(); ++step) {
+    process.tier.complete();
+    static_cast<void>(process.cache.pollTransfers());
+  }
+  require(!writes.snapshot().waiting && writes.snapshot().durable == 1,
+          "a release flush did not complete once its copy landed");
+}
+
+// A release flush in a persistent tier reports incomplete while a point's copy is in flight,
+// and complete once it lands, without a run() step having copied it first.
+void testReleaseFlushWaitsForAPersistentCopy() {
+  Process process(true, 8 * kStridePages);
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompt;
+  static_cast<void>(nextTurn(process, writes, prompt, 1, 0.0));
+  static_cast<void>(nextTurn(process, writes, prompt, 2, 0.0));
+  require(writes.snapshot().waiting == 1, "a point a stride deep was not queued");
+  require(!writes.flushForRelease() && process.tier.demotions > 0,
+          "a release flush reported complete while its copy was in flight");
+  for (int step = 0; step < 64 && !writes.flushForRelease(); ++step) {
+    process.tier.complete();
+    static_cast<void>(process.cache.pollTransfers());
+  }
+  require(!writes.snapshot().waiting && writes.snapshot().durable == 1,
+          "a release flush did not complete once its copy landed");
+}
+
+// With the write budget spent the tier takes no writes, so a release flush drops the waiting
+// points at once, as a clean stop does: the release goes, and the cache is dropped.
+void testReleaseFlushDropsPointsWithASpentWriteBudget() {
+  test::WriteBudget budget;
+  Process process(true, 8 * kStridePages, budget.budget);
+  process.shelf->writeBudget = budget.budget;
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompt;
+  static_cast<void>(nextTurn(process, writes, prompt, 1, budget.now));
+  budget.spend();
+  static_cast<void>(nextTurn(process, writes, prompt, 2, budget.now));
+  require(writes.snapshot().waiting == 1, "a point a stride deep was not queued");
+  require(writes.flushForRelease() && !writes.snapshot().waiting && writes.snapshot().durable == 0 &&
+              process.tier.demotions == 0,
+          "a release flush did not drop the waiting points at once with the write budget spent");
+}
+
 // However quick the turns.
 void testACrashLosesAtMostAStride() {
   struct Case final {
@@ -3025,6 +3083,9 @@ int main() {
     testCopiesWaitForWritesNeededNow();
     testTemporaryCopiesTakeOnlyFreeRoom();
     testPointsFallDueByProgress();
+    testReleaseFlushCopiesATemporaryTier();
+    testReleaseFlushWaitsForAPersistentCopy();
+    testReleaseFlushDropsPointsWithASpentWriteBudget();
     testACrashLosesAtMostAStride();
     testAFullQuotaKeepsTheOtherConversationsPrefix();
     testTurnsThroughAFullQuotaWriteEachPageOnce();

@@ -218,7 +218,7 @@ public:
 
   // The control pass, between commands. Also trims the state pool once the engine has been idle.
   void collectLandings(double nowMilliseconds);
-  // Both release only while the engine is idle, the first only after the idle delay.
+  // Both release only while the engine is idle, the first only after the idle delay. The idle release defers while the restore points have not reached the SSD cache, so the drain of a released engine takes only units whose copies landed; a release request frees the weights at once.
   [[nodiscard]] bool releaseIdleWeights(double nowMilliseconds);
   [[nodiscard]] bool releaseWeights();
   // Called at Ready, so that warmup does not count as idle time.
@@ -231,6 +231,8 @@ public:
   [[nodiscard]] bool weightsWriting() const noexcept { return weights_ && weights_->writing(); }
   // For a clean stop, after the last tick(). True once no restore point waits for its write.
   [[nodiscard]] bool flushRestorePoints();
+  // For an idle release, while the weights are still held: makes every waiting restore point durable in a persistent or a temporary tier, so the drain of a released engine takes only units whose copies landed. True once none is left, and at once where the tier takes no more writes, which drops them.
+  [[nodiscard]] bool flushRestorePointsForRelease();
 
 private:
   // An end other than the output's own. A retryAfterSeconds of 0 means at once.

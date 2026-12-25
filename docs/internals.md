@@ -502,7 +502,13 @@ scratch, which hold nothing between requests but what their owners wrote
 before any step ran, 1,571 of the 1,818 MiB an idle Qwen4-35B-A3B kept at four
 lanes and a 256K context. While it then holds no request, the
 engine gives back its prefix cache as well, written to the SSD cache first
-where that cache takes the writes ([memory rules](#memory-rules)). The next
+where that cache takes the writes ([memory rules](#memory-rules)). The idle release
+waits for that write-back: `Engine::releaseIdleWeights` defers while
+`flushRestorePointsForRelease` has not landed the restore points, so the memory
+governor's drain of a released engine takes only units whose copies landed,
+and a sleep between the idle timeout and the release loses nothing. Where
+the cache takes no more writes the flush drops the points and the release
+goes at once, as before. The next
 request waits while the same
 writers write the images again (`WeightImages::restore`), the engine taking back
 an image per tick and writing it on a thread of its own, so that the loop keeps
