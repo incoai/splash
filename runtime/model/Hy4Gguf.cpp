@@ -344,8 +344,7 @@ void addGgufParts(StreamableWeights &weights, const std::filesystem::path &root,
   const SparseRowTable table = hy4EngramTable(target, layout.hy4).table;
   if (streams.streamTable) {
     weights.tableBytes = table.rows * table.rowBytes;
-    weights.tableRowBytes = table.rowBytes;
-    sizeTableStores(weights, table.rowBytes, streamedTableRows(layout));
+    sizeTableStores(weights, static_cast<uint32_t>(table.rowBytes), streamedTableRows(layout));
   } else {
     weights.loadedBytes += table.rows * table.rowBytes;
   }
@@ -362,7 +361,7 @@ void addGgufParts(StreamableWeights &weights, const std::filesystem::path &root,
   if (layout.hy4.dflyEnabled) {
     const OpenGguf dfly(std::vector<std::filesystem::path>{root / Hy4DflyLayout::directory / Hy4DflyLayout::fileName});
     for (const gguf::Image &image : planHy4DflyImages(dfly.file(), layout, options))
-      weights.loadedBytes += gguf::loadedBytes(image);
+      weights.draftBytes += gguf::loadedBytes(image);
   }
 }
 

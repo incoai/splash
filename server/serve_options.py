@@ -1,12 +1,7 @@
-"""The options `splash serve` and the server share: each flag's check, help
-and default, and how the launcher passes a value on to the server.
-
-Standard library only, with the server modules that are too: the launcher
-parses these options before .venv exists.
-"""
+"""Options that `splash serve` and the server share. Standard library only: the launcher
+parses them before .venv exists."""
 
 import argparse
-import copy
 import math
 import os
 import re
@@ -25,42 +20,23 @@ from .protocol import (
     SUPERVISION,
 )
 
-# The most context --max-context takes: the most any family serves
-# (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
-# as the engine's families command reports it; dev/tests/install/
-# test_families.py holds the two equal), at most the runtime's KV ceiling
-# (SPLASH_MAXIMUM_CONTEXT_TOKENS). The engine refuses more than the model's own.
+# The longest context any model family serves; one model's may be shorter.
 MAX_CONTEXT_TOKENS = 1048576
-# The suffixes of a --max-context: K, 1024 tokens, and M, a million.
+# The suffixes of a --max-context: K is 1024 tokens, M a million.
 _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
-# The spacing --cache-history-spacing takes, in tokens: sparse history's by
-# default (Cache::kSparseHistoryTokens), and from its floor
-# (Cache::kSparseHistoryFloorTokens), as the engine reads it.
+# In tokens; both must equal the engine's own values.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
-# The requests admitted at once unless --queue-size says otherwise: twice the
-# requests the engine runs, so that as many wait as run, and at least these.
 DEFAULT_QUEUE_SIZE = 32
-# The requests the engine decodes at once unless --max-concurrent-requests
-# says otherwise (SPLASH_DEFAULT_LANES), and the most it can
-# (SPLASH_MAXIMUM_BATCH_WIDTH; dev/tests/server/test_serve_options.py holds
-# both to the engine's).
+# Both must equal the engine's own values.
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
-# The port both commands serve on unless --port names another, or for the
-# launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
-_SIZE_UNITS = {
-    unit + suffix: 1024**power
-    for power, unit in enumerate(("K", "M", "G"), 1)
-    for suffix in ("", "B", "IB")
-}
-# A size's number: whole, or with a fraction before a unit (2.5G).
-_SIZE_NUMBER = re.compile(r"\d+(\.\d+)?")
-# A model ID, as --model takes it: OWNER/REPO, a Hugging Face repository ID
-# by the Hub's rule, then optionally :VARIANT, which names the GGUF to serve,
-# such as UD-Q4_K_M.
+_SIZE_UNITS = {None: 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+# K, M or G, each also with B or iB; without one the number is whole.
+_SIZE = re.compile(r"(\d+(\.\d+)?)(?:([KMG])(?:I?B)?)?")
+# A model ID is OWNER/REPO by the Hub's rule, then optionally :VARIANT for a GGUF.
 REPO_ID = re.compile(
     r"[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?/"
     r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?"
@@ -70,8 +46,7 @@ VARIANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def check_repo_id(value):
-    """`value`, if it is a full Hugging Face repository ID; ValueError
-    otherwise."""
+    """`value` if it is a full Hugging Face repository ID, else ValueError."""
     if (
         not isinstance(value, str)
         or not REPO_ID.fullmatch(value)
@@ -84,8 +59,7 @@ def check_repo_id(value):
 
 
 def split_model_id(value):
-    """A model ID's repository ID and variant, None without one; ValueError
-    for a value that is no model ID."""
+    """A model ID's repository ID and variant, None without one."""
     if not isinstance(value, str):
         raise ValueError("model must be a full Hugging Face repository ID (owner/repo)")
     repo_id, separator, variant = value.partition(VARIANT_SEPARATOR)
@@ -109,9 +83,7 @@ def parse_model_id(value):
 
 
 def parse_max_context(value):
-    """'auto' (None), or a token count with an optional _CONTEXT_UNITS suffix,
-    up to MAX_CONTEXT_TOKENS, the most any family serves: its native window,
-    or one past it that YaRN stretches it to."""
+    """'auto' (None), or a token count with an optional suffix."""
     normalized = value.strip().upper()
     if normalized == "AUTO":
         return None
@@ -125,8 +97,6 @@ def parse_max_context(value):
 
 
 def parse_cache_history_spacing(value):
-    """A token count with an optional _CONTEXT_UNITS suffix, from
-    MIN_CACHE_HISTORY_SPACING up to MAX_CONTEXT_TOKENS."""
     tokens = _token_count(value.strip().upper())
     if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError(
@@ -137,8 +107,7 @@ def parse_cache_history_spacing(value):
 
 
 def _token_count(text):
-    """An uppercase token count with an optional _CONTEXT_UNITS suffix; 0 for
-    text that is none."""
+    """0 for text that is no token count; `text` must be uppercase."""
     number, multiplier = text, 1
     if text[-1:] in _CONTEXT_UNITS:
         number, multiplier = text[:-1], _CONTEXT_UNITS[text[-1]]
@@ -148,103 +117,58 @@ def _token_count(text):
         return 0
 
 
-def parse_max_memory(value):
-    """'auto' (None), or a byte count with an optional K, M or G suffix; a
-    count with a suffix may have a fraction (2.5G), rounded down to whole
-    bytes."""
-    normalized = value.strip().upper()
-    if normalized == "AUTO":
-        return None
-    multiplier = 1
-    for suffix in sorted(_SIZE_UNITS, key=len, reverse=True):
-        if normalized.endswith(suffix):
-            normalized, multiplier = normalized[: -len(suffix)], _SIZE_UNITS[suffix]
-            break
-    number = _SIZE_NUMBER.fullmatch(normalized)
-    size = 0
-    if number and (multiplier > 1 or not number.group(1)):
-        size = int(Decimal(normalized) * multiplier)
+def _size(value, wanted, words):
+    """A byte count with an optional K, M or G suffix, or what `words` gives."""
+    text = value.strip().upper()
+    if text in words:
+        return words[text]
+    size, match = 0, _SIZE.fullmatch(text)
+    if match and (match[3] or not match[2]):
+        size = int(Decimal(match[1]) * _SIZE_UNITS[match[3]])
     if not 1 <= size <= 2**63 - 1:
-        raise argparse.ArgumentTypeError(
-            "must be 'auto' or a positive byte count such as 32G or 2.5G"
-        )
+        raise argparse.ArgumentTypeError(wanted)
     return size
+
+
+def parse_max_memory(value):
+    wanted = "must be 'auto' or a positive byte count such as 32G or 2.5G"
+    return _size(value, wanted, {"AUTO": None})
 
 
 def parse_max_cache_disk(value):
-    """'auto' (None), 0 for no SSD cache, or a byte count with an optional K, M
-    or G suffix."""
-    if value.strip() == "0":
-        return 0
-    try:
-        return parse_max_memory(value)
-    except argparse.ArgumentTypeError:
-        raise argparse.ArgumentTypeError(
-            "use auto, 0 to disable, or a size such as 16G"
-        ) from None
+    wanted = "use auto, 0 to disable, or a size such as 16G"
+    return _size(value, wanted, {"AUTO": None, "0": 0})
 
 
 def parse_max_cache_disk_writes(value):
-    """0 for no write budget, or a byte count a day with an optional K, M or G
-    suffix."""
-    if value.strip() == "0":
-        return 0
-    try:
-        size = parse_max_memory(value)
-    except argparse.ArgumentTypeError:
-        size = None
-    if size is None:
-        raise argparse.ArgumentTypeError("use 0 for no limit, or a size such as 200G")
-    return size
-
-
-def _memory_size(value, example, choices):
-    """'auto' (None), one of `choices` as given in lowercase, or a byte count
-    with an optional K, M or G suffix: the memory of a store the engine plans
-    when it is auto. The engine refuses a size below the store's smallest."""
-    normalized = value.strip().lower()
-    if normalized == "auto":
-        return None
-    if normalized in choices:
-        return normalized
-    try:
-        return parse_max_memory(value)
-    except argparse.ArgumentTypeError:
-        options = ", ".join(("auto", *choices))
-        raise argparse.ArgumentTypeError(
-            f"use {options}, or a size such as {example}"
-        ) from None
+    return _size(value, "use 0 for no limit, or a size such as 200G", {"0": 0})
 
 
 def parse_ple_memory(value):
-    return _memory_size(value, "2G", ("off",))
+    wanted = "use auto, off, or a size such as 2G"
+    return _size(value, wanted, {"AUTO": None, "OFF": "off"})
 
 
 def parse_expert_memory(value):
-    return _memory_size(value, "16G", ("off",))
+    wanted = "use auto, off, or a size such as 16G"
+    return _size(value, wanted, {"AUTO": None, "OFF": "off"})
 
 
 def parse_sparse_kv_memory(value):
-    return _memory_size(value, "1200M", ())
+    return _size(value, "use auto, or a size such as 1200M", {"AUTO": None})
 
 
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
-    return Path(value).expanduser().absolute()
+    return Path(os.path.expanduser(value)).absolute()
 
 
-# A loop adapter's files, as Looped-Qwen4-35B-A3B ships each of its adapters
-# in a folder of its own (mlx/default_t2, mlx/default_t3).
 LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 
 
 @dataclass(frozen=True)
 class HubLoopAdapter:
-    """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
-    the server serves from the Hub cache, fetching it there unless it starts
-    offline (install/hub.py loop_adapter_folder)."""
-
     repo: str
     folder: str
 
@@ -253,17 +177,12 @@ class HubLoopAdapter:
 
 
 def parse_loop_adapter(value):
-    path = Path(value).expanduser().absolute()
+    path = Path(os.path.expanduser(value)).absolute()
     if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
         return path
     repo, colon, folder = value.partition(":")
     folder = folder.strip("/")
-    if (
-        colon
-        and re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", repo)
-        and folder
-        and ".." not in folder.split("/")
-    ):
+    if colon and REPO_ID.fullmatch(repo) and folder and ".." not in folder.split("/"):
         return HubLoopAdapter(repo, folder)
     raise argparse.ArgumentTypeError(
         "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
@@ -274,26 +193,18 @@ def parse_loop_adapter(value):
 def parse_chat_template_file(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a Jinja chat template file")
-    return Path(value).expanduser().absolute()
+    return Path(os.path.expanduser(value)).absolute()
 
 
 def parse_request_size(value):
-    try:
-        size = parse_max_memory(value)
-    except argparse.ArgumentTypeError:
-        size = None
-    if size is None:
-        raise argparse.ArgumentTypeError("must be a positive byte count such as 128M")
-    return size
+    return _size(value, "must be a positive byte count such as 128M", {})
 
 
-# The units a duration takes after its number; seconds without one.
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600}
 
 
 def _duration_seconds(value):
-    """A duration in seconds, written as seconds or with an s, m or h suffix;
-    None unless positive and finite."""
+    """None unless the duration is positive and finite."""
     text = value.strip().lower()
     unit = _DURATION_UNITS.get(text[-1:])
     try:
@@ -311,22 +222,14 @@ def parse_request_timeout(value):
     return seconds
 
 
-# What a stop lets the requests the engine runs finish in by default, and at
-# most. Five seconds give a stream 400 to 500 more tokens at four lanes'
-# 80-100 tokens a second (Qwen3.6-35B-A3B on a 48 GB M5 Pro), about 1,000
-# alone, which ends most chat replies in flight, and keep a model switch in
-# the app short. The most and the engine's own stop after it, up to 15 s
-# (runtime/Supervision.hpp kStop), fit the 30 s after which the app kills
-# the process group of the server it stops (app Server.killAfter); only the
-# server's wait for an engine that outlives its SIGKILL, up to 15 s more,
-# would run past them, 45 s in all.
+# In seconds. With the engine's own stop after it, the longest must end before the app
+# kills the server's process group.
 DEFAULT_SHUTDOWN_TIMEOUT = 5.0
 MAX_SHUTDOWN_TIMEOUT = 15.0
 
 
 def parse_shutdown_timeout(value):
-    """--shutdown-timeout in seconds: 0 (or off) ends running requests at
-    once, as before drains existed."""
+    """Seconds; 0 (or off) ends running requests at once."""
     if value.strip().lower() in ("0", "off"):
         return 0.0
     seconds = _duration_seconds(value)
@@ -339,7 +242,7 @@ def parse_shutdown_timeout(value):
 
 
 def parse_idle_release(value):
-    """--idle-release in seconds, math.inf for off."""
+    """Seconds, math.inf for off."""
     if value.strip().lower() == "off":
         return math.inf
     if (seconds := _duration_seconds(value)) is None:
@@ -350,45 +253,37 @@ def parse_idle_release(value):
 
 
 def idle_release_text(seconds):
-    """--idle-release as the server's and the engine's command lines spell it."""
     return "off" if math.isinf(seconds) else str(seconds)
+
+
+def _whole(value, least, most, wanted):
+    try:
+        number = int(value)
+    except ValueError:
+        number = least - 1
+    if not least <= number <= most:
+        raise argparse.ArgumentTypeError(wanted)
+    return number
 
 
 def parse_queue_size(value):
     """'auto' (None), or a positive number of requests."""
     if value.strip().lower() == "auto":
         return None
-    try:
-        size = int(value)
-    except ValueError:
-        size = 0
-    if size <= 0:
-        raise argparse.ArgumentTypeError(
-            "must be 'auto' or a positive number of requests such as 32"
-        )
-    return size
+    wanted = "must be 'auto' or a positive number of requests such as 32"
+    return _whole(value, 1, math.inf, wanted)
 
 
 def queue_size(args):
-    """The requests admitted at once: --queue-size, raised to
-    --max-concurrent-requests where it is set below them, as lanes the queue
-    could not fill would never all run, or for auto twice
-    --max-concurrent-requests, at least DEFAULT_QUEUE_SIZE."""
+    """The requests admitted at once, at least as many as the engine runs."""
     if args.queue_size is not None:
         return max(args.queue_size, args.max_concurrent_requests)
     return max(DEFAULT_QUEUE_SIZE, 2 * args.max_concurrent_requests)
 
 
 def parse_concurrent_requests(value):
-    try:
-        requests = int(value)
-    except ValueError:
-        requests = 0
-    if not 1 <= requests <= MAX_CONCURRENT_REQUESTS:
-        raise argparse.ArgumentTypeError(
-            f"must be a number of requests from 1 to {MAX_CONCURRENT_REQUESTS}"
-        )
-    return requests
+    wanted = f"must be a number of requests from 1 to {MAX_CONCURRENT_REQUESTS}"
+    return _whole(value, 1, MAX_CONCURRENT_REQUESTS, wanted)
 
 
 def parse_decode_share(value):
@@ -401,56 +296,30 @@ def parse_decode_share(value):
     return share
 
 
-# The G --decode-gap takes unless set, in milliseconds: the engine's own
-# (kDefaultDecodeGapMilliseconds), which dev/tests/server/test_serve_options.py
-# holds it to, as the app's tests hold the app's to it.
+# Must equal the engine's own value.
 DEFAULT_DECODE_GAP_MS = 500
-# The longest G --decode-gap takes, in milliseconds, as the engine takes it:
-# its loop-stall budget, past which the server takes a silent engine for hung,
-# as a client would a stream held silent as long.
+# Past its loop-stall budget the server takes a silent engine for hung.
 MAX_DECODE_GAP_MS = SUPERVISION.loop_stall_ms
 
 
 def parse_decode_gap(value):
-    try:
-        milliseconds = int(value)
-    except ValueError:
-        milliseconds = 0
-    if not 1 <= milliseconds <= MAX_DECODE_GAP_MS:
-        raise argparse.ArgumentTypeError(
-            f"must be whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
-        )
-    return milliseconds
+    wanted = f"must be whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
+    return _whole(value, 1, MAX_DECODE_GAP_MS, wanted)
 
 
 def parse_gpu_share(value):
-    try:
-        percent = int(value)
-    except ValueError:
-        percent = 0
-    if not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
-        raise argparse.ArgumentTypeError(
-            f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
-        )
-    return percent
+    wanted = f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
+    return _whole(value, LEAST_GPU_SHARE_PERCENT, 100, wanted)
 
 
 def parse_max_image_pixels(value):
-    try:
-        pixels = int(value)
-    except ValueError:
-        pixels = 0
-    if not images.MIN_PIXELS <= pixels <= images.MAX_PIXELS:
-        raise argparse.ArgumentTypeError(
-            f"must be between {images.MIN_PIXELS} and {images.MAX_PIXELS} pixels"
-        )
-    return pixels
+    wanted = f"must be between {images.MIN_PIXELS} and {images.MAX_PIXELS} pixels"
+    return _whole(value, images.MIN_PIXELS, images.MAX_PIXELS, wanted)
 
 
 def parse_served_model_name(value):
     if (
-        not isinstance(value, str)
-        or not value
+        not value
         or any(not c.isprintable() or c.isspace() or c in "\\%?#" for c in value)
         or any(part in ("", ".", "..") for part in value.split("/"))
     ):
@@ -461,8 +330,7 @@ def parse_served_model_name(value):
 
 
 def parse_host(value):
-    """An address to bind, which the bind checks, or unix:PATH with the path
-    of a UNIX socket."""
+    """An address, which only the bind checks, or unix:PATH."""
     if unix_socket.path(value) == "":
         raise argparse.ArgumentTypeError(
             "unix: needs the socket's path, such as unix:/tmp/splash.sock"
@@ -471,7 +339,6 @@ def parse_host(value):
 
 
 def parse_allowed_origin(value):
-    """An --allowed-origin value as the server compares Origin headers with it."""
     try:
         return origins.parse_allowed_origin(value)
     except ValueError as error:
@@ -503,14 +370,12 @@ def parse_reasoning_effort(value):
     return effort
 
 
-# Which requests --strict-thinking holds to their close of thinking: auto,
-# those that may call a tool; on, every one; off, none.
+# auto holds only requests that may call a tool to their close of thinking.
 STRICT_THINKING_MODES = ("auto", "on", "off")
 
 
 def parse_strict_thinking(value):
-    """A --strict-thinking mode; 1 and true spell on, 0 and false off, as
-    SPLASH_STRICT_THINKING may."""
+    """1 and true spell on, 0 and false off, as SPLASH_STRICT_THINKING may."""
     mode = {"1": "on", "true": "on", "0": "off", "false": "off"}.get(
         value.strip().lower(), value.strip().lower()
     )
@@ -522,10 +387,7 @@ def parse_strict_thinking(value):
 
 
 def parse_sampling_default(value):
-    """A --sampling-default NAME=VALUE as (name, number), a number a request
-    may set (request_fields.sampling_refusal): `splash serve` refuses one
-    before it downloads anything. The app's sampling fields (Sampling.parse)
-    take the same names, forms and ranges."""
+    """NAME=VALUE as (name, number), refused here before anything is downloaded."""
     name, separator, number = value.partition("=")
     if not separator or name not in SAMPLING_FIELDS:
         raise argparse.ArgumentTypeError(
@@ -543,18 +405,10 @@ def parse_sampling_default(value):
 
 
 def parse_thinking_token_budget(value):
-    try:
-        tokens = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("must be a nonnegative integer") from None
-    if tokens < 0:
-        raise argparse.ArgumentTypeError("must be a nonnegative integer")
-    return tokens
+    return _whole(value, 0, math.inf, "must be a nonnegative integer")
 
 
-# The help's option groups, in the order `splash serve --help` lists them:
-# each group's key and title. The launcher's own model options and --port
-# join "model" and "network".
+# Key and title of each help group, in the order the help lists them.
 GROUPS = (
     ("model", "model"),
     ("network", "network and access"),
@@ -567,19 +421,14 @@ GROUPS = (
 
 @dataclass(frozen=True)
 class EngineArgument:
-    """How the server passes an option on to the engine's serve-native. The
-    server leaves out an optional one at the option's default, which must
-    equal the engine's own (native_arguments_test.cpp pins the KV and state
-    formats, verify rows, image patches, activations and weights)."""
+    """How the server passes an option on to the engine. An option at its default is
+    left out, so that default must equal the engine's."""
 
-    # The engine's flag, or the slot of its positional argument after
-    # MODEL_DIRECTORY. An optional positional comes after every required
-    # one, so leaving it out moves none.
+    # The flag, or the slot of a positional argument after MODEL_DIRECTORY.
     at: str | int
     # A parsed value as the engine's command line spells it.
     text: Callable[[object], str] = str
-    # Written at the default too: the engine requires MAX_CONTEXT and
-    # MAX_MEMORY.
+    # Written at the default too.
     required: bool = False
 
 
@@ -595,31 +444,20 @@ def _spelled(text):
 
 @dataclass(frozen=True)
 class ServeOption:
-    """An option of both commands, how the launcher passes it on, and how
-    the server passes it on to the engine (None: the server keeps it)."""
+    """An option of both commands; `engine` is None if the server keeps it."""
 
     flag: str
-    # The key of the help group that lists it (GROUPS).
     group: str
-    # add_argument's keywords, help included.
     options: dict
-    # The environment variable that gives the default, in place of the
-    # options' own.
+    # The environment variable whose value replaces the default.
     environment: str | None = None
-    # A secret reaches the server in its environment variable, never on its
-    # command line, where other processes can read it.
+    # Passed in the environment: other processes can read a command line.
     secret: bool = False
     # A parsed value as the server's command line spells it.
     text: Callable[[object], str] = str
     engine: EngineArgument | None = None
-    # What a model's family must have for the option to act on it, one of
-    # the facts install/families.py reports: a fact of its layout, as the
-    # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision; reasoning_switch, its chat
-    # format's effort reaching the model; prompt_switches_reasoning, the
-    # effort turning its reasoning on and off; and thinking_budget, whether
-    # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
-    # None: every model.
+    # The fact of a model family (install/families.py) without which the option does
+    # nothing; None: it acts on every model.
     needs: str | None = None
 
     @property
@@ -1023,7 +861,6 @@ SERVE_OPTIONS = (
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
-        needs="thinking_budget",
     ),
     ServeOption(
         "--strict-thinking",
@@ -1058,7 +895,6 @@ SERVE_OPTIONS = (
             "after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="thinking_budget",
     ),
     ServeOption(
         "--chat-template-file",
@@ -1237,13 +1073,15 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "bf16"),
             help="on M5 and later, auto rounds activations to 8 bits where the "
-            "GPU multiplies them twice as fast and leaves the others bf16: long "
-            "prompts through MLX 4-, 5- and 8-bit weights in groups of 64 and "
-            "Q8_0 ones, rotated PQ2_0 decode and attention over the INT8 KV "
-            "cache; bf16 keeps every activation "
-            "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2, Qwen4-35B-A3B and Muse Glimmer, and auto for "
-            "every other model)",
+            "GPU multiplies them twice as fast and leaves the others bf16: "
+            "prompts of more than 64 tokens through MLX 4-, 5- and 8-bit "
+            "weights in groups of 64 and GGUF Q8_0, Q5_K, Q4_K and most IQ2 "
+            "to IQ4 ones (int8-activation prefill), Muse Glimmer decode, on an "
+            "M5 rotated PQ2_0 decode, and attention over the INT8 KV cache (but "
+            "Muse Glimmer's); there it "
+            "also holds the residual streams of Qwen4 and Qwen3.8-Flash-Next "
+            "in bf16, not fp32; bf16 does neither, for evaluations and bf16 parity "
+            "(default: bf16 for Inkling-2, auto for every other model)",
         ),
         engine=EngineArgument("--activations"),
     ),
@@ -1271,9 +1109,9 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows each decode cycle verifies: all verifies every eligible row of "
-            "each lane's draft block. To repeat greedy or seeded output, run one "
-            "request at a time with the same cached prefixes and memory to spare: "
+            help="rows each decode cycle verifies: all verifies up to eight rows a "
+            "request, whatever output it has left. To repeat greedy or seeded output, "
+            "run one request at a time with the same cached prefixes and memory to spare: "
             "a repeat the prefix cache serves can differ, so compare cold runs, "
             "each with a fresh cache_salt "
             "(default: auto, where each cycle takes the step of the most "
@@ -1300,44 +1138,30 @@ SERVE_OPTIONS = (
 
 
 def option_groups(parser):
-    """The help groups of `parser`, by key, created in GROUPS order. The
-    server's parser leaves "model" empty, and help omits an empty group."""
+    """The help groups of `parser` by key, created in GROUPS order."""
     return {key: parser.add_argument_group(title) for key, title in GROUPS}
 
 
 def add_serve_arguments(parser, groups=None):
-    """Add every shared option to its group of `parser`, from
-    option_groups(parser) unless the caller made them. Defaults from the
-    environment are read now, and checked like a value given on the command
-    line; a list default is copied, so no parse returns the table's own
-    list."""
+    """Add every shared option to its group."""
     if groups is None:
         groups = option_groups(parser)
     for option in SERVE_OPTIONS:
         groups[option.group].add_argument(
-            option.flag, **{**option.options, "default": copy.copy(option.default())}
+            option.flag, **{**option.options, "default": option.default()}
         )
 
 
 def check_serve_arguments(parser, args):
-    """The checks of the shared options that involve more than one."""
     if args.announce_served_name and not args.served_model_name:
         parser.error("--announce-served-name needs --served-model-name")
-    if args.persistent_cache and args.max_cache_disk == 0:
-        parser.error(
-            "--persistent-cache needs the SSD cache --max-cache-disk 0 turns off"
-        )
-    if args.max_cache_disk_writes and args.max_cache_disk == 0:
-        parser.error(
-            "--max-cache-disk-writes needs the SSD cache --max-cache-disk 0 turns off"
-        )
-    if (
-        args.cache_history_spacing != DEFAULT_CACHE_HISTORY_SPACING
-        and args.max_cache_disk == 0
-    ):
-        parser.error(
-            "--cache-history-spacing needs the SSD cache --max-cache-disk 0 turns off"
-        )
+    if args.max_cache_disk == 0:
+        for option in SERVE_OPTIONS:
+            value = getattr(args, option.dest)
+            if option.group == "cache" and value and value != option.default():
+                parser.error(
+                    f"{option.flag} needs the SSD cache --max-cache-disk 0 turns off"
+                )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
     if args.recalibrate_ane and args.disable_ane:
@@ -1353,8 +1177,7 @@ def check_serve_arguments(parser, args):
 
 
 def serve_argv(args):
-    """The server's command line for the shared options `args` sets to other
-    than their defaults; the server reads the defaults itself."""
+    """The server's command line for the options that `args` changes."""
     argv = []
     for option in SERVE_OPTIONS:
         value = getattr(args, option.dest)
@@ -1370,8 +1193,7 @@ def serve_argv(args):
 
 
 def engine_argv(args):
-    """The engine's arguments after MODEL_DIRECTORY for the options `args`
-    sets: the positional ones, then the flags (EngineArgument)."""
+    """The engine's arguments after MODEL_DIRECTORY, the positional ones first."""
     positional, flags = {}, []
     for option in SERVE_OPTIONS:
         engine = option.engine
@@ -1386,7 +1208,6 @@ def engine_argv(args):
 
 
 def serve_environment(args):
-    """The environment the server reads the shared secrets from."""
     return {
         option.environment: getattr(args, option.dest)
         for option in SERVE_OPTIONS

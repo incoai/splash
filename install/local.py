@@ -138,13 +138,6 @@ def _prepare_paths(
     mmproj = None if mmproj is None else _path(mmproj)
     lora = None if lora is None else _path(lora)
     models_root = Path(models_dir).expanduser().resolve()
-    return _prepare(
-        target, draft, mmproj, lora, language_only, models_root, max_context
-    )
-
-
-def _prepare(target, draft, mmproj, lora, language_only, models_root, max_context=None):
-    """prepare_local_model, of its paths made absolute."""
     if mmproj and language_only:
         raise ModelError(
             f"{mmproj} is a vision projector, which a model that serves text "
@@ -199,10 +192,8 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root, max_contex
 
 
 def _prepared_tower(target, mmproj, source, inspected, scratch):
-    """inspected once the engine prepared its tower from source's files: a
-    GGUF's mmproj, named, is refused where it cannot (upstream.check_vision);
-    an MLX target of a family that serves text instead serves text
-    (upstream.prepared_tower)."""
+    """inspected once the engine prepared its tower; where it refuses, an mmproj is
+    refused, and a family that serves text instead serves text."""
     try:
         if mmproj:
             upstream.check_vision(inspected, source.paths, scratch)
@@ -243,30 +234,22 @@ def _lora_files(lora):
 
 
 def _from_installation(args):
-    """Serve the exact installed target with this start's local components.
-
-    Keep its tokenizer (including borrowed files), target shards and chosen
-    vision projector. Do not re-select a target from a cache that might now
-    contain different variants, or fall back to a draft the user replaced.
-    """
+    """Serve the exact installed target with this start's local components, never a
+    target selected again or a draft the user replaced."""
     root = args.models.resolve()
     link = Path(args.target)
-    resolved = link.resolve(strict=True)
+    resolved = assembly.selected(link)
     record = assembly.recorded(resolved)
     if (
         not record
         or not assembly.matches_hub_model(record, args.installed)
-        or resolved.parent != root / ".resolved"
+        or link.parent.parent.resolve() != root
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
-    selected = {
-        name: entry
-        for name, entry in record["files"].items()
-        if not (args.language_only and name.startswith("vision/"))
-        and not (args.draft_model and name.startswith("draft/"))
-        and not name.startswith("lora/")
-    }
-    component = upstream.component_link(root, link)
+    selected = assembly.reused(
+        record, language_only=args.language_only, local_draft=args.draft_model
+    )
+    component = assembly.component_link(root, link)
     previous = assembly.recorded(component)
     # Only target shards always came from the verified base. A local draft
     # can name the very same path as an installed draft without checking it.
@@ -275,8 +258,9 @@ def _from_installation(args):
         cached = {n: e for n, e in previous["files"].items() if n.startswith("target/")}
     checked = assembly.verify_files(resolved, selected, previous=cached)
     files = {name: Path(entry["path"]) for name, entry in selected.items()}
-    if args.language_only:
+    if args.language_only and record["vision_format"] != "none":
         record["vision_format"] = "none"
+        record.pop("tower_sources", None)
     if args.lora:
         files.update(_lora_files(_path(args.lora)))
     family = families.named(record["family"])
@@ -386,9 +370,8 @@ def _inspect(target, mmproj, language_only, scratch):
 
 
 def _gguf_in(files):
-    """The files of the GGUF target at the root of a directory of files that
-    the root targets' one name selects (upstream.named_target), in split
-    order, whatever vision projectors (named mmproj) lie beside it."""
+    """The files of the one GGUF target at the root of a directory of files, in split
+    order."""
     targets = upstream.root_targets(files)
     if not targets:
         raise ModelError(
@@ -405,9 +388,7 @@ def _gguf_in(files):
 
 
 def _projector(mmproj, repo, family):
-    """mmproj's name and header in repo, if it is a vision projector Splash
-    loads for family's tower (upstream.read_projector, upstream.projector_fit);
-    a refusal names mmproj."""
+    """mmproj's name and header in repo, if it is a projector family's tower loads."""
     try:
         header, precision, kind = upstream.read_projector(repo, mmproj.name)
     except ModelError as error:
@@ -422,10 +403,7 @@ def _projector(mmproj, repo, family):
 
 
 def _release(release):
-    """The repository of release (families.TokenizerRelease), whose tokenizer
-    serves a target that holds only its tiktoken tokenizer, at its commit,
-    from the Hugging Face cache, with no request to the Hub: its snapshot must
-    hold the tokenizer files (upstream.release_tokenizer)."""
+    """The repository of a TokenizerRelease at its commit, from the Hub cache alone."""
     compat = upstream.TOKENIZER_COMPAT
     try:
         source = hub.Repository.resolve(
@@ -444,15 +422,8 @@ def _release(release):
 
 
 def _draft(family, draft):
-    """The draft's files: the directory draft, or else, without one, the
-    draft released for family at the commit the Hugging Face cache records
-    for its default branch, or where the cache lacks it or holds it in part
-    a draft the family named before that it holds (upstream.family_draft),
-    with no request to the Hub (hub.Repository.resolve). "none", and a
-    family no draft is released for without one, install none
-    (upstream.NO_DRAFT), for a family that starts without one
-    (upstream.split_draft_models refuses them first for any other); a DFly2
-    GGUF file is the draft's one file (hub.Repository.local_draft)."""
+    """The files of the local draft, or without one of family's draft in the Hub
+    cache (upstream.family_draft)."""
     if draft == models.NO_DRAFT or (not draft and family.draft_repo is None):
         return upstream.NO_DRAFT
     if draft:
@@ -479,10 +450,8 @@ def _draft(family, draft):
 
 
 def _main(argv=None):
-    """The launcher's helper, run by Splash's Python after setup. Its stdout
-    is only prepare_local_model's result, or as it exits 1 its refusal, a
-    serve record failure the launcher reports, of the reason alone, without
-    the target the launcher was given. Preparation messages use stderr."""
+    """The launcher's helper: its stdout is only prepare_local_model's result, or its
+    refusal as a serve record failure."""
     import argparse
 
     from server import serve_options, serve_record

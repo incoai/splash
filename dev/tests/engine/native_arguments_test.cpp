@@ -32,29 +32,19 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX model, Qwen3.8-27B or
-// another of the fixtures (`family`, `model`, its MLX `config`).
+// the assembly's record and configurations of an MLX Qwen3.8-27B, or of a Hy4-flash GGUF.
 class ModelDirectory final {
 public:
-  // A Hy4-flash root whose GGUF holds its MTP block, with DFly2 beside it in
-  // draft/.
-  explicit ModelDirectory(bool) {
+  explicit ModelDirectory(bool hy4 = false) {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"hy4-flash","target_format":"gguf","vision_format":"none"})");
-    std::filesystem::copy_file(modelConfigs / "hy4-flash" / "config.json", path() / "config.json");
-    test::writeFile(path() / "draft" / "hy4-dfly.gguf", "");
-  }
-  explicit ModelDirectory(const char *family = "qwen3.8-27b", const char *model = "mlx-community/Qwen3.8-27B-4bit",
-                          const char *config = "config.json") {
-    for (const char *directory : {"target", "draft"})
-      std::filesystem::create_directory(path() / directory);
-    test::writeFile(path() / "model.json", std::string(R"({"version":1,"model":")") + model +
-                                               R"(","target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / family;
-    std::filesystem::copy_file(configs / config, path() / "config.json");
-    std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
+                    hy4 ? R"({"version":1,"model":"hy4-flash","target_format":"gguf","vision_format":"none"})"
+                        : R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
+                          R"("target_format":"mlx-affine","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / (hy4 ? "hy4-flash" : "qwen3.8-27b");
+    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    if (!hy4) std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
   [[nodiscard]] const std::filesystem::path &path() const noexcept {
@@ -113,147 +103,147 @@ void testServerCommandLines(const char *path) {
   const ModelDirectory model;
   constexpr uint64_t kGiB = uint64_t{1} << 30;
   NativeArguments defaults;
-  defaults.modelRoot = std::filesystem::canonical(model.path());
+  defaults.resources.modelRoot = std::filesystem::canonical(model.path());
   using Change = std::function<void(NativeArguments &)>;
   const std::map<std::string, Change> changes{
       {"defaults", [](NativeArguments &) {}},
       {"limits",
        [](NativeArguments &read) {
          read.maxContext = 102400;
-         read.maxMemoryBytes = 32 * kGiB;
+         read.resources.maximumMemoryBytes = 32 * kGiB;
        }},
       // No quota is the automatic one.
       {"disk_auto", [](NativeArguments &) {}},
-      {"disk_off", [](NativeArguments &read) { read.maxCacheDisk = {}; }},
-      {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
-      {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
-      {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
-      {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
+      {"disk_off", [](NativeArguments &read) { read.resources.cacheDisk = {}; }},
+      {"disk", [](NativeArguments &read) { read.resources.cacheDisk = {.bytes = 5 * kGiB}; }},
+      {"disk_writes", [](NativeArguments &read) { read.resources.cacheDiskWritesPerDay = 200 * kGiB; }},
+      {"history_spacing", [](NativeArguments &read) { read.resources.cacheHistorySpacingTokens = 16384; }},
+      {"persistent_auto", [](NativeArguments &read) { read.resources.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
-         read.maxCacheDisk = {.bytes = 5 * kGiB};
-         read.persistentCache = true;
+         read.resources.cacheDisk = {.bytes = 5 * kGiB};
+         read.resources.persistentCache = true;
        }},
       {"persistent_dir",
        [](NativeArguments &read) {
-         read.maxCacheDisk = {.bytes = 5 * kGiB};
-         read.persistentCache = true;
-         read.cacheRoot = "/srv/cache";
+         read.resources.cacheDisk = {.bytes = 5 * kGiB};
+         read.resources.persistentCache = true;
+         read.resources.cacheRoot = "/srv/cache";
        }},
-      {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
-      {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
-      {"q4_gs32_zpf16", [](NativeArguments &read) { read.kvFormat = kv::Format::Q4; }},
+      {"bf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::BFloat16; }},
+      {"nvfp4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Nvfp4; }},
+      {"q4_gs32_zpf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Q4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
-         read.maxCacheDisk = {.bytes = 5 * kGiB};
-         read.kvFormat = kv::Format::BFloat16;
+         read.resources.cacheDisk = {.bytes = 5 * kGiB};
+         read.resources.kvFormat = kv::Format::BFloat16;
        }},
       {"state_bf16",
-       [](NativeArguments &read) { read.stateFormat = ops::GdnStateFormat::BFloat16; }},
-      {"idle_release", [](NativeArguments &read) { read.idleReleaseSeconds = 1800.0; }},
+       [](NativeArguments &read) { read.resources.stateFormat = ops::GdnStateFormat::BFloat16; }},
+      {"idle_release", [](NativeArguments &read) { read.resources.idleReleaseSeconds = 1800.0; }},
       {"idle_release_off",
        [](NativeArguments &read) {
-         read.idleReleaseSeconds = std::numeric_limits<double>::infinity();
+         read.resources.idleReleaseSeconds = std::numeric_limits<double>::infinity();
        }},
       {"decode_share",
        [](NativeArguments &read) {
-         read.maxCacheDisk = {.bytes = 5 * kGiB};
-         read.decodeShare = 0.0;
+         read.resources.cacheDisk = {.bytes = 5 * kGiB};
+         read.scheduling.decodeShare = 0.0;
        }},
-      {"decode_gap", [](NativeArguments &read) { read.decodeGapMilliseconds = 250.0; }},
-      {"decode_gap_most", [](NativeArguments &read) { read.decodeGapMilliseconds = 30000.0; }},
-      {"decode_gap_default", [](NativeArguments &read) { read.decodeGapMilliseconds = 500.0; }},
+      {"decode_gap", [](NativeArguments &read) { read.scheduling.decodeGapMilliseconds = 250.0; }},
+      {"decode_gap_most", [](NativeArguments &read) { read.scheduling.decodeGapMilliseconds = 30000.0; }},
+      {"decode_gap_default", [](NativeArguments &read) { read.scheduling.decodeGapMilliseconds = 500.0; }},
       {"gpu_share", [](NativeArguments &read) { read.gpuSharePercent = 60; }},
       {"gpu_share_default", [](NativeArguments &read) { read.gpuSharePercent = 100; }},
-      {"image_patches", [](NativeArguments &read) { read.maxImagePatches = 4096; }},
+      {"image_patches", [](NativeArguments &read) { read.resources.maximumImagePatches = 4096; }},
       {"image_patches_rounded",
-       [](NativeArguments &read) { read.maxImagePatches = 3904; }},
+       [](NativeArguments &read) { read.resources.maximumImagePatches = 3904; }},
       // The server's default pixel limit is the engine's default limit of
       // 4194304 / (16 x 16) patches, so the server leaves it out.
       {"image_patches_default",
-       [](NativeArguments &read) { read.maxImagePatches = 16384; }},
+       [](NativeArguments &read) { read.resources.maximumImagePatches = 16384; }},
       // A family whose server takes video states its video format's most:
       // Muse Glimmer's 600 frames of 256 tokens of 56 x 56 RGB pixels.
-      {"video_muse_glimmer", [](NativeArguments &read) { read.maxVideoBytes = 1'445'068'800; }},
+      {"video_muse_glimmer", [](NativeArguments &read) { read.resources.maximumVideoBytes = 1'445'068'800; }},
       {"idle_sleep", [](NativeArguments &read) { read.preventIdleSleep = false; }},
-      {"disable_ane", [](NativeArguments &read) { read.neuralEngine = false; }},
-      {"recalibrate_ane", [](NativeArguments &read) { read.recalibrateAne = true; }},
-      {"activations_bf16", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::Off; }},
-      {"verify_rows_all", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::All; }},
+      {"disable_ane", [](NativeArguments &read) { read.resources.aneFfn.enabled = false; }},
+      {"recalibrate_ane", [](NativeArguments &read) { read.resources.aneFfn.recalibrate = true; }},
+      {"activations_bf16", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::Off; }},
+      {"verify_rows_all", [](NativeArguments &read) { read.resources.verifyRows = model::VerifyRows::All; }},
       // The defaults the server leaves out are the engine's: each meaning
       // names the value, so a change of the engine's default fails it.
-      {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
-      {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
-      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 64; }},
-      {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
-      {"kv_format_int8", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
+      {"verify_rows_auto", [](NativeArguments &read) { read.resources.verifyRows = model::VerifyRows::Auto; }},
+      {"activations_auto", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::On; }},
+      {"max_concurrent_requests", [](NativeArguments &read) { read.resources.lanes = 64; }},
+      {"max_concurrent_requests_default", [](NativeArguments &read) { read.resources.lanes = 4; }},
+      {"kv_format_int8", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
-       [](NativeArguments &read) { read.stateFormat = ops::GdnStateFormat::Float32; }},
-      {"cached_states_exact", [](NativeArguments &read) { read.exactCachedStates = true; }},
-      {"cached_states_default", [](NativeArguments &read) { read.exactCachedStates = false; }},
-      {"weights_auto", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q8_0; }},
+       [](NativeArguments &read) { read.resources.stateFormat = ops::GdnStateFormat::Float32; }},
+      {"cached_states_exact", [](NativeArguments &read) { read.resources.exactCachedStates = true; }},
+      {"cached_states_default", [](NativeArguments &read) { read.resources.exactCachedStates = false; }},
+      {"weights_auto", [](NativeArguments &read) { read.resources.weights = model::gguf::Float16Weights::Q8_0; }},
       {"weights_default",
-       [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Published; }},
+       [](NativeArguments &read) { read.resources.weights = model::gguf::Float16Weights::Published; }},
       // A relaunch asks for the first engine's context beside that engine's
       // MAX_CONTEXT: it is planned as that engine was, and serves what its
       // plan holds of the context.
-      {"relaunch", [](NativeArguments &read) { read.relaunchContext = 61433; }},
+      {"relaunch", [](NativeArguments &read) { read.resources.relaunchContext = 61433; }},
       {"relaunch_limits",
        [](NativeArguments &read) {
          read.maxContext = 102400;
-         read.relaunchContext = 61433;
-         read.maxMemoryBytes = 32 * kGiB;
+         read.resources.relaunchContext = 61433;
+         read.resources.maximumMemoryBytes = 32 * kGiB;
        }},
       // Past the native window, YaRN by the context over it.
       {"yarn",
        [](NativeArguments &read) {
          read.maxContext = 1000000;
-         read.model.ropeScaling = {3.814697265625, 262144};
+         read.resources.model.ropeScaling = {3.814697265625, 262144};
        }},
       {"yarn_double",
        [](NativeArguments &read) {
          read.maxContext = 524288;
-         read.model.ropeScaling = {2.0, 262144};
+         read.resources.model.ropeScaling = {2.0, 262144};
        }},
-      {"ple_memory", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Size, 2 * kGiB}; }},
-      {"ple_memory_off", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Off, 0}; }},
-      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::On; }},
-      {"ple_file_cache_off", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::Off; }},
-      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::Auto; }},
+      {"ple_memory", [](NativeArguments &read) { read.resources.pleMemory = {StreamedSetting::Mode::Size, 2 * kGiB}; }},
+      {"ple_memory_off", [](NativeArguments &read) { read.resources.pleMemory = {StreamedSetting::Mode::Off, 0}; }},
+      {"ple_file_cache", [](NativeArguments &read) { read.resources.pleFileCache = model::TableFileCache::On; }},
+      {"ple_file_cache_off", [](NativeArguments &read) { read.resources.pleFileCache = model::TableFileCache::Off; }},
+      {"ple_file_cache_default",
+       [](NativeArguments &read) { read.resources.pleFileCache = model::TableFileCache::Auto; }},
       {"expert_memory",
-       [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
-      {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
+       [](NativeArguments &read) { read.resources.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
+      {"expert_memory_off",
+       [](NativeArguments &read) { read.resources.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
-      {"expert_file_cache", [](NativeArguments &read) { read.expertFileCache = true; }},
+      {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
-      {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
   const auto same = [](const NativeArguments &read, const NativeArguments &meant) {
-    return read.modelRoot == meant.modelRoot && read.maxContext == meant.maxContext &&
-           read.model.ropeScaling == meant.model.ropeScaling &&
-           read.relaunchContext == meant.relaunchContext &&
-           read.maxMemoryBytes == meant.maxMemoryBytes &&
-           read.maxCacheDisk.automatic == meant.maxCacheDisk.automatic &&
-           read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
-           read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
-           read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
-           read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
-           read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
-           read.exactCachedStates == meant.exactCachedStates &&
-           read.decodeShare == meant.decodeShare && read.decodeGapMilliseconds == meant.decodeGapMilliseconds &&
-           read.gpuSharePercent == meant.gpuSharePercent &&
-           read.maxImagePatches == meant.maxImagePatches && read.maxVideoBytes == meant.maxVideoBytes &&
-           read.idleReleaseSeconds == meant.idleReleaseSeconds &&
+    const engine::RuntimeResourcesConfig &a = read.resources, &b = meant.resources;
+    return read.maxContext == meant.maxContext && read.gpuSharePercent == meant.gpuSharePercent &&
+           read.scheduling.decodeShare == meant.scheduling.decodeShare &&
+           read.scheduling.decodeGapMilliseconds == meant.scheduling.decodeGapMilliseconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
-           read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
-           read.pleMemory == meant.pleMemory && read.pleFileCache == meant.pleFileCache &&
-           read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
-           read.kvSpillAlways == meant.kvSpillAlways &&
-           read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           a.modelRoot == b.modelRoot && a.model.ropeScaling == b.model.ropeScaling &&
+           a.relaunchContext == b.relaunchContext && a.maximumMemoryBytes == b.maximumMemoryBytes &&
+           a.cacheDisk.automatic == b.cacheDisk.automatic && a.cacheDisk.bytes == b.cacheDisk.bytes &&
+           a.cacheDiskWritesPerDay == b.cacheDiskWritesPerDay &&
+           a.cacheHistorySpacingTokens == b.cacheHistorySpacingTokens &&
+           a.persistentCache == b.persistentCache && a.cacheRoot == b.cacheRoot &&
+           a.kvFormat == b.kvFormat && a.stateFormat == b.stateFormat &&
+           a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
+           a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
+           a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
+           a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
+           a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
+           a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
+           a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
+           a.weights == b.weights && a.lanes == b.lanes;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -273,9 +263,9 @@ void testServerCommandLines(const char *path) {
 // the server never writes, keeps it on.
 void testNeuralEngine() {
   const ModelDirectory model;
-  require(parse(model, {"auto", "auto"}).neuralEngine &&
-              parse(model, {"auto", "auto", "--ane", "on"}).neuralEngine &&
-              !parse(model, {"auto", "auto", "--ane", "off"}).neuralEngine,
+  require(parse(model, {"auto", "auto"}).resources.aneFfn.enabled &&
+              parse(model, {"auto", "auto", "--ane", "on"}).resources.aneFfn.enabled &&
+              !parse(model, {"auto", "auto", "--ane", "off"}).resources.aneFfn.enabled,
           "--ane did not reach the arguments as given");
 }
 
@@ -284,17 +274,20 @@ void testNeuralEngine() {
 // model's family gives its default (ModelDescriptor::activations).
 void testInt8Activations() {
   const ModelDirectory model;
-  require(!parse(model, {"auto", "auto"}).int8Activations &&
-              parse(model, {"auto", "auto", "--activations", "auto"}).int8Activations == ops::Int8Activations::On &&
-              parse(model, {"auto", "auto", "--activations", "bf16"}).int8Activations == ops::Int8Activations::Off,
+  const auto activations = [&](const std::vector<std::string> &arguments) {
+    return parse(model, arguments).resources.int8Activations;
+  };
+  require(!activations({"auto", "auto"}) &&
+              activations({"auto", "auto", "--activations", "auto"}) == ops::Int8Activations::On &&
+              activations({"auto", "auto", "--activations", "bf16"}) == ops::Int8Activations::Off,
           "--activations did not reach the arguments as given");
 }
 
 // --verify-rows auto, which the server never writes, is the engine's rule.
 void testVerifyRows() {
   const ModelDirectory model;
-  require(parse(model, {"auto", "auto"}).verifyRows == model::VerifyRows::Auto &&
-              parse(model, {"auto", "auto", "--verify-rows", "auto"}).verifyRows == model::VerifyRows::Auto,
+  require(parse(model, {"auto", "auto"}).resources.verifyRows == model::VerifyRows::Auto &&
+              parse(model, {"auto", "auto", "--verify-rows", "auto"}).resources.verifyRows == model::VerifyRows::Auto,
           "--verify-rows auto was not the engine's rule");
 }
 
@@ -306,11 +299,11 @@ void testPleFileCacheDefault() {
   const ModelDirectory model;
   constexpr uint64_t kGiB = uint64_t{1} << 30;
   using enum model::TableFileCache;
-  require(!parse(model, {"auto", "auto"}).expertFileCache &&
-              !parse(model, {"auto", "auto", "--expert-file-cache", "off"}).expertFileCache &&
+  require(!parse(model, {"auto", "auto"}).resources.expertFileCache &&
+              !parse(model, {"auto", "auto", "--expert-file-cache", "off"}).resources.expertFileCache &&
               !engine::RuntimeResourcesConfig{}.expertFileCache && !model::ModelLoadOptions{}.expertFileCache,
           "--expert-file-cache must default to off");
-  const model::TableFileCache asked = parse(model, {"auto", "auto"}).pleFileCache;
+  const model::TableFileCache asked = parse(model, {"auto", "auto"}).resources.pleFileCache;
   require(asked == Auto && engine::RuntimeResourcesConfig{}.pleFileCache == Auto &&
               model::ModelLoadOptions{}.tableFileCache == Auto,
           "--ple-file-cache is not auto unless given");
@@ -332,10 +325,11 @@ void testStreamedMemoryAndSpill() {
   const ModelDirectory model;
   const NativeArguments automatic =
       parse(model, {"auto", "auto", "--expert-memory", "auto", "--ple-memory", "auto", "--sparse-kv-memory", "auto"});
-  require(automatic.expertMemory == StreamedSetting{} && automatic.pleMemory == StreamedSetting{} &&
-              !automatic.sparseKvMemory && !automatic.kvSpillAlways,
+  require(automatic.resources.expertMemory == StreamedSetting{} && automatic.resources.pleMemory == StreamedSetting{} &&
+              !automatic.resources.sparseKvMemory && !automatic.resources.kvSpillAlways,
           "auto did not leave the stores to the planner");
-  require(parse(model, {"auto", "auto", "--kv-spill", "always"}).kvSpillAlways, "--kv-spill always was not read");
+  require(parse(model, {"auto", "auto", "--kv-spill", "always"}).resources.kvSpillAlways,
+          "--kv-spill always was not read");
 }
 
 // A command line the server never writes is refused with what is wrong.
@@ -416,14 +410,14 @@ void testRefusals() {
   refuses({"auto", "auto", "0", "--max-cache-disk-writes", "214748364800"},
           "--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   require(parse(model, {"auto", "auto", "5368709120", "--max-cache-disk-writes", "0"})
-                  .maxCacheDiskWritesBytes == 0,
+                  .resources.cacheDiskWritesPerDay == 0,
           "--max-cache-disk-writes 0 set a write budget");
   for (const char *spacing : {"4095", "0", "16K", "-1", ""})
     refuses({"auto", "auto", "--cache-history-spacing", spacing},
             "--cache-history-spacing requires a token count of at least 4096");
   refuses({"auto", "auto", "0", "--cache-history-spacing", "16384"},
           "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
-  require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).cacheHistorySpacingTokens == 4096,
+  require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).resources.cacheHistorySpacingTokens == 4096,
           "--cache-history-spacing did not take its floor");
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
@@ -438,14 +432,14 @@ void testRefusals() {
     refuses({context, "auto"}, "MAX_CONTEXT must be auto or a positive integer");
   refuses({"1010001", "auto"}, "MAX_CONTEXT: Qwen3.8-27B serves at most 1010000 tokens of context");
   const NativeArguments native = parse(model, {maximum, "auto"});
-  require(native.maxContext == 262144 && !native.model.ropeScaling.yarn() &&
-              native.model.capabilities.maximumContextTokens == 262144,
+  require(native.maxContext == 262144 && !native.resources.model.ropeScaling.yarn() &&
+              native.resources.model.capabilities.maximumContextTokens == 262144,
           "the native window was not served as it is");
   for (const auto [context, factor] : {std::pair{262'145U, 1.000003814697265625}, {524'288U, 2.0},
                                        {1'000'000U, 3.814697265625}, {1'010'000U, 3.85284423828125}}) {
     const NativeArguments stretched = parse(model, {std::to_string(context), "auto"});
-    require(stretched.maxContext == context && stretched.model.capabilities.maximumContextTokens == context &&
-                stretched.model.ropeScaling == model::RopeScaling{factor, 262144},
+    require(stretched.maxContext == context && stretched.resources.model.capabilities.maximumContextTokens == context &&
+                stretched.resources.model.ropeScaling == model::RopeScaling{factor, 262144},
             "MAX_CONTEXT " + std::to_string(context) + " was not served with YaRN by its ratio to the native window");
   }
   // A relaunch's context is one its first engine served: at most MAX_CONTEXT,
@@ -458,7 +452,7 @@ void testRefusals() {
           "--relaunch-context requires an integer in [1, " + maximum + "]");
   refuses({"102400", "auto", "--relaunch-context", "102401"},
           "--relaunch-context requires an integer in [1, 102400]");
-  require(parse(model, {"auto", "auto", "--relaunch-context", maximum}).relaunchContext ==
+  require(parse(model, {"auto", "auto", "--relaunch-context", maximum}).resources.relaunchContext ==
               std::stoul(maximum),
           "the model's whole context was refused a relaunch");
 
@@ -479,7 +473,7 @@ void testRefusals() {
   const ModelDirectory hy4(true), qwen;
   std::filesystem::remove_all(hy4.path() / "draft");
   std::filesystem::remove_all(qwen.path() / "draft");
-  require(!parse(hy4, {"auto", "auto"}).model.draft.present(), "a Hy4-flash root without draft/ drafts");
+  require(!parse(hy4, {"auto", "auto"}).resources.model.draft.present(), "a Hy4-flash root without draft/ drafts");
   commandRefused({"serve-native", qwen.path().string(), "auto", "auto"},
                  "the model's root holds no draft/ for its DFlash2 draft");
 }
@@ -493,12 +487,13 @@ void testRefusals() {
 void testARelaunchKeepsItsFirstEnginesMaxContext() {
   const ModelDirectory model;
   const NativeArguments relaunch = parse(model, {"1000000", "auto", "--relaunch-context", "1000000"});
-  require(relaunch.maxContext == 1'000'000 && relaunch.relaunchContext == 1'000'000 &&
-              relaunch.model.ropeScaling == model::RopeScaling{3.814697265625, 262144} &&
-              relaunch.model.capabilities.maximumContextTokens == 1'000'000,
+  require(relaunch.maxContext == 1'000'000 && relaunch.resources.relaunchContext == 1'000'000 &&
+              relaunch.resources.model.ropeScaling == model::RopeScaling{3.814697265625, 262144} &&
+              relaunch.resources.model.capabilities.maximumContextTokens == 1'000'000,
           "a relaunch of a --max-context past the native window lost it or its YaRN");
   const NativeArguments native = parse(model, {"102400", "auto", "--relaunch-context", "102400"});
-  require(native.maxContext == 102400 && native.relaunchContext == 102400 && !native.model.ropeScaling.yarn(),
+  require(native.maxContext == 102400 && native.resources.relaunchContext == 102400 &&
+              !native.resources.model.ropeScaling.yarn(),
           "a relaunch of a --max-context within the native window lost it, or was served with YaRN");
 }
 

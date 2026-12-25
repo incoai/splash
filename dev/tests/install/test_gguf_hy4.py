@@ -50,6 +50,18 @@ def header_values(suffix="6124c78e"):
     }
 
 
+def projector_header():
+    """AngelSlim's mmproj-Hy4-flash-bf16.gguf's: its metadata and tensors."""
+    kinds = {name: kind for kind, name in gguf.TENSOR_TYPES.items()}
+    values = json.loads((FIXTURE / "mmproj-metadata.json").read_text())
+    # The fixture writer encodes whole numbers unsigned.
+    del values["general.sampling.top_k"]
+    shapes = json.loads((FIXTURE / "mmproj-tensors.json").read_text())
+    return values, [
+        (name, extent, kinds[kind], b"") for name, (kind, extent) in shapes.items()
+    ]
+
+
 def write_dfly(path):
     """A DFly2 draft's GGUF at path: a header naming its architecture, which
     the installer chooses it by (upstream.hy4_dfly_files)."""
@@ -125,16 +137,7 @@ class Hy4GgufTests(unittest.TestCase):
         header, as dev/tools/hy4_mmproj_gguf.py also writes it) is chosen from
         the target's repository, or named with --mmproj, and gives the
         tower's configuration; --language-only leaves it out."""
-        kinds = {name: kind for kind, name in gguf.TENSOR_TYPES.items()}
-        values = json.loads((FIXTURE / "mmproj-metadata.json").read_text())
-        # The fixture writer encodes whole numbers unsigned.
-        del values["general.sampling.top_k"]
-        tensors = [
-            (name, extent, kinds[kind], b"")
-            for name, (kind, extent) in json.loads(
-                (FIXTURE / "mmproj-tensors.json").read_text()
-            ).items()
-        ]
+        values, tensors = projector_header()
         first, last = self.split_headers(self.root / "repo")
         name = "mmproj-Hy4-flash-bf16.gguf"
         projector = fixture_files.write_gguf(self.root / "repo" / name, values, tensors)

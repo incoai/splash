@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import operator
 import sys
 from collections import Counter
 from pathlib import Path
@@ -122,15 +123,9 @@ def main(argv=None) -> int:
     failures = [
         f"{name} {summary[key]:.4g} {relation} {bound:.4g}"
         for name, key, bound, relation, passes in (
-            (
-                "top-1 agreement",
-                "top1_agreement",
-                args.min_top1,
-                "<",
-                lambda v, b: v >= b,
-            ),
-            ("mean KL", "kl_mean", args.max_mean_kl, ">", lambda v, b: v <= b),
-            ("p99 KL", "kl_p99", args.max_p99_kl, ">", lambda v, b: v <= b),
+            ("top-1 agreement", "top1_agreement", args.min_top1, "<", operator.ge),
+            ("mean KL", "kl_mean", args.max_mean_kl, ">", operator.le),
+            ("p99 KL", "kl_p99", args.max_p99_kl, ">", operator.le),
         )
         if bound is not None and not passes(summary[key], bound)
     ]

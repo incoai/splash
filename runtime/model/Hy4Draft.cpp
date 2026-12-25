@@ -28,14 +28,14 @@ template <class T> T *contents(const metal::MetalBuffer &buffer, std::string_vie
   return static_cast<T *>(buffer.contents());
 }
 
-// A draft step's uniform for a lane's chain draw at proposal position
-// `position`, from the cycle's draft noise, which no verify row's uniform
-// shares.
-float chainUniform(uint64_t noise, uint32_t position) noexcept {
-  uint64_t value = noise + (uint64_t{position} + 1) * 0x9e3779b97f4a7c15ULL;
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-  return float((value ^ (value >> 31)) >> 40) * 0x1p-24F;
+// A lane's policy for its draft `position`: its target's filters and the noise the target selects that token by.
+// Penalties, masks and thinking's end are the verify's alone.
+ops::SamplingPolicy draftPolicy(const ops::SamplingPolicy &policy, uint32_t position) noexcept {
+  return {.topK = policy.topK,
+          .temperature = policy.temperature,
+          .topP = policy.topP,
+          .minP = policy.minP,
+          .noise = policy.noise + position * SPLASH_NOISE_STRIDE};
 }
 
 // The MTP chain's chances of its drafts before the lane measured its own:
@@ -61,7 +61,7 @@ void writeChain(const DecodeArena &arena, uint32_t lane, uint32_t depth, Probabi
   const auto get = [&](DecodeTensor tensor) { return arena.get(lane, tensor); };
   auto *tree = contents<ops::TreeRow>(get(DecodeTensor::DraftTrees), "draft tree");
   auto *scores = contents<float>(get(DecodeTensor::DraftTreeScores), "draft scores");
-  auto *draws = contents<uint8_t>(get(DecodeTensor::DraftTreeDraws), "draft draws");
+
   auto *caps = contents<float>(get(DecodeTensor::DraftTreeCaps), "draft caps");
   float chained = 1.0F;
   for (uint32_t r = 1; r <= depth; ++r) {
@@ -70,7 +70,7 @@ void writeChain(const DecodeArena &arena, uint32_t lane, uint32_t depth, Probabi
     scores[2 * r] = probability(r - 1);
     scores[2 * r + 1] = chained;
     caps[r] = 1.0F;
-    std::fill_n(draws + uint64_t{r} * SPLASH_TREE_CHILDREN, SPLASH_TREE_CHILDREN, uint8_t{0xff});
+
   }
   *contents<uint32_t>(get(DecodeTensor::DraftTreeSizes), "draft tree size") = depth + 1;
 }
@@ -198,11 +198,10 @@ void Hy4Draft::addMtp(metal::CommandGraph &graph, std::span<const Drafting> lane
   const ops::SamplingBuffers samplingInput = arena_.samplingBuffers(count);
   const auto next = samplingInput.outputTokens;
   const std::vector<uint32_t> ranks = laneRows(count);
-  const std::array<ops::SamplingPolicy, kLaneCount> greedy{};
   for (uint32_t i = 0; i < count; ++i) {
     const Drafting &lane = lanes[i];
     lane.state->dfly = false;
-    const auto &model = budget_ ? budget_->acceptance(lane.samples) : VerifyBudget::kMtpPrior;
+    const auto &model = budget_ ? budget_->acceptance(lane.policy.samples()) : VerifyBudget::kMtpPrior;
     writeChain(arena_, lane.lane, depth, [](uint32_t) { return 0.5F; },
                [&](uint32_t r) { return rate(model.intercepts[r]); });
     contents<uint32_t>(seed, "MTP anchor tokens")[i] = lane.anchor;
@@ -212,20 +211,15 @@ void Hy4Draft::addMtp(metal::CommandGraph &graph, std::span<const Drafting> lane
   const auto moe = arena_.target().moeScratch(0);
   for (uint32_t k = 0; k < depth; ++k) {
     std::array<Hy4Target::LayerStep, kLaneCount> sequences;
-    std::array<ops::ChainDrawRow, kLaneCount> draws;
+    std::array<ops::SamplingPolicy, kLaneCount> policies{};
     for (uint32_t i = 0; i < count; ++i) {
       const Drafting &lane = lanes[i];
       sequences[i] = target_.mtpStep(lane.pages, lane.index, kv_, lane.context + k, 1, i, lane.auxiliary, {}, k);
-      draws[i] = {lane.lane, lane.samples, lane.policy.temperature, lane.policy.topK, lane.policy.topP,
-                  lane.policy.minP, chainUniform(lane.noise, k)};
+      policies[i] = draftPolicy(lane.policy, k);
     }
     target_.addMtp(graph, std::span(sequences).first(count), count, k ? next : seed, hidden, hidden, linear, moe);
     target_.addHeadBatch(graph, hidden, hidden, selection.logits, count, linear);
-    // Every lane's most likely token, a greedy lane's proposal, then the
-    // sampled lanes' draws in its place.
-    sampling_.addInitial(graph, std::span(greedy).first(count), samplingInput, ranks, geometry_.stopTokens, {});
-    ops::DraftSelector::addChainDraw(graph, geometry_.vocabularySize, selection.logits, next, selection, k,
-                                     std::span(draws).first(count));
+    sampling_.addInitial(graph, std::span(policies).first(count), samplingInput, ranks, geometry_.stopTokens, {});
     for (uint32_t i = 0; i < count; ++i)
       ops::Hy4MtpOps::addTreeToken(graph, next, arena_.get(lanes[i].lane, DecodeTensor::DraftTreeTokens), i, k + 1);
   }
@@ -240,10 +234,9 @@ void Hy4Draft::addMtp(metal::CommandGraph &graph, std::span<const Drafting> lane
 // DFly's block drafts its lanes in step, a head pass a draft for all of them,
 // so it drafts no deeper than the step's widest lane: past it a pass drafts
 // rows no lane verifies. Where the drafter's confidence follows its drafts
-// (DFly2.1's reads each draft's logit correction), a block of greedy lanes
-// before the step drafts them all in its own command, as deep as the lanes
-// may verify, and the cycle's drafts copy their tokens; a cycle with a
-// sampled lane drafts in its one command and reads no confidence.
+// (DFly2.1's reads each draft's logit correction), the block before the step
+// drafts every lane in its own command, as deep as the lanes may verify, and
+// the cycle's drafts copy their tokens.
 bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lanes, const ops::StepRows &step,
                        const ops::DraftSelectorBuffers &selection, uint32_t widest) {
   const bool block = part_ == Part::Block, drafted = part_ == Part::Drafts;
@@ -258,9 +251,6 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
       if (mtp()) return false;
       continue;
     }
-    // A sampled lane's draws follow the step's selector, so its block drafts
-    // in the step's command.
-    if (block && chained && lane.samples) return true;
     active[count++] = &lane;
     depth = std::min({depth, lane.depth, drafts(*lane.state)});
   }
@@ -280,7 +270,7 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
     const Drafting &lane = *active[i];
     if (!block) {
       lane.state->dfly = true;
-      const std::array<float, kMostDrafts> keep = keeps(*lane.state, lane.samples);
+      const std::array<float, kMostDrafts> keep = keeps(*lane.state, lane.policy.samples());
       const auto &read = lane.state->confidence;
       // The draft's probability the acceptance model weighs: the block's
       // confidence where the cycle read it, else none.
@@ -296,7 +286,11 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
   const ops::SamplingBuffers samplingInput = arena_.samplingBuffers(count);
   const auto next = samplingInput.outputTokens;
   const std::vector<uint32_t> ranks = laneRows(count);
-  const std::array<ops::SamplingPolicy, kLaneCount> greedy{};
+  const auto sample = [&](const ops::SamplingBuffers &input, uint32_t position) {
+    std::array<ops::SamplingPolicy, kLaneCount> policies{};
+    for (uint32_t i = 0; i < count; ++i) policies[i] = draftPolicy(active[i]->policy, position);
+    sampling_.addInitial(graph, std::span(policies).first(count), input, ranks, geometry_.stopTokens, {});
+  };
   const metal::MetalBuffer kept = target_.dflyDrafts();
   if (block) {
     for (uint32_t i = 0; i < count; ++i) {
@@ -305,7 +299,6 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
     }
     blockLaneCount_ = count;
     blockDepth_ = chained ? depth : 0;
-    // Greedy drafts, each lane's most likely token, kept for the cycle's;
     // DFly2.1's heads of as many drafts as the logits hold in one pass.
     const metal::MetalBuffer logits = arena_.all(DecodeTensor::Logits);
     for (uint32_t k = 0; k < blockDepth_;) {
@@ -315,7 +308,7 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
         ops::SamplingBuffers input = samplingInput;
         if (heads) input.logits = target_.dflyDraftLogits(logits, count, k - first);
         target_.addDflyLogits(graph, count, k, k ? next : seed, hidden, input.logits, linear, heads != 0);
-        sampling_.addInitial(graph, std::span(greedy).first(count), input, ranks, geometry_.stopTokens, {});
+        sample(input, k);
         for (uint32_t i = 0; i < count; ++i) ops::Hy4MtpOps::addTreeToken(graph, next, kept, i, k * count + i);
       }
     }
@@ -333,20 +326,10 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
     const uint32_t heads = target_.dflyHeadDrafts(count, k, depth - k, selection.logits);
     if (heads) target_.addDflyHeads(graph, count, k, heads, selection.logits, linear);
     for (const uint32_t first = k; k < first + std::max(heads, 1U); ++k) {
-      std::array<ops::ChainDrawRow, kLaneCount> draws;
-      for (uint32_t i = 0; i < count; ++i) {
-        const Drafting &lane = *active[i];
-        draws[i] = {lane.lane, lane.samples, lane.policy.temperature, lane.policy.topK, lane.policy.topP,
-                    lane.policy.minP, chainUniform(lane.noise, k)};
-      }
       ops::SamplingBuffers input = samplingInput;
-      const metal::MetalBuffer logits =
-          heads ? target_.dflyDraftLogits(selection.logits, count, k - first) : selection.logits;
-      if (heads) input.logits = logits;
-      target_.addDflyLogits(graph, count, k, k ? next : seed, hidden, logits, linear, heads != 0);
-      sampling_.addInitial(graph, std::span(greedy).first(count), input, ranks, geometry_.stopTokens, {});
-      ops::DraftSelector::addChainDraw(graph, geometry_.vocabularySize, logits, next, selection, k,
-                                       std::span(draws).first(count));
+      if (heads) input.logits = target_.dflyDraftLogits(selection.logits, count, k - first);
+      target_.addDflyLogits(graph, count, k, k ? next : seed, hidden, input.logits, linear, heads != 0);
+      sample(input, k);
       for (uint32_t i = 0; i < count; ++i)
         ops::Hy4MtpOps::addTreeToken(graph, next, arena_.get(active[i]->lane, DecodeTensor::DraftTreeTokens), i,
                                      k + 1);

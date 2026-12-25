@@ -2,12 +2,12 @@
 
 #include "metal/abi/Hy4Forward.h"
 #include "model/EngramHash.hpp"
-
-#include <array>
-#include <string_view>
 #include "model/QwenTarget.hpp"
 #include "model/QwenTargetFiles.hpp"
 #include "model/SparseRowStore.hpp"
+
+#include <array>
+#include <string_view>
 
 namespace splash::model {
 
@@ -108,17 +108,11 @@ struct Hy4IndexerWeights final {
   ops::NormWeights compressorNorm;
 };
 
-struct Hy4DenseWeights final {
-  ops::Projection gate;
-  ops::Projection up;
-  ops::Projection down;
-};
-
 struct Hy4MoeWeights final {
   ops::Projection routedDown;
   ops::Projection routedUp;
   ops::BlockMoeWeights block;
-  Hy4DenseWeights shared;
+  QwenDenseFfnWeights shared;
 };
 
 struct Hy4LayerWeights final {
@@ -140,9 +134,15 @@ struct Hy4LayerWeights final {
   std::optional<Hy4IndexerWeights> indexer;
   Hy4MixWeights ffnMix;
   ops::NormWeights ffnNorm;
-  std::variant<std::monostate, Hy4DenseWeights, Hy4MoeWeights> ffn;
+  std::variant<std::monostate, QwenDenseFfnWeights, Hy4MoeWeights> ffn;
   ops::NormWeights postFfnNorm;
 };
+
+// Its routed experts beside its shared one, which the family templates find in no other place.
+[[nodiscard]] inline const ops::BlockMoeWeights *qwenMoeBlock(const Hy4LayerWeights &layer) noexcept {
+  const auto *moe = std::get_if<Hy4MoeWeights>(&layer.ffn);
+  return moe ? &moe->block : nullptr;
+}
 
 struct Hy4MtpWeights final {
   ops::NormWeights embeddingNorm, hiddenNorm;
@@ -251,7 +251,8 @@ struct Hy4EngramTable final {
 
 [[nodiscard]] Hy4EngramTable hy4EngramTable(const GgufFile &target, const Hy4Dimensions &dims);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Hy4Layout &layout);
-[[nodiscard]] Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const QwenTargetFiles &files);
+[[nodiscard]] Hy4Weights loadTargetWeights(metal::MetalBackend &backend, Hy4Layout layout,
+                                           const QwenTargetFiles &files);
 // Its GGUFs' plan (model/Hy4Gguf.cpp); its drafts' are in model/Hy4Gguf.hpp.
 [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Hy4Layout &layout);
 

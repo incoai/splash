@@ -123,7 +123,6 @@ struct Hy4Target::Scratch {
   metal::MetalBuffer mtpHistory, mtpDraftPending;
   metal::MetalBuffer mtpEmbedding, mtpInput, mtpProjected, mtpResidual;
 
-
   static uint32_t moeTileRows(uint32_t chunks) { return chunks == 1 ? kPrefillRows : kTile; }
   // The rows whose attention projections one dispatch runs: the resident
   // chunk's, as its experts group across it; a streamed target's tile.
@@ -634,7 +633,7 @@ void Hy4Target::addDenseFfnHalf(metal::CommandGraph &graph, uint32_t index, uint
                                 metal::MetalBuffer output, const ops::LinearScratch &linearScratch) {
   const auto &layout = weights_.layout;
   const auto &layer = weights_.layers.at(index);
-  const auto &weights = std::get<Hy4DenseWeights>(layer.ffn);
+  const auto &weights = std::get<QwenDenseFfnWeights>(layer.ffn);
   const Scratch &s = *scratch_;
   const auto &linear = operators_.linear();
   const uint32_t width = layout.hiddenSize * HY4_HC_STREAMS;
@@ -700,24 +699,8 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
       addMixNorm(graph, x, layer.ffnMix, s.mix, layer.ffnNorm, s.normalized, layout, count);
     // Larger batches reuse the 256-row router's accumulation path. Only the
     // grouping spans more rows, with the same M32 expert tile configuration.
-    // A step of the decode tiles chains its expert passes (ops::MoeChaining) where its scratch holds their
-    // counters, as the decode arena's does; the prefill arena's, sized for prefill's plans, runs them apart.
-    const uint32_t planned = std::min(count, kTile);
-    const auto original = [&] {
-      auto chained = operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep);
-      if (moeScratch.tileCount.sizeBytes() >= chained.workspace().tileCountBytes) return chained;
-      return operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep, ops::MoeChaining::Off);
-    }();
-    // The whole batch's plan can need more tile counters than the 256-row one
-    // whose chaining fit; it runs its passes apart then.
-    const auto plan = [&] {
-      if (count <= kTile) return original;
-      auto whole = ops::MoE::plan(shape, count, original.configuration());
-      if (moeScratch.tileCount.sizeBytes() >= whole.workspace().tileCountBytes) return whole;
-      return ops::MoE::plan(
-          shape, count,
-          operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep, ops::MoeChaining::Off).configuration());
-    }();
+    const auto plan = ops::MoE::plan(operators_.moe(shape, geometry_.moeRouterFormat, std::min(count, kTile), kMoeStep),
+                                     count, moeScratch);
     const ops::MoeBuffers buffers{.input = s.routedInput, .residual = s.zeros, .output = s.routedOutput,
                                   .scratch = moeScratch, .routerInput = s.normalized};
     // The routed experts' down projection into latent space.
@@ -791,7 +774,8 @@ void Hy4Target::addMtpPrefill(metal::CommandGraph &graph, uint32_t batch, const 
   for (const auto &seq : chunk.sequences) {
     const uint32_t position = static_cast<uint32_t>(seq.chunk.committed_tokens);
     const uint32_t skip = position == 0;
-    std::memcpy(static_cast<uint32_t *>(tokens.contents()) + seq.rowBegin, seq.tokens.data(), seq.tokens.size_bytes());
+    std::memcpy(static_cast<uint32_t *>(tokens.contents()) + seq.rowBegin, seq.request.tokens.data() + position,
+                seq.rows * sizeof(uint32_t));
     const auto output = pending(seq.auxiliaryOut, layer);
     for (uint32_t first = skip; first < seq.rows; first += kTile) {
       const uint32_t rows = std::min(kTile, seq.rows - first), begin = seq.rowBegin + first;
@@ -940,7 +924,7 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
     ops::Hy4MtpOps::addResidual(graph, s.branch, layer.postAttentionNorm, x, x, width, rows, epsilon);
     ops::Normalization::addRmsWithEpsilon(graph, x, layer.ffnNorm, s.normalized, width, rows, epsilon,
                                           ops::FloatOutput::BFloat16);
-    const auto &ffn = std::get<Hy4DenseWeights>(layer.ffn);
+    const auto &ffn = std::get<QwenDenseFfnWeights>(layer.ffn);
     linear.addGateUp(graph, {&ffn.gate, &ffn.up, &ffn.down}, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch},
                      rows, rows);
     project(linear, graph, s.ffnProduct, ffn.down, s.branch, rows, linearScratch);
@@ -1083,7 +1067,7 @@ void Hy4Target::stageEngram(uint32_t batch, std::span<const uint32_t> ids, Spars
   EngramBatch &stage = engramBatches_.at(batch);
   weights_.streamedTable->stage(ids, {static_cast<uint8_t *>(stage.rows.contents()), stage.rows.sizeBytes()},
                                 {static_cast<uint32_t *>(stage.slots.contents()), stage.slots.sizeBytes() / 4},
-                                use, use == SparseRowUse::Prefill);
+                                use);
   stage.count = static_cast<uint32_t>(ids.size());
 }
 
@@ -1131,7 +1115,7 @@ void Hy4Target::addVerifyEngramStage(metal::CommandGraph &graph, uint32_t batch)
     store->stage({static_cast<const uint32_t *>(ids.contents()), count},
                  {static_cast<uint8_t *>(rows.contents()), rows.sizeBytes()},
                  {static_cast<uint32_t *>(slots.contents()), slots.sizeBytes() / sizeof(uint32_t)},
-                 SparseRowUse::Decode, false);
+                 SparseRowUse::Decode);
   }, {}, metal::HostStepGpu::Awake);
 }
 
@@ -1380,7 +1364,7 @@ QwenTargetGeometry qwenTargetGeometry(const Hy4Weights &weights, std::span<const
          {&layer.queryA, &layer.queryB, &layer.kvA, &layer.attentionGate, &layer.attentionOutput})
       geometry.include(*projection);
     if (layer.engram) geometry.include(layer.engram->kv);
-    if (const auto *dense = std::get_if<Hy4DenseWeights>(&layer.ffn)) {
+    if (const auto *dense = std::get_if<QwenDenseFfnWeights>(&layer.ffn)) {
       includeDenseFfn(geometry, {&dense->gate, &dense->up, &dense->down});
     } else if (const auto *moe = std::get_if<Hy4MoeWeights>(&layer.ffn)) {
       geometry.include(moe->routedDown);

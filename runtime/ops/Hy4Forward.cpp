@@ -452,7 +452,7 @@ void Hy4Indexer::addPool(metal::CommandGraph &graph, const Hy4IndexBindings &bin
   requireBytes(gate, bytes, "Hy4 index gate");
   requireBytes(ape, HY4_INDEX_GROUP * HY4_INDEX_WIDTH * sizeof(float), "Hy4 index APE");
   requireBytes(norm, HY4_INDEX_WIDTH * sizeof(float), "Hy4 index compressor norm");
-  std::vector<metal::MetalBuffer> bindings{value, gate, ape, norm};
+  metal::BufferList bindings{value, gate, ape, norm};
   const LaneTable tables =
       laneTable({checkLanes(pending, bind.params.sequence_count, pendingBytes, "Hy4 index pending rows"),
                  checkLanes(bind.indices, bind.params.sequence_count, sizeof(SplashKvPage), "Hy4 index tables")});
@@ -474,7 +474,7 @@ void Hy4Indexer::addPending(metal::CommandGraph &graph, const Hy4IndexBindings &
   requireBytes(value, bytes, "Hy4 index value");
   requireBytes(gate, bytes, "Hy4 index gate");
   if (retained) requireBytes(retained, bind.params.sequence_count * sizeof(uint32_t), "Hy4 index retained rows");
-  std::vector<metal::MetalBuffer> bindings{value, gate, retained ? retained : value};
+  metal::BufferList bindings{value, gate, retained ? retained : value};
   const LaneTable tables =
       laneTable({checkLanes(pendingIn, bind.params.sequence_count, pendingBytes, "Hy4 index pending input"),
                  checkLanes(pendingOut, bind.params.sequence_count, pendingBytes, "Hy4 index pending output")});
@@ -495,7 +495,7 @@ void Hy4Indexer::addScores(metal::CommandGraph &graph, const Hy4IndexBindings &b
   requireBytes(queries, uint64_t{p.rows} * HY4_INDEX_HEADS * HY4_INDEX_WIDTH * sizeof(uint16_t), "Hy4 index queries");
   requireBytes(weights, uint64_t{p.rows} * HY4_INDEX_HEADS * sizeof(float), "Hy4 index weights");
   requireBytes(scores, uint64_t{p.rows} * p.score_stride * sizeof(float), "Hy4 index scores");
-  std::vector<metal::MetalBuffer> bindings{queries, weights};
+  metal::BufferList bindings{queries, weights};
   const LaneTable tables = laneTable({checkLanes(bind.indices, p.sequence_count, sizeof(SplashKvPage), "Hy4 index tables")});
   bindings.push_back(scores);
   bindings.push_back(bind.laneRows ? bind.laneRows : scores);

@@ -1,6 +1,5 @@
-"""The shared fakes against the classes they stand in for. A fake that lacks a
-method, or takes other parameters for one, fails the code that calls it in a
-way production never would, and code that catches every error can hide it."""
+"""The shared fakes against the classes they stand in for: code that catches every error
+can hide a fake's missing method."""
 
 import unittest
 

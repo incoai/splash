@@ -43,7 +43,7 @@ struct Hy4CachedKeys {
     const SplashKvPage entry = reinterpret_cast<device const SplashKvPage *>(addresses[lane])[position / SplashKvPageTokens];
     const uint page = splash_kv_page_index(entry);
     return reinterpret_cast<device const bfloat *>(splash_kv_extent(entry, page) + p.kv.offset) +
-           splash_kv_key_index<1, HY4_KEY_WIDTH>(page, 0, position % SplashKvPageTokens, 0);
+           splash_kv_shared_index<HY4_KEY_WIDTH>(page, position % SplashKvPageTokens, 0);
   }
 };
 

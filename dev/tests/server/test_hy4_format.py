@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 
 from dev.tests.install.test_gguf_hy4 import VOCABULARY, tokenizer
-from dev.tests.tool_output import put
-from server import constraints, output, tool_schema
+from dev.tests.tool_output import Reader
+from server import constraints, tool_schema
 from server.chat_format import HY4, HY4_OPENSOURCE, with_tokenizer_chat_format
 from server.chat_templates import ChatTemplates, render_chat_template, template_options
 from server.protocol import ReadyEvent
@@ -57,16 +57,9 @@ class Hy4FormatTests(unittest.TestCase):
             constraints.TokenizerContractError, "native model stops"
         ):
             constraints.check_capabilities(self.tokenizer, HY4, other)
-        splitter = output.ReasoningSplitter(True, True, HY4)
-        events = put(splitter, "Checking</think:6124c78e>Result", size=1)
-        events += splitter.finish()
-        for kind, expected in (
-            ("reasoning_content", "Checking"),
-            ("content", "Result"),
-        ):
-            self.assertEqual(
-                "".join(value for field, value in events if field == kind), expected
-            )
+        reader = Reader(None, chat_format=HY4, thinking=True)
+        reasoning, content, *_ = reader.read("Checking</think:6124c78e>Result")
+        self.assertEqual((reasoning, content), ("Checking", "Result"))
 
     def test_opensource_control_tokens(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -190,11 +183,7 @@ class Hy4FormatTests(unittest.TestCase):
                 self.factory.create(
                     grammar, prefixes=lambda: [(opening, "weather cannot begin")]
                 )
-                projector = output.StreamingToolCallProjector(
-                    policy, "hy4", syntax=HY4.call_syntax, think_close=HY4.think_close
-                )
-                put(projector, text, size=1)
-                content, calls, _ = projector.finish(False)
+                _, content, calls, _ = Reader(policy, chat_format=HY4).read(text)
                 self.assertEqual(content, text.removesuffix(CALL))
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0]["function"]["name"], "weather")

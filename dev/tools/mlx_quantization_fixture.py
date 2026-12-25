@@ -75,8 +75,7 @@ def main():
         for group in GROUPS
     ]
     formats.append(entry("mxfp4", 4, 32, 7))
-    # nvfp4's E4M3 scales: subnormal for a model's weights (MLX's nvfp4 has no
-    # tensor scale to lift them), normal for the second row's.
+    # MLX's nvfp4 has no tensor scale, so its E4M3 scales are subnormal for a model's weights.
     formats.append(entry("nvfp4", 4, 16, 9, mx.array([[0.02], [4.0]])))
     formats.append(entry("mxfp8", 8, 32, 11))
     args.output.write_text(

@@ -2,12 +2,9 @@
 
 // Hy4-flash's drafts of a decode cycle (Runtime's cycles of a Hy4 target):
 // the chain of its MTP block, the block of DFly2's drafter beside it or
-// alone, and what each lane learns of them. A greedy lane's drafts are its
-// heads' most likely tokens, which its verify rows accept by token match; a
-// sampled lane's are draws from the heads' distributions under its policy
-// (ops::DraftSelector::addChainDraw), which its verify rows test by
-// rejection sampling, so the lane keeps draws from the target either way.
-// Each draft is a chain of the lane's tree (ops::TreeRow), written as the
+// alone, and what each lane learns of them. A head chooses each draft under
+// the lane's policy with the noise its verify row selects by, so the verify
+// accepts it by token match, greedy or sampled. Each draft is a chain of the lane's tree (ops::TreeRow), written as the
 // DFlash2 draft's selector writes its trees.
 
 #include "model/DraftKept.hpp"
@@ -68,8 +65,6 @@ public:
     metal::MetalBuffer index;
     metal::MetalBuffer auxiliary;
     ops::SamplingPolicy policy{};
-    bool samples = false;
-    uint64_t noise = 0;
   };
 
   // A lane of a verify's commit: its row of the step, its state lane's

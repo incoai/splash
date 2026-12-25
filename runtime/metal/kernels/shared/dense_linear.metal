@@ -1,14 +1,5 @@
 // Dense bf16 projections (ops/DenseLinear.hpp): output[r][n] =
-// epilogue(sum_k input[r][k] weight[n][k] + bias[n]), weights [N][K] as a
-// checkpoint stores them. A threadgroup of S simdgroups owns a TileM x TileN
-// tile and runs MPP matmuls over static 128-wide K chunks with fp32
-// accumulation: static extents avoid per-load bounds checks, accumulation
-// stays in the destination cooperative tensor, and a mem_none barrier per
-// chunk keeps the simdgroups cache-adjacent along K. An output's sum does
-// not depend on the rows beside it, so a row's bits are the same in any
-// tile and at any offset (dense_linear_metal_test). A tile reads whole row
-// tiles of its input and stores its rows alone. Grid {row tile, output
-// tile}.
+// epilogue(sum_k input[r][k] weight[n][k] + bias[n]); a row's bits are the same in any tile.
 
 #include "metal/abi/DenseLinear.h"
 #include "metal/kernels/common/dense_epilogue.h"
@@ -18,7 +9,6 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// A tile stores each sum through its epilogue (dense_epilogue_store).
 template <ushort TileM, ushort TileN, ushort Simdgroups,
           DenseEpilogue Epilogue, typename Output>
 inline void dense_linear_tile(
@@ -87,8 +77,6 @@ kernel void name(                                                             \
         input, weights, bias, output, params, group);                         \
 }
 
-// The scaled residual binds its scale, bf16 of every output, before the
-// parameters.
 #define DENSE_LINEAR_SCALED_KERNEL(name, tile_m, tile_n, simdgroups)          \
 kernel void name(                                                             \
     device bfloat *input [[buffer(0)]],                                       \
@@ -104,10 +92,7 @@ kernel void name(                                                             \
                              scale);                                          \
 }
 
-// dense_linear_m<TileM>n<TileN>s<Simdgroups> and its epilogues, on the tiles
-// ops/DenseLinear.cpp picks. The residual rows, a tower's residual stream,
-// stay fp32: rounded to bf16 at each of Qwen3.5's vision tower's 55 updates,
-// they carried most of its drift from the fp32 reference.
+// The residual rows stay fp32: rounding each update to bf16 drifts.
 #define DENSE_LINEAR_TILE(tile, tile_m, tile_n, simdgroups)                   \
 DENSE_LINEAR_KERNEL(dense_linear_##tile, tile_m, tile_n, simdgroups,          \
                     DenseNone, bfloat)                                        \

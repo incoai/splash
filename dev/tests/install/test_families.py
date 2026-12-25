@@ -56,9 +56,7 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
-    # Its effort reaches its template, which tells the model, but the model
-    # opens its reasoning itself, which a thinking budget caps from its
-    # opening tokens; it has no recurrent state.
+    # The template tells the model its effort, but the model opens its reasoning itself.
     "Inkling-2-Mini": {
         "--state-format",
         "--cached-states",
@@ -70,9 +68,7 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
-    # Its effort reaches its template, which tells the model, but the model
-    # opens its reasoning itself, in a message to itself, which a thinking
-    # budget caps from its header; it has no recurrent state.
+    # The same, in a message to itself.
     "Muse-Glimmer-1.5-30B": {
         "--expert-memory",
         "--expert-file-cache",
@@ -94,14 +90,10 @@ UNUSABLE = {
         "--loop-adapter",
     },
 }
-# The KV format each family's models take without --kv-format: INT8, and
-# BF16 for Hy4-flash.
+# The KV format of the families whose models take another than INT8 without --kv-format.
 KV_FORMATS = {"Hy4-flash": "bf16"}
-# The context each family's models serve: their native window, and the most
-# past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
-# window, 1048576 tokens, is served up to the 1010000 it was validated at;
-# Qwen4-35B-A3B's, Muse Glimmer's and Hy4-flash's native windows are the
-# runtime's KV ceiling, without YaRN.
+# The native window, and the most past it, with YaRN. Inkling 2's own window is served
+# up to what it was validated at.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
@@ -139,15 +131,14 @@ class OptionReportTests(unittest.TestCase):
                 for name in UNUSABLE
             },
         )
+        self.assertEqual(
+            {family["tower_sources"] for family in report.values()},
+            {families.TOWER_SOURCES},
+        )
         # Each family's default --activations, which the app's menu names.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
-            {
-                name: "bf16"
-                if name in {"Inkling-2-Mini", "Qwen4-35B-A3B", "Muse-Glimmer-1.5-30B"}
-                else "auto"
-                for name in UNUSABLE
-            },
+            {name: "bf16" if name == "Inkling-2-Mini" else "auto" for name in UNUSABLE},
         )
         # The app offers each 4-bit KV format only to its own family.
         formats = {name: ["int8", "bf16"] for name in UNUSABLE}

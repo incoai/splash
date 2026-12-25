@@ -6,6 +6,11 @@
 
 using namespace metal;
 
+// The index of a value of a page's BF16 row in its layer's region of keys (abi/KvExtent.h splash_kv_shared_offset).
+template <uint HeadDim> inline ulong splash_kv_shared_index(uint page, uint token, uint dimension) {
+  return ulong(page) * SplashKvPageTokens * HeadDim + splash_kv_key_element(0, token, dimension, HeadDim);
+}
+
 // The page formats that store latent rows, as X(name, CacheElement, ...):
 // INT8, a code a byte. The kernels that store and read the rows expand over
 // these.
