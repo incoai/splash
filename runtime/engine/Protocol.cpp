@@ -288,7 +288,7 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                    "prompt token count exceeds its limit");
   }
   if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(),
-                                             limits.imagePatchPixels, limits.videoPool)) {
+                                             limits.imagePatchPixels, limits.videoPool, limits.imageRowNewlines)) {
     return invalid(IssueCode::InvalidCount, std::string(*error));
   }
   if (request.generationPromptTokens >= request.promptTokens.size()) {

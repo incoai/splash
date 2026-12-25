@@ -922,8 +922,9 @@ void checkGdnWidths() {
   rejects([&] { sizeArenas(withoutGates); }, "invalid model runtime geometry",
           "packed GDN rows without the gates reached arena sizing");
   // A layer's decode tape is sized as the GDN decode reads it, and is none without GDN layers.
+  // Hy4-flash's layout takes its layers' kinds from its config (model_configuration_test).
   model::forEachFamily([](const auto &family) {
-    model::requireQwenLayout(family);
+    if constexpr (!std::is_same_v<std::decay_t<decltype(family)>, model::Hy4Layout>) model::requireQwenLayout(family);
     const model::GdnStateLayout state = family.gdnStateLayout();
     require(family.gdnLayerCount() ? state.tapeLayerBytes() == ops::gdnTapeLayerBytes(test::gdnShape(family))
                                    : !state.tapeBytes(),

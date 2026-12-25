@@ -10,6 +10,7 @@
 #define SPLASH_VISION_NORM_EPSILON 1e-6
 #define SPLASH_INKLING_VISION_NORM_EPSILON 1e-5
 #define SPLASH_MUSE_GLIMMER_VISION_NORM_EPSILON 1e-5
+#define SPLASH_HY4_VISION_NORM_EPSILON 1e-5
 // The bases of the axial RoPE.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
 #define SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA 10000.0
@@ -43,6 +44,15 @@ struct InklingPatchifyParams {
 
 static_assert(sizeof(InklingPatchifyParams) == 12,
               "Inkling patchify parameters are 12 bytes on both sides");
+
+// Hy4's rows of merged tokens, each followed by the newline embedding.
+struct VisionNewlineParams {
+  uint32_t merged_width;
+  uint32_t width;
+};
+
+static_assert(sizeof(VisionNewlineParams) == 8,
+              "Vision newline parameters are 8 bytes on both sides");
 
 struct VisionQkvParams {
   uint32_t tokens;

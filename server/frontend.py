@@ -896,6 +896,7 @@ class Frontend:
                     "chat_template": source,
                     **{name: quote(value) for name, value in options.items()},
                 },
+                chat_format=self.chat_format,
             )
 
     def _report_effort_alias(self, effort, alias, reasoning_off=None):
@@ -1277,8 +1278,7 @@ class Frontend:
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.first_call_opening(name),
                 ),
                 f"tool {name} has too many parameters to constrain",
             )

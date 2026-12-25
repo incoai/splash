@@ -245,6 +245,17 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
     }
 
+    /// The KV cache menu names the family's own default as its default item, 16-bit for Hy4-flash.
+    @Test func theKVCacheMenuNamesTheFamilysDefault() throws {
+        let kv = try #require(LaunchOption.all.first { $0.flag == "--kv-format" })
+        let hy4 = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "kv_format": "bf16"}"#.utf8))
+        for (family, values) in [(hy4, ["int8", nil]), (Self.moe, [nil, "bf16"]), (.unknown, [nil, "bf16"])] {
+            #expect(kv.choices(for: family).map(\.title) == ["8-bit", "16-bit"])
+            #expect(kv.choices(for: family).map(\.value) == values)
+        }
+        #expect(hy4.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 16-bit.")
+    }
+
     /// The 4-bit KV cache goes only to a model of a family trained with it, as its report's
     /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
     /// and its menu leaves the choice out.
@@ -266,6 +277,27 @@ struct ServeSettingsTests {
         }
         #expect(flashNext.refusal("--kv-format", "bf16") == nil)
         #expect(option?.choices(for: flashNext).map(\.value) == [nil, "bf16"])
+    }
+
+    /// The rotated KV caches go to every family that takes them, as its report's `kv_formats`
+    /// names, and not to a model whose family is not known yet: Muse Glimmer refuses them.
+    @Test func rotatedKvGoesToEveryFamilyThatTakesIt() {
+        var qwen4 = Self.moe, flashNext = Self.moe
+        qwen4.kvFormats = ["int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"]
+        flashNext.kvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot4"]
+        let rotated = ServeSettings(values: ["--kv-format": "rot-k8v4"])
+        let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
+        #expect(rotated.usable(by: flashNext).serveArguments(model: "a/b") == plain + ["--kv-format", "rot-k8v4"])
+        #expect(rotated.usable(by: .unknown).serveArguments(model: "a/b") == plain)
+        let option = LaunchOption.all.first { $0.flag == "--kv-format" }
+        #expect(option?.choices(for: qwen4).map(\.value) == [nil, "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"])
+        #expect(option?.choices(for: flashNext).map(\.value) == [nil, "bf16", "rot8", "rot-k8v4", "rot4"])
+        var older = Self.moe
+        older.kvFormats = ["int8", "bf16"]
+        #expect(older.refusal("--kv-format", "rot4") == "The model picked does not take this KV cache; it starts on 8-bit.")
+        let hy4 = ModelFamily(kvFormat: "bf16", kvFormats: ["int8", "bf16", "rot8", "rot4"])
+        #expect(option?.choices(for: hy4).map(\.value) == ["int8", nil, "rot8", "rot4"])
+        #expect(hy4.refusal("--kv-format", "rot-k8v4") == "The model picked does not take this KV cache; it starts on 16-bit.")
     }
 
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's

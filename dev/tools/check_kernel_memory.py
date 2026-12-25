@@ -123,7 +123,8 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " reduce, a dispatch later, reads the partials and writes over the queries",
     ),
     (
-        "attention_q8q_split* attention_*_lanes*",
+        "attention_q8q_split* attention_*_lanes* attention_r8q_split*"
+        " attention_rk8v4q_split* attention_r4q_split*",
         "partials",
         "a split's query codes lie in its own slot, which its partials then take",
     ),
@@ -162,6 +163,38 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "moe_expert_gguf_*_chained*",
         "tile_count (fenced)",
         "the count is an earlier dispatch's, and what follows it atomics",
+    ),
+    (
+        "hy4_engram_gate",
+        "streams",
+        "each thread adds to its own elements of its row's stream",
+    ),
+    ("hy4_dfly_add", "x", "each thread adds to its own element"),
+    (
+        "hy4_dfly_logits",
+        "logits",
+        "one simdgroup's lane adds to each draft's logit of its own vocabulary rows",
+    ),
+    (
+        "hy4_cache_ring_update",
+        "*cache",
+        "a lane's ring before the step and the one after it are two entries of its own,"
+        " or one where it updates in place, and a thread copies its own values of its slot",
+    ),
+    (
+        "latent_attention_softmax*",
+        "scores",
+        "a threadgroup rewrites its own row's line of a head's scores in place",
+    ),
+    (
+        "moe_route_group_*",
+        "selected",
+        "the dispatch is one threadgroup, which reads its routes back after its device barrier",
+    ),
+    (
+        "hy4_latent_rotated_*",
+        "lines",
+        "a simdgroup rewrites its own line, each lane the values it read",
     ),
 )
 

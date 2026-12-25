@@ -249,6 +249,8 @@ class GeneratedTurnsTests(HarnessTestCase):
 
     def test_a_count_that_ends_with_the_reply_keeps_its_tokens(self):
         for self.family in served():
+            if self.family.name == "hy4":
+                continue  # Its template opens no reply after an assistant's message.
             with self.subTest(self.family.name):
                 conversation = Conversation(self, self.family, messages=LONG)
                 _, held = conversation.turn(CALL)

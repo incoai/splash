@@ -365,6 +365,14 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>>;
+template [[host_name("moe_expert_gguf_m8_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 0, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 0, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m32_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 0, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 0, ClampedSwiglu<10>>;
 
 // As moe_gguf_gate_up_tile, with the gate's sums in `gate`.
 template <ushort Tables, uint Shared, class Activation, class Output>
@@ -436,6 +444,10 @@ template [[host_name("moe_expert_gguf_matrix_gate_up_s0_softcap4_25")]] kernel M
     moe_expert_gguf_matrix_gate_up<1, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<2, 0, SoftcappedSwiglu<4, 25>>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_matrix_gate_up<1, 0, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_matrix_gate_up<2, 0, ClampedSwiglu<10>>;
 
 // Gate/up and down in one dispatch. A down threadgroup polls its tile's ready word at most p.polls times, then marks
 // it given up, and the last gate/up arrival runs the tile. The intermediate needs coherent(device) on both sides.
@@ -529,7 +541,11 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
   template [[host_name(Name "_chained_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                           \
       moe_expert_gguf_chained<Rows, 1, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
   template [[host_name(Name "_chained_mixed_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                     \
-      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;
+      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
+  template [[host_name(Name "_chained_s0_clamp10")]] kernel MoeExpertGgufChainedKernel                               \
+      moe_expert_gguf_chained<Rows, 1, 0, ClampedSwiglu<10>, Matrix>;                                                \
+  template [[host_name(Name "_chained_mixed_s0_clamp10")]] kernel MoeExpertGgufChainedKernel                         \
+      moe_expert_gguf_chained<Rows, 2, 0, ClampedSwiglu<10>, Matrix>;
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_matrix", 32, true)

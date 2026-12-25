@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -61,13 +62,14 @@ public:
 
 protected:
   // `images` is planned once constructed; `checkUnchanged` finds its sources unwritten since. It
-  // begins with `layerImages` layer images.
+  // begins with `layerImages` layer images. Their records are components of `directory` of the model.
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
                std::function<void()> checkUnchanged, uint32_t layerImages, uint32_t firstMoeLayer,
-               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
+               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights,
+               std::string directory = "target/")
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
         checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), firstMoeLayer_(firstMoeLayer),
-        table_(std::move(table)), experts_(experts), weights_(weights) {}
+        table_(std::move(table)), experts_(experts), weights_(weights), directory_(std::move(directory)) {}
   ~TargetImages() = default;
 
   [[nodiscard]] gguf::PlanOptions planOptions() const noexcept {
@@ -84,12 +86,12 @@ protected:
     return tableFileCacheOf(table_.fileCache, planes, backend_.capabilities().physicalMemoryBytes);
   }
   [[nodiscard]] WeightFileRecord tableRecord(const gguf::Image &plan) const {
-    return imageRecord(weightImages_, "target/", plan);
+    return imageRecord(weightImages_, directory_, plan);
   }
 
 private:
   [[nodiscard]] WeightFile open(size_t index) {
-    return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_);
+    return loadImage(backend_, weightImages_, directory_, {images_, &(*images_)[index]}, checkUnchanged_);
   }
 
   metal::MetalBackend &backend_;
@@ -100,6 +102,7 @@ private:
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;
+  std::string directory_;
 };
 
 } // namespace splash::model

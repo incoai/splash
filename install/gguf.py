@@ -181,6 +181,14 @@ FLINT_PATTERNS = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 )
+# As Hy4-flash's tokenizer.json splits text.
+HY4_PATTERNS = (
+    r"\p{N}{1,3}",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"
+    r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+)
 # o200k's pattern alone.
 INKLING2_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
@@ -197,6 +205,7 @@ TOKENIZER_PROFILES = {
     "qwen35": ((QWEN35_PATTERN,), True, False),
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
+    "hy_v4": (HY4_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
     "llama4": ((INKLING2_PATTERN,), False, False),
 }
@@ -402,6 +411,8 @@ def model_config(metadata, vision=None):
     if architecture.moe:
         # A pruned release keeps fewer than its family.
         fields["num_experts"] = "expert_count"
+    if architecture.heads_per_layer:
+        del fields["num_attention_heads"]
     text = {name: layer_size(metadata, arch, key) for name, key in fields.items()}
     text.update(
         num_hidden_layers=loaded_layers(metadata, arch),
@@ -681,6 +692,7 @@ def muse_glimmer_text_config(metadata, arch):
 QWEN_PROJECTOR = "qwen3vl_merger"
 INKLING_PROJECTOR = "inkling2v"
 MUSE_GLIMMER_PROJECTOR = "muse-glimmer-1.5"
+HY4_PROJECTOR = "hy_v4_flash"
 
 
 def projector_type(vision):
@@ -795,8 +807,13 @@ def vision_config(vision):
         return inkling_vision_config(vision)
     if kind == MUSE_GLIMMER_PROJECTOR:
         return muse_glimmer_vision_config(vision)
-    if kind != QWEN_PROJECTOR or vision.require("clip.use_gelu", bool) is not True:
+    if (
+        kind not in (QWEN_PROJECTOR, HY4_PROJECTOR)
+        or vision.require("clip.use_gelu", bool) is not True
+    ):
         raise ModelError("unsupported GGUF vision architecture")
+    if kind == HY4_PROJECTOR:
+        return hy4_vision_config(vision)
     fields = {
         "depth": "block_count",
         "hidden_size": "embedding_length",
@@ -825,9 +842,46 @@ def vision_config(vision):
     return result
 
 
+def hy4_vision_config(vision):
+    """Hy4-flash's vision_config, in the keys of tencent's config.json, from
+    its hy_v4_flash mmproj; the native loader checks every tensor's shape."""
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "out_hidden_size": "projection_dim",
+        "patch_size": "patch_size",
+        "spatial_merge_size": "spatial_merge_size",
+        "max_image_size": "image_size",
+    }
+    result = {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    }
+    if result["max_image_size"] % result["patch_size"]:
+        raise ModelError("invalid GGUF vision position grid")
+    result.update(
+        num_channels=3,
+        hidden_act="gelu",
+        projector_type="rmsnorm_mlp_adapter",
+        temporal_patch_size=1,
+    )
+    return result
+
+
 def processor_config(vision):
     """How the projector's tower takes images."""
     config = vision_config(vision)
+    if projector_type(vision) == HY4_PROJECTOR:
+        return {
+            "patch_size": config["patch_size"],
+            "temporal_patch_size": config["temporal_patch_size"],
+            "merge_size": config["spatial_merge_size"],
+            "image_mean": vision.require("clip.vision.image_mean", list),
+            "image_std": vision.require("clip.vision.image_std", list),
+            "min_pixels": vision.positive("clip.vision.image_min_pixels"),
+            "max_pixels": vision.positive("clip.vision.image_max_pixels"),
+        }
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
@@ -873,8 +927,110 @@ TENSOR_TYPES = {
     39: "MXFP4",
     40: "NVFP4",
     42: "Q2_0",
+    43: "F8_E4M3",
     142: "PQ2_0",
 }
+
+
+def layer_ids(metadata, key):
+    """The header's array `key` of layer indices, ascending, each a loaded
+    layer's."""
+    arch = text_architecture(metadata)
+    values = metadata.values.get(f"{arch}.{key}")
+    layers = loaded_layers(metadata, arch)
+    if (
+        type(values) is not list
+        or any(type(value) is not int or not 0 <= value < layers for value in values)
+        or values != sorted(set(values))
+    ):
+        raise ModelError(f"missing or invalid GGUF metadata: {arch}.{key}")
+    return values
+
+
+def hy4_text_config(metadata, arch):
+    """The trunk's dimensions and layer geometry, from the split's first header."""
+    layers = loaded_layers(metadata, arch)
+    blocks = metadata.positive(arch + ".block_count")
+
+    def layer_values(name, count, valid):
+        key = f"{arch}.{name}"
+        values = metadata.require(key, list)
+        if len(values) != count or not all(valid(value) for value in values):
+            raise ModelError("invalid GGUF metadata: " + key)
+        return values[:layers]
+
+    heads = layer_values(
+        "attention.head_count", blocks, lambda n: type(n) is int and n > 0
+    )
+    sliding = layer_values(
+        "attention.sliding_window_pattern", blocks, lambda x: type(x) is bool
+    )
+    indexed = layer_values("attention.indexer.types", layers, lambda x: type(x) is bool)
+    clamps = layer_values(
+        "swiglu_clamp_exp",
+        blocks,
+        lambda x: type(x) is float and math.isfinite(x) and x > 0,
+    )
+    gating = metadata.require(arch + ".expert_gating_func", int)
+    if gating not in EXPERT_GATING_FUNCTIONS:
+        raise ModelError(f"unsupported GGUF expert gating function: {gating}")
+
+    sizes = {
+        "intermediate_size": "feed_forward_length",
+        "moe_intermediate_size": "expert_feed_forward_length",
+        "expert_latent_size": "expert_latent_length",
+        "num_experts_per_tok": "expert_used_count",
+        "num_shared_experts": "expert_shared_count",
+        "q_lora_rank": "attention.q_lora_rank",
+        "kv_lora_rank": "attention.kv_lora_rank",
+        "value_head_dim": "attention.value_length",
+        "qk_head_dim_mla": "attention.key_length_mla",
+        "value_head_dim_mla": "attention.value_length_mla",
+        "rotary_dim": "rope.dimension_count",
+        "sliding_window": "attention.sliding_window",
+        "indexer_heads": "attention.indexer.head_count",
+        "indexer_head_dim": "attention.indexer.key_length",
+        "indexer_top_k": "attention.indexer.top_k",
+        "indexer_pool": "attention.indexer.kpool",
+        "hc_streams": "hyper_connection.count",
+        "engram_ngram": "ple.ngram_size",
+        "engram_heads": "ple.heads_per_ngram",
+        "engram_head_dim": "embedding_length_per_layer_input",
+        "engram_pad_token_id": "engram.pad_token_id",
+    }
+    floats = {
+        "rms_norm_eps": "attention.layer_norm_rms_epsilon",
+        "rope_theta": "rope.freq_base",
+        "rope_theta_swa": "rope.freq_base_swa",
+        "routed_scaling_factor": "expert_weights_scale",
+        "hc_eps": "hyper_connection.epsilon",
+        "hc_magnitude": "hyper_connection.magnitude",
+    }
+    return {
+        **{name: metadata.positive(f"{arch}.{key}") for name, key in sizes.items()},
+        **{
+            name: metadata.require(f"{arch}.{key}", float)
+            for name, key in floats.items()
+        },
+        "nextn_predict_layers": blocks - layers,
+        "num_attention_heads": max(heads),
+        "attention_heads_by_layer": heads,
+        "layer_types": [
+            "sliding_attention" if window else "full_attention" for window in sliding
+        ],
+        "indexer_layers": [
+            layer for layer, indexed_layer in enumerate(indexed) if indexed_layer
+        ],
+        "indexer_pool_select_tail": metadata.require(
+            arch + ".attention.indexer.kpool_select_tail", bool
+        ),
+        "mlp_only_layers": list(range(dense_layers(metadata, arch))),
+        "router_score_function": EXPERT_GATING_FUNCTIONS[gating],
+        "norm_topk_prob": metadata.require(arch + ".expert_weights_norm", bool),
+        "swiglu_clamp_exp": clamps,
+        "engram_layers": layer_ids(metadata, "ple.layers"),
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
 
 
 @dataclass(frozen=True)
@@ -891,6 +1047,10 @@ class Architecture:
     text_config: Callable | None = None
     # Whether config.json holds those keys at its top, not under text_config.
     flat: bool = False
+    # Whether it states a query head count per layer, its MTP block's
+    # included (Hy4-flash's), which its text_config gives; model_config
+    # derives no one count of them.
+    heads_per_layer: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -904,6 +1064,13 @@ ARCHITECTURES = {
         leading_dense=True,
         text_config=flint_text_config,
         flat=True,
+    ),
+    "hy_v4_flash": Architecture(
+        "hy_v4_flash_text",
+        moe=True,
+        leading_dense=True,
+        text_config=hy4_text_config,
+        heads_per_layer=True,
     ),
     "inkling2_loop": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config

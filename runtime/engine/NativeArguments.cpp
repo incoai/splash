@@ -87,11 +87,9 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
       std::filesystem::canonical(std::filesystem::path(argument), error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
+  // Whether the model needs draft/ is its family's (model::inspectModelRoot).
+  if (!std::filesystem::is_directory(root / "target", error))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
   return root;
 }
 
@@ -115,6 +113,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  std::optional<kv::Format> kvFormat;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -133,9 +132,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       return value == first;
     };
     if (option == "--kv-format") {
-      const std::optional<kv::Format> format = kv::parseFormat(value);
-      if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
-      resources.kvFormat = *format;
+      kvFormat = kv::parseFormat(value);
+      if (!kvFormat) throw UsageError("--kv-format requires " + kv::formatChoices());
     } else if (option == "--state-format") {
       resources.stateFormat = isFirst("fp32", "bf16") ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
     } else if (option == "--cached-states") {
@@ -234,6 +232,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   } catch (const std::invalid_argument &error) {
     throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
   }
+  resources.kvFormat = kvFormat.value_or(resources.model.defaultKvFormat());
   // A relaunch may not exceed the context its first engine served.
   if (relaunchContext) {
     const uint32_t most =

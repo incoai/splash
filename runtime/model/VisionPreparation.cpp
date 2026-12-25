@@ -251,7 +251,7 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
   const uint32_t columns = s.columns / frames, partRows = s.rows / parts;
   uint64_t widest = 0;
   for (const auto &in : s.inputs) widest = std::max(widest, sourceBytes(in.tensor, columns));
-  const uint64_t stagedRowBytes = widest + (s.patch ? uint64_t(s.columns) * kBFloat16Bytes : 0);
+  const uint64_t stagedRowBytes = widest + (s.patch || s.merge2x2 ? uint64_t(s.columns) * kBFloat16Bytes : 0);
   const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / stagedRowBytes, 1, partRows));
   for (uint32_t part = 0; part < parts; ++part) {
     auto *output = reinterpret_cast<uint16_t *>(image + s.offset) + uint64_t{part} * partRows * s.storedColumns;
@@ -259,7 +259,9 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
       const uint32_t count = std::min(batchRows, partRows - row);
       tasks.push_back([&s, pixels, frames, columns, part, row, count, output](Staging &staging) {
         const auto convertRows = [&](const Input &in, uint16_t *to, uint32_t stride) {
-          const auto target = [&](uint32_t r) { return to + uint64_t{s.patch ? r : imageRow(s, row + r)} * stride; };
+          const auto target = [&](uint32_t r) {
+            return to + uint64_t{s.patch || s.merge2x2 ? r : imageRow(s, row + r)} * stride;
+          };
           if (in.format != GGUF_FMT_COUNT) {
             const SeparateRows rows = readSeparate(in, row, count, columns, staging);
             const bool float16 = in.scale.dtype == "F16";
@@ -286,7 +288,15 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
               throw WeightStoreError("vision tensor " + in.name + " in " + in.tensor.file->path().string() +
                                      " is not exactly representable in BF16");
         };
-        if (!s.patch) {
+        if (s.merge2x2) {
+          if (staging.values.size() < uint64_t(count) * s.columns) staging.values.resize(uint64_t(count) * s.columns);
+          convertRows(s.inputs[part], staging.values.data(), s.columns);
+          const uint32_t channels = s.columns / 4;
+          for (uint32_t r = 0; r < count; ++r)
+            for (uint32_t c = 0; c < s.columns; ++c)
+              output[uint64_t{row + r} * s.storedColumns + c] =
+                  staging.values[uint64_t(r) * s.columns + c % channels * 4 + c / channels];
+        } else if (!s.patch) {
           convertRows(s.inputs[part], output, s.storedColumns);
         } else {
           if (staging.values.size() < uint64_t(count) * s.columns) staging.values.resize(uint64_t(count) * s.columns);

@@ -35,6 +35,7 @@ from .backend import (
     ThinkingEndError,
     thinking_end_tokens,
 )
+from .chat_format import with_tokenizer_chat_format
 from .chat_templates import ChatTemplateError, ChatTemplates, read_template_file
 from .connections import ConnectionSlots, HttpAdmission, RequestBodyReservation
 from .constraints import (
@@ -1416,27 +1417,25 @@ def main():
                 f"cannot load the tokenizer of {args.model}: "
                 f"{type(error).__name__}: {error}"
             ) from error
-        validate_tokenizer(tokenizer, family.chat_format)
-        thinking_end = _thinking_end(
-            tokenizer, args.thinking_end_text, family.chat_format
-        )
+        chat_format = with_tokenizer_chat_format(family.chat_format, tokenizer)
+        validate_tokenizer(tokenizer, chat_format)
+        thinking_end = _thinking_end(tokenizer, args.thinking_end_text, chat_format)
         chat_templates = ChatTemplates(
             tokenizer,
             override=custom,
-            opens_own_message=family.chat_format.opens_own_message,
+            opens_own_message=chat_format.opens_own_message,
+            chat_format=chat_format,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # By default a budget ends thinking as the template closes it, so that the next
         # request renders the same tokens.
         if thinking_end is None:
             thinking_end = thinking_end_tokens(
-                tokenizer, chat_templates.select(None).thinking_end, family.chat_format
+                tokenizer, chat_templates.select(None).thinking_end, chat_format
             )
         # Built while the engine loads; check_capabilities compares its stop tokens with
         # the engine's afterwards.
-        grammar_table = ConstraintFactory.table(
-            tokenizer, family.chat_format, vocabulary
-        )
+        grammar_table = ConstraintFactory.table(tokenizer, chat_format, vocabulary)
 
         def engine_recovering(recovering):
             # Runs on the thread the change came on, which must not block.
@@ -1457,7 +1456,7 @@ def main():
             )
         # The engine decides what it can serve, --max-context included.
         served = runtime.capabilities
-        check_capabilities(tokenizer, family.chat_format, served)
+        check_capabilities(tokenizer, chat_format, served)
         app = Frontend(
             tokenizer,
             backend,
@@ -1466,7 +1465,7 @@ def main():
             math.inf if args.request_timeout is None else args.request_timeout,
             constraint_factory=ConstraintFactory(grammar_table, served),
             chat_templates=chat_templates,
-            chat_format=family.chat_format,
+            chat_format=chat_format,
             sampling_defaults=_sampling_defaults(family, args),
             max_image_pixels=args.max_image_pixels,
             image_format=family.image_format,

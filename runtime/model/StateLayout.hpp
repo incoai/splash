@@ -106,7 +106,9 @@ struct DraftStateLayout final {
   uint32_t contextWidth = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return layers && kvHeads && headDimension && contextWidth &&
+    if (!layers)
+      return !kvHeads && !headDimension && !contextWidth;
+    return kvHeads && headDimension && contextWidth &&
            contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0;
   }
   [[nodiscard]] constexpr uint64_t tensorBytes() const noexcept {

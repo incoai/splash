@@ -1,6 +1,7 @@
 #include "model/VisionLoader.hpp"
 #include "metal/abi/Vision.h"
 #include "model/GgufFile.hpp"
+#include "model/Hy4Vision.hpp"
 #include "model/InklingVision.hpp"
 #include "model/MuseGlimmerVision.hpp"
 #include "model/QwenVision.hpp"
@@ -123,7 +124,10 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
   static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
   static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
                                            bindMuseGlimmerMmproj, readMuseGlimmerVision};
+  // Hy4's, read from its GGUF mmproj alone.
+  static constexpr TowerImage kHy4{hy4VisionPlan, nullptr, bindHy4Mmproj, readHy4Vision};
   if (layout.tower == ops::VisionTower::MuseGlimmer) return kMuseGlimmer;
+  if (layout.tower == ops::VisionTower::Hy4) return kHy4;
   return layout.tower == ops::VisionTower::Inkling ? kInkling : kQwen;
 }
 
@@ -149,6 +153,8 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   const TowerImage &tower = towerImage(layout);
   planned->plan = tower.plan(layout);
   if (source == VisionSource::Safetensors) {
+    // Hy4's tower is read from its mmproj alone.
+    if (!tower.bindCheckpoint) throw WeightStoreError("this vision tower is read from its GGUF mmproj only");
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
     tower.bindCheckpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {

@@ -256,7 +256,8 @@ class OutputReader:
         self.reasoning_tags = close + (
             call_open if chat_format.calls_in_reasoning else ()
         )
-        self.answer_tags = close + call_open
+        # The tags of a block of calls (Hy4's) only frame them.
+        self.answer_tags = close + call_open + (syntax.block_tags if offers else ())
         self.message_tags = ()
         if chat_format.text_frames:
             self.message_tags = (
@@ -604,6 +605,10 @@ class OutputReader:
             return self._read_message_tag(tag)
         if tag == self.syntax.call_open:
             self._open_call()
+            return True
+        if tag in self.syntax.block_tags:
+            self.text_visible = False
+            self.pending = rest[len(tag) :]
             return True
         # The reasoning's close, or a stray one, which is dropped.
         if self.reasoning:

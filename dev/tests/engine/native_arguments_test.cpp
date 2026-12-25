@@ -32,18 +32,21 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX Qwen3.8-27B.
+// the assembly's record and configurations of an MLX model, Qwen3.8-27B or
+// another of the fixtures (`family`, `model`, its MLX `config`), or of the
+// GGUF of Hy4-flash, whose fixture has no draft of its own.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(const char *family = "qwen3.8-27b", const char *model = "mlx-community/Qwen3.8-27B-4bit",
+                          const char *config = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
-    test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
-                    R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
-    std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
+    const std::filesystem::path configs = modelConfigs / family;
+    const bool hy4 = family == std::string_view("hy4-flash");
+    test::writeFile(path() / "model.json", std::string(R"({"version":1,"model":")") + model + R"(","target_format":")" +
+                                               (hy4 ? "gguf" : "mlx-affine") + R"(","vision_format":"none"})");
+    std::filesystem::copy_file(configs / config, path() / "config.json");
+    if (!hy4) std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
   [[nodiscard]] const std::filesystem::path &path() const noexcept {
@@ -132,6 +135,9 @@ void testServerCommandLines(const char *path) {
       {"bf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::BFloat16; }},
       {"nvfp4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Nvfp4; }},
       {"q4_gs32_zpf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Q4; }},
+      {"rot8", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Rotated8; }},
+      {"rot_k8v4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::RotatedK8V4; }},
+      {"rot4", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Rotated4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.resources.cacheDisk = {.bytes = 5 * kGiB};
@@ -175,7 +181,7 @@ void testServerCommandLines(const char *path) {
       {"activations_auto", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::On; }},
       {"max_concurrent_requests", [](NativeArguments &read) { read.resources.lanes = 64; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.resources.lanes = 4; }},
-      {"kv_format_default", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Int8; }},
+      {"kv_format_int8", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
        [](NativeArguments &read) { read.resources.stateFormat = ops::GdnStateFormat::Float32; }},
       {"cached_states_exact", [](NativeArguments &read) { read.resources.exactCachedStates = true; }},
@@ -340,13 +346,31 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+          "--kv-format requires int8, bf16, nvfp4, q4_gs32_zpf16, rot8, rot-k8v4 or rot4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, q4_gs32_zpf16, rot8, rot-k8v4 or rot4");
+  require(parse(model, {"auto", "auto", "--kv-format", "rot4"}).resources.kvFormat == kv::Format::Rotated4,
+          "Qwen3.8-27B's attention did not take a rotated KV format");
+  const ModelDirectory selecting("qwen3.8-flash-next", "mlx-community/Qwen3.8-Flash-Next-4bit", "mlx-config.json");
+  require(parse(selecting, {"auto", "auto", "--kv-format", "rot8"}).resources.kvFormat == kv::Format::Rotated8,
+          "Qwen3.8-Flash-Next's attention did not take a rotated KV format");
+  const ModelDirectory relative("inkling-2-mini", "ddalcu/Inkling-2-Mini-MLX-8bit");
+  require(parse(relative, {"auto", "auto", "--kv-format", "rot-k8v4"}).resources.kvFormat == kv::Format::RotatedK8V4,
+          "Inkling-2-Mini's attention did not take a rotated KV format");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--cached-states", "fp32"}, "--cached-states requires int8 or exact");
+  const ModelDirectory muse("muse-glimmer-1.5-30b", "mlx-community/Muse-Glimmer-1.5-30B-4bit");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    for (const ModelDirectory *family : {&model, &selecting, &relative})
+      require(!model::kvFormatRefusal(parse(*family, {"auto", "auto"}).resources.model, facts.format),
+              "a family refused a rotated KV format");
+    const auto refusal = model::kvFormatRefusal(parse(muse, {"auto", "auto"}).resources.model, facts.format);
+    require(refusal && refusal->find("no attention kernels for Muse-Glimmer-1.5-30B") != std::string::npos,
+            "Muse Glimmer's attention took a rotated KV format");
+  }
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
@@ -467,6 +491,24 @@ void testRefusals() {
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
                  "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+  // A Hy4-flash root installed without a drafter holds no draft/; any other
+  // family's root holds its DFlash2 draft's.
+  const ModelDirectory hy4("hy4-flash", "hy4-flash"), qwen;
+  std::filesystem::remove_all(hy4.path() / "draft");
+  std::filesystem::remove_all(qwen.path() / "draft");
+  const model::ModelDescriptor latent = parse(hy4, {"auto", "auto"}).resources.model;
+  require(!latent.draft.present(), "a Hy4-flash root without draft/ drafts");
+  // Hy4-flash's one row a token is both its key and its value, so it takes the formats of one width.
+  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Rotated8, kv::Format::Rotated4})
+    require(!model::kvFormatRefusal(latent, format), "Hy4-flash refused a KV format its latent rows hold");
+  for (const kv::Format format : {kv::Format::RotatedK8V4, kv::Format::Nvfp4, kv::Format::Q4}) {
+    const auto refusal = model::kvFormatRefusal(latent, format);
+    require(refusal && refusal->starts_with("--kv-format " + std::string(kv::formatName(format)) + " ") &&
+                refusal->ends_with("takes int8, bf16, rot8 or rot4"),
+            "Hy4-flash did not refuse a KV format its latent rows cannot hold by name");
+  }
+  commandRefused({"serve-native", qwen.path().string(), "auto", "auto"},
+                 "the model's root holds no draft/ for its DFlash2 draft");
 }
 
 } // namespace

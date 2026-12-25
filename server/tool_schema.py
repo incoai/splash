@@ -1473,6 +1473,17 @@ def tool_grammar(
     if not calls:
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
+    elif syntax.calls_open:
+        # One block holds the calls, after any text, and whitespace alone follows it.
+        held = f"({call})+" if policy.parallel else call
+        block = f"{held} {_tags(syntax, syntax.calls_close)} WS"
+        if policy.required or response_schema is not None:
+            space = "" if thinking else "WS "
+            body = f"{space}{_tags(syntax, syntax.calls_open)} {block}"
+            if not policy.required:
+                body = f"(({body}) | answer)"
+        else:
+            body = f"{text} ({_tags(syntax, syntax.calls_open)} {block})?"
     elif policy.required or response_schema is not None:
         body = f"{call} " + (f"({text} {call})* {text}" if policy.parallel else "WS")
         if not policy.required:
@@ -1491,7 +1502,7 @@ def tool_grammar(
         [
             *calls,
             WHITESPACE_RULE,
-            _text_rule(syntax.call_tag, chat_format.think_close),
+            _text_rule(syntax.call_tag, chat_format.think_close, *syntax.block_tags),
         ]
     )
     side_grammars.insert(

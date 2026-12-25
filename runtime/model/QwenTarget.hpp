@@ -161,6 +161,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   }
   // The mixers of a hyper-connected target write to a branch in its own scratch instead.
   [[nodiscard]] constexpr bool mixersAddToHidden() const noexcept { return !hyperConnections; }
+  // Hy4's latent attention runs on its target's own scratch instead of the arenas' attention tensors.
+  [[nodiscard]] constexpr bool pagedAttention() const noexcept { return !latentFamily(); }
   [[nodiscard]] constexpr ops::GdnShape gdnShape() const noexcept {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension,
             convolutionDimension, packedGdnWidth, gdnSigmoidGate};
@@ -174,12 +176,19 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
-      if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
+      // Hy4's own drafts capture no layers.
+      if (!captureLayerCount) return hy4.present();
+      if (captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
+    if (hy4.present())
+      return captured() && moeBlockShape().valid() && !stateLayout.layers && kvLayout.sharedKeyValue &&
+             kvLayout.attentionLayers == hy4KvLayers() && kvLayout.kvHeads == 1 &&
+             kvLayout.headDimension == attentionHeadDimension && sized(prefillProjections) &&
+             sized(decodeProjections) && dense;
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
            (!stateLayout.layers || gdnShape().valid()) &&
            kvLayout.kvHeads == attentionKvHeads &&
@@ -209,6 +218,14 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  std::optional<uint32_t> pendingToken{};
+  // Whether a position is an image's row, where Hy4's Engram reads no n-gram; null without images.
+  std::function<bool(uint64_t)> embedded{};
+  // Copies the image rows among positions [first, first + rows) into `destination`, position `first` to its row `row`:
+  // Hy4's MTP block reads an image row's embedding where a token's would be. Null without images.
+  std::function<void(metal::CommandGraph &, const metal::MetalBuffer &destination, uint64_t first, uint32_t rows,
+                     uint32_t row)>
+      addEmbeddedRows{};
 };
 
 // Chunk rows whose embeddings an image gives in place of its placeholder tokens.

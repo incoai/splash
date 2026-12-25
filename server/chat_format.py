@@ -2,8 +2,9 @@
 calls. Imports only the standard library, as the installer and the launcher read it."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+from types import MappingProxyType
 
 # The tags of Qwen's and Flint's templates, each one token of their tokenizers.
 THINK_START = "<think>"
@@ -65,6 +66,9 @@ class ToolCallSyntax:
     layout_space_optional: bool = False
     # Whether the template writes a namespace's function as NAMESPACE.NAME.
     namespaces: bool = False
+    # The tags, each a token, around a turn's calls where the template writes them as one block.
+    calls_open: str = ""
+    calls_close: str = ""
 
     @property
     def call_open(self):
@@ -100,6 +104,10 @@ class ToolCallSyntax:
                 text = text.replace(escape, character)
         return text
 
+    def first_call_opening(self, name):
+        """What a turn's first call of tool `name` writes up to its arguments."""
+        return self.calls_open + self.call_tag + self.function_opening(name)
+
     def json_prefix(self, name):
         """A "json" call of tool `name` up to its arguments, as tojson writes it."""
         name_key, name, arguments_key = (
@@ -107,6 +115,11 @@ class ToolCallSyntax:
             for text in (self.json_name_key, name, self.json_arguments_key)
         )
         return "{" + name_key + ":" + name + "," + arguments_key + ":"
+
+    @property
+    def block_tags(self):
+        """The tags around a block of calls, if any."""
+        return (self.calls_open, self.calls_close) if self.calls_open else ()
 
     @cached_property
     def name_end(self):
@@ -264,6 +277,15 @@ class ChatFormat:
     video_separator: str = ""
     video_close: str = ""
     video_timestamp: str = ""
+    # What its template renders for an effort it rejects; None for
+    # chat_templates.REASONING_EFFORT_ALIASES.
+    effort_aliases: MappingProxyType | None = field(default=None, hash=False)
+    # The template's name for a request's template variable, where it reads another.
+    template_variable_aliases: MappingProxyType = field(
+        default=MappingProxyType({}), hash=False
+    )
+    # The same format with its control tokens spelled otherwise (with_tokenizer_chat_format).
+    spellings: tuple["ChatFormat", ...] = ()
 
     @property
     def call_mark(self):
@@ -320,6 +342,7 @@ class ChatFormat:
             self.think_close,
             syntax.call_tag,
             syntax.call_close,
+            *syntax.block_tags,
             *self.visible_tags,
         ]
         if syntax.tags_are_tokens:
@@ -465,3 +488,68 @@ MUSE_GLIMMER = ChatFormat(
     video_close="<|vid_end|>",
     video_timestamp="Time: {timestamp:.1f}s",
 )
+
+
+def _hy4(suffix, effort_aliases, spellings=()):
+    """Hy4-flash's, whose tokenizers end the name of each control token with `suffix`.
+    Its generation prompt opens the think block when the request thinks and closes it when
+    it does not, and a turn's calls are one block of GLM-4.7's argument tags."""
+    stop = f"<｜hy_end:{suffix}｜>"
+    return ChatFormat(
+        stop_tokens=(stop,),
+        think_open=f"<think:{suffix}>",
+        think_close=f"</think:{suffix}>",
+        think_end_id=120030,
+        think_start_ids=(),
+        call_open_id=120033,
+        call_syntax=ToolCallSyntax(
+            name_open="",
+            name_close="",
+            key_open=f"<arg_key:{suffix}>",
+            key_close=f"</arg_key:{suffix}>",
+            value_open=f"<arg_value:{suffix}>",
+            value_close=f"</arg_value:{suffix}>",
+            arguments_close="",
+            tags_are_tokens=True,
+            call_tag=f"<tool_call:{suffix}>",
+            call_close=f"</tool_call:{suffix}>",
+            calls_open=f"<tool_calls:{suffix}>",
+            calls_close=f"</tool_calls:{suffix}>",
+        ),
+        reasoning_switch=True,
+        # Its model closes its reasoning before it calls a tool.
+        calls_in_reasoning=False,
+        message_boundary=stop,
+        turn_openings=tuple(
+            f"<｜hy_start:{suffix}｜>{role}" for role in ("user", "assistant", "tool")
+        ),
+        # Its template writes image start, pad and end tokens for an image.
+        image_pad=f"<｜hy_image▁pad:{suffix}｜>",
+        effort_aliases=MappingProxyType(effort_aliases),
+        template_variable_aliases=MappingProxyType(
+            {"preserve_thinking": "preserved_thinking"}
+        ),
+        spellings=spellings,
+    )
+
+
+# Hy4-flash's template knows low, high (its default), max and no_think, its
+# thinking switched off; the open-source export's high, max and no_think.
+_HY4_EFFORT_ALIASES = {
+    "none": "no_think",
+    "minimal": "low",
+    "medium": "high",
+    "xhigh": "max",
+}
+HY4_OPENSOURCE = _hy4(
+    "opensource", _HY4_EFFORT_ALIASES | {"minimal": "high", "low": "high"}
+)
+HY4 = _hy4("6124c78e", _HY4_EFFORT_ALIASES, spellings=(HY4_OPENSOURCE,))
+
+
+def with_tokenizer_chat_format(chat_format, tokenizer):
+    """chat_format, or the one of its spellings whose think_close `tokenizer` holds."""
+    for spelling in chat_format.spellings:
+        if tokenizer.get_vocab().get(spelling.think_close) == spelling.think_end_id:
+            return spelling
+    return chat_format

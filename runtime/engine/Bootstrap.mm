@@ -120,6 +120,7 @@ protocol::ProtocolLimits protocolLimitsFor(
                         (model::ExecutionLimits::targetVerifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
   limits.videoPool = capabilities.videoPool;
+  limits.imageRowNewlines = capabilities.imageRowNewlines;
   return limits;
 }
 

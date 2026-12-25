@@ -14,7 +14,7 @@ from jinja2 import Environment, TemplateError, TemplateSyntaxError, meta, nodes
 from jinja2.ext import Extension
 from jinja2.lexer import Token
 
-from .chat_format import REASONING_EFFORTS, THINK_END
+from .chat_format import QWEN, REASONING_EFFORTS
 from .lru import LRUCache, memoized
 from .tokenization import load_tokenizer
 
@@ -146,12 +146,18 @@ def _least_effort(tokenizer, source):
     return _LEAST_EFFORTS.get(source)
 
 
-def render_chat_template(tokenizer, messages, options):
+def render_chat_template(tokenizer, messages, options, *, chat_format=QWEN):
     """Render as requests and the startup probe do, returning the prompt and
     the alias rendered in place of the effort, if any."""
+    aliases = chat_format.effort_aliases or REASONING_EFFORT_ALIASES
+    options = {
+        alias: options[name]
+        for name, alias in chat_format.template_variable_aliases.items()
+        if name in options
+    } | options
     effort = options.get("reasoning_effort")
     # chat_template_kwargs may set the effort to any JSON value.
-    aliased = isinstance(effort, str) and effort in REASONING_EFFORT_ALIASES
+    aliased = isinstance(effort, str) and effort in aliases
     off = effort == "none" and options.get("enable_thinking") is False
     if not (aliased or off):
         return tokenizer.apply_chat_template(messages, **options), None
@@ -160,7 +166,7 @@ def render_chat_template(tokenizer, messages, options):
     def instead():
         """The prompt and alias rendered in place of the effort rejected."""
         if aliased:
-            alias = REASONING_EFFORT_ALIASES[effort]
+            alias = aliases[effort]
         else:
             alias = _least_effort(tokenizer, source)
         retry = {**options, "reasoning_effort": alias}
@@ -259,7 +265,9 @@ def tokenizer_reasoning(directory, chat_format):
 class ChatTemplates:
     """The tokenizer's templates, or a custom one in place of them all."""
 
-    def __init__(self, tokenizer, *, override=None, opens_own_message=False):
+    def __init__(
+        self, tokenizer, *, override=None, opens_own_message=False, chat_format=QWEN
+    ):
         """override is a custom template's source; a model that opens_own_message
         has an empty generation prompt."""
         if override is not None:
@@ -273,11 +281,18 @@ class ChatTemplates:
                 )
             if not all(isinstance(source, str) and source for source in named.values()):
                 raise ChatTemplateError("the tokenizer defines no chat template")
-        render, encode = _renderer(tokenizer), _encoder(tokenizer)
+        render, encode = _renderer(tokenizer, chat_format), _encoder(tokenizer)
         prepared = {}
         for source in named.values():
             if source not in prepared:
-                prepared[source] = _prepare(render, encode, source, opens_own_message)
+                prepared[source] = _prepare(
+                    render,
+                    encode,
+                    source,
+                    opens_own_message,
+                    chat_format.think_close,
+                    chat_format.effort_aliases or REASONING_EFFORT_ALIASES,
+                )
         self.templates = {name: prepared[source] for name, source in named.items()}
         if override is not None:
             _require_generation_prompt(render, self.templates[None])
@@ -350,10 +365,13 @@ def _generation_description(prompts):
     return f"generation prompt {counts[0]} {'token' if counts[0] == 1 else 'tokens'}"
 
 
-def _renderer(tokenizer):
+def _renderer(tokenizer, chat_format=QWEN):
     def render(source, messages, options):
         return render_chat_template(
-            tokenizer, messages, {**options, "chat_template": source, "tokenize": False}
+            tokenizer,
+            messages,
+            {**options, "chat_template": source, "tokenize": False},
+            chat_format=chat_format,
         )[0]
 
     return render
@@ -389,7 +407,7 @@ def _require_generation_prompt(render, template):
     raise ChatTemplateError(f"the custom chat template serves no request: {reason}")
 
 
-def _prepare(render, encode, source, opens_own_message):
+def _prepare(render, encode, source, opens_own_message, think_close, effort_aliases):
     original = _original(render, source)
     later_system = UNSUPPORTED
     if original == RENDERS:
@@ -418,8 +436,8 @@ def _prepare(render, encode, source, opens_own_message):
         original,
         _generation_prompts(render, encode, source, opens_own_message),
         probe,
-        *_reasoning(render, source),
-        _thinking_end(render, source),
+        *_reasoning(render, source, effort_aliases),
+        _thinking_end(render, source, think_close),
         _template_reads(source, "reasoning_effort"),
         _declaring(render, source),
         _frames_text_parts(render, source),
@@ -444,9 +462,9 @@ def _template_reads(source, variable):
         return False
 
 
-def _thinking_end(render, source):
+def _thinking_end(render, source, think_close):
     """What the template writes from the end of a reply's reasoning through its
-    </think>, or None."""
+    think_close, or None."""
     rendered = _outcome(
         render,
         source,
@@ -460,10 +478,10 @@ def _thinking_end(render, source):
     )
     reasoning = _CALL["reasoning_content"]
     start = rendered.find(reasoning) if isinstance(rendered, str) else -1
-    end = rendered.find(THINK_END, start) if start >= 0 else -1
+    end = rendered.find(think_close, start) if start >= 0 else -1
     if end < 0:
         return None
-    return rendered[start + len(reasoning) : end + len(THINK_END)]
+    return rendered[start + len(reasoning) : end + len(think_close)]
 
 
 def _needs_tool_call_id(render, source):
@@ -638,7 +656,7 @@ def _effort_options(effort):
     )
 
 
-def _reasoning(render, source):
+def _reasoning(render, source, effort_aliases):
     """Whether a request without an effort thinks, the efforts that render
     differently and the default among them, and the one each effort renders as."""
 
@@ -659,9 +677,7 @@ def _reasoning(render, source):
     names = {}
     if len(groups) > 1:
         for group in groups.values():
-            name = next(
-                e for e in group if REASONING_EFFORT_ALIASES.get(e) not in group
-            )
+            name = next(e for e in group if effort_aliases.get(e) not in group)
             names |= dict.fromkeys(group, name)
     default = rendered(None)
     return {

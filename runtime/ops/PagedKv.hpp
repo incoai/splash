@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/KvExtent.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/Allocation.hpp"
 
@@ -18,7 +19,15 @@
 namespace splash::kv {
 
 // The numeric value is never stored: caches, status and logs use names.
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3, Q4 = 4 };
+enum class Format : uint32_t {
+  Int8 = 1,
+  BFloat16 = 2,
+  Nvfp4 = 3,
+  Q4 = 4,
+  Rotated8 = 5,
+  RotatedK8V4 = 6,
+  Rotated4 = 7,
+};
 
 // Every fact of a format is read from its row, never by comparing formats. An empty storage name rules out that value
 // order. A change to the stored bytes must change persistentCacheNamespace.
@@ -37,6 +46,12 @@ struct FormatFacts final {
   // A format trained on the full layers alone can leave windowed layers unquantized.
   std::optional<Format> windowFormat = std::nullopt;
   bool tokenMajorInBlocks = false;
+  // Heads are stored turned by a fixed rotation, which spreads their outliers (kernels/common/kv_rotation.h).
+  bool rotated = false;
+  // The values' bits where they differ from the keys' dataBits.
+  uint32_t valueBits = 0;
+  // The dimensions that share an int8 factor of the row's scale in a plane of 4-bit codes (kernels/common/kv_packed.h).
+  uint32_t codeGroup = 0;
 };
 inline constexpr std::array kFormatFacts{
     FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, "symmetric_int8", "float32",
@@ -48,6 +63,18 @@ inline constexpr std::array kFormatFacts{
                 "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", "", 1},
     FormatFacts{Format::Q4, "q4_gs32_zpf16", "q4", 4, 0, 32, "affine_int4_group32", "float16", "",
                 "q4_gs32_zpf16_k_token_major_v_dimension_major_window_bf16", 4, Format::BFloat16},
+    FormatFacts{Format::Rotated8, "rot8", "r8", 8, sizeof(float), 0, "rotated_symmetric_int8", "float32",
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, std::nullopt, false, true},
+    FormatFacts{Format::RotatedK8V4, "rot-k8v4", "rk8v4", 8, sizeof(float), 0,
+                "rotated_symmetric_int8_keys_4bit_group32_values", "float32",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 0,
+                std::nullopt, false, true, 4, 32},
+    FormatFacts{Format::Rotated4, "rot4", "r4", 4, sizeof(float), 0, "rotated_symmetric_4bit_group32", "float32",
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 0,
+                std::nullopt, false, true, 0, 32},
 };
 
 [[nodiscard]] constexpr const FormatFacts *formatFacts(Format format) noexcept {
@@ -63,6 +90,11 @@ inline constexpr std::array kFormatFacts{
   return facts ? facts->name : "invalid";
 }
 
+[[nodiscard]] constexpr bool rotated(Format format) noexcept {
+  const FormatFacts *facts = formatFacts(format);
+  return facts && facts->rotated;
+}
+
 [[nodiscard]] constexpr std::optional<Format> parseFormat(std::string_view name) noexcept {
   for (const FormatFacts &facts : kFormatFacts)
     if (facts.name == name) return facts.format;
@@ -75,6 +107,13 @@ using Formats = uint32_t;
 }
 // What every family takes and every attention geometry is compiled for.
 inline constexpr Formats kElementFormats = formatBit(Format::Int8) | formatBit(Format::BFloat16);
+// Every geometry but Muse Glimmer's is compiled for them too.
+inline constexpr Formats kRotatedFormats = [] {
+  Formats rotated = 0;
+  for (const FormatFacts &facts : kFormatFacts)
+    if (facts.rotated) rotated |= formatBit(facts.format);
+  return rotated;
+}();
 inline constexpr Formats kAllFormats = [] {
   Formats all = 0;
   for (const FormatFacts &facts : kFormatFacts) all |= formatBit(facts.format);
@@ -90,6 +129,20 @@ inline constexpr Formats kAllFormats = [] {
   for (size_t i = 0; i < names.size(); ++i)
     choices += std::string(i == 0 ? "" : i + 1 == names.size() ? " or " : ", ") + std::string(names[i]);
   return choices;
+}
+
+// Of a layout whose row is both key and value (Layout::sharedKeyValue).
+[[nodiscard]] constexpr std::string_view sharedStorageFormatName(Format format) noexcept {
+  switch (format) {
+  case Format::Int8: return "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::BFloat16: return "bf16_k_token_major";
+  case Format::Rotated8: return "rotated_q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::Rotated4: return "rotated_q4_i8_factor_per_32_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::Nvfp4:
+  case Format::Q4:
+  case Format::RotatedK8V4: break;
+  }
+  return "invalid";
 }
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
@@ -203,19 +256,31 @@ struct Layout final {
   uint32_t windowTokens = 0;
   uint64_t windowedLayers = 0;
   Reads reads = Reads::EveryPage;
+  // One stored row a token is both its key and its value, as absorbed latent attention's: BF16 keys or latent
+  // rows, no values and no window. Its reader reads every page, but it may hold a block index.
+  bool sharedKeyValue = false;
+
+  [[nodiscard]] constexpr std::string_view storageName() const noexcept {
+    return sharedKeyValue ? sharedStorageFormatName(format) : storageFormatName(format, valuesTokenMajor);
+  }
+  [[nodiscard]] constexpr std::string_view valueLayoutName() const noexcept {
+    return sharedKeyValue ? "key_prefix" : valuesTokenMajor ? "token_major" : "dimension_major";
+  }
 
   // A block index lives in a block's one page, so a windowed layout has none.
   [[nodiscard]] constexpr bool valid() const noexcept {
     const FormatFacts *facts = formatFacts(format);
     return attentionLayers && kvHeads && headDimension && facts &&
+           (!sharedKeyValue || format == Format::BFloat16 || latentRows()) && !windowTokens == !windowedLayers &&
+           (!sharedKeyValue || (reads == Reads::EveryPage && !windowedLayers)) &&
            !(valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor).empty() &&
            (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
-           !windowTokens == !windowedLayers &&
+           (!facts->rotated || sharedKeyValue || SPLASH_KV_ROTATION_FITS(headDimension)) &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || (!indexDimension && windowSlots())) &&
            (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           (!indexDimension || reads == Reads::SelectedBlocks || sharedKeyValue);
   }
   [[nodiscard]] constexpr bool inBlocks() const noexcept {
     const FormatFacts *facts = formatFacts(format);
@@ -281,31 +346,66 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t windowPages() const noexcept {
     return pagesOf(windowTokens);
   }
+  // The bits of a shared key-value latent's codes: a format's whose keys and values take one width, a row being both;
+  // 0 for BF16 and any other format.
+  [[nodiscard]] constexpr uint32_t latentBits() const noexcept {
+    const FormatFacts *facts = formatFacts(format);
+    return sharedKeyValue && facts && facts->tokenScaleBytes && !facts->valueBits ? facts->dataBits : 0;
+  }
+  // Rows of a shared key-value latent (kernels/common/kv_latent.h), which hold their scales and their RoPE part in
+  // BF16.
+  [[nodiscard]] constexpr bool latentRows() const noexcept {
+    const uint32_t latent = headDimension > SPLASH_KV_LATENT_ROPE ? headDimension - SPLASH_KV_LATENT_ROPE : 0;
+    return latentBits() && SPLASH_KV_LATENT_FITS(latent, latentBits());
+  }
   // The values of a (KV head, token) that each scale covers; 0 without scales.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
+    if (sharedKeyValue) return latentBits() ? SPLASH_KV_LATENT_GROUP : 0;
     const FormatFacts *facts = formatFacts(format);
     return !facts ? 0 : facts->tokenScaleBytes ? headDimension : facts->scaleBlock;
   }
   // Bytes of keys or of values, and of their scales.
   [[nodiscard]] constexpr uint32_t dataBytesPerTokenHead() const noexcept {
+    if (latentRows()) return static_cast<uint32_t>(SPLASH_KV_LATENT_ROW_BYTES(uint64_t{headDimension}, latentBits()));
     const FormatFacts *facts = formatFacts(format);
-    return facts ? headDimension * facts->dataBits / 8 : 0;
+    return facts ? planeBytesPerTokenHead(facts->dataBits) : 0;
+  }
+  [[nodiscard]] constexpr uint32_t valueBytesPerTokenHead() const noexcept {
+    if (sharedKeyValue) return 0;
+    const FormatFacts *facts = formatFacts(format);
+    return facts && facts->valueBits ? planeBytesPerTokenHead(facts->valueBits) : dataBytesPerTokenHead();
+  }
+  [[nodiscard]] constexpr uint32_t planeBytesPerTokenHead(uint32_t bits) const noexcept {
+    const FormatFacts *facts = formatFacts(format);
+    return headDimension * bits / 8 + (facts && facts->codeGroup && bits < 8 ? headDimension / facts->codeGroup : 0);
+  }
+  // The bytes a token of each [token][...] part of a KV head's slab: 4-bit codes and their factors, or one row.
+  [[nodiscard]] constexpr std::array<uint64_t, 2> tokenParts(bool values) const noexcept {
+    if (sharedKeyValue) return {values ? 0u : dataBytesPerTokenHead(), 0};
+    const FormatFacts *facts = formatFacts(format);
+    const uint32_t bits = !facts ? 0 : values && facts->valueBits ? facts->valueBits : facts->dataBits;
+    if (facts && facts->codeGroup && bits < 8) return {headDimension / 2u, headDimension / facts->codeGroup};
+    return {values ? valueBytesPerTokenHead() : dataBytesPerTokenHead(), 0};
   }
   [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead() const noexcept {
     const FormatFacts *facts = formatFacts(format);
-    return !facts ? 0 : facts->tokenScaleBytes ? facts->tokenScaleBytes
-                    : facts->scaleBlock        ? headDimension / facts->scaleBlock * facts->blockScaleBytes
-                                               : 0;
+    return !facts || sharedKeyValue ? 0
+           : facts->tokenScaleBytes ? facts->tokenScaleBytes
+           : facts->scaleBlock      ? headDimension / facts->scaleBlock * facts->blockScaleBytes
+                                    : 0;
   }
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * dataBytesPerTokenHead();
   }
+  [[nodiscard]] constexpr uint64_t valueBytesPerLayerPage() const noexcept {
+    return uint64_t{kPageTokens} * kvHeads * valueBytesPerTokenHead();
+  }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * scaleBytesPerTokenHead();
   }
-  // Keys and values with their scales, without the index.
+  // Keys and values with their scales, or the shared rows alone, without the index.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
-    return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
+    return dataBytesPerLayerPage() + valueBytesPerLayerPage() + 2 * scaleBytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
@@ -335,6 +435,8 @@ struct Layout final {
                          ? detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
                                        detail::pagesForAlignedRegion(scaleBytesPerLayerPage()))
                          : detail::pagesForAlignedRegion(dataBytesPerLayerPage());
+    if (valueBytesPerLayerPage() && valueBytesPerLayerPage() != dataBytesPerLayerPage())
+      pages = detail::lcm(pages, detail::pagesForAlignedRegion(valueBytesPerLayerPage()));
     if (indexDimension)
       pages = detail::lcm(pages, detail::pagesForAlignedRegion(indexBytesPerLayerPage()));
     return static_cast<uint32_t>(pages);

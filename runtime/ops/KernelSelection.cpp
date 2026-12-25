@@ -2,6 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/LatentAttention.h"
 #include "metal/abi/QuantFormat.h"
 #include "metal/abi/Trellis.h"
 
@@ -479,6 +480,29 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.trellisWide = config.expertTile == MoeExpertTile::M32 && rows >= calibration.moe.trellisWideRows;
   }
   return config;
+}
+
+PerHeadProjectionTile selectPerHeadProjection(const KernelCalibration &calibration, uint32_t rows) noexcept {
+
+  return rows >= calibration.hy4.perHeadMmaMinimumRows ? PerHeadProjectionTile::Mma : PerHeadProjectionTile::Dot;
+}
+
+LatentAttentionTile selectLatentAttention(const KernelCalibration &calibration, uint32_t rows,
+                                          bool matmulUnits) noexcept {
+  const Hy4KernelCalibration &hy4 = calibration.hy4;
+  const uint32_t matrixRows = matmulUnits ? hy4.latentMppFewRows : hy4.latentMatrixRows;
+  // A decode step's few rows, each walking its keys in turn, leave most of the GPU idle: each row's work splits into a
+  // power of two of parts, rows times parts at most the cores. They run unpaired, as paired rows wait for each other.
+  uint32_t matrixSplits = 1, scoreSplits = 1;
+  if (matmulUnits && rows >= matrixRows && rows <= kLatentUnpairedRows) {
+    const uint32_t parts = std::min(calibration.cores, LATENT_ATTENTION_MAX_PARTS);
+    const uint32_t mostSplits =
+        rows < hy4.latentMppMinimumRows ? LATENT_ATTENTION_MAX_SPLITS : hy4.latentMatrixSplits;
+    while (2 * matrixSplits <= mostSplits && 2 * matrixSplits * rows <= parts) matrixSplits *= 2;
+    while (2 * scoreSplits <= hy4.latentScoreSplits && 2 * scoreSplits * rows <= parts) scoreSplits *= 2;
+  }
+  return {rows >= matrixRows, std::max(LATENT_ATTENTION_MAX_SPLITS / std::max(rows, 1u), 1u),
+          rows > kLatentUnpairedRows, matrixSplits, scoreSplits};
 }
 
 } // namespace splash::ops

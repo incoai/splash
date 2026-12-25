@@ -19,6 +19,7 @@ from dev.tests import fixture_files
 from dev.tests.fixture_files import GGUF_TYPE_ARRAY, GGUF_TYPE_STRING
 from dev.tests.install import (
     test_gguf_flint,
+    test_gguf_hy4,
     test_gguf_inkling2,
     test_gguf_muse_glimmer,
     test_gguf_muse_glimmer_vision,
@@ -583,6 +584,7 @@ class GgufMetadataTests(unittest.TestCase):
             (inkling2.header_values(inkling2.UNSLOTH_METADATA),),
             (muse.header_values(), muse_vision.metadata(), muse_vision.tensors()),
             (muse.changed("tokenizer.ggml.pre", "llama4"),),
+            (test_gguf_hy4.header_values(), *test_gguf_hy4.projector_header()),
         )
         for key, known in (
             ("general.architecture", gguf.ARCHITECTURES),
@@ -601,7 +603,7 @@ class GgufMetadataTests(unittest.TestCase):
             (gguf.ADAPTER[:8], derived.hexdigest()),
             (
                 "5a8c1411",
-                "84c5a6a5b80d01899977760dbd29cddb297651fbaaa470642d472beeca048e45",
+                "6d66c080b85c4e40574f89d21afdc57b9a67cf7075bc2825f05cb4ede68cc4ad",
             ),
         )
 
@@ -809,6 +811,22 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertIs(assembly.verify(chosen.link)["quantizable_weights"], False)
         self.assertEqual(fake.downloads, [])
         self.assertIn("is already installed", self.prepare(chosen))
+
+    def test_a_family_without_a_released_draft_is_refused_before_downloads(self):
+        # Only Hy4-flash starts without a draft (test_gguf_hy4).
+        repo = "someone/Flash-Next-GGUF"
+        fake = self.qwen4exp_repository(repo, FLASH_NEXT)
+        unreleased = dataclasses.replace(FLASH_NEXT, draft_repo=None)
+        chosen = selection(self.root, repo + ":Q2_0")
+        with (
+            mock.patch.object(families, "FAMILIES", (unreleased,)),
+            self.assertRaisesRegex(
+                models.ModelError, "starts only with a DFlash2 draft"
+            ),
+        ):
+            self.prepare(chosen)
+        self.assertNotIn(f"{repo}/model-Q2_0.gguf", fake.downloads)
+        self.assertFalse(chosen.link.exists())
 
     def test_a_gguf_splash_cannot_serve_is_refused_before_its_projector(self):
         # Another architecture, with a projector Splash would not take either.

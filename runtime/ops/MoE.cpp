@@ -32,7 +32,7 @@ void requireShape(const QuantizedSegment &segment, uint64_t output, uint32_t inp
 // were checked when ExpertChunks::of made them.
 void validate(const BlockMoeWeights &weights, MoeShape shape) {
   const uint32_t hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
-  requireShape(weights.router, shape.experts, hidden, Layout::Rows, "MoE router");
+  requireShape(weights.router, shape.experts, shape.routerInputWidth(), Layout::Rows, "MoE router");
   if (shape.sharedGate) {
     requireShape(weights.sharedScalarGate, 1, hidden, Layout::Rows, "MoE shared scalar gate");
     // The select kernel reads the scalar gate's fp32 weights.
@@ -418,7 +418,23 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
-  MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
+  const metal::MetalBuffer &routerInput = buffers.routerInput ? buffers.routerInput : buffers.input;
+  if (shape.routerInputWidth() != shape.hiddenSize && !buffers.routerInput)
+    throw std::invalid_argument("MoE requires its separate router input");
+
+  if (rows == 1 && !lanes && shape.flooredRouting && shape.routerWidth() == SPLASH_MOE_WIDE_EXPERT_SLOTS) {
+    addGgufFloat(graph, routerInput, weights.router, scratch.groupedInput, rows, shape.routerWidth(), 0,
+                 FloatOutput::Float32, plan.configuration().router);
+    const MoeRouteGroupParams both{
+        {{rows, shape.routerInputWidth(), shape.experts, shape.expertsPerToken}, shape.routedScale}, group};
+    graph.add(routingKernel("moe_route_group_f32", shape, &CompiledMoeRouting::selectSuffix),
+              {scratch.groupedInput, weights.selectionBias, scratch.selectedExperts, scratch.routingWeights,
+               scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
+               scratch.expertSlots},
+              both, {1, 1, 1}, {shape.routerWidth(), 1, 1});
+    return;
+  }
+  MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().router);
   // The grouping writes the passes' grids too, of live tiles alone: threadgroups that return at once still cost time.
@@ -497,8 +513,9 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                     const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
+  if (router.inputSize != shape.routerInputWidth()) throw std::invalid_argument("invalid MoE router width");
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
-  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+  const MoeRouteParams route{rows, shape.routerInputWidth(), shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
@@ -652,6 +669,14 @@ MoePlan MoE::plan(MoeShape shape, uint32_t rows, MoeConfig config) {
   if (!rows || rows > SPLASH_PREFILL_EXPERT_ROWS)
     throw std::invalid_argument("invalid MoE rows");
   return MoePlan(shape, rows, config);
+}
+
+MoePlan MoE::plan(const MoePlan &tile, uint32_t rows, const MoeScratch &scratch) {
+  MoeConfig config = tile.configuration();
+  const MoePlan chained = plan(tile.shape(), rows, config);
+  if (scratch.tileCount.sizeBytes() >= chained.workspace().tileCountBytes) return chained;
+  config.chainedPasses = false;
+  return plan(tile.shape(), rows, config);
 }
 
 } // namespace splash::ops

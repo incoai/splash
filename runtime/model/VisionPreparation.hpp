@@ -80,6 +80,8 @@ struct Section {
   uint64_t offset = 0;
   std::vector<Input> inputs{};
   bool stacked = false;
+  // Hy4's merger conv, [output][channel][row][col], whose rows the writer reorders to (row, col, channel).
+  bool merge2x2 = false;
   // A matrix that the tower can also read as quantized planes. planeFormat is GGUF_FMT_COUNT for BF16 values.
   bool projection = false;
   uint32_t planeFormat = GGUF_FMT_COUNT;

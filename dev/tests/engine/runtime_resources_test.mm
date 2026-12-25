@@ -1397,6 +1397,26 @@ void testAReplyCaptureAfterTheWarmupsCreatesNothing(const char *metallibPath) {
           "a cycle that captured a reply's state after the start's warmups created pipelines: " + log);
 }
 
+// Only Hy4-flash starts without a draft (--draft-model none,
+// ModelDescriptor::valid); another family installed without its draft is
+// refused at configuration, as in 1.7.2. Hy4's draftless start, warmups and
+// decode run on the real model (test-http-real on a root prepared with
+// --draft-model none).
+void testOnlyHy4StartsWithoutADraft(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-draftless");
+  RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "draftless-test", {}, test::SyntheticFill::Zeros, false);
+  require(!config.model.draft.present(), "the draftless model has a draft");
+  require(!config.model.valid(), "a draftless model of another family than Hy4 has a valid descriptor");
+  bool refused = false;
+  try {
+    static_cast<void>(RuntimeResources::create(config, 0));
+  } catch (const RuntimeResourcesError &) {
+    refused = true;
+  }
+  require(refused, "a draftless model of another family than Hy4 started");
+}
+
 // The page may lie further ahead than the cycle's rows; a later cycle whose retained rows reach it seals the state.
 void testADecodeCapturePastItsCycleWaits(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-decode-capture");
@@ -2741,6 +2761,7 @@ int main(int argc, char **argv) {
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
       testADecodeCapturePastItsCycleWaits(argv[1]);
       testASuspendedRequestKeepsItsPenalties(argv[1]);
+      testOnlyHy4StartsWithoutADraft(argv[1]);
       testABorrowedReplyRestoresLikeAnOrdinaryCapture(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
       testStaleCachesGoAtEveryStart(argv[1]);

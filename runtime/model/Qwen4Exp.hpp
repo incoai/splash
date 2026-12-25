@@ -176,7 +176,7 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .pleHeadDimension = 128,
                       .pleConvolutionTaps = 4,
                       // Its attention was trained for NVFP4 KV.
-                      .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
+                      .kvFormats = kv::kElementFormats | kv::kRotatedFormats | kv::formatBit(kv::Format::Nvfp4)},
                      "Qwen4-35B-A3B"}};
 
 constexpr bool compiledForQwen4Kernels(const Qwen4ExpLayout &layout) {

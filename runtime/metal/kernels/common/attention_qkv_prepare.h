@@ -47,6 +47,8 @@ inline void full_qkv_storage_phase(
       bfloat(element * inverse * float(weight[thread_index]));
   threadgroup_barrier(mem_flags::mem_threadgroup);
   bfloat result = normalized[thread_index];
+  // A rotated format turns a query before it is rounded.
+  float exact = float(result);
   if constexpr (RotaryPairs != 0) {
     if (thread_index < 2 * RotaryPairs) {
       const uint pair = thread_index % RotaryPairs;
@@ -55,9 +57,13 @@ inline void full_qkv_storage_phase(
       const float sine = rope_sin[packed * RotaryPairs + pair];
       result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
                                           : bfloat(second * cosine + first * sine);
+      if constexpr (SplashKvPlanes<CacheElement>::Rotated)
+        exact = thread_index < RotaryPairs ? first * cosine - second * sine : second * cosine + first * sine;
     }
   }
   if (query) {
+    if constexpr (SplashKvPlanes<CacheElement>::Rotated)
+      result = bfloat(splash_kv_rotate<HeadDim>(exact, splash_store_rotation<HeadDim>(maxima), thread_index));
     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
     queries[((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) *
                  (QHeads / KHeads) +

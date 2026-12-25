@@ -199,6 +199,9 @@ KV_FORMATS = {
     "bf16": ("none", "none"),
     "nvfp4": ("e2m1_block16", "float8_e4m3"),
     "q4_gs32_zpf16": ("affine_int4_group32", "float16"),
+    "rot8": ("rotated_symmetric_int8", "float32"),
+    "rot-k8v4": ("rotated_symmetric_int8_keys_4bit_group32_values", "float32"),
+    "rot4": ("rotated_symmetric_4bit_group32", "float32"),
 }
 
 

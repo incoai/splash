@@ -32,9 +32,11 @@ struct DFlashDraftRingLayer final {
 // One allocation of a lane's or a cached state, which `tracker` counts while it lives.
 class StateAllocation final {
 public:
+  // Of no bytes, no buffer: a model without a DFlash2 draft has no rings and no window.
   StateAllocation(metal::MetalBackend &backend, std::shared_ptr<StateAllocationTracker> tracker, uint64_t bytes,
                   std::string_view label)
-      : tracker_(std::move(tracker)), buffer_(backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)) {
+      : tracker_(std::move(tracker)),
+        buffer_(bytes ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label) : metal::MetalBuffer{}) {
     tracker_->bytes.fetch_add(buffer_.allocatedBytes(), std::memory_order_relaxed);
   }
   ~StateAllocation() { tracker_->bytes.fetch_sub(buffer_.allocatedBytes(), std::memory_order_relaxed); }
@@ -63,8 +65,13 @@ private:
   std::vector<DFlashDraftRingLayer> layers_;
 };
 
-// The dimensions of a DFlash2 draft, from its checkpoint's config.json.
+// Mtp: Hy4's own block, beside which its DFly2 block may draft (model/Hy4.hpp).
+enum class DraftKind : uint8_t { DFlash2, Mtp };
+
+// The dimensions of a DFlash2 draft, from its checkpoint's config.json. An Mtp draft has its layers, block and target
+// sizes alone.
 struct DFlashDraftLayout final {
+  DraftKind kind = DraftKind::DFlash2;
   uint32_t layers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
@@ -86,8 +93,15 @@ struct DFlashDraftLayout final {
   uint32_t targetLayerCount = 0;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
 
+  // An Mtp draft's rows: the anchor's and one a proposal.
+  uint32_t blockSize = 0;
+
+  // A model installed without a draft has no layers and every size zero, and decodes one token a cycle.
+  [[nodiscard]] constexpr bool present() const noexcept { return layers != 0; }
+  [[nodiscard]] constexpr bool dflash() const noexcept { return present() && kind == DraftKind::DFlash2; }
+  [[nodiscard]] constexpr bool mtp() const noexcept { return present() && kind == DraftKind::Mtp; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return mtp() ? DraftStateLayout{} : DraftStateLayout{layers, kvHeads, attentionHeadDimension, hiddenSize};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};

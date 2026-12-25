@@ -170,8 +170,13 @@ class PromptTokenTests(TestCase):
         )
         for family in families():
             # The families whose generation prompt opens the reasoning: to
-            # their format a think block's opening after it is text.
-            if not family.chat_format.prompt_switches_reasoning:
+            # their format a think block's opening after it is text. The
+            # replies are written in Qwen's tags, which Hy4-flash's format
+            # (its own tags) reads as text throughout.
+            if (
+                not family.chat_format.prompt_switches_reasoning
+                or family.chat_format.think_open != "<think>"
+            ):
                 continue
             encode = functools.partial(
                 family.tokenizer.encode, add_special_tokens=False

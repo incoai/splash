@@ -201,10 +201,26 @@ struct ImageSpan final {
   bool operator==(const ImageSpan &) const = default;
 };
 
-// The first rule the spans break, or none. `videoPool` is 0 for a tower that takes no video.
+// An image's rows among a pass's: `count` from its row `source` go to the pass's row `destination`.
+struct ImageRowRun final {
+  uint32_t source = 0, destination = 0, count = 0;
+};
+
+// The rows of `span` among positions [first, first + rows), where row `row` holds position `first`.
+[[nodiscard]] inline std::optional<ImageRowRun> imageRowRun(const ImageSpan &span, uint64_t first, uint32_t rows,
+                                                            uint32_t row) noexcept {
+  const uint64_t begin = std::max<uint64_t>(first, span.offset);
+  const uint64_t end = std::min<uint64_t>(first + rows, span.end());
+  if (begin >= end) return std::nullopt;
+  return ImageRowRun{static_cast<uint32_t>(begin - span.offset), row + static_cast<uint32_t>(begin - first),
+                     static_cast<uint32_t>(end - begin)};
+}
+
+// The first rule the spans break, or none. `videoPool` is 0 for a tower that takes no video; `rowNewlines` as
+// ModelCapabilities::imageRowNewlines.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint32_t patchPixels, uint32_t videoPool) noexcept {
+                          uint32_t patchPixels, uint32_t videoPool, bool rowNewlines = false) noexcept {
   uint64_t previousEnd = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
@@ -214,8 +230,9 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
       return "an image span of one frame is not pooled";
     if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
       return "image grid must span whole merged tokens a side and stay within the patch limit";
-    if (span.tokens != grid.mergedTokens())
-      return "image span tokens must equal the merged grid size";
+    if (span.tokens != grid.tokens(rowNewlines))
+      return rowNewlines ? "image span tokens must equal the merged grid size and its rows"
+                         : "image span tokens must equal the merged grid size";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
       return "image content must lie inside its grid";
@@ -459,6 +476,8 @@ struct ModelCapabilities final {
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
   // The pool of a video's two frames; 0 for a tower that takes no video.
   uint32_t videoPool = 0;
+  // Hy4's tower ends each row of merged tokens with a newline token, which an image span counts.
+  bool imageRowNewlines = false;
 };
 
 // A disk copy of one block's page. Reads may come from any thread.
@@ -639,6 +658,9 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
+  const LayerRange pass = passLayers(plan.layer, plan.passes - plan.pass, limits.layers);
+  if (pass.end - pass.first > limits.layersPerPass(static_cast<uint32_t>(fill.rows)))
+    return "a prefill pass exceeds its operator tile budget";
   if (fill.lanesPastChunk > 1)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)

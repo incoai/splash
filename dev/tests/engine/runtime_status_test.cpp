@@ -428,6 +428,19 @@ void testCleanRuntimeStatus(const char *goldenPath) {
               nvfp4Status.find("\"format\":\"nvfp4\",\"quantization\":\"e2m1_block16\",\"scale_type\":\"float8_e4m3\","
                                "\"key_layout\":\"token_major\",\"value_layout\":\"token_major\"") != std::string::npos,
           "NVFP4 cache identity advertised another storage");
+  for (const auto &[format, quantization] :
+       {std::pair{kv::Format::Rotated8, "rotated_symmetric_int8"}, std::pair{kv::Format::Rotated4, "rotated_symmetric_4bit_group32"},
+        std::pair{kv::Format::RotatedK8V4, "rotated_symmetric_int8_keys_4bit_group32_values"}}) {
+    StatusInputs rotated = status;
+    rotated.identity.kvLayout = kv::Layout{16, 4, 256, format};
+    const std::string rotatedStatus = rotated.json();
+    require(rotatedStatus.find("\"format\":\"" + std::string(kv::formatName(format)) + "\"") != std::string::npos &&
+                rotatedStatus.find("\"quantization\":\"" + std::string(quantization) + "\"") != std::string::npos &&
+                rotatedStatus.find("\"scale_type\":\"float32\"") != std::string::npos &&
+                rotatedStatus.find("\"dtype\":\"" +
+                                   std::string(kv::storageFormatName(format, false)) + "\"") != std::string::npos,
+            "a rotated KV format's cache identity does not name its storage");
+  }
   StatusInputs q4 = status;
   q4.identity.kvLayout = kv::Layout{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777};
   const std::string q4Status = q4.json();

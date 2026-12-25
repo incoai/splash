@@ -43,7 +43,7 @@ __attribute__((always_inline)) inline RelativeAttentionStored relative_attention
     stored.value[i] = bfloat(value[i] * inverse);
     stored.largest = max(stored.largest, abs(float2(float(stored.key[i]), float(stored.value[i]))));
   }
-  if constexpr (SplashKvFormat<CacheElement>::TokenScales)
+  if constexpr (is_same_v<CacheElement, int8_t>)
     stored.largest = float2(simd_max(stored.largest.x), simd_max(stored.largest.y));
   return stored;
 }
@@ -72,6 +72,31 @@ __attribute__((always_inline)) inline void relative_attention_store_row(
       slab.value_scales[token] = stored.largest.y == 0.0f ? 0.0f : stored.largest.y / 127.0f;
     }
 }
+template <typename CacheElement>
+__attribute__((always_inline)) inline void relative_attention_store_rotated(RelativeAttentionStored stored,
+                                                                            SplashKvPageTensors<CacheElement> slab,
+                                                                            uint token, uint lane) {
+  constexpr uint D = RelativeAttentionStored::HeadDim, Blocks = RelativeAttentionStored::Blocks;
+  float key[Blocks], value[Blocks];
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i) {
+    key[i] = float(stored.key[i]);
+    value[i] = float(stored.value[i]);
+  }
+  splash_kv_simd_rotate<D, false>(key, lane);
+  splash_kv_simd_rotate<D, false>(value, lane);
+  float2 maximum = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i)
+    maximum = max(maximum, float2(simd_max(abs(key[i])), simd_max(abs(value[i]))));
+  float4 fits = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i)
+    fits += splash_store_rotated_codes<D, CacheElement, false>(slab, token, 32 * i + lane, key[i], value[i], maximum);
+  fits = float4(simd_sum(fits.x), simd_sum(fits.y), simd_sum(fits.z), simd_sum(fits.w));
+  if (lane == 0)
+    splash_store_rotated_scales<CacheElement>(slab, token, maximum, fits);
+}
 template <uint KvHeads, typename CacheElement>
 __attribute__((always_inline)) inline void relative_attention_store_head(device const bfloat *keys,
                                                                          device const bfloat *values, ulong element,
@@ -79,11 +104,13 @@ __attribute__((always_inline)) inline void relative_attention_store_head(device 
                                                                          uint token, uint lane) {
   constexpr uint D = RelativeAttentionStored::HeadDim;
   const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KvHeads, D, CacheElement>(kv, head).page(page);
-  relative_attention_store_row(
-      relative_attention_stored<CacheElement>(keys, values, element, lane), slab, token, lane,
-      [&](uint dimension) __attribute__((always_inline)) {
-        return slab.values + splash_kv_value_index<D>(token, dimension);
-      });
+  const RelativeAttentionStored stored = relative_attention_stored<CacheElement>(keys, values, element, lane);
+  if constexpr (SplashKvPlanes<CacheElement>::Rotated)
+    relative_attention_store_rotated<CacheElement>(stored, slab, token, lane);
+  else
+    relative_attention_store_row(stored, slab, token, lane, [&](uint dimension) __attribute__((always_inline)) {
+      return slab.values + splash_kv_value_index<D>(token, dimension);
+    });
 }
 
 // A threadgroup stores 32 rows of a KV head, four a simdgroup; if they fill an INT8 page, value

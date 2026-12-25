@@ -360,8 +360,11 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
-    /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
-    /// with; nil for a family not known, whose models take int8 and bf16.
+    /// Its models' default `--kv-format`; nil for a family not known, whose is 8-bit.
+    var kvFormat: String?
+    /// The `--kv-format` values its models take: int8 and bf16, a format the family was trained
+    /// with, and the rotated ones where it takes them; nil for a family not known, whose models take
+    /// int8 and bf16.
     var kvFormats: [String]?
 
     // Offer the Loop download and file caches only after identifying a compatible family.
@@ -370,6 +373,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts", towerSources = "tower_sources"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormat = "kv_format"
         case kvFormats = "kv_formats"
     }
 
@@ -390,6 +394,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     func standard(_ flag: String) -> String? {
         switch flag {
         case "--activations": activations ?? "auto"
+        case "--kv-format": kvFormat ?? "int8"
         case Self.effort: reasoning?.initial
         default: nil
         }
@@ -416,11 +421,16 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
-    /// they serve, or a KV format their family was not trained with; nil for any other.
+    /// they serve, or a KV format their family was not trained with or does not take; nil for any
+    /// other.
     func refusal(_ flag: String, _ value: String) -> String? {
         if flag == "--kv-format" {
             guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
-            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+            let start = standard(flag) == "bf16" ? "16-bit" : "8-bit"
+            if value.hasPrefix("rot") {
+                return "The model picked does not take this KV cache; it starts on \(start)."
+            }
+            return "The model picked was not trained with this KV cache; it starts on \(start)."
         }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
@@ -492,9 +502,12 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. Where available, 4-bit saves memory on long conversations. Muse Glimmer keeps its sliding windows in 16 bits.",
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. Where available, 4-bit saves memory on long conversations. Muse Glimmer keeps its sliding windows in 16 bits. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory and rotated 4-bit about half, at more loss than 8-bit.",
             section: .memory,
-            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit"), ("q4_gs32_zpf16", "4-bit")],
+            kind: .choice(standard: "8-bit",
+                          choices: [("int8", "8-bit"), ("bf16", "16-bit"), ("nvfp4", "4-bit"), ("q4_gs32_zpf16", "4-bit"),
+                                    ("rot8", "Rotated 8-bit"), ("rot-k8v4", "Rotated 8/4-bit"),
+                                    ("rot4", "Rotated 4-bit")],
                           custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Active state precision",

@@ -85,6 +85,123 @@ void requireFloatClose(const float *left, const float *right, uint64_t count,
     }
 }
 
+void dispatchRows(id<MTLCommandQueue> queue, id<MTLComputePipelineState> state,
+                  std::array<id<MTLBuffer>, 3> buffers, uint32_t tokens) {
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:state];
+    for (uint32_t index = 0; index < buffers.size(); ++index)
+        [encoder setBuffer:buffers[index] offset:0 atIndex:index];
+    [encoder dispatchThreadgroups:MTLSizeMake(tokens, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [encoder endEncoding];
+    finish(command);
+}
+
+// A shared key-value latent row (kv_latent.h) per format of one width, a
+// 576-wide key's 512 latent values and 64 RoPE values, a page of tokens
+// whose four scale groups take magnitudes from 0.03 to 17 in a token's own
+// order. INT8 rows are the CPU encoder's bytes (codes, RoPE part, scales); a
+// reader gives back each value as its levels times its scale, exactly the
+// CPU's for INT8 and within the format's rounding of the latent for the
+// rotated ones, rotated back; the RoPE part as stored.
+void testLatentRows(id<MTLDevice> device, id<MTLLibrary> library,
+                    id<MTLCommandQueue> queue) {
+    constexpr uint32_t latentWidth = 512, rope = SPLASH_KV_LATENT_ROPE;
+    constexpr uint32_t group = SPLASH_KV_LATENT_GROUP;
+    constexpr uint32_t tokens = kPageTokens;
+    constexpr std::array<float, 4> magnitudes{0.03f, 0.4f, 2.5f, 17.0f};
+    std::vector<float> latent(uint64_t{tokens} * latentWidth);
+    std::vector<BFloat16Bits> ropeBits(uint64_t{tokens} * rope);
+    for (uint32_t token = 0; token < tokens; ++token) {
+        for (uint32_t d = 0; d < latentWidth; ++d) {
+            const float unit = float(int((token * 131 + d * 37) % 255) - 127) / 127.0f;
+            latent[uint64_t{token} * latentWidth + d] =
+                unit * magnitudes[(d / group + token) % magnitudes.size()];
+        }
+        for (uint32_t i = 0; i < rope; ++i)
+            ropeBits[uint64_t{token} * rope + i] = floatToBFloat16(
+                float(int((token * 7 + i * 13) % 97) - 48) / 16.0f + 0.03125f);
+    }
+    id<MTLBuffer> latentBuffer = buffer(device, latent.size() * sizeof(float));
+    id<MTLBuffer> ropeBuffer = buffer(device, ropeBits.size() * sizeof(BFloat16Bits));
+    std::memcpy(latentBuffer.contents, latent.data(), latentBuffer.length);
+    std::memcpy(ropeBuffer.contents, ropeBits.data(), ropeBuffer.length);
+
+    struct Case {
+        const char *name;
+        Format format;
+        float bound;
+    };
+    for (const Case &c : {Case{"q8", Format::Int8, 0.0f}, Case{"r8", Format::Rotated8, 0.015f},
+                          Case{"r4", Format::Rotated4, 0.15f}}) {
+        const Layout layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = latentWidth + rope,
+                            .format = c.format, .sharedKeyValue = true};
+        if (!layout.valid() || !layout.latentRows() ||
+            layout.dataBytesPerLayerPage() != kPageTokens * SPLASH_KV_LATENT_ROW_BYTES(uint64_t{latentWidth + rope},
+                                                                                      formatFacts(c.format)->dataBits))
+            throw std::runtime_error(std::string(c.name) + " latent rows are not a layout's page");
+        const uint64_t rowBytes = SPLASH_KV_LATENT_ROW_BYTES(uint64_t{latentWidth + rope},
+                                                             formatFacts(c.format)->dataBits);
+        id<MTLBuffer> rows = buffer(device, tokens * rowBytes);
+        dispatchRows(queue, pipeline(device, library, (std::string("test_latent_store_") + c.name).c_str()),
+                     {latentBuffer, ropeBuffer, rows}, tokens);
+        const auto read = [&](id<MTLBuffer> source, std::vector<float> &values,
+                              std::vector<BFloat16Bits> &ropeOut) {
+            id<MTLBuffer> decoded = buffer(device, latent.size() * sizeof(float));
+            id<MTLBuffer> decodedRope = buffer(device, ropeBits.size() * sizeof(BFloat16Bits));
+            dispatchRows(queue, pipeline(device, library, (std::string("test_latent_read_") + c.name).c_str()),
+                         {source, decoded, decodedRope}, tokens);
+            values.assign(static_cast<const float *>(decoded.contents),
+                          static_cast<const float *>(decoded.contents) + latent.size());
+            ropeOut.assign(static_cast<const BFloat16Bits *>(decodedRope.contents),
+                           static_cast<const BFloat16Bits *>(decodedRope.contents) + ropeBits.size());
+        };
+        std::vector<float> values;
+        std::vector<BFloat16Bits> ropeOut;
+        read(rows, values, ropeOut);
+        requireEqual(ropeOut.data(), ropeBits.data(), ropeBits.size() * sizeof(BFloat16Bits),
+                     (std::string(c.name) + " latent rows' RoPE part").c_str());
+        if (c.format == Format::Int8) {
+            std::vector<uint8_t> expected(tokens * rowBytes);
+            std::vector<float> expectedValues(latent.size());
+            for (uint32_t token = 0; token < tokens; ++token) {
+                uint8_t *row = expected.data() + token * rowBytes;
+                for (uint32_t g = 0; g < latentWidth / group; ++g) {
+                    const float *x = latent.data() + uint64_t{token} * latentWidth + g * group;
+                    float maximum = 0.0f;
+                    for (uint32_t i = 0; i < group; ++i) maximum = std::max(maximum, std::abs(x[i]));
+                    const float scale = maximum / 127.0f;
+                    std::memcpy(row + latentWidth + 2 * rope + 4 * g, &scale, sizeof(float));
+                    for (uint32_t i = 0; i < group; ++i) {
+                        const int8_t code = int8_t(std::clamp(int(std::nearbyint(x[i] * 127.0f / maximum)), -127, 127));
+                        row[g * group + i] = uint8_t(code);
+                        expectedValues[uint64_t{token} * latentWidth + g * group + i] = float(code) * scale;
+                    }
+                }
+                std::memcpy(row + latentWidth, ropeBits.data() + uint64_t{token} * rope, 2 * rope);
+            }
+            requireEqual(rows.contents, expected.data(), expected.size(), "INT8 latent rows");
+            requireEqual(values.data(), expectedValues.data(), values.size() * sizeof(float),
+                         "INT8 latent rows' read values");
+        } else {
+            for (uint32_t token = 0; token < tokens; ++token) {
+                double error = 0.0, norm = 0.0;
+                for (uint32_t d = 0; d < latentWidth; ++d) {
+                    const double x = latent[uint64_t{token} * latentWidth + d];
+                    const double y = values[uint64_t{token} * latentWidth + d];
+                    error += (y - x) * (y - x);
+                    norm += x * x;
+                }
+                if (!std::isfinite(error) || std::sqrt(error / norm) > c.bound)
+                    throw std::runtime_error(std::string(c.name) + " latent row " + std::to_string(token) +
+                                             " reads back at relative RMS error " +
+                                             std::to_string(std::sqrt(error / norm)));
+            }
+        }
+    }
+}
+
 void run(const char *libraryPath) {
     constexpr uint32_t validTokens = 17;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -102,6 +219,7 @@ void run(const char *libraryPath) {
         device, library, "splash_q8_dequantize_kv_page");
     auto gather = pipeline(
         device, library, "splash_q8_gather_logical_kv_page");
+    testLatentRows(device, library, [device newCommandQueue]);
 
     std::vector<float> logicalKeys(
         uint64_t{validTokens} * kKvHeads * kHeadDimension);

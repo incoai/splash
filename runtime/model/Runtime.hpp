@@ -107,6 +107,9 @@ private:
   [[nodiscard]] std::unique_ptr<ModelBatchTicket>
   decodeAsync(const BatchPlan &plan, std::span<const ModelBatchItem> items,
               std::function<void()> completion);
+  // The cycle from its step's choice on, once the draft block that ran before the choice, if any, took `block`.
+  struct DecodeCycle;
+  [[nodiscard]] std::unique_ptr<ModelBatchTicket> submitDecode(DecodeCycle cycle, metal::CommandTiming block);
 
   friend class RuntimeInstrumentation;
   struct Impl;

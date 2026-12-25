@@ -168,7 +168,8 @@ def validate_tokenizer(tokenizer, chat_format):
                 f"{list(header[:recipient])} and then another recipient than "
                 f"{chat_format.think_open!r}'s"
             )
-    _require_single_tokens(tokenizer, "tag", chat_format.visible_tags)
+    tags = chat_format.visible_tags + chat_format.call_syntax.block_tags
+    _require_single_tokens(tokenizer, "tag", tags)
     _require_single_tokens(tokenizer, "stop text", chat_format.stop_tokens)
 
 

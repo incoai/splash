@@ -1,4 +1,5 @@
 #include "metal/abi/BlockIndexer.h"
+#include "metal/abi/Hy4Indexer.h"
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/int8_activations.h"
@@ -868,6 +869,101 @@ inline void indexer_select_row(Scores s, uint complete, uint words, device uint 
   }
 }
 
+// Keys in the order of Hy4's scores, which may be negative: -0 as +0.
+inline uint hy4_index_order(float score) {
+  const uint bits = as_type<uint>(score);
+  if ((bits & 0x7fffffffu) == 0) return 0x80000000u;
+  return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+}
+
+// indexer_select_row over all 32 bits of hy4_index_order's keys; takes no infinite or NaN score.
+template <uint Threads>
+inline void hy4_index_select_row(device const float *s, uint complete, uint words, device uint *bits,
+                                 uint top_blocks, threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
+  constexpr uint kBins = 1u << kSelectBits;
+  if (complete <= top_blocks) {
+    // Blocks 0..complete, the tail included; later bits stay clear.
+    for (uint w = tid; w < words; w += Threads) {
+      const uint first = w * 32;
+      const uint end = complete + 1;
+      bits[w] = first >= end ? 0u : (end - first >= 32 ? ~0u : (1u << (end - first)) - 1u);
+    }
+    return;
+  }
+  uint prefix = 0, prefix_mask = 0, wanted = top_blocks;
+  bool gathered = false, all = false;
+  for (int high = 31; high >= 0 && !all; high -= int(kSelectBits)) {
+    const uint width = min(kSelectBits, uint(high) + 1), shift = uint(high) + 1 - width;
+    const uint bins = 1u << width;
+    for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gathered) {
+      const uint count = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
+      for (uint i = tid; i < count; i += Threads) {
+        const uint v = x.candidates[i].x;
+        if ((v & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+      }
+    } else {
+      for (uint b = tid; b < complete; b += Threads) {
+        const uint v = hy4_index_order(s[b]);
+        if ((v & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    indexer_threshold<Threads>(x, bins, wanted, tid, lane, sg);
+    prefix |= x.threshold.bin << shift;
+    prefix_mask |= (bins - 1) << shift;
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0;
+    // The first pass's bin, if it holds at most kCandidates scores, for the
+    // passes after it.
+    if (high == 31 && !all && x.threshold.count <= kCandidates) {
+      if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint b = tid; b < complete; b += Threads) {
+        const uint v = hy4_index_order(s[b]);
+        if ((v & prefix_mask) == prefix)
+          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = uint2(v, b);
+      }
+      gathered = true;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // Each simdgroup writes a run of whole words, a ballot of 32 consecutive
+  // scores each. Unless every score equal to the threshold is taken, a pass
+  // first counts each run's, so that the earliest are.
+  constexpr uint kSimdgroups = Threads / 32;
+  const uint per = (words + kSimdgroups - 1) / kSimdgroups;
+  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+  uint before = 0;
+  if (!all) {
+    uint equal = 0;
+    for (uint w = w0; w < w1; ++w) {
+      const uint b = w * 32 + lane;
+      equal += b < complete && (hy4_index_order(s[b]) & prefix_mask) == prefix ? 1u : 0u;
+    }
+    equal = simd_sum(equal);
+    if (lane == 0) x.simd_counts[sg] = equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0; g < sg; ++g) before += x.simd_counts[g];
+  }
+  for (uint w = w0; w < w1; ++w) {
+    const uint b = w * 32 + lane;
+    const uint v = b < complete ? hy4_index_order(s[b]) & prefix_mask : 0u;
+    const bool equal = b < complete && v == prefix;
+    const uint equals = uint(static_cast<simd_vote::vote_t>(simd_ballot(equal)));
+    const bool take = ((b < complete && v > prefix) ||
+                       (equal && (all || before + popcount(equals & ((1u << lane) - 1u)) < wanted))) &&
+                      (as_type<uint>(s[b]) & 0x7fffffffu) < 0x7f800000u;
+    uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+    if (w == complete / 32) word |= 1u << (complete % 32);
+    if (lane == 0) bits[w] = word;
+    before += popcount(equals);
+  }
+}
+
 kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  device uint *mask [[buffer(1)]],
                                  constant BlockIndexerSequenceParams &p [[buffer(2)]],
@@ -1246,3 +1342,212 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     bits[block / 32] |= 1u << (block % 32);
   }
 }
+
+// Hy4's indexer over QSA's index plane, its keys and pending rows in fp16.
+namespace hy4_index {
+constant constexpr uint kWidth = HY4_INDEX_WIDTH, kHeads = HY4_INDEX_HEADS;
+constant constexpr uint kGroup = HY4_INDEX_GROUP, kPending = HY4_INDEX_PENDING;
+constant constexpr uint kRows = HY4_INDEX_MMA_ROWS, kBlocks = HY4_INDEX_MMA_GROUPS;
+constant constexpr uint kThreads = HY4_INDEX_MMA_THREADS;
+static_assert(kWidth == BLOCK_INDEXER_DIMENSION && kGroup == BLOCK_INDEXER_BLOCK);
+constant constexpr float kWeightScale = 0.02209708691207961f; // 1 / sqrt(16 * 128)
+
+inline device half *key(device const SplashKvPage *table, uint offset, uint block) {
+  return reinterpret_cast<device half *>(indexer_block_key(table, offset, block));
+}
+
+inline float2 rotate(float2 v, uint pair, uint position, float theta) {
+  const float angle = float(position) / pow(theta, float(2 * pair) / float(HY4_ROPE_WIDTH));
+  const float c = precise::cos(angle), s = precise::sin(angle);
+  return float2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+// An fp16 query row of sixteen heads. The first half of each head is unrotated.
+[[host_name("hy4_index_query")]]
+kernel void hy4_index_query(device const float *raw [[buffer(0)]], device const uint *positions [[buffer(1)]],
+                            device half *query [[buffer(2)]], constant Hy4IndexerParams &p [[buffer(3)]],
+                            uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const ulong i = (ulong(g.x) * kHeads + g.y) * kWidth + 2 * tid;
+  const float2 v = *reinterpret_cast<device const float2 *>(raw + i);
+  *reinterpret_cast<device half2 *>(query + i) =
+      half2(tid < (kWidth - HY4_ROPE_WIDTH) / 2 ? v :
+            rotate(v, tid - (kWidth - HY4_ROPE_WIDTH) / 2, positions[g.x], p.theta));
+}
+
+// One threadgroup writes a completed group's APE-softmax pooled key at once.
+// Values before the chunk came from the previous pending state. Both sources
+// carry the cache's fp16 rounding before the softmax.
+[[host_name("hy4_index_pool")]]
+kernel void hy4_index_pool(device const float *value [[buffer(0)]], device const float *gate [[buffer(1)]],
+                           device const float *ape [[buffer(2)]], device const float *norm [[buffer(3)]],
+                           device const SplashLaneRows *lanes [[buffer(4)]],
+                           device const uint *retained [[buffer(5)]],
+                           constant Hy4IndexerParams &p [[buffer(6)]],
+                           constant ulong *tables [[buffer(7)]],
+                           uint2 g [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const auto seq = hy4Sequence(p.sequences[g.y], lanes, g.y, p.use_lane_rows != 0);
+  const uint block = seq.position / kGroup + g.x, start = block * kGroup;
+  const uint rows = p.use_retained ? min(uint(popcount(retained[g.y])), seq.rows) : seq.rows;
+  if (start + kGroup > seq.position + rows) return;
+  device const half *pending = splash_lane_buffer<half>(tables, g.y, 2, 0);
+  float values[kGroup], logits[kGroup];
+  float peak = -INFINITY;
+  for (uint i = 0; i < kGroup; ++i) {
+    const uint pos = start + i;
+    const ulong row = ulong(seq.row_begin + pos - min(pos, seq.position)) * kWidth + d;
+    values[i] = pos < seq.position ? float(pending[(i * 2) * kWidth + d]) : float(half(value[row]));
+    const float logit = pos < seq.position ? float(pending[(i * 2 + 1) * kWidth + d]) : float(half(gate[row]));
+    logits[i] = logit + ape[i * kWidth + d];
+    peak = max(peak, logits[i]);
+  }
+  float sum = 0, weight_sum = 0;
+  for (uint i = 0; i < kGroup; ++i) {
+    const float weight = exp(logits[i] - peak);
+    sum += values[i] * weight;
+    weight_sum += weight;
+  }
+  sum /= weight_sum;
+  threadgroup float squares[kWidth / 32], unrotated[kWidth];
+  const float across = simd_sum(sum * sum);
+  if (lane == 0) squares[sg] = across;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float all = simd_sum(lane < kWidth / 32 ? squares[lane] : 0.f);
+  unrotated[d] = sum * rsqrt(all / float(kWidth) + p.epsilon) * norm[d];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device half *pooled =
+      key(splash_lane_buffer<SplashKvPage>(tables, g.y, 2, 1), p.index_offset, block + p.group_offset);
+  if (d < kWidth - HY4_ROPE_WIDTH) {
+    pooled[d] = half(unrotated[d]);
+  } else if ((d & 1) == 0) {
+    const auto v = rotate(float2(unrotated[d], unrotated[d + 1]), (d - (kWidth - HY4_ROPE_WIDTH)) / 2,
+                          start, p.theta);
+    *reinterpret_cast<device half2 *>(pooled + d) = half2(v);
+  }
+}
+
+// The last (incomplete) group's iv/ig rows go to the next lane state. A
+// capture can ask for a shorter retained prefix of the same input tile.
+[[host_name("hy4_index_pending")]]
+kernel void hy4_index_pending(device const float *value [[buffer(0)]], device const float *gate [[buffer(1)]],
+                              device const uint *retained [[buffer(2)]],
+                              device const SplashLaneRows *lanes [[buffer(3)]],
+                              constant Hy4IndexerParams &p [[buffer(4)]],
+                              constant ulong *tables [[buffer(5)]],
+                              uint batch [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+  const auto seq = hy4Sequence(p.sequences[batch], lanes, batch, p.use_lane_rows != 0);
+  const uint kept = p.use_retained ? min(uint(popcount(retained[batch])), seq.rows) : seq.rows;
+  const uint end = seq.position + kept, start = end / kGroup * kGroup;
+  device const half *in = splash_lane_buffer<half>(tables, batch, 2, 0);
+  device half *out = splash_lane_buffer<half>(tables, batch, 2, 1);
+  for (uint i = 0; i < kPending; ++i) {
+    const uint pos = start + i, offset = i * 2 * kWidth + d;
+    half v = 0, g = 0;
+    if (pos < end) {
+      if (pos < seq.position) {
+        v = in[offset];
+        g = in[offset + kWidth];
+      } else {
+        const ulong row = ulong(seq.row_begin + pos - seq.position) * kWidth + d;
+        v = half(value[row]);
+        g = half(gate[row]);
+      }
+    }
+    out[offset] = v;
+    out[offset + kWidth] = g;
+  }
+}
+
+struct Hy4ScoreTile {
+  alignas(16) half q[kRows * kHeads * kWidth], k[kBlocks * kWidth];
+  float dots[kRows * kHeads * kBlocks];
+};
+
+// Rows of sixteen heads and a tile of completed groups share one matrix
+// product. Rows that see at most 511 complete groups require no scores.
+[[host_name("hy4_index_score_mma")]]
+kernel void hy4_index_score_mma(device const half *query [[buffer(0)]], device const float *weight [[buffer(1)]],
+                                device float *scores [[buffer(2)]], device const SplashLaneRows *lanes [[buffer(3)]],
+                                constant Hy4IndexerParams &p [[buffer(4)]],
+                                constant ulong *tables [[buffer(5)]],
+                                uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const auto seq = hy4Sequence(p.sequences[g.z], lanes, g.z, p.use_lane_rows != 0);
+  const uint row0 = g.y * kRows, block0 = g.x * kBlocks;
+  if (row0 >= seq.rows) return;
+  const uint rows = min(kRows, seq.rows - row0), complete = (seq.position + row0 + rows - 1) / kGroup;
+  if (complete <= HY4_INDEX_TOP || block0 >= complete) return;
+  const uint first = seq.row_begin + row0;
+  device const auto *table = splash_lane_buffer<SplashKvPage>(tables, g.z);
+  threadgroup Hy4ScoreTile tile;
+  constexpr uint kVector = sizeof(uint4) / sizeof(half), vectors = kWidth / kVector;
+  device const auto *q = reinterpret_cast<device const uint4 *>(query + ulong(first) * kHeads * kWidth);
+  for (uint i = tid; i < kRows * kHeads * vectors; i += kThreads)
+    reinterpret_cast<threadgroup uint4 *>(tile.q)[i] = i < rows * kHeads * vectors ? q[i] : uint4(0);
+  for (uint i = tid; i < kBlocks * vectors; i += kThreads) {
+    const uint block = block0 + i / vectors;
+    reinterpret_cast<threadgroup uint4 *>(tile.k)[i] = block < complete ?
+        reinterpret_cast<device const uint4 *>(key(table, p.index_offset, block + p.group_offset))[i % vectors] : uint4(0);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr ushort M = kRows * kHeads, N = kBlocks, D = kWidth;
+  auto qt = tensor(tile.q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+  auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+  auto dt = tensor(tile.dots, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto qv = qt.template slice<D, M>(0, 0);
+  auto kv = kt.template slice<D, N>(0, 0);
+  constexpr auto mode = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<mode, execution_simdgroups<kThreads / 32>> product;
+  auto dots = product.template get_destination_cooperative_tensor<decltype(qv), decltype(kv), float>();
+  product.run(qv, kv, dots);
+  dots.store(dt.template slice<N, M>(0, 0));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid >= rows * kBlocks) return;
+  const uint r = tid / kBlocks, b = tid % kBlocks, row = first + r;
+  const uint live = (seq.position + row0 + r) / kGroup;
+  if (live <= HY4_INDEX_TOP || block0 + b >= live) return;
+  float score = 0;
+  for (uint h = 0; h < kHeads; ++h)
+    score += weight[ulong(row) * kHeads + h] * max(tile.dots[(r * kHeads + h) * kBlocks + b], 0.f);
+  scores[ulong(row) * p.score_stride + block0 + b] = score * kWeightScale;
+}
+
+// A SIMDgroup computes one group's score. A thread evaluates four of a
+// head's dimensions and all sixteen head products reduce independently.
+[[host_name("hy4_index_score_decode")]]
+kernel void hy4_index_score_decode(device const half *query [[buffer(0)]], device const float *weight [[buffer(1)]],
+                                   device float *scores [[buffer(2)]], device const SplashLaneRows *lanes [[buffer(3)]],
+                                   constant Hy4IndexerParams &p [[buffer(4)]],
+                                   constant ulong *tables [[buffer(5)]],
+                                   uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  const auto seq = hy4Sequence(p.sequences[g.z], lanes, g.z, p.use_lane_rows != 0);
+  if (g.y >= seq.rows) return;
+  const uint block = g.x * HY4_INDEX_DECODE_GROUPS + sg, live = (seq.position + g.y) / kGroup;
+  if (live <= HY4_INDEX_TOP || block >= live) return;
+  const uint row = seq.row_begin + g.y;
+  device const auto *table = splash_lane_buffer<SplashKvPage>(tables, g.z);
+  const float4 k = float4(reinterpret_cast<device const half4 *>(key(table, p.index_offset, block + p.group_offset))[lane]);
+  device const auto *q = reinterpret_cast<device const half4 *>(query + ulong(row) * kHeads * kWidth);
+  float score = 0;
+  for (uint h = 0; h < kHeads; ++h) {
+    const float part = simd_sum(dot(float4(q[h * 32 + lane]), k));
+    score += weight[ulong(row) * kHeads + h] * max(part, 0.f);
+  }
+  if (lane == 0) scores[ulong(row) * p.score_stride + block] = score * kWeightScale;
+}
+
+[[host_name("hy4_index_select")]]
+kernel void hy4_index_select(device const float *scores [[buffer(0)]], device uint *mask [[buffer(1)]],
+                             device const SplashLaneRows *lanes [[buffer(2)]],
+                             constant Hy4IndexerParams &p [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+  const auto seq = hy4Sequence(p.sequences[g.y], lanes, g.y, p.use_lane_rows != 0);
+  if (g.x >= seq.rows) return;
+  const uint row = seq.row_begin + g.x, complete = (seq.position + g.x) / kGroup;
+  threadgroup IndexerSelectScratch scratch;
+  hy4_index_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, complete / 32 + 1,
+                                       mask + ulong(row) * p.mask_words, HY4_INDEX_TOP, scratch, tid, lane, sg);
+}
+
+} // namespace hy4_index

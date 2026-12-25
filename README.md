@@ -82,6 +82,9 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
+It also serves [Hy4-flash](docs/models.md#hy4-flash) from its GGUFs, which
+have no DFlash2 draft: one drafts with its MTP block where it holds one.
+
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
@@ -121,7 +124,7 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--max-context 100K` | Set the context limit. |
 | `--max-concurrent-requests 16` | Answer up to 16 requests at once. Default: 4, at most 64. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format` | INT8 (default), BF16, or [4-bit](docs/server.md#kv-cache-precision). |
+| `--kv-format` | INT8 (default), BF16, [4-bit](docs/server.md#kv-cache-precision), or a [rotated format](docs/server.md#kv-cache-precision): `rot8` at INT8's size, `rot-k8v4` and `rot4` in 77% or 54% of INT8's memory, at more loss. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |

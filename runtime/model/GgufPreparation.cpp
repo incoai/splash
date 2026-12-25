@@ -635,6 +635,13 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
       case gguf::Conversion::CenteredNorm: return centeredNorm(staging.data(), values, rows.type, to);
       case gguf::Conversion::ScaledNorm: return scaledNorm(staging.data(), values, rows.type, copy.factor, to);
       case gguf::Conversion::Decay: return gdnDecay(staging.data(), values, rows.type, to);
+      case gguf::Conversion::RoundToBfloat16:
+        for (uint64_t i = 0; i < values; ++i) {
+          const uint16_t bits = roundBfloat16(floatValue(staging.data(), i, rows.type));
+          std::memcpy(to + 2 * i, &bits, 2);
+        }
+        return;
+      case gguf::Conversion::DequantizeToBfloat16:
       case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
       case gguf::Conversion::TransposeToFloat32:  // one task of its own (above)
       case gguf::Conversion::None: return;
@@ -785,12 +792,14 @@ void addDecodedChunks(metal::MetalBackend &backend, const metal::MetalBuffer &im
   const gguf::TensorRows &rows = copy.source;
   const uint64_t columns = gguf::decodedColumns(rows), run = decodedRun(copy);
   const QuantFormat &format = kQuantFormats[gguf_format_of(rows.type)];
+  const bool bf16 = copy.conversion == gguf::Conversion::DequantizeToBfloat16;
+  const uint64_t outputRowBytes = columns * (bf16 ? sizeof(uint16_t) : sizeof(float));
   for (uint64_t first = 0; first < rows.rows; first += run) {
     const uint64_t count = std::min(run, rows.rows - first);
     const GgufEmbedParams params{static_cast<uint32_t>(count), static_cast<uint32_t>(count),
                                  static_cast<uint32_t>(columns)};
-    const metal::MetalBuffer output = backend.view(image, copy.destination + first * columns * sizeof(float),
-                                                   count * columns * sizeof(float));
+    const metal::MetalBuffer output =
+        backend.view(image, copy.destination + first * outputRowBytes, count * outputRowBytes);
     const auto stage = [&rows, first, count](uint8_t *host) {
       const uint64_t batch = std::max<uint64_t>(1, kChunkReadBytes / rows.rowBytes);
       parallelFor((count + batch - 1) / batch, [&](size_t index, unsigned) {
@@ -798,7 +807,8 @@ void addDecodedChunks(metal::MetalBackend &backend, const metal::MetalBuffer &im
         readRows(rows, first + row, std::min(batch, count - row), host + row * rows.rowBytes);
       });
     };
-    chunks.push_back({stage, std::string("gguf_embed_f32_") + format.name, 1, 0, {{0, ids}, {2, output}}, 3,
+    chunks.push_back({stage, std::string(bf16 ? "gguf_embed_" : "gguf_embed_f32_") + format.name, 1, 0,
+                      {{0, ids}, {2, output}}, 3,
                       paramBytes(params), count * columns});
   }
 }
@@ -945,7 +955,8 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
-    const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32;
+    const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32 ||
+                         copy.conversion == gguf::Conversion::DequantizeToBfloat16;
     if (!copy.source.rows || !copy.source.rowBytes || !validWindow(copy.source) ||
         (copy.source.windows != 1 && copy.conversion != gguf::Conversion::TransposeToFloat32) ||
         (copy.conversion != gguf::Conversion::None && !decodes &&
@@ -976,7 +987,9 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     std::memcpy(destination.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
   std::vector<std::function<void()>> tasks;
   for (const gguf::Copy &copy : plan.copies)
-    if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
+    if (copy.conversion != gguf::Conversion::DequantizeToFloat32 &&
+        copy.conversion != gguf::Conversion::DequantizeToBfloat16)
+      addCopyTasks(destination.data(), copy, tasks);
   for (const OqhSection &part : plan.trellis) addOqhTasks(destination.data(), part, tasks);
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
   if (plan.repacks.empty() && decoded.empty()) return;

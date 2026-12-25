@@ -125,7 +125,9 @@ enum class Conversion : uint8_t {
   DequantizeToFloat32,
   CenteredNorm,
   ScaledNorm,
-  TransposeToFloat32
+  TransposeToFloat32,
+  DequantizeToBfloat16,
+  RoundToBfloat16
 };
 struct Copy {
   uint64_t destination = 0;
@@ -320,10 +322,25 @@ private:
   std::string mismatched_;
 };
 
-// One tensor of an image: FloatTensor and SmallProjection run unquantized, the latter padded to a whole tile; Ones are
+// One tensor of an image: FloatTensor and SmallProjection run unquantized, the latter padded to a whole tile; FloatRows
+// and Bfloat16Rows hold any type's rows as F32 or BF16; DraftExperts are RoutedExperts whose 16-bit rows load as Q8_0,
+// over `inputs` inputs as RoutedExperts where not the hidden size; Ones are
 // the weights of a norm without weights; `gathered` takes rows of other tensors instead.
 struct Section final {
-  enum class Kind : uint8_t { Norm, Values, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts, Ones };
+  enum class Kind : uint8_t {
+    Norm,
+    Values,
+    Quantized,
+    FloatTensor,
+    SmallProjection,
+    Router,
+    RoutedExperts,
+    Ones,
+    DraftExperts,
+    FloatRows,
+    Bfloat16Rows,
+    Embedding
+  };
   struct Rows final {
     std::string tensor;
     uint64_t first = 0;
@@ -339,13 +356,29 @@ struct Section final {
   bool widened = false;
   RowOrder order{};
   double factor = 1.0;
+  uint64_t inputs = 0;
 };
 
-// For a family that lists its images' tensors and checks the metadata itself.
+// For a family that lists its images' tensors and checks the metadata itself. `readApart` are tensors that it reads
+// without an image.
 [[nodiscard]] std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry,
                                                   uint32_t layerImages, PlanOptions options,
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
-                                                  const std::vector<Section> &head);
+                                                  const std::vector<Section> &head,
+                                                  const std::vector<std::string> &readApart = {});
+
+// An image apart from the target's, such as a draft's, with the layer and type of its record.
+struct SectionImage final {
+  std::string name;
+  uint32_t layer = 0;
+  uint32_t type = 0;
+  std::vector<Section> sections;
+};
+
+// The GGUF may hold tensors that `images` do not read. `what` names the images in a refusal.
+[[nodiscard]] std::vector<Image> planSectionImages(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                                   PlanOptions options, std::string_view what,
+                                                   const std::vector<SectionImage> &images);
 
 // Where the GGUF holds the rows of table `name`; throws GgufError for a tensor its image would not copy as stored.
 [[nodiscard]] StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns);
