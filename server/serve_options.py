@@ -1187,9 +1187,7 @@ def check_serve_arguments(parser, args):
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
         )
     if args.api_key is not None and args.api_key_file is not None:
-        parser.error(
-            "--api-key (SPLASH_API_KEY) and --api-key-file cannot both be set"
-        )
+        parser.error("--api-key (SPLASH_API_KEY) and --api-key-file cannot both be set")
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "

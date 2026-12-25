@@ -3,6 +3,7 @@ import http.client
 import io
 import json
 import os
+import shlex
 import tempfile
 import time
 import unittest
@@ -485,6 +486,8 @@ class ServerAccessTests(unittest.TestCase):
             ):
                 p = root / name
                 p.write_bytes(content)
+                if os.name == "posix":
+                    os.chmod(p, 0o600)
                 with self.subTest(name=name):
                     self.assertEqual(read_api_key_file(p), secret)
 
@@ -522,21 +525,107 @@ class ServerAccessTests(unittest.TestCase):
                 resolve_api_key("inline-key", key_path)
 
             for parse, arguments in PARSERS:
-                clean_env = {k: v for k, v in os.environ.items() if k != "SPLASH_API_KEY"}
+                clean_env = {
+                    k: v for k, v in os.environ.items() if k != "SPLASH_API_KEY"
+                }
                 with mock.patch.dict(os.environ, clean_env, clear=True):
                     parsed = parse([*arguments, "--api-key-file", str(key_path)])
                     self.assertIsNone(parsed.api_key)
-                    self.assertEqual(parsed.api_key_file, key_path.expanduser().absolute())
+                    self.assertEqual(
+                        parsed.api_key_file, key_path.expanduser().absolute()
+                    )
                     argv = serve_argv(parsed)
                     env = serve_environment(parsed)
-                    self.assertIn(f"--api-key-file={key_path.expanduser().absolute()}", argv)
+                    self.assertIn(
+                        f"--api-key-file={key_path.expanduser().absolute()}", argv
+                    )
                     self.assertNotIn(secret, " ".join(argv))
                     self.assertNotIn("SPLASH_API_KEY", env)
                 with mock.patch.dict(os.environ, {"SPLASH_API_KEY": "env-key"}):
-                    with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                    with (
+                        mock.patch("sys.stderr", io.StringIO()),
+                        self.assertRaises(SystemExit),
+                    ):
                         parse([*arguments, "--api-key-file", str(key_path)])
-                with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
-                    parse([*arguments, "--api-key", "arg-key", "--api-key-file", str(key_path)])
+                with (
+                    mock.patch("sys.stderr", io.StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    parse(
+                        [
+                            *arguments,
+                            "--api-key",
+                            "arg-key",
+                            "--api-key-file",
+                            str(key_path),
+                        ]
+                    )
+
+    def test_api_key_file_warns_on_open_permissions(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions only")
+        secret = "file-secret-key-perm"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode in (0o600, 0o400):
+                p = root / f"tight_{mode:04o}"
+                p.write_text(secret + "\n", encoding="utf-8")
+                os.chmod(p, mode)
+                with (
+                    self.subTest(tight_mode=f"{mode:04o}"),
+                    mock.patch.object(http_security, "print_status") as printed,
+                ):
+                    self.assertEqual(http_security.read_api_key_file(p), secret)
+                    printed.assert_not_called()
+
+            for mode in (0o644, 0o640, 0o604, 0o660):
+                p = root / f"open_{mode:04o}"
+                p.write_text(secret + "\n", encoding="utf-8")
+                os.chmod(p, mode)
+                with (
+                    self.subTest(open_mode=f"{mode:04o}"),
+                    mock.patch.object(http_security, "print_status") as printed,
+                ):
+                    self.assertEqual(http_security.read_api_key_file(p), secret)
+                    printed.assert_called_once_with(
+                        f"Warning · API key file {p} has permissions {mode:04o} "
+                        f"(too open); run chmod 600 {shlex.quote(str(p))}",
+                        error=True,
+                    )
+                    self.assertNotIn(secret, printed.call_args.args[0])
+
+            tight_target = root / "tight_0600"
+            open_target = root / "open_0644"
+            tight_link = root / "tight_link"
+            open_link = root / "open_link"
+            tight_link.symlink_to(tight_target)
+            open_link.symlink_to(open_target)
+            with mock.patch.object(http_security, "print_status") as printed:
+                self.assertEqual(http_security.read_api_key_file(tight_link), secret)
+                printed.assert_not_called()
+            with mock.patch.object(http_security, "print_status") as printed:
+                self.assertEqual(http_security.read_api_key_file(open_link), secret)
+                printed.assert_called_once()
+                self.assertIn("0644", printed.call_args.args[0])
+
+            spaced = root / "my api key.txt"
+            spaced.write_text(secret, encoding="utf-8")
+            os.chmod(spaced, 0o644)
+            with mock.patch.object(http_security, "print_status") as printed:
+                self.assertEqual(http_security.read_api_key_file(spaced), secret)
+                printed.assert_called_once()
+                self.assertIn(
+                    f"chmod 600 {shlex.quote(str(spaced))}",
+                    printed.call_args.args[0],
+                )
+
+            invalid = root / "empty_open"
+            invalid.write_bytes(b"")
+            os.chmod(invalid, 0o644)
+            with mock.patch.object(http_security, "print_status") as printed:
+                with self.assertRaises(ValueError):
+                    http_security.read_api_key_file(invalid)
+                printed.assert_not_called()
 
     def test_launcher_uses_key_and_reports_auth_failure(self):
         harness = self.harness(api_key="test-server-key")

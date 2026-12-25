@@ -25,7 +25,9 @@ def read_api_key_file(path):
     try:
         fd = os.open(path, flags)
     except OSError as error:
-        raise ValueError(f"cannot read API key file {path}: {error.strerror or error}") from None
+        raise ValueError(
+            f"cannot read API key file {path}: {error.strerror or error}"
+        ) from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -33,7 +35,9 @@ def read_api_key_file(path):
         with os.fdopen(fd, "rb", closefd=False) as handle:
             raw = handle.read(MAX_API_KEY_FILE_BYTES + 1)
     except OSError as error:
-        raise ValueError(f"cannot read API key file {path}: {error.strerror or error}") from None
+        raise ValueError(
+            f"cannot read API key file {path}: {error.strerror or error}"
+        ) from None
     finally:
         os.close(fd)
     if len(raw) > MAX_API_KEY_FILE_BYTES:
@@ -46,13 +50,24 @@ def read_api_key_file(path):
         text = text[:-2]
     elif text.endswith("\n"):
         text = text[:-1]
-    return validate_api_key(text)
+    key = validate_api_key(text)
+    if os.name == "posix":
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            print_status(
+                f"Warning · API key file {path} has permissions {mode:04o} "
+                f"(too open); run chmod 600 {shlex.quote(os.fspath(path))}",
+                error=True,
+            )
+    return key
 
 
 def resolve_api_key(api_key, api_key_file):
     """Return the configured API key from either value or file, refusing both."""
     if api_key is not None and api_key_file is not None:
-        raise ValueError("--api-key (SPLASH_API_KEY) and --api-key-file cannot both be set")
+        raise ValueError(
+            "--api-key (SPLASH_API_KEY) and --api-key-file cannot both be set"
+        )
     if api_key_file is not None:
         return read_api_key_file(api_key_file)
     return api_key

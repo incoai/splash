@@ -428,7 +428,8 @@ Set `SPLASH_API_KEY` in the server and agent shells to require authentication;
 `serve --api-key KEY` overrides the server's environment value, and
 `serve --api-key-file PATH` reads the key from a regular file on startup without
 placing it in the server's arguments or environment (cannot be combined with
-`--api-key` or `SPLASH_API_KEY`). Every request
+`--api-key` or `SPLASH_API_KEY`); Splash prints a warning to stderr if the file
+is accessible by group or others (permissions wider than `0600`/`0400`). Every request
 then needs `Authorization: Bearer KEY` or `x-api-key: KEY` (one that sends both
 needs the key in both), `/status` and `/metrics` included; only the chat page,
 `/health`, `/ready` and browsers' `OPTIONS` preflights stay public. The chat
