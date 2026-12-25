@@ -16,6 +16,8 @@ The paths an assembly links, and what reads each:
                          the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs)
+  target/<name>.weights  the FV51MAC1 quantized target (Fv51File.mm
+                         findTargetFv51)
   tokenizer/config.json  the same configuration again, from which the
                          server's AutoTokenizer.from_pretrained chooses the
                          tokenizer class
@@ -55,7 +57,7 @@ from . import families, gguf, hub, models
 COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
-TARGET_FORMATS = ("mlx-affine", "gguf")
+TARGET_FORMATS = ("mlx-affine", "gguf", "fv51")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
     "version",

@@ -3,6 +3,7 @@
 #include "model/Inkling2Loop.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockResidualMix.hpp"
+#include "ops/LogitFinish.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/RowCopy.hpp"
@@ -63,12 +64,24 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
     }
   }
   for (const Inkling2LoopLayerWeights &layer : weights_.layers) keyValues_.push_back(keyValueProjection(layer));
+  if (weights_.fv51) {
+    const uint32_t maxRows = std::max(geometry_.stepStorageRows(), ExecutionLimits::prefillTokenBudget);
+    fv51Scratch_ = ops::Fv51Scratch::allocate(backend, maxRows);
+  }
   steps_.writeConstants(weights_);
 }
 
-QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
+QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcept {
+  QwenTargetScratchBytes bytes = steps_.allocatedBytes();
+  bytes.prefill += fv51Scratch_.allocatedBytes();
+  return bytes;
+}
 
-std::vector<metal::MetalBuffer> Inkling2LoopTarget::scratchBuffers() const { return steps_.buffers(); }
+std::vector<metal::MetalBuffer> Inkling2LoopTarget::scratchBuffers() const {
+  std::vector<metal::MetalBuffer> out = steps_.buffers();
+  for (metal::MetalBuffer &buf : fv51Scratch_.buffers()) out.push_back(std::move(buf));
+  return out;
+}
 
 void Inkling2LoopTarget::writeScratchConstants() { steps_.writeConstants(weights_); }
 
@@ -247,6 +260,13 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                                         .squares = s.gateSquares,
                                         .counters = s.gateCounters};
   const auto count = static_cast<uint32_t>(gates.size());
+  // At one row, fv51_msg_gate_{down,apply} runs vectorized bfloat4 matvecs
+  // instead of 8x8 MMA tiles, saving ~0.5 ms per 48-application decode step on
+  // M5 Max; multi-row steps keep Splash's hardware 8x8 MMA path.
+  if (weights_.fv51 && step.rows == 1) {
+    ops::Fv51::addMessageGates(step.graph, buffers, std::span(inputs).first(count), geometry_.hiddenSize);
+    return;
+  }
   ops::MessageGate::add(step.graph, buffers, std::span(inputs).first(count), geometry_.hiddenSize, step.rows,
                         operators_.messageGate(inputs[0].weights.down.formatId, count, step.rows));
 }
@@ -261,19 +281,27 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const ops::Linear &linear = this->linear(step);
   const bool full = schedule_.full(application);
   const uint32_t rows = step.rows, kvLayer = step.attentionLayer++, kvWidth = schedule_.kvWidth;
-  linear.addProjection(step.graph, inputs[0], mixer.inputProjection, b.fullPacked, rows, b.linearScratch);
+  if (weights_.fv51) {
+    const ops::Fv51LayerWeights &fl = weights_.fv51->layers[weightLayer];
+    ops::Fv51::addAttentionQkv(step.graph, fl, inputs, b.fullPacked, mixer.inputProjection.outputSize, s.keys, s.values,
+                               fl.sinkSegment, rows, fv51Scratch_);
+  } else {
+    linear.addProjection(step.graph, inputs[0], mixer.inputProjection, b.fullPacked, rows, b.linearScratch);
+  }
   ops::ShortConvBuffers keys{.input = s.keys, .taps = mixer.keyConvolution, .output = s.convolvedKeys};
   ops::ShortConvBuffers values{.input = s.values, .taps = mixer.valueConvolution, .output = s.convolvedValues};
   const std::optional<ops::Projection> &keyValues = keyValues_[weightLayer];
   // A prompt chunk's scratch holds no rows of the pair.
-  if (step.decode && keyValues && inputs[1].sameView(inputs[2])) {
-    linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
-    keys.input = values.input = s.keyValues;
-    keys.inputStride = values.inputStride = 2 * kvWidth;
-    values.inputColumn = kvWidth;
-  } else {
-    linear.addProjection(step.graph, inputs[1], mixer.key, s.keys, rows, b.linearScratch);
-    linear.addProjection(step.graph, inputs[2], mixer.value, s.values, rows, b.linearScratch);
+  if (!weights_.fv51) {
+    if (step.decode && keyValues && inputs[1].sameView(inputs[2])) {
+      linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
+      keys.input = values.input = s.keyValues;
+      keys.inputStride = values.inputStride = 2 * kvWidth;
+      values.inputColumn = kvWidth;
+    } else {
+      linear.addProjection(step.graph, inputs[1], mixer.key, s.keys, rows, b.linearScratch);
+      linear.addProjection(step.graph, inputs[2], mixer.value, s.values, rows, b.linearScratch);
+    }
   }
   const ops::ShortConvShape kv{.channels = kvWidth, .dynamicHeads = full ? geometry_.attentionKvHeads : 0};
   if (full) {
@@ -297,9 +325,9 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const ops::AttentionRows attentionRows{b.laneRows, rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const ops::RelativeAttentionRows layerRows{b.fullPacked, s.convolvedKeys, s.convolvedValues};
   const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, steps_.bias(weightLayer)};
-  const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, rows);
-  const ops::AttentionOutputRows output{b.fullPacked, b.attentionHidden, ops::AttentionOutput::Every,
-                                        b.linearScratch, outputPlan.input()};
+  const ops::AttentionOutputRows output{
+      b.fullPacked, b.attentionHidden, ops::AttentionOutput::Every, b.linearScratch,
+      weights_.fv51 ? ops::LinearInput::Plain : linear.plan(mixer.outputProjection, rows).input()};
   const ops::RelativeAttentionPlan &attention = full ? *step.fullAttention : *step.slidingAttention;
   const std::vector<ops::AttentionHistory> histories(sequences.size(), {step.kvLayers[kvLayer]});
   if (attention.storesApart())
@@ -309,9 +337,15 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
       step.graph, attention, layerRows, weights,
       {b.attentionPartials, b.attentionStatistics, s.attentionCounters}, sequences, pageTables, histories,
       attentionRows, output);
-  linear.add(step.graph,
-             {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
-             mixer.outputProjection, outputPlan);
+  if (weights_.fv51) {
+    ops::Fv51::addAttentionOutput(step.graph, weights_.fv51->layers[weightLayer], b.attentionHidden, b.attentionOutput,
+                                  rows, fv51Scratch_);
+  } else {
+    const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, rows);
+    linear.add(step.graph,
+               {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
+               mixer.outputProjection, outputPlan);
+  }
 }
 
 std::vector<ops::ShortConvCapture> Inkling2LoopTarget::convolutionCaptures(const PrefillStep &step) {
@@ -362,6 +396,13 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
   std::optional<ops::ShortConvVerify> combined;
   if (step.decode)
     combined = stepConvolution(step, application, Inkling2LoopConvolution::Ffn, ffnConvolution(step, application));
+  if (weights_.fv51) {
+    const ops::Fv51LayerWeights &fl = weights_.fv51->layers[schedule_.weightLayer(application)];
+    ops::Fv51::addMoeRouting(step.graph, fl, step.ffn, *moe(application), step.rows, fv51Scratch_);
+    ops::Fv51::addMoeExperts(step.graph, *weights_.fv51, fl, step.ffn, step.rows, fv51Scratch_);
+    ops::MoE::addCombine(step.graph, step.ffn, *moe(application), *step.moe, combined ? &*combined : nullptr);
+    return;
+  }
   ops::MoE::addRouted(step.graph, step.ffn, *moe(application), *step.moe, combined ? &*combined : nullptr);
 }
 
@@ -391,10 +432,33 @@ void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBu
   addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
 }
 
+void Inkling2LoopTarget::addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
+                                      metal::MetalBuffer hidden, uint32_t rows) const {
+  if (weights_.fv51) {
+    ops::Fv51::addEmbedding(graph, *weights_.fv51, std::move(tokens), std::move(hidden), rows);
+    return;
+  }
+  QwenTarget::addEmbedding(graph, std::move(tokens), std::move(hidden), rows);
+}
+
 void Inkling2LoopTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                                            metal::MetalBuffer hidden, uint32_t rows) const {
   addEmbedding(graph, std::move(tokens), hidden, rows);
   ops::Normalization::addRms(graph, hidden, weights_.embeddingNorm, hidden, geometry_.hiddenSize, rows);
+}
+
+void Inkling2LoopTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
+                                 metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                 ops::PreparedInput prepared, const ops::HeadRanks &ranks) const {
+  if (weights_.fv51) {
+    ops::Fv51::addHead(graph, *weights_.fv51, std::move(input), logits, geometry_.vocabularySize, rows, fv51Scratch_);
+    if (geometry_.finishesLogits()) {
+      ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, geometry_.logitFinish(),
+                            ranks.rows);
+    }
+    return;
+  }
+  QwenTarget::addHead(graph, linear, std::move(input), std::move(logits), rows, scratch, prepared, ranks);
 }
 
 void Inkling2LoopTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,

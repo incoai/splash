@@ -2,6 +2,7 @@
 
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Fv51File.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
@@ -79,6 +80,14 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
   StreamableWeights result = std::visit(
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
+        if (descriptor.targetSource == TargetSource::Fv51) {
+          const std::filesystem::path fv51Path = findTargetFv51(directory);
+          StreamableWeights fv51;
+          // The FV51 file holds quantized weights plus small BF16/FP32 norms,
+          // gates, and taps unpacked on load (~71 MiB measured; 80 MiB budget).
+          fv51.loadedBytes = std::filesystem::file_size(fv51Path) + (80ULL << 20);
+          return fv51;
+        }
         if (descriptor.targetSource == TargetSource::Gguf) {
           const OpenGguf target(findTargetGgufs(directory));
           const GgufTargetPlan plan = ggufTargetPlan(layout);

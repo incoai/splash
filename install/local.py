@@ -287,6 +287,13 @@ def _inspect(target, mmproj, language_only, scratch):
                     f"{target} serves text only: {inspected.vision_note}.", flush=True
                 )
             return repo, inspected
+        if any("/" not in n and n.endswith(".weights") for n in repo.files):
+            if mmproj:
+                raise ModelError(
+                    f"{mmproj} is a GGUF target's vision projector; an FV51 "
+                    "target does not load a vision projector"
+                )
+            return repo, upstream.fv51_target(repo, scratch)
         directory, names = target, _gguf_in(repo.files)
     elif target.is_file():
         if not target.name.endswith(".gguf"):

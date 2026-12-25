@@ -78,6 +78,31 @@ class TokenizerLoadingTests(unittest.TestCase):
             report = chat_templates.tokenizer_reasoning(self.folder, QWEN)
         self.assertEqual(set(report), {"thinks", "efforts", "default"})
 
+    def test_a_folder_without_tokenizer_config_loads_from_tokenizer_json(self):
+        with tempfile.TemporaryDirectory(prefix="splash-test-no-tokcfg-") as tmp:
+            folder = Path(tmp)
+            tok_data = json.loads((self.folder / "tokenizer.json").read_text())
+            eos = tok_data["added_tokens"][0]
+            (folder / "tokenizer.json").write_text(json.dumps(tok_data))
+            (folder / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "neutrino2",
+                        "max_position_embeddings": 262144,
+                        "eos_token_id": eos["id"],
+                    }
+                )
+            )
+            (folder / "chat_template.jinja").write_text("{{ messages }}")
+
+            with self.assertNoLogs("transformers", level="WARNING"):
+                tokenizer = load_tokenizer(folder)
+
+            self.assertEqual(pre_tokenizer(tokenizer), self.derived)
+            self.assertEqual(tokenizer.chat_template, "{{ messages }}")
+            self.assertEqual(tokenizer.model_max_length, 262144)
+            self.assertEqual(tokenizer.eos_token, eos["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

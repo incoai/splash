@@ -529,6 +529,12 @@ def inspect_target(repo, variant, language_only, scratch):
     def inspect(text_only):
         # Each inspection writes into a scratch directory of its own.
         into = Path(tempfile.mkdtemp(dir=scratch))
+        if (
+            variant is None
+            and not any(n.endswith(".safetensors") for n in repo.files)
+            and any(n.endswith(".weights") and "/" not in n for n in repo.files)
+        ):
+            return fv51_target(repo, into)
         if variant is not None or not any(
             n.endswith(".safetensors") for n in repo.files
         ):
@@ -658,6 +664,32 @@ def gguf_target(repo, names, scratch, *, projector=None):
         files[assembly.GGUF_VISION] = name
         vision_format = "gguf"
     return Target("gguf", vision_format, config, target, family, files)
+
+
+def fv51_target(repo, scratch):
+    """The FV51MAC1 target in repo (for example, FermionResearch/Neutrino-2):
+    a single root .weights file with config.json and tokenizer files."""
+    del scratch
+    weights = sorted(n for n in repo.files if n.endswith(".weights") and "/" not in n)
+    if len(weights) != 1:
+        raise models.ModelError(
+            f"target repository {repo.name} must hold one root .weights file, "
+            f"found {len(weights)}"
+        )
+    required = {"config.json", "tokenizer.json"}
+    missing = sorted(required - repo.files)
+    if missing:
+        raise models.ModelError(
+            f"target repository {repo.name} is missing: {', '.join(missing)}. "
+            "Configuration and tokenizer must come from the target repository"
+        )
+    config = repo.file("config.json")
+    checked = _model_check("fv51", "none", config, None, None)
+    family = families.named(checked["family"])
+    files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
+    files |= {"tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files}
+    files["target/" + weights[0]] = weights[0]
+    return Target("fv51", "none", config, None, family, files)
 
 
 def mlx_target(repo, language_only, scratch):
