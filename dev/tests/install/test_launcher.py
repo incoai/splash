@@ -682,6 +682,9 @@ class LauncherTests(unittest.TestCase):
             "--prefill-checkpoints",
             # NemoChonk's alone.
             "--experts-per-token",
+            "--output-keep-list",
+            "--mtp-keep-list",
+            "--ane-delta",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
