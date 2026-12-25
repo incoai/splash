@@ -164,6 +164,10 @@ struct TextPackCacheParams {
 #define TEXT_PROXY_CTX_ROWS 512u
 #define TEXT_PROXY_TOTAL_ROWS (TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS)
 #define TEXT_PROXY_TILE_ROWS 32u
+// The most rows one proposal screens: a whole target head (--head-screen). Four candidates a tile, read in steps
+// of 512 by the rescore's threads.
+#define TEXT_PROXY_MAX_ROWS 262144u
+#define TEXT_PROXY_SELECT_STEPS (TEXT_PROXY_MAX_ROWS / TEXT_PROXY_TILE_ROWS * 4u / 512u)
 #define TEXT_PROXY_TILES (TEXT_PROXY_TOTAL_ROWS / TEXT_PROXY_TILE_ROWS)
 #define TEXT_PROXY_BLOCKS (WIDE_WIDTH / 32u)
 #define TEXT_PROXY_GPS (WIDE_WIDTH / 64u)

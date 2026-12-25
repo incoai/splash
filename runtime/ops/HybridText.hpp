@@ -233,6 +233,9 @@ public:
   void proposeProxy(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                     const metal::MetalBuffer &input, const metal::MetalBuffer &rowParams,
                     const metal::MetalBuffer &idsOut, const metal::MetalBuffer &sampleDist, uint32_t rows) const;
+  // The last proposeProxy's candidates, of a kept head of K rows, as rows of logits over the vocabulary.
+  void screenLogits(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &logits,
+                    uint32_t rows) const;
   void projectArgmax(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &input,
                      const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
                      std::span<const uint32_t> rowMasks = {}) const;
@@ -274,7 +277,7 @@ private:
   metal::MetalBuffer oneRowRoutes_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
-  metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;
+  metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_, proxyExact_;
   std::vector<metal::MetalBuffer> scratch_;
 };
 

@@ -3411,9 +3411,11 @@ inline void text_proxy_select_top64(device const float *cand_val, device const u
                                     uint tid, uint lane, uint sg) {
   device const float *cv = cand_val + ulong(row) * n_cands;
   device const uint *cr = cand_row + ulong(row) * n_cands;
-  float lv[9];
-  uint lr[9];
-  for (uint k = 0; k < 9u; ++k) {
+  // The candidates this thread reads, one in every 512: 9 for a draft's proposal, more for a whole head.
+  float lv[TEXT_PROXY_SELECT_STEPS];
+  uint lr[TEXT_PROXY_SELECT_STEPS];
+  const uint steps = min((n_cands + 511u) / 512u, TEXT_PROXY_SELECT_STEPS);
+  for (uint k = 0; k < steps; ++k) {
     const uint idx = k * 512u + tid;
     if (idx < n_cands) {
       const float v = cv[idx];
@@ -3428,7 +3430,7 @@ inline void text_proxy_select_top64(device const float *cand_val, device const u
     float t_best = -INFINITY;
     uint t_row = UINT_MAX;
     uint t_pos = 0u;
-    for (uint k = 0; k < 9u; ++k) {
+    for (uint k = 0; k < steps; ++k) {
       if (lv[k] > t_best || (lv[k] == t_best && lr[k] < t_row)) {
         t_best = lv[k];
         t_row = lr[k];
@@ -3672,7 +3674,8 @@ kernel void text_proxy_rescore_k(device const bfloat *x [[buffer(0)]], device co
                                  device const TextDraftRowParams *row_params [[buffer(5)]],
                                  device uint *ids_out [[buffer(6)]],
                                  device TextProxySampleDist *sample_dist [[buffer(7)]],
-                                 constant TextProxyRescoreParams &p [[buffer(8)]],
+                                 device uint2 *exact_out [[buffer(8)]],
+                                 constant TextProxyRescoreParams &p [[buffer(9)]],
                                  uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -3702,10 +3705,27 @@ kernel void text_proxy_rescore_k(device const bfloat *x [[buffer(0)]], device co
     if (!lane) tg_exact[cand] = exact;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < TEXT_PROXY_TOP_CANDS) exact_out[row * TEXT_PROXY_TOP_CANDS + tid] = uint2(tg_tok[tid], as_type<uint>(tg_exact[tid]));
   if (!tid) text_proxy_finalize(row, p.vocab_size, row_params, tg_tok, tg_exact, ids_out, sample_dist);
 }
 
-#define TEXT_PROXY_K(F, f)                                                                                    \
+// --head-screen's rows for the sampler: the screen's candidates hold their exact logits, every other token is off.
+kernel void text_screen_off(device float *logits [[buffer(0)]], constant TextKeptParams &p [[buffer(1)]],
+                            uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const uint token = group.x * 256u + tid, row = group.y;
+  if (token < p.vocabulary && row < p.rows) logits[ulong(row) * p.vocabulary + token] = TEXT_LOGIT_OFF;
+}
+
+kernel void text_screen_put(device const uint2 *exact [[buffer(0)]], device const uint *row_tokens [[buffer(1)]],
+                            device float *logits [[buffer(2)]], constant TextKeptParams &p [[buffer(3)]],
+                            uint2 g [[thread_position_in_grid]]) {
+  const uint2 e = exact[g.y * TEXT_PROXY_TOP_CANDS + g.x];
+  if (e.x >= p.kept_rows) return;
+  const float v = as_type<float>(e.y);
+  if (isfinite(v)) logits[ulong(g.y) * p.vocabulary + row_tokens[e.x]] = v;
+}
+
+#define TEXT_PROXY_K(F, f)                                                                                   \
   template [[host_name("text_proxy_pack_rows_" f)]] kernel decltype(text_proxy_pack_rows_k<F>)                \
       text_proxy_pack_rows_k<F>;                                                                              \
   template [[host_name("text_proxy_rescore_" f)]] kernel decltype(text_proxy_rescore_k<F>) text_proxy_rescore_k<F>;

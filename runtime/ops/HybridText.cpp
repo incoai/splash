@@ -117,8 +117,9 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
   proxyXHalf_ = bytes(uint64_t{8} * WIDE_WIDTH * 2);
   proxyXBias_ = bytes(uint64_t{8} * TEXT_PROXY_BLOCKS * 4);
-  proxyCandVal_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
-  proxyCandRow_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
+  proxyCandVal_ = bytes(uint64_t{8} * (TEXT_PROXY_MAX_ROWS / TEXT_PROXY_TILE_ROWS) * 4 * 4);
+  proxyCandRow_ = bytes(uint64_t{8} * (TEXT_PROXY_MAX_ROWS / TEXT_PROXY_TILE_ROWS) * 4 * 4);
+  proxyExact_ = bytes(uint64_t{8} * TEXT_PROXY_TOP_CANDS * 8);
 }
 
 void HybridText::initializeConstants() const noexcept {
@@ -1040,7 +1041,7 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
                               const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
                               const MetalBuffer &sampleDist, uint32_t rows) const {
   if (!rows || rows > 8 || head.inputs != WIDE_WIDTH || !proxy.activeRows || proxy.activeRows > proxy.capacityRows ||
-      proxy.capacityRows > TEXT_PROXY_TOTAL_ROWS || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
+      proxy.capacityRows > TEXT_PROXY_MAX_ROWS || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
     throw std::invalid_argument("invalid proxy draft proposal");
   const uint32_t nTiles = (proxy.activeRows + TEXT_PROXY_TILE_ROWS - 1u) / TEXT_PROXY_TILE_ROWS;
   const uint64_t capTiles = proxy.capacityRows / TEXT_PROXY_TILE_ROWS;
@@ -1066,15 +1067,29 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
   } else {
     requireBytes(head.values, (head.trunkFormat ? head.trunkRowBytes() : uint64_t{head.inputs} * 2u) * head.outputs,
                  "proxy rescore weights");
-    graph.add(std::string("text_proxy_rescore_") + (head.trunkFormat ? head.trunkFormat : "bf16"),
-              {in, head.values, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist}, rp,
-              {1, rows, 1}, {512, 1, 1});
+    // The K kernels also leave their candidates' exact logits (screenLogits).
+    if (head.trunkFormat)
+      graph.add(std::string("text_proxy_rescore_") + head.trunkFormat,
+                {in, head.values, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist, proxyExact_},
+                rp, {1, rows, 1}, {512, 1, 1});
+    else
+      graph.add("text_proxy_rescore_bf16",
+                {in, head.values, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist}, rp,
+                {1, rows, 1}, {512, 1, 1});
   }
   // A kept head's proxy works in its rows: the drafts leave it as token ids.
   if (head.rowTokens) {
     requireBytes(head.rowTokens, uint64_t{head.outputs} * 4, "kept head row tokens");
     graph.add("text_proxy_map_kept", {head.rowTokens, idsOut, sampleDist, rowParams}, {rows, 1, 1}, {1, 1, 1});
   }
+}
+
+void HybridText::screenLogits(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &logits,
+                              uint32_t rows) const {
+  requireBytes(logits, uint64_t{rows} * head.vocabulary * 4, "screen logits");
+  const TextKeptParams p{rows, head.vocabulary, head.outputs};
+  graph.add("text_screen_off", {logits}, p, {(head.vocabulary + 255u) / 256u, rows, 1}, {256, 1, 1});
+  graph.add("text_screen_put", {proxyExact_, head.rowTokens, logits}, p, {TEXT_PROXY_TOP_CANDS, rows, 1}, {1, 1, 1});
 }
 
 void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &in,

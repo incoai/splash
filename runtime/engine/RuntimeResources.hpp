@@ -233,6 +233,9 @@ struct RuntimeResourcesConfig {
   // --row-bits: the bits the resident target's Q5_K rows of the output head and
   // of the delta Q and V inputs are loaded with; 0 as stored.
   uint32_t rowBits = 0;
+  // --head-screen: the resident target's tokens from a two-bit screen of its
+  // output head (NemoChonk).
+  bool headScreen = false;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block

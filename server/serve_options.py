@@ -911,6 +911,19 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--row-bits"),
     ),
     ServeOption(
+        "--head-screen",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="NemoChonk Nano with --output-keep-list: a token comes from a "
+            "two-bit screen of the output head's rows and the exact logits of "
+            "its best 64, so a sampled token is one of those 64; a reply under "
+            "a grammar or a penalty reads every row (default: off)",
+        ),
+        engine=EngineArgument("--head-screen", text=_spelled("on")),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(

@@ -165,7 +165,7 @@ public:
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
             const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {},
-            bool aneDelta = false, uint32_t rowBits = 0);
+            bool aneDelta = false, uint32_t rowBits = 0, bool headScreen = false);
   ~NemoChonk();
   // --row-bits 4: Q5_K blocks of 176 bytes as Q4_K blocks of 144 with scales fitted
   // anew, and the values of one block of either format.

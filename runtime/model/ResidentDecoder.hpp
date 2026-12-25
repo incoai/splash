@@ -42,7 +42,7 @@ public:
                   metal::AllocationAdmission admit = metal::admittedWithin,
                   const std::filesystem::path &outputKeepList = {},
                   const std::filesystem::path &mtpKeepList = {}, bool aneDelta = false,
-                  uint32_t rowBits = 0);
+                  uint32_t rowBits = 0, bool headScreen = false);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

@@ -109,6 +109,8 @@ struct NativeArguments final {
   bool aneDelta = false;
   // --row-bits 4 (RuntimeResourcesConfig::rowBits).
   uint32_t rowBits = 0;
+  // --head-screen on|off (RuntimeResourcesConfig::headScreen).
+  bool headScreen = false;
   // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
   bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).

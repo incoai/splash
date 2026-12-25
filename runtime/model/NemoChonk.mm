@@ -143,6 +143,12 @@ MetalBuffer shared(MetalBackend &backend, uint64_t bytes, std::string_view label
   return backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
 }
 
+// --head-screen's rows, whole tiles, and their two-bit codes and scales.
+constexpr uint32_t screenRows(uint32_t rows) {
+  return (rows + TEXT_PROXY_TILE_ROWS - 1u) / TEXT_PROXY_TILE_ROWS * TEXT_PROXY_TILE_ROWS;
+}
+constexpr uint64_t screenBytes(uint32_t rows) { return uint64_t{screenRows(rows)} * (TEXT_PROXY_GPS * 20u + 4u); }
+
 uint16_t floatToBf16(float f) noexcept {
   uint32_t u = 0;
   std::memcpy(&u, &f, sizeof(u));
@@ -844,9 +850,9 @@ class GgufLoader final {
 public:
   GgufLoader(const GgufFile &target, const GgufFile *mtp, WeightImages *storage, MetalBackend *backend = nullptr,
              bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr,
-             std::span<const uint32_t> headRows = {}, uint32_t rowBits = 0)
+             std::span<const uint32_t> headRows = {}, uint32_t rowBits = 0, bool headScreen = false)
       : target_(target), mtp_(mtp), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
-        streamSources_(streamSources), headRows_(headRows), rowBits_(rowBits) {}
+        streamSources_(streamSources), headRows_(headRows), rowBits_(rowBits), headScreen_(headScreen) {}
 
   [[nodiscard]] gguf::WeightModes weightModes() const noexcept {
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
@@ -911,6 +917,7 @@ public:
     result.output = headRows_.empty()
                         ? trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH)
                         : keptHead(target_);
+    if (headScreen_) countFixed(screenBytes(result.output.outputs));
     if (hasPred) {
       constexpr uint64_t proxyBytes =
           uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 20u + uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u;
@@ -942,6 +949,7 @@ private:
   std::span<const uint32_t> headRows_;
   // --row-bits: the bits a weight of the narrowed rows (narrows) is loaded with; 0 as stored.
   uint32_t rowBits_;
+  bool headScreen_;
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
 
@@ -2194,6 +2202,63 @@ struct NemoChonk::Impl final {
   std::vector<uint32_t> proxyDirtySlots;
   uint32_t proxyCtxCursor = 0;
 
+  // --head-screen: every head row screened at two bits and the top 64 rescored exactly, in place of every row's
+  // logit, where the GPU picks the token: no grammar, penalty or thinking budget near, which may want any token.
+  bool headScreen = false;
+  ops::ProxyDraftHead screenHead;
+  MetalBuffer screenParams, screenDist;
+
+  void buildHeadScreen() {
+    if (!headScreen) return;
+    const auto &head = weights.output;
+    if (!head.trunkFormat || !head.rowTokens)
+      throw WeightStoreError("--head-screen takes --output-keep-list and a Q4_K or Q5_K output head");
+    screenHead.activeRows = head.outputs;
+    screenHead.capacityRows = screenRows(head.outputs);
+    const uint64_t lanes = uint64_t{screenHead.capacityRows} * TEXT_PROXY_GPS;
+    screenHead.codes = shared(backend, lanes * 16u, "head screen codes");
+    screenHead.scales = shared(backend, lanes * 4u, "head screen scales");
+    screenHead.dv2v = shared(backend, uint64_t{screenHead.capacityRows} * 4u, "head screen rows");
+    screenParams = shared(backend, 8u * sizeof(TextDraftRowParams), "head screen params");
+    screenDist = shared(backend, 8u * sizeof(TextProxySampleDist), "head screen dist");
+    // The last tile's rows past the head hold nothing.
+    std::memset(screenHead.codes.contents(), 0, lanes * 16u);
+    std::memset(screenHead.scales.contents(), 0, lanes * 4u);
+    std::fill_n(static_cast<uint32_t *>(screenHead.dv2v.contents()), screenHead.capacityRows, UINT32_MAX);
+    CommandGraph graph(8);
+    text.packProxyRows(graph, head, screenHead, screenParams, head.outputs, true, 0u);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  }
+
+  // Screens the rows' tokens into batchGreedyIds, under each row's allow mask.
+  void screenArgmax(CommandGraph &graph, const MetalBuffer &in, uint32_t rows, const std::array<uint32_t, 8> &masks) {
+    auto *params = static_cast<TextDraftRowParams *>(screenParams.contents());
+    for (uint32_t r = 0; r < rows; ++r) params[r] = TextDraftRowParams{masks[r], 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
+    text.proposeProxy(graph, weights.output, screenHead, in, screenParams, batchGreedyIds, screenDist, rows);
+  }
+
+  // The rows' logits for the CPU or the GPU filter. Screened where the GPU picks every last lane's token: its 64
+  // candidates alone, so a sampled token is one of them.
+  template <class Batch>
+  void projectHead(CommandGraph &graph, const MetalBuffer &in, uint32_t rows, const Batch &batch) {
+    bool screened = headScreen && rows <= 8;
+    std::array<uint32_t, 8> masks{};
+    for (const auto &item : batch) {
+      if (!screened || !item.last) continue;
+      const auto &options = item.options;
+      screened = options.invTemperature > 0.0f ? options.gpuFilterLogits : options.allowMask != 0;
+      const auto &lane = lanes[item.lane];
+      for (uint32_t r = 0; screened && r < lane.verifyCount; ++r)
+        masks[lane.verifyOffset + r] = options.allowMask ? options.allowMask : TEXT_ALLOW_ALL;
+    }
+    if (!screened) {
+      text.project(graph, weights.output, in, batchLogits, rows, true);
+      return;
+    }
+    screenArgmax(graph, in, rows, masks);
+    text.screenLogits(graph, weights.output, batchLogits, rows);
+  }
+
   // External DFlash2 draft state (populated only when draftDirectory is given).
   uint32_t dflashMaskToken = 0;
   bool dflashBlockReadoutTaps = false;
@@ -2215,11 +2280,12 @@ struct NemoChonk::Impl final {
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
        std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep,
-       std::vector<uint32_t> drafts, bool useAneDelta, uint32_t rowBits)
+       std::vector<uint32_t> drafts, bool useAneDelta, uint32_t rowBits, bool useHeadScreen)
       : keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window, expertStreaming.perToken) {
+    headScreen = useHeadScreen;
     // The split's buffers come out of the experts' memory, so that the model
     // keeps to the plan made without it.
     if (useAneDelta && hasExternalDraft) {
@@ -2306,7 +2372,8 @@ struct NemoChonk::Impl final {
         std::vector<std::vector<LatentExpertSource>> streamSources;
         streamSources.reserve(expertLayers);
         weights =
-            GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources, keptTokens, rowBits)
+            GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources, keptTokens, rowBits,
+                       headScreen)
                 .load(&hasPredictor, hasExternalDraft);
         uint32_t targetMoELayers = 0;
         for (const auto &l : weights.layers)
@@ -2335,7 +2402,8 @@ struct NemoChonk::Impl final {
         expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
         elasticPools.push_back(expertPool.get());
       } else {
-        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, nullptr, keptTokens, rowBits)
+        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, nullptr, keptTokens, rowBits,
+                             headScreen)
                       .load(&hasPredictor, hasExternalDraft);
       }
     }
@@ -2626,6 +2694,7 @@ struct NemoChonk::Impl final {
       proxyDirtySlots.reserve(TEXT_PROXY_CTX_ROWS);
       initProxyHead();
     }
+    buildHeadScreen();
     filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
     filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
     filterTgSums = shared(backend, uint64_t{maxVerifyTotal} * TEXT_FILTER_GROUPS * 4, "verify filter sums");
@@ -2789,8 +2858,7 @@ struct NemoChonk::Impl final {
     proxyCtxCursor = 0;
     CommandGraph initGraph(8);
     text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, baseCount, draftList.empty(), 0u);
-    static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
-  }
+    static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());  }
 
   void releaseKvHistory() {
     if (kvHistoryReleased) return;
@@ -3591,8 +3659,8 @@ struct NemoChonk::Impl final {
 
     if (totalVerifyRows > 0) {
       const MetalBuffer &headIn = draftHidden;
-      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
-        if (sameAllowMask) {
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && (headScreen || !weights.output.trunkFormat)) {
+        if (sameAllowMask && !headScreen) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
           std::array<uint32_t, 8> masks{};
@@ -3601,12 +3669,13 @@ struct NemoChonk::Impl final {
             const auto &L = lanes[item.lane];
             for (uint32_t r = 0; r < L.verifyCount; ++r) masks[L.verifyOffset + r] = item.options.allowMask;
           }
-          text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, 0u, masks);
+          if (headScreen) screenArgmax(graph, headIn, totalVerifyRows, masks);
+          else text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, 0u, masks);
         }
         for (const auto &item : batch)
           if (item.last) lanes[item.lane].usedGpuArgmax = true;
       } else {
-        text.project(graph, weights.output, headIn, batchLogits, totalVerifyRows, true);
+        projectHead(graph, headIn, totalVerifyRows, batch);
         auto *maskPtr = static_cast<uint32_t *>(verifyRowMasks.contents());
         auto *fPtr = static_cast<TextLogitsFilterRow *>(filterRowParams.contents());
         for (const auto &item : batch) {
@@ -4073,8 +4142,8 @@ struct NemoChonk::Impl final {
         headIn = draftHidden;
       }
 
-      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
-        if (sameAllowMask) {
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && (headScreen || !weights.output.trunkFormat)) {
+        if (sameAllowMask && !headScreen) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
           std::array<uint32_t, 8> masks{};
@@ -4083,12 +4152,13 @@ struct NemoChonk::Impl final {
             const auto &L = lanes[item.lane];
             for (uint32_t r = 0; r < L.verifyCount; ++r) masks[L.verifyOffset + r] = item.options.allowMask;
           }
-          text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, 0u, masks);
+          if (headScreen) screenArgmax(graph, headIn, totalVerifyRows, masks);
+          else text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, 0u, masks);
         }
         for (const auto &item : batch)
           if (item.last) lanes[item.lane].usedGpuArgmax = true;
       } else {
-        text.project(graph, weights.output, headIn, batchLogits, totalVerifyRows, true);
+        projectHead(graph, headIn, totalVerifyRows, batch);
         auto *maskPtr = static_cast<uint32_t *>(verifyRowMasks.contents());
         auto *fPtr = static_cast<TextLogitsFilterRow *>(filterRowParams.contents());
         for (const auto &item : batch) {
@@ -4173,12 +4243,13 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
                      std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
                      const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList,
-                     bool aneDelta, uint32_t rowBits)
+                     bool aneDelta, uint32_t rowBits, bool headScreen)
     : impl_(std::make_unique<Impl>(
           backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk, expertStreaming,
           std::move(draftDirectory), prefillChunks,
           outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
-          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta, rowBits)) {}
+          mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta, rowBits,
+          headScreen)) {}
 
 void NemoChonk::dequantBlock(uint32_t type, const uint8_t *block, float *out) { dequantGgmlBlock(type, block, out); }
 

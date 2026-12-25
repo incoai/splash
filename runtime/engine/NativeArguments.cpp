@@ -211,6 +211,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       // ponytail: Q4_K is the one narrower row format with kernels; more values with more kernels.
       if (std::string_view(value) != "4") throw UsageError("--row-bits takes 4");
       result.rowBits = 4;
+    } else if (option == "--head-screen") {
+      result.headScreen = enabled();
     } else if (option == "--expert-file-cache") {
       result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
@@ -289,6 +291,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--ane-delta requires a NemoChonk target");
   } else if (result.rowBits) {
     throw UsageError("--row-bits requires a NemoChonk target");
+  } else if (result.headScreen) {
+    throw UsageError("--head-screen requires a NemoChonk target");
   } else {
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);

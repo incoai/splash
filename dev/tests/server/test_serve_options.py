@@ -160,6 +160,7 @@ OPTIONS = {
     ),
     "--ane-delta": ([(["--ane-delta"], True)], []),
     "--row-bits": values("--row-bits", {"4": 4}, ("", "3", "5", "8", "four")),
+    "--head-screen": ([(["--head-screen"], True)], []),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],

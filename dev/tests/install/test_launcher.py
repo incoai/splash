@@ -686,6 +686,7 @@ class LauncherTests(unittest.TestCase):
             "--mtp-keep-list",
             "--ane-delta",
             "--row-bits",
+            "--head-screen",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
