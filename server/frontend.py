@@ -16,7 +16,7 @@ from jinja2 import TemplateError
 
 from . import images as image_input
 from . import protocol as wire
-from . import request_fields
+from . import request_fields, scoring
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
 from .chat_format import REASONING_EFFORTS, named_effort
@@ -255,6 +255,13 @@ class Frontend:
             tuple(tokenizer(text, add_special_tokens=False)["input_ids"])
             for text in chat_format.turn_openings
         )
+        # /v1/score counters for /status; latency lives in status latency.
+        self.score_lock = threading.Lock()
+        self.score_stats = {
+            "score_requests": 0,
+            "score_prompt_tokens": 0,
+            "score_cached_tokens": 0,
+        }
         self.backend = backend
         # The loaded model, which /status reports even when clients use an alias.
         self.model = model
@@ -381,6 +388,8 @@ class Frontend:
         }
         status["image_cache"] = self.images.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
+        with self.score_lock:
+            status["score"] = dict(self.score_stats)
         status["latency"] = self.latencies.snapshot()
         return status
 
@@ -675,6 +684,113 @@ class Frontend:
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
         )
+
+    def record_score(self, prompt_tokens, cached_tokens, seconds):
+        """Count one completed /v1/score request and its latency."""
+        with self.score_lock:
+            self.score_stats["score_requests"] += 1
+            self.score_stats["score_prompt_tokens"] += prompt_tokens
+            self.score_stats["score_cached_tokens"] += cached_tokens
+        self.latencies.observe("score_request", seconds)
+
+    def prepare_score(self, body, *, deadline, index=None):
+        """A /v1/score request: its messages rendered exactly as Chat renders
+        them, the assistant prefix after the generation prompt, and its
+        labels' single tokens in that position (scoring.py). A model that
+        opens its reasoning itself (chat_format.think_start_ids), which a
+        request's effort leaves reasoning, would open it where the generation
+        prompt ends: there an empty think block in its format's own marks
+        (think_open, think_close) comes first, after which it answers, unless
+        the prefix opens the think block itself."""
+        try:
+            options = scoring.validate_options(body, index=index)
+        except scoring.ScoreRequestError as error:
+            raise APIError(400, str(error)) from error
+        priority = request_fields.priority(body)
+        cache_salt = request_fields.cache_salt(body)
+        with self.preparation(deadline) as without_slot:
+            prompt = self._prepare_prompt(
+                body, None, deadline=deadline, without_slot=without_slot
+            )
+            if media_urls(prompt.messages, "video_url"):
+                raise APIError(400, "video input is not supported in score requests")
+            rendered = self._render_prompt(prompt, deadline, cache_salt)
+            if rendered.thinking:
+                raise APIError(
+                    400,
+                    "scoring reads the answer after the reasoning block; the "
+                    "rendered prompt opens a think block, so set "
+                    '"reasoning_effort": "none"',
+                )
+            prefix = options.assistant_prefix
+            chat_format = self.chat_format
+            if chat_format.think_start_ids and not prefix.startswith(
+                chat_format.think_open
+            ):
+                prefix = chat_format.think_open + chat_format.think_close + prefix
+            text = rendered.text + prefix
+            ids = list(rendered.tokens)
+            if prefix:
+                with self.latencies.measure("tokenization"):
+                    extended = list(self.prompt_tokenizer.encode(text, cache_salt))
+                if extended[: len(ids)] != ids or len(extended) == len(ids):
+                    raise APIError(
+                        400,
+                        "assistant_prefix changes the tokenization of the prompt "
+                        "before it or adds no token",
+                    )
+                ids = extended
+            prefix_tokens = len(ids) - len(rendered.tokens)
+            remaining_request_time(deadline)
+            try:
+                with self.latencies.measure("tokenization"):
+                    labels, token_ids = scoring.resolve_labels(
+                        self.tokenizer,
+                        lambda text: self.prompt_tokenizer.encode(text, cache_salt),
+                        text,
+                        ids,
+                        options,
+                        len(self.tokenizer),
+                    )
+            except scoring.ScoreRequestError as error:
+                raise APIError(400, str(error), details=error.details) from error
+            image_spans = ()
+            if rendered.images:
+                ids, image_spans, _ = self._expand_image_pads(
+                    ids, rendered.images, rendered.image_positions
+                )
+            if len(ids) > self.max_context:
+                raise ContextLengthError(len(ids), self.max_context)
+            remaining_request_time(deadline)
+            job = Job(
+                request_id=next(self.ids),
+                prompt_tokens=array("I", ids),
+                max_new_tokens=0,
+                seed=0,
+                sampling=wire.SamplingParameters(),
+                deadline=deadline,
+                priority=priority,
+                score_tokens=tuple(token_ids),
+                image_spans=image_spans,
+                # As for Chat: the engine asks for the pixels of the images it
+                # encodes (_image_pixels), so the frame carries none.
+                pixel_provider=(
+                    partial(self._image_pixels, rendered.image_urls)
+                    if image_spans
+                    else None
+                ),
+                image_source_bytes=sum(map(len, rendered.image_urls)),
+                # Reusable state stays before the assistant turn, as for Chat.
+                generation_prompt_tokens=(
+                    rendered.generation_prompt_tokens + prefix_tokens
+                    if rendered.generation_prompt_tokens
+                    else 0
+                ),
+                public_id=secrets.token_hex(16),
+                score_meta={"labels": labels, "options": options},
+                cache_salt=cache_salt,
+            )
+        return job
 
     def apply_template(self, body, *, deadline):
         add_generation_prompt = body.get("add_generation_prompt", True)

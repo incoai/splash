@@ -131,8 +131,9 @@ std::unique_ptr<Qwen4ExpTarget::LeadParts> Qwen4ExpTarget::leadParts(const Prefi
                                                                      const kv::PageStorage &kv,
                                                                      QwenPrefillLayers layers) const {
   const QwenTargetPrefillSequence &whole = step.sequences.front();
-  // A state captured where the lead ends would need a run of its own.
-  if (!layers.lead || !weights_.streamedTable || !step.ownScratch || step.sequences.size() != 1 ||
+  // A state captured where the lead ends would need a run of its own; a score request's rows are not cut.
+  if (!layers.lead || !weights_.streamedTable || !step.ownScratch || step.buffers.splitFree ||
+      step.sequences.size() != 1 ||
       std::ranges::any_of(whole.stateCaptures, [&](const auto &capture) { return capture.row == layers.lead.rows; }))
     return nullptr;
   auto parts = std::make_unique<LeadParts>();
@@ -290,7 +291,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
                                           metal::MetalBuffer weights, ops::LinearInput next) const {
   const Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const ops::HyperShape hs = hyperShape(geometry_);
   const uint32_t rows = step.outputRows();
   if (!step.decode && next == ops::LinearInput::Plain &&
@@ -302,8 +303,8 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
     return {};
   }
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, std::move(weights),
-                                hs, rows, branches,
-                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(rows));
+                                hs, rows, branches, {h.normPartials, h.normCounters},
+                                step.buffers.splitFree ? 0 : operators_.hyperNormGroupRows(rows));
   // The down projection runs the low step as its epilogue where it can, which saves a dispatch.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, rows), upPlan = linear.plan(hyper.up, rows);
   const bool lowInDown =
@@ -343,7 +344,9 @@ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) cons
 }
 
 bool Qwen4ExpTarget::defersMixer(const PrefillStep &step, uint32_t index) const {
-  return step.outputRows() > HYPER_CONNECTION_NORM_STREAM_ROWS && defersCombine(step, index);
+  // A split-free step runs the same norm kernels at any rows.
+  return !step.buffers.splitFree && step.outputRows() > HYPER_CONNECTION_NORM_STREAM_ROWS &&
+         defersCombine(step, index);
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
@@ -356,7 +359,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
     const ops::NgramShape ps = ngramShape(geometry_);
-    const ops::Linear &linear = this->linear(step);
+    const ops::Linear &linear = *step.linear;
     const auto stage = [&] {
       if (!step.stage.steps.empty())
         steps_.addPrefillStage(step.graph, std::move(step.stage.steps), std::move(step.stage.ahead));
@@ -381,7 +384,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       [&](const auto &mixer) {
         const ops::PreparedInput input =
             addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
-                   linear(step).plan(mixer.inputProjection, step.rows).input());
+                   step.linear->plan(mixer.inputProjection, step.rows).input());
         // The mix just written is what the draft reads as the previous layer's output.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
         planOutputRows(step, index);
@@ -423,11 +426,16 @@ void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
     return;
   }
   const Qwen4LoopPass &gates = adapter.passes[pass - 1];
+  // A split-free step's norms take a threadgroup a row at any height
+  // (HyperConnection::addNorm).
+  const uint32_t groupRows = step.buffers.splitFree ? 0 : 1;
   if (layer == loop.first) {
     // The entry's projection input: the exit's norm, then the anchor's.
-    ops::HyperConnection::addNorm(step.graph, h.streams, adapter.exitNorm, {}, h.normalized, {}, hs, rows);
+    ops::HyperConnection::addNorm(step.graph, h.streams, adapter.exitNorm, {}, h.normalized, {}, hs, rows, {}, {},
+                                  groupRows);
     ops::RowCopy::add(step.graph, h.normalized, {0, width, 0}, h.loopInput, {0, 2 * width, 0}, rows, width);
-    ops::HyperConnection::addNorm(step.graph, h.loopAnchor, adapter.anchorNorm, {}, h.normalized, {}, hs, rows);
+    ops::HyperConnection::addNorm(step.graph, h.loopAnchor, adapter.anchorNorm, {}, h.normalized, {}, hs, rows, {},
+                                  {}, groupRows);
     ops::RowCopy::add(step.graph, h.normalized, {0, width, 0}, h.loopInput, {0, 2 * width, width}, rows, width);
     addLoopProjection(step, h.loopInput, adapter.entryDown, adapter.entryUp);
     ops::HyperConnection::addLoopEntry(step.graph,
@@ -438,7 +446,8 @@ void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
   const auto mixer = std::ranges::find(adapter.mixers, layer, &Qwen4LoopMixer::layer);
   if (mixer == adapter.mixers.end()) return;
   const Qwen4LoopGates &mixerGates = gates.mixers[static_cast<size_t>(mixer - adapter.mixers.begin())];
-  ops::HyperConnection::addNorm(step.graph, h.loopExit, mixer->norm, {}, h.normalized, {}, hs, rows);
+  ops::HyperConnection::addNorm(step.graph, h.loopExit, mixer->norm, {}, h.normalized, {}, hs, rows, {}, {},
+                                groupRows);
   addLoopProjection(step, h.normalized, mixer->down, mixer->up);
   ops::HyperConnection::addLoopMixer(step.graph, h.streams, h.loopDelta, mixerGates.first, mixerGates.second, hs,
                                      rows);
@@ -446,7 +455,7 @@ void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
 
 void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,
                                        const ops::Projection &up) const {
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
     return projection.blocks().segments.front();
   };
@@ -464,7 +473,7 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   ops::MoE::addExpertOutputs(step.graph, step.ffn, ffn, *step.moe);
   if (ffn.sharedLora) {
     // The adapted expert's rows, of ordinary dense projections, must be replaced before the router's gate is applied.
-    linear(step).addSwiGlu(step.graph, {&ffn.sharedGateProjection, &ffn.sharedUpProjection, &ffn.sharedDownProjection},
+    step.linear->addSwiGlu(step.graph, {&ffn.sharedGateProjection, &ffn.sharedUpProjection, &ffn.sharedDownProjection},
                            {step.ffn.input, h.sharedGate, h.sharedInter, step.buffers.linearScratch},
                            h.zeros, h.ffnBranch, step.outputRows());
     ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
@@ -511,7 +520,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                                                 const Qwen4IndexerWeights &indexer) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
-  const ops::Linear &linear = this->linear(step);
+  // A score request's chunk projects on the split-free plans, so its block lists do not depend on the cut.
+  const ops::Linear &linear = *step.linear;
   const uint32_t layer = step.attentionLayer, topBlocks = weights_.layout.indexerTopBlocks;
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
   // Each dispatch gets views of one sequence's rows only.
@@ -567,7 +577,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     ops::BlockIndexer::addSelect(
         step.graph, rowsOf<uint16_t>(h.qsaQueries, sequence.rowBegin + unread, read.rows, queryWidth), h.qsaScores,
         h.scoreRows, rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin + unread, read.rows, h.maskWords), read,
-        operators_.indexerCodes(read.rows, ops::BlockIndexer::completeBlocks(read.firstPosition, read.rows)));
+        !b.splitFree &&
+            operators_.indexerCodes(read.rows, ops::BlockIndexer::completeBlocks(read.firstPosition, read.rows)));
     lists.listRows = step.attention->sequences()[index].listRows;
     lists.stride = kv::attentionListStride(topBlocks, lists.listRows);
     blocks[index] = lists;
@@ -671,8 +682,10 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
 }
 
 void Qwen4ExpTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                  bool splitFree) const {
+  addHead(graph, splitFree ? operators_.scoreLinear() : operators_.linear(), std::move(hidden), std::move(logits),
+          rows, scratch, {});
 }
 
 void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,

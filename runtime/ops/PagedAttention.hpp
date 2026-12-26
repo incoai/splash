@@ -261,11 +261,12 @@ struct BlockListRows final {
 // For each layer call addProjection, then addAttention.
 class PagedAttention final {
 public:
-  // Each dispatch fits `capacity`. INT8 queries are chosen for all sequences together.
+  // Each dispatch fits `capacity`. INT8 queries are chosen for all sequences together. `splitFree`
+  // gives each sequence one split and one pass, so that a row sums its history in one order however its prompt is cut.
   [[nodiscard]] static AttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                           kv::Layout layout, const AttentionCalibration &calibration,
                                           Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
-                                          AttentionVariant variant = {});
+                                          AttentionVariant variant = {}, bool splitFree = false);
   // Same kernels and splits as `plan`, so that each last tile or part computes the same as there.
   [[nodiscard]] static AttentionPlan lastTiles(const AttentionPlan &plan);
 

@@ -38,6 +38,12 @@ public:
   // A draft's activations stay in bf16.
   [[nodiscard]] const Linear &draftLinear() const noexcept { return draftLinear_; }
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
+  // A score request's prefill chunk's plans (POST /v1/score): split-free in
+  // bf16 activations (Linear::splitFree), so its logits do not depend on the
+  // rows that share its ragged prefill or where the prefix cache resumes it.
+  // Its plans bind the chunk's prefill buffers, which hold the prefill
+  // budget's rows, and no split partials or table.
+  [[nodiscard]] const Linear &scoreLinear() const noexcept { return scoreLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
   // The start's precision line. It names the int8 paths taken so far: all of them once warmup has planned every class.
   [[nodiscard]] std::string activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
@@ -55,10 +61,11 @@ public:
   // The classes a start prices from the line between their neighbours (model::StepCosts).
   [[nodiscard]] std::vector<uint32_t> betweenRowClasses(bool trellis = false) const;
 
-  // `capacity` is the workspace bound to the command.
+  // `capacity` is the workspace bound to the command. `splitFree`, here and below, plans a score request's chunk: one
+  // history split a sequence, GDN scans by tokens, one worker a gate tile, staged expert tiles, and no INT8.
   [[nodiscard]] AttentionPlan attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                         kv::Layout layout, AttentionWorkspace capacity, StepKind step,
-                                        AttentionVariant variant = {}) const;
+                                        AttentionVariant variant = {}, bool splitFree = false) const;
   [[nodiscard]] DraftAttentionPlan draftAttention(
       DraftAttentionShape shape, uint32_t lanes) const;
   // A lane's rows of a draft's step. Alone, those past eight cost neural accelerators little: passes wait for weights.
@@ -72,18 +79,19 @@ public:
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes, uint32_t positions) const;
   // Per threadgroup.
   [[nodiscard]] uint32_t gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const;
-  [[nodiscard]] GdnPrefillPlan gdnPrefill(const GdnShape &shape) const;
+  [[nodiscard]] GdnPrefillPlan gdnPrefill(const GdnShape &shape, bool splitFree = false) const;
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
   // A hyper-connected target's streams, in every step, round to bf16 where a prompt's activations may to int8.
   [[nodiscard]] FloatOutput hyperStreamElement() const noexcept {
     return int8PrefillPaths(calibration(), linear_.int8Activations(), StepKind::Prefill) ? FloatOutput::BFloat16
                                                                                          : FloatOutput::Float32;
   }
-  [[nodiscard]] MessageGatePlan messageGate(uint32_t formatId, uint32_t gates, uint32_t rows) const;
+  [[nodiscard]] MessageGatePlan messageGate(uint32_t formatId, uint32_t gates, uint32_t rows,
+                                            bool splitFree = false) const;
   // Whether a prompt sequence's rows select among that many blocks by INT8 codes (BlockIndexer::addSelect).
   [[nodiscard]] bool indexerCodes(uint32_t rows, uint64_t blocks) const noexcept;
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, bool splitFree = false) const;
 
   // One prompt sequence's partials, and a decode step's of up to `lanes` lanes.
   [[nodiscard]] AttentionWorkspace sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;
@@ -100,6 +108,7 @@ private:
   Linear decodeLinear_;
   Linear draftLinear_;
   Linear draftDecodeLinear_;
+  Linear scoreLinear_;
 };
 
 } // namespace splash::ops

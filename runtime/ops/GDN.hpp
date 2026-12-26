@@ -166,7 +166,8 @@ struct GdnOutputCodes final {
 class GDN final {
 public:
   // Captures must ascend. Each ends a run of the scan, where a bf16 state or a scan in blocks rounds as a prefill that
-  // ends there would. Without `codes` a capture holds the state as it is.
+  // ends there would. Without `codes` a capture holds the state as it is; with them the scan goes on from the codes
+  // decoded, as a request restored from them does.
   static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,

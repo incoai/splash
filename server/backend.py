@@ -135,7 +135,8 @@ class NativeResult:
     cache: CacheInfo = field(default_factory=CacheInfo)
     stop_sequence: str | None = None
     first_token_batch_tokens: int = 0
-    # Raw logits for score-only jobs, in the order the tokens were requested.
+    # Raw option logits for score-only jobs, in requested token order, and
+    # the final position's full-vocabulary log-sum-exp and highest logits.
     option_logits: tuple = ()
     drafted_tokens: int = 0
     accepted_draft_tokens: int = 0
@@ -144,6 +145,9 @@ class NativeResult:
     bounded: bool = False
     # Where each token's text starts in the output's text.
     text_starts: array | tuple = ()
+    log_normalizer: float = 0.0
+    top_token_ids: tuple = ()
+    top_logits: tuple = ()
 
     @functools.cached_property
     def metrics(self):
@@ -211,6 +215,8 @@ class Job:
     requested_max_new_tokens: int | None = None
     # A 128-bit hash of the request's cache_salt; zero without one.
     cache_salt: int = 0
+    # /v1/score: the labels and options its response reads (scoring.py).
+    score_meta: object | None = None
     latency: RequestLatency | None = None
 
     @property
@@ -1386,6 +1392,9 @@ class NativeBackend:
                     else done.completion_tokens
                 ),
                 option_logits=done.option_logits,
+                log_normalizer=done.log_normalizer,
+                top_token_ids=done.top_token_ids,
+                top_logits=done.top_logits,
                 start_to_first_token_ms=done.prefill_micros / 1000.0,
                 first_token_to_done_ms=done.decode_micros / 1000.0,
                 request_wall_ms=done.wall_micros / 1000.0,

@@ -136,8 +136,9 @@ static_assert(sizeof(MoeGatherParams) == 8,
 #define MOE_EXPERT_CHUNK_ADDRESSES 9u
 #define MOE_EXPERT_MAX_CHUNKS 48u
 
-// Function constant indices. FORMAT0-3: the formats a pass decodes, ascending, the last repeated.
-// STAGED_ONLY, a bool, stays last: the host sets every index below its highest as a uint.
+// Function constant indices, all uints. FORMAT0-3: the formats a pass decodes, ascending, the last repeated.
+// STAGED_ONLY: 1 in a score request's chunk (ops::MoeConfig::stagedTiles). It stays last, as naming an index sets
+// every one below it.
 #define MOE_CONSTANT_FORMAT0 0
 #define MOE_CONSTANT_FORMAT1 1
 #define MOE_CONSTANT_FORMAT2 2

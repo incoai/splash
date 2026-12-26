@@ -92,11 +92,15 @@ std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGra
 void Inkling2LoopTarget::planRelativeAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
-  const ops::Linear &linear = this->linear(step);
+  // A score request's chunk plans on the split-free plans (int8 off), as its
+  // projections do, with one history split a sequence, as the paged attention.
+  const ops::Linear &linear = *step.linear;
+  const std::optional<uint32_t> splits = step.buffers.splitFree ? std::optional<uint32_t>(1) : std::nullopt;
   const auto plan = [&](ops::RelativeAttentionVariant variant) {
     return ops::RelativeAttention::plan(step.attentionSequences(), geometry_.kvLayout,
                                         operators_.calibration().attention, linear.int8Activations(), workspace,
-                                        variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+                                        variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill,
+                                        splits);
   };
   step.fullAttention.emplace(plan(weights_.layout.fullAttention()));
   step.slidingAttention.emplace(plan(weights_.layout.slidingAttention()));
@@ -248,7 +252,8 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                                         .counters = s.gateCounters};
   const auto count = static_cast<uint32_t>(gates.size());
   ops::MessageGate::add(step.graph, buffers, std::span(inputs).first(count), geometry_.hiddenSize, step.rows,
-                        operators_.messageGate(inputs[0].weights.down.formatId, count, step.rows));
+                        operators_.messageGate(inputs[0].weights.down.formatId, count, step.rows,
+                                               step.buffers.splitFree));
 }
 
 // A decode step projects one row's keys and values side by side (keyValueProjection), each the bits of its own.
@@ -258,7 +263,7 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const Inkling2LoopAttentionWeights &mixer = weights_.layers[weightLayer].mixer;
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Inkling2LoopScratch &s = step.scratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const bool full = schedule_.full(application);
   const uint32_t rows = step.rows, kvLayer = step.attentionLayer++, kvWidth = schedule_.kvWidth;
   linear.addProjection(step.graph, inputs[0], mixer.inputProjection, b.fullPacked, rows, b.linearScratch);
@@ -387,8 +392,10 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
 }
 
 void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                      bool splitFree) const {
+  addHead(graph, splitFree ? operators_.scoreLinear() : operators_.linear(), std::move(hidden), std::move(logits),
+          rows, scratch, {});
 }
 
 void Inkling2LoopTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,

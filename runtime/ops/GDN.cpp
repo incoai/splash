@@ -221,10 +221,14 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
                 {SPLASH_GDN_SCAN_THREADS, 1, 1});
     }
     if (index < captures.size() && captures[index].tokens == end) {
-      if (codes)
+      if (codes) {
+        // The scan goes on from the codes decoded, so that the rows past a capture read the same state cold as in a
+        // request restored from it.
         StateCodec::addQuantize(graph, recurrentOut, captures[index].recurrent, codec);
-      else
+        StateCodec::addDequantize(graph, captures[index].recurrent, recurrentOut, codec);
+      } else {
         StateCodec::addCopy(graph, recurrentOut, captures[index].recurrent, codec);
+      }
     }
     convolution = convolutionOut;
     recurrent = recurrentOut;

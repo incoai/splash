@@ -226,9 +226,9 @@ LinearPlan LinearPlan::sums() const {
 }
 
 Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
-               std::shared_ptr<Int8PathsTaken> taken) noexcept
+               std::shared_ptr<Int8PathsTaken> taken, bool splitFree) noexcept
     : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
-      taken_(std::move(taken)) {}
+      taken_(std::move(taken)), splitFree_(splitFree) {}
 
 uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   if (shape.trellis)
@@ -256,6 +256,7 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
 }
 
 LinearPlan Linear::plan(LinearWorkload workload) const {
+  workload.splitFree = workload.splitFree || splitFree_;
   validate(workload);
   return LinearPlan(workload, selectProjection(calibration_, int8Activations_, step_, workload, {}));
 }
@@ -266,6 +267,7 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Proj
   return LinearPlan(workload, config, p.destination, p.isTrellis() ? p.rotation.block : 0);
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
+  w.splitFree = w.splitFree || splitFree_;
   validate(w);
   if (p.isTrellis())
     return LinearPlan(w, trellisProjection(calibration_, w, p.shape().formats.weightBits16), p.destination,
@@ -426,7 +428,8 @@ bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRo
 }
 
 LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  if (pairs(ffn, rows, chunkRows)) return plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows).input();
+  if (!splitFree_ && pairs(ffn, rows, chunkRows))
+    return plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows).input();
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
 
@@ -445,7 +448,9 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
 
 void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
                        uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
-  if (pairs(ffn, rows, chunkRows)) {
+  // A split-free SwiGLU runs gate then up at any rows, the plans a chunk past
+  // the decode tiles runs, so that a row's output is the same bits in any chunk.
+  if (!splitFree_ && pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
          .prepared = normalized},

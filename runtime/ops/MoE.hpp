@@ -325,6 +325,9 @@ struct MoeConfig final {
   FloatPlan router{};
   // Of a prefill chunk, each pass where its experts' formats take int8 rows (moe_int8.metal).
   bool int8Passes = false;
+  // No expert tile runs the column tile (MOE_CONSTANT_STAGED_ONLY), so that a route's bits do not follow how many rows
+  // the step routes to its expert: a score request's chunk.
+  bool stagedTiles = false;
   // One dispatch over all tiles of a block without loads, at most MOE_CHAINED_MAX_DOWN_COLUMNS down columns.
   bool chainedPasses = false;
   // The passes stage their decoded weights in threadgroup memory.
