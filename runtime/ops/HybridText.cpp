@@ -812,7 +812,11 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
 
   // K and V share the layer's format. The index format is independent,
   // including for the predictor and short multi-request batches.
-  auto append = [&](const MetalBuffer &x, const MetalBuffer &dest, const MetalBuffer &scales, bool index) {
+  // Without fine pages no table entry names one, and the binding only has to exist.
+  const MetalBuffer &fineKeys = cache.fineKeys ? cache.fineKeys : cache.keys;
+  const MetalBuffer &fineValues = cache.fineValues ? cache.fineValues : cache.values;
+  auto append = [&](const MetalBuffer &x, const MetalBuffer &dest, const MetalBuffer &scales, bool index,
+                    const MetalBuffer &fine = {}) {
     const uint32_t width = index ? SPARSE_INDEX_WIDTH : SPARSE_MQA_WIDTH;
     const bool bf16 = !index && !scaledKv, i8 = index && int8Index;
     requireBytes(dest, uint64_t{context_} * (index ? width : kv.bytes), "sparse cache");
@@ -821,6 +825,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       requireBytes(scales, uint64_t{context_} * scaleBytes, "sparse cache scales");
     }
     const std::string quantize = i8 ? "quantize_index_k" : "sparse_quantize_" + (index ? std::string("fp8") : kvName);
+    const bool bindFine = !index && (cache.kv == SparseKv::Int8 || cache.kv == SparseKv::Int4);
     const uint32_t groups = bf16 ? width / 256u : width / 128u;
     const uint32_t threads = i8 ? 32u : 128u;
     if (batchedLanes) {
@@ -830,6 +835,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         graph.add("sparse_store_batch", {x, dest}, p, {totalRows * groups, 1, 1});
       else
         graph.add(quantize + "_batch", {x, dest, scales}, p, {totalRows * groups, 1, 1}, {threads, 1, 1});
+      if (bindFine) graph.alsoBind(fine);
       graph.addresses(pageTables);
     } else {
       for (const auto &lane : lanes) {
@@ -839,11 +845,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
           graph.add("sparse_store", {src, dest, lane.pages}, p, {lane.rows * groups, 1, 1});
         else
           graph.add(quantize, {src, dest, scales, lane.pages}, p, {lane.rows * groups, 1, 1}, {threads, 1, 1});
+        if (bindFine) graph.alsoBind(fine);
       }
     }
   };
-  append(keys_, cache.keys, cache.keyScales, false);
-  append(values_, cache.values, cache.valueScales, false);
+  append(keys_, cache.keys, cache.keyScales, false, fineKeys);
+  append(values_, cache.values, cache.valueScales, false, fineValues);
   if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
   norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
   append(keys_, cache.index, cache.indexScales, true);
@@ -938,6 +945,17 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       }
     }
   }
+  if (cache.chosen) {
+    for (const auto &lane : lanes) {
+      // Rows with a shorter history take every key and choose none.
+      const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
+      if (dense >= lane.rows) continue;
+      graph.add("sparse_count_chosen",
+                {rowView(positions_, lane.rowOffset + dense, lane.rows - dense, SPARSE_KEYS * 4), lane.pages,
+                 cache.chosen},
+                {(lane.rows - dense) * SPARSE_KEYS / 16u / 128u, 1, 1}, {128, 1, 1});
+    }
+  }
   if (batchedLanes) {
     const uint32_t mqaSplits = mqaSplitCount(batchMaxKeys, totalRows);
     batchMeta.splits = mqaSplits;
@@ -947,6 +965,8 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
                   {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
                    mqaMeta_},
                   batchMeta, {mqaSplits, totalRows, 1}, {128, 1, 1});
+        graph.alsoBind(fineKeys);
+        graph.alsoBind(fineValues);
       } else {
         graph.add("sparse_mqa_split_bf16_batch",
                   {queries_, cache.keys, cache.values, positions_, mqaPartials_, mqaMeta_}, batchMeta,
@@ -960,6 +980,8 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       graph.add("sparse_mqa_" + kvName + "_batch",
                 {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
                 batchMeta, {1, totalRows, 1}, {128, 1, 1});
+      graph.alsoBind(fineKeys);
+      graph.alsoBind(fineValues);
       graph.addresses(pageTables);
     } else {
       graph.add("sparse_mqa_bf16_batch", {queries_, cache.keys, cache.values, positions_, expanded_}, batchMeta,
@@ -981,6 +1003,8 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
                     {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
                      mqaPartials_, mqaMeta_, lane.pages},
                     mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
+          graph.alsoBind(fineKeys);
+          graph.alsoBind(fineValues);
         } else {
           graph.add("sparse_mqa_split_bf16",
                     {laneQ, cache.keys, cache.values, lanePos, mqaPartials_, mqaMeta_, lane.pages},
@@ -992,6 +1016,8 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         graph.add("sparse_mqa_" + kvName,
                   {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
                   mqaParams, {1, lane.rows, 1}, {128, 1, 1});
+        graph.alsoBind(fineKeys);
+        graph.alsoBind(fineValues);
       } else {
         graph.add("sparse_mqa_bf16", {laneQ, cache.keys, cache.values, lanePos, laneOut, lane.pages}, mqaParams,
                   {1, lane.rows, 1}, {128, 1, 1});

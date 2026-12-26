@@ -838,13 +838,20 @@ kernel void sparse_quantize_fp8_batch(device const bfloat *input [[buffer(0)]], 
 
 // What the attention history holds a value as (ops::SparseKv). INT8 has an FP16
 // scale per 128 values, INT4 one per 32 that is signed, so that the largest of
-// them takes the sixteenth level.
+// them takes the sixteenth level. A new page's INT4 has four more bits a value,
+// sixteenths of a level, in a row of their own (--sparse-kv-window).
 constant constexpr uint KV_BF16 = 0, KV_FP8 = 1, KV_INT8 = 2, KV_INT4 = 3;
+
+inline float4x4 unpack_nibbles16(uint2 packed) {
+  const uint4 low(0u, 4u, 8u, 12u), high(16u, 20u, 24u, 28u);
+  return float4x4(float4((uint4(packed.x) >> low) & 15u) - 8.0f, float4((uint4(packed.x) >> high) & 15u) - 8.0f,
+                  float4((uint4(packed.y) >> low) & 15u) - 8.0f, float4((uint4(packed.y) >> high) & 15u) - 8.0f);
+}
 
 // Values 16 * vec to 16 * vec + 15 of half `half_d` (128 values) of a row.
 template <uint Kv>
-inline void unpack_kv16(device const uchar *codes, device const uchar *scales, uint slot, uint half_d, uint vec,
-                        threadgroup bfloat4 *dst) {
+inline void unpack_kv16(device const uchar *codes, device const uchar *scales, device const uchar *fine, uint slot,
+                        uint fine_slot, uint half_d, uint vec, threadgroup bfloat4 *dst) {
   if constexpr (Kv == KV_FP8) {
     const uint4 packed =
         reinterpret_cast<device const uint4 *>(codes + ulong(slot) * SPARSE_MQA_WIDTH + half_d * 128u)[vec];
@@ -866,18 +873,19 @@ inline void unpack_kv16(device const uchar *codes, device const uchar *scales, u
         reinterpret_cast<device const uint2 *>(codes + ulong(slot) * (SPARSE_MQA_WIDTH / 2u) + half_d * 64u)[vec];
     const float scale =
         float(reinterpret_cast<device const half *>(scales)[ulong(slot) * 8u + half_d * 4u + vec / 2u]);
-    const uint4 low(0u, 4u, 8u, 12u), high(16u, 20u, 24u, 28u);
-    dst[0] = bfloat4((float4((uint4(packed.x) >> low) & 15u) - 8.0f) * scale);
-    dst[1] = bfloat4((float4((uint4(packed.x) >> high) & 15u) - 8.0f) * scale);
-    dst[2] = bfloat4((float4((uint4(packed.y) >> low) & 15u) - 8.0f) * scale);
-    dst[3] = bfloat4((float4((uint4(packed.y) >> high) & 15u) - 8.0f) * scale);
+    float4x4 level = unpack_nibbles16(packed);
+    if (fine_slot != ~0u)
+      level += unpack_nibbles16(reinterpret_cast<device const uint2 *>(
+                   fine + ulong(fine_slot) * (SPARSE_MQA_WIDTH / 2u) + half_d * 64u)[vec]) * (1.0f / 16.0f);
+    for (uint i = 0; i < 4; ++i) dst[i] = bfloat4(level[i] * scale);
   }
 }
 
 // A threadgroup's 128 values into row `slot` from value `col - tid` on.
 template <uint Kv>
-inline void store_kv128(float value, device uchar *output, device uchar *scales, uint slot, uint col, uint tid,
-                        uint lane, uint sg, threadgroup float *peaks, threadgroup uchar *levels) {
+inline void store_kv128(float value, device uchar *output, device uchar *scales, device uchar *fine, uint slot,
+                        uint fine_slot, uint col, uint tid, uint lane, uint sg, threadgroup float *peaks,
+                        threadgroup uchar *levels) {
   device half *steps = reinterpret_cast<device half *>(scales);
   if constexpr (Kv == KV_INT8) {
     const float peak = simd_max(abs(value));
@@ -890,38 +898,56 @@ inline void store_kv128(float value, device uchar *output, device uchar *scales,
   } else {
     const float top = simd_max(value), bottom = simd_min(value);
     const half step = half(clamp((-bottom > top ? bottom : top) / -8.0f, -65504.0f, 65504.0f));
-    levels[tid] = step != 0.0h ? uchar(clamp(rint(value / float(step)) + 8.0f, 0.0f, 15.0f)) : uchar(8);
+    const float level = step != 0.0h ? value / float(step) : 0.0f;
+    const float code = clamp(rint(level) + 8.0f, 0.0f, 15.0f);
+    // The refining code goes into the byte's upper half.
+    levels[tid] = uchar(code) | (uchar(clamp(rint((level + 8.0f - code) * 16.0f) + 8.0f, 0.0f, 15.0f)) << 4);
     if (!lane) steps[ulong(slot) * 8u + col / 32u] = step;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!(tid & 1u))
-      output[ulong(slot) * (SPARSE_MQA_WIDTH / 2u) + col / 2u] = uchar(levels[tid] | (levels[tid + 1u] << 4));
+    if (!(tid & 1u)) {
+      const uint a = levels[tid], b = levels[tid + 1u];
+      output[ulong(slot) * (SPARSE_MQA_WIDTH / 2u) + col / 2u] = uchar((a & 15u) | (b << 4));
+      if (fine_slot != ~0u)
+        fine[ulong(fine_slot) * (SPARSE_MQA_WIDTH / 2u) + col / 2u] = uchar((a >> 4) | (b & 0xF0u));
+    }
   }
+}
+
+// Counts a row's chosen keys by page, every 16th of them.
+kernel void sparse_count_chosen(device const uint *positions [[buffer(0)]], device const uint *pages [[buffer(1)]],
+                                device atomic_uint *chosen [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  atomic_fetch_add_explicit(chosen + sparse_address(pages, positions[i * 16u]) / SPLASH_TARGET_KV_BLOCK_TOKENS, 1u,
+                            memory_order_relaxed);
 }
 
 template <uint Kv>
 kernel void sparse_quantize_kv(device const bfloat *input [[buffer(0)]], device uchar *output [[buffer(1)]],
                                device uchar *scales [[buffer(2)]], device const uint *pages [[buffer(3)]],
-                               constant SparseRows &p [[buffer(4)]], uint i [[thread_position_in_grid]],
+                               constant SparseRows &p [[buffer(4)]], device uchar *fine [[buffer(5)]],
+                               uint i [[thread_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float peaks[4];
   threadgroup uchar levels[128];
-  const uint slot = sparse_address(pages, p.first_position + i / SPARSE_MQA_WIDTH + p.slot_bias);
-  store_kv128<Kv>(float(input[i]), output, scales, slot, i % SPARSE_MQA_WIDTH, tid, lane, sg, peaks, levels);
+  const uint position = p.first_position + i / SPARSE_MQA_WIDTH + p.slot_bias;
+  store_kv128<Kv>(float(input[i]), output, scales, fine, sparse_address(pages, position),
+                  sparse_fine_address(pages, position), i % SPARSE_MQA_WIDTH, tid, lane, sg, peaks, levels);
 }
 
 template <uint Kv>
 kernel void sparse_quantize_kv_batch(device const bfloat *input [[buffer(0)]], device uchar *output [[buffer(1)]],
                                      device uchar *scales [[buffer(2)]], constant SparseBatchRows &p [[buffer(3)]],
-                                     constant ulong *page_tables [[buffer(4)]], uint i [[thread_position_in_grid]],
+                                     device uchar *fine [[buffer(4)]], constant ulong *page_tables [[buffer(5)]],
+                                     uint i [[thread_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float peaks[4];
   threadgroup uchar levels[128];
   const SparseRowMeta rm = p.row[i / SPARSE_MQA_WIDTH];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  const uint slot = sparse_address(pages, rm.position + p.slot_bias);
-  store_kv128<Kv>(float(input[i]), output, scales, slot, i % SPARSE_MQA_WIDTH, tid, lane, sg, peaks, levels);
+  const uint position = rm.position + p.slot_bias;
+  store_kv128<Kv>(float(input[i]), output, scales, fine, sparse_address(pages, position),
+                  sparse_fine_address(pages, position), i % SPARSE_MQA_WIDTH, tid, lane, sg, peaks, levels);
 }
 
 template [[host_name("sparse_quantize_int8")]] kernel decltype(sparse_quantize_kv<KV_INT8>) sparse_quantize_kv<KV_INT8>;
@@ -1380,6 +1406,7 @@ struct SparseMqaTile {
     alignas(16) bfloat probs[SPARSE_QUERY_HEADS * 32];
   };
   uint slots[32];
+  uint fine_slots[32];
   float row_max[SPARSE_QUERY_HEADS];
   float row_sum[SPARSE_QUERY_HEADS];
   float row_scale[SPARSE_QUERY_HEADS];
@@ -1390,7 +1417,8 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
                             device const uchar *values, device const uchar *value_scales,
                             device const uint *positions, device bfloat *output, device float *partials,
                             device float2 *meta, device const uint *pages, uint end, uint splits_arg, uint slot_bias,
-                            uint2 group, uint tid, uint lane, uint sg, threadgroup SparseMqaTile &tile) {
+                            uint2 group, uint tid, uint lane, uint sg, threadgroup SparseMqaTile &tile,
+                            device const uchar *fine_keys = nullptr, device const uchar *fine_values = nullptr) {
   const uint split = Split ? group.x : 0u;
   const uint splits = Split ? splits_arg : 1u;
   const uint row = group.y;
@@ -1435,7 +1463,8 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
     o_acc1[i] = 0.0f;
   }
 
-  auto gather_kv_half = [&](device const uchar *src, device const uchar *src_scales, uint block_keys, uint half_d) {
+  auto gather_kv_half = [&](device const uchar *src, device const uchar *src_scales, device const uchar *src_fine,
+                            uint block_keys, uint half_d) {
     if constexpr (Kv != KV_BF16) {
       // 32 rows x 8 groups of 16 values = 256 loads = 2 per thread.
       for (uint i = tid; i < 32 * 8; i += 128) {
@@ -1443,7 +1472,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
         const uint vec = i & 7u;
         threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(tile.kv) + i * 4;
         if (k_idx < block_keys) {
-          unpack_kv16<Kv>(src, src_scales, tile.slots[k_idx], half_d, vec, dst);
+          unpack_kv16<Kv>(src, src_scales, src_fine, tile.slots[k_idx], tile.fine_slots[k_idx], half_d, vec, dst);
         } else {
           dst[0] = bfloat4(bfloat(0.0f));
           dst[1] = bfloat4(bfloat(0.0f));
@@ -1471,6 +1500,8 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
     if (tid < 32) {
       const uint pos = tid < block_keys ? (end <= SPARSE_KEYS ? (j + tid) : row_pos[j + tid]) : 0u;
       tile.slots[tid] = tid < block_keys ? sparse_address(pages, pos + slot_bias) : 0u;
+      if constexpr (Kv == KV_INT4)
+        tile.fine_slots[tid] = tid < block_keys ? sparse_fine_address(pages, pos + slot_bias) : ~0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1479,7 +1510,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
     for (ushort i = 0; i < qk_acc.get_capacity(); ++i) qk_acc[i] = 0.0f;
 
     for (uint half_d = 0; half_d < 2; ++half_d) {
-      gather_kv_half(keys, key_scales, block_keys, half_d);
+      gather_kv_half(keys, key_scales, fine_keys, block_keys, half_d);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       auto q_s0 = q_tensor.template slice<64, 16>(int(half_d * 128u), 0);
       auto k_s0 = kv_tensor.template slice<64, 32>(0, 0);
@@ -1532,12 +1563,12 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
       o_acc0[i] *= sc;
       o_acc1[i] *= sc;
     }
-    gather_kv_half(values, value_scales, block_keys, 0);
+    gather_kv_half(values, value_scales, fine_values, block_keys, 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     pv_op.run(p_tensor, v_tensor, o_acc0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    gather_kv_half(values, value_scales, block_keys, 1);
+    gather_kv_half(values, value_scales, fine_values, block_keys, 1);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     pv_op.run(p_tensor, v_tensor, o_acc1);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1584,12 +1615,15 @@ kernel void sparse_mqa_kv(device bfloat *query [[buffer(0)]], device const uchar
                            device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],
                            device const uchar *value_scales [[buffer(4)]], device const uint *positions [[buffer(5)]],
                            device bfloat *output [[buffer(6)]], device const uint *pages [[buffer(7)]],
-                           constant SparseRows &p [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                           constant SparseRows &p [[buffer(8)]], device const uchar *fine_keys [[buffer(9)]],
+                           device const uchar *fine_values [[buffer(10)]],
+                           uint2 group [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
   sparse_mqa_core<false, Kv>(query, keys, key_scales, values, value_scales, positions, output, nullptr, nullptr,
-                               pages, p.first_position + group.y + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
+                               pages, p.first_position + group.y + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile,
+                               fine_keys, fine_values);
 }
 
 kernel void sparse_mqa_split_bf16(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -1609,12 +1643,15 @@ kernel void sparse_mqa_split_kv(device bfloat *query [[buffer(0)]], device const
                                  device const uchar *value_scales [[buffer(4)]],
                                  device const uint *positions [[buffer(5)]], device float *partials [[buffer(6)]],
                                  device float2 *meta [[buffer(7)]], device const uint *pages [[buffer(8)]],
-                                 constant SparseRows &p [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
+                                 constant SparseRows &p [[buffer(9)]], device const uchar *fine_keys [[buffer(10)]],
+                                 device const uchar *fine_values [[buffer(11)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
   sparse_mqa_core<true, Kv>(query, keys, key_scales, values, value_scales, positions, nullptr, partials, meta, pages,
-                              p.first_position + group.y + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
+                              p.first_position + group.y + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile,
+                              fine_keys, fine_values);
 }
 
 // Batched multi-lane MQA kernels: all active lanes' rows run in 1 dispatch
@@ -1637,14 +1674,18 @@ kernel void sparse_mqa_kv_batch(device bfloat *query [[buffer(0)]], device const
                                  device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],
                                  device const uchar *value_scales [[buffer(4)]],
                                  device const uint *positions [[buffer(5)]], device bfloat *output [[buffer(6)]],
-                                 constant SparseBatchRows &p [[buffer(7)]], constant ulong *page_tables [[buffer(8)]],
+                                 constant SparseBatchRows &p [[buffer(7)]],
+                                 device const uchar *fine_keys [[buffer(8)]],
+                                 device const uchar *fine_values [[buffer(9)]],
+                                 constant ulong *page_tables [[buffer(10)]],
                                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup SparseMqaTile tile;
   const SparseRowMeta rm = p.row[group.y];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<false, Kv>(query, keys, key_scales, values, value_scales, positions, output, nullptr, nullptr,
-                               pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
+                               pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile, fine_keys,
+                               fine_values);
 }
 
 kernel void sparse_mqa_split_bf16_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -1672,7 +1713,9 @@ kernel void sparse_mqa_split_kv_batch(device bfloat *query [[buffer(0)]], device
                                        device const uint *positions [[buffer(5)]],
                                        device float *partials [[buffer(6)]], device float2 *meta [[buffer(7)]],
                                        constant SparseBatchRows &p [[buffer(8)]],
-                                       constant ulong *page_tables [[buffer(9)]],
+                                       device const uchar *fine_keys [[buffer(9)]],
+                                       device const uchar *fine_values [[buffer(10)]],
+                                       constant ulong *page_tables [[buffer(11)]],
                                        uint2 group [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]],
@@ -1681,7 +1724,8 @@ kernel void sparse_mqa_split_kv_batch(device bfloat *query [[buffer(0)]], device
   const SparseRowMeta rm = p.row[group.y];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<true, Kv>(query, keys, key_scales, values, value_scales, positions, nullptr, partials, meta, pages,
-                              rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
+                              rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile, fine_keys,
+                              fine_values);
 }
 
 #define SPARSE_MQA_KV(Name, Kv)                                                                                    \

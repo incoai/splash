@@ -97,6 +97,10 @@ struct NemoProposalDist final {
 struct NemoKv final {
   ops::SparseKv target = ops::SparseKv::Fp8;
   ops::SparseKv predictor = ops::SparseKv::Fp8;
+  // The newest tokens whose INT4 keys and values have four more bits each; 0 for none.
+  uint32_t window = 0;
+  // As many tokens behind the window keep theirs, in the pages attention chose keys of most often for their age.
+  uint32_t kept = 0;
   bool operator==(const NemoKv &) const = default;
 };
 
@@ -271,6 +275,8 @@ public:
   [[nodiscard]] std::vector<std::span<std::byte>> pageSpans(uint32_t page) const;
   // Their bytes, also while the K/V history is released.
   [[nodiscard]] uint64_t pageSpanBytes() const noexcept;
+  // Forgets the refining bits of a page whose spans were written from outside.
+  void coarsenPage(uint32_t page) const;
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);

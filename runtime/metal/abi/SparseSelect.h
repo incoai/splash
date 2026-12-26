@@ -8,10 +8,22 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 
+// An entry of a lane's page table: the page and, above it, one more than the
+// slot that refines the page's INT4 keys and values, or 0.
+#define SPARSE_PAGE_BITS 20u
+#define SPARSE_MAX_FINE_PAGES 4095u
+
 #ifdef __METAL_VERSION__
 inline uint sparse_address(device const uint *pages, uint position) {
   constexpr uint size = SPLASH_TARGET_KV_BLOCK_TOKENS;
-  return pages[position / size] * size + position % size;
+  return (pages[position / size] & ((1u << SPARSE_PAGE_BITS) - 1u)) * size + position % size;
+}
+
+// The position's row in the refining buffers, or ~0.
+inline uint sparse_fine_address(device const uint *pages, uint position) {
+  constexpr uint size = SPLASH_TARGET_KV_BLOCK_TOKENS;
+  const uint fine = pages[position / size] >> SPARSE_PAGE_BITS;
+  return fine ? (fine - 1u) * size + position % size : ~0u;
 }
 #endif
 

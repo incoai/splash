@@ -242,8 +242,6 @@ void sparseKvFormats(MetalBackend &backend) {
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS, width = SPARSE_MQA_WIDTH;
   constexpr uint32_t rows = 5, keys = page + 9, query = SPARSE_QUERY_HEADS * width;
   const auto pages = sharedBuffer(backend, 8);
-  static_cast<uint32_t *>(pages.contents())[0] = 1;
-  static_cast<uint32_t *>(pages.contents())[1] = 0;
   const auto tables = std::make_shared<const std::vector<MetalBuffer>>(std::vector<MetalBuffer>{pages});
   std::mt19937 rng(47);
   std::normal_distribution<float> normal;
@@ -267,12 +265,18 @@ void sparseKvFormats(MetalBackend &backend) {
   splitBatch.splits = 2;
   const auto slot = [&](uint32_t pos) { return (1 - pos / page) * page + pos % page; };
 
-  for (const SparseKv kv : {SparseKv::Fp8, SparseKv::Int8, SparseKv::Int4}) {
+  // The last has four more bits a value for the first page's keys, in the second slot, and none for the next page's.
+  for (const auto [kv, refined] : {std::pair{SparseKv::Fp8, false}, std::pair{SparseKv::Int8, false},
+                                   std::pair{SparseKv::Int4, false}, std::pair{SparseKv::Int4, true}}) {
+    static_cast<uint32_t *>(pages.contents())[0] = 1 | (refined ? 2u << SPARSE_PAGE_BITS : 0u);
+    static_cast<uint32_t *>(pages.contents())[1] = 0;
     const auto &format = splash::ops::sparseKvFormat(kv);
     const std::string name(format.name);
-    MetalBuffer codes[2], scales[2], rounded[2], batchCodes[2], batchScales[2];
+    MetalBuffer codes[2], scales[2], rounded[2], batchCodes[2], batchScales[2], fine[2], batchFine[2];
     CommandGraph graph;
     for (uint32_t part = 0; part < 2; ++part) {
+      fine[part] = zeros(backend, 2 * page * width / 2);
+      batchFine[part] = zeros(backend, 2 * page * width / 2);
       codes[part] = zeros(backend, 2 * page * format.bytes);
       scales[part] = zeros(backend, 2 * page * format.scaleBytes);
       batchCodes[part] = zeros(backend, 2 * page * format.bytes);
@@ -281,8 +285,10 @@ void sparseKvFormats(MetalBackend &backend) {
       const auto x = backend.view(raw, uint64_t{part} * keys * width * 2, uint64_t{keys} * width * 2);
       graph.add("sparse_quantize_" + name, {x, codes[part], scales[part], pages}, store,
                 {keys * width / 128, 1, 1}, {128, 1, 1});
+      if (kv != SparseKv::Fp8) graph.alsoBind(fine[part]);
       graph.add("sparse_quantize_" + name + "_batch", {x, batchCodes[part], batchScales[part]}, batchStore,
                 {batchStore.total_rows * width / 128, 1, 1}, {128, 1, 1});
+      if (kv != SparseKv::Fp8) graph.alsoBind(batchFine[part]);
       graph.addresses(tables);
     }
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
@@ -318,6 +324,19 @@ void sparseKvFormats(MetalBackend &backend) {
             value = level * unit;
             // The end of the range opposite an INT4 peak stops a level short.
             step = std::abs(unit) * (kv == SparseKv::Int4 && level == 7 ? 2.0F : 1.0F);
+            const uint64_t byte = (page + k) * width / 2 + c / 2;
+            const auto *bitsOf = static_cast<const uint8_t *>(fine[part].contents());
+            if (refined && k < page) {
+              const int sixteenths = int(bitsOf[byte] >> (c % 2 * 4) & 15) - 8;
+              value += sixteenths * unit / 16;
+              // Half a level away the code stops a sixteenth short, and past the last level it stops at 7.
+              step = std::abs(unit) * (level == 7 && sixteenths == 7 ? 1.2F : 0.126F);
+              if (k < batchStore.total_rows)
+                require(bitsOf[byte] == static_cast<const uint8_t *>(batchFine[part].contents())[byte],
+                        "refining bits through an address table differ");
+            } else if (kv != SparseKv::Fp8 && k < page) {
+              require(!bitsOf[byte], "a page without a slot wrote refining bits");
+            }
           }
           require(std::abs(value - widenBfloat16(src[c])) <= step * 0.505F, name + " KV is over half a step off");
           bits(rounded[part])[at * width + c] = roundBfloat16(value);
@@ -331,21 +350,29 @@ void sparseKvFormats(MetalBackend &backend) {
     const auto partials = sharedBuffer(backend, uint64_t{rows} * 2 * query * 4);
     const auto meta = sharedBuffer(backend, uint64_t{rows} * 2 * SPARSE_QUERY_HEADS * 8);
     CommandGraph attend;
+    const auto bindFine = [&] {
+      attend.alsoBind(fine[0]);
+      attend.alsoBind(fine[1]);
+    };
     attend.add("sparse_mqa_bf16", {q, rounded[0], rounded[1], positions, expected, pages}, range, {1, rows, 1},
                {128, 1, 1});
     attend.add("sparse_mqa_" + name, {q, codes[0], scales[0], codes[1], scales[1], positions, out, pages}, range,
                {1, rows, 1}, {128, 1, 1});
+    bindFine();
     attend.add("sparse_mqa_" + name + "_batch", {q, codes[0], scales[0], codes[1], scales[1], positions, batchOut},
                batch, {1, rows, 1}, {128, 1, 1});
+    bindFine();
     attend.addresses(tables);
     attend.add("sparse_mqa_split_" + name,
                {q, codes[0], scales[0], codes[1], scales[1], positions, partials, meta, pages}, splitRange,
                {2, rows, 1}, {128, 1, 1});
+    bindFine();
     attend.add("sparse_mqa_reduce", {partials, meta, splitOut}, splitRange, {SPARSE_QUERY_HEADS, rows, 1},
                {width, 1, 1});
     attend.add("sparse_mqa_split_" + name + "_batch",
                {q, codes[0], scales[0], codes[1], scales[1], positions, partials, meta}, splitBatch, {2, rows, 1},
                {128, 1, 1});
+    bindFine();
     attend.addresses(tables);
     attend.add("sparse_mqa_reduce", {partials, meta, splitBatchOut}, splitRange, {SPARSE_QUERY_HEADS, rows, 1},
                {width, 1, 1});

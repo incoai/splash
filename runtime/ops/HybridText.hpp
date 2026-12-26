@@ -158,6 +158,10 @@ struct SparseHistory final {
   metal::MetalBuffer index, indexScales;
   // Of the keys and values; BF16 leaves their scales empty.
   SparseKv kv = SparseKv::Fp8;
+  // Four more bits a value for the INT4 pages whose table entries name a slot here; empty where none do.
+  metal::MetalBuffer fineKeys = {}, fineValues = {};
+  // How often each page's keys were chosen, a count a page of the pool; empty where nobody asks.
+  metal::MetalBuffer chosen = {};
 };
 
 // Scratch belongs to one command at a time. Each layer consumes the preceding

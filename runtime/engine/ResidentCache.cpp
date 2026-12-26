@@ -68,6 +68,7 @@ void ResidentPageFormat::scatterPage(std::span<const std::byte> payload, const R
     std::copy_n(payload.begin(), span.size(), span.begin());
     payload = payload.subspan(span.size());
   }
+  pages.target.coarsenPage(block.front());
 }
 
 ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::ResidentDecoder &target,

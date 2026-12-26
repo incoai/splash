@@ -2139,6 +2139,21 @@ bool NemoChonk::readsExperts(uint64_t expertMemoryBytes) noexcept {
   return expertMemoryBytes > 0 && expertMemoryBytes < totalExpertMemoryBytes();
 }
 
+// The slots of a window: its tokens, those kept behind it, what one command appends and each lane's partial pages.
+static uint32_t finePageCount(const NemoKv &kv, uint64_t rows, uint32_t lanes) {
+  if (!kv.window) return 0;
+  const uint64_t pages =
+      (uint64_t{kv.window} + kv.kept + rows + kv::kPageTokens - 1) / kv::kPageTokens + 2 * uint64_t{lanes};
+  return static_cast<uint32_t>(std::min<uint64_t>(pages, SPARSE_MAX_FINE_PAGES));
+}
+
+static uint64_t finePageBytes(const NemoLayout &layout) {
+  const uint64_t layers =
+      (layout.kv.target == ops::SparseKv::Int4 ? static_cast<uint64_t>(std::ranges::count(kLayers, '*')) : 0u) +
+      (layout.hasPredictor && layout.kv.predictor == ops::SparseKv::Int4);
+  return layers * kv::kPageTokens * SPARSE_MQA_WIDTH;
+}
+
 uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, NemoLayout layout, bool externalDraft,
                                    uint32_t imagePatches, bool streamedExperts) {
   if (!lanes || lanes > maximumLanes)
@@ -2173,7 +2188,8 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, NemoLayout 
                                       ? (expertLayers - 1) * kExpertInt8BaseBytes + kMaxExpertInt8CorrectionBytes
                                       : 0;
   return base + longContextScratch + extraLanes + draftExtra + prefillGroupScratch + draftGroupScratch +
-         expertMetadata + uint64_t{poolPageCount(context, lanes)} * pageBytes(layout);
+         expertMetadata + uint64_t{poolPageCount(context, lanes)} * pageBytes(layout) +
+         finePageCount(layout.kv, uint64_t{chunkRows} * groupChunks, lanes) * finePageBytes(layout);
 }
 
 uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, NemoLayout layout, uint64_t expertMemoryBytes,
@@ -2315,6 +2331,13 @@ struct NemoChonk::Impl final {
     return backend.submitCommandAsync(graph.command(), std::move(completion));
   }
   std::vector<ops::SparseHistory> history;
+  // The window's slots, taken in turn: the page each refines, and each page's slot plus one.
+  std::vector<uint32_t> finePages, fineSlots;
+  uint32_t nextFine = 0;
+  // With kept pages: how often each page's keys were chosen, and the count of pages begun when each slot was taken.
+  MetalBuffer chosenKeys;
+  std::vector<uint64_t> fineStarts;
+  uint64_t pagesBegun = 0;
   bool kvHistoryReleased = false;
   MetalBuffer prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden;
   MetalBuffer draftRowParams, packVerifyMeta, packCacheMeta, gatherIndices;
@@ -2904,6 +2927,22 @@ struct NemoChonk::Impl final {
                          cache("predictor index", positions * SPARSE_INDEX_WIDTH),
                          cache("predictor index scales", indexScaleBytes), kvFormats.predictor});
     }
+    if (const uint32_t slots = finePageCount(kvFormats, uint64_t{capacity} * prefillChunks, numLanes)) {
+      if (kvFormats.kept) {
+        chosenKeys = shared(backend, uint64_t{poolPages} * 4, "sparse key choices");
+        std::memset(chosenKeys.contents(), 0, chosenKeys.sizeBytes());
+        for (size_t i = 0; i < targetSparse; ++i) history[i].chosen = chosenKeys;
+      }
+      fineStarts.assign(slots, 0u);
+      finePages.assign(slots, UINT32_MAX);
+      fineSlots.assign(poolPages, 0u);
+      const uint64_t bytes = uint64_t{slots} * kv::kPageTokens * (SPARSE_MQA_WIDTH / 2);
+      for (auto &layer : history) {
+        if (layer.kv != ops::SparseKv::Int4) continue;
+        layer.fineKeys = cache("fine sparse keys", bytes);
+        layer.fineValues = cache("fine sparse values", bytes);
+      }
+    }
 
     // Collect every non-KV base buffer (excluding aliases/views) so idle and
     // POST /v1/memory/release free all workspace scratch alongside WeightImages.
@@ -3018,20 +3057,72 @@ struct NemoChonk::Impl final {
     if (kvHistoryReleased) return;
     for (const auto &layer : history) {
       for (const MetalBuffer &buffer :
-           {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
+           {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales,
+            layer.fineKeys, layer.fineValues}) {
         if (buffer) backend.releaseMemory(buffer);
       }
     }
+    std::ranges::fill(finePages, UINT32_MAX);
+    std::ranges::fill(fineSlots, 0u);
     kvHistoryReleased = true;
+  }
+
+  // The slot a new page takes: a free one, else the one behind the window whose page was chosen least for its age, or
+  // the oldest where none is behind it.
+  // The window ends where the command begins: nothing has chosen from the pages the command itself starts.
+  uint32_t takeSlot(uint64_t commandStart) {
+    const uint32_t slots = static_cast<uint32_t>(finePages.size());
+    if (!chosenKeys) return std::exchange(nextFine, (nextFine + 1) % slots);
+    const auto *chosen = static_cast<const uint32_t *>(chosenKeys.contents());
+    const uint64_t window = kvFormats.window / kv::kPageTokens;
+    uint32_t least = UINT32_MAX, oldest = 0;
+    double leastScore = 0;
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+      if (finePages[slot] == UINT32_MAX) return slot;
+      if (fineStarts[slot] < fineStarts[oldest]) oldest = slot;
+      if (fineStarts[slot] + window >= commandStart) continue;
+      const uint64_t age = commandStart - fineStarts[slot];
+      const double score = double(chosen[finePages[slot]]) / double(age);
+      if (least == UINT32_MAX || score < leastScore) least = slot, leastScore = score;
+    }
+    return least == UINT32_MAX ? oldest : least;
+  }
+
+  // Gives slots to the pages each lane of the batch starts; the pages that held them are INT4 alone from then on.
+  // Before any page table of the batch is written, as one lane may take another's slots.
+  void refinePages(std::span<const LaneSubmit> batch) {
+    if (finePages.empty()) return;
+    const uint64_t commandStart = pagesBegun;
+    for (const auto &item : batch) {
+      const uint32_t begin = lanes[item.lane].used;
+      const uint32_t end = begin + static_cast<uint32_t>(item.tokens.size()) + item.proposals;
+      for (uint32_t i = (begin + kv::kPageTokens - 1) / kv::kPageTokens; i * kv::kPageTokens < end; ++i) {
+        const uint32_t page = item.pages[i];
+        if (fineSlots[page]) finePages[fineSlots[page] - 1] = UINT32_MAX;
+        const uint32_t slot = takeSlot(commandStart);
+        if (finePages[slot] != UINT32_MAX) fineSlots[finePages[slot]] = 0;
+        finePages[slot] = page;
+        fineSlots[page] = slot + 1;
+        fineStarts[slot] = pagesBegun++;
+        if (chosenKeys) static_cast<uint32_t *>(chosenKeys.contents())[page] = 0;
+      }
+    }
+  }
+
+  void writePageTable(const Lane &lane, std::span<const uint32_t> pages) const {
+    auto *table = static_cast<uint32_t *>(lane.pages.contents());
+    for (size_t i = 0; i < pages.size(); ++i)
+      table[i] = pages[i] | (fineSlots.empty() ? 0u : fineSlots[pages[i]] << SPARSE_PAGE_BITS);
   }
 
   void restoreKvHistory(const metal::AllocationAdmission &admit) {
     if (!kvHistoryReleased) return;
     std::vector<MetalBuffer> buffers;
-    buffers.reserve(history.size() * 6u);
+    buffers.reserve(history.size() * 8u);
     for (const auto &layer : history) {
       for (const MetalBuffer &buffer :
-           {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
+           {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales,
+            layer.fineKeys, layer.fineValues}) {
         if (buffer) buffers.push_back(buffer);
       }
     }
@@ -3482,11 +3573,12 @@ struct NemoChonk::Impl final {
     std::array<uint32_t, maximumLanes> laneCapNeed{};
     uint32_t nextCapRow = 0;
     uint32_t runningOffset = 0;
+    refinePages(batch);
     for (const auto &item : batch) {
       auto &L = lanes[item.lane];
       const uint32_t rows = static_cast<uint32_t>(item.tokens.size());
       const auto usedPages = item.pages.first((L.used + rows + kv::kPageTokens - 1) / kv::kPageTokens);
-      std::memcpy(L.pages.contents(), usedPages.data(), usedPages.size_bytes());
+      writePageTable(L, usedPages);
       L.batchRowOffset = runningOffset;
       L.batchRows = rows;
       L.lastStartPos = L.used;
@@ -3922,11 +4014,12 @@ struct NemoChonk::Impl final {
     // Reject the whole batch before writing IDs or leaving any lane pending.
     auto *targetIdPtr = static_cast<uint32_t *>(targetIds.contents());
     totalRows = 0;
+    refinePages(batch);
     for (const auto &item : batch) {
       auto &L = lanes[item.lane];
       const uint32_t rows = static_cast<uint32_t>(item.tokens.size()) + item.proposals;
       const auto usedPages = item.pages.first((L.used + rows + kv::kPageTokens - 1) / kv::kPageTokens);
-      std::memcpy(L.pages.contents(), usedPages.data(), usedPages.size_bytes());
+      writePageTable(L, usedPages);
       std::memcpy(targetIdPtr + totalRows, item.tokens.data(), item.tokens.size_bytes());
       L.batchRowOffset = totalRows;
       L.batchRows = rows;
@@ -4908,12 +5001,20 @@ uint64_t NemoChonk::pageSpanBytes() const noexcept {
   return bytes;
 }
 
+void NemoChonk::coarsenPage(uint32_t page) const {
+  if (impl_->fineSlots.empty() || !impl_->fineSlots.at(page)) return;
+  impl_->finePages[impl_->fineSlots[page] - 1] = UINT32_MAX;
+  impl_->fineSlots[page] = 0;
+}
+
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {
+  coarsenPage(to);
   const auto source = pageSpans(from), target = pageSpans(to);
   for (size_t i = 0; i < source.size(); ++i) std::memmove(target[i].data(), source[i].data(), source[i].size());
 }
 
 void NemoChonk::clearPage(uint32_t page) {
+  coarsenPage(page);
   for (const auto span : pageSpans(page)) std::memset(span.data(), 0, span.size());
 }
 
