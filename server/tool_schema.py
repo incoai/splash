@@ -112,19 +112,25 @@ class ToolPolicy:
 
     def declared_name(self, name, namespaces=False):
         """The one declared tool `name` names, or None. With `namespaces`, an unmatched
-        NAMESPACE.NAME is NAME, unless another tool is in NAMESPACE, is it, or ends in both."""
+        A.B resolves to the one side that matches a declared tool, unless another tool
+        is in namespace A, matches the other side, or ends in both."""
         matches = self._matches(name)
-        namespace, dot, function = name.partition(".")
+        head, dot, tail = name.partition(".")
         if (
             not matches
             and namespaces
             and dot
-            and namespace.casefold() not in self._namespaces
+            and head.casefold() not in self._namespaces
         ):
-            matches = self._matches(function)
-            letters = _letters(name)
-            ends = [tool for tool in self.names if _letters(tool).endswith(letters)]
-            if not {*self._matches(namespace), *ends} <= set(matches):
+            head_matches = self._matches(head)
+            tail_matches = self._matches(tail)
+            matches = tail_matches or head_matches
+            ends = (
+                [tool for tool in self.names if _letters(tool).endswith(_letters(name))]
+                if _letters(head) and _letters(tail)
+                else []
+            )
+            if not {*head_matches, *tail_matches, *ends} <= set(matches):
                 return None
         return matches[0] if len(matches) == 1 else None
 

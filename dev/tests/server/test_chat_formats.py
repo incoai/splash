@@ -3385,13 +3385,22 @@ class MuseCallReadingTests(unittest.TestCase):
         self.assertEqual([call["function"]["name"] for call in calls], ["time"])
 
     def test_a_call_names_a_declared_tool_by_its_header_or_its_block(self):
-        names = "read write fs.read mcp__fs__read x_git_read Glob GLOB".split()
+        names = (
+            "read write ls utils read_file fs fs.read mcp__fs__read x_git_read Glob GLOB"
+        ).split()
         policy = tool_policy(dict.fromkeys(names, {"type": "object"}))
         for recipient, invoked, name in (
             ("read.read", "read.read", "read"),
             ("Tools.Read", "Tools.Read", "read"),
             ("tools.fs.read", "tools.fs.read", "fs.read"),
+            ("write.command", "write.command", "write"),
+            ("Write.Command", "Write.Command", "write"),
+            ("ls.", "ls.", "ls"),
+            ("read.file", "read.file", "read.file"),
+            ("glob.run", "glob.run", "glob.run"),
+            ("Glob.run", "Glob.run", "Glob"),
             ("fs.write", "fs.write", "fs.write"),
+            ("fs.command", "fs.command", "fs.command"),
             ("write.read", "write.read", "write.read"),
             ("tools.glob", "tools.glob", "tools.glob"),
             ("write.read", "read", "read"),
