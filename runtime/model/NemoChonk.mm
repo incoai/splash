@@ -2061,7 +2061,7 @@ NemoLayout NemoChonk::weightLayout(const std::filesystem::path &directory) {
     uint64_t saved = 0;
     if (quantized) {
       for (const auto &tensor : headers.file().tensors())
-        if (tensor.name != "token_embd.weight" && tensor.name.find("_exps.") == std::string::npos &&
+        if (tensor.name.find("_exps.") == std::string::npos &&
             (tensor.type == kGgmlQ4K || tensor.type == kGgmlQ5K))
           saved += tensor.elements() / 32u * 34u - tensor.bytes;
       trunkSavedBytes = saved;
