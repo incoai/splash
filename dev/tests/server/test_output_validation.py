@@ -394,5 +394,78 @@ class OutputValidationTests(unittest.TestCase):
                     harness.close()
 
 
+class StopSearchTests(unittest.TestCase):
+    def test_first_character_skip_matches_kmp_across_edge_cases(self):
+        # Single-char stops, overlapping stops, repeated prefixes, and cross-chunk splits.
+        cases = (
+            (("\n",), ["abc", "def\nghi"], ("\n", 4), 1),
+            (("abc", "bc"), ["xabc"], ("abc", 3), 3),
+            (("aaa",), ["ba", "aa"], ("aaa", 3), 3),
+            (("ababc",), ["xabab", "abc"], ("ababc", 5), 5),
+            (("```", "\n\nHuman:"), ["hello ", "`", "`", "`world"], ("```", 8), 3),
+            (("stop",), ["", "no hit here", "st"], None, 2),
+        )
+        for stops, chunks, expected, expected_held in cases:
+            with self.subTest(stops=stops, chunks=chunks):
+                searcher = model_output.StopSearch(stops)
+                found = None
+                for chunk in chunks:
+                    found = searcher.search(chunk)
+                    if found is not None:
+                        break
+                self.assertEqual(found, expected)
+                self.assertEqual(searcher.held, expected_held)
+                searcher.reset()
+                self.assertEqual(searcher.held, 0)
+
+    def test_differential_against_naive_earliest_match(self):
+        import random
+
+        rng = random.Random(2026)
+        alphabet = "ab\n<"
+        for _ in range(150):
+            stops = tuple(
+                "".join(rng.choices(alphabet, k=rng.randint(1, 6)))
+                for _ in range(rng.randint(1, 4))
+            )
+            chunks = [
+                "".join(rng.choices(alphabet, k=rng.randint(0, 12)))
+                for _ in range(rng.randint(1, 8))
+            ]
+            searcher = model_output.StopSearch(stops)
+            seen = ""
+            actual = None
+            expected = None
+            for chunk in chunks:
+                seen += chunk
+                actual = searcher.search(chunk)
+                # Reference: earliest stop start position in `seen` whose end falls in `seen`.
+                best_start = None
+                best_stop = None
+                for stop in stops:
+                    pos = seen.find(stop)
+                    if pos >= 0 and (best_start is None or pos < best_start):
+                        best_start = pos
+                        best_stop = stop
+                if best_start is not None:
+                    expected = (best_stop, len(seen) - best_start)
+                self.assertEqual(actual, expected)
+                if actual is not None:
+                    break
+                expected_held = max(
+                    (
+                        n
+                        for stop in stops
+                        for n in range(1, min(len(stop), len(seen)) + 1)
+                        if seen.endswith(stop[:n])
+                    ),
+                    default=0,
+                )
+                self.assertEqual(searcher.held, expected_held)
+            searcher.reset()
+            self.assertEqual(searcher.held, 0)
+            self.assertEqual(searcher.search(stops[0]), (stops[0], len(stops[0])))
+
+
 if __name__ == "__main__":
     unittest.main()

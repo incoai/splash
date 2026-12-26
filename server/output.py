@@ -107,24 +107,43 @@ class StopSearch:
         self.stops = tuple(stops)
         self._fallbacks = [_prefix_function(stop) for stop in self.stops]
         self._states = [0] * len(self.stops)
+        self._firsts = [stop[0] if stop else None for stop in self.stops]
+        self._lens = [len(stop) for stop in self.stops]
 
     def search(self, text):
         """The stop the output contains first and how many characters before the end of
         `text` it begins, which may be more than `text` holds; None without one."""
         first = None
+        states = self._states
+        text_length = len(text)
         for index, (stop, fallback) in enumerate(zip(self.stops, self._fallbacks)):
-            state = self._states[index]
-            for position, character in enumerate(text):
+            state = states[index]
+            start = 0
+            if state == 0 and (opening := self._firsts[index]) is not None:
+                start = text.find(opening)
+                if start < 0:
+                    continue
+                if self._lens[index] == 1:
+                    back = text_length - start
+                    if first is None or back > first[1]:
+                        first = (stop, back)
+                    states[index] = 1
+                    continue
+                state = 1
+                start += 1
+            for position, character in enumerate(
+                text[start:] if start else text, start
+            ):
                 while state and stop[state] != character:
                     state = fallback[state - 1]
                 if stop[state] == character:
                     state += 1
                 if state == len(stop):
-                    back = len(text) - position - 1 + len(stop)
+                    back = text_length - position - 1 + len(stop)
                     if first is None or back > first[1]:
                         first = (stop, back)
                     break
-            self._states[index] = state
+            states[index] = state
         return first
 
     @property

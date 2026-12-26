@@ -122,8 +122,11 @@ def _rest_pattern(rests):
 
 
 # In characters. A longer text encodes in segments that end at _SEGMENT_END, which also
-# keeps the encoder's memory small.
+# keeps the encoder's memory small; up to _SEGMENT_BATCH segments and
+# _SEGMENT_BATCH_CHARS total characters run in one Rust batch.
 _SEGMENT_CHARS = 32 * 1024
+_SEGMENT_BATCH = 16
+_SEGMENT_BATCH_CHARS = _SEGMENT_BATCH * _SEGMENT_CHARS
 _SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
 
 
@@ -153,14 +156,35 @@ def _segmentable(backend, added):
 
 def _segments(backend, text, begin=0):
     # A space after a word can belong to the next piece, so cut before it.
+    ends = []
+    parts = []
+    batch_chars = 0
     while True:
         cut = _SEGMENT_END.search(text, begin + _SEGMENT_CHARS)
         end = cut.end() if cut else len(text)
         part = text[begin:end]
-        yield end, backend.encode_batch_fast([part], add_special_tokens=False)[0].ids
+        if parts and (
+            len(parts) >= _SEGMENT_BATCH
+            or batch_chars + len(part) > _SEGMENT_BATCH_CHARS
+        ):
+            for seg_end, encoding in zip(
+                ends, backend.encode_batch_fast(parts, add_special_tokens=False)
+            ):
+                yield seg_end, encoding.ids
+            ends.clear()
+            parts.clear()
+            batch_chars = 0
+        ends.append(end)
+        parts.append(part)
+        batch_chars += len(part)
         if not cut:
-            return
+            break
         begin = end
+    if parts:
+        for seg_end, encoding in zip(
+            ends, backend.encode_batch_fast(parts, add_special_tokens=False)
+        ):
+            yield seg_end, encoding.ids
 
 
 def _segment_ids(backend, text):
