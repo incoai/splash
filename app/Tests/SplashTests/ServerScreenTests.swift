@@ -193,6 +193,12 @@ extension ServerScreenTests {
         try await waitFor(state.server.answers, "the actual recovery")
     }
 
+    @Test func datedRequestKeepsItsLocalTime() throws {
+        let entry = try #require(RequestEntry("2026-11-21T23:59:59+0530 Done · request 7 · output 12"))
+        #expect(entry.time == "23:59:59")
+        #expect(entry.request == 7 && entry.output == 12)
+    }
+
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {
         let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
         let failed = try #require(RequestEntry("12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))

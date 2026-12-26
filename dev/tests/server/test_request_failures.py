@@ -9,6 +9,7 @@ from unittest import mock
 
 from dev.tests.server_fixtures import (
     FOREVER,
+    LOG_TIME,
     FakeRuntime,
     FakeTokenizer,
     HarnessTestCase,
@@ -465,7 +466,7 @@ class RequestFailureTests(HarnessTestCase):
                     )
                     self.assertRegex(
                         stderr.getvalue(),
-                        r"^\d{2}:\d{2}:\d{2} Error · internal_server_error · "
+                        rf"^{LOG_TIME} Error · internal_server_error · "
                         rf"{type(fault).__name__} · server/backend\.py:\d+\n$",
                     )
                     status, _, _ = harness.request(
@@ -546,7 +547,7 @@ class RequestFailureTests(HarnessTestCase):
         # its message.
         self.assertRegex(
             stderr.getvalue(),
-            r"^\d{2}:\d{2}:\d{2} Error · internal_server_error · RuntimeError · "
+            rf"^{LOG_TIME} Error · internal_server_error · RuntimeError · "
             r"server/dialects/openai\.py:\d+\n$",
         )
         self.assertNotIn("boom", stderr.getvalue())
@@ -619,7 +620,7 @@ class RequestFailureTests(HarnessTestCase):
         console_written()
         self.assertRegex(
             stderr.getvalue(),
-            r"^\d{2}:\d{2}:\d{2} Error · internal_server_error · RuntimeError · "
+            rf"^{LOG_TIME} Error · internal_server_error · RuntimeError · "
             r"server/dialects/responses\.py:\d+\n$",
         )
 

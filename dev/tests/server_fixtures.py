@@ -42,6 +42,8 @@ from server.lru import LRUCache
 from server.origins import parse_allowed_origin
 from server.thinking import ThinkingCodec
 
+LOG_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}"
+
 # The deadline of a request prepared directly, which never expires.
 FOREVER = math.inf
 # The targets' native window, the context a start serves without --max-context

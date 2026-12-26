@@ -413,7 +413,7 @@ class BackendRegressionTests(unittest.TestCase):
             + "two = ' and %.2f in two steps from 1024 rows' % "
             + f"({two_steps!r} or share if not given else share)\n"
             + "print('12:00:00 Setting up the Neural Engine FFN split.', file=sys.stderr)\n"
-            + "print('12:00:01 ' + ('The GPU runs the prefill FFN alone.' if not share else "
+            + "print('2026-11-21T12:00:01-0800 ' + ('The GPU runs the prefill FFN alone.' if not share else "
             "'Neural Engine FFN split at %s%.2f for chunks of %d rows or more%s (0.1 s).' % "
             + f"('the given share ' if given else 'share ', share if given else {share!r}, "
             "rows, two)), file=sys.stderr)\n"

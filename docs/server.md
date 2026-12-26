@@ -168,6 +168,9 @@ write is a warning in its log, and it serves on.
 
 ### Console
 
+Status and request lines start with the local date, time and UTC offset,
+for example `2026-11-21T23:59:59+0530`.
+
 The server writes its console lines, its engine's and Python's tracebacks
 from one thread, in the order they come, so that a log of both streams, as
 `2>&1` or the app's server log, keeps that order: status and request lines go

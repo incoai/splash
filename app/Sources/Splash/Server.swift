@@ -845,7 +845,7 @@ struct RequestEntry: Equatable {
     var message: String?
 
     init?(_ line: String) {
-        guard let match = line.wholeMatch(of: /(\d\d:\d\d:\d\d) (Started|Done|Cancelled|Error|Retry) · (.*)/) else { return nil }
+        guard let match = line.wholeMatch(of: /(?:\d{4}-\d\d-\d\dT)?(\d\d:\d\d:\d\d)(?:[+-]\d{4})? (Started|Done|Cancelled|Error|Retry) · (.*)/) else { return nil }
         time = String(match.1)
         outcome = switch match.2 {
         case "Started": .started
