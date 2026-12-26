@@ -1828,10 +1828,11 @@ table, tiles of 8 rows or parts, partial slots and lists. The per-row kernel (q/
 takes a grid of each sequence's rows up to the largest bound, a threadgroup reading its sequence's
 layout entry once, and a row or tile past its sequence's rows writes nothing.
 
-The projection's K-head threadgroups also store their row's key and value in its page slot through
-the sequence's page table (`splash_store_kv_slot`: INT8 at a scale per row and head of the largest
-magnitude over 127, BF16 as it is, Qwen4-35B-A3B's NVFP4 at a scale per 16 dimensions, or Muse
-Glimmer's 4-bit codes at a scale and offset per 32 dimensions). Attention reads every row's K/V from
+The projection packs four heads per threadgroup (one 32-lane simdgroup per head, barrier-free). Its
+K-head simdgroups also store their row's key and value in its page slot through the sequence's page
+table (`splash_store_kv_slot_simd`: INT8 at a scale per row and head of the largest magnitude over
+127, BF16 as it is, Qwen4-35B-A3B's NVFP4 at a scale per 16 dimensions, or Muse Glimmer's 4-bit
+codes at a scale and offset per 32 dimensions). Attention reads every row's K/V from
 the pages with no store of its own. The projection's kernels are compiled for each page format
 (`attention_q8_qkv…`, `attention_bf16_qkv…`, `attention_nvfp4_qkv…`, `attention_q4_qkv…`).
 

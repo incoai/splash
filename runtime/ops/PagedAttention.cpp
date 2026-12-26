@@ -553,11 +553,13 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
       std::move(queries));
   bindings.push_back(rows.layout);
+  const uint32_t headGroups =
+      (queryHeads + layout.kvHeads + SPLASH_ATTENTION_QKV_HEADS_PER_GROUP - 1) / SPLASH_ATTENTION_QKV_HEADS_PER_GROUP;
   graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
                                     std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
                          kernel, queryNorm, keyNorm, layout.headDimension),
             std::move(bindings), everyRow(sequences, command, rows, layer),
-            rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
+            rowGroups(headGroups, command, sequences.size()), {SPLASH_ATTENTION_QKV_HEADS_PER_GROUP * 32, 1, 1});
   graph.addresses(pageTables);
 }
 
