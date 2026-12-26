@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -234,6 +235,7 @@ metal::MetalBuffer asBfloat16Buffer(metal::MetalBackend &backend, const ParsedFv
                                     uint64_t expectedElements) {
   const Fv51Entry &e = fv.require(name);
   auto f2bf = [](float x) -> uint16_t {
+    if (std::isnan(x)) return 0x7FC0u;
     uint32_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
     return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
@@ -310,8 +312,13 @@ Inkling2LoopWeights loadFv51Inkling2LoopWeights(metal::MetalBackend &backend, In
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const std::filesystem::path weightsPath = findTargetFv51(directory);
   const ParsedFv51 fv = openFv51(backend, weightsPath);
-  if (fv.embedTailR == 0 || fv.embedTailR > 8) {
-    throw WeightStoreError("FV51 embed_meta.tail_r out of range (expected 1..8)");
+  if (fv.embedTailR < 2 || fv.embedTailR > 8) {
+    throw WeightStoreError("FV51 embed_meta.tail_r out of range (expected 2..8)");
+  }
+  for (const auto &[key, bits] : fv.attnBits) {
+    if (bits != 4 && bits != 5) {
+      throw WeightStoreError("FV51 unsupported attention bit width for " + key + " (expected 4 or 5)");
+    }
   }
   const uint64_t headTotal = uint64_t{fv.headN4} + fv.headN3 + fv.headNt + fv.headN0;
   if ((fv.headN4 % 32u) || (fv.headN3 % 32u) || (fv.headNt % 32u) || headTotal != layout.vocabularyTokens) {
@@ -420,6 +427,9 @@ Inkling2LoopWeights loadFv51Inkling2LoopWeights(metal::MetalBackend &backend, In
     fl.relSc = fv.view(backend, lp + "attn.rel.sc");
     if (const auto it = fv.attnBits.find(lp + "k"); it != fv.attnBits.end()) fl.kBits = it->second;
     if (const auto it = fv.attnBits.find(lp + "v"); it != fv.attnBits.end()) fl.vBits = it->second;
+    if ((fl.kBits != 4 && fl.kBits != 5) || (fl.vBits != 4 && fl.vBits != 5)) {
+      throw WeightStoreError("FV51 unsupported attention k/v bit width in " + lp + " (expected 4 or 5)");
+    }
 
     fl.qEoraA = fv.optionalView(backend, lp + "attn.q.eora_A");
     fl.qEoraB = fv.optionalView(backend, lp + "attn.q.eora_B");
@@ -431,6 +441,29 @@ Inkling2LoopWeights loadFv51Inkling2LoopWeights(metal::MetalBackend &backend, In
     fl.moeDnPay = fv.view(backend, lp + "moe.dn_pay");
     fl.moeDnAl = fv.view(backend, lp + "moe.dn_al");
     fl.moeMeta = fv.view(backend, lp + "moe.meta");
+    {
+      const Fv51Entry &metaEntry = fv.require(lp + "moe.meta");
+      const uint64_t guBytes = fv.require(lp + "moe.gu_pay").nbytes;
+      const uint64_t dnBytes = fv.require(lp + "moe.dn_pay").nbytes;
+      if (metaEntry.nbytes != uint64_t{layout.experts} * 4u * sizeof(uint32_t)) {
+        throw WeightStoreError("FV51 moe.meta size mismatch in " + lp);
+      }
+      const auto *meta = reinterpret_cast<const uint32_t *>(fv.bytes(metaEntry));
+      for (uint32_t e = 0; e < layout.experts; ++e) {
+        const uint32_t rGu = meta[e * 4u + 0u];
+        const uint32_t rDn = meta[e * 4u + 1u];
+        const uint64_t offGu = meta[e * 4u + 2u];
+        const uint64_t offDn = meta[e * 4u + 3u];
+        if (rGu < 4u || rGu > 8u || rDn < 4u || rDn > 8u) {
+          throw WeightStoreError("FV51 moe.meta trellis rate out of range (expected 4..8) in " + lp);
+        }
+        const uint64_t guSpan = 72ull * 4ull * uint64_t{rGu} * 576ull;
+        const uint64_t dnSpan = 72ull * 2ull * uint64_t{rDn} * 576ull;
+        if (offGu > guBytes || guSpan > guBytes - offGu || offDn > dnBytes || dnSpan > dnBytes - offDn) {
+          throw WeightStoreError("FV51 moe.meta payload offset out of bounds in " + lp);
+        }
+      }
+    }
     fl.sinkSegment = ops::QuantizedSegment::floats(
         layout.attentionQueryHeads, hidden,
         asFloat32Buffer(backend, fv, sp + "self_attn.sink_proj.weight", uint64_t{layout.attentionQueryHeads} * hidden));
