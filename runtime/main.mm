@@ -137,7 +137,8 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
-      " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]");
+      " [--max-concurrent-requests REQUESTS] [--control-vector FILE] [--control-vector-scale SCALE]"
+      " [--control-vector-layer-range FIRST-LAST] [--control-vector-mode add|project] [--loop-adapter DIRECTORY]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");

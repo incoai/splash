@@ -219,6 +219,19 @@ void testServerCommandLines(const char *path) {
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"control_vector", [](NativeArguments &read) { read.resources.controlVector.path = "/srv/steer.gguf"; }},
+      {"control_vector_options",
+       [](NativeArguments &read) {
+         read.resources.controlVector = {.path = "/srv/steer.gguf",
+                                .scale = 0.5F,
+                                .firstLayer = 4,
+                                .lastLayer = 44,
+                                .mode = model::ControlVectorMode::Project};
+       }},
+      // The scale 1 and add are the engine's defaults, which the server
+      // leaves out.
+      {"control_vector_defaults",
+       [](NativeArguments &read) { read.resources.controlVector.path = "/srv/steer.gguf"; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -228,21 +241,21 @@ void testServerCommandLines(const char *path) {
            read.scheduling.decodeShare == meant.scheduling.decodeShare &&
            read.scheduling.decodeGapMilliseconds == meant.scheduling.decodeGapMilliseconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
-           a.modelRoot == b.modelRoot && a.model.ropeScaling == b.model.ropeScaling &&
-           a.relaunchContext == b.relaunchContext && a.maximumMemoryBytes == b.maximumMemoryBytes &&
-           a.cacheDisk.automatic == b.cacheDisk.automatic && a.cacheDisk.bytes == b.cacheDisk.bytes &&
-           a.cacheDiskWritesPerDay == b.cacheDiskWritesPerDay &&
-           a.cacheHistorySpacingTokens == b.cacheHistorySpacingTokens &&
-           a.persistentCache == b.persistentCache && a.cacheRoot == b.cacheRoot &&
-           a.kvFormat == b.kvFormat && a.stateFormat == b.stateFormat &&
-           a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
-           a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
-           a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
-           a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
-           a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
-           a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
-           a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
-           a.weights == b.weights && a.lanes == b.lanes;
+            a.modelRoot == b.modelRoot && a.model.ropeScaling == b.model.ropeScaling &&
+            a.relaunchContext == b.relaunchContext && a.maximumMemoryBytes == b.maximumMemoryBytes &&
+            a.cacheDisk.automatic == b.cacheDisk.automatic && a.cacheDisk.bytes == b.cacheDisk.bytes &&
+            a.cacheDiskWritesPerDay == b.cacheDiskWritesPerDay &&
+            a.cacheHistorySpacingTokens == b.cacheHistorySpacingTokens &&
+            a.persistentCache == b.persistentCache && a.cacheRoot == b.cacheRoot &&
+            a.kvFormat == b.kvFormat && a.stateFormat == b.stateFormat &&
+            a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
+            a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
+            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
+            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
+            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
+            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
+            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
+            a.weights == b.weights && a.lanes == b.lanes && a.controlVector == b.controlVector;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -391,6 +404,21 @@ void testRefusals() {
             "--expert-memory requires a positive byte count, auto or off");
   for (const char *size : {"0", "off", "1200M", ""})
     refuses({"auto", "auto", "--sparse-kv-memory", size}, "--sparse-kv-memory requires a positive byte count or auto");
+  refuses({"auto", "auto", "--control-vector", ""}, "--control-vector requires a file");
+  for (const char *scale : {"nan", "inf", "1e39", "half", ""})
+    refuses({"auto", "auto", "--control-vector", "/srv/steer.gguf", "--control-vector-scale", scale},
+            "--control-vector-scale requires a finite number");
+  for (const char *range : {"44-4", "4", "4-", "-4", "a-b", "4-44-48", ""})
+    refuses({"auto", "auto", "--control-vector", "/srv/steer.gguf", "--control-vector-layer-range", range},
+            "--control-vector-layer-range requires FIRST-LAST, two layers in order");
+  for (const char *mode : {"subtract", "PROJECT", ""})
+    refuses({"auto", "auto", "--control-vector", "/srv/steer.gguf", "--control-vector-mode", mode},
+            "--control-vector-mode requires add or project");
+  // A vector's settings without the vector.
+  for (const auto &[option, value] : {std::pair{"--control-vector-scale", "0.5"},
+                                      std::pair{"--control-vector-layer-range", "4-44"},
+                                      std::pair{"--control-vector-mode", "project"}})
+    refuses({"auto", "auto", option, value}, "require --control-vector");
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");

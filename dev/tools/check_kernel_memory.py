@@ -57,6 +57,18 @@ OWN: tuple[tuple[str, str, str], ...] = (
     ),
     ("hyper_connection_low", "low", "each thread rewrites its own element"),
     (
+        "hyper_connection_steer",
+        "streams",
+        "a threadgroup rewrites its own row of one stream, each thread the values it read; the projection's dot is"
+        " summed inside the threadgroup",
+    ),
+    (
+        "residual_steer",
+        "residual",
+        "a threadgroup rewrites its own row, each thread the values it read; the projection's dot is summed inside"
+        " the threadgroup",
+    ),
+    (
         "muse_glimmer_vision_rope",
         "qk",
         "each thread rewrites the two values of its own pair",

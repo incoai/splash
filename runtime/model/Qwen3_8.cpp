@@ -50,7 +50,10 @@ Qwen3_8Weights loadTargetWeights(metal::MetalBackend &backend, Qwen3_8Layout lay
             });
       });
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
-    if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);
+    if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) {
+      rotateInputs(backend, weights, *rotation);
+      weights.inputsRotated = true;
+    }
   return weights;
 }
 

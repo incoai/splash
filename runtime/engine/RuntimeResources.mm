@@ -576,6 +576,11 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
               << ' ' << rope.originalContextTokens << '\n';
   // Left out for auto, too. bf16 activations compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  // A control vector changes every state and page after its first steered
+  // layer; without one the line is left out, so the caches of the stock
+  // model keep their namespace.
+  if (!identity.controlVectorSha256.empty())
+    canonical << "control-vector " << identity.controlVectorSha256 << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -974,10 +979,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
-                               .lanes = config.lanes});
+                               .lanes = config.lanes,
+                               .controlVector = config.controlVector});
     requireLoadedModel(loaded);
     const std::chrono::duration<double> loading = AwakeClock::now() - started;
     logLine("Weights loaded in ", std::fixed, std::setprecision(2), loading.count(), " s.");
+    if (const model::ControlVector *vector = loaded.controlVector())
+      logLine("Control vector: ", vector->describe(), " (", config.controlVector.path.string(), ").");
   } catch (const model::WeightStoreError &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, weightRefusal(config.model, error));
   } catch (const std::exception &error) {
@@ -1033,6 +1041,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const model::GdnStateLayout &gdn = stateLayout.target;
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    if (const model::ControlVector *vector = loaded.controlVector())
+      cacheIdentity.controlVectorSha256 = vector->sha256;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }

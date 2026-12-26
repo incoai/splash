@@ -13,6 +13,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -84,6 +85,18 @@ void addStreamCapture(metal::CommandGraph &graph, const QwenTargetGeometry &geom
   const uint32_t width = geometry.hiddenSize, capturedWidth = geometry.capturedHiddenSize();
   ops::HyperConnection::addStreamMean(graph, std::move(streams), std::move(captured),
                                       {destinationRow, capturedWidth, slot * width}, hyperShape(geometry), rows);
+}
+
+// The control vector after layer `index`, where it steers it: on every
+// stream of `rows` rows of `streams`, after the FFN's combine and before the
+// draft's capture, so the DFlash2 draft reads the outputs the target runs on.
+void addControlVector(metal::CommandGraph &graph, const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
+                      metal::MetalBuffer streams, uint32_t index, uint32_t rows) {
+  const std::optional<ControlVector> &vector = weights.controlVector;
+  if (!vector || !vector->steers(index)) return;
+  ops::HyperConnection::addSteer(graph, std::move(streams), vector->directions,
+                                 {index, vector->mode == ControlVectorMode::Project, vector->scale},
+                                 hyperShape(geometry), rows);
 }
 
 } // namespace
@@ -339,7 +352,11 @@ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) cons
     return false;
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
-  return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+  // A layer the control vector steers combines its streams itself: the
+  // vector goes after its combine (addControlVector), which deferring it into
+  // the next layer's mix would leave no place for.
+  const bool steered = weights_.controlVector && weights_.controlVector->steers(index);
+  return !readsStreams && !steered && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
 bool Qwen4ExpTarget::defersMixer(const PrefillStep &step, uint32_t index) const {
@@ -474,9 +491,11 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 
 void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
-  if (!defersCombine(step, index))
+  if (!defersCombine(step, index)) {
     ops::HyperConnection::addCombine(step.graph, h.streams, h.ffnBranch, h.ffnWeights, hyperShape(geometry_),
                                      step.outputRows());
+    addControlVector(step.graph, weights_, geometry_, h.streams, index, step.outputRows());
+  }
   // Without draftReadsNextMix the draft reads the mean of the layer's streams.
   if (geometry_.draftReadsNextMix) return;
   if (step.decode) {
