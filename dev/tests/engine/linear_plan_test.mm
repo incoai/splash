@@ -869,9 +869,12 @@ void ggufPlans() {
         },
         "the register block tile takes up to four table tiles' rows and a K unit per split",
         "a plan of " + std::to_string(rows) + " rows took the register tile");
-  // The prefill tile runs plans of any rows on their matrix grid, unsplit.
-  rejects([&] { (void)Linear::plan(chunk, {.tile = LinearTile::GgufPrefill, .splits = 2}, FloatOutput::BFloat16); },
-          "invalid block prefill configuration", "the prefill tile split K");
+  // The prefill tile runs plans of any rows on their matrix grid, a plain one's K in whole partitions and an epilogue's
+  // unsplit.
+  (void)Linear::plan(chunk, {.tile = LinearTile::GgufPrefill, .splits = 2}, FloatOutput::BFloat16);
+  for (const auto &[w, splits] : {std::pair{chunk, 3U}, {LinearWorkload{chunk.matrix, chunk.rows, LinearEpilogue::Residual}, 2U}})
+    rejects([&] { (void)Linear::plan(w, {.tile = LinearTile::GgufPrefill, .splits = splits}, FloatOutput::BFloat16); },
+            "invalid block prefill configuration", "the prefill tile split K in " + std::to_string(splits));
   // The int8 prefill tile alone runs a gate/up pair of more rows than the decode tiles hold, and splits K to four ways.
   const LinearWorkload longPair{{17408, 5120}, kMaximumDecodeTileRows + 1, LinearEpilogue::GateUp};
   (void)Linear::plan(longPair, {.tile = LinearTile::GgufPrefillInt8, .splits = 4}, FloatOutput::BFloat16);
@@ -1313,6 +1316,29 @@ void prefillDispatches(metal::MetalBackend &backend) {
   require(named == std::vector<std::string>{"gguf_prefill_fused", "gguf_prefill_q4k_a", "gguf_prefill_shared_bf16_a",
                                             "gguf_prefill_bf16_a"},
           "a graph that never runs does not name the kernels of fewer rows of a projection on the shared stage");
+}
+
+// A plain projection of few columns and a long K splits K on the prefill tile (prefillSplits) in one dispatch over its
+// partitions, by its matrix and the device alone: every row count at the same partitions, a hyper-connection's down
+// projection in four on 80 Apple9 cores, in two on 40 and unsplit on 10, wider ones and other families unsplit.
+void prefillSplitDispatches(metal::MetalBackend &backend) {
+  const metal::MetalBuffer any = test::sharedBuffer(backend, uint64_t{192} << 20);
+  for (const auto &[family, cores, columns, k, splits] :
+       {std::tuple{9U, 80U, 320U, 10240U, 4U}, {9U, 80U, 256U, 8192U, 4U}, {9U, 40U, 320U, 10240U, 2U},
+        {9U, 10U, 320U, 10240U, 1U}, {9U, 80U, 2560U, 10240U, 1U}, {9U, 80U, 320U, 2048U, 1U}, {10U, 32U, 320U, 10240U, 1U}}) {
+    const Linear linear = gpu(family, cores);
+    const Projection p(columns, k, BlockWeights{{QuantizedSegment::planes(GGUF_FMT_Q80, columns, k, any, any, any)}});
+    require(prefillSplits(linear.calibration(), {columns, k}) == splits, "a projection splits K otherwise than its law");
+    if (splits == 1) continue;
+    for (const uint32_t rows : {200U, 256U, 1000U, 2048U}) {
+      const LinearPlan plan = linear.plan(p, rows);
+      metal::CommandGraph graph;
+      (void)linear.add(graph, {.input = any, .output = any, .scratch = {.partials = any, .counters = any}}, p, plan);
+      require(plan.configuration().splits == splits && graph.dispatches().size() == 1 &&
+                  graph.dispatches()[0].pipelineName == "gguf_prefill_split_q80" && graph.dispatches()[0].threadgroups.y == splits,
+              "a split prefill plan of " + std::to_string(rows) + " rows is not one dispatch over its partitions");
+    }
+  }
 }
 
 // The walk, the K splits and the stacked row tiles that each dispatch binds and runs. The cases pin both rules on
@@ -2044,10 +2070,13 @@ void floatSegmentGrids(metal::MetalBackend &backend) {
   constexpr uint32_t n = 128, gates = 96, k = 5120, most = 2048;
   const Projection floats(
       n, k, BlockWeights{{QuantizedSegment::floats(gates, k, allocate(backend, uint64_t{gates} * k * 4))}});
-  const LinearBuffers buffers{.input = allocate(backend, uint64_t{most} * k * 2),
-                              .output = allocate(backend, uint64_t{most} * n * 2)};
   for (const auto &[family, cores] : {std::pair{9U, 10U}, {9U, 40U}, {10U, 16U}, {11U, 12U}}) {
     const Linear linear = gpu(family, cores);
+    const LinearScratchSize scratch = linear.plan(floats, most).scratchSize();
+    const LinearBuffers buffers{.input = allocate(backend, uint64_t{most} * k * 2),
+                                .output = allocate(backend, uint64_t{most} * n * 2),
+                                .scratch = {.partials = allocate(backend, scratch.partials),
+                                            .counters = allocate(backend, scratch.counters)}};
     for (const uint32_t rows : {255U, 256U, most}) {
       metal::CommandGraph graph;
       (void)linear.add(graph, buffers, floats, linear.plan(floats, rows));
@@ -2092,6 +2121,7 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     ggufProjectionMatrix(backend);
     prefillDispatches(backend);
+    prefillSplitDispatches(backend);
     int8PrefillStacks(backend);
     producerTableContract(backend);
     rotatedRegisterInput(backend);

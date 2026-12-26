@@ -68,20 +68,30 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
   split_release(counter, lane);
 }
 
-// Prefill tile: row groups of any plan, unsplit over K. store(row, column, sum) counts rows from the group's first and
-// columns from the tile's.
-template <class F, ushort Rows, class Store>
+// Prefill tile: row groups of any plan. store(row, column, sum) counts rows from the group's first and columns from the
+// tile's. A dispatch sums all of K or one of `splits` partitions: as types, so that the unsplit kernels compile as if
+// they knew no partitions. With the range as arguments their iq4xs sums were wrong under shader validation on Apple9.
+struct GgufWholeK {
+  uint begin(uint) const { return 0; }
+  uint end(uint input_size) const { return input_size / GGUF_STAGED_STEP; }
+};
+struct GgufPartOfK {
+  uint split, splits;
+  uint begin(uint input_size) const { return split * (input_size / GGUF_STAGED_STEP / splits); }
+  uint end(uint input_size) const { return (split + 1) * (input_size / GGUF_STAGED_STEP / splits); }
+};
+template <class F, ushort Rows, class Store, class Steps = GgufWholeK>
 inline void gguf_prefill_rows(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                               uint input_size, uint origin, threadgroup half *stage, threadgroup half2 *tl,
-                              uint simd_lane, uint simd_group, Store store) {
+                              uint simd_lane, uint simd_group, Store store, Steps steps = Steps()) {
   constexpr ushort Cols = GGUF_STAGED_COLUMNS;
   static_assert(Rows * Cols * sizeof(float) <= kStagedStages * sizeof(half), "the stages hold a simdgroup's sums");
   const uint column0 = simd_group * Cols;
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   auto acc = staged_accumulator<Rows, Cols, GGUF_STAGED_STEP>(input, input_size, my);
   gguf_zero(acc);
-  staged_accumulate<F, Rows, Cols, GGUF_STAGED_STEP>(input, w0, w1, meta, input_size, origin + column0, my, tl, simd_lane, 0,
-                                                     input_size / GGUF_STAGED_STEP, 0, acc);
+  staged_accumulate<F, Rows, Cols, GGUF_STAGED_STEP>(input, w0, w1, meta, input_size, origin + column0, my, tl, simd_lane,
+                                                     steps.begin(input_size), steps.end(input_size), steps.begin(input_size), acc);
   // The simdgroups take turns on all of the stages: with each lane storing sums from its own registers, shader
   // validation loses some of them. Read each sum at one place only, or it moves to slow thread memory.
   threadgroup float *sums = reinterpret_cast<threadgroup float *>(stage);
@@ -96,16 +106,17 @@ inline void gguf_prefill_rows(device bfloat *input, device uchar *w0, device uch
   }
 }
 // `origin` is the tile's first column in the planes. The two loops differ only in the rows their matmuls hold.
-template <class F, class Store>
+template <class F, class Store, class Steps = GgufWholeK>
 inline void gguf_prefill_group(bool whole, device bfloat *input, device uchar *w0, device uchar *w1,
                                device uchar *meta, uint input_size, uint origin, threadgroup half *stage,
-                               threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
+                               threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store,
+                               Steps steps = Steps()) {
   if (whole)
     gguf_prefill_rows<F, GGUF_PREFILL_GROUP_ROWS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane,
-                                                  simd_group, store);
+                                                  simd_group, store, steps);
   else
     gguf_prefill_rows<F, GGUF_PREFILL_SHORT_ROWS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane,
-                                                  simd_group, store);
+                                                  simd_group, store, steps);
 }
 
 template <class F> struct one_quant_format {
@@ -275,6 +286,50 @@ GGUF_PREFILL_FORMAT(FmtQ4KUniform, q4ku)
 QUANT_SPLIT_FORMATS(GGUF_PREFILL_SPLIT_FORMAT)
 #undef GGUF_PREFILL_SPLIT_FORMAT
 #undef GGUF_PREFILL
+
+// gguf_prefill_<format>_a over partitions of K (grid.y; ops::prefillSplits), for a projection of few columns and a long K.
+// The last partition of a row group to arrive adds the fp32 sums, [splits][group rows][destination column] after the
+// groups before it. A kernel a format: one that picked its format at run time summed Q4_1 and MLX 4-bit wrongly under
+// shader validation on Apple9.
+#define GGUF_PREFILL_SPLIT(F, f)                                                                                       \
+  kernel void gguf_prefill_split_##f(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                                \
+                                     device bfloat *output [[buffer(10)]],                                             \
+                                     device coherent(device) float *partials [[buffer(11)]],                           \
+                                     device atomic_uint *counters [[buffer(12)]],                                      \
+                                     constant GgufPrefillSplitParams &params [[buffer(13)]], GGUF_PREFILL_THREAD) {    \
+    GGUF_PREFILL_TABLES(F);                                                                                            \
+    threadgroup uint arrival;                                                                                          \
+    constant GgufPrefillSegmentsParams &p = params.plan.segments;                                                      \
+    const uint whole_groups = params.plan.whole_groups, splits = params.splits;                                        \
+    const uint2 tile = row_group_walk(group.x, grid.x, gguf_prefill_groups(p.rows, whole_groups), params.plan.walk);   \
+    GGUF_SEGMENT_OF(tile.x, p.cols, GGUF_TILE_COLUMNS);                                                                \
+    const uint origin = local * GGUF_TILE_COLUMNS, column0 = p.offset[s] + origin;                                     \
+    const bool whole = tile.y < whole_groups;                                                                          \
+    const uint group_rows = whole ? GGUF_PREFILL_GROUP_ROWS : GGUF_PREFILL_SHORT_ROWS;                                 \
+    if (tile.y != 0) {                                                                                                 \
+      const ulong first = gguf_prefill_group_row(tile.y, whole_groups);                                                \
+      input += first * p.input_size;                                                                                   \
+      output += first * p.out_stride;                                                                                  \
+      partials += first * splits * p.out_stride;                                                                       \
+    }                                                                                                                  \
+    const auto partial = [&](uint split, uint row, uint column) {                                                      \
+      return (ulong(split) * group_rows + row) * p.out_stride + column0 + column;                                      \
+    };                                                                                                                 \
+    gguf_prefill_group<F>(whole, input, w0, w1, meta, p.input_size, origin, stage, tl, simd_lane, simd_group,          \
+                          [&](uint row, uint column, float v) { partials[partial(group.y, row, column)] = v; },        \
+                          GgufPartOfK{group.y, splits});                                                               \
+    const uint thread_index = simd_group * 32 + simd_lane;                                                             \
+    device atomic_uint *counter = counters + (tile.y * p.out_stride + column0) / GGUF_TILE_COLUMNS;                    \
+    if (!split_arrive_last(counter, splits, thread_index, &arrival)) return;                                           \
+    const auto at = [&](uint split, uint row, uint column, uint) { return partials + partial(split, row, column); };   \
+    const auto store = [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }; \
+    if (whole) split_add<GGUF_TILE_COLUMNS, GGUF_PREFILL_GROUP_ROWS, GGUF_STAGED_THREADS>(splits, group_rows, thread_index, at, store); \
+    else split_add<GGUF_TILE_COLUMNS, GGUF_PREFILL_SHORT_ROWS, GGUF_STAGED_THREADS>(splits, group_rows, thread_index, at, store); \
+    split_release(counter, thread_index);                                                                              \
+  }
+QUANT_FORMATS(GGUF_PREFILL_SPLIT)
+GGUF_PREFILL_SPLIT(FmtQ4KUniform, q4ku)
+#undef GGUF_PREFILL_SPLIT
 
 // The plain tile over segments of several formats, in one dispatch.
 kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]],

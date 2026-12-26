@@ -1126,6 +1126,28 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                       within(dots, true), covered, name);
       }
     }
+    // A plain projection's chunks over partitions of K (prefillSplits), of whole and short row groups: a row's bits are the
+    // same in each, and the staged tile's at as many partitions (below).
+    std::vector<uint16_t> splitOutput;
+    if (epilogue == LinearEpilogue::None && splitChunk > 1) {
+      const LinearConfig split{.tile = LinearTile::GgufPrefill, .splits = splitChunk};
+      for (const auto &[groups, rows] : {std::pair{&linear, kChunks[0]}, {&linear, 168u}, {&linear, 136u}, {&linear, 57u},
+                                         {&linear, 40u}, {&linear, 8u}, {&shortGroups, kChunks[0]}}) {
+        const LinearWorkload w = workload(rows);
+        const LinearPlan plan = Linear::plan(w, split, FloatOutput::BFloat16);
+        const std::string name = label + " " + std::to_string(rows) + " rows on the prefill tile S=" +
+                                 std::to_string(splitChunk) + (groups == &linear ? "" : " in short groups");
+        const std::vector<uint16_t> own(aux.begin(), aux.begin() + uint64_t{plan.storageRows()} * columns);
+        const Outcome out = run(backend, *groups, plan, p, nullptr, storageRows(x, K, rows, plan.storageRows()), own,
+                                kPoisonNaN, covered, name);
+        if (!std::ranges::all_of(out.pipelines, [](const std::string &s) { return s.starts_with("gguf_prefill_split_"); }))
+          fail(name + ": a dispatch does not split K");
+        checkValues(out, within(dots, true), {}, own, w, rows, covered, name);
+        lastRows(plan, out, name);
+        if (splitOutput.empty()) splitOutput = out.output;
+        if (!sameRows(out.output, 0, splitOutput, 0, rows, columns)) fail(name + ": a row changes with its chunk's row groups");
+      }
+    }
     // Only Apple9's fragments round as its matmuls do, and only its plans stage bf16 rows.
     std::vector<uint32_t> staged;
     if (!matrixRuns(linear))
@@ -1145,6 +1167,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         lastRows(plan, out, name);
         if (splits == 1 && !sameRows(out.output, 0, tileOutput, 0, rows, columns))
           fail(name + ": differs from the prefill tile");
+        if (splits == splitChunk && !splitOutput.empty() && !sameRows(out.output, 0, splitOutput, 0, rows, columns))
+          fail(name + ": differs from the prefill tile at as many partitions");
         // One dispatch, each segment's columns its own chunk's bits.
         if (parts.size() > 1) {
           if (out.pipelines.size() != 1)
