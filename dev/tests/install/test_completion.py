@@ -19,6 +19,8 @@ LOCAL_PATH_OPTIONS = (
     "--mmproj",
     "--lora",
     "--chat-template-file",
+    "--cache-dir",
+    "--loop-adapter",
 )
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
 LOCAL = ("community/custom-splash", "community/linked-splash")
@@ -358,6 +360,11 @@ class CompletionTests(unittest.TestCase):
                 ["splash", "serve", "--max-context", "unsloth/Model-GGUF", ":", "UD"],
                 [],
             ),
+            (
+                ["splash", "serve", "--loop-adapter", "unsloth/Model-GGUF", ":", "UD"],
+                [],
+            ),
+            (["splash", "serve", "--loop-adapter", "unsloth/Model-GGUF:UD"], []),
             (["splash", "serve", "unsloth/Model-GGUF", ":"], []),
         )
         # Words as they are split once these characters leave COMP_WORDBREAKS.
@@ -442,13 +449,17 @@ class CompletionTests(unittest.TestCase):
         _, directory = self.layout()
         (self.root / "local target.gguf").touch()
         for flag in LOCAL_PATH_OPTIONS:
-            with self.subTest(flag=flag):
-                result = self.shell_tab(
-                    directory / "_splash", f"splash serve {flag} local\\ t"
-                )
-                self.assertEqual(
-                    shlex.split(result), ["splash", "serve", flag, "local target.gguf"]
-                )
+            for typed, expected in (
+                (f"{flag} local\\ t", [flag, "local target.gguf"]),
+                (f"{flag}=local\\ t", [f"{flag}=local target.gguf"]),
+            ):
+                with self.subTest(flag=flag, typed=typed):
+                    result = self.shell_tab(
+                        directory / "_splash", f"splash serve {typed}"
+                    )
+                    self.assertEqual(
+                        shlex.split(result), ["splash", "serve", *expected]
+                    )
 
     @unittest.skipUnless(FISH, "fish is not installed")
     def test_fish_completes_local_model_paths_with_spaces(self):
