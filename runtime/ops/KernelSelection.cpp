@@ -105,10 +105,15 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(n, k, unit.segments.weightBits16, cores),
             .oneGateUpPass = gateUp};
-  if (matrix)
-    return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
-                                   calibration.memoryBytesPerSecond)};
+  if (matrix) {
+    const uint32_t splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
+                                         calibration.memoryBytesPerSecond);
+    // A gate/up pair of one matrix one-pass format runs in one dispatch
+    // where the matrix law splits K once (gguf_matrix_p_*); split, it runs
+    // as a gate pass and an up pass.
+    return {.tile = LinearTile::GgufMatrix, .splits = splits,
+            .oneGateUpPass = gateUp && unit.matrixOnePassTakes && splits == 1};
+  }
   if (registers(calibration, unit.segments, w.rows))
     return {.tile = LinearTile::GgufRegister,
             .splits = tierSplits(n / GGUF_TILE_COLUMNS, k, cores, kRegisterSplits)};
@@ -214,6 +219,14 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
   return formats;
 }
 
+// The formats gguf_matrix_p_* decode: Q4_K and its uniform form and MLX
+// 4-bit in groups of 64, and PQ2_0 over rotated inputs. The kernel reads
+// each pair from plane storage exactly, as the one-pass kernels do.
+bool matrixOnePassFormat(uint32_t kernelFormat) noexcept {
+  return kernelFormat == GGUF_FMT_Q4K || kernelFormat == GGUF_FMT_Q4K_UNIFORM || kernelFormat == GGUF_FMT_PQ20 ||
+         kernelFormat == GGUF_FMT_AF4G64;
+}
+
 UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept {
   const Projection *up = projections[0], *gate = projections.size() == 2 ? projections[1] : nullptr;
   if (!up) return {};
@@ -223,6 +236,15 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     unit.oneFormat = segments.size() == 1 && gates.size() == 1 && !segments.front().isFloat() &&
                      segments.front().formatId == gates.front().formatId;
+    if (segments.size() == 1 && gates.size() == 1) {
+      const QuantizedSegment &first = segments.front(), &second = gates.front();
+      unit.matrixOnePassTakes =
+          !first.isFloat() && !second.isFloat() &&
+          first.layout == QuantizedSegment::Layout::Planes && second.layout == QuantizedSegment::Layout::Planes &&
+          first.kernelFormat() == second.kernelFormat() && matrixOnePassFormat(first.kernelFormat()) &&
+          (first.kernelFormat() != GGUF_FMT_PQ20 ||
+           (static_cast<bool>(up->rotation) && static_cast<bool>(gate->rotation)));
+    }
     return unit;
   }
   unit.keepDecodeMatrix = up->keepDecodeMatrix && up->destination == FloatOutput::BFloat16 && !up->planOutputs() &&

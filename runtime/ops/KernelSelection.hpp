@@ -19,6 +19,10 @@ struct UnitFormats final {
   bool rotated = false;
   // A gate/up pair of single tensors of one format, which the one-pass kernels need.
   bool oneFormat = false;
+  // A gate/up pair of single plane-layout tensors of one matrix one-pass
+  // format (Q4_K, its uniform form, or MLX 4-bit in groups of 64; PQ2_0 only
+  // over rotated inputs), which the matrix tile runs in one unsplit dispatch.
+  bool matrixOnePassTakes = false;
   // Projection::keepDecodeMatrix of several quantized tensors. Shape-only planning covers both tiles anyway.
   bool keepDecodeMatrix = false;
   // Only over a rotated input does one int8 scale per rotation block hold each row's values evenly.
