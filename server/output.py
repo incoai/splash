@@ -153,6 +153,8 @@ def _prefix_function(text):
 _NOT_JSON = object()
 # Templates that write values through Jinja's string filter spell these as Python does.
 _PYTHON_LITERALS = {"True": True, "False": False, "None": None}
+# IEEE 754 doubles keep every integer up to 2^53 - 1 distinct; larger values round.
+_MAX_EXACT_FLOAT_INT = (1 << 53) - 1
 
 
 def _json_value(text, depth=2):
@@ -182,7 +184,8 @@ def _arguments_object(text):
 
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
-    declared type is a string; otherwise the text. `types` must hold at least one."""
+    declared type is a string; otherwise the text. Whole floats up to 2^53 - 1 become
+    integers for numeric types. `types` must hold at least one."""
     value = _json_value(text)
     if value is _NOT_JSON:
         value = _PYTHON_LITERALS.get(text.strip(), _NOT_JSON)
@@ -192,6 +195,13 @@ def convert_value(text, types):
             and JSON_TYPES[type(value)] in types
         )
         return value if declared else text
+    if (
+        isinstance(value, float)
+        and ("integer" in types or "number" in types)
+        and value.is_integer()
+        and abs(value) <= _MAX_EXACT_FLOAT_INT
+    ):
+        value = int(value)
     if "string" in types:
         kind = JSON_TYPES[type(value)]
         declared = kind in types or (kind == "integer" and "number" in types)
