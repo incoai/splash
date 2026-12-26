@@ -1419,7 +1419,8 @@ matrix operations, each chain of 32 inputs (16 for 16-input scales) closed by it
 every output is the bf16 rounding of its fp32-accumulated sum. The coefficient group is the inputs
 one scale covers (a format's `Group`: 16, 32, or the groups of a meta unit that share one, as MLX
 affine's groups of 64 and 128, PQ2_0, Q2_0, FP8 and BF16 do): a simdgroup decodes a column's
-coefficients into threadgroup memory once per group, and a format with a min adds its term, the min
+coefficients into threadgroup memory once per group, from sources that load with the span before as its
+codes do, and a format with a min adds its term, the min
 times the sum of those inputs, once per group but at least once per 64-input span of the table, from
 that span's sums (a group of 128 gathering four sums across two spans took 4.5-8.8% more time at
 four lanes than a term per span). The MMA shares Apple9's FP32 pipe with that epilogue; on a 10-core
