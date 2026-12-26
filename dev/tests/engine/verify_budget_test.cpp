@@ -1348,6 +1348,133 @@ void costLinePastEightLanes() {
   require(line.line(64, false).has_value(), "a cycle of 64 lanes was no sample");
 }
 
+// Downward cap adjustments (`atRows - wider <= 0`) and downward lane
+// extrapolations (`basis.lanes < nearer.lanes` with large `perLane`) stay
+// strictly positive and finite, while normal positive prices stay unchanged.
+void downwardExtrapolationStaysPositive() {
+  constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 257, 385};
+  const auto checkFinitePositive = [](const StepCosts::Choice &choice, const std::string &label) {
+    require(std::isfinite(choice.milliseconds) && choice.milliseconds > 0.0 &&
+                std::isfinite(choice.expected / choice.milliseconds),
+            label + ": chose " + std::to_string(choice.step.rows) + " rows at non-positive or non-finite " +
+                std::to_string(choice.milliseconds) + " ms");
+  };
+
+  // 1. Downward cap adjustment (`atRows - wider <= 0`) in dense and rising modes.
+  for (const bool rising : {false, true}) {
+    StepCosts costs(64, kWide, ExecutionLimits::stepRows(64), rising);
+    costs.measure(1, std::vector<std::vector<double>>(StepCosts::kReplays,
+                                                      std::vector<double>(costs.points(1).size(), 10.0)));
+    std::vector<double> two;
+    for (const StepCosts::Point &p : costs.points(2)) {
+      if (p.last == 16 && p.cap == StepCosts::kWideCap)
+        two.push_back(40.0);
+      else if (p.last == 16)
+        two.push_back(12.0);
+      else if (p.last <= 8)
+        two.push_back(10.0);
+      else if (p.last <= 24)
+        two.push_back(28.0);
+      else
+        two.push_back(20.0);
+    }
+    costs.measure(2, std::vector<std::vector<double>>(StepCosts::kReplays, two));
+
+    // 4 lanes with 24 rows (raw 28 - 28 == 0) and 32 rows (raw 20 - 28 == -8).
+    const std::vector<std::vector<float>> twentyFour(4, std::vector<float>(5, 1.0F)),
+        thirtyTwo(4, std::vector<float>(StepCosts::kNarrowCap - 1, 1.0F));
+    const StepCosts::Choice zeroRaw = costs.choose(twentyFour);
+    const StepCosts::Choice negRaw = costs.choose(thirtyTwo);
+    const std::string tag = rising ? "rising downward cap" : "dense downward cap";
+    checkFinitePositive(zeroRaw, tag + " (raw 0)");
+    checkFinitePositive(negRaw, tag + " (raw < 0)");
+    require(zeroRaw.step.rows == 24 && zeroRaw.step.laneCap == StepCosts::kNarrowCap &&
+                std::fabs(zeroRaw.milliseconds - 10.0) < 1e-12,
+            tag + ": exact-zero downward cap did not floor at anchor cost 10 ms");
+    require(negRaw.step.rows == 32 && negRaw.step.laneCap == StepCosts::kNarrowCap &&
+                std::fabs(negRaw.milliseconds - 10.0) < 1e-12,
+            tag + ": negative downward cap did not floor at anchor cost 10 ms");
+
+    costs.observeContext({4, 24, StepCosts::kNarrowCap}, std::vector<uint32_t>(4, 6), std::vector<uint64_t>(4, 30000),
+                         25.0);
+    costs.observeContext({4, 32, StepCosts::kNarrowCap}, std::vector<uint32_t>(4, 8), std::vector<uint64_t>(4, 30000),
+                         25.0);
+    const std::optional<double> res = costs.residual(4);
+    require(res && std::isfinite(*res) && std::fabs(*res - 10.0) < 1e-12 && std::isfinite(costs.contextCost()) &&
+                costs.contextCost() == 0.0,
+            tag + ": observeContext did not keep residual and contextCost finite and floored");
+  }
+
+  // 2. Cap monotonicity when `atRows < points.front().milliseconds`: narrow-cap price never exceeds `atRows`.
+  {
+    StepCosts costs(64, kWide, ExecutionLimits::stepRows(64), false);
+    costs.measure(1, std::vector<std::vector<double>>(StepCosts::kReplays,
+                                                      std::vector<double>(costs.points(1).size(), 10.0)));
+    std::vector<double> two;
+    for (const StepCosts::Point &p : costs.points(2)) {
+      if (p.last == 16 && p.cap == StepCosts::kWideCap)
+        two.push_back(20.0);
+      else if (p.last == 16)
+        two.push_back(12.0);
+      else if (p.last <= 8)
+        two.push_back(10.0);
+      else
+        two.push_back(5.0);
+    }
+    costs.measure(2, std::vector<std::vector<double>>(StepCosts::kReplays, two));
+    const std::vector<std::vector<float>> twentyFour(4, std::vector<float>(5, 1.0F));
+    const StepCosts::Choice choice = costs.choose(twentyFour);
+    checkFinitePositive(choice, "cap monotonicity");
+    require(choice.step.rows == 24 && choice.step.laneCap == StepCosts::kNarrowCap &&
+                std::fabs(choice.milliseconds - 5.0) < 1e-12,
+            "downward cap floor exceeded atRows");
+  }
+
+  // 3. Downward lane extrapolation between real measured widths (8 and 16 lanes):
+  // both positive-below-anchor (12 - 4 * 1.0 = 8 ms) and genuinely negative
+  // (12 - 4 * 4.0 = -4 ms) raw extrapolations floor at width 8's anchor cost (10 ms).
+  for (const double wideBase : {18.0, 42.0}) {
+    StepCosts costs(64, kWide, ExecutionLimits::stepRows(64), false);
+    costs.measure(8, std::vector<std::vector<double>>(StepCosts::kReplays,
+                                                      std::vector<double>(costs.points(8).size(), 10.0)));
+    std::vector<double> sixteen;
+    for (const StepCosts::Point &p : costs.points(16)) {
+      if (p.last <= 64)
+        sixteen.push_back(wideBase);
+      else
+        sixteen.push_back(12.0);
+    }
+    costs.measure(16, std::vector<std::vector<double>>(StepCosts::kReplays, sixteen));
+    const std::vector<std::vector<float>> seventyTwo(12, std::vector<float>(5, 1.0F));
+    const StepCosts::Choice choice = costs.choose(seventyTwo);
+    checkFinitePositive(choice, "downward lane extrapolation (8..16)");
+    require(choice.step.rows == 72 && choice.step.laneCap == StepCosts::kNarrowCap &&
+                std::fabs(choice.milliseconds - 10.0) < 1e-12,
+            "downward lane extrapolation between 8 and 16 lanes did not floor at 10 ms");
+  }
+
+  // 4. Normal positive prices remain unaffected by the floor.
+  {
+    StepCosts costs(64, kWide, ExecutionLimits::stepRows(64), true);
+    const auto fill = [&](uint32_t lanes, double base, double slope, double wideBonus) {
+      std::vector<double> times;
+      for (const StepCosts::Point &p : costs.points(lanes))
+        times.push_back(base + slope * p.last + (p.cap == StepCosts::kWideCap ? wideBonus : 0.0));
+      costs.measure(lanes, std::vector<std::vector<double>>(StepCosts::kReplays, times));
+    };
+    fill(8, 10.0, 0.25, 2.0);
+    fill(16, 18.0, 0.25, 2.0);
+    const std::vector<std::vector<float>> normal(12, std::vector<float>(5, 1.0F));
+    const StepCosts::Choice choice = costs.choose(normal);
+    checkFinitePositive(choice, "normal positive invariance");
+    // 72 rows at 12 lanes: 16-lane narrow price at 72 rows is 18 + 0.25*72 = 36 ms,
+    // minus (16 - 12) * perLane (1.0 ms/lane) = 32 ms (> 10 ms anchor floor).
+    require(choice.step.rows == 72 && choice.step.laneCap == StepCosts::kNarrowCap &&
+                std::fabs(choice.milliseconds - 32.0) < 1e-9,
+            "normal positive price was altered by the downward floor");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1374,6 +1501,7 @@ int main() {
     pricesBetweenMeasuredWidths();
     stepResiduals();
     costLinePastEightLanes();
+    downwardExtrapolationStaysPositive();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';
     return 1;
