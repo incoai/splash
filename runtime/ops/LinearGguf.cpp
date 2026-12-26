@@ -62,6 +62,7 @@ void specializeEpilogue(metal::CommandGraph &graph, char suffix, FloatOutput des
   graph.specialize({{GGUF_CONSTANT_DECODE_EPILOGUE, destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32
                                                     : suffix == 'r'                     ? GGUF_DECODE_RESIDUAL
                                                     : suffix == 'g'                     ? GGUF_DECODE_UP_WITH_GATE
+                                                    : suffix == 'l'                     ? GGUF_DECODE_HYPER_LOW_TABLE
                                                                                         : GGUF_DECODE_PLAIN}});
 }
 const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue epilogue) noexcept {
@@ -210,13 +211,15 @@ void LinearPlan::requireConfiguration() const {
   const uint32_t k = workload_.matrix.inputSize;
   const LinearConfig &c = config_;
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
-      c.tile != LinearTile::GgufMatrix)
-    throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
+      c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufRegister)
+    throw std::invalid_argument("only the column, matrix and register block tiles run the hyper-connection low step");
   if (workload_.epilogue == LinearEpilogue::HyperMix &&
-      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill) ||
+      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill &&
+        c.tile != LinearTile::GgufRegister) ||
        c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
-        "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
+        "only unsplit column, matrix, register and prefill block tiles of whole stream tiles run the hyper-connection "
+        "mix");
   if (c.oneGateUpPass && ((c.tile != LinearTile::GgufColumn && !c.decodeInt8) || workload_.rows > kMaximumPairRows ||
                           workload_.epilogue != LinearEpilogue::GateUp))
     throw std::invalid_argument(
@@ -458,7 +461,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
                           const metal::MetalBuffer &aux) {
     dispatch(decodeKernel(config.decodeInt8, s.name(), tile),
              {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
-             GgufDecodeParams{k, splits, n, s.columnOffset}, s.outputSize);
+             GgufDecodeParams{k, splits, n, s.columnOffset, 0}, s.outputSize);
     specializeEpilogue(graph, epilogue, plan.destination());
   };
   const auto fused = [&] {
@@ -479,7 +482,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     const auto [g, u] = onePassTensors(p, *gate);
     dispatch(decodeKernel(true, u.name(), tile + "_gate_up"),
              {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials, counters},
-             GgufDecodeParams{k, splits, n, u.columnOffset}, u.outputSize);
+             GgufDecodeParams{k, splits, n, u.columnOffset, 0}, u.outputSize);
     return;
   }
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
@@ -687,12 +690,41 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
+    // The kernel reads its epilogue's input through one binding and writes HyperLow's sums through the next.
     graph.add(std::string("gguf_decode_sg_") + s.name() + suffix,
-              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
-              GgufDecodeParams{k, config.splits, n, s.columnOffset},
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux, aux},
+              GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
               {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     specializeEpilogue(graph, epilogue, plan.destination());
   };
+  if (w.epilogue == LinearEpilogue::HyperMix) {
+    const QuantizedSegment &s = segments.front();
+    const uint32_t hidden = n / HYPER_CONNECTION_MAXIMUM_STREAMS;
+    if (b.nextTable) requireTableScratch({b.nextTable, b.nextSums, {}, {}}, plan.input(), hidden, w.rows);
+    graph.add(std::string("gguf_decode_sg_") + s.name() + suffix + "_u",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, partials, counters, b.residual,
+               b.nextTable ? b.nextTable : b.output, b.nextTable ? b.nextSums : b.output,
+               b.hyper.scales ? b.hyper.scales : b.output},
+              GgufDecodeParams{k, 1, n, 0,
+                               (b.nextTable ? GGUF_MIX_TABLE : 0u) | (b.hyper.scales ? GGUF_MIX_SCALES : 0u)},
+              {hidden / GGUF_REGISTER_MIX_COLUMNS, 1, 1}, {GGUF_REGISTER_MIX_THREADS, 1, 1});
+    return;
+  }
+  if (w.epilogue == LinearEpilogue::HyperLow) {
+    requireTableScratch({b.nextTable, b.nextSums, {}, {}}, plan.input(), n, w.rows);
+    const QuantizedSegment &s = segments.front();
+    if (!b.hyper.parts) {
+      tensor(s, epilogueSuffix(w.epilogue), b.nextTable, b.nextSums);
+      return;
+    }
+    if (!scalesHyperLow(plan, p)) throw std::invalid_argument("the low step's partitions span a mix's streams");
+    graph.add(std::string("gguf_decode_sg_") + s.name() + suffix + "_n",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.nextTable, b.nextSums, partials,
+               counters, b.hyper.parts, b.hyper.scales, b.hyper.weights ? b.hyper.weights : b.hyper.scales},
+              GgufDecodeParams{k, config.splits, n, 0, b.hyper.weights ? 1u : 0u},
+              {n / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    return;
+  }
   if (segments.size() == 1) {
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);
     return;
@@ -903,30 +935,47 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
                    floatPlan(w.rows, s));
 }
 
-bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
+bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p, LinearInput next) noexcept {
   const LinearTile tile = plan.configuration().tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  // The register tile writes the next plan's table, of its own layout; the others bf16 rows.
+  if (tile == LinearTile::GgufRegister)
+    return next == LinearInput::Table16 && next == plan.input() && plan.destination() == FloatOutput::BFloat16 &&
+           segments.size() == 1 && !segments.front().isFloat() && p.outputSize % GGUF_TILE_COLUMNS == 0;
+  if (next != LinearInput::Plain) return false;
   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }
 
-std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows) const {
+bool Linear::scalesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
+  constexpr uint32_t streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+  return plan.configuration().splits % streams == 0 && takesHyperLow(plan, p, LinearInput::Table16) &&
+         plan.configuration().tile == LinearTile::GgufRegister &&
+         p.inputSize % (streams * quant_register_unit(p.blocks().segments.front().formatId)) == 0;
+}
+
+std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows, LinearInput next) const {
   const LinearMatrix matrix{up.outputSize, up.inputSize};
   LinearPlan plain = plan(up, rows);
   // Past the decode tiles' rows Apple9 saves more by the mix in the projection's own dispatch than by its row groups.
   if (rows > kMaximumDecodeTileRows && plain.configuration().tile == LinearTile::GgufStaged)
     plain = plan({matrix, rows, LinearEpilogue::None}, {.tile = LinearTile::GgufPrefill}, up.destination);
-  if (!takesHyperMix(plain, up)) return std::nullopt;
+  if (!takesHyperMix(plain, up, next)) return std::nullopt;
   return plan({matrix, rows, LinearEpilogue::HyperMix}, plain.configuration(), up.destination);
 }
 
-bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept {
+bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p, LinearInput next) noexcept {
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
-         config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
+  // The register tile reads a table and writes the next plan's beside its rows; the others neither.
+  const bool onRegister = tile == LinearTile::GgufRegister && plan.input() == LinearInput::Table16 &&
+                          (next == LinearInput::Plain || next == plan.input());
+  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill ||
+          onRegister) &&
+         config.splits == 1 && (onRegister || (plan.input() == LinearInput::Plain && next == LinearInput::Plain)) &&
+         plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }

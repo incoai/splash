@@ -374,8 +374,10 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   // A trellis plan reads only its live rows; its rotation writes the padded rows into the scratch.
   requireBytes(b.input, (selected.trellis_ ? w.rows : rows) * k * 2, "projection input");
   if (w.epilogue == LinearEpilogue::HyperMix) {
-    requireBytes(b.output, uint64_t{w.rows} * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
-    requireBytes(b.residual, uint64_t{w.rows} * n * 2, "projection normalized");
+    // The register tile mixes its storage rows, the padding ones too.
+    const uint64_t mixed = selected.configuration().tile == LinearTile::GgufRegister ? rows : w.rows;
+    requireBytes(b.output, mixed * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
+    requireBytes(b.residual, mixed * n * 2, "projection normalized");
   } else {
     requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
     if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");

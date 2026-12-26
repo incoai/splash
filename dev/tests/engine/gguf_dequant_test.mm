@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
         for (const std::string tile : {"", "wide_", "direct_"}) {
           const MetalBuffer output = sharedBuffer(backend, uint64_t{N} * K * 2);
           CommandGraph graph;
-          graph.add("gguf_test_dequant_" + tile + fmtName(f), {w0, w1, meta, output}, GgufDecodeParams{K, 1, N, 0},
+          graph.add("gguf_test_dequant_" + tile + fmtName(f), {w0, w1, meta, output}, GgufDecodeParams{K, 1, N, 0, 0},
                     {N * (K / kGroup) / kThreads, 1, 1}, {kThreads, 1, 1});
           static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
           const auto *got = static_cast<const uint16_t *>(output.contents());

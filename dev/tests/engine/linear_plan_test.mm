@@ -211,12 +211,25 @@ void decodeStepsRunRowGroups() {
       const Linear step = gpu(family, cores, StepKind::Decode);
       const LinearConfig plain = step.plan(mixUp, rows).configuration();
       const std::optional<LinearPlan> mix = step.hyperMixPlan(mixUp, rows);
-      const bool staged = plain.tile == LinearTile::GgufStaged || plain.tile == LinearTile::GgufRegister,
-                 replaced = staged && rows > kMaximumDecodeTileRows;
+      const bool staged = plain.tile == LinearTile::GgufStaged, replaced = staged && rows > kMaximumDecodeTileRows;
       if (mix.has_value() != (!staged || replaced) ||
           (mix && (mix->workload().epilogue != LinearEpilogue::HyperMix ||
                    mix->configuration() != (replaced ? LinearConfig{.tile = LinearTile::GgufPrefill} : plain))))
         broke("hyper-connection mix", family, cores, {{mixUp.outputSize, mixUp.inputSize}, rows, LinearEpilogue::HyperMix});
+    }
+  // The register tile's plans take the low step and the mix for the table that the next plan reads.
+  for (const uint32_t cores : {10U, 40U, 60U, 80U})
+    for (uint32_t rows = 1; rows <= 64; ++rows) {
+      const Linear step = gpu(9, cores, StepKind::Decode);
+      const LinearPlan down = step.plan(mixDown, rows), up = step.plan(mixUp, rows);
+      const bool table = up.input() == LinearInput::Table16;
+      if (Linear::takesHyperLow(down, mixDown, LinearInput::Table16) != (down.input() == LinearInput::Table16) ||
+          step.hyperMixPlan(mixUp, rows, LinearInput::Table16).has_value() != table)
+        broke("hyper-connection table", 9, cores, up.workload());
+      // The down projection scales a mix's streams where each of its partitions lies in one.
+      if (Linear::scalesHyperLow(down, mixDown) !=
+          (down.input() == LinearInput::Table16 && down.configuration().splits % HYPER_CONNECTION_MAXIMUM_STREAMS == 0))
+        broke("hyper-connection scales", 9, cores, down.workload());
     }
   static_assert(int8StorageRows(8) == 16 && int8StorageRows(33) == 48 && int8StorageRows(65) == 96 &&
                     int8StorageRows(97) == 128,
