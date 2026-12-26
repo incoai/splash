@@ -1,25 +1,10 @@
-"""The Hugging Face Hub and its cache, as the installers read them.
-
-A source is one repository at one commit (Repository): listed by the Hub,
-read from that commit's snapshot in the Hub cache, or local files. An
-installation pins every snapshot it links with a ref of its
-own, refs/splash/<installation>/<commit>, so neither pruning the cache nor
-another installation can remove its files; an assembly a server holds when
-another replaces it keeps its snapshots pinned in its own name until it goes
-(upstream.publish, assembly.collect_garbage). An installation also records
-whose its pins are (PIN_OWNERS), so that those of one whose models root went
-no longer keep its files. The commit the Hub names for a
-default branch is recorded as refs/main, as huggingface_hub records a branch
-it downloads, for installs without the Hub.
-
-huggingface_hub is imported where it is used: the launcher imports the
-installer modules before the environment that provides it exists, and the
-tests replace its functions.
-"""
+"""The Hugging Face Hub and its cache. huggingface_hub is imported where it is used, as
+the launcher imports the installer before its environment exists."""
 
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -36,29 +21,33 @@ from pathlib import Path
 from server import serve_options
 
 from . import models
+from .clients import LOOPBACK_HOSTS, PROXY_VARIABLES
 from .paths import PIN_OWNERS
 
+# Where macOS mounts disks, each under its name, or another while that is taken.
+VOLUMES = Path("/Volumes")
 # Seconds the Hub may take to resolve a revision before the installed
 # assembly starts without it.
 HUB_TIMEOUT = 5
-# The variables that name a proxy, in either case (clients.PROXY_VARIABLES),
-# and the hosts a proxy taken from the system never receives.
-PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy")
-DIRECT_HOSTS = ("127.0.0.1", "localhost", "::1")
+# What a page in place of the Hub's JSON raises, the latter where it is not UTF-8 either.
+NO_JSON = (json.JSONDecodeError, UnicodeDecodeError)
 
 
-def take_system_proxy(environment=os.environ):
-    """Name the macOS system proxy, as System Settings and the proxy apps set
-    it, in an environment that names none: the Hub's clients, httpx and
-    hf-xet, take their proxy from the environment alone, so without it a Mac
-    that reaches the Hub only through that proxy cannot download. Loopback and
-    the hosts the system exempts stay direct (no_proxy), but for the entries
-    httpx cannot read (_no_proxy_entry). An environment that names a proxy, or
-    a Mac without one, is left as it is."""
-    if any(
+def take_proxies(environment=os.environ):
+    """Have environment, from which alone httpx and hf-xet take their proxies, name the
+    macOS system's where it names none, and exempt only hosts httpx can read."""
+    if not any(
         value and name.lower() in PROXY_VARIABLES for name, value in environment.items()
     ):
-        return
+        _take_system_proxy(environment)
+    for name in [name for name in environment if name.lower() == "no_proxy"]:
+        entries = filter(None, map(_no_proxy_entry, environment[name].split(",")))
+        environment[name] = ",".join(dict.fromkeys(entries))
+
+
+def _take_system_proxy(environment):
+    """Name the macOS system proxy in environment; loopback and what the system exempts
+    stay direct."""
     try:
         import _scproxy
         import urllib.request
@@ -73,16 +62,12 @@ def take_system_proxy(environment=os.environ):
     for scheme, url in named.items():
         environment[f"{scheme}_proxy"] = url
     inherited = environment.get("no_proxy") or environment.get("NO_PROXY") or ""
-    hosts = ",".join((inherited, *DIRECT_HOSTS, *exceptions)).split(",")
-    entries = filter(None, map(_no_proxy_entry, hosts))
-    environment["no_proxy"] = ",".join(dict.fromkeys(entries))
+    environment["no_proxy"] = ",".join((inherited, *LOOPBACK_HOSTS, *exceptions))
 
 
 def _no_proxy_entry(entry):
-    """entry as httpx reads it in no_proxy, an IPv6 address without its
-    brackets, or None where httpx cannot: it makes each entry a URL pattern,
-    and one it cannot parse, as an IPv6 network (fe80::/10), fails every
-    client it builds."""
+    """entry as httpx reads it in no_proxy, or None where it cannot: one it cannot
+    parse, as an IPv6 network, fails every client it builds."""
     # Imported here for the start that needs no request (Repository.resolve).
     import ipaddress
 
@@ -112,17 +97,24 @@ LOG_PROGRESS_SECONDS = 30
 # Seconds a download's caller waits on it at a time, the longest Ctrl+C
 # takes to reach that caller (_interruptible).
 INTERRUPT_INTERVAL = 0.1
+# Xet is left for HTTPS where XET_SLOTS slots of XET_SLOT seconds in a row each bring
+# under XET_CRAWL bytes a second, and under XET_KEPT bytes of the file came (_XetWatch).
+XET_SLOTS = 4
+XET_SLOT = 15
+XET_CRAWL = 50_000
+XET_KEPT = 256_000_000
 
 # Whether Repository.download reports its progress as JSON lines on stdout,
 # for a front end (report_json_progress).
 json_progress = False
 
+# Whether this process left Xet for HTTPS (_leave_xet).
+left_xet = False
+
 
 def report_json_progress():
-    """Have every download report its progress as JSON lines on stdout
-    (_download_progress), as `install/models.py ... prepare --json-progress`
-    asks, and huggingface_hub draw no progress bars: their carriage returns
-    would run into those lines and the installer's own."""
+    """Have every download report its progress as JSON lines on stdout, and
+    huggingface_hub draw no bars, which would run into them."""
     global json_progress
     from huggingface_hub.utils import disable_progress_bars
 
@@ -142,6 +134,8 @@ def reason(error) -> str:
     redacted and, for denied access, how to authenticate."""
     from huggingface_hub.errors import HfHubHTTPError
 
+    if isinstance(error, NO_JSON):
+        return "what came is no JSON, as where a network's sign-in page answers"
     message = " ".join(str(error).split()) or type(error).__name__
     if secret := token():
         message = message.replace(secret, "[redacted]")
@@ -157,17 +151,8 @@ def reason(error) -> str:
 
 
 def failure_kind(error) -> str | None:
-    """What the app words a Hub, network or disk failure by
-    (models.ModelError.kind): no such repository, no connection (a SOCKS
-    proxy's too, network_errors), a connection that dropped during the
-    download ("interrupted"), access
-    denied, or a disk that filled ("disk", without the figures
-    _require_room gives, as a disk can fill after that check, which counts
-    the purgeable space macOS frees only as it is needed); None for any
-    other, which the app shows by its message, such as a revision or file
-    the repository lacks. A gated repository is access denied, though
-    huggingface_hub refuses it as a RepositoryNotFoundError
-    (GatedRepoError)."""
+    """What the app words a failure by, None for one it shows by its message. A
+    GatedRepoError is a RepositoryNotFoundError too: test it first."""
     import httpx
     from huggingface_hub.errors import (
         GatedRepoError,
@@ -187,7 +172,9 @@ def failure_kind(error) -> str | None:
         return "not_found"
     if status in (401, 403):
         return "auth"
-    if isinstance(error, (httpx.ConnectError, httpx.TimeoutException, SOCKSError)):
+    if isinstance(
+        error, (httpx.ConnectError, httpx.TimeoutException, SOCKSError, *NO_JSON)
+    ):
         return "offline"
     if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
         return "interrupted"
@@ -197,21 +184,19 @@ def failure_kind(error) -> str | None:
 
 
 def network_errors():
-    """What a Hub request raises where the Hub, the network, the cache or a
-    proxy fails: OSError, httpx's errors, and socksio's, which httpx raises
-    as they are where a SOCKS proxy's answer is no SOCKS reply, as ssh -D's
-    when its far end cannot reach the Hub (it closes the channel)."""
+    """What a Hub request raises where the Hub, the network, the cache or a proxy fails:
+    socksio's errors as they are, httpx's InvalidURL or a ValueError for a proxy, address
+    or token it cannot read, and json's ValueErrors for a page that is no JSON."""
     import httpx
     from socksio.exceptions import SOCKSError
 
-    return (OSError, httpx.HTTPError, SOCKSError)
+    return (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL, SOCKSError)
 
 
 @contextmanager
 def as_model_errors(context: str):
-    """Report a Hub, network or cache failure in the block as a ModelError,
-    "context: reason", which callers print without a traceback, classed for
-    the app (failure_kind)."""
+    """Report a Hub, network or cache failure in the block as a ModelError, "context:
+    reason", with the kind the app words it by."""
     try:
         yield
     except network_errors() as error:
@@ -225,11 +210,11 @@ def folder_name(repo_id: str) -> str:
     return "models--" + repo_id.replace("/", "--")
 
 
-def folder(repo_id: str) -> Path:
-    """Where the Hub cache keeps repo_id."""
+def folder(repo_id: str, cache=None) -> Path:
+    """Where the Hub cache, or cache, keeps repo_id."""
     from huggingface_hub import constants
 
-    return Path(constants.HF_HUB_CACHE) / folder_name(repo_id)
+    return Path(cache or constants.HF_HUB_CACHE) / folder_name(repo_id)
 
 
 def _repository_id(name: str) -> str:
@@ -286,11 +271,8 @@ def snapshot_of(path) -> Path | None:
 
 
 def _in_snapshot(path: Path) -> bool:
-    """Whether path is a snapshot folder of a Hub cache or lies in one, told
-    from its own parts, wherever that cache is and whether or not it is
-    there: a model repository's folder (folder_name), `snapshots` and a
-    commit, in that order, as snapshot builds one (snapshot_commit). A path
-    through folders that are only named like some of these lies in none."""
+    """Whether path is a snapshot folder of a Hub cache or lies in one, told from its
+    parts alone, there or not."""
     for candidate in (path, *path.parents):
         repo_id = _repository_id(candidate.parent.parent.name)
         try:
@@ -302,47 +284,55 @@ def _in_snapshot(path: Path) -> bool:
 
 
 def pin_owner(installation: Path) -> str:
-    """The refs/splash folder holding an installation's pins, named by its
-    selection link's path, or, for an assembly a server held when another
-    replaced it, by the assembly's own path (upstream.publish), its folders
-    resolved, with each part as its folder lists it (_listed): a
-    case-insensitive volume (APFS) finds the link by its model's ID in any
-    case, and the models root by any case of its path, and a start or a
-    removal by another spelling must pin and unpin as the link's own name
-    does, which garbage collection lists (assembly.collect_garbage). Each
-    installation owns its references; Hub branch updates and other
-    installations must not unpin this installation's current weights."""
+    """The refs/splash folder of the pins of a selection link, or of a replaced assembly
+    a server holds: a digest of its path, the same however the path is spelled."""
     return hashlib.sha256(os.fsencode(_owner_link(installation))).hexdigest()
 
 
 def _owner_link(installation: Path) -> Path:
     """The path pin_owner names installation's pins by."""
     owner = Path("/")
-    for part in (installation.parent.resolve() / installation.name).parts[1:]:
+    for part in (_kernel_path(installation.parent) / installation.name).parts[1:]:
         owner /= _listed(owner, part)
     return owner
 
 
+def _kernel_path(folder: Path) -> Path:
+    """The kernel's path of folder, there yet or not, by the nearest parent it can open:
+    resolve does not know the firmlinks that join /System/Volumes/Data to /."""
+    folder = folder.resolve()
+    for there in (folder, *folder.parents):
+        with suppress(OSError):
+            descriptor = os.open(there, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                path = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024))
+            finally:
+                os.close(descriptor)
+            return Path(os.fsdecode(path.rstrip(b"\0"))) / folder.relative_to(there)
+    return folder
+
+
 def pin_owners(installation: Path) -> set[str]:
-    """The owners whose pins are installation's own: pin_owner's, and the
-    one an earlier release named them by, its path with the models root
-    resolved as given and the link's own name, as it named every pin of a
-    models root given in a case its folders do not list (SPLASH_DATA_DIR or
-    --models). Where the two differ a case-insensitive volume finds both as
-    the one link, so the earlier owner is no other installation's."""
+    """pin_owner's, the one an earlier release gave installation where the models root
+    was named in another case, and those of its links while its disk was mounted under
+    another name."""
     earlier = installation.parent.resolve() / installation.name
-    return {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+    owners = {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+    link = _owner_link(installation)
+    if link.is_relative_to(VOLUMES):
+        with suppress(OSError):
+            volume = _volume(link.parent)
+            owners |= {
+                owner
+                for owner, former, recorded in _owner_records()
+                if recorded == volume and _on_volume(former, volume) == link
+            }
+    return owners
 
 
 def _listed(folder: Path, name: str) -> str:
-    """name as folder lists it: itself, or the name of the entry a case- or
-    normalization-insensitive volume finds by it (_file); name itself where
-    folder lists no such entry, as before a link is made, or cannot be
-    listed. An entry that goes between the listing and the look at it, as
-    another process's file in a shared folder can, is passed over. The
-    listing, not the kernel's path of the entry (F_GETPATH), which keeps
-    the spelling a rename over it gave, as publishing a selection link by
-    another spelling does (models.link_selection)."""
+    """name as folder lists it, or itself where it is not listed: F_GETPATH keeps the
+    spelling that a rename over the entry gave."""
     try:
         names = os.listdir(folder)
         if name in names:
@@ -375,14 +365,6 @@ def pin(path: Path, repo_id: str, installation: Path) -> Path:
     cache cannot remove files the installation links."""
     commit = snapshot_commit(path, repo_id)
     ref = pinned(path, installation)
-    try:
-        existing = ref.read_text()
-    except FileNotFoundError:
-        pass
-    else:
-        if existing != commit:
-            raise models.ModelError(f"invalid installed snapshot reference: {ref}")
-        return ref
     # A pin's content is its own name, so writers never disagree.
     _publish(ref, commit)
     return ref
@@ -396,15 +378,8 @@ def unpin(ref: Path):
 
 
 def record_owner(installation: Path):
-    """Record in PIN_OWNERS whose installation's pins are, under the name of
-    the folder they lie in (pin_owner): its selection link, and the UUID of
-    the volume that holds it (_volume), unless recorded so already; or,
-    where the link is not there or its volume has no UUID, remove that
-    record. Call it before pinning and once the link is published: until
-    then another models root takes the pins for an installation's that is
-    there (_pin_scope), as it must while one is published, its pins written
-    before its link, even where a link removed earlier left its record. A
-    record that cannot be written or removed stays as it was."""
+    """Record in PIN_OWNERS whose installation's pins are, or remove the record while
+    its link is not there; called before pinning and after publishing."""
     link = _owner_link(installation)
     record = PIN_OWNERS / hashlib.sha256(os.fsencode(link)).hexdigest()
     with suppress(OSError):
@@ -412,16 +387,27 @@ def record_owner(installation: Path):
         if volume is None:
             record.unlink(missing_ok=True)
             return
-        content = json.dumps({"link": str(link), "volume": volume})
-        if not (record.is_file() and record.read_text() == content):
-            _publish(record, content)
+        _publish(record, json.dumps({"link": str(link), "volume": volume}))
+
+
+def _owner_records() -> list[tuple[str, Path, str]]:
+    """The owner, link and volume of each record of record_owner's."""
+    try:
+        paths = list(PIN_OWNERS.iterdir())
+    except FileNotFoundError:
+        return []
+    records = []
+    for path in paths:
+        # One being written, or none, names no link.
+        with suppress(models.ModelError, KeyError, TypeError):
+            record = models.read_json(path)
+            records.append((path.name, Path(record["link"]), record["volume"]))
+    return records
 
 
 def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
-    """What this pin keeps. A standalone component in a snapshot subfolder
-    owns that folder. An installation elsewhere, a pin of the snapshot root
-    or one whose owner we cannot verify keeps the snapshot whole. Only a
-    missing owner on its recorded volume has gone."""
+    """The folder this pin keeps: a component's own, else the whole snapshot. None once
+    its owner is gone (_on_volume)."""
     from . import components
 
     owner = ref.parent.name
@@ -429,22 +415,23 @@ def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
         record = models.read_json(PIN_OWNERS / owner)
         link = Path(record["link"])
         volume = record["volume"]
-        if hashlib.sha256(os.fsencode(link)).hexdigest() != owner or not volume:
+        if (
+            hashlib.sha256(os.fsencode(link)).hexdigest() != owner
+            or not volume
+            or not stat.S_ISREG(ref.lstat().st_mode)
+            or ref.read_bytes() != snapshot.name.encode()
+        ):
             return snapshot
-        pin = ref.lstat()
-        if not stat.S_ISREG(pin.st_mode) or pin.st_size != len(snapshot.name):
-            return snapshot
-        if ref.read_bytes() != snapshot.name.encode():
+        if (link := _on_volume(link, volume)) is None:
             return snapshot
         try:
             status = link.lstat()
         except (FileNotFoundError, NotADirectoryError):
-            return None if _volume(link.parent) == volume else snapshot
+            return None
         if (
             stat.S_ISDIR(status.st_mode)
             and (root := snapshot.resolve()) in link.parents
             and link.resolve() == link
-            and _volume(link.parent) == volume
             and components.pinned_adapter(root, link)
         ):
             return link
@@ -454,45 +441,25 @@ def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
 
 
 def known_models_roots() -> list[Path] | None:
-    """The models roots of this account whose installations may link files
-    of the Hub cache, as far as it can tell: the app's, beside PIN_OWNERS,
-    whose installations an earlier release made may have left no record,
-    and the models root of each link recorded there (record_owner), two
-    folders above it. A standalone component's record names no models root
-    and is left out, wherever its volume is: its link is its own folder in a
-    Hub snapshot (components.fetch, _in_snapshot), whose files its pin
-    keeps. A root gone from the volume its record names is left out; None
-    where one cannot be told apart from a root still there, as one whose
-    volume is not mounted at its place or that cannot be looked at, whose
-    installations may link any file."""
+    """The other models roots of this account whose installations may link Hub files, but
+    for those on a disk not mounted, whose pins keep theirs (_pin_scope); None where one
+    cannot be told gone."""
     # Derived from PIN_OWNERS so a test that moves those reads no real models root.
-    roots, gone = {PIN_OWNERS.parent / "models"}, set()
+    roots, seen = {PIN_OWNERS.parent / "models"}, set()
     try:
-        records = list(PIN_OWNERS.iterdir())
-    except FileNotFoundError:
-        records = []
+        records = _owner_records()
     except OSError:
         return None
-    for path in records:
-        try:
-            record = models.read_json(path)
-            link, volume = Path(record["link"]), record["volume"]
-        except (models.ModelError, KeyError, TypeError, ValueError):
-            continue  # a record being written, or none: it names no root
+    for _, link, volume in records:
         root = link.parent.parent
-        if (
-            not isinstance(volume, str)
-            or _in_snapshot(link)
-            or root in roots
-            or (root, volume) in gone
-        ):
+        if not isinstance(volume, str) or _in_snapshot(link) or (root, volume) in seen:
             continue
+        seen.add((root, volume))
         try:
+            if not os.path.lexists(root) and not (root := _on_volume(root, volume)):
+                continue
             root.lstat()
         except (FileNotFoundError, NotADirectoryError):
-            if _volume(root) != volume:
-                return None
-            gone.add((root, volume))
             continue
         except OSError:
             return None
@@ -500,11 +467,20 @@ def known_models_roots() -> list[Path] | None:
     return sorted(roots)
 
 
+def _on_volume(path: Path, volume: str) -> Path | None:
+    """path, there or not, on the disk of UUID volume by the name it has now; None while
+    that is not mounted. Off VOLUMES path itself: a new Mac's disk has another UUID."""
+    if not path.is_relative_to(VOLUMES) or _volume(path) == volume:
+        return path
+    for disk in VOLUMES.glob("*"):
+        if _volume(disk) == volume:
+            return disk.joinpath(*path.relative_to(VOLUMES).parts[1:])
+    return None
+
+
 def _volume(path: Path) -> str | None:
-    """The UUID of the volume that holds the nearest of path and its folders
-    that is there: it names that volume wherever and whenever it is mounted,
-    where a device number names the disk attached last at its place. None
-    for a volume that has none, as devfs."""
+    """The UUID of the volume that holds path or its nearest folder that is there, None
+    without one: a device number names the disk attached last."""
     import ctypes
 
     def text(cf, string):
@@ -526,27 +502,8 @@ def _volume(path: Path) -> str | None:
 
 
 def release(entries, kept, owners, *, keep_shared=False) -> int:
-    """Remove the Hub cache files an assembly that went linked, entries (the
-    snapshot files its record names), and return the bytes freed: each entry
-    no remaining installation links, kept naming the files the remaining
-    assemblies link, compared as entries, not as the blobs they name; then
-    the blobs the entries removed named, once no entry left in any snapshot
-    of their repository names them; then the references to a snapshot that
-    went, and what empties: an entry's folders up to its snapshot, and the
-    Hub's folders of a repository whose snapshots and blobs are empty, with
-    the repository's own unless something else lies in it. A snapshot an
-    installation of another models root pins (a pin whose owner is not in
-    owners and did not go: _pinned_elsewhere) keeps every entry. A pin of a
-    component subfolder keeps its entries. The files the installations of
-    the other models roots this account knows link are among kept, pinned
-    or not (assembly.collect_garbage). With keep_shared, as an update asks,
-    so does one another tool has downloaded into (_holds_others), which may
-    use the rest, and nobody asked for them to go as a deletion does.
-    Nothing else is touched: no
-    entry or blob the assembly did not link, such as another tool's download
-    of the same commit or a download under way, and no partial .incomplete
-    file. It only frees space: a failure is a warning (models.freeing), and
-    the rest goes on."""
+    """Remove entries no file of kept names, their blobs and what empties, and return
+    the bytes freed; a snapshot pinned elsewhere, or shared with keep_shared, stays."""
     kept = list(kept)
     kept_entries, kept_files = _identities(kept, os.lstat), _identities(kept, os.stat)
     snapshots = {}
@@ -599,8 +556,8 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
 
 
 def _pinned_elsewhere(snapshot, owners):
-    """Folders protected by other owners. Retire the pins of owners that
-    went, or even hf cache prune would keep their snapshots."""
+    """Folders other owners pin; pins of owners that went are removed, or hf cache prune
+    would keep their snapshots."""
     protected = set()
     for ref in (snapshot.parent.parent / "refs" / "splash").glob(f"*/{snapshot.name}"):
         if ref.parent.name in owners:
@@ -615,12 +572,8 @@ def _pinned_elsewhere(snapshot, owners):
 
 
 def _holds_others(snapshot, entries, kept):
-    """Whether another tool has downloaded into snapshot: it holds a file that
-    is neither one of entries nor one of kept, the entries remaining
-    assemblies link. Splash downloads what it links and reads a repository's
-    JSON metadata besides, so those leave no sign, nor does the .DS_Store
-    Finder writes; a whole repository's download leaves its other weights,
-    README.md or .gitattributes."""
+    """Whether another tool has downloaded into snapshot: it holds a file no assembly
+    links, beyond the JSON metadata Splash reads and .DS_Store."""
     files = (
         path
         for path in snapshot.rglob("*")
@@ -632,9 +585,8 @@ def _holds_others(snapshot, entries, kept):
 
 
 def _remove_references(folder, commit):
-    """Remove the references that name commit, whose snapshot went: the Hub's
-    cache scan refuses a repository with a reference to a missing commit,
-    which would hide the commits it still holds."""
+    """Remove the references to commit, whose snapshot went: the Hub's cache scan
+    refuses a repository with one to a missing commit."""
     for ref in (folder / "refs").rglob("*"):
         if ref.is_file() and ref.read_bytes().strip() == commit.encode():
             ref.unlink()
@@ -643,7 +595,7 @@ def _remove_references(folder, commit):
 def _remove_repository(folder):
     """Remove the folders the Hub cache keeps of a repository, then its own,
     unless something else, a user's file or another tool's, lies in it."""
-    for name in ("snapshots", "blobs", "refs", ".no_exist"):
+    for name in ("snapshots", "blobs", "refs", "trees", ".no_exist"):
         if (folder / name).exists():
             shutil.rmtree(folder / name)
     with suppress(OSError):
@@ -651,9 +603,8 @@ def _remove_repository(folder):
 
 
 def _identities(paths, status):
-    """The (device, inode) of each of paths by status, os.lstat for the path
-    itself or os.stat for the file a link names; a path that names nothing
-    is left out."""
+    """The (device, inode) of each of paths that names something, by os.lstat or
+    os.stat."""
     identities = set()
     for path in paths:
         try:
@@ -664,9 +615,8 @@ def _identities(paths, status):
 
 
 def _unlink(path) -> int:
-    """Remove the file or link at path, and return the bytes this frees: a
-    file's size once its last link goes; nothing for a symbolic link or a
-    path already gone."""
+    """Remove the file or link at path, and return the bytes this frees: a file's, once
+    its last link goes."""
     try:
         status = path.lstat()
         path.unlink()
@@ -689,11 +639,8 @@ def _remove_empty(folder, top):
 
 
 def retire_other_pins(pins, replaced=()):
-    """Remove the installation's pins beside pins, and beside replaced, its
-    pins before these, which may be in repositories pins do not name. Call
-    it only after publishing and verifying the installation these pin; other
-    installations own other folders. replaced may name a cache by another
-    path than pins do, so pins are told apart as files (_file)."""
+    """Remove the installation's pins beside pins, in their repositories and in those of
+    replaced; only once the installation they pin is published."""
     try:
         kept = {_file(ref) for ref in pins}
         for folder in {ref.parent for ref in (*pins, *replaced)}:
@@ -710,21 +657,15 @@ def retire_other_pins(pins, replaced=()):
 
 
 def _file(path, status=os.lstat):
-    """The entry at path, however the path spells it (through a symbolic link
-    to a folder, or in another case on a case-insensitive volume): its device
-    and inode. By default a symbolic link at path is itself, not the file it
-    names, so one that names nothing is no pin rather than an error; os.stat
-    takes the file it names."""
+    """The device and inode of the entry at path, however it is spelled; a symbolic
+    link's own, unless status is os.stat."""
     result = status(path)
     return result.st_dev, result.st_ino
 
 
 def repair_pins(installation: Path, snapshots):
-    """Pin a verified installation's (snapshot, repository ID) pairs again,
-    restoring a pin that was lost or never written, and the record of whose
-    they are (record_owner), which one an earlier release pinned for lacks,
-    and retire its older pins. Only local files are written; a read-only
-    cache leaves the verified model usable, with a warning."""
+    """Pin a verified installation's (snapshot, repository ID) pairs again and retire
+    its older pins; a read-only cache is a warning."""
     try:
         pins = [pin(path, repo_id, installation) for path, repo_id in snapshots]
     except OSError as error:
@@ -737,16 +678,12 @@ def repair_pins(installation: Path, snapshots):
         return
     if pins:
         record_owner(installation)
-    retire_other_pins(pins)
+    retire_other_pins(pins, [r for p, _ in snapshots for r in pins_of(p, installation)])
 
 
 class Repository:
-    """One source at one commit: a Hub repository at the commit its revision
-    resolved to, listed by the Hub (paths None) or read from that commit's
-    cached snapshot, or local files (revision None): a draft directory, or
-    the files a model is prepared from (local.py). The commit of a verified
-    installation that starts without the Hub is not listed at all: that
-    installation's links name its files."""
+    """One source at one commit: listed by the Hub (paths None), read from a cached
+    snapshot, or local files (revision None)."""
 
     def __init__(
         self,
@@ -764,22 +701,24 @@ class Repository:
         # Whether revision is the commit the Hub named for the default
         # branch, which a download records (_record_default_branch).
         self.default_branch = default_branch
+        # Where downloads go, None for the Hub cache.
+        self.cache = None
         # Each file's local path, for a cached snapshot or local files.
         self.paths = paths
         # Hub filename -> (bytes, blob ID), to report what a download fetches.
         self.sizes = sizes or {}
-        # Why the Hub did not resolve this source, when its cached snapshot
-        # stands in, and that failure's class (failure_kind); None when no
-        # stand-in was needed.
+        # Why the Hub did not resolve this source and a cached snapshot stands in.
         self.unreachable_reason = unreachable_reason
         self.unreachable_kind = unreachable_kind
 
     @property
     def listed(self):
-        """Whether the Hub listed this source this start (resolve): not local
-        files or a cached snapshot (paths), nor a commit known without a
-        listing (no files)."""
+        """Whether the Hub listed this source at this start."""
         return self.paths is None and bool(self.files)
+
+    @property
+    def blobs(self):
+        return folder(self.name, self.cache) / "blobs"
 
     @classmethod
     def local_directory(cls, path):
@@ -798,9 +737,8 @@ class Repository:
     def cached(
         cls, name, commit, path=None, *, unreachable_reason=None, unreachable_kind=None
     ):
-        """name at commit from its snapshot folder in a Hub cache, path, by
-        default HF_HUB_CACHE's, without the Hub; only the files downloaded
-        before are available."""
+        """name at commit from its snapshot folder path, by default HF_HUB_CACHE's,
+        without the Hub."""
         path = path or snapshot(name, commit)
         if not path.is_dir():
             raise models.ModelError(f"the Hub cache has no snapshot {commit} of {name}")
@@ -825,26 +763,8 @@ class Repository:
         unreachable=None,
         unreachable_kind=None,
     ):
-        """name at the commit revision names now; this decides whether the
-        Hub is asked.
-
-        Only an absolute path is a local directory (parse_draft_model makes
-        --draft-model absolute; a target is always a Hub ID). installed is the
-        commit a verified installation records, whose links name its files
-        wherever HF_HUB_CACHE points now; with it, a commit revision (which
-        never moves) or HF_HUB_OFFLINE returns that commit, unlisted, without a
-        request or a look at the Hub cache. Otherwise one request resolves
-        revision; a default branch's commit is recorded here where it is
-        installed, else once a download of it ends (_record_default_branch).
-        When the Hub cannot answer, installed stands in the same way, with
-        unreachable_reason and its class (unreachable_kind, failure_kind);
-        without it, a cached snapshot does
-        (_cached_commits); without either, the ModelError carries that class
-        for the app. unreachable and unreachable_kind, from another repository
-        this start, stand for the Hub's answer without a request. A different
-        revision is never substituted here; offline, a default branch's GGUF
-        variant the recorded snapshot lacks may be taken from another
-        (upstream._cached_holding)."""
+        """name at the commit revision names now, asked for unless installed answers it.
+        Without the Hub installed or a cached snapshot of that revision stands in."""
         from huggingface_hub import constants
 
         if Path(name).is_absolute():
@@ -861,11 +781,8 @@ class Repository:
         elif unreachable:
             why, kind = unreachable, unreachable_kind
         else:
-            # Only a request needs the client and the Hub's API: an offline
-            # or pinned start of an installed model imports neither (httpx
-            # alone took 67 ms of that start's 0.14 s). The clients take the
-            # system's proxy from the environment (take_system_proxy).
-            take_system_proxy()
+            # Imported only here: an offline or pinned start does without httpx.
+            take_proxies()
             from huggingface_hub import HfApi
 
             try:
@@ -931,14 +848,18 @@ class Repository:
         self._require(name)
         if self.paths is not None:
             return self.paths[name]
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import constants, hf_hub_download
 
-        return Path(hf_hub_download(self.name, name, revision=self.revision))
+        try:
+            return Path(hf_hub_download(self.name, name, revision=self.revision))
+        except (RuntimeError, ConnectionError) as error:  # hf_xet's, as in _fetch
+            if constants.HF_HUB_DISABLE_XET:
+                raise
+            _leave_xet(f"from {self.name} failed ({reason(error)})")
+        return self.file(name)
 
     def open(self, name, *, block_size=8 << 20):
-        """A binary stream of one file read on demand: reading a GGUF header
-        costs a few range requests, not a download, each of the bytes asked
-        for and block_size more."""
+        """A binary stream of one file, read on demand by range requests."""
         self._require(name)
         if self.paths is not None:
             return self.paths[name].open("rb")
@@ -961,29 +882,20 @@ class Repository:
     def missing(self, names):
         """(bytes, blob ID) of each of names whose blob the Hub cache lacks:
         what a download of names fetches."""
-        if self.paths is not None:
-            return []
-        blobs = folder(self.name) / "blobs"
         return [
             (size, blob)
             for size, blob in self.stored(names)
-            if not (blob and (blobs / blob).exists())
+            if not (blob and (self.blobs / blob).exists())
         ]
 
     def download(self, names, *, reserve=0):
-        """Each of names -> its local path, downloading what the cache lacks:
-        of a weight file another commit's cached snapshot holds, only the
-        tensors that changed (_update). reserve is the bytes of the downloads
-        that follow this one into the Hub cache, which its room check counts
-        too, so that a disk without room for all of them refuses the first
-        (_require_room). Before a download, the partial files killed ones
-        left in the repository's blobs folder are removed. Ctrl+C stops the
-        wait for it at once (_interruptible)."""
+        """Each of names -> its local path, downloading what the cache lacks. reserve:
+        the bytes of the downloads that follow, for the room check."""
         for name in names:
             self._require(name)
         if self.paths is not None:
             return {name: self.paths[name] for name in names}
-        blobs = folder(self.name) / "blobs"
+        blobs = self.blobs
         fetch = self.missing(names)
         if fetch:
             _remove_partial_files(blobs)
@@ -997,18 +909,14 @@ class Repository:
                 flush=True,
             )
         with _download_progress(self.name, blobs, self.stored(names), fetch) as counted:
-            path = Path(_fetch(self.name, self.revision, sorted(names), counted, blobs))
+            path = Path(_fetch(self, sorted(names), counted))
         if self.default_branch:
             _record_default_branch(self.name, self.revision)
         return {name: path / name for name in names}
 
     def _update(self, names, reserve):
-        """Take each of names whose blob the Hub cache lacks from the copy
-        another commit's cached snapshot holds, fetching only what changed
-        (delta.update), and return (bytes, blob ID) of each still missing: a
-        repository's new commit fetches its changed files whole only where
-        that cannot be done. Each counts the rest still missing, and reserve,
-        as the downloads that follow it."""
+        """Take each of names the cache lacks from another commit's copy, fetching only
+        what changed (delta.update); return (bytes, blob ID) of those still missing."""
         from . import delta
 
         for name in sorted(names):
@@ -1023,17 +931,8 @@ class Repository:
 
 
 def loop_adapter_folder(adapter, *, cached=False):
-    """The local folder --loop-adapter names: a local one as it is; a Hub
-    repository's (serve_options.HubLoopAdapter) once its files are in the Hub
-    cache, the commit the default branch names asked for and fetched unless
-    HF_HUB_OFFLINE is set (Repository.resolve). With cached, the files the
-    Hub cache holds at the commit it records for that branch are taken
-    without a request: `install/models.py prepare --loop-adapter` fetches an
-    adapter once, ahead of the offline starts that serve it. Where the Hub
-    does not answer and the snapshot that stands in lacks the folder, as
-    that of another adapter of the repository, the refusal is the Hub's, by
-    its kind; a download that fails is worded by its kind, as a model's
-    (as_model_errors)."""
+    """The local folder --loop-adapter names, a Hub repository's once its files are
+    cached; with cached, without a request."""
     if not isinstance(adapter, serve_options.HubLoopAdapter):
         return adapter
     with as_model_errors(f"cannot fetch {adapter}"):
@@ -1067,15 +966,8 @@ def _paths(directory):
 
 
 def _cached_commits(name, revision, installation):
-    """The commits of name whose cached snapshots may stand in for revision
-    without the Hub, most specific first: revision itself when it is a
-    commit; the commit installation recorded, then the ones it pinned
-    (refs/splash); then the cache's record of the branch or tag (refs/main,
-    _record_default_branch). Other installations' pins are not among them: a
-    pin does not say which revision it was installed for (only a GGUF
-    variant the recorded snapshot lacks is looked for in every snapshot,
-    upstream._cached_holding). The record is read as it is, so a damaged
-    installation can be rebuilt."""
+    """The commits of name whose snapshots may stand in for revision without the Hub,
+    most specific first. A pin of another installation does not say its revision."""
     if models.is_hex_digest(revision, 40):
         return [revision.lower()]
     commits = []
@@ -1088,7 +980,8 @@ def _cached_commits(name, revision, installation):
             commits += [
                 source.get("revision")
                 for source in sources.values()
-                if isinstance(source, dict) and source.get("repo") == name
+                if isinstance(source, dict)
+                and str(source.get("repo")).lower() == name.lower()
             ]
         refs = [
             ref
@@ -1102,39 +995,28 @@ def _cached_commits(name, revision, installation):
         commits.append(
             (folder(name) / "refs" / (revision or "main")).read_text().strip()
         )
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
     return list(dict.fromkeys(c for c in commits if models.is_hex_digest(c, 40)))
 
 
 def _record_default_branch(name, commit):
-    """Record commit as name's default branch in the Hub cache, refs/main, as
-    huggingface_hub does when it downloads the branch (Splash downloads by
-    commit, which records no branch), so a new selection of it installs without
-    the Hub (_cached_commits). It is recorded only where the cache holds the
-    commit's files, so no record names what the cache lacks: once a download
-    of them ends (Repository.download), or when the Hub names the commit a
-    verified installation records and its snapshot is here (resolve). A
-    snapshot folder alone is no sign: a download that failed leaves the files
-    read before it, such as a draft's config.json (upstream.draft_files),
-    whose commit would then stand in for the older one the cache holds
-    whole. It is written only when it changes, so a read-only cache is left
-    alone."""
+    """Record commit as refs/main, for installs without the Hub: only once the cache
+    holds its files, as a download that failed leaves a snapshot too."""
     if not snapshot(name, commit).is_dir():
         return
-    ref = folder(name) / "refs" / "main"
-    try:
-        if not ref.is_file() or ref.read_text().strip() != commit:
-            _publish(ref, commit)
-    except OSError:
-        # A cache this process cannot write keeps no record; the resolve
-        # stands, and only a new selection of the branch needs the Hub then.
-        pass
+    # A cache this process cannot write keeps no record; the resolve stands,
+    # and only a new selection of the branch needs the Hub then.
+    with suppress(OSError):
+        _publish(folder(name) / "refs" / "main", commit)
 
 
 def _publish(path, content):
-    """Write content to path by rename, which file systems without hard links
-    (exFAT) support too, so a reader sees all of it or none."""
+    """Write content to path, unless it holds just that, by rename, which file systems
+    without hard links (exFAT) support too, so a reader sees all of it or none."""
+    with suppress(FileNotFoundError):
+        if path.read_bytes() == content.encode():
+            return
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
         pending = Path(temporary.name)
@@ -1151,11 +1033,8 @@ def _publish(path, content):
 
 
 def _require_room(blobs, needed):
-    """Refuse a download of needed bytes into the blobs folder that its volume
-    has no room for, before it fills the disk: the Hub cache can be on
-    another volume (HF_HOME, HF_HUB_CACHE) than the home folder. The refusal
-    is of kind "disk", with the bytes needed and available, which the app
-    words; its message, with the cache's path, is for the log."""
+    """Refuse a download of needed bytes, with kind "disk", that the volume of the blobs
+    folder has no room for."""
     existing = next(p for p in (blobs, *blobs.parents) if p.exists())
     available = _available_bytes(existing)
     if needed > available:
@@ -1169,13 +1048,9 @@ def _require_room(blobs, needed):
 
 
 def _available_bytes(path):
-    """The bytes the volume of path takes for a download the user asked for,
-    as Finder counts them: with the purgeable space macOS frees as it is
-    needed, which statvfs leaves out (6.6 GB of 53 GB on one Mac). That count
-    reads 0 off volumes Finder does not show (mounted nobrowse), so the larger
-    of it and statvfs's free bytes decides."""
+    """The bytes the volume of path takes, with the purgeable space, which statvfs
+    leaves out; that count reads 0 off volumes Finder does not show."""
     import ctypes
-    import shutil
 
     def number(cf, value):
         cf.CFNumberGetValue.restype = ctypes.c_bool
@@ -1195,9 +1070,8 @@ def _available_bytes(path):
 
 
 def _volume_property(path, key, read):
-    """read(cf, value) of the value Core Foundation (cf) gives of key, the
-    name of a kCFURLVolume…Key, for the volume of path, which must be there;
-    None where it gives none."""
+    """read(cf, value) of Core Foundation's value of key for the volume of path; None
+    where it gives none."""
     import ctypes
 
     cf = ctypes.CDLL(
@@ -1235,12 +1109,8 @@ def _volume_property(path, key, read):
 
 
 def remove_abandoned_downloads():
-    """Remove the partial files killed downloads left in every repository the
-    Hub cache holds (_remove_partial_files), not only in one about to
-    download again: the app's Cancel and Quit kill a download, whose partial
-    files no download reuses, of a model that may never download again. The
-    files it finished stay, for its next download to go on from. A folder
-    that cannot be swept is a warning (models.freeing)."""
+    """Remove the partial files killed downloads left in every repository of the Hub
+    cache: no later download reuses them."""
     from huggingface_hub import constants
 
     for blobs in sorted(Path(constants.HF_HUB_CACHE).glob("models--*/blobs")):
@@ -1249,14 +1119,8 @@ def remove_abandoned_downloads():
 
 
 def _remove_partial_files(blobs):
-    """Remove the partial files in the blobs folder that no live download
-    writes. huggingface_hub writes a blob to <blob>.<random>.incomplete, a
-    name no later download reuses, and holds <Hub cache>/.locks/<repository
-    folder>/<blob>.lock until it renames or removes that file, so a killed
-    download leaves it behind. A blob's partial files are removed only while
-    that lock is taken here without waiting, as huggingface_hub takes it, so
-    a live download of any process keeps its own and none starts
-    meanwhile."""
+    """Remove the partial files in the blobs folder that no live download writes: each
+    under huggingface_hub's own lock on its blob, taken without waiting."""
     from filelock import FileLock, Timeout
 
     locks = blobs.parent.parent / ".locks" / blobs.parent.name
@@ -1273,49 +1137,102 @@ def _remove_partial_files(blobs):
             pass  # a live download holds it
 
 
-def _fetch(repo_id, revision, names, counted, blobs):
-    """snapshot_download of names into the blobs folder, counted by the tqdm
-    class counted: under Xet one file at a time, as hf_xet fetches each file
-    over many connections of its own, and four files at once can make
-    Hugging Face's storage refuse every request with 429 Too Many Requests;
-    over HTTPS four at a time. A Xet download that fails, which hf_xet raises
-    as a RuntimeError, starts again over HTTPS, which huggingface_hub retries
-    on 429, from the files it finished, and the rest of the process downloads
-    over HTTPS too (HF_HUB_DISABLE_XET)."""
+def _leave_xet(why=None):
+    """Have the rest of the process download over HTTPS, telling why where given, and end
+    hf_xet's session: one that got no token fails each later file."""
+    global left_xet
+    from huggingface_hub import constants
+    from huggingface_hub.utils._xet import abort_xet_session
+
+    left_xet = constants.HF_HUB_DISABLE_XET = True
+    abort_xet_session()
+    if why:
+        print(f"Xet download {why}; downloading over HTTPS.", flush=True)
+
+
+class _XetWatch:
+    """Ends a Xet transfer that crawls while little of its file came, as HTTPS starts it
+    again. A slot that brings nothing is a line that is down: hf_xet waits and retries."""
+
+    def __init__(self, counted):
+        self.counted = counted
+        self.ended = False
+        self.begun = self.first = self.came = self.slots = 0
+        self.since = 0.0
+
+    def __call__(self):
+        network = self.counted.network
+        if network is None or self.ended:
+            return
+        now, came = time.monotonic(), self.counted.received
+        if network.total != self.begun:  # the next file began
+            self.begun, self.first, self.slots = network.total, came, 0
+        elif now - self.since < XET_SLOT:
+            return
+        elif 0 < came - self.came < XET_CRAWL * (now - self.since):
+            self.slots += 1
+        else:
+            self.slots = 0
+        self.since, self.came = now, came
+        if self.slots >= XET_SLOTS and came - self.first < XET_KEPT:
+            self.ended = True
+            _leave_xet()
+
+
+def _fetch(repo, names, counted):
+    """snapshot_download of repo's names: under Xet one file at a time, as four can make
+    the Hub answer 429; over HTTPS once Xet failed, but for files over 50 GB."""
     from huggingface_hub import constants, snapshot_download
 
-    def download(workers):
+    def only_xet():
+        return any(
+            size > constants.MAX_HTTP_DOWNLOAD_SIZE for size, _ in repo.missing(names)
+        )
+
+    if left_xet:
+        constants.HF_HUB_DISABLE_XET = not only_xet()
+
+    def download(workers, watch=None):
         return _interruptible(
             snapshot_download,
-            repo_id,
-            revision=revision,
+            repo.name,
+            revision=repo.revision,
+            cache_dir=repo.cache,
             allow_patterns=names,
             max_workers=workers,
             tqdm_class=counted,
+            poll=watch,
         )
 
     if constants.HF_HUB_DISABLE_XET or not importlib.util.find_spec("hf_xet"):
+        if only_xet():
+            raise models.ModelError(
+                f"cannot download {repo.name} without Xet, which alone brings files over "
+                "50 GB: unset HF_HUB_DISABLE_XET"
+            )
         return download(4)
+    watch = _XetWatch(counted) if counted and not only_xet() else None
     try:
-        return download(1)
-    except RuntimeError as error:
-        print(
-            f"Xet download from {repo_id} failed ({reason(error)}); "
-            "downloading over HTTPS.",
-            flush=True,
-        )
-    constants.HF_HUB_DISABLE_XET = True
-    _remove_partial_files(blobs)
+        return download(1, watch)
+    except (RuntimeError, ConnectionError) as error:
+        # hf_xet raises the latter where it gets no token, the former at a full disk too.
+        _remove_partial_files(repo.blobs)
+        _require_room(repo.blobs, sum(size for size, _ in repo.missing(names)))
+        if only_xet():
+            raise models.ModelError(
+                f"Xet download from {repo.name} failed ({reason(error)}), and HTTPS "
+                "brings no file over 50 GB: try again"
+            ) from error
+        why = "is very slow" if watch and watch.ended else f"failed ({reason(error)})"
+    _leave_xet(f"from {repo.name} {why}")
     if counted is not None:
         counted.received = 0
     return download(4)
 
 
 def read_range(repo_id, revision, name, start, length):
-    """length bytes of name at revision of repo_id from start, read from the
-    Hub by one range request, as huggingface_hub reads a file's range
-    (HfFileSystem), retried where the connection drops; a ModelError where
-    the Hub serves other bytes than those asked for."""
+    """length bytes of a file at revision from start, by one range request, retried
+    where the connection drops."""
     import httpx
     from huggingface_hub import constants, hf_hub_url
     from huggingface_hub.utils import (
@@ -1332,6 +1249,7 @@ def read_range(repo_id, revision, name, start, length):
     }
     url = hf_hub_url(repo_id, name, revision=revision)
     for attempt in range(3):
+        data, dropped = bytearray(), None
         try:
             with http_stream_backoff(
                 "GET", url, headers=headers, timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT
@@ -1339,11 +1257,16 @@ def read_range(repo_id, revision, name, start, length):
                 hf_raise_for_status(response)
                 if response.status_code != 206:
                     raise models.ModelError(f"the Hub did not serve a range of {name}")
-                data = bytearray()
-                for chunk in response.iter_bytes():
-                    data += chunk
-                    if len(data) > length:
-                        break
+                # Raised in here, a drop would have the backoff ask again, for nobody.
+                try:
+                    for chunk in response.iter_bytes():
+                        data += chunk
+                        if len(data) > length:
+                            break
+                except httpx.HTTPError as error:
+                    dropped = error
+            if dropped:
+                raise dropped
         except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException):
             if attempt == 2:
                 raise
@@ -1353,20 +1276,18 @@ def read_range(repo_id, revision, name, start, length):
         return bytes(data)
 
 
-def _interruptible(call, *args, **kwargs):
-    """call(*args, **kwargs) on a thread of its own: its result returned
-    here, or its exception raised. This thread joins it every
-    INTERRUPT_INTERVAL, so Ctrl+C raises KeyboardInterrupt here at once;
-    interrupted in its own thread, snapshot_download would first let each
-    pool thread finish its file, tens of seconds. The interrupted call goes
-    on, and install/models.py ends the installer without the exit-time join
-    of its pool (concurrent.futures joins every pool thread at exit, daemon
-    or not)."""
+def _interruptible(call, *args, poll=None, **kwargs):
+    """call(*args, **kwargs) on a thread of its own, so that Ctrl+C raises here at once:
+    snapshot_download would first let each pool thread finish its file. poll, where given,
+    is called while it runs."""
     outcome = {}
 
     def run():
         try:
             outcome["result"] = call(*args, **kwargs)
+        except KeyboardInterrupt as error:
+            # hf_xet's own, of a session ended between two steps: Ctrl+C raises below.
+            outcome["error"] = RuntimeError(str(error))
         except BaseException as error:
             outcome["error"] = error
 
@@ -1374,6 +1295,8 @@ def _interruptible(call, *args, **kwargs):
     thread.start()
     while thread.is_alive():
         thread.join(INTERRUPT_INTERVAL)
+        if poll and thread.is_alive():
+            poll()
     if "error" in outcome:
         raise outcome["error"]
     return outcome["result"]
@@ -1381,19 +1304,8 @@ def _interruptible(call, *args, **kwargs):
 
 @contextmanager
 def _download_progress(repo_id, blobs, files, fetch):
-    """Report the download in the block of files, (bytes, blob ID) pairs in
-    the blobs folder, of which it fetches those in fetch, in bytes: as JSON
-    lines on stdout with json_progress, else on the console
-    (_ConsoleProgress); and yield the tqdm class the block's
-    snapshot_download counts with, whose bars draw nothing: huggingface_hub's
-    own counts files, 0 of 2 for minutes. Done first the bytes of the files
-    the folder has whole, so that a download started again goes on from what
-    the one before finished, then, measured every PROGRESS_INTERVAL, whenever
-    it grew, those and the bytes received, and done == total once the block
-    succeeds. Received is what the network has brought or what the folder
-    holds of fetch, whichever is more, and at most the total: under Xet a
-    file is written in order from chunks that arrive out of order and wait in
-    memory, so the folder alone can stay at 0 for minutes, then jump."""
+    """Report the download in the block, and yield the tqdm class it counts with. Under
+    Xet the folder can stay at 0 for minutes: the network's bytes count too."""
     if not fetch:
         yield None
         return
@@ -1404,11 +1316,14 @@ def _download_progress(repo_id, blobs, files, fetch):
     stop = threading.Event()
 
     def measure():
-        done = had
+        done, unsent = had, 0
         while not stop.wait(PROGRESS_INTERVAL):
             held = _blob_bytes(blobs)
             written = sum(min(size, held.get(blob, 0)) for size, blob in fetch)
-            now = had + min(max(written, counted.received), total - had)
+            whole = sum(size for size, blob in fetch if held.get(blob, 0) >= size)
+            # Of whole files: Xet compresses them, and _fetch counts anew.
+            unsent = max(unsent, whole - counted.received)
+            now = had + min(max(written, counted.received + unsent), total - had)
             # A partial file renamed to its blob between the listing and its
             # size goes uncounted once, so only growth is reported.
             if now > done:
@@ -1431,13 +1346,8 @@ def _download_progress(repo_id, blobs, files, fetch):
 
 
 class _ConsoleProgress:
-    """A download's bytes on stdout, beside its Fetching line: on a terminal
-    one line rewritten at each report, ended with the download, whether it
-    succeeds or not (close); in a log, as `splash serve` relays the
-    installer's output, a line at each tenth of the total and whenever
-    LOG_PROGRESS_SECONDS pass without one, so that a log of an 8 GB download
-    holds about a dozen lines, and one of 65 GB at 10 MB/s a line every 30 s
-    rather than every eleven minutes."""
+    """A download's bytes on stdout: on a terminal one line rewritten, in a log one at
+    each tenth and every LOG_PROGRESS_SECONDS."""
 
     def __init__(self):
         self.terminal = sys.stdout.isatty()
@@ -1475,21 +1385,24 @@ NETWORK_BAR = "huggingface_hub.snapshot_download.transfer"
 
 def _network_counter():
     """A tqdm class for snapshot_download that counts in `received` the bytes
-    its network bar is told have arrived, and draws none of its bars."""
+    its bar `network` is told have arrived, and draws none of its bars."""
     from huggingface_hub.utils import tqdm
 
     lock = threading.Lock()
 
     class Counted(tqdm):
         received = 0
+        network = None  # its total is the bytes of the files begun
 
         def __init__(self, *args, **kwargs):
-            self.network = kwargs.get("name") == NETWORK_BAR
+            network = kwargs.get("name") == NETWORK_BAR
             kwargs["disable"] = True
             super().__init__(*args, **kwargs)
+            if network:
+                Counted.network = self
 
         def update(self, n=1):
-            if self.network and n:
+            if self is Counted.network and n:
                 with lock:
                     Counted.received += n
             return super().update(n)
@@ -1498,9 +1411,8 @@ def _network_counter():
 
 
 def _blob_bytes(blobs):
-    """Each blob in the blobs folder -> the most bytes a file of it holds,
-    <blob> itself or a partial <blob>.<random>.incomplete; none before the
-    folder exists."""
+    """Each blob in the blobs folder -> the most bytes a file of it holds, whole or
+    partial."""
     try:
         entries = list(os.scandir(blobs))
     except FileNotFoundError:

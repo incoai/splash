@@ -15,27 +15,8 @@
 namespace splash::model {
 namespace {
 
-// The native rows of a table that streams from a checkpoint, its shards'
-// rows in order (the copies of its image), as one file of rows back to back
-// that SparseRowStore reads: each read builds whole rows (readRepackRows)
-// from their codes, scales and biases, or from E4M3 values and the table's
-// scale, which the plan holds (gguf::TensorScale::value), or reads BF16 or
-// F16 rows as stored, each piece read as the aligned blocks it lies in
-// (SourceRead).
-//
-// With --ple-file-cache on or auto (SparseRowStoreOptions::fileCache), every
-// piece of a row reads through the file cache (WeightReads::Cached) as the
-// host allows (CachedSpans), on the shards opened again for it (Planes): an
-// MLX row is three random reads, its codes, scales and biases ~40 MB apart in
-// their own planes, where a GGUF row is one, and a row a previous process
-// read is then a copy of its kept pages. A row read so counts as read through
-// the file cache (SparseRowStats). A shard replaced at its path since the
-// checkpoint opened it reads uncached (reopenWeightSource), as before. Off,
-// every piece reads uncached, and nothing is opened again or sampled. Auto,
-// the default, reads so only a table whose rows are built from the planes of
-// codes, scales and biases, an MLX checkpoint's (tableFileCacheOf); a table
-// of a release's 16-bit or E4M3 rows, a read of its values a row as a GGUF's
-// is, reads as off.
+// A streamed table's native rows in its image's order, as one file of rows back to back that
+// SparseRowStore reads, through the file cache or not as TableFileCache asks.
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
@@ -58,17 +39,16 @@ public:
   }
 
 private:
-  // The table with its pieces on its shards opened again to read through the
-  // file cache, and the spans they read; a shard that cannot be opened again
-  // so keeps its uncached reads.
+  // The table on its shards opened again to read through the file cache; a shard that cannot be
+  // opened so keeps its uncached reads.
   struct Planes final {
     Planes(const gguf::Repack &uncached, TableFileCache mode) : table(uncached), spans(reopen(), mode) {}
     [[nodiscard]] bool cached() { return spans.bytes() && spans.cached(); }
     std::vector<CachedSpans::Span> reopen();
 
     gguf::Repack table;
-    std::vector<std::shared_ptr<const WeightSource>> sources; // the shards opened again
-    std::deque<SourceTensor> tensors;                         // the pieces read from them
+    std::vector<std::shared_ptr<const WeightSource>> sources;
+    std::deque<SourceTensor> tensors;
     CachedSpans spans;
   };
 
@@ -76,7 +56,7 @@ private:
   std::shared_ptr<const void> planned_; // holds the checkpoint
   const SafetensorsCheckpoint &checkpoint_;
   uint64_t rowBytes_;
-  std::unique_ptr<Planes> planes_; // with --ple-file-cache on or auto
+  std::unique_ptr<Planes> planes_;
 };
 
 std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
@@ -102,14 +82,13 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
     return &copy;
   };
   for (gguf::TensorRows &rows : table.sources) {
-    for (const SourceTensor **tensor : {&rows.safetensors.codes, &rows.safetensors.scales, &rows.safetensors.biases,
-                                        &rows.safetensors.bfloat16, &rows.safetensors.offsets})
+    for (const SourceTensor **tensor : {&rows.safetensors.codes, &rows.safetensors.scales, &rows.safetensors.biases})
       *tensor = plane(*tensor);
     // A table's rows as stored or its E4M3 values read from the tensor's file.
     if (rows.file && cached(rows.file) != rows.file) {
       rows.file = cached(rows.file);
-      const uint64_t bytes = rows.float8RowBytes ? rows.float8RowBytes : rows.rowBytes;
-      if (!rows.safetensors.codes && !rows.safetensors.bfloat16)
+      const uint64_t bytes = rows.fileRowBytes ? rows.fileRowBytes : rows.rowBytes;
+      if (!rows.safetensors.codes)
         span(rows.file, rows.offset + rows.first * bytes, rows.rows * bytes);
     }
     // A scale the plan holds is not read.

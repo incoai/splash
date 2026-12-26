@@ -109,10 +109,7 @@ class TokenConstraintTest(unittest.TestCase):
         )
 
     def test_each_tree_row_masks_its_own_path(self):
-        """A row's mask follows its path, not the rows packed before it: the
-        anchor's second child comes after the first one's subtree, a rejected
-        token's subtree keeps the state before it, and a stop token ends its
-        path."""
+        """The anchor's second child comes after the first one's subtree."""
         x, a, b, c, d, e, z, q, bang = map(self.tokenizer.token_to_id, "xabcdezq!")
         eos = self.eos
         tokens = (x, a, b, c, z, b, e, bang, q, eos)
@@ -138,19 +135,15 @@ class TokenConstraintTest(unittest.TestCase):
         self.assertEqual(self.rows(constraint.masks((), ())[0]), [[x]])
 
     def test_tree_masks_match_a_matcher_copy_per_path(self):
-        """On random trees of up to 16 rows over a JSON grammar, each row's
-        mask is the one a matcher copied for its path alone finds: the state
-        after the path's tokens up to the first the grammar rejects; and so
-        are the tokens the grammar forces after it, none past a rejection
-        and none before the anchor, whose row no cycle ends at."""
+        """The state after the path's tokens up to the first rejected; no forced token
+        past a rejection or before the anchor."""
         generator = random.Random(1114)
         vocabulary = self.ready.vocabulary_size
         bitmask = allocate_token_bitmask(1, vocabulary)
 
         def reference(path):
-            """The mask after the path's tokens up to the first the grammar
-            rejects, and the tokens it forces after the whole path, none
-            where it rejects one."""
+            """The mask after the path's tokens up to the first rejected, and the tokens
+            forced after the whole path."""
             matcher = self.json.deep_copy()
             reached = True
             for token in path:
@@ -207,13 +200,8 @@ class TokenConstraintTest(unittest.TestCase):
                 )
 
     def test_rows_carry_the_tokens_their_grammar_forces(self):
-        """Beside its masks, a request gets the tokens the grammar forces
-        after each row's path, as pairs of a row and a token: the rest of
-        "abc!" once "xa" begins it, the rest of "bd!" after "xb", nothing
-        after the free choice that follows "x", and nothing below a token the
-        grammar rejects. A first token's request gets its one row's: the
-        anchor; a verify's, none before the anchor, which every cycle
-        retains."""
+        """As pairs of a row and a token: "abc!" once "xa" begins it, nothing after a
+        free choice, a rejected token or before the anchor."""
         x, a, b, c, d, z, bang = map(self.tokenizer.token_to_id, "xabcdz!")
         guidance = grammar_tokenizers()[1]
         matcher = LLMatcher(
@@ -225,12 +213,8 @@ class TokenConstraintTest(unittest.TestCase):
         self.assertEqual(forced, (2, b, 2, c, 2, bang, 3, c, 3, bang, 5, d, 5, bang))
 
     def test_forced_tokens_fit_the_response_the_engine_takes(self):
-        """The engine takes a row and a token for as many tokens as a
-        request simulates (Ready's mask rows less one) after each row of a
-        response, 144 words where it simulates 8. Under an 8-token chain
-        along a 40-token forced run each of the anchor's and its 7 proposals'
-        rows forces the next 8 tokens; without the bound, 9 rows of up to 32
-        tokens each sent 576 words, past the engine's frame."""
+        """As many tokens as a request simulates after each row: 144 words for 8, where
+        an unbounded run of 40 forced tokens would send 576."""
         run = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN!"
         guidance = grammar_tokenizers()[1]
         matcher = LLMatcher(
@@ -279,19 +263,8 @@ class TokenConstraintTest(unittest.TestCase):
         self.assertEqual(self.rows(constraint.masks((), ())[0]), rows[1:2])
 
     def test_the_next_row_0_is_the_committed_path_s_mask(self):
-        """#790: LLGuidance 1.8.0 keeps the last mask it computed, keyed
-        by its lexer state and parser row index alone; after a rollback
-        another branch that reaches the same key gets the mask of the branch
-        it left. Under an array of at most three arrays of at most two
-        integers, after "[[1" the branches ",2],[3" and "],[2,3" each end
-        inside an integer after as many lexemes, but only the first lets a
-        "," follow. When the tree's walk rolled back, its last mask, the
-        second branch's, stayed cached: the cycle retained the first branch
-        and drew "," as its anchor under that branch's row, and the next
-        request's row 0, after the commit, was the cached mask, which
-        refused it: "verify mask is not synchronized to the pending anchor".
-        Every row is a fresh matcher's mask after its path, and the next row
-        0 admits the anchor."""
+        """LLGuidance keeps its last mask by lexer state and row index alone, which
+        "[[1,2],[3" and "[[1],[2,3" share: after a rollback one can get the other's."""
         guidance = grammar_tokenizers()[1]
         schema = {
             "type": "array",

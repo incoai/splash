@@ -1,38 +1,34 @@
 #include "engine/WriteBehind.hpp"
 
+#include "StderrLine.hpp"
+
 #include <algorithm>
 #include <utility>
 
 namespace splash::engine {
 
-WriteBehind::WriteBehind(Cache &cache) : cache_(cache), copying_(cache.persistent()) {}
+WriteBehind::WriteBehind(Cache &cache) : cache_(cache) {}
 
 void WriteBehind::published(uint64_t block, uint32_t tokens, double now, bool head) {
   head = head && cache_.persistent();
-  if (!cache_.kvTierWritable() || (tokens < kMinimumTokens && !head) || queued_.contains(block))
+  if (!cache_.kvTierWritable() || (tokens < kMinimumTokens && !head) ||
+      std::ranges::find(waiting_, block, &Point::block) != waiting_.end())
     return;
   Point point{.block = block, .due = now + kDelayMilliseconds, .head = head};
   if (cache_.persistent())
     point.due = head || fallsDue(point) ? now : kNever;
-  // While copies wait for demand, and of the points not due, the queue keeps
-  // only those their conversations still resume from.
+  // Drops the points their conversations no longer resume from.
   std::erase_if(waiting_, [&](const Point &point) {
-    const bool due = copying_ && point.due != kNever;
-    if (due ? cache_.keepDuePoint(point.block) : cache_.newestPoint(point.block))
+    if (point.due != kNever ? cache_.keepDuePoint(point.block) : cache_.newestPoint(point.block))
       return false;
-    queued_.erase(point.block);
     ++counters_.unneeded;
     return true;
   });
-  queued_.insert(block);
   waiting_.push_back(std::move(point));
 }
 
 bool WriteBehind::fallsDue(Point &point) const {
-  // A gone point settles at once and one being copied goes on. Its base is
-  // found by a walk of its chain only when the last one is no longer taken
-  // back, a point landed (settle) or a copy its chain holds went (run), and
-  // checked in O(1) a step.
+  // The chain is walked only once the last base is gone; checking a base is O(1).
   if (!cache_.chainLength(point.block) || cache_.stillTakenBack(point.block))
     return true;
   if (!point.base || !cache_.stillTakenBack(point.base)) {
@@ -44,10 +40,9 @@ bool WriteBehind::fallsDue(Point &point) const {
   return pages * KvCache::pageTokens >= kMinimumTokens;
 }
 
-bool WriteBehind::settle(uint64_t block, PersistStatus status) {
+bool WriteBehind::settle(PersistStatus status) {
   if (status == PersistStatus::Started || status == PersistStatus::Busy)
     return false;
-  queued_.erase(block);
   // A point that landed may be a deeper base for those waiting.
   if (status == PersistStatus::Durable)
     for (Point &point : waiting_)
@@ -58,24 +53,12 @@ bool WriteBehind::settle(uint64_t block, PersistStatus status) {
   return true;
 }
 
-bool WriteBehind::inUse(uint64_t block) const noexcept {
-  return !cache_.persistent() && cache_.stateInUse(block);
-}
-
 bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
   if (const std::optional<uint64_t> idle = uses_.follow(now, cache_.recency()))
     cache_.idleSince(*idle);
-  copying_ = cache_.persistent() || demandBytes != 0;
-  stopped_ = Stop::None;
-  if (!copying_)
+  if (claimWaiting)
     return false;
-  if (claimWaiting) {
-    stopped_ = Stop::ClaimWaiting;
-    return false;
-  }
-  // A copy given up or lost under a state breaks the bases whose chains
-  // hold it, and those alone are found again (fallsDue): at a full quota
-  // nearly every copy given up lies under a state.
+  // A copy lost under a state breaks only the bases whose chains hold it.
   for (const uint64_t block : cache_.takeBrokenCopies())
     if (const uint32_t depth = cache_.chainLength(block))
       for (Point &point : waiting_)
@@ -86,18 +69,15 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
     // Measured again: its base may have gone, or a point before it started.
     if (cache_.persistent() && !point->head)
       point->due = fallsDue(*point) ? std::min(point->due, now) : kNever;
-    if (point->due > now || inUse(point->block)) {
+    // A temporary tier's point waits for its request's end.
+    if (point->due > now || (!cache_.persistent() && cache_.stateInUse(point->block))) {
       ++point;
       continue;
     }
-    if (!cache_.persistent() && !cache_.needsWriteAhead(demandBytes)) {
-      stopped_ = Stop::Covered;
+    if (!cache_.persistent() && !cache_.needsWriteAhead(demandBytes))
       break;
-    }
-    if (!settle(point->block, cache_.persist(point->block))) {
-      stopped_ = Stop::Stalled;
+    if (!settle(cache_.persist(point->block)))
       break;
-    }
     point = waiting_.erase(point);
     settled = true;
   }
@@ -107,32 +87,20 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
 bool WriteBehind::flush() {
   if (!cache_.persistent())
     return true;
-  while (!waiting_.empty()) {
-    if (!cache_.takesCacheWrites()) {
-      counters_.refused += waiting_.size();
-      waiting_.clear();
-      queued_.clear();
-      break;
-    }
-    if (!settle(waiting_.back().block, cache_.persist(waiting_.back().block)))
+  // The points a spent write budget holds back are refused together, once no write is left to wait for.
+  for (auto point = waiting_.end(); point != waiting_.begin();) {
+    const PersistStatus status = cache_.persist((--point)->block);
+    if (settle(status))
+      point = waiting_.erase(point);
+    else if (status == PersistStatus::Started || cache_.takesCacheWrites())
       return false;
-    waiting_.pop_back();
   }
+  if (!waiting_.empty())
+    logLine("Persistent cache: ", waiting_.size(), " restore points not written at the stop, as the write budget "
+            "(--max-cache-disk-writes) is spent; the next start takes back what reached the disk before.");
+  counters_.refused += waiting_.size();
+  waiting_.clear();
   return true;
-}
-
-std::optional<double> WriteBehind::nextWakeup() const {
-  // A stalled step goes on when the writes or restores it waits for land,
-  // which wakes the engine, or once the write budget has room again, which
-  // does not. A point in use waits for its request's end, a step of the
-  // engine, which runs this again. A claim that waits wakes the engine as
-  // what it waits for lands, and only a step changes the demand.
-  if (!copying_ || stopped_ == Stop::ClaimWaiting || stopped_ == Stop::Covered)
-    return std::nullopt;
-  for (const Point &point : waiting_)
-    if (point.due != kNever && !inUse(point.block))
-      return stopped_ == Stop::Stalled ? cache_.diskWritesAdmittedAt() : point.due;
-  return std::nullopt;
 }
 
 WriteBehindSnapshot WriteBehind::snapshot() const noexcept {

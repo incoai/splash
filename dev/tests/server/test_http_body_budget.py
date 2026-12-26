@@ -48,9 +48,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(harness.server.connections.stats()["active"], count)
 
     def headers(self, harness, length, path="/v1/chat/completions"):
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=2
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.putrequest("POST", path)
         connection.putheader("Content-Type", "application/json")
@@ -189,9 +187,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             ("/v1/unknown", authorized, 404),
         ):
             with self.subTest(status=status):
-                connection = http.client.HTTPConnection(
-                    *harness.server.server_address, timeout=5
-                )
+                connection = harness.connection()
                 self.addCleanup(connection.close)
                 connection.request(
                     "POST",
@@ -217,7 +213,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
     def test_a_refusal_reaches_a_client_that_uploads_in_chunks(self):
         size = 256 * 1024
         with mock.patch.object(api, "DEFAULT_REQUEST_BODY_BUDGET", 2 * size):
-            harness = self.harness(max_request_bytes=size, queue_size=4, timeout=15)
+            harness = self.harness(max_request_bytes=size, queue_size=4)
         held = [self.headers(harness, size) for _ in range(2)]
         self.wait_bytes(harness, 2 * size)
         # The shared budget is full, so the server refuses this body unread;
@@ -341,9 +337,8 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(admission.active, 0)
 
     def test_image_sources_stay_charged_while_held(self):
-        # The sources of a request's images stay charged while what gives the
-        # pixels the engine asks for holds them, until the request ends;
-        # input its API retains holds them already, and is charged once.
+        # Until the request ends; input its API retains holds them already, and is
+        # charged once.
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
         job.pixel_provider = functools.partial(len, "x" * 300)
@@ -404,13 +399,21 @@ class HttpBodyBudgetTests(unittest.TestCase):
             {"type": "input_image", "image_url": {"url": url}},
             {"type": "input_file", "file_data": "data:application/pdf;base64," + pdf},
         ]
-        for provider_first in (True, False):
-            with self.subTest(provider_first=provider_first):
+        rules = {"role": "developer", "content": "Be brief."}
+        # A compaction retains only the rules.
+        trigger = {"type": "compaction_trigger"}
+        for provider_first, last, shared in (
+            (True, [], len(url)),
+            (False, [], len(url)),
+            (True, [trigger], 0),
+            (False, [trigger], 0),
+        ):
+            with self.subTest(provider_first=provider_first, last=last):
                 admission = api.HttpAdmission(1 << 20)
                 reservation = api.RequestBodyReservation(admission, 4096)
                 job, conversation = responses_dialect.prepare(
                     app,
-                    {"input": [{"role": "user", "content": content}]},
+                    {"input": [rules, {"role": "user", "content": content}, *last]},
                     reserve_input=reservation.grow,
                     deadline=fixtures.FOREVER,
                 )
@@ -418,7 +421,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
                 sources = job.image_source_bytes
                 retained = json_codec.encoded_size([job.retained_input])
                 self.assertGreater(sources, len(url))
-                self.assertEqual(admission.active, retained + sources - len(url))
+                self.assertEqual(admission.active, retained + sources - shared)
                 if provider_first:
                     job.pixel_provider = None
                     self.assertEqual(admission.active, retained)
@@ -460,13 +463,37 @@ class HttpBodyBudgetTests(unittest.TestCase):
             if enabled:
                 gc.enable()
 
+    def test_a_failed_request_is_freed_without_a_collection(self):
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                plan = fixtures.Plan([[4]], block=True)
+                harness = self.harness(runtime=fixtures.FakeRuntime(plan))
+                harness.request(
+                    "POST",
+                    "/v1/responses",
+                    {
+                        "input": "retained history " * 1000,
+                        "stream": stream,
+                        "timeout": 0.2,
+                        "reasoning": {"effort": "none"},
+                    },
+                )
+                self.assertTrue(plan.ended.wait(1))
+                for thread in harness.backend.runtime.threads:
+                    thread.join(1)
+                harness.backend.runtime.calls.clear()
+                self.wait_bytes(harness, 0)
+
     def test_tool_and_response_schemas_remain_charged(self):
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
         schema = {"type": "string", "description": "x" * 300}
         job.tool_policy = SimpleNamespace(
             schemas={"tool": schema},
-            responses_tools={"tool": ResponsesTool("ns", "tool", False)},
+            responses_tools={"tool": ResponsesTool("ns", "tool", "function")},
         )
         job.response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
         reservation = api.RequestBodyReservation(admission, 2048)
@@ -600,7 +627,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
 
     @mock.patch.object(api, "HTTP_UPLOAD_BYTES_PER_SECOND", 20)
     def test_active_upload_can_outlast_idle_timeout(self):
-        harness = self.harness(io_timeout=2, timeout=15)
+        harness = self.harness(io_timeout=2)
         payload = json.dumps({"content": "hello"}).encode().ljust(100)
         connection = self.headers(harness, len(payload), "/tokenize")
         for offset in range(0, len(payload), 10):
@@ -614,7 +641,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
     @mock.patch.object(api, "HTTP_UPLOAD_BYTES_PER_SECOND", 256)
     def test_drip_uploads_expire_and_restore_shared_capacity(self):
         with mock.patch.object(api, "DEFAULT_REQUEST_BODY_BUDGET", 256):
-            harness = self.harness(max_request_bytes=128, io_timeout=0.4, timeout=4)
+            harness = self.harness(max_request_bytes=128, io_timeout=0.4)
         uploads = [self.headers(harness, 128, "/tokenize") for _ in range(2)]
         self.wait_bytes(harness, 256)
         response = self.headers(harness, 1, "/tokenize").getresponse()
@@ -695,10 +722,8 @@ class HttpBodyBudgetTests(unittest.TestCase):
             len(request.pixel_provider(4)), request.frame.image_spans[4].pixel_bytes
         )
         del request
-        # What gives the pixels the engine asks for holds the images' sources
-        # until the request ends; this fixture archives its requests and
-        # calls, which hold it, where the real transport drops it at their
-        # end.
+        # This fixture archives its requests and calls, which hold the sources; the real
+        # transport drops them.
         self.assertGreater(
             harness.server.request_bodies.stats()["active"], 16 * 1024**2
         )

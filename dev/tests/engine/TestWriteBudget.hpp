@@ -16,7 +16,7 @@ namespace splash::test {
 inline void spendWriteBudget(const std::shared_ptr<model::DiskBudget> &budget) {
   model::SlotFile file(kHostPageBytes, budget);
   const std::vector<std::byte> payload(kHostPageBytes, std::byte{1});
-  require(file.write(file.acquire(payload.size()), {payload}, {})->wait(), "the budget's write failed");
+  require(file.write(file.acquire(), {payload}, {})->wait(), "the budget's write failed");
 }
 
 // A disk budget whose write budget refills on a clock the test moves: two
@@ -25,7 +25,6 @@ inline void spendWriteBudget(const std::shared_ptr<model::DiskBudget> &budget) {
 // its half page, 9/32 of a day later. The test links model/SlotFile.cpp.
 class WriteBudget final {
 public:
-  static constexpr double kRefillMilliseconds = 24'300'000.0;
   static constexpr double kDayMilliseconds = 86'400'000.0;
 
   explicit WriteBudget(uint64_t quotaBytes = uint64_t{1} << 30)

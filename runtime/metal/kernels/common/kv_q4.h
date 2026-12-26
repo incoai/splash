@@ -4,9 +4,7 @@
 
 using namespace metal;
 
-// Muse Glimmer's full-attention KV: one simdgroup holds a token's 32
-// consecutive dimensions. Both parameters round to FP16 before the codes
-// are chosen. The offset is in code units, so it is added before scaling.
+// A simdgroup quantizes 32 consecutive dimensions; the offset is in code units, added before scaling.
 struct SplashQ4Lane {
   uint code;
   half2 scale;
@@ -18,8 +16,7 @@ inline SplashQ4Lane splash_q4_quantize_lane(bfloat value) {
   // Canonicalize a negative zero minimum even under fast math.
   const uint minimum = as_type<uint>(simd_min(x));
   const float low = as_type<float>(minimum == 0x80000000u ? 0u : minimum), high = simd_max(x);
-  // Fast math can fold isfinite away. Keep a non-finite group visible
-  // through a NaN scale, even if min/max discarded the offending lane.
+  // Fast math can fold isfinite away; a NaN scale marks a non-finite group.
   if (simd_any((as_type<ushort>(value) & 0x7F80u) == 0x7F80u))
     return {0, half2(as_type<half>(ushort(0x7E00u)))};
   const float span = high > low ? high - low : abs(high);

@@ -4,11 +4,8 @@ import Testing
 
 @testable import Splash
 
-/// Each chat's unsent draft is kept on disk and comes back as the app opens again; sending it,
-/// clearing it or deleting its chat removes it.
 @MainActor
 struct DraftTests {
-    /// Writes the conversations `ids` into the store folder `folder`.
     static func write(_ ids: [UUID], in folder: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for id in ids {
@@ -38,7 +35,7 @@ struct DraftTests {
         let store = ChatStore(folder: folder)
         var open: UUID? = a
         let draft = Draft(files: store.attachments, kept: store.drafts) { open }
-        // Typed a character at a time, 10 ms apart, and an image: nothing is written until a pause.
+        // Typed 10 ms apart: nothing is written until a pause.
         for character in "Half a thought about the parser" {
             draft.text += String(character)
             try await Task.sleep(for: .milliseconds(10))
@@ -53,8 +50,6 @@ struct DraftTests {
         draft.text = "  "
         try await waitFor(FileManager.default.fileExists(atPath: store.drafts.path), "the drafts written", seconds: 3)
 
-        // The app opens again: A's text and image and the new chat's text; B's blank one is none.
-        // Its launch keeps the image's file, which no conversation names.
         let next = ChatStore(folder: folder)
         open = a
         let reopened = Draft(files: next.attachments, kept: next.drafts) { open }
@@ -68,8 +63,6 @@ struct DraftTests {
         #expect(reopened.text == "A new chat's question")
         #expect(reopened.chats == [a])
 
-        // Sent, and deleted with its chat: gone once the drafts are written, and the next opening
-        // has neither.
         reopened.take(from: nil)
         reopened.forget([a])
         reopened.save()
@@ -77,8 +70,6 @@ struct DraftTests {
         #expect(last.chats.isEmpty && last.text.isEmpty)
     }
 
-    /// A new install's first draft is kept before any chat is, its save making the chats folder,
-    /// and goes once cleared.
     @Test func aNewInstallsDraftIsKeptUntilCleared() async throws {
         let folder = Self.folder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -92,8 +83,6 @@ struct DraftTests {
         #expect(Draft(files: store.attachments, kept: store.drafts) { nil }.text.isEmpty)
     }
 
-    /// The app's launch keeps the drafts of the chats it has, and forgets one whose chat another
-    /// copy of the app deleted.
     @Test func theLaunchForgetsADraftWhoseChatIsGone() async throws {
         let fake = try FakeRuntime("splash-drafts-launch", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -112,8 +101,6 @@ struct DraftTests {
         #expect(state.draft.chats == [a])
     }
 
-    /// The app's launch keeps the draft of a chat whose file it can't read, as one a newer app
-    /// wrote: the chat may be there, and a draft the launch dropped would be gone at the next save.
     @Test func theLaunchKeepsADraftWhoseChatCannotBeRead() async throws {
         let fake = try FakeRuntime("splash-drafts-unread", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }

@@ -16,17 +16,14 @@
 #include <cerrno>
 #include <functional>
 #include <memory>
-#include <set>
 #include <system_error>
 
 namespace splash::model {
 namespace {
 
 using vision::Plan;
-using vision::Section;
 
-// The sections of a Qwen tower's layout, in file order, placed after the
-// header block.
+// The sections of a Qwen tower in file order.
 Plan qwenPlan(const ops::VisionLayout &l) {
   Plan result{l.depth, l.patchSize, 0, {}};
   auto &sections = result.sections;
@@ -34,10 +31,12 @@ Plan qwenPlan(const ops::VisionLayout &l) {
                        uint32_t paddedRows = 0, uint32_t paddedColumns = 0) {
     sections.push_back({"vision_tower." + mlx, std::move(gguf), rows, columns, paddedRows ? paddedRows : rows,
                         paddedColumns ? paddedColumns : columns});
+    sections.back().tensors = {sections.back().gguf};
   };
   const auto affine = [&](const std::string &mlx, const std::string &gguf, uint32_t rows, uint32_t columns,
                           uint32_t paddedRows = 0, uint32_t paddedColumns = 0) {
     add(mlx + ".weight", gguf + ".weight", rows, columns, paddedRows, paddedColumns);
+    sections.back().projection = true;
     add(mlx + ".bias", gguf + ".bias", rows, 1, paddedRows);
   };
   const auto norm = [&](const std::string &mlx, const std::string &gguf) {
@@ -46,6 +45,8 @@ Plan qwenPlan(const ops::VisionLayout &l) {
   };
   affine("patch_embed.proj", "v.patch_embd", l.hiddenSize, l.patchDimension);
   sections.front().patch = true;
+  // One weight a temporal frame.
+  sections.front().tensors.push_back("v.patch_embd.weight.1");
   add("pos_embed.weight", "v.position_embd.weight", l.positionGridSide * l.positionGridSide, l.hiddenSize);
   for (uint32_t i = 0; i < l.depth; ++i) {
     const auto mlx = "blocks." + std::to_string(i) + ".", gguf = "v.blk." + std::to_string(i) + ".";
@@ -59,65 +60,44 @@ Plan qwenPlan(const ops::VisionLayout &l) {
   norm("merger.norm", "v.post_ln");
   affine("merger.linear_fc1", "mm.0", l.mergedHiddenSize, l.mergedHiddenSize);
   affine("merger.linear_fc2", "mm.2", l.outputHiddenSize, l.mergedHiddenSize);
-  uint64_t at = kWeightFileAlignment;
-  for (auto &s : sections) {
-    s.offset = at;
-    at = alignWeightOffset(at + uint64_t(s.storedRows) * s.storedColumns * kBFloat16Bytes);
-  }
-  result.bytes = at;
+  vision::placeSections(result);
   return result;
 }
 
-// A source tensor of a dtype preparation reads.
-vision::Input input(std::string name, SourceTensor tensor) {
-  if (tensor.dtype != "BF16" && tensor.dtype != "F16" && tensor.dtype != "F32")
-    throw WeightStoreError("vision tensor " + name + " in " + tensor.file->path().string() + " is " + tensor.dtype +
-                           "; preparation reads BF16, F16 or F32");
-  return {std::move(name), std::move(tensor)};
-}
-
-// A safetensors checkpoint's unquantized tower, under the prefix whose patch
-// embedding it holds (vision::kCheckpointPrefixes). The patch embedding's
-// order its shape tells: MLX's Conv3d weight [output, frame, patch-row,
-// patch-col, channel], which preparation reorders, or transformers' [output,
-// channel, frame, patch-row, patch-col], in the image's order already, or
-// that weight flattened to [output, channel * frame * patch-row * patch-col]
-// (mlx-community's Qwen4-35B-A3B conversions, equal to the release's Conv3d
-// weight flattened, read 12-03), both of which the writer copies as stored.
+// Binds the tower under the prefix that holds its patch embedding. MLX's Conv3d patch weight is in another order than
+// the image's; the two other shapes are in it already.
 void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
   const uint64_t p = layout.patchSize;
   const std::string mlxPrefix = "vision_tower.";
   const auto holds = [&](std::string_view prefix) {
     return checkpoint.find(std::string(prefix) + "patch_embed.proj.weight") != nullptr;
   };
-  // Of none, MLX's, which a refusal then names.
+  // Without a match MLX's prefix, which the refusal then names.
   const auto found = std::ranges::find_if(vision::kCheckpointPrefixes, holds);
   const std::string prefix =
       found == std::ranges::end(vision::kCheckpointPrefixes) ? mlxPrefix : std::string(*found);
+  vision::CheckpointTensors source(checkpoint);
   for (auto &s : plan.sections) {
     const std::string name = prefix + s.mlx.substr(mlxPrefix.size());
-    const SourceTensor &tensor = vision::checkpointTensor(checkpoint, name);
-    const std::vector<uint64_t> mlxPatch{s.rows, 2, p, p, 3}, imagePatch{s.rows, 3, 2, p, p},
-        flatPatch{s.rows, 3 * 2 * p * p};
-    const bool matches = s.patch            ? tensor.shape == mlxPatch || tensor.shape == imagePatch ||
-                                                  tensor.shape == flatPatch
-                         : s.columns == 1 ? tensor.shape == std::vector<uint64_t>{s.rows}
-                                          : tensor.shape == std::vector<uint64_t>{s.rows, s.columns};
-    if (!matches) throw WeightStoreError("vision tensor shape mismatch: " + name);
-    // A patch embedding in the image's order needs no reordering.
-    if (s.patch && tensor.shape != mlxPatch) s.patch = false;
-    s.inputs.push_back(input(name, tensor));
+    if (s.patch) {
+      const std::vector<uint64_t> mlxPatch{s.rows, 2, p, p, 3}, imagePatch{s.rows, 3, 2, p, p},
+          flatPatch{s.rows, 3 * 2 * p * p};
+      s.inputs.push_back(source.input(name, {mlxPatch, imagePatch, flatPatch}));
+      // Only MLX's order needs reordering.
+      s.patch = s.inputs.back().tensor.shape == mlxPatch;
+    } else {
+      s.inputs.push_back(source.input(name, {s.columns == 1 ? std::vector<uint64_t>{s.rows}
+                                                            : std::vector<uint64_t>{s.rows, s.columns}}));
+    }
   }
+  vision::placeQuantizedMatrices(plan);
 }
 
-// The metadata of a clip qwen3vl_merger mmproj of this layout, with no
-// deepstack block.
 void requireMmprojMetadata(const GgufFile &gguf, const ops::VisionLayout &layout) {
   vision::requireClipMetadata(gguf, "clip.projector_type", "qwen3vl_merger", layout, SPLASH_VISION_NORM_EPSILON);
   if (gguf.metadata().unsignedValue("clip.use_gelu") != 1)
     throw WeightStoreError("vision metadata mismatch: clip.use_gelu");
-  // Each block must be declared: a deepstack block feeds the language model
-  // through tensors this tower does not have.
+  // A deepstack block feeds the language model through tensors this tower does not have.
   const auto deepstack = gguf.numericArray("clip.vision.is_deepstack_layers");
   if (!deepstack || deepstack->size() != layout.depth)
     throw WeightStoreError("vision metadata must list clip.vision.is_deepstack_layers per block");
@@ -125,36 +105,12 @@ void requireMmprojMetadata(const GgufFile &gguf, const ops::VisionLayout &layout
     throw WeightStoreError("vision deepstack layers are unsupported");
 }
 
-// GGUF: a qwen3vl_merger mmproj describing this tower, all of whose tensors
-// preparation uses. The patch embedding is one [channel, patch-row,
-// patch-col] weight per temporal frame (v.patch_embd.weight and .weight.1).
 void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &plan) {
   requireMmprojMetadata(gguf, layout);
-  const uint64_t p = layout.patchSize;
-  std::set<std::string, std::less<>> used;
-  for (auto &s : plan.sections) {
-    for (uint32_t frame = 0; frame < (s.patch ? 2u : 1u); ++frame) {
-      std::string name = s.gguf + (frame ? ".1" : "");
-      const GgufTensor &t = gguf.require(name);
-      const std::vector<uint64_t> shape = s.patch          ? std::vector<uint64_t>{p, p, 3, s.rows}
-                                          : s.columns == 1 ? std::vector<uint64_t>{s.rows}
-                                                           : std::vector<uint64_t>{s.columns, s.rows};
-      if (t.dims != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);
-      const std::string dtype = ggmlTypeName(t.type);
-      used.insert(name);
-      s.inputs.push_back(input(std::move(name), {&gguf.source(), dtype, t.dims, t.offset, t.bytes}));
-    }
-  }
-  std::string unused;
-  for (const auto &t : gguf.tensors())
-    if (!used.contains(t.name)) unused += (unused.empty() ? "" : ", ") + t.name;
-  if (!unused.empty())
-    throw WeightStoreError("mmproj tensors the vision tower does not use: " + unused + " (" +
-                           gguf.source().path().string() + ")");
+  vision::bindPlannedSections(gguf, {}, plan);
 }
 
-// A tower's image: its sections, a safetensors checkpoint's binding to them
-// or a GGUF mmproj's, and its weights read back.
+// How a tower's image is laid out, bound to either kind of source and read back.
 struct TowerImage {
   Plan (*plan)(const ops::VisionLayout &);
   void (*bindCheckpoint)(const SafetensorsCheckpoint &, const ops::VisionLayout &, Plan &);
@@ -162,11 +118,8 @@ struct TowerImage {
   ops::VisionWeights (*read)(WeightFile &, const ops::VisionLayout &, const Plan &);
 };
 
-// The image of the layout's tower.
 const TowerImage &towerImage(const ops::VisionLayout &layout) {
-  static constexpr TowerImage kQwen{
-      qwenPlan, bindCheckpoint, bindMmproj,
-      [](WeightFile &file, const ops::VisionLayout &tower, const Plan &) { return readQwenVision(file, tower); }};
+  static constexpr TowerImage kQwen{qwenPlan, bindCheckpoint, bindMmproj, readQwenVision};
   static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
   static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
                                            bindMuseGlimmerMmproj, readMuseGlimmerVision};
@@ -176,7 +129,7 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
 
 } // namespace
 
-// The source and the plan bound to it, which the image's writer shares.
+// Shared with the image's writer, which outlives the loader's call.
 struct VisionLoader::Planned {
   ops::VisionLayout layout;
   std::unique_ptr<SafetensorsCheckpoint> checkpoint;
@@ -220,7 +173,8 @@ ImagePlan VisionLoader::image() const {
             vision::writeVision(bytes, planned->plan);
             planned->checkUnchanged();
           },
-          0, {}, vision::imageFormats(planned_->plan)};
+          0, std::make_shared<const std::vector<gguf::Fill>>(vision::parsedBytes(planned_->plan)),
+          vision::imageFormats(planned_->plan)};
 }
 
 void VisionLoader::check() const {
@@ -232,27 +186,21 @@ void VisionLoader::check() const {
   plan.write(std::span<uint8_t>(static_cast<uint8_t *>(memory), bytes), {});
 }
 
-
 VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightImages &images,
-                                          const VisionLoader &source) {
+                                          const VisionLoader &source, bool deferred) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const ops::VisionLayout &layout = source.layout();
   VisionTowerWeights result;
-  WeightFile file = images.load(source.image());
+  WeightFile file = images.load(source.image(), deferred);
   result.tensors = towerImage(layout).read(file, layout, source.imagePlan());
-  file.finish();
-  result.files.push_back(file.record());
+  result.files.push_back(file.finish());
   result.actualAllocatedBytes =
-      metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
+      images.deferredBytes() + metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   return result;
 }
 
-// The writer relies on the patch embedding's width, RGB patches of as many
-// frames as its tower's own layout's hold (two of a Qwen or Muse Glimmer
-// tower, one of Inkling's), whose stored width adds zero columns only where
-// its tower's own does, and on padding that only adds rows or columns; a
-// projector of three matrices has a width between them where its tower's
-// own has one (Muse Glimmer's), and none other has.
+// The writer relies on these relations: padding only adds rows or columns, and patch frames, patch padding and the
+// projector's middle matrix are as in the tower's own layout.
 void requireVisionLayout(const ops::VisionLayout &layout) {
   const ops::VisionLayout own = ops::visionLayout(layout.tower, layout.outputHiddenSize);
   const uint32_t frames = own.patchDimension / (ops::kImageChannels * own.patchSize * own.patchSize);

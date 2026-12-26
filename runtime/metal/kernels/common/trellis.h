@@ -5,10 +5,6 @@
 #ifdef __METAL_VERSION__
 #define TRELLIS_CONSTANT constant constexpr
 #else
-#include <array>
-// The CPU references' tile: its words in FITQ order.
-using TrellisTile = const uint32_t *;
-using TrellisQuad = std::array<float, 4>;
 #define TRELLIS_CONSTANT inline constexpr
 #endif
 
@@ -26,10 +22,7 @@ inline constexpr uint32_t trellis_ring_words(uint32_t code) {
   return code <= TrellisT3 ? code : code == TrellisT3p5 ? 12u : 16u;
 }
 
-// Restore one oQh v2 tile to FITQ word order without expanding the weights.
-// blocks points to this tile's first four words. Adjacent blocks of the same
-// tile are blockStride words apart (four times the actual group width).
-// tileStride interleaves corresponding words of adjacent tiles (TRELLIS_TILE_STRIDE).
+// Restores one oQh v2 tile, whose blocks lie blockStride words apart, to FITQ word order, every tileStride words.
 template <class Output, class Input>
 inline void trellis_unpack_tile(Output tile, Input blocks, uint32_t code, uint32_t blockStride,
                                 uint32_t tileStride) {
@@ -37,8 +30,7 @@ inline void trellis_unpack_tile(Output tile, Input blocks, uint32_t code, uint32
   const uint32_t coarse = trellis_ring_words(code) / 4;
   const uint32_t fine = group - coarse;
   for (uint32_t part = 0; part < 4; ++part) {
-    // Each 16-step part has fine then coarse words. Its first four words
-    // precede all parts' tails. FITQ stores the complete coarse ring first.
+    // A 16-step part's first four words precede all parts' tails; FITQ stores the complete coarse ring first.
     for (uint32_t i = 0; i < group; ++i) {
       const uint32_t index = i < 4 ? 4 * part + i : 16 + (group - 4) * part + (i - 4);
       const uint32_t dest = i < fine ? 4 * coarse + part * fine + i : part * coarse + (i - fine);
@@ -47,8 +39,7 @@ inline void trellis_unpack_tile(Output tile, Input blocks, uint32_t code, uint32
   }
 }
 
-// Align the step's last bit to the low bit. The preceding word wraps
-// within the coarse ring, never into the fine bits of a split code.
+// The step's last bit is the low bit; the word before wraps within the coarse ring, never into a split code's fine bits.
 template <class Tile>
 inline auto trellis_state(Tile tile, uint32_t words, uint32_t step) {
   const uint32_t last = (step + 1) * (words / 2) - 1;
@@ -59,8 +50,7 @@ inline auto trellis_state(Tile tile, uint32_t words, uint32_t step) {
   return (tile[word] >> shift) | ((previous << (31 - shift)) << 1);
 }
 
-// T5 packs eight triples per byte lane of three words. Six are contiguous,
-// the final two occupy the top two bits of each byte in the three words.
+// T5 packs eight triples per byte lane of three words: six contiguous, two in the top two bits of each byte.
 template <class Tile>
 inline auto trellis_fine3(Tile fine, uint32_t step) {
   const uint32_t slot = step % 8;
@@ -70,8 +60,7 @@ inline auto trellis_fine3(Tile fine, uint32_t step) {
   return ((group[1] >> 7) & 0x01010101u) | ((group[2] >> 5) & 0x06060606u);
 }
 
-// Four consecutive columns at (row, 4 * quad), for a validated code and
-// a complete 16 x 16 FITQ tile. Scaling and rotations belong to the caller.
+// Four consecutive columns at (row, 4 * quad), unscaled and unrotated.
 template <class Tile>
 inline auto trellis_bytes(Tile tile, uint32_t code, uint32_t row, uint32_t quad) {
   const uint32_t step = 4 * row + quad;
@@ -105,27 +94,15 @@ inline constexpr float trellis_centre(uint32_t code) {
                                               : code == TrellisT5 ? 114.5f : 112.5f;
 }
 
-#ifndef __METAL_VERSION__
-// The centred values of four consecutive columns (CPU references).
-inline TrellisQuad trellis_quad(TrellisTile tile, uint32_t code, uint32_t row, uint32_t quad) {
-  const uint32_t values = trellis_bytes(tile, code, row, quad);
-  const float centre = trellis_centre(code);
-  return {float(values & 255u) - centre, float((values >> 8) & 255u) - centre,
-          float((values >> 16) & 255u) - centre, float(values >> 24) - centre};
-}
-#endif
-
 #ifdef __METAL_VERSION__
 using namespace metal;
 
-// Codes up to T3 centre at 32347/256, which half does not hold: the GGUF
-// tiles stage q - 126 exactly and their epilogue adds the rest of the centre
-// times the row's input sum. The other codes' centred values fit half.
+// Half does not hold the centre 32347/256 of codes up to T3: the tiles subtract 126, and their
+// epilogue adds the rest times the row's input sum.
 constant constexpr float kTrellisCentreRest = 126.0f - 32347.0f / 256.0f;
 inline half trellis_staged_centre(uint code) { return code <= TrellisT3 ? 126.0h : half(trellis_centre(code)); }
 
-// Four codes of one quad as q - centre in half: at 512 the half spacing is
-// 0.5, so 512 + q and 512 + centre are exact for half-integer centres too.
+// q - centre: at 512 the half spacing is 0.5, so 512 + q and 512 + centre are exact.
 inline half4 trellis_half4(uint bytes, half centre) {
   const auto even = as_type<half2>(((bytes << 1) & 0x01fe01feu) | 0x60006000u);
   const auto odd = as_type<half2>(((bytes >> 7) & 0x01fe01feu) | 0x60006000u);

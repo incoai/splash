@@ -12,7 +12,7 @@
 
 namespace splash::engine {
 
-// Values are the native request frame's priority byte.
+// The protocol's priority byte.
 enum class RequestPriority : uint8_t {
   Foreground = 0,
   Normal = 1,
@@ -24,29 +24,21 @@ struct StepResult final {
   uint32_t consumedPromptTokens = 0;
   bool finished = false;
   DecodeStage nextDecodeStage = DecodeStage::Regular;
-  // The output tokens the command committed for the lane
-  // (ModelStepResult::outputTokens).
-  uint32_t committedTokens = 0;
   // A resumed prefill that reached only rows completed before suspension.
   bool replayOnly = false;
 };
 
-// Where a request's committed KV lives, chosen at admission and kept across
-// suspension: in memory (Resident), or, on a target that can spill, in the
-// SSD cache tier for the pages a claim released once their copies landed, or
-// under --kv-spill always as they land, memory keeping each page's index
-// (Spill).
+// A Resident request may turn to Spill, which keeps only a landed page's index in memory, its K/V in the SSD cache.
 enum class KvMode : uint8_t { Resident, Spill };
 
-// Values are the Done event's reason byte.
+// The protocol's reason byte in Done.
 enum class EngineFinishReason : uint8_t {
   Stop = 0,
   Length = 1,
   Cancelled = 2,
 };
 
-// A request's speculative decoding: the tokens its draft proposed, those
-// verification accepted, and the decode steps that verified a draft.
+// `cycles` counts the decode steps that verified a draft.
 struct SpeculativeCounts final {
   uint32_t draftedTokens = 0;
   uint32_t acceptedDraftTokens = 0;
@@ -55,9 +47,7 @@ struct SpeculativeCounts final {
   bool operator==(const SpeculativeCounts &) const = default;
 };
 
-// A request's cache salt: its API's cache_salt, which the server hashes to
-// 128 bits. Requests share cached KV and states only with requests of the
-// same salt; zero for a request without one.
+// The API's cache_salt, hashed; zero without one. KV and states are shared only within a salt.
 struct CacheSalt final {
   uint64_t lo = 0;
   uint64_t hi = 0;
@@ -65,36 +55,37 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
+// A tool call opens with `tag`, which may open another message too; `mark` ends what only a call holds next, kAnyToken
+// before fewer tokens. All kAnyToken where no call may open.
+inline constexpr uint32_t kAnyToken = 0xFFFFFFFFU;
+struct CallOpening final {
+  uint32_t tag = kAnyToken;
+  std::array<uint32_t, 4> mark{kAnyToken, kAnyToken, kAnyToken, kAnyToken};
+  bool operator==(const CallOpening &) const = default;
+};
+
 struct EngineRequest final {
   uint64_t id = 0;
   RequestPriority priority = RequestPriority::Normal;
   std::vector<uint32_t> prompt;
-  // Trailing prompt tokens a later request may not share (a chat template's
-  // generation prompt, which the next turn may render differently), so
-  // reusable state is kept before them. Zero when unknown; it must leave at
-  // least one prompt token.
+  // Trailing prompt tokens the next turn may render differently: states go before them. Zero when unknown.
   uint32_t generationPromptTokens = 0;
-  // Where the prompt's head ends, its system prompt and tools before any other message, which other conversations may
-  // share: a state is kept there on first use (Engine::configureDraftStatePlan). Zero when there is none.
+  // Where the system prompt and tools end, which other conversations may share. Zero when there is none.
   uint32_t headTokens = 0;
+  CallOpening callOpening;
   std::vector<ImageSpan> images;
-  // The pixels of the images it holds (those not ImageSpan::pixelsOmitted),
-  // concatenated in span order, until a start stages them. A request from the
-  // protocol holds none at first: the engine asks for those each start or
-  // resume needs (Engine::providePixels).
+  // Of the images whose pixels are not omitted, in span order.
   std::vector<uint8_t> imagePixels;
   uint32_t maxNewTokens = 0;
   SamplingParameters sampling;
   ConstraintMode constraint = ConstraintMode::None;
   double deadlineMilliseconds = 0.0;
   bool returnProgress = false;
-  // Nonempty selects score-only mode: prefill runs to completion, no token is
-  // generated, and the raw final-position logits at these ids are returned in
-  // the completion callback. maxNewTokens must be zero.
+  // Scoring: returns the raw logits of these ids at the last position. maxNewTokens must be zero.
   std::vector<uint32_t> scoreTokens{};
   // RequestFlag bits.
   uint32_t flags = 0;
-  // Set only for a request whose thinking a budget caps.
+  // Set only where a budget caps the thinking.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
 
@@ -105,38 +96,28 @@ struct EngineRequest final {
   }
 };
 
-// How a request ends other than by its own output: decided by the engine,
-// reported by the protocol adapter from this one table. Cancelled and Stopped
-// finish the request and are never sent as an error; the rest fail it.
+// How the engine ends a request other than by its own output. Cancelled and Stopped finish it; the rest fail it.
 enum class LaneOutcome : uint8_t {
-  // Completes with EngineFinishReason::Cancelled: the client abandoned it.
   Cancelled,
-  // Completes with EngineFinishReason::Stop: the client matched a stop
-  // condition in its output, so it counts as completed.
+  // The client matched a stop condition in the output, so it counts as completed.
   Stopped,
   DeadlineExceeded,
   ResourceTimeout,
-  // A lone lane that cannot fit even after every cached prefix went:
-  // retrying the same request fails the same way.
+  // Does not fit even alone with an empty cache, so a retry fails the same way.
   CapacityExhausted,
   ModelResultInvalid,
   InvalidMask,
-  // The server left a token-mask request unanswered (Engine.cpp's limit).
+  // The server left a token-mask request unanswered.
   MaskTimeout,
-  // The SSD cache could not read back KV of an earlier part of the request
-  // (ModelStepResult::unreadableKvBlocks); its copies are given up, so a
-  // retry recomputes it.
+  // The SSD cache could not read the request's KV back. Its copies are given up, so a retry recomputes it.
   KvUnreadable,
-  // Its KV does not fit in memory and would go to the SSD cache, whose
-  // daily write budget (--max-cache-disk-writes) is spent until it refills.
+  // The vision tower could not be read at the image; the next image tries again.
+  VisionUnreadable,
+  // Its KV must go to the SSD cache, whose daily write budget is spent.
   KvWriteBudget,
-  // Its KV does not fit in memory, and the SSD cache's quota of active KV
-  // (--max-cache-disk, and the volume's free space) cannot hold even its
-  // prompt's, without any other request's: retrying the same request fails
-  // the same way.
+  // The SSD cache cannot hold its KV even alone, so a retry fails the same way.
   KvDiskQuota,
-  // The pixels sent for one of its images are not the ones it asked for:
-  // of no span it awaits, or not its grid's size (Engine::providePixels).
+  // The pixels sent are of no image it awaits, or not of its grid's size.
   InvalidPixels,
   PixelLimit,
   PixelStagingBusy,
@@ -168,6 +149,8 @@ laneOutcomeWire(LaneOutcome outcome) noexcept {
     return {"mask_timeout", true};
   case LaneOutcome::KvUnreadable:
     return {"kv_unreadable", true};
+  case LaneOutcome::VisionUnreadable:
+    return {"vision_unreadable", false};
   case LaneOutcome::KvWriteBudget:
     return {"kv_write_budget", true};
   case LaneOutcome::KvDiskQuota:
@@ -181,15 +164,10 @@ laneOutcomeWire(LaneOutcome outcome) noexcept {
   }
 }
 
-// What a request that cannot fit even alone (CapacityExhausted, KvDiskQuota)
-// lacked: memory, memory beside its images, an SSD cache that takes no
-// writes, or the SSD cache's quota of active KV. The values are on the wire
-// (Error), by which the server answers it as a prompt over the context.
-enum class CapacityLimit : uint8_t { None = 0, Memory = 1, ImageMemory = 2, ClosedDisk = 3, DiskQuota = 4 };
+// What a request that does not fit even alone lacked. The values are on the wire.
+enum class CapacityLimit : uint8_t { None = 0, Memory = 1, ImageMemory = 2, ClosedDisk = 3, DiskQuota = 4, DiskSpace = 5 };
 
-// A capacity failure's limit, and the most prompt tokens that limit holds
-// this request alone now, with its first output token: 0 where the engine
-// cannot say.
+// The most prompt tokens the limit holds for this request alone, with its first output token; 0 where unknown.
 struct CapacityShortfall {
   CapacityLimit limit = CapacityLimit::None;
   uint32_t fitsTokens = 0;
@@ -200,84 +178,67 @@ struct CapacityShortfall {
 inline constexpr std::string_view kDeadlineExceededMessage =
     "request deadline exceeded";
 
-// The least share of the time the engine keeps the GPU at work, in percent
-// (Engine::setGpuShare): at 50 each command waits as long as it ran.
+// In percent: at 50 each command waits as long as it ran.
 inline constexpr uint32_t kLeastGpuSharePercent = 50;
 
-// What held a request before its first token, in
-// milliseconds, each interval counted once by precedence: a command in
-// flight that carries its prompt's rows, its memory claim waiting, a decode
-// command, another request's prefill command, the next prefill unit waiting
-// for a decoder whose memory lands (Scheduler::waitsUntil), and the rest
-// (the host, admission, idle). The engine measures the first five between
-// its ticks; the rest is the time to the first token less them.
+// Each interval counts once, for the first that applies; UnitWait: for a decoder whose memory lands.
 enum class TtftPart : uint8_t { OwnPrefill, ClaimWait, Decode, OtherPrefill, UnitWait, Rest };
 inline constexpr size_t kTtftParts = 6;
 using TtftParts = std::array<double, kTtftParts>;
 
-// Where the state a request resumes from was: none for a cold start, a RAM
-// copy, or the SSD cache's copy alone. The values are on the wire (Start).
+// Where the state a request resumes from was; Disk only when memory held no copy. The values are on the wire.
 enum class StateSource : uint8_t { None = 0, Memory = 1, Disk = 2 };
 
-// Why a start's reuse stopped where it did, from its final lookup: no block
-// of its prompt matched; the prompt parts from the cache at the matched KV's
-// end, every matched token reused; KV matched past the state it resumed from,
-// read again; or a read from the SSD failed on an earlier attempt, which then
-// matched less. The values are on the wire (Start).
+// KvWithoutState: KV past the resumed state, read again. DiskReadFailed: less after a failed read. On the wire.
 enum class ReuseEnd : uint8_t { NothingMatched = 0, PrefixEnd = 1, KvWithoutState = 2, DiskReadFailed = 3 };
 inline constexpr size_t kReuseEnds = 4;
 
-// What a request's start found in the cache: the tokens of the state it
-// resumes from, zero for a cold start; the prompt's tokens whose KV the cache
-// matched, the state's included; where that state was; whether a matched
-// block past the state once held a state that is gone from both tiers; and
-// why its reuse stopped, with that end's tokens: the matched KV's end at a
-// prefix end, the KV past the state read again, the tokens the failed read
-// would have restored, none where nothing matched.
 struct StartFound {
+  // The tokens of the state it resumes from, zero for a cold start.
   uint32_t matchedPromptTokens = 0;
+  // The tokens whose KV the cache matched, the resumed state's included.
   uint32_t prefixTokens = 0;
   StateSource stateSource = StateSource::None;
+  // A matched block past the state once held a state that is gone from both tiers.
   bool lostState = false;
   ReuseEnd reuseEnd = ReuseEnd::NothingMatched;
+  // The end of the matched KV, the tokens read again or those the failed read would have restored, by reuseEnd.
   uint32_t reuseEndTokens = 0;
+};
+
+// A completed command, or one pass of a prefill command.
+struct CompletedBatch {
+  WorkKind kind = WorkKind::Decode;
+  uint32_t width = 0;
+  uint32_t inputTokens = 0;
+  uint32_t outputTokens = 0;
+  uint32_t draftedTokens = 0;
+  uint32_t acceptedDraftTokens = 0;
+  double wallMilliseconds = 0.0;
+  // From the previous one's retirement, or its own plan after idleness, to its retirement.
+  double cycleMilliseconds = 0.0;
 };
 
 class EngineEventSink {
 public:
   virtual ~EngineEventSink() = default;
-  // Kind, width, input, output, drafted and accepted tokens, then the
-  // command's wall time and the engine's cycle for it: from the previous
-  // command's retirement, or from its plan when the engine was idle, to its
-  // own retirement.
-  virtual void batchCompleted(WorkKind, uint32_t, uint32_t, uint32_t,
-                              uint32_t, uint32_t, double, double) = 0;
+  virtual void batchCompleted(const CompletedBatch &batch) = 0;
   virtual void started(uint64_t requestId, const StartFound &found,
                        uint32_t lane) = 0;
   virtual void promptProgress(uint64_t, uint32_t) {}
-  // Before a request's first tokens: what held it until then, the rest not
-  // counted (TtftPart::Rest is 0).
+  // Called before the request's first tokens; TtftPart::Rest is 0.
   virtual void firstTokenParts(uint64_t, const TtftParts &) {}
   virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens) = 0;
   virtual void maskRequested(const ModelMaskRequest &request) = 0;
-  // The request starts once the pixels of the images of these spans, by
-  // their index in it, ascending, are there (Engine::providePixels).
+  // Asks for the pixels of these image spans (ascending indexes); the request starts once they are there.
   virtual void pixelsRequested(uint64_t requestId, std::span<const uint32_t> spans) = 0;
-  // bounded: a Length end short of the request's maxNewTokens, at a bound
-  // of the engine's own (the SSD cache's quota, or the memory a lone lane
-  // could not grow past), which ends the response as its context would.
-  // deduplicatedTokens: tokens whose KV the request read from cached blocks
-  // another request computed, past the cached prefix it started from: blocks
-  // it computed and then found cached, and blocks a resume after a
-  // suspension restored past those it had published.
+  // bounded: ended at the engine's own limit. deduplicatedTokens: past the resumed prefix, from cached blocks.
   virtual void completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
                          uint32_t promptTokens, uint32_t completionTokens,
                          uint32_t deduplicatedTokens,
                          std::span<const float> optionLogits,
                          const SpeculativeCounts &speculation) = 0;
-  // retryAfterSeconds: for a retryable outcome, when a retry may succeed;
-  // 0 for at once. capacity: for a request that cannot fit even alone, what
-  // it lacked and what fits.
+  // retryAfterSeconds is 0 for at once. capacity is set for a request that does not fit even alone.
   virtual void failed(uint64_t requestId, LaneOutcome outcome,
                       std::string message, uint32_t retryAfterSeconds,
                       CapacityShortfall capacity) = 0;

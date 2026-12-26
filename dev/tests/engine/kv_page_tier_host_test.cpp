@@ -1,7 +1,4 @@
-// The KV tier over host-memory pages (engine::BasicKvPageTier) for the sanitizers: round trips,
-// failed restores, teardown with transfers in flight, and a windowed block's copy as two parts in two
-// files, each with its own slot, quota, write budget, presence and record. kv_page_tier_test covers the
-// GPU side.
+// The KV tier over host-memory pages, for the sanitizers; kv_page_tier_test covers the GPU side.
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
 #include "engine/KvPageTier.hpp"
@@ -40,8 +37,7 @@ using Tier = engine::BasicKvPageTier<test::HostKvPages>;
 
 constexpr auto cached = DiskBudget::Draw::Cache;
 
-// A slot file for each of the format's components, of `slots` slots each of their part's payload,
-// checksummed by its segments, sharing a budget of `slots` whole copies.
+// Each component's file has `slots` slots; together they share a budget of `slots` whole copies.
 std::vector<std::shared_ptr<SlotFile>> slotFiles(const kv::SlotFormat &format, uint32_t slots,
                                                  std::shared_ptr<DiskBudget> &budget) {
   uint64_t copyBytes = 0;
@@ -57,7 +53,7 @@ std::vector<std::shared_ptr<SlotFile>> slotFiles(const kv::SlotFormat &format, u
   return files;
 }
 
-// Drives the tier as the engine does until every transfer is ready.
+// As the engine does.
 void runUntilReady(Tier &tier, std::span<const std::unique_ptr<KvTransfer>> transfers) {
   tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -74,14 +70,14 @@ void runUntilReady(Tier &tier, std::span<const std::unique_ptr<KvTransfer>> tran
   }
 }
 
-// Block b's pages, base page first: from b x kv::Layout::blockPages on.
+// Base page first.
 std::vector<uint32_t> blockOf(const kv::Layout &layout, uint32_t block) {
   std::vector<uint32_t> pages(layout.blockPages());
   std::iota(pages.begin(), pages.end(), block * layout.blockPages());
   return pages;
 }
 
-// What block b holds of its K/V and index, in its slot's order.
+// In its slot's order.
 std::vector<std::byte> contentOf(const test::HostKvPages &pages, uint32_t block) {
   std::vector<std::byte> bytes;
   for (const std::span<std::byte> span : pages.blockSpans(blockOf(pages.layout(), block)))
@@ -101,8 +97,6 @@ std::vector<std::byte> indexOf(const test::HostKvPages &pages, uint32_t page) {
   return bytes;
 }
 
-// Blocks round-trip byte for byte, a windowed layout's from all their pages (whole and index restores);
-// a restore of an unwritten slot fails alone.
 void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
   constexpr uint32_t kPages = 48;
   test::HostKvPages pages(layout, (2 * kPages + 1) * layout.blockPages());
@@ -144,10 +138,8 @@ void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout la
   std::cout << "round trips " << kv::formatName(layout.format) << " slot format v" << format.version() << '\n';
 }
 
-// The next process restores a block from the copy an earlier process wrote, each part from its own
-// file's record, which carries the label the copy's write gave every part. An adopted slot checks the
-// whole segment a read touches, so the restore's buffer holds the slot. A part whose record is lost, as a
-// crash between the two parts' records leaves it, leaves the other part's record alone in its file.
+// Each part comes back from its own file's record; a part whose record a crash lost leaves the other's alone. A record
+// covers whole segments, so a restore's buffer holds the slot.
 void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
   std::string name = (std::filesystem::temp_directory_path() / "splash-kv-tier-XXXXXX").string();
   require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
@@ -183,7 +175,7 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
     runUntilReady(tier, write);
     require(write.back()->finish() && slot->landed(all), "the block's copy was not written");
     for (const auto &file : files) {
-      require(file->synchronize({})->wait(), "a part's file was not synchronized");
+      require(file->synchronize()->wait(), "a part's file was not synchronized");
       file->seal();
     }
   }
@@ -218,10 +210,7 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
   std::cout << "adopted copies restore " << kv::formatName(layout.format) << '\n';
 }
 
-// A windowed block's copy is two parts, each a slot of its own file holding its component's layers and
-// no padding (5 windowed layers on 3 window pages of 2 slots: one unused), with its own bytes of the
-// quota and of the write budget and its own presence: the parts are taken all or none, a write lands
-// both, a restore reads the parts it names, and a part given up returns its bytes.
+// Each part has its own file, bytes of the quota and presence. 5 windowed layers leave one slot of 3 pages unused.
 void windowedCopiesAreTwoParts(const std::shared_ptr<model::SsdReaders> &readers, kv::Format kvFormat) {
   const kv::Layout layout{7, 2, 256, kvFormat, 0, false, 512, 0b1110110};
   const kv::SlotFormat format(layout);
@@ -240,9 +229,8 @@ void windowedCopiesAreTwoParts(const std::shared_ptr<model::SsdReaders> &readers
   test::HostKvPages pages(layout, 3 * layout.blockPages());
   fillBlock(pages, 0, 11);
   Tier tier(pages, format, files, readers);
-  require(tier.slotBytes(base) == files[0]->quotaBytesFor(format.payloadBytes(kv::Component::Base)) &&
-              tier.slotBytes(window) == files[1]->quotaBytesFor(format.payloadBytes(kv::Component::Window)) &&
-              tier.slotBytes(base | window) == tier.slotBytes(base) + tier.slotBytes(window),
+  require(tier.slotBytes(base) == baseBytes && tier.slotBytes(window) == windowBytes &&
+              tier.slotBytes(base | window) == baseBytes + windowBytes,
           "a copy's quota is not its parts'");
   const std::shared_ptr<engine::KvDiskSlot> copy = tier.acquireSlot(base | window, cached, nullptr);
   require(copy && copy->bytes(kv::Component::Base) == tier.slotBytes(base) &&
@@ -265,7 +253,7 @@ void windowedCopiesAreTwoParts(const std::shared_ptr<model::SsdReaders> &readers
               budget->usedBytes() == copy->bytes() + second->bytes(),
           "a copy took a part without the other");
 
-  // A restore reads the parts it names: the base alone leaves the window unit as it was.
+  // The base alone leaves the window unit as it was.
   std::vector<std::unique_ptr<KvTransfer>> restore;
   restore.push_back(tier.restore(copy, base, blockOf(layout, 1), {}));
   runUntilReady(tier, restore);
@@ -287,12 +275,8 @@ void windowedCopiesAreTwoParts(const std::shared_ptr<model::SsdReaders> &readers
   std::cout << "windowed copies are two parts " << kv::formatName(kvFormat) << '\n';
 }
 
-// A part that fails fails its copy, whatever the other part did. The window file meets a file-size limit
-// that the base file's write stays within: the write fails although the base part landed, both parts' bytes
-// stay counted while the copy is held and return with it, and both were charged to the write budget. The
-// window file then takes no writes, so the tier takes none though the base file still does. A restore whose
-// window read fails, from a window slot changed on the drive after its record, fails though its base read
-// landed.
+// A part that fails fails its copy, and both parts' bytes stay counted while the copy is held. A file whose write
+// failed takes no more, so the tier takes none.
 void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &readers, kv::Format kvFormat) {
   const kv::Layout layout{7, 2, 256, kvFormat, 0, false, 512, 0b1110110};
   const kv::SlotFormat format(layout);
@@ -363,7 +347,7 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
     runUntilReady(tier, write);
     require(write.back()->finish(), "the copy was not written");
     for (const auto &file : files) {
-      require(file->synchronize({})->wait(), "a part's file was not synchronized");
+      require(file->synchronize()->wait(), "a part's file was not synchronized");
       file->seal();
     }
   }
@@ -391,8 +375,6 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
   std::cout << "a part that fails fails its copy " << kv::formatName(kvFormat) << '\n';
 }
 
-// A tier goes away with transfers in flight, and right after its last restore, without anything
-// running past it.
 void teardown(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
   test::HostKvPages pages(layout, 16 * layout.blockPages());
   const kv::SlotFormat format(layout);
@@ -441,16 +423,15 @@ void teardown(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layo
 int main() {
   try {
     const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
-    // The persistent copy of Muse's Q4 base and BF16 window must restore both parts after restart.
+    // Muse's Q4 base and BF16 window.
     adoptedCopiesRestore(readers, {52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777});
-    // Qwen4-35B-A3B's NVFP4 pages, whose slots hold block records too.
+    // Qwen4-35B-A3B's, whose slots hold block records too.
     for (const kv::Layout layout : {kv::Layout{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks}}) {
       roundTrips(readers, layout);
       teardown(readers, layout);
     }
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
-      // Qwen3.6-35B's layout, which keeps its spans' order, a windowed one,
-      // and Qwen3.8-Flash-Next's, whose slots hold block records.
+      // A layout that keeps its spans' order, a windowed one, and one whose slots hold block records.
       for (const kv::Layout layout : {kv::Layout{10, 2, 256, format},
                                       kv::Layout{6, 2, 256, format, 0, false, 512, 0b010110},
                                       kv::Layout{12, 2, 256, format, 128, true, 0, 0, kv::Reads::SelectedBlocks}}) {
