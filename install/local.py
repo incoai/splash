@@ -190,7 +190,8 @@ def _lora_files(lora):
             f"lora {lora} is not a PEFT LoRA adapter's directory: it holds no "
             + " and no ".join(missing)
         )
-    if (lora / "litetree").exists():
+    litetree = lora / "litetree"
+    if litetree.exists() or litetree.is_symlink():
         files.update({"lora/" + name: lora / name for name in assembly.SOLOSPEC_FILES})
         missing = [
             name for name in assembly.SOLOSPEC_FILES if not (lora / name).is_file()

@@ -255,6 +255,19 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, lora=adapter)
 
+    def test_a_dangling_litetree_link_does_not_make_a_target_adapter(self):
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        draft = draft_dir(self.root / "draft", MOE)
+        adapter = self.root / "solospec"
+        adapter.mkdir()
+        for name in assembly.LORA_FILES:
+            (adapter / name).write_text(name)
+        (adapter / "litetree").symlink_to(
+            self.root / "missing", target_is_directory=True
+        )
+        with self.assertRaisesRegex(local.ModelError, "holds no litetree/config.json"):
+            self.prepare(target, draft, lora=adapter)
+
     def test_a_gguf_projector_is_loaded_when_mmproj_names_it(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)

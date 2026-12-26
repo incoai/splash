@@ -2525,12 +2525,12 @@ splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M \
 ```
 
 SoloSpec requires the released Qwen3.8-27B adapter (rank 128, alpha 256,
-`o_proj` and `out_proj`) and head configuration. The SoloSpec release loads
-only the target and its SoloSpec files (not a DFlash2 draft), so its
-Qwen3.8-27B weights fit a 24 GB Mac. SoloSpec drafting runs on greedy,
-unconstrained, single-stream requests; other requests verify one token per
-target step without speculation. A normal PEFT adapter without `litetree/`
-still has the behavior below.
+`o_proj` and `out_proj`) and head configuration. The model assembly still
+needs the draft configuration, but SoloSpec does not load DFlash2 weights.
+An incomplete `litetree/` is an error, not a request to adapt the target.
+SoloSpec drafts for eligible greedy, non-thinking, unconstrained single-stream
+requests; otherwise the target verifies one token per step without speculation.
+A normal PEFT adapter without `litetree/` still has the behavior below.
 
 ## Splash packages
 
