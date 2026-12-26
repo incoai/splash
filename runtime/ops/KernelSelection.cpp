@@ -481,4 +481,14 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   return config;
 }
 
+GdnDecodeSimdgroups selectGdnDecodeSimdgroups(const KernelCalibration &calibration, const GdnShape &shape,
+                                              uint32_t lanes) noexcept {
+  const uint64_t threadgroups = uint64_t{shape.valueHeads} * lanes;
+  const uint32_t cores = calibration.cores;
+  if (threadgroups <= cores) return GdnDecodeSimdgroups{calibration.gdn.ownCoreSimdgroups};
+  if (threadgroups <= uint64_t{2} * cores)
+    return GdnDecodeSimdgroups{SPLASH_GDN_DECODE_SIMDGROUPS, calibration.gdn.twoWaveWideSimdgroups};
+  return GdnDecodeSimdgroups{SPLASH_GDN_DECODE_SIMDGROUPS};
+}
+
 } // namespace splash::ops

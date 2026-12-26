@@ -1249,8 +1249,10 @@ The rules:
    simdgroup lasts the run, so two halve a state on the accelerators where the
    value heads' waves over the cores then end sooner. A decode step's
    threadgroups, a value head of a lane each, take eight simdgroups, and on
-   Apple10 and Apple11 sixteen where they are no more than the cores
-   (`ops::GDN::decodeSimdgroups`).
+   Apple10 and Apple11 sixteen where they are no more than the cores, and on
+   wide `_r16` kernels (past `SPLASH_GDN_NARROW_ROWS`, which already cap
+   residency at one threadgroup per core) up to two waves of the cores
+   (`ops::selectGdnDecodeSimdgroups` / `ExecutionPlans::gdnDecodeSimdgroups`).
 
 `kernel-selection`
 (`dev/tests/engine/kernel_selection_test.cc`) pins every plan of every

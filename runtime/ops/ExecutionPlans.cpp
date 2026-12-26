@@ -166,8 +166,8 @@ uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes, uint32_t positions)
   return DraftSelector::shards(lanes, calibration().cores, kDraftTopThreadgroupsPerFourCores, positions);
 }
 
-uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const {
-  return GDN::decodeSimdgroups(shape, lanes, calibration().cores, calibration().gdn.ownCoreSimdgroups);
+GdnDecodeSimdgroups ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const {
+  return selectGdnDecodeSimdgroups(calibration(), shape, lanes);
 }
 
 GdnPrefillPlan ExecutionPlans::gdnPrefill(const GdnShape &shape) const {
