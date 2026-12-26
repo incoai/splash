@@ -47,6 +47,8 @@ inline constexpr uint64_t kImageStagingBytes = 256ULL << 20;
 struct EngineConfig final {
   uint32_t maxContext = 0;
   uint32_t vocabularySize = 0;
+  // Absent without a startup adapter; empty for an unconditional startup adapter.
+  std::optional<std::vector<uint32_t>> defaultAdapterInvocationTokens;
   // Zero without vision.
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
   uint32_t imagePatchPixels = ops::kImagePatchPixels;

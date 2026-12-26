@@ -1492,6 +1492,126 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.json, READY_STATUS)
         self.assertTrue(runtime.ready)
 
+    def test_adapter_mutation_carries_its_wait_deadline(self):
+        def handler(process, message):
+            if isinstance(message, wire.AdapterCommandFrame):
+                process.send(wire.StatusJsonEvent(message.correlation_id, b"{}"))
+
+        factory = FakeFactory(handler)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        before = time.time_ns() // 1000
+        runtime.adapter_command(
+            wire.AdapterCommandKind.REGISTER, "test", "/adapter", timeout=1
+        )
+        after = time.time_ns() // 1000
+        sent = factory.processes[0].stdin.messages(wire.AdapterCommandFrame)[0]
+        self.assertGreaterEqual(sent.deadline_unix_micros, before)
+        self.assertLessEqual(sent.deadline_unix_micros, after + 1_000_000)
+
+    def test_adapter_release_retries_only_before_write(self):
+        factory = FakeFactory(lambda process, message: None)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        write = runtime._write_bytes
+        attempts = []
+
+        def first_write_times_out(encoded, generation, **kwargs):
+            attempts.append(generation)
+            if len(attempts) == 1:
+                raise TimeoutError("write lock timed out")
+            return write(encoded, generation, **kwargs)
+
+        with mock.patch.object(
+            runtime, "_write_bytes", side_effect=first_write_times_out
+        ):
+            runtime.release_adapter(42, runtime.restart_count + 1, timeout=1)
+        sent = factory.processes[0].stdin.messages(wire.AdapterCommandFrame)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].operation, wire.AdapterCommandKind.RELEASE)
+        self.assertEqual(sent[0].lease, 42)
+        self.assertTrue(runtime.ready)
+
+    def test_adapter_release_write_timeout_fails_the_generation(self):
+        factory = FakeFactory(lambda process, message: None)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        generation = runtime.restart_count + 1
+        attempts = 0
+        clock = [100.0]
+        fake_time = mock.Mock(wraps=time)
+        fake_time.monotonic.side_effect = lambda: clock[0]
+
+        def never_written(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                clock[0] += 1
+            raise TimeoutError("write lock timed out")
+
+        with (
+            mock.patch.object(engine_runtime, "time", fake_time),
+            mock.patch.object(runtime, "_write_bytes", side_effect=never_written),
+        ):
+            runtime.release_adapter(42, generation, timeout=1)
+        self.assertEqual(attempts, 2)
+        self.assertFalse(runtime.ready)
+        self.assertEqual(
+            factory.processes[0].stdin.messages(wire.AdapterCommandFrame), []
+        )
+
+    def test_old_adapter_release_timeout_does_not_fail_new_generation(self):
+        factory = FakeFactory(lambda process, message: None)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        generation = runtime.restart_count + 1
+        clock = [100.0]
+        fake_time = mock.Mock(wraps=time)
+        fake_time.monotonic.side_effect = lambda: clock[0]
+
+        def replaced_before_timeout(*args, **kwargs):
+            with runtime._state_lock:
+                runtime._generation += 1
+            clock[0] += 1
+            raise TimeoutError("write lock timed out")
+
+        try:
+            with (
+                mock.patch.object(engine_runtime, "time", fake_time),
+                mock.patch.object(
+                    runtime, "_write_bytes", side_effect=replaced_before_timeout
+                ),
+            ):
+                runtime.release_adapter(42, generation, timeout=1)
+            self.assertTrue(runtime.ready)
+            self.assertEqual(
+                factory.processes[0].stdin.messages(wire.AdapterCommandFrame), []
+            )
+        finally:
+            with runtime._state_lock:
+                runtime._generation = generation
+
+    def test_adapter_release_does_not_cross_generations(self):
+        factory = FakeFactory(lambda process, message: None)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        with self.assertRaises(engine_runtime.EngineUnhealthy):
+            runtime.release_adapter(42, runtime.restart_count + 2, timeout=1)
+        self.assertEqual(
+            factory.processes[0].stdin.messages(wire.AdapterCommandFrame), []
+        )
+
     def test_release_weights_is_answered_by_the_correlated_status(self):
         def handler(process, message):
             if isinstance(message, wire.ReleaseRequestFrame):

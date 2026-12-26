@@ -1292,10 +1292,48 @@ int int8Experts(MetalBackend &backend) {
   return failures;
 }
 
-// A shared FFN's rows go to the slots routeRows names, and a row without routed experts has one too.
+// Skipping shared tiles must retain the shared row mapping and every routed tile.
+void sharedGroupingSkip(MetalBackend &backend) {
+  if constexpr (kSharedSlices != 1) return;
+  constexpr uint32_t rows = 7, tileRows = 8;
+  const uint32_t routes = rows * kRoutes;
+  std::vector<uint32_t> selected(routes);
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t slot = 0; slot < kRoutes; ++slot)
+      selected[row * kRoutes + slot] = slot == kTopK ? kExperts : slot;
+  const auto input = upload(backend, selected.data(), selected.size() * sizeof(uint32_t), "skip-selected");
+  const auto slots = zeros(backend, kExperts * sizeof(uint32_t), "skip-slots");
+  for (uint32_t skip : {0u, 1u}) {
+    const auto tiles = zeros(backend, routes * sizeof(MoeTileDescriptor), "skip-tiles");
+    const auto count = zeros(backend, sizeof(MoeTileCount), "skip-count");
+    const auto grouped = zeros(backend, routes * sizeof(uint32_t), "skip-grouped");
+    const auto routeRows = zeros(backend, routes * sizeof(uint32_t), "skip-route-rows");
+    const auto expertSlots = zeros(backend, kExperts * sizeof(uint32_t), "skip-expert-slots");
+    const MoeGroupParams params{rows, kTopK, tileRows, kExperts, 1, 1, 0, 0, 0, skip, 0};
+    CommandGraph graph;
+    graph.add(kShape.routerWidth() == SPLASH_MOE_WIDE_EXPERT_SLOTS ? "moe_group_routes_e512" : "moe_group_routes",
+              {input, tiles, count, grouped, routeRows, slots, expertSlots}, params, {1, 1, 1},
+              {kShape.routerWidth(), 1, 1});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *descriptors = static_cast<const MoeTileDescriptor *>(tiles.contents());
+    const auto *counts = static_cast<const MoeTileCount *>(count.contents());
+    const auto *mapped = static_cast<const uint32_t *>(routeRows.contents());
+    const auto *reverse = static_cast<const uint32_t *>(grouped.contents());
+    require(counts->tiles == kTopK + (skip ? 0u : 1u), "shared skip changed routed tile count");
+    for (uint32_t tile = 0; tile < counts->tiles; ++tile)
+      require(descriptors[tile].expert < kExperts || (!skip && descriptors[tile].expert == kExperts),
+              "shared skip retained an unexpected tile");
+    for (uint32_t route = 0; route < routes; ++route)
+      require(mapped[route] < routes && reverse[mapped[route]] == route, "shared skip lost a route mapping");
+  }
+}
+
+// A shared FFN writes token rows into the eventual combine destination.
+// Even a row with no routed experts has its shared slot. Shuffle the
+// packed rows so only routeRows identifies the slots to replace.
 void sharedOutputScatter(MetalBackend &backend) {
   if constexpr (kSharedSlices != 1) return;
-  for (const uint32_t rows : {1u, 7u, 67u}) {
+  for (const uint32_t rows : {1u, 7u, 67u}) for (const uint32_t mode : {0u, 1u, 2u}) {
     const MoePlan plan = MoE::plan(kShape, rows, MoeConfig{MoeExpertTile::M32});
     const uint32_t routes = rows * kRoutes;
     std::vector<uint32_t> index(routes, UINT32_MAX);
@@ -1331,18 +1369,32 @@ void sharedOutputScatter(MetalBackend &backend) {
         const uint32_t at = r * kHidden + d;
         shared[at] = float(1 + (r * 17 + d) % 79);
         float sum = residual[at];
-        grouped[index[route + kTopK] * kHidden + d] = shared[at];
+        const bool replace = mode == 0 || (mode == 1 ? r >= rows / 2 : r % 2 == 0);
+        if (replace) grouped[index[route + kTopK] * kHidden + d] = shared[at];
         for (uint32_t slot = 0; slot < kTopK; ++slot)
           if (index[route + slot] != UINT32_MAX)
             sum += weights[route + slot] * float(grouped[index[route + slot] * kHidden + d]);
-        sum += weights[route + kTopK] * shared[at];
+        sum += weights[route + kTopK] * float(grouped[index[route + kTopK] * kHidden + d]);
         expected[at] = __bf16(sum);
       }
     }
     b.output = bfloatBuffer(backend, shared, "scatter-shared");
     b.residual = bfloatBuffer(backend, residual, "scatter-residual");
+    splash::ops::ProjectionLora update;
+    update.rank = 16;
+    std::vector<splash::ops::LinearLoraRows> owners;
+    MetalBuffer indices;
+    if (mode == 1) {
+      owners = {{rows / 2, nullptr, {}}, {rows - rows / 2, &update, {}}};
+    } else if (mode == 2) {
+      std::vector<uint32_t> selected;
+      for (uint32_t row = 0; row < rows; row += 2) selected.push_back(row);
+      selected.push_back(UINT32_MAX);
+      indices = upload(backend, selected.data(), selected.size() * sizeof(uint32_t), "scatter-indices");
+      owners = {{uint32_t(selected.size()), &update, indices}};
+    }
     CommandGraph graph;
-    splash::ops::lora::replaceSharedOutput(graph, b, plan);
+    splash::ops::lora::replaceSharedOutput(graph, b, plan, owners);
     MoE::addCombine(graph, b, {.sharedLora = true}, plan);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     require(!std::memcmp(b.scratch.expertOutput.contents(), grouped.data(), grouped.size() * sizeof(__bf16)),
@@ -2120,6 +2172,288 @@ int chainedStress(MetalBackend &backend, int iterations) {
   return failed;
 }
 
+// Exercise the production MoE with a base row and two independently owned
+// rows. Each owner updates a different logical expert and one projection.
+void routedLora(MetalBackend &backend) {
+  constexpr uint32_t rows = 3;
+  std::mt19937 rng(107);
+  Model m = makeModel(backend, kShape, 0, true, rng);
+  m.router.values.assign(uint64_t{kExperts} * kHidden, 0.0f);
+  m.weights.router = floatSegment(backend, m.router.values, kExperts, kHidden);
+  if (kShape.selectionBias) {
+    m.bias.assign(kExperts, 0.0f);
+    m.weights.selectionBias = upload(backend, m.bias.data(), m.bias.size() * sizeof(float), "lora-bias");
+  }
+  Buffers b;
+  std::vector<float> x = activations(kHidden, rng);
+  // Keep the base sum small enough to observe the signed correction after
+  // the real expert/output stores to BF16.
+  for (auto &value : x) value *= 1.0f / 32.0f;
+  b.input.reserve(uint64_t{rows} * kHidden);
+  for (uint32_t r = 0; r < rows; ++r) b.input.insert(b.input.end(), x.begin(), x.end());
+  // A's only nonzero input is exactly one.
+  for (uint32_t r = 0; r < rows; ++r) {
+    b.input[uint64_t{r} * kHidden] = 1.0f;
+    b.input[uint64_t{r} * kHidden + 1] = -1.0f;
+  }
+  b.residual.assign(uint64_t{rows} * kHidden, 0.0f);
+  const MoePlan plan = MoE::plan(kShape, rows, MoeConfig{MoeExpertTile::M8});
+  std::vector<float> paddedInput = b.input;
+  paddedInput.resize(uint64_t{plan.inputRows()} * kHidden, 0.0f);
+  b.moe.input = bfloatBuffer(backend, paddedInput, "routed-lora-input");
+  b.moe.residual = bfloatBuffer(backend, b.residual, "routed-lora-residual");
+  b.moe.output = zeros(backend, uint64_t{rows} * kHidden * 2, "routed-lora-output");
+  allocate(backend, b, plan);
+  b.moe.routedLoraScratch = zeros(backend, splash::ops::routedLoraScratchBytes(kShape, rows, 1),
+                                   "routed-lora-scratch");
+
+  const auto run = [&] {
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b.moe, m.weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *out = static_cast<const __bf16 *>(b.moe.output.contents());
+    for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i)
+      require(std::isfinite(float(out[i])), "routed LoRA produced a non-finite output");
+    return std::vector<__bf16>(out, out + uint64_t{rows} * kHidden);
+  };
+  const auto base = run();
+  const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+  const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+  const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+  const auto *intermediate = static_cast<const __bf16 *>(b.moe.scratch.expertIntermediate.contents());
+  std::array<float, 2> routeWeight{}, baseIntermediate{}, downIntermediate{};
+  std::array<uint32_t, 2> downInput{};
+  for (uint32_t owner = 0; owner < 2; ++owner) {
+    const uint32_t row = owner + 1;
+    uint32_t slot = 0;
+    while (slot < kTopK && selected[row * kRoutes + slot] != owner) ++slot;
+    require(slot < kTopK, "routed LoRA fixture did not route its logical expert");
+    const uint32_t route = row * kRoutes + slot;
+    routeWeight[owner] = routing[route];
+    const auto *rowValues = intermediate + uint64_t{routeRows[route]} * kIntermediate;
+    baseIntermediate[owner] = float(rowValues[0]);
+    for (uint32_t column = 0; column < kIntermediate; ++column) {
+      const float value = float(rowValues[column]);
+      if (std::fabs(value) > std::fabs(downIntermediate[owner])) {
+        downIntermediate[owner] = value;
+        downInput[owner] = column;
+      }
+    }
+  }
+
+  for (uint32_t projection = 0; projection < 3; ++projection) {
+    std::array<splash::ops::RoutedLoraLayer, 2> layers;
+    std::array<uint32_t, 2> column{};
+    for (uint32_t owner = 0; owner < 2; ++owner) {
+      // Gate/up modify intermediate column zero; choose the most visible down
+      // output. Down modifies that same output from intermediate column zero.
+      float largest = 0;
+      for (uint32_t c = 0; c < kHidden; ++c) {
+        const float w = std::fabs(m.routed[2].row(uint64_t{owner} * kHidden + c)[0]);
+        if (w > largest) { largest = w; column[owner] = c; }
+      }
+      const uint32_t input = projection == 2 ? kIntermediate : kHidden;
+      const uint32_t output = projection == 2 ? kHidden : kIntermediate;
+      std::vector<__bf16> packed(input + output, __bf16(0));
+      packed[projection == 2 ? downInput[owner] : 0] = __bf16(1);
+      packed[input + (projection == 2 ? column[owner] : 0)] = __bf16(16);
+      std::vector<splash::ops::RoutedLoraEntry> entries(3 * kExperts);
+      auto &entry = entries[projection * kExperts + owner];
+      entry.aOffset = 0;
+      entry.bOffset = uint64_t{input} * sizeof(__bf16);
+      entry.rank = 1;
+      entry.inputSize = input;
+      entry.outputSize = output;
+      layers[owner].weights = upload(backend, packed.data(), packed.size() * sizeof(__bf16), "routed-lora-weights");
+      layers[owner].entries = upload(backend, entries.data(), entries.size() * sizeof(entries[0]), "routed-lora-entries");
+      layers[owner].maxRank = 1;
+      layers[owner].projectionMask = 1u << projection;
+      b.moe.routedLoraOwners[owner] = {&layers[owner], owner + 1, owner + 2};
+    }
+    const auto adapted = run();
+    require(std::memcmp(base.data(), adapted.data(), kHidden * sizeof(__bf16)) == 0,
+            "routed LoRA changed the base row");
+    for (uint32_t owner = 0; owner < 2; ++owner) {
+      const float *input = b.input.data() + uint64_t{owner + 1} * kHidden;
+      const double gate = dot(input, m.routed[0].row(uint64_t{owner} * kIntermediate), kHidden).value *
+                          m.scale(0, owner);
+      const double up = dot(input, m.routed[1].row(uint64_t{owner} * kIntermediate), kHidden).value *
+                        m.scale(1, owner);
+      double delta;
+      if (projection == 2) {
+        delta = 16.0 * downIntermediate[owner];
+      } else {
+        const double g = bf16(gate + (projection == 0 ? 16.0 : 0.0));
+        const double u = bf16(up + (projection == 1 ? 16.0 : 0.0));
+        const double h = bf16(gateFactor(g) * upFactor(u));
+        delta = (h - baseIntermediate[owner]) *
+                m.routed[2].row(uint64_t{owner} * kHidden + column[owner])[0] * m.scale(2, owner);
+      }
+      const uint64_t at = uint64_t{owner + 1} * kHidden + column[owner];
+      const double expected = routeWeight[owner] * delta;
+      const double actual = float(adapted[at]) - float(base[at]);
+      require(std::fabs(expected) > 0.01, "routed LoRA fixture's expected effect is too small");
+      require(actual * expected > 0 && std::fabs(actual - expected) <= 0.08 + 0.08 * std::fabs(expected),
+              "routed LoRA projection " + std::to_string(projection) + " owner " + std::to_string(owner) +
+              ": expected " + std::to_string(expected) + ", got " + std::to_string(actual));
+    }
+    // Relabel logical experts 0 and 1 while retaining the physical expert
+    // planes. This exercises the same slot-table remapping used by streaming.
+    std::vector<uint32_t> slots(kExperts);
+    std::iota(slots.begin(), slots.end(), 0u);
+    std::swap(slots[0], slots[1]);
+    std::vector<float> scales = m.scales;
+    for (uint32_t p = 0; p < 3; ++p) std::swap(scales[p * kExperts], scales[p * kExperts + 1]);
+    const MetalBuffer originalSlots = m.weights.slotTable, originalScales = m.weights.expertScales;
+    m.weights.slotTable = upload(backend, slots.data(), slots.size() * sizeof(uint32_t), "lora-slots");
+    m.weights.expertScales = upload(backend, scales.data(), scales.size() * sizeof(float), "lora-scales");
+    for (auto &layer : layers) {
+      auto *entries = static_cast<splash::ops::RoutedLoraEntry *>(layer.entries.contents());
+      std::swap(entries[projection * kExperts], entries[projection * kExperts + 1]);
+    }
+    const auto remapped = run();
+    for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i)
+      require(std::fabs(float(remapped[i]) - float(adapted[i])) <= 0.05 + 0.02 * std::fabs(float(adapted[i])),
+              "routed LoRA changed under logical expert and slot remapping");
+    m.weights.slotTable = originalSlots;
+    m.weights.expertScales = originalScales;
+  }
+  // The trained B bias is outside DoRA's magnitude ratio, and belongs only
+  // to the selected owner's logical expert, even when B itself is zero.
+  b.moe.routedLoraOwners = {};
+  const auto plain = run();
+  const uint32_t route = kRoutes; // owner row 1, first selected route
+  const uint32_t expert = selected[route];
+  const uint32_t grouped = routeRows[route];
+  const auto *expertOutput = static_cast<const __bf16 *>(b.moe.scratch.expertOutput.contents());
+  const float original = float(expertOutput[uint64_t(grouped) * kHidden]);
+  const uint64_t aBytes = uint64_t(kIntermediate) * sizeof(__bf16);
+  const uint64_t bBytes = uint64_t(kHidden) * sizeof(__bf16);
+  const uint64_t biasOffset = aBytes + bBytes, ratioOffset = biasOffset + uint64_t(kHidden) * sizeof(float);
+  std::vector<uint8_t> data(ratioOffset + uint64_t(kHidden) * sizeof(float), 0);
+  for (uint32_t i = 0; i < kHidden; ++i) {
+    const float bias = i == 0 ? 16.0f : 0.0f, ratio = i == 0 ? 2.0f : 1.0f;
+    std::memcpy(data.data() + biasOffset + i * sizeof(float), &bias, sizeof(float));
+    std::memcpy(data.data() + ratioOffset + i * sizeof(float), &ratio, sizeof(float));
+  }
+  std::vector<splash::ops::RoutedLoraEntry> variantEntries(3 * kExperts);
+  auto &variant = variantEntries[2 * kExperts + expert];
+  variant.aOffset = 0; variant.bOffset = aBytes; variant.biasOffset = biasOffset; variant.ratioOffset = ratioOffset;
+  variant.rank = 1; variant.inputSize = kIntermediate; variant.outputSize = kHidden;
+  splash::ops::RoutedLoraLayer variantLayer;
+  variantLayer.weights = upload(backend, data.data(), data.size(), "routed-variant-weights");
+  variantLayer.entries = upload(backend, variantEntries.data(), variantEntries.size() * sizeof(variantEntries[0]), "routed-variant-entries");
+  variantLayer.maxRank = 1; variantLayer.projectionMask = 4;
+  b.moe.routedLoraOwners.back() = {&variantLayer, 1, 2};
+  const auto variantOutput = run();
+  const float expectedVariant = routing[route] * (original + 16.0f);
+  const float actualVariant = float(variantOutput[kHidden]) - float(plain[kHidden]);
+  require(std::fabs(actualVariant - expectedVariant) <= 0.08f + 0.08f * std::fabs(expectedVariant),
+          "routed DoRA ratio or B bias was applied to the wrong expert or in the wrong order");
+  require(std::memcmp(plain.data(), variantOutput.data(), kHidden * sizeof(__bf16)) == 0,
+          "routed DoRA variant changed an unselected owner");
+  // F16-representable A distinguishes 1 + 2^-10 from 1. Rounding it to
+  // BF16 before A*x would erase the entire correction of 1024 * 2^-10.
+  b.moe.routedLoraOwners = {};
+  std::vector<float> precise(kHidden + 2 * kIntermediate, 0.0f);
+  precise[0] = 1.0f + 1.0f / 1024.0f;
+  precise[1] = 1.0f;
+  precise[kHidden] = 1024.0f;
+  precise[kHidden + kIntermediate] = 16384.0f;
+  std::vector<splash::ops::RoutedLoraEntry> preciseEntries(3 * kExperts);
+  auto &preciseEntry = preciseEntries[expert];
+  preciseEntry.aOffset = 0; preciseEntry.bOffset = uint64_t(kHidden) * sizeof(float);
+  preciseEntry.rank = 1; preciseEntry.inputSize = kHidden; preciseEntry.outputSize = kIntermediate;
+  preciseEntry.floatFactors = 3;
+  auto &preciseUp = preciseEntries[kExperts + expert];
+  preciseUp = preciseEntry;
+  preciseUp.bOffset = uint64_t(kHidden + kIntermediate) * sizeof(float);
+  splash::ops::RoutedLoraLayer preciseLayer;
+  preciseLayer.weights = upload(backend, precise.data(), precise.size() * sizeof(float), "routed-precise-weights");
+  preciseLayer.entries = upload(backend, preciseEntries.data(), preciseEntries.size() * sizeof(preciseEntries[0]), "routed-precise-entries");
+  preciseLayer.maxRank = 1; preciseLayer.projectionMask = 3;
+  b.moe.routedLoraOwners[0] = {&preciseLayer, 1, 2};
+  static_cast<void>(run());
+  const auto *preciseIntermediate = static_cast<const __bf16 *>(b.moe.scratch.expertIntermediate.contents());
+  const float *witnessInput = b.input.data() + kHidden;
+  const double witnessGate = dot(witnessInput, m.routed[0].row(uint64_t(expert) * kIntermediate), kHidden).value * m.scale(0, expert);
+  const double witnessUp = dot(witnessInput, m.routed[1].row(uint64_t(expert) * kIntermediate), kHidden).value * m.scale(1, expert);
+  const double expectedWitness = bf16(gateFactor(bf16(witnessGate + 1.0)) * upFactor(bf16(witnessUp + 16.0)));
+  const double actualWitness = float(preciseIntermediate[uint64_t(grouped) * kIntermediate]);
+  require(std::fabs(actualWitness - expectedWitness) <= 0.08 + 0.02 * std::fabs(expectedWitness),
+          "routed FP32 factor multiplication lost the rank-one precision witness");
+
+  // DoRA must normalize with the same precise factors as the routed update.
+  const std::vector<float> doraBase{-1.0f, -1.0f};
+  const float doraA[]{1.0f + 1.0f / 1024.0f, 1.0f}, doraB[]{1.0f}, magnitude[]{1.0f};
+  auto doraABuffer = upload(backend, doraA, sizeof(doraA), "routed-dora-a");
+  auto doraBBuffer = upload(backend, doraB, sizeof(doraB), "routed-dora-b");
+  auto doraMagnitude = upload(backend, magnitude, sizeof(magnitude), "routed-dora-magnitude");
+  auto doraRatio = zeros(backend, sizeof(float), "routed-dora-ratio");
+  CommandGraph doraGraph;
+  splash::ops::lora::addDoraRatios(doraGraph, floatSegment(backend, doraBase, 1, 2), doraABuffer,
+                                   doraBBuffer, doraMagnitude, doraRatio, 1, 0, {}, 1.0f, 3);
+  static_cast<void>(backend.submitCommandAsync(doraGraph.dispatches()).wait());
+  require(std::fabs(*static_cast<const float *>(doraRatio.contents()) - 1024.0f) < 0.1f,
+          "routed DoRA normalized rounded factors instead of the precise update");
+
+  printf("routed-lora: base and two owners, gate/up before activation, down and remapped slots: ok\n");
+}
+
+void routerLora(MetalBackend &backend) {
+  if (!kShape.sharedGate || kShape.selectionBias) return;
+  constexpr uint32_t rows = 3, rank = 16;
+  std::vector<__bf16> input(rows * kHidden, __bf16(0));
+  for (uint32_t row = 0; row < rows; ++row) input[row * kHidden] = __bf16(1);
+  std::vector<float> router(kExperts * kHidden, 0), scalar(kHidden, 0);
+  router[0] = 1;
+  const auto inputBuffer = upload(backend, input.data(), input.size() * sizeof(__bf16), "router-lora-input");
+  const auto routerWeights = QuantizedSegment::floats(
+      kExperts, kHidden, upload(backend, router.data(), router.size() * sizeof(float), "router-lora-base"));
+  const auto scalarWeights = QuantizedSegment::floats(
+      1, kHidden, upload(backend, scalar.data(), scalar.size() * sizeof(float), "scalar-lora-base"));
+  std::vector<__bf16> a(rank * kHidden, __bf16(0));
+  std::vector<__bf16> routerB(std::max(kExperts, 64u) * rank, __bf16(0)), scalarB(64 * rank, __bf16(0));
+  a[0] = __bf16(1);
+  routerB[rank] = __bf16(4);
+  scalarB[0] = __bf16(2);
+  const auto aBuffer = upload(backend, a.data(), a.size() * sizeof(__bf16), "router-lora-a");
+  const auto makeUpdate = [&](const std::vector<__bf16> &b) {
+    splash::ops::ProjectionLora update;
+    update.rank = rank;
+    update.slots = 1;
+    update.a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, kHidden, aBuffer);
+    update.segments.push_back({upload(backend, b.data(), b.size() * sizeof(__bf16), "router-lora-b"), 0});
+    return update;
+  };
+  const auto routerUpdate = makeUpdate(routerB), scalarUpdate = makeUpdate(scalarB);
+  auto scores = zeros(backend, uint64_t(rows) * kShape.routerWidth() * sizeof(float), "router-lora-scores");
+  auto selected = zeros(backend, uint64_t(rows) * kRoutes * sizeof(uint32_t), "router-lora-selected");
+  auto weights = zeros(backend, uint64_t(rows) * kRoutes * sizeof(float), "router-lora-weights");
+  const uint32_t index = 1;
+  const auto indices = upload(backend, &index, sizeof(index), "router-lora-index");
+  for (bool indexed : {false, true}) {
+    const std::vector<splash::ops::LinearLoraRows> routerOwners = indexed
+        ? std::vector<splash::ops::LinearLoraRows>{{1, &routerUpdate, indices}}
+        : std::vector<splash::ops::LinearLoraRows>{{1, nullptr}, {1, &routerUpdate}, {1, nullptr}};
+    const std::vector<splash::ops::LinearLoraRows> scalarOwners = indexed
+        ? std::vector<splash::ops::LinearLoraRows>{{1, &scalarUpdate, indices}}
+        : std::vector<splash::ops::LinearLoraRows>{{1, nullptr}, {1, &scalarUpdate}, {1, nullptr}};
+    CommandGraph graph;
+    MoE::addRoutes(graph, inputBuffer, routerWeights, scalarWeights, {}, scores, selected, weights, rows,
+                   kShape, {FloatTile::Simdgroup}, routerOwners, scalarOwners);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *experts = static_cast<const uint32_t *>(selected.contents());
+    const auto *routing = static_cast<const float *>(weights.contents());
+    for (uint32_t row = 0; row < rows; ++row) {
+      require(experts[row * kRoutes] == (row == 1 ? 1u : 0u), "router LoRA changed the wrong route");
+      const float expected = row == 1 ? 1.0f / (1.0f + std::exp(-2.0f)) : 0.5f;
+      require(std::fabs(routing[row * kRoutes + kTopK] - expected) < 0.001f,
+              "scalar LoRA changed the wrong shared routing weight");
+    }
+  }
+}
+
 // A graph that prepares pipelines names the passes a streamed block runs while it loads and once its store is whole,
 // whichever holds at the time.
 void streamedAlternates(MetalBackend &backend) {
@@ -2158,14 +2492,19 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
     const bool chained = argc == 4 && std::string(argv[2]) == "chained-stress";
-    if (argc != 2 && !stress && !chained) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>]\n";
+    const bool shared = argc == 3 && std::string_view(argv[2]) == "shared-lora";
+    const bool routed = argc == 3 && std::string_view(argv[2]) == "routed-lora";
+    const bool router = argc == 3 && std::string_view(argv[2]) == "router-lora";
+    if (argc != 2 && !stress && !chained && !shared && !routed && !router) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [shared-lora|routed-lora|router-lora|float-stress N|chained-stress N]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       if (chained || argc == 2) partialExpertInput(backend);
       if (chained) return chainedStress(backend, std::atoi(argv[3])) ? 1 : 0;
+      if (routed) { routedLora(backend); return 0; }
+      if (router) { routerLora(backend); return 0; }
       if (stress) {
         const int iterations = std::atoi(argv[3]);
         int failed = 0;
@@ -2174,10 +2513,11 @@ int main(int argc, const char *argv[]) {
         printf("float-stress: %d of %d iterations failed\n", failed, iterations);
         return failed ? 1 : 0;
       }
+      sharedGroupingSkip(backend);
       bufferExtents(backend);
       streamedAlternates(backend);
       sharedOutputScatter(backend);
-      // The float projections and routers do not depend on the routing.
+      if (shared) return 0;
       const bool floats = !kShape.selectionBias;
       const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) +
                                          nativeRowWeights(backend, 0) + nativePairs(backend) + floatPairs(backend) +

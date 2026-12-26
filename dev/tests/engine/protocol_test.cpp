@@ -86,7 +86,9 @@ constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
 constexpr size_t thinkingStart = headTokens + 4;
 constexpr size_t callOpening = thinkingStart + 4;
-static_assert(callOpening + 20 == kRequestFixedBytes);
+constexpr size_t adapterBytes = callOpening + 20;
+constexpr size_t adapterLease = adapterBytes + 4;
+static_assert(adapterLease + 8 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -273,6 +275,13 @@ const ProtocolLimits &limitsOf(std::string_view name) {
 const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
   static const std::vector<std::pair<std::string, ClientMessage>> messages{
       {"request", exampleRequest()},
+      {"request_adapter", [] { auto r = exampleRequest(); r.adapter = "caf\xc3\xa9"; return r; }()},
+      {"request_lease", [] { auto r = exampleRequest(); r.adapterLease = 42; return r; }()},
+      {"adapter_list", AdapterCommandFrame{808, AdapterCommandKind::List, "", ""}},
+      {"adapter_register", AdapterCommandFrame{809, AdapterCommandKind::Register, "caf\xc3\xa9", "/models/lora", 0, 0, 1000}},
+      {"adapter_unload", AdapterCommandFrame{810, AdapterCommandKind::Unload, "caf\xc3\xa9", "", 0, 0, 1000}},
+      {"adapter_pin", AdapterCommandFrame{811, AdapterCommandKind::Pin, "caf\xc3\xa9", "", 42, 123456, 1000}},
+      {"adapter_release", AdapterCommandFrame{812, AdapterCommandKind::Release, "", "", 42, 0, 1000}},
       {"request_image", exampleImageRequest()},
       {"image_pixels", exampleImagePixels()},
       {"request_score", exampleScoreRequest()},
@@ -433,11 +442,34 @@ void testRequestRoundTrip() {
   RequestFrame progress = exampleProgressRequest();
   CHECK(test, roundTrip(progress) == progress);
   RequestFrame video = exampleVideoRequest();
+  video.adapter = "caf\xc3\xa9";
   CHECK(test, roundTrip(video, kVideoLimits) == video);
   for (uint64_t id : {uint64_t{0}, uint64_t{1} << 32, std::numeric_limits<uint64_t>::max()}) {
     CHECK(test, roundTrip(StatusRequestFrame{id}) == StatusRequestFrame{id});
     CHECK(test, roundTrip(ReleaseRequestFrame{id}) == ReleaseRequestFrame{id});
   }
+  request.adapter = "caf\xc3\xa9";
+  CHECK(test, roundTrip(request) == request);
+  request.adapter = std::string(129, 'a');
+  auto tooLong = decodeClient(peer::serialize(request), kLimits);
+  CHECK(test, !tooLong && tooLong.issue->code == IssueCode::LimitExceeded);
+  request.adapter = "\xc0\x80";
+  auto invalidUtf8 = decodeClient(peer::serialize(request), kLimits);
+  CHECK(test, !invalidUtf8 && invalidUtf8.issue->code == IssueCode::InvalidCount);
+  for (const AdapterCommandFrame &command : {
+           AdapterCommandFrame{808, AdapterCommandKind::List, "", ""},
+           AdapterCommandFrame{809, AdapterCommandKind::Register, "caf\xc3\xa9", "/models/lora", 0, 0, 1000},
+           AdapterCommandFrame{810, AdapterCommandKind::Unload, "caf\xc3\xa9", "", 0, 0, 1000},
+           AdapterCommandFrame{813, AdapterCommandKind::Commit, "", "", 42, 0, 1000},
+           AdapterCommandFrame{814, AdapterCommandKind::Abort, "", "", 42, 0, 1000}}) {
+    CHECK(test, roundTrip(command) == command);
+  }
+  auto missingDeadline = decodeClient(peer::serialize(AdapterCommandFrame{1, AdapterCommandKind::Unload, "x", ""}), kLimits);
+  CHECK(test, !missingDeadline && missingDeadline.issue->code == IssueCode::InvalidCount);
+  auto bad = decodeClient(peer::serialize(AdapterCommandFrame{1, AdapterCommandKind::Register, "x", ""}), kLimits);
+  CHECK(test, !bad && bad.issue->code == IssueCode::InvalidCount);
+  auto badEnum = decodeClient(peer::serialize(AdapterCommandFrame{1, static_cast<AdapterCommandKind>(255), "", ""}), kLimits);
+  CHECK(test, !badEnum && badEnum.issue->code == IssueCode::InvalidEnumValue);
 }
 
 // A request's error carries its id, so the stream survives it.

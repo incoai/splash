@@ -6,6 +6,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
 #include "ops/KernelCalibration.hpp"
+#include "ops/LogitFinish.hpp"
 #include "ops/Weights.hpp"
 
 #include <algorithm>
@@ -218,6 +219,8 @@ struct LinearScratch final {
   // An updated projection's t = A x and base sums before the epilogue.
   metal::MetalBuffer loraDown{};
   metal::MetalBuffer loraRows{};
+  metal::MetalBuffer savedHeadInput{};
+  metal::MetalBuffer savedHeadOutput{};
 };
 // down(silu(gate x) * up x)
 struct SwiGluProjections final {
@@ -322,7 +325,26 @@ private:
   return trellisSumsOffset(rows, k, elementBytes) + rows * (k / block) * sizeof(float);
 }
 
-// The plan defines which fields it uses.
+// A projection's rows by owner. Unindexed groups partition the rows in order.
+// Indexed groups name physical rows on the device; out-of-range indices are
+// padding. The batch layout must name every live output row exactly once.
+struct LinearLoraRows final {
+  uint32_t count = 0;
+  const ProjectionLora *update = nullptr; // null for base rows
+  metal::MetalBuffer indices{};
+  uint32_t indexBase = 0; // indexed input/output views may begin inside the whole step
+  const Projection *savedHead = nullptr;
+  const ProjectionReplacement *replacement = nullptr;
+  uint32_t tokenizerSize = 0; // saved head's valid rows; 0 means the original vocabulary
+};
+
+struct SwiGluLoraRows final {
+  std::span<const LinearLoraRows> gate, up, down;
+  metal::MetalBuffer input{};
+  [[nodiscard]] bool separatesGate() const noexcept;
+};
+
+// The plan defines which fields are used and how much scratch they require.
 struct LinearBuffers final {
   metal::MetalBuffer input;
   metal::MetalBuffer output;
@@ -331,6 +353,9 @@ struct LinearBuffers final {
   LinearScratch scratch{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  // BF16 gather scratch for the largest owner.
+  // Unused for an unindexed owner covering the whole projection.
+  metal::MetalBuffer loraInput{};
 };
 
 // A selection among each row's `most` greatest logits of a head's first `tokens`.
@@ -393,9 +418,16 @@ public:
   // epilogue, so the result rounds once. Only a gate/up plan takes `gate`.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
-                    const Projection *gate = nullptr) const;
-  // Logits that at or above a row's final floor, its `most` greatest among them, are the bits of the whole codes on the
-  // matrix tile, and elsewhere only lie below it. Takes a head that ranks (Projection::ranks) and plain input.
+                    const Projection *gate = nullptr, std::span<const LinearLoraRows> owners = {}) const;
+  // Project the vocabulary head, or gather and scatter rows for saved heads.
+  PreparedInput addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
+                        const Projection &head, uint32_t rows, std::span<const LinearLoraRows> owners = {},
+                        LogitFinishValues finish = {}) const;
+  // The layout the producer of a vocabulary head's input writes.
+  [[nodiscard]] LinearInput headInput(const Projection &head, uint32_t rows) const;
+  // Rows of storage a vocabulary head reaches.
+  [[nodiscard]] uint32_t headStorageRows(uint32_t rows, ProjectionShape shape) const;
+  // Ranked split-head reads require an unadapted projection and plain input.
   void addRankedHead(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &head, uint32_t rows,
                      const HeadRanks &ranks) const;
 
@@ -407,13 +439,16 @@ public:
                              LinearScratch scratch, uint32_t chunkRows = 0) const;
   // intermediate = silu(gate x) * up x. `normalized` describes how the producer wrote the input of the first plan.
   void addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
-                 uint32_t rows, uint32_t chunkRows = 0, PreparedInput normalized = {}) const;
-  // output = residual + down(silu(gate x) * up x)
+                 uint32_t rows, uint32_t chunkRows = 0, PreparedInput normalized = {},
+                 const SwiGluLoraRows &owners = {}) const;
+  // output = residual + down(addGateUp's intermediate).
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
-                 PreparedInput normalized = {}) const;
-  // The layout the producer of the normalized rows must write.
-  [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0) const;
+                 PreparedInput normalized = {}, const SwiGluLoraRows &owners = {}) const;
+  // The layout the producer of a SwiGLU's normalized rows writes for its first
+  // plan (addSwiGlu).
+  [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0,
+                                        bool separateGate = false) const;
 
 private:
   PreparedInput addPlan(metal::CommandGraph &graph, LinearBuffers buffers, const Projection &projection,

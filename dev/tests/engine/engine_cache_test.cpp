@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -455,6 +456,11 @@ void testProbeBindsImageIdentity() {
 
 // A cache salt keys the first block: salted and unsalted prompts never match each other.
 void testCacheSaltSeparatesPrompts() {
+  const AdapterCacheKey ordinary{7, 8}, first{7, 8, 11}, second{7, 8, 21};
+  require(blockIdentity(0, 32, {}, {}, ordinary) != blockIdentity(0, 32, {}, {}, first) &&
+              blockIdentity(0, 32, {}, {}, first) != blockIdentity(0, 32, {}, {}, second) &&
+              blockIdentity(32, 32, {}, {}, first) == BlockIdentity{},
+          "adapter activation did not distinguish the first block");
   const CacheSalt red{0x1111, 0x2222}, blue{0x3333, 0x4444};
   require(blockIdentity(0, 32, {}, {}) == BlockIdentity{} &&
               blockIdentity(0, 32, {}, red) != BlockIdentity{} &&
@@ -491,6 +497,39 @@ void testCacheSaltSeparatesPrompts() {
   publish(2, {});
   require(cached({}) == 64 && cached(red) == 64 && cached(blue) == 64,
           "an unsalted prompt did not part from the salted ones");
+}
+
+void testCacheAdapterVersionsSeparatePrompts() {
+  const CacheSalt salt{11, 22};
+  const AdapterCacheKey a{11, 22}, b{11, 23};
+  const PromptIdentity identityA{{}, salt, a}, identityB{{}, salt, b}, base{{}, salt};
+  test::TestKvStorage storage{8, 100, 1};
+  KvPool pool{storage, 8};
+  engine::Cache cache{pool, nullptr, nullptr};
+  const std::vector<uint32_t> prompt(65, 77);
+  const auto publish = [&](uint64_t request, PromptIdentity identity) {
+    cache.beginRequest(request);
+    require(admitTokens(cache, request, 64).granted(), "KV pages were not acquired");
+    const uint64_t block = test::publishBlocks(cache, request, prompt, 64, identity);
+    cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
+    cache.endRequest(request);
+  };
+
+  publish(1, identityA);
+  auto probe = cache.probe(prompt, identityA);
+  require(cache.lookup(prompt, identityA, &probe).resumeBoundary() == 64 &&
+              cache.lookup(prompt, identityB, &probe).resumeBoundary() == 0 &&
+              cache.lookup(prompt, base, &probe).resumeBoundary() == 0 &&
+              cache.lookup(prompt, {{}, salt, b}).kvBoundary == 0,
+          "a prefix or admission probe crossed from A to B or base");
+  cache.refresh(probe, prompt, identityB);
+  require(probe.cachedTokens() == 0, "refresh retained A's prefix under B's identity");
+  publish(2, identityB);
+  publish(3, base);
+  cache.refresh(probe, prompt, identityB);
+  require(probe.cachedTokens() == 64 && cache.lookup(prompt, identityA).resumeBoundary() == 64 &&
+              cache.lookup(prompt, base).resumeBoundary() == 64,
+          "B or base displaced another version's prefix");
 }
 
 void testProbeCannotCrossCaches() {
@@ -10780,8 +10819,15 @@ void testStagedStateFreesItsCopiedChain() {
   cache.checkInvariants();
 }
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "adapter-versions") {
+      testCacheSaltSeparatesPrompts();
+      testCacheAdapterVersionsSeparatePrompts();
+      std::cout << "engine cache adapter-version tests passed\n";
+      return 0;
+    }
+    if (argc != 1) return 2;
     testStateInUseGoesLast();
     testKvAStateInUseNeedsGoesLast();
     testStateUsesAreCountedPerBlock();
@@ -10876,6 +10922,7 @@ int main() {
     testProbeFallsBackWhenKvChanges();
     testProbeBindsImageIdentity();
     testCacheSaltSeparatesPrompts();
+    testCacheAdapterVersionsSeparatePrompts();
     testProbeCannotCrossCaches();
     testPageTableReportsWhatChanged();
     testNewPagesTheWorkDoesNotFillComeCleared();

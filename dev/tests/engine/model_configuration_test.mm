@@ -177,7 +177,8 @@ constexpr std::string_view kLargeMoeGgufConfig =
 
 // The descriptor inspection makes of model's assembly, with the LoRA adapter
 // of `adapter`, its adapter_config.json, where one is given.
-model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapter = {}) {
+model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapter = {},
+                               std::string_view binding = {}) {
   const test::TemporaryDirectory root("splash-source-model");
   std::filesystem::create_directory(root.path() / "draft");
   test::writeFile(root.path() / "model.json", model.record);
@@ -186,6 +187,7 @@ model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapte
   if (!adapter.empty()) {
     std::filesystem::create_directory(root.path() / "lora");
     test::writeFile(root.path() / "lora" / "adapter_config.json", adapter);
+    if (!binding.empty()) test::writeFile(root.path() / "lora" / "splash_base_binding.json", binding);
   }
   return model::inspectModelRoot(root.path());
 }
@@ -207,10 +209,9 @@ void testOqhConfig(const std::filesystem::path &fixtures) {
               manifest.at("language_model.model.layers.0.mlp.switch_mlp.gate_up_proj") == TrellisT3p5 &&
               manifest.at("language_model.model.layers.3.self_attn.k_proj") == TrellisT6,
           "oQh projections did not survive an MLX affine declaration");
-  const auto adapter = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"target_modules":["gate_proj"]})";
+  const auto adapter = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"target_modules":["gate_proj"],"base_model_name_or_path":"community/fine-tune"})";
   require(inspect(source, adapter).lora.has_value(), "ordinary Qwen4 lost LoRA support");
-  rejects([&] { static_cast<void>(inspect(with, adapter)); }, "LoRA adapters are not supported with oQh",
-          "oQh with a runtime LoRA adapter passed model inspection");
+  require(inspect(with, adapter).lora.has_value(), "an unrelated oQh projection prevented LoRA inspection");
   refuses(with.with(&SourceModel::config, R"("version":2)", R"("version":1)"), "unsupported oQh version",
           "oQh v1 loaded as trellis");
   refuses(with.with(&SourceModel::config, "t3p5", "t7"), "unsupported oQh trellis code", "unknown oQh code accepted");
@@ -2332,14 +2333,19 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
   const std::string plain =
       R"({"peft_type":"LORA","r":32,"lora_alpha":64,"use_dora":false,"use_rslora":false,"bias":"none",)"
       R"("lora_bias":false,"fan_in_fan_out":false,"rank_pattern":{},"alpha_pattern":{},"modules_to_save":null,)"
-      R"("target_modules":["q_proj","v_proj"],"base_model_name_or_path":"Qwen/Qwen3.8-27B"})";
+      R"("target_modules":["q_proj","v_proj"],"base_model_name_or_path":"community/fine-tune"})";
   const auto with = [&](std::string_view from, std::string_view to) {
     std::string text = plain;
     const size_t at = text.find(from);
     require(at != std::string::npos, "the adapter config has no " + std::string(from));
     return text.replace(at, from.size(), to);
   };
-  require(inspect(dense, plain).lora == model::LoraAdapterLayout{32, 2.0f},
+  model::LoraAdapterLayout plainLayout{32, 2.0f};
+  plainLayout.targetModulesKind = model::LoraAdapterLayout::TargetModules::List;
+  plainLayout.targetModules = {"q_proj", "v_proj"};
+  require(inspect(dense, "\xef\xbb\xbf" + plain).lora == plainLayout,
+          "a UTF-8 BOM changed the LoRA pattern map");
+  require(inspect(dense, plain).lora == plainLayout,
           "a plain adapter's rank and scale are not its r and lora_alpha / r");
   // PEFT initializes the layers before restoring A and B. Only the original
   // base plus the saved factors can be reproduced by an additive adapter.
@@ -2348,13 +2354,14 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
   };
   for (const auto value : {"true", "false", "null", R"("gaussian")", R"("eva")", R"("orthogonal")",
                            R"("mica")", R"("nora")", R"(true,"loftq_config":{"loftq_bits":4})"})
-    require(initialized(value) == model::LoraAdapterLayout{32, 2.0f}, "a plain LoRA initialization was refused");
+    require(initialized(value) == plainLayout, "a plain LoRA initialization was refused");
   for (const auto value : {R"("pissa")", R"("pissa_niter_16")", R"("olora")", R"("corda")", R"("loftq")",
                            R"("loftq","loftq_config":{"loftq_bits":4})", R"("unknown")", "1"})
     rejects([&] { static_cast<void>(initialized(value)); }, "init_lora_weights",
             "an unsupported LoRA initialization was accepted: " + std::string(value));
   // rsLoRA scales by alpha over the rank's root.
-  model::LoraAdapterLayout rsLora(16, 2.0f);
+  model::LoraAdapterLayout rsLora = plainLayout;
+  rsLora.rank = 16;
   rsLora.alpha = 8;
   rsLora.rsLora = true;
   require(inspect(dense, with(R"("r":32,"lora_alpha":64,"use_dora":false,"use_rslora":false)",
@@ -2363,56 +2370,107 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
           "an rsLoRA adapter's scale is not lora_alpha over the root of r");
   // rank_pattern and alpha_pattern: each key's rank or alpha, as written; the
   // modules take them as PEFT matches the keys (model/LoraAdapter.cpp).
-  model::LoraAdapterLayout patterned(32, 2.0f);
+  model::LoraAdapterLayout patterned = plainLayout;
   patterned.rankPattern = {{"linear_attn.out_proj", 8}, {"model.language_model.layers.3.self_attn.o_proj", 256}};
   patterned.alphaPattern = {{"linear_attn.out_proj", 16}, {"mlp.gate", 32}};
+  patterned.rankPatternOrder = {"linear_attn.out_proj", "model.language_model.layers.3.self_attn.o_proj"};
+  patterned.alphaPatternOrder = {"linear_attn.out_proj", "mlp.gate"};
   require(inspect(dense, with(R"("rank_pattern":{},"alpha_pattern":{})",
                               R"("rank_pattern":{"linear_attn.out_proj":8,)"
                               R"("model.language_model.layers.3.self_attn.o_proj":256},)"
                               R"("alpha_pattern":{"linear_attn.out_proj":16,"mlp.gate":32})"))
                   .lora == patterned,
           "an adapter's rank_pattern and alpha_pattern are not its layout's");
-  // layers_to_transform and layers_pattern choose the layers PEFT trains, whose
-  // modules alone its file holds: the plain adapter's layout.
-  for (const std::string_view layers : {R"("layers_to_transform":[0,2],"layers_pattern":"layers",)",
-                                        R"("layers_to_transform":3,"layers_pattern":["layers"],)"})
-    require(inspect(dense, with(R"("modules_to_save":null,)", std::string(layers) + R"("modules_to_save":null,)"))
-                    .lora == model::LoraAdapterLayout{32, 2.0f},
-            "an adapter of the layers " + std::string(layers) + " is not the plain adapter's layout");
+  const auto layerLayout = [&](std::string_view fields) {
+    return inspect(dense, with(R"("modules_to_save":null,)", std::string(fields) + R"("modules_to_save":null,)")).lora.value();
+  };
+  const auto subset = layerLayout(R"("layers_to_transform":[0,2],"layers_pattern":"layers",)");
+  require(subset != plainLayout && subset.selectsModule("model.layers.0.self_attn.q_proj") &&
+          subset.selectsModule("model.layers.2.self_attn.q_proj") &&
+          !subset.selectsModule("model.layers.1.self_attn.q_proj") &&
+          subset.excludesModule("model.layers.1.mlp.experts.down_proj") &&
+          !subset.excludesModule("model.layers.2.mlp.experts.down_proj") &&
+          !subset.selectsModule("model.lm_head"), "layer subset selection failed");
+  const auto single = layerLayout(R"("layers_to_transform":3,"layers_pattern":["layers"],)");
+  require(single.selectsModule("model.layers.3.self_attn.q_proj") &&
+          !single.selectsModule("model.layers.0.self_attn.q_proj") && single != subset,
+          "single layer selection or equality failed");
+  const auto implicit = layerLayout(R"("layers_to_transform":[2],"layers_pattern":null,)");
+  require(implicit.selectsModule("model.layers.2.self_attn.q_proj") &&
+          !implicit.selectsModule("model.layers.1.self_attn.q_proj"), "implicit layer pattern failed");
+  require(layerLayout(R"("layers_to_transform":null,"layers_pattern":null,)") == plainLayout,
+          "null layer selectors changed layout");
+  for (const std::string_view fields : {R"("layers_to_transform":-1,)", R"("layers_to_transform":[1.5],)",
+                                        R"("layers_to_transform":true,)", R"("layers_pattern":"layers",)",
+                                        R"("layers_to_transform":[0],"layers_pattern":"[",)",
+                                        R"("layers_to_transform":[0],"layers_pattern":["layers",3],)"})
+    rejects([&] { static_cast<void>(layerLayout(fields)); }, "LoRA layers_",
+            "invalid layer selector accepted: " + std::string(fields));
+  rejects([&] { static_cast<void>(inspect(dense, with(R"("target_modules":["q_proj","v_proj"])",
+      R"("target_modules":".*q_proj","layers_to_transform":[0])"))); },
+      "layers_to_transform", "regex targets with layer selectors accepted");
   for (const auto &[from, to, what] : std::initializer_list<std::array<std::string_view, 3>>{
            {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":257})", "rank_pattern rank of q_proj is not in"},
            {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":0})", "rank_pattern rank of q_proj is not in"},
            {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":1.5})", "rank_pattern rank of q_proj is not in"},
            {R"("alpha_pattern":{})", R"("alpha_pattern":{"q_proj":0})", "alpha_pattern alpha of q_proj is not positive"},
-           {R"("rank_pattern":{})", R"("rank_pattern":{"layers\\.[0-3]\\.q_proj":8})",
-            "rank_pattern key \"layers\\.[0-3]\\.q_proj\" is not a module name Splash matches"},
            {R"("rank_pattern":{})", R"("rank_pattern":["q_proj"])", "rank_pattern is not an object"}})
     rejects([&] { static_cast<void>(inspect(dense, with(from, to))); }, std::string(what),
             "an adapter whose " + std::string(what) + " was accepted");
   for (const auto &[from, to, key] : std::initializer_list<std::array<std::string_view, 3>>{
-           {R"("use_dora":false)", R"("use_dora":true)", "use_dora"},
            {R"("modules_to_save":null)", R"("kasa_config":{})", "kasa_config"},
-           {R"("bias":"none")", R"("bias":"all")", "bias"},
-           {R"("lora_bias":false)", R"("lora_bias":true)", "lora_bias"},
-           {R"("fan_in_fan_out":false)", R"("fan_in_fan_out":true)", "fan_in_fan_out"},
-           {R"("modules_to_save":null)", R"("modules_to_save":["lm_head"])", "modules_to_save"}})
+           {R"("fan_in_fan_out":false)", R"("fan_in_fan_out":true)", "fan_in_fan_out"}})
     rejects([&] { static_cast<void>(inspect(dense, with(from, to))); },
             "the LoRA adapter sets " + std::string(key) + ", which Splash does not apply",
             "an adapter with " + std::string(key) + " was accepted");
-  // Every such key at once; routed experts' target_parameters with the modules Splash applies.
-  rejects([&] {
-            static_cast<void>(inspect(dense, with(R"("use_dora":false,"use_rslora":false,"bias":"none",)",
-                                                  R"("use_dora":true,"use_rslora":false,"bias":"all",)")));
-          },
-          "the LoRA adapter sets use_dora, bias, which Splash does not apply", "an adapter of two variants was accepted");
+  require(inspect(dense, with(R"("bias":"none")", R"("bias":"all")")).lora->baseBias ==
+              model::LoraAdapterLayout::BaseBias::All, "lost trained GDN bias declaration");
+  require(inspect(dense, with(R"("bias":"none")", R"("bias":"lora_only")")).lora->baseBias ==
+              model::LoraAdapterLayout::BaseBias::LoraOnly, "lost selected bias declaration");
+  require(inspect(dense, with(R"("bias":"none")", R"("trainable_token_indices":{"embed_tokens":[17,1]})"))
+              .lora->trainableTokens == std::vector<uint32_t>{17, 1}, "lost trainable token order");
+  rejects([&] { static_cast<void>(inspect(dense, with(R"("bias":"none")", R"("bias":"unknown")"))); },
+          "LoRA bias must be", "unknown bias mode accepted");
+  rejects([&] { static_cast<void>(inspect(dense, with(R"("target_modules":["q_proj","v_proj"])",
+                                                      R"("target_modules":"[")"))); },
+          "target_modules regex", "an invalid target_modules regex was accepted");
+  const auto selectors = inspect(dense, with(R"("target_modules":["q_proj","v_proj"])",
+      R"("target_modules":["q_proj","v_proj"],"exclude_modules":["v_proj"])" )).lora.value();
+  require(selectors.selectsModule("model.layers.0.self_attn.q_proj") &&
+          !selectors.selectsModule("model.layers.0.self_attn.v_proj"), "exclude_modules list selection failed");
+  const auto regexSelectors = inspect(dense, with(R"("target_modules":["q_proj","v_proj"])",
+      R"("target_modules":".*proj","exclude_modules":".*v_proj")" )).lora.value();
+  require(regexSelectors.selectsModule("model.layers.0.self_attn.q_proj") &&
+          !regexSelectors.selectsModule("model.layers.0.self_attn.v_proj"), "exclude_modules regex selection failed");
+  const auto allExcluded = inspect(dense, with(R"("target_modules":["q_proj","v_proj"])",
+      R"("target_modules":"all-linear","exclude_modules":["mlp.experts.2.down_proj","embed_tokens"])" )).lora.value();
+  require(allExcluded.excludesModule("model.layers.0.mlp.experts.2.down_proj") &&
+          allExcluded.excludesModule("model.embed_tokens") &&
+          !allExcluded.excludesModule("model.layers.0.mlp.experts.3.down_proj"),
+          "routed or embedding exclusion failed");
+  const auto ordered = inspect(dense, with(R"("rank_pattern":{},"alpha_pattern":{})",
+      R"("rank_pattern":{".*v_proj":8,"v_proj":16},"alpha_pattern":{".*v_proj":4,"v_proj":32})" )).lora.value();
+  require(ordered.rankFor("model.layers.0.self_attn.v_proj") == 8 &&
+          ordered.alphaFor("model.layers.0.self_attn.v_proj") == 4, "pattern source order was lost");
+  const auto regexPattern = inspect(dense, with(R"("rank_pattern":{},"alpha_pattern":{})",
+      R"json("rank_pattern":{"layers\\.[0-3]\\..*(?:v_proj|embed_tokens)":8},"alpha_pattern":{})json" )).lora.value();
+  require(regexPattern.rankFor("model.layers.2.self_attn.v_proj") == 8 &&
+          !regexPattern.rankFor("model.layers.4.self_attn.v_proj"), "pattern regex matching failed");
+  const auto reversed = inspect(dense, with(R"("rank_pattern":{},"alpha_pattern":{})",
+      R"("rank_pattern":{"v_proj":16,".*v_proj":8},"alpha_pattern":{"v_proj":32,".*v_proj":4})" )).lora.value();
+  require(reversed.rankFor("model.layers.0.self_attn.v_proj") == 16 &&
+          reversed.alphaFor("model.layers.0.self_attn.v_proj") == 32 && ordered != reversed,
+          "reversed pattern precedence or layout equality failed");
+  require(inspect(dense, with(R"("use_dora":false)", R"("use_dora":true)")).lora->useDora,
+          "lost trained DoRA magnitude declaration");
+  require(inspect(dense, with(R"("lora_bias":false)", R"("lora_bias":true)")).lora->loraBias,
+          "lost trained LoRA B bias declaration");
   rejects([&] {
             static_cast<void>(inspect(
                 dense, with(R"("modules_to_save":null,)",
-                            R"("modules_to_save":null,"target_parameters":["mlp.experts.gate_up_proj","mlp.experts.down_proj"],)")));
+                            R"("modules_to_save":null,"target_parameters":"mlp.experts.down_proj",)")));
           },
-          "the LoRA adapter sets target_parameters (mlp.experts.gate_up_proj, mlp.experts.down_proj: LoRA of routed "
-          "experts, which Splash runs none of; it applies lm_head and the decoder layers' self_attn q_proj",
-          "an adapter of routed experts was accepted");
+          "LoRA target_parameters must be an array", "a malformed routed declaration was accepted");
   rejects([&] { static_cast<void>(inspect(dense, with(R"("peft_type":"LORA")", R"("peft_type":"LOHA")"))); },
           "is not a PEFT LoRA", "an adapter of another kind was accepted");
   for (const std::string_view rank : {R"("r":0,)", R"("r":257,)", R"("r":1.5,)"})
@@ -2421,17 +2479,23 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
   rejects([&] { static_cast<void>(inspect(dense, with(R"("lora_alpha":64)", R"("lora_alpha":0)"))); },
           "its alpha is not positive", "an adapter without a scale was accepted");
   for (const char *field : {"", R"("use_rslora":null,)"})
-    require(inspect(dense, with(R"("use_rslora":false,)", field)).lora == model::LoraAdapterLayout{32, 2.0f},
+    require(inspect(dense, with(R"("use_rslora":false,)", field)).lora == plainLayout,
             "an unset use_rslora changed the plain adapter's scale");
   for (const std::string value : {"1", "0", "2", "-1", "0.125", R"("false")"})
     rejects([&] { static_cast<void>(inspect(dense, with(R"("use_rslora":false)", R"("use_rslora":)" + value))); },
             "use_rslora must be true or false", value + " accepted as use_rslora");
-  rejects([&] {
-            static_cast<void>(
-                inspect(dense, with(R"("use_dora":false)", R"("use_dora":false,"alora_invocation_tokens":[1])")));
-          },
-          "the LoRA adapter sets alora_invocation_tokens, which Splash does not apply",
-          "an adapter with alora_invocation_tokens was accepted");
+  require(inspect(dense, with(R"("modules_to_save":null)", R"("modules_to_save":["lm_head","embed_tokens"])"))
+              .lora->modulesToSave == std::vector<std::string>{"lm_head", "embed_tokens"},
+          "saved module names did not survive config loading");
+  require(inspect(dense, with(R"("use_dora":false)", R"("use_dora":false,"alora_invocation_tokens":[0,12])"))
+              .lora->invocationTokens == std::vector<uint32_t>{0, 12},
+          "aLoRA invocation token order did not survive config loading");
+  for (const std::string suffix : {"[]", "[true]", "[1.5]", "[-1]", "[4294967296]"})
+    rejects([&] {
+              static_cast<void>(inspect(dense, with(R"("use_dora":false)",
+                                                   R"("use_dora":false,"alora_invocation_tokens":)" + suffix)));
+            },
+            "aLoRA", "invalid invocation accepted: " + suffix);
   // The modules are the Qwen layers': a family of other layers takes none.
   const SourceModel inkling{
       R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
@@ -2445,8 +2509,269 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
                          text(fixtures / "muse-glimmer-1.5-30b" / "draft" / "config.json")};
   for (const std::string modules :
        {R"("q_proj","k_proj","v_proj","o_proj")", R"("gate_proj","up_proj","down_proj")"})
-    require(inspect(muse, with(R"("q_proj","v_proj")", modules)).lora == model::LoraAdapterLayout{32, 2.0f},
+    require(inspect(muse, with(R"("q_proj","v_proj")", modules)).lora.has_value(),
             "a Muse Glimmer adapter of " + modules + " was refused");
+  for (const auto target : {
+           R"json("target_modules":"^model\\.language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\\.(gate_proj|up_proj|down_proj))$")json",
+           R"json("target_modules":["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"])json"}) {
+    const auto selected = inspect(muse, with(R"("target_modules":["q_proj","v_proj"])", target)).lora.value();
+    require(selected.selectsModule("model.language_model.layers.0.self_attn.q_proj") &&
+            selected.selectsModule("model.language_model.layers.0.self_attn.gate_proj") &&
+            selected.selectsModule("model.language_model.layers.0.mlp.gate_proj") &&
+            !selected.selectsModule("model.language_model.layers.0.mlp.other_proj"),
+            "Muse target selector lost a query or either gate");
+  }
+}
+
+void testRequestAdapterCompatibility(const std::filesystem::path &fixtures) {
+  // Match the installer's base record to the images' manifest identity.
+  {
+    const auto source = mlxModel(fixtures, "qwen3.8-27b");
+    const test::TemporaryDirectory root("splash-startup-binding");
+    std::filesystem::create_directory(root.path() / "draft");
+    test::writeFile(root.path() / "config.json", source.config);
+    test::writeFile(root.path() / "draft" / "config.json", source.draft);
+    const std::string base = source.record.substr(0, source.record.size() - 1) +
+                             R"(,"files":{"target/weights":"first"}})";
+    const std::string assembled = source.record.substr(0, source.record.size() - 1) +
+        R"(,"files":{"target/weights":"first","lora/adapter_config.json":"adapter"}})";
+    test::writeFile(root.path() / "model.json", base);
+    const auto plain = model::inspectModelRoot(root.path());
+    model::WeightFileRecord image{.relativePath = "target/image", .contentIdentity = plain.sourceIdentity};
+    const std::string fingerprint = model::weightManifestFingerprint(std::span(&image, 1));
+    std::filesystem::create_directory(root.path() / "lora");
+    test::writeFile(root.path() / "model.json", assembled);
+    test::writeFile(root.path() / "lora" / "adapter_config.json",
+                    R"({"peft_type":"LORA","r":8,"lora_alpha":16,"base_model_name_or_path":")" + plain.name + R"("})");
+    const auto legacy = model::inspectModelRoot(root.path());
+    require(legacy.lora && legacy.sourceIdentity != plain.sourceIdentity,
+            "a legacy startup assembly did not retain its own identity");
+    test::writeFile(root.path() / "lora" / "adapter_config.json",
+                    R"({"peft_type":"LORA","r":8,"lora_alpha":16})");
+    test::writeFile(root.path() / "lora" / "splash_base_binding.json",
+                    R"({"target_model_sha256":")" + fingerprint + R"("})");
+    test::writeFile(root.path() / "base-model.json", base);
+    const auto startup = model::inspectModelRoot(root.path());
+    image.contentIdentity = startup.sourceIdentity;
+    model::checkRequestAdapter(startup, root.path() / "lora",
+                               model::weightManifestFingerprint(std::span(&image, 1)));
+    std::filesystem::create_directory(root.path() / "tokenizer");
+    test::writeFile(root.path() / "tokenizer" / "tokenizer.json",
+                    R"({"model":{"vocab":{"base":0}},"added_tokens":[]})");
+    test::writeFile(root.path() / "lora" / "added_tokens.json", R"({"new":1})");
+    const auto extendedStartup = model::inspectModelRoot(root.path());
+    require(extendedStartup.lora->firstAddedToken == 1 &&
+                extendedStartup.lora->addedTokens == std::vector<std::string>{"new"},
+            "startup did not retain tokenizer additions");
+    test::writeFile(root.path() / "lora" / "added_tokens.json", R"({"new":2})");
+    rejects([&] { static_cast<void>(model::inspectModelRoot(root.path())); }, "holes",
+            "startup accepted a tokenizer extension with a hole");
+    std::filesystem::remove(root.path() / "lora" / "added_tokens.json");
+    test::writeFile(root.path() / "model.json",
+                    source.record.substr(0, source.record.size() - 1) +
+                    R"(,"files":{"target/weights":"second","lora/adapter_config.json":"adapter"}})");
+    rejects([&] { static_cast<void>(model::inspectModelRoot(root.path())); }, "differs from the target",
+            "a stale base record was accepted for a changed target");
+    test::writeFile(root.path() / "base-model.json",
+                    source.record.substr(0, source.record.size() - 1) +
+                    R"(,"files":{"target/weights":"second"}})");
+    const auto changed = model::inspectModelRoot(root.path());
+    image.contentIdentity = changed.sourceIdentity;
+    rejects([&] { model::checkRequestAdapter(changed, root.path() / "lora",
+                                              model::weightManifestFingerprint(std::span(&image, 1))); },
+            "does not match", "a binding for different target weights was accepted");
+  }
+  auto target = inspect(mlxModel(fixtures, "qwen3.8-27b"));
+  target.name = "local/quantized";
+  target.targetRepository = "community/quantized";
+  const test::TemporaryDirectory root("splash-adapter-compatibility");
+  const auto adapter = root.path() / "adapter";
+  const auto tokenizer = root.path() / "tokenizer";
+  std::filesystem::create_directory(adapter);
+  std::filesystem::create_directory(tokenizer);
+  target.tokenizerDirectory = tokenizer;
+  const auto base = [&](std::string_view name) {
+    test::writeFile(adapter / "adapter_config.json",
+                    std::string(R"({"peft_type":"LORA","r":8,"lora_alpha":16,"base_model_name_or_path":")") +
+                        std::string(name) + R"("})");
+  };
+  base("Qwen/Qwen3.8-27B");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "does not match prepared target",
+          "an official family name was accepted for a different target");
+  base("community/quantized");
+  model::checkRequestAdapter(target, adapter);
+  base("local/quantized");
+  model::checkRequestAdapter(target, adapter);
+  base("/different/checkpoint/Qwen3.8-27B");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "does not match prepared target",
+          "a different local checkpoint with the same family name was accepted");
+  const auto localStartup = R"({"peft_type":"LORA","r":8,"lora_alpha":16,)"
+                            R"("base_model_name_or_path":"/different/checkpoint/Qwen3.8-27B"})";
+  rejects([&] { static_cast<void>(inspect(mlxModel(fixtures, "qwen3.8-27b"), localStartup)); },
+          "does not match prepared target", "startup accepted a different same-named local checkpoint");
+  const std::string commit(40, 'a');
+  auto source = mlxModel(fixtures, "qwen3.8-27b");
+  source.record = R"({"version":1,"model":"community/fine-tune","target_format":"mlx-affine","vision_format":"none","sources":{"target":{"repo":"community/quantized","revision":")" + commit + R"("}}})";
+  auto recorded = inspect(source);
+  require(recorded.targetRevision == commit, "prepared target revision was not read");
+  const auto revisionConfig = [&](std::string_view revision) {
+    return R"({"peft_type":"LORA","r":8,"lora_alpha":16,"base_model_name_or_path":"community/quantized","revision":)" +
+           std::string(revision) + "}";
+  };
+  test::writeFile(adapter / "adapter_config.json", revisionConfig("\"" + commit + "\""));
+  model::checkRequestAdapter(recorded, adapter);
+  require(inspect(source, revisionConfig("\"" + commit + "\"")).lora.has_value(),
+          "startup refused the matching target revision");
+  rejects([&] { static_cast<void>(inspect(source.with(&SourceModel::record, "\"" + commit + "\"", "null"),
+                                         revisionConfig("\"" + commit + "\""))); },
+          "LoRA revision", "startup accepted missing target revision");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "LoRA revision",
+          "missing target revision was accepted");
+  test::writeFile(adapter / "adapter_config.json", revisionConfig("\"" + std::string(40, 'b') + "\""));
+  rejects([&] { model::checkRequestAdapter(recorded, adapter); }, "LoRA revision",
+          "different target revision was accepted");
+  rejects([&] { static_cast<void>(inspect(source, revisionConfig("\"" + std::string(40, 'b') + "\""))); },
+          "LoRA revision", "startup accepted a different target revision");
+  recorded.targetRevision = "main";
+  test::writeFile(adapter / "adapter_config.json", revisionConfig("\"main\""));
+  rejects([&] { model::checkRequestAdapter(recorded, adapter); }, "LoRA revision",
+          "a matching branch was accepted as immutable provenance");
+  for (const std::string_view invalid : {"true", "1", "[]", "{}", R"("")"}) {
+    test::writeFile(adapter / "adapter_config.json", revisionConfig(invalid));
+    rejects([&] { model::checkRequestAdapter(recorded, adapter); }, "LoRA revision",
+            "invalid adapter revision was accepted");
+  }
+  auto invalidSource = source.with(&SourceModel::record, "\"" + commit + "\"", "42");
+  rejects([&] { static_cast<void>(inspect(invalidSource)); }, "target source revision",
+          "invalid target revision was accepted");
+  test::writeFile(adapter / "adapter_config.json", revisionConfig("\"" + std::string(40, 'b') + "\""));
+  test::writeFile(adapter / "splash_base_binding.json",
+                  R"({"target_model_sha256":")" + std::string(64, 'a') + R"("})");
+  model::checkRequestAdapter(recorded, adapter, std::string(64, 'a'));
+  test::writeFile(adapter / "adapter_config.json", revisionConfig("true"));
+  rejects([&] { model::checkRequestAdapter(recorded, adapter, std::string(64, 'a')); }, "LoRA revision",
+          "binding accepted an invalid adapter revision");
+  std::filesystem::remove(adapter / "splash_base_binding.json");
+  base("community/quantized");
+  test::writeFile(adapter / "splash_base_binding.json", R"({"target_model_sha256":"bad"})");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "lowercase SHA-256",
+          "a malformed binding fell back to the declared base");
+  rejects([&] { static_cast<void>(inspect(mlxModel(fixtures, "qwen3.8-27b"), localStartup,
+                                          R"({"target_model_sha256":"bad"})")); },
+          "lowercase SHA-256", "startup deferred a malformed base binding");
+  const std::string digest(64, 'a');
+  test::writeFile(adapter / "splash_base_binding.json", R"({"target_model_sha256":")" + digest + R"("})");
+  model::checkRequestAdapter(target, adapter, digest);
+  require(inspect(mlxModel(fixtures, "qwen3.8-27b"), localStartup,
+                  R"({"target_model_sha256":")" + digest + R"("})").lora.has_value(),
+          "startup refused a well-formed binding before target loading");
+  rejects([&] { model::checkRequestAdapter(target, adapter, std::string(64, 'b')); }, "does not match",
+          "a mismatched binding fell back to the declared base");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "requires the loaded target",
+          "a binding without a target fingerprint was accepted");
+  std::filesystem::remove(adapter / "splash_base_binding.json");
+  base("Qwen/Qwen4-35B-A3B");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "does not match prepared target",
+          "an adapter for another family was accepted");
+  const auto moe = inspect(mlxModel(fixtures, "qwen3.6-35b-a3b"));
+  rejects([&] { model::checkRequestAdapter(moe, adapter); }, "does not match prepared target",
+          "a Qwen4 adapter for a Qwen3.6 target was accepted");
+  base("community/quantized");
+  target.oqh.emplace("projection", model::OqhManifest::mapped_type{});
+  require(model::checkRequestAdapter(target, adapter).rank == 8, "oQh disabled unrelated request adapters");
+  target.oqh.clear();
+  test::writeFile(adapter / "adapter_config.json", "{}");
+  std::filesystem::resize_file(adapter / "adapter_config.json", (uint64_t{1} << 20) + 1);
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "LoRA adapter config exceeds",
+          "oversized adapter config accepted");
+  base("community/quantized");
+  test::writeFile(tokenizer / "tokenizer.json", R"({"a":1})");
+  test::writeFile(adapter / "tokenizer.json", "{}");
+  std::filesystem::resize_file(adapter / "tokenizer.json", (uint64_t{256} << 20) + 1);
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "LoRA tokenizer sidecar exceeds",
+          "oversized tokenizer sidecar accepted");
+  test::writeFile(adapter / "tokenizer.json", R"({ "a": 1 })");
+  model::checkRequestAdapter(target, adapter);
+  test::writeFile(adapter / "tokenizer.json", R"({"a":2})");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "tokenizer sidecar differs",
+          "a different tokenizer was accepted");
+  std::filesystem::remove(adapter / "tokenizer.json");
+  test::writeFile(tokenizer / "tokenizer.json",
+                  R"({"model":{"vocab":{"a":0,"b":1}},"added_tokens":[]})");
+  test::writeFile(adapter / "added_tokens.json", "{}");
+  std::filesystem::resize_file(adapter / "added_tokens.json", (uint64_t{256} << 20) + 1);
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "tokenizer exceeds",
+          "oversized uninstalled added-token sidecar accepted");
+  test::writeFile(adapter / "added_tokens.json", "{}");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "unsupported LoRA tokenizer sidecar",
+          "an uninstalled tokenizer sidecar was accepted");
+  std::filesystem::remove(adapter / "added_tokens.json");
+  test::writeFile(adapter / "tokenizer.json",
+                  R"({"model":{"vocab":{"a":0,"b":1}},"added_tokens":[)"
+                  R"({"id":2,"content":"new","single_word":false,"lstrip":false,"rstrip":false,)"
+                  R"("normalized":true,"special":false}]})");
+  auto extension = model::checkRequestAdapter(target, adapter);
+  require(extension.firstAddedToken == 2 && extension.addedTokens == std::vector<std::string>{"new"},
+          "ordinary tokenizer extension was not retained");
+  test::writeFile(adapter / "added_tokens.json", R"({"new":2})");
+  extension = model::checkRequestAdapter(target, adapter);
+  require(extension.firstAddedToken == 2 && extension.addedTokens == std::vector<std::string>{"new"},
+          "equivalent added_tokens mapping was rejected");
+  test::writeFile(tokenizer / "tokenizer_config.json", R"({"added_tokens_decoder":{},"chat_template":"base"})");
+  test::writeFile(adapter / "tokenizer_config.json",
+                  R"({"added_tokens_decoder":{"2":{"content":"new","__type":"AddedToken",)"
+                  R"("single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}},)"
+                  R"("chat_template":"base"})");
+  model::checkRequestAdapter(target, adapter);
+  test::writeFile(adapter / "tokenizer_config.json",
+                  R"({"added_tokens_decoder":{"2":{"content":"different","normalized":true}},)"
+                  R"("chat_template":"base"})");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "inconsistent",
+          "inconsistent tokenizer sidecars were accepted");
+  test::writeFile(adapter / "tokenizer_config.json",
+                  R"({"added_tokens_decoder":{"2":{"content":"new","normalized":true}},)"
+                  R"("chat_template":"changed"})");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "tokenizer sidecar differs",
+          "changed chat template was accepted");
+  std::filesystem::remove(adapter / "tokenizer_config.json");
+  std::filesystem::remove(adapter / "tokenizer.json");
+  for (const std::string mapping : {R"({"new":3})", R"({"new":248320})", R"({"a":2})",
+                                    R"({"new":2,"other":2})", R"({"":2})"}) {
+    test::writeFile(adapter / "added_tokens.json", mapping);
+    rejects([&] { model::checkRequestAdapter(target, adapter); }, "LoRA",
+            "invalid added token mapping was accepted: " + mapping);
+  }
+  test::writeFile(adapter / "added_tokens.json", R"({"new":2})");
+  extension = model::checkRequestAdapter(target, adapter);
+  require(extension.firstAddedToken == 2 && extension.addedTokens == std::vector<std::string>{"new"},
+          "mapping-only extension was not retained");
+  std::filesystem::remove(adapter / "added_tokens.json");
+  for (const std::string flags : {R"("special":true)", R"("normalized":false)", R"("lstrip":true)",
+                                  R"("single_word":true)", R"("rstrip":true)", R"("unknown":false)"}) {
+    test::writeFile(adapter / "tokenizer.json",
+                    R"({"model":{"vocab":{"a":0,"b":1}},"added_tokens":[{"id":2,"content":"new",)" +
+                        flags + "}]}");
+    rejects([&] { model::checkRequestAdapter(target, adapter); }, "LoRA",
+            "unsupported added token flags were accepted: " + flags);
+  }
+  test::writeFile(tokenizer / "tokenizer.json",
+                  R"({"model":{"vocab":{"a":0}},"added_tokens":[{"id":1,"content":"b","special":true}]})");
+  test::writeFile(adapter / "tokenizer.json",
+                  R"({"model":{"vocab":{"a":0}},"added_tokens":[{"id":1,"content":"b","special":false},)"
+                  R"({"id":2,"content":"new"}]})");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "changes existing tokens",
+          "a change to an existing token was accepted");
+  std::filesystem::remove(adapter / "tokenizer.json");
+  std::filesystem::create_directory(tokenizer / "chat_templates");
+  std::filesystem::create_directory(adapter / "chat_templates");
+  test::writeFile(tokenizer / "chat_templates" / "default.jinja", "base");
+  test::writeFile(adapter / "chat_templates" / "default.jinja", "changed");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "tokenizer sidecar differs",
+          "changed directory chat template was accepted");
+  std::filesystem::remove_all(adapter / "chat_templates");
+  test::writeFile(adapter / "config.json", "{}");
+  rejects([&] { model::checkRequestAdapter(target, adapter); }, "unsupported LoRA sidecar",
+          "a graph sidecar was accepted");
 }
 
 int main(int argc, char **argv) {
@@ -2455,6 +2780,7 @@ int main(int argc, char **argv) {
     testFamilies(argv[1]);
     testOqhConfig(argv[1]);
     testLoraAdapter(argv[1]);
+    testRequestAdapterCompatibility(argv[1]);
     testSources();
     testOneRulePerValue(argv[1]);
     testQuantization(argv[1]);

@@ -21,9 +21,25 @@ inline auto moe_tile_input_rows(uint live) {
   else return extents<int, Rows>{};
 }
 
-// Projection: 0 gate, 1 up, 2 down (metal/abi/MoE.h). Threadgroup (x, y) computes 64 columns of tile y, 32 a simdgroup;
-// store(o, v) must round the fp32 sum v to bf16.
-template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Store,
+// A GGUF expert pass of projection Projection (metal/abi/MoE.h: 0 gate, 1 up, 2 down) over the grouped tiles: the
+// down pass (kernels/shared/moe_gguf.metal), and the gate and up passes apart of gguf-moe's reference. Threadgroup
+// (x, y) computes 64 columns of tile y with the weights of the tile's expert (moe_gguf_segment), the routed ones in the
+// chunks of the table `chunks`, of a block whose shared expert is Shared slices (each instance's slices suffix,
+// ops::kCompiledMoeRoutings), in the format the tile picks at run time (within -11..+8% of a dispatch per format). Two
+// simdgroups each stream their own 32 columns through the decode tile, grid (N / 64, tiles), on 8-row tiles (decode
+// steps, short prefill chunks), 16-row tiles (those steps of a target with oQh experts, for its layers of other
+// formats) or 32-row tiles (longer chunks, ops::selectMoe), where a tile runs the 8-, 16- or 32-row matmul that holds
+// its live rows (moe_live_rows): an expert's last tile is mostly partial. Each matmul sums a row's products over each
+// 32-input step as the others do and the steps in one order, so a row's output is the same bits on every tile. An
+// expert's only tile of at most GGUF_COLUMN_ROWS live rows runs the column tile instead
+// (kernels/common/gguf_column_tile.h, moe_column_tile), each lane one of the simdgroup's columns over the live rows:
+// routes spread over many experts leave most decode tiles at one or two rows, where the staged tile's padded matmul
+// steps bound it. store(o, v) writes the output element o of the fp32 sum v, which it rounds to bf16 first: a partial
+// staged tile hands it the sum it parked as bf16. `formats` switches to the formats the pass decodes (moe_gguf.metal's
+// moe_formats, every format for gguf-moe's reference). Without `column_tiles` every tile runs the staged tile
+// (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection (moe_expert_scale) times the
+// products'.
+template <ushort Rows, uint Shared, uint Projection, bool Chained = false, bool FullPrecisionTail = false, class Store,
           class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -63,7 +79,17 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         0, steps, 0, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
-    // A partial tile parks its sums in the stage, which the products no longer read.
+    if constexpr (FullPrecisionTail) {
+      gguf_elements(acc, [&](uint row, uint column, float v) {
+        if (row < tile.rows) store(out + ulong(row) * p.output_size + origin + column, v * scale);
+      });
+      return;
+    }
+    // A tile of R live rows stores its sums as they are. A partial tile parks
+    // them as bf16 in the simdgroup's stage, which its walk no longer reads,
+    // and each lane stores its column of the live rows. On the down pass of a
+    // 35B 2048-row chunk (16-core M5 Pro), a guard on each element's row took
+    // 17% more time, and parking every tile 2%.
     if (tile.rows == R) {
       gguf_elements(acc, [&](uint row, uint column, float v) {
         store(out + ulong(row) * p.output_size + origin + column, v * scale);

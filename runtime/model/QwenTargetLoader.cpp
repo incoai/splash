@@ -90,6 +90,7 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
                                   uint32_t block) {
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
+  ffn.routerProjection = ops::Projection(ffn.router.outputSize, ffn.router.inputSize, ops::BlockWeights{{ffn.router}});
   if (!experts.store) {
     ffn.gate.routed = readQuantizedSegment(file, "experts-gate", target.experts);
     ffn.up.routed = readQuantizedSegment(file, "experts-up", target.experts);
@@ -108,7 +109,11 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     ffn.up.shared = readQuantizedSegment(file, "shared-expert-up");
     ffn.down.shared = readQuantizedSegment(file, "shared-expert-down");
   }
-  if (target.sharedExpertGate) ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
+  if (target.sharedExpertGate) {
+    ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
+    ffn.sharedScalarGateProjection = ops::Projection(ffn.sharedScalarGate.outputSize, ffn.sharedScalarGate.inputSize,
+                                                     ops::BlockWeights{{ffn.sharedScalarGate}});
+  }
   if (target.expertSelectionBias)
     ffn.selectionBias = file.section(
         checkedMultiply<WeightStoreError>(target.experts, kFloat32Bytes, "selection bias bytes"), "selection-bias");
@@ -121,6 +126,7 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
       throw WeightStoreError("mixed trellis and GGUF shared experts");
     // The two halves of each oQh gate_up_proj share the same input signs.
     ffn.fusedTrellisGateUp = trellis;
+    if (!trellis && target.sharedExpertSlices == 1) ffn.prepareSharedViews();
   }
   return ffn;
 }

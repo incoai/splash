@@ -25,7 +25,13 @@ struct MoeRouteParams {
 static_assert(sizeof(MoeRouteParams) == 16,
               "MoE routing parameters are 16 bytes on both sides");
 
-// scale multiplies the routing weights of a biased selection (ops::MoeShape::selectionBias).
+// A biased selection's routing (ops::MoeShape::selectionBias): the scale of
+// its routing weights beside the routing's parameters.
+struct MoeRouteLoraParams {
+  MoeRouteParams route;
+  uint32_t first, width, rank, indexed, scalar, bias, ratio, replacement_f32;
+};
+
 struct MoeBiasedRouteParams {
   MoeRouteParams route;
   float scale;
@@ -69,11 +75,12 @@ struct MoeGroupParams {
   uint32_t streamed;
   uint32_t lanes;
   uint32_t chained;
+  uint32_t skip_shared;
   uint32_t shared_apart;
 };
 
-static_assert(sizeof(MoeGroupParams) == 40,
-              "MoE grouping parameters are 40 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 44,
+              "MoE grouping parameters are 44 bytes on both sides");
 
 // The threads of a prompt's grouping, at least an expert slot each.
 #define MOE_GROUP_THREADS 1024u

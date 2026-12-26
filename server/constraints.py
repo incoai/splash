@@ -131,11 +131,22 @@ def _require_single_tokens(tokenizer, kind, texts):
             )
 
 
-def validate_tokenizer(tokenizer, chat_format):
-    """Refuse, before the engine starts, a tokenizer that does not encode chat_format's
-    tags and stop texts as that format has them."""
+def validate_tokenizer(tokenizer, chat_format, ordinary_tokens=()):
+    """Before the engine starts, refuse a tokenizer that does not encode the
+    tags chat_format reads the model's output by as that format has them:
+    the close of thinking, the model's own opening of it where the model
+    opens it, and a call's opening must each be the format's tokens, and
+    each stop text and each visible tag one token (check_capabilities checks
+    which stop tokens, once the engine names them). Where that opening is a
+    header (think_header_ids), each text frame must be its tokens up to its
+    recipient and then another token, so that the recipient a spent
+    thinking budget forbids is the one token at which the model chooses
+    whom it writes to. Refuse too one whose
+    added tokens the server could not keep out of the text a client sent
+    (tokenization.added_tokens), which would serve a prompt that quotes a tag
+    with the tag as its control token."""
     try:
-        added_tokens(tokenizer)
+        added_tokens(tokenizer, ordinary_tokens)
     except ValueError as error:
         raise TokenizerContractError(str(error)) from None
     vocabulary = tokenizer.get_vocab()

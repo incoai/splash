@@ -1,4 +1,5 @@
 #include "model/Qwen4ExpTarget.hpp"
+#include "model/LoraAdapter.hpp"
 
 #include "metal/abi/BlockIndexer.h"
 #include "model/Qwen4Exp.hpp"
@@ -133,6 +134,7 @@ std::unique_ptr<Qwen4ExpTarget::LeadParts> Qwen4ExpTarget::leadParts(const Prefi
   const QwenTargetPrefillSequence &whole = step.sequences.front();
   // A state captured where the lead ends would need a run of its own.
   if (!layers.lead || !weights_.streamedTable || !step.ownScratch || step.sequences.size() != 1 ||
+      step.selectsAdapter || step.lora.input || step.lora.routedScratch ||
       std::ranges::any_of(whole.stateCaptures, [&](const auto &capture) { return capture.row == layers.lead.rows; }))
     return nullptr;
   auto parts = std::make_unique<LeadParts>();
@@ -293,19 +295,40 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
   const uint32_t rows = step.outputRows();
-  if (!step.decode && next == ops::LinearInput::Plain &&
+  const bool final = &hyper == &weights_.finalHyper;
+  const bool mixer = !final && &hyper == &weights_.layers[step.weightLayer].mixerHyper;
+  const auto downTarget = final ? LoraProjection::FinalHyperDown : mixer ? LoraProjection::MixerHyperDown : LoraProjection::FfnHyperDown;
+  const auto upTarget = final ? LoraProjection::FinalHyperUp : mixer ? LoraProjection::MixerHyperUp : LoraProjection::FfnHyperUp;
+  const auto downOwners = loraOwners(step, downTarget, hyper.down, true);
+  const auto upOwners = loraOwners(step, upTarget, hyper.up, true);
+  const auto active = [](const auto &owners) {
+    return std::ranges::any_of(owners, [](const auto &owner) {
+      return (owner.update && bool(*owner.update)) || owner.replacement;
+    });
+  };
+  const bool adapted = hyper.down.lora || hyper.up.lora || hyper.down.replacement || hyper.up.replacement ||
+                       active(downOwners) || active(upOwners);
+  if (!adapted && !step.decode && next == ops::LinearInput::Plain &&
       ops::HyperConnection::takesCodes(linear, hyper.down, hyper.up, rows)) {
     ops::HyperConnection::addCodedMix(step.graph, linear,
                                       {h.streams, hyper.norm, hyper.inject, hyper.down, hyper.up, h.normalized, h.low,
-                                       std::move(output), std::move(weights)},
-                                      hs, rows, branches);
+                                       std::move(output), std::move(weights)}, hs, rows, branches);
     return {};
   }
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, std::move(weights),
                                 hs, rows, branches,
                                 {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(rows));
-  // The down projection runs the low step as its epilogue where it can, which saves a dispatch.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, rows), upPlan = linear.plan(hyper.up, rows);
+  if (adapted) {
+    addOwnedProjection(step, downTarget, {.input = h.normalized, .output = h.low, .scratch = scratch},
+                       hyper.down, downPlan, true);
+    ops::PreparedInput prepared = ops::HyperConnection::addLow(step.graph, h.low, hs, rows, scratch,
+                                                                 ops::LinearInput::Plain);
+    addOwnedProjection(step, upTarget,
+                       {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+                       hyper.up, upPlan, true);
+    return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, rows, scratch, next);
+  }
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
@@ -351,7 +374,13 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
   const uint32_t rows = step.rows;
   const Qwen4ExpLayerWeights &layer = *applications_[index];
-  // The order below must stay: the normalized, gate and PLE rows and the QSA scores write over each other's memory.
+  // A prompt chunk's normalized, gate, PLE convolution and gated rows lie
+  // over its QSA scores (Qwen4Steps::prefillScratch). That holds for the
+  // order here: the loop's steps, the PLE through its captures' histories,
+  // the mixer's mix, the QSA's scores and the FFN's mix, each done with its
+  // rows before the next writes them.
+  step.weightLayer = static_cast<uint32_t>(&layer - weights_.layers.data());
+
   addLoop(step, index);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
@@ -364,8 +393,12 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     if (step.stage.own) stage();
     addPleGather(step.graph, h, rows * geometry_.pleHeads());
     if (!step.stage.own) stage();
-    linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
-    linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
+    addOwnedProjection(step, LoraProjection::PleKey,
+                       {.input = h.pleRows, .output = h.gate, .scratch = b.linearScratch},
+                       ple.key, linear.plan(ple.key, rows));
+    addOwnedProjection(step, LoraProjection::PleValue,
+                       {.input = h.pleRows, .output = h.pleValue, .scratch = b.linearScratch},
+                       ple.value, linear.plan(ple.value, rows));
     ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
                                  ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
     // One dispatch: a prompt sequence's rows in order, a lane's along its paths, whose commit writes the history.
@@ -381,7 +414,10 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       [&](const auto &mixer) {
         const ops::PreparedInput input =
             addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
-                   linear(step).plan(mixer.inputProjection, step.rows).input());
+                   projectionInput(step,
+                       std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>
+                           ? LoraProjection::GdnInput : LoraProjection::AttentionInput,
+                       mixer.inputProjection, linear(step).plan(mixer.inputProjection, step.rows)));
         // The mix just written is what the draft reads as the previous layer's output.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
         planOutputRows(step, index);
@@ -392,7 +428,6 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
-  // The mixer wrote its read rows alone, from row 0 on.
   addReadGather(step, h.streams, h.streams, geometry_.streamWidth(), geometry_.hyperStreamElement);
   addReadGather(step, h.weights, h.weights, geometry_.hyperConnections, ops::FloatOutput::Float32);
   addMix(step, layer.ffnHyper, b.normalized, {{{h.branch, h.weights}}, !defersMixer(step, index)}, h.ffnWeights);
@@ -462,13 +497,8 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   const Qwen4Scratch &h = step.scratch;
   const auto &ffn = applications_[index]->ffn;
   ops::MoE::addExpertOutputs(step.graph, step.ffn, ffn, *step.moe);
-  if (ffn.sharedLora) {
-    // The adapted expert's rows, of ordinary dense projections, must be replaced before the router's gate is applied.
-    linear(step).addSwiGlu(step.graph, {&ffn.sharedGateProjection, &ffn.sharedUpProjection, &ffn.sharedDownProjection},
-                           {step.ffn.input, h.sharedGate, h.sharedInter, step.buffers.linearScratch},
-                           h.zeros, h.ffnBranch, step.outputRows());
-    ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
-  }
+  addSharedExpert(step, ffn, h.sharedGate ? h.sharedGate : step.lora.sharedGate,
+                  h.sharedInter ? h.sharedInter : step.lora.sharedIntermediate, h.zeros, h.ffnBranch);
   ops::MoE::addCombine(step.graph, step.ffn, ffn, *step.moe);
 }
 
@@ -495,9 +525,13 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
   const ops::HyperBranches branches = pendingBranches(step, geometry_.layers);
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const ops::Linear &linear = this->linear(step);
+    const auto owners = loraOwners(step, LoraProjection::Head, vocabularyProjection(), false);
     addHead(step.graph, linear, d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
             addMix(step, weights_.finalHyper, d->finalHidden, branches, {},
-                   linear.plan(vocabularyProjection(), step.rows).input()), d->ranks);
+                   d->ranks.most ? ops::LinearInput::Plain :
+                       projectionInput(step, LoraProjection::Head, vocabularyProjection(),
+                                       linear.plan(vocabularyProjection(), step.rows))), d->ranks,
+            {owners.data(), owners.size()}, step.lora.input);
     return d->finalHidden;
   }
   // The arena puts Hidden1 over Normalized, which the last layer's experts have read before this mix writes there.
@@ -514,7 +548,18 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer, topBlocks = weights_.layout.indexerTopBlocks;
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
-  // Each dispatch gets views of one sequence's rows only.
+  const auto adapted = [&](LoraProjection target, const ops::Projection &projection) {
+    const auto owners = loraOwners(step, target, projection, false);
+    return bool(projection.lora) || bool(projection.replacement) || std::ranges::any_of(owners, [](const auto &owner) {
+      return owner.update || owner.replacement;
+    });
+  };
+  const bool adaptedKey = adapted(LoraProjection::IndexerKey, indexer.key);
+  const auto owned = [&](LoraProjection target, const ops::Projection &projection, metal::MetalBuffer output) {
+    addOwnedProjection(step, target, {.input = b.normalized, .output = std::move(output), .scratch = b.linearScratch},
+                       projection, linear.plan(projection, step.rows));
+  };
+  // A sequence's rows are the whole of the views of them each dispatch takes.
   const auto qsaRows = [&](const QwenTargetPrefillSequence &sequence) {
     return ops::IndexerSequence{sequence.rows,
                                 static_cast<uint32_t>(sequence.chunk.committed_tokens),
@@ -529,14 +574,24 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
         sparse || ops::BlockIndexer::sparse(static_cast<uint32_t>(sequence.chunk.committed_tokens), sequence.rows, topBlocks);
   const metal::MetalBuffer allKeys = rowsOf<uint16_t>(h.qsaKeys, 0, step.rows, keyWidth);
   if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
-                          b.linearScratch);
+    if (adaptedKey || adapted(LoraProjection::IndexerQuery, indexer.query)) {
+      owned(LoraProjection::IndexerQuery, indexer.query, h.indexerQuery);
+      owned(LoraProjection::IndexerKey, indexer.key, h.indexerKey);
+    } else {
+      addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
+                            b.linearScratch);
+    }
     ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
                                   rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
                                   rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, b.laneRows,
                                   step.layoutRows());
+  } else if (adaptedKey) {
+    owned(LoraProjection::IndexerKey, indexer.key, h.indexerKey);
+    ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
+                                      b.laneRows, step.layoutRows());
+
   } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, allKeys, step.rows,
                                       b.linearScratch)) {
     ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
@@ -614,6 +669,17 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer, topBlocks = weights_.layout.indexerTopBlocks;
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
+  const auto adapted = [&](LoraProjection target, const ops::Projection &projection) {
+    const auto owners = loraOwners(step, target, projection, false);
+    return bool(projection.lora) || bool(projection.replacement) || std::ranges::any_of(owners, [](const auto &owner) {
+      return owner.update || owner.replacement;
+    });
+  };
+  const bool adaptedKey = adapted(LoraProjection::IndexerKey, indexer.key);
+  const auto owned = [&](LoraProjection target, const ops::Projection &projection, metal::MetalBuffer output) {
+    addOwnedProjection(step, target, {.input = b.normalized, .output = std::move(output), .scratch = b.linearScratch},
+                       projection, linear.plan(projection, step.rows));
+  };
   const uint32_t lanes = d.step.lanes, laneCap = d.step.laneCap;
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> firstPositions{};
   bool sparse = false;
@@ -636,7 +702,11 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const ops::IndexerBlocks pooled{step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
                                    step.laneBlocks.laneRecords, keys, step.auxiliary, steps_.qsaPendingOffset(layer)};
   if (!sparse) {
-    if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows,
+    if (adaptedKey) {
+      owned(LoraProjection::IndexerKey, indexer.key, h.indexerKey);
+      ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
+                                        b.laneRows, {lanes, step.rows, laneCap});
+    } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows,
                                  b.linearScratch))
       ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
                                         b.laneRows, {lanes, step.rows, laneCap});
@@ -644,8 +714,13 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                    geometry_.ropeScaling.attentionFactor(), tree);
     return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   }
-  addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
-                        b.linearScratch);
+  if (adaptedKey || adapted(LoraProjection::IndexerQuery, indexer.query)) {
+    owned(LoraProjection::IndexerQuery, indexer.query, h.indexerQuery);
+    owned(LoraProjection::IndexerKey, indexer.key, h.indexerKey);
+  } else {
+    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
+                          b.linearScratch);
+  }
   ops::BlockIndexer::addTreeProjectPool(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
                                         rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
                                         rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
@@ -671,8 +746,10 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
 }
 
 void Qwen4ExpTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                  const ops::HeadRanks &ranks, std::span<const ops::LinearLoraRows> owners, metal::MetalBuffer loraInput) const {
+  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {}, ranks, owners,
+          std::move(loraInput));
 }
 
 void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,

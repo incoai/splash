@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Wire.hpp"
 #include "engine/Types.hpp"
 #include "model/Model.hpp"
 
@@ -16,92 +17,14 @@
 // server/protocol.py does the reverse; both must agree on every byte.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 21;
-// A frame is its header, the magic "SPLH", the u16 protocol version, the
-// u16 FrameType and the u64 payload length, then the payload.
-inline constexpr size_t kFrameHeaderBytes = 16;
 inline constexpr uint32_t kStatusSchemaVersion = 9;
-// The largest payload is one image's pixels, which stay far below this.
+// A frame carries at most one image's pixels (ImagePixelsFrame), which the
+// protocol's patch limit bounds far below this.
 inline constexpr uint64_t kAbsoluteMaxFramePayloadBytes =
     256ULL * 1024 * 1024;
 
-// Every integer is little-endian on the wire, prompt and token words included.
-enum class FrameType : uint16_t {
-  Request = 0x0001,
-  Cancel = 0x0002,
-  MaskResponse = 0x0003,
-  StatusRequest = 0x0004,
-  ReleaseRequest = 0x0005,
-  Stop = 0x0006,
-  GpuShare = 0x0007,
-  ImagePixels = 0x0008,
-
-  Ready = 0x0100,
-  Start = 0x0101,
-  Tokens = 0x0102,
-  MaskRequest = 0x0103,
-  Done = 0x0104,
-  Error = 0x0105,
-  StatusJson = 0x0107,
-  PromptProgress = 0x0108,
-  StartFailed = 0x0109,
-  Warming = 0x010A,
-  PixelsRequest = 0x010B,
-};
-
-enum class FailureClass : uint8_t {
-  // Rejects one request; the stream goes on.
-  RequestError = 1,
-  // The supervisor must replace the engine.
-  EngineUnhealthy = 2,
-  // Framing is no longer trusted, or a client frame failed without naming its request: the stream must close.
-  ProtocolFatal = 3,
-};
-
-[[nodiscard]] bool connectionMustClose(FailureClass failureClass);
-
-enum class IssueCode : uint16_t {
-  None = 0,
-  BadMagic,
-  UnsupportedVersion,
-  UnknownFrameType,
-  FrameTooLarge,
-  InvalidPayloadLength,
-  TruncatedFrame,
-  InvalidRequestId,
-  InvalidEnumValue,
-  InvalidDeadline,
-  InvalidSampling,
-  InvalidCount,
-  InvalidConstraint,
-  InvalidErrorClassification,
-  LimitExceeded,
-  IntegerOverflow,
-  AllocationFailure,
-};
-
-[[nodiscard]] std::string_view issueCodeName(IssueCode code);
-
-struct ProtocolIssue {
-  FailureClass failureClass = FailureClass::ProtocolFatal;
-  IssueCode code = IssueCode::None;
-  uint64_t requestId = 0;
-  std::string message;
-
-  [[nodiscard]] std::string describe() const;
-  bool operator==(const ProtocolIssue &) const = default;
-};
-
-template <typename T> struct ProtocolResult {
-  std::optional<T> value;
-  std::optional<ProtocolIssue> issue;
-
-  [[nodiscard]] explicit operator bool() const noexcept {
-    return value.has_value() && !issue.has_value();
-  }
-};
-
-// Must pass validateLimits before use: the codec and the frame parser do not check them again.
+// Valid as validateLimits checks them: NativeRuntime checks its limits once,
+// and the codec and the frame parser rely on that.
 struct ProtocolLimits {
   uint64_t maxFramePayloadBytes = kAbsoluteMaxFramePayloadBytes;
   uint64_t maxStatusJsonBytes = 32ULL * 1024 * 1024;
@@ -141,12 +64,14 @@ validateLimits(const ProtocolLimits &limits);
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
 //  122 callOpening: u32 tag, 4 u32 mark
+//  142 u32 adapter byte count
+//  146 u64 adapter lease (zero unless an internal pinned selection)
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
-// low and high halves), the score tokens, the thinking end tokens, the
-// thinking start tokens and, with kSpanFramesFlag, a u32 frame count for each
-// image span, which holds one frame without it.
-inline constexpr uint64_t kRequestFixedBytes = 142;
+// low and high halves), the score tokens, thinking end and start tokens,
+// optional span frame counts, then the UTF-8 adapter name. A request carries
+// no pixels: the engine asks for each image or video group's pixels.
+inline constexpr uint64_t kRequestFixedBytes = 154;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // An end holds at least one token. Only a model that opens its thinking itself has a start.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
@@ -189,6 +114,9 @@ struct RequestFrame {
   engine::CacheSalt cacheSalt;
   // Only where a budget caps the thinking; never on a score request.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Empty selects the startup adapter; "base" selects unadapted weights.
+  std::string adapter;
+  uint64_t adapterLease = 0;
 
   bool operator==(const RequestFrame &) const = default;
 };
@@ -447,20 +375,14 @@ struct StartFailedEvent {
 
 using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
                                    StatusRequestFrame, ReleaseRequestFrame,
-                                   StopFrame, GpuShareFrame, ImagePixelsFrame>;
+                                   StopFrame, GpuShareFrame, ImagePixelsFrame,
+                                   AdapterCommandFrame>;
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
                  StartFailedEvent, WarmingEvent, PixelsRequestEvent>;
 
-struct Frame {
-  FrameType type = FrameType::Request;
-  std::vector<uint8_t> payload;
-
-  bool operator==(const Frame &) const = default;
-};
-
-// Takes the frame, because an image's pixels stay in its payload's buffer.
+// Takes the frame: an image's pixels stay in its payload's buffer.
 [[nodiscard]] ProtocolResult<ClientMessage>
 decodeFrame(Frame &&frame, const ProtocolLimits &limits);
 // The whole frame, header included. An invalid event is the engine's own defect, so its issue is EngineUnhealthy.

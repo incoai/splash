@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -35,6 +36,254 @@ GENERATION_APIS = {
 
 
 class SamplingTests(HarnessTestCase):
+    def test_adapter_snapshot_is_pinned_before_preparation_and_released(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        app = harness.server.app
+        for api, (path, body) in GENERATION_APIS.items():
+            with self.subTest(api=api):
+                commands = []
+
+                def command(operation, name="", **kwargs):
+                    commands.append((operation, name, kwargs["lease"]))
+                    return {"version": "v1"}
+
+                with (
+                    mock.patch.object(
+                        harness.backend, "adapter_command", side_effect=command
+                    ),
+                    mock.patch.object(
+                        app, "for_adapter_tokens", wraps=app.for_adapter_tokens
+                    ) as view,
+                ):
+                    status, _, payload = harness.request_and_wait(
+                        "POST", path, body(lora_adapter="example")
+                    )
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(
+                    [item[0] for item in commands],
+                    [
+                        native_wire.AdapterCommandKind.PIN,
+                        native_wire.AdapterCommandKind.RELEASE,
+                    ],
+                )
+                self.assertEqual(commands[0][1], "example")
+                self.assertEqual(commands[0][2], commands[1][2])
+                self.assertEqual(
+                    runtime.requests[-1].frame.adapter_lease, commands[0][2]
+                )
+                self.assertEqual(runtime.requests[-1].frame.adapter, "")
+                view.assert_called_once_with({"version": "v1"})
+
+    def test_adapter_release_bypasses_draining(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        runtime.adapter_replies = [{}]
+        harness.backend.draining = True
+        try:
+            result = harness.backend.adapter_command(
+                native_wire.AdapterCommandKind.RELEASE,
+                lease=42,
+                generation=runtime.restart_count + 1,
+            )
+        finally:
+            harness.backend.draining = False
+        self.assertEqual(result, {})
+        self.assertEqual(
+            runtime.adapter_commands[0][0], native_wire.AdapterCommandKind.RELEASE
+        )
+        self.assertEqual(runtime.adapter_commands[0][2], 42)
+
+    def test_startup_adapter_and_base_are_distinct(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        harness.server.startup_adapter = True
+        runtime.adapter_replies = [{"version": "v1"}, {}]
+        for selector in ({}, {"lora_adapter": "base"}):
+            status, _, payload = harness.request_and_wait(
+                "POST", "/v1/chat/completions", chat_body(**selector)
+            )
+            self.assertEqual(status, 200, payload)
+        commands = runtime.adapter_commands
+        self.assertEqual(
+            [item[0] for item in commands],
+            [
+                native_wire.AdapterCommandKind.PIN,
+                native_wire.AdapterCommandKind.RELEASE,
+            ],
+        )
+        self.assertEqual(commands[0][1], "")
+        self.assertEqual(runtime.requests[0].frame.adapter_lease, commands[0][2])
+        self.assertEqual(runtime.requests[1].frame.adapter_lease, 0)
+        self.assertEqual(runtime.requests[1].frame.adapter, "base")
+
+    def test_response_followup_uses_its_own_pinned_adapter(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        commands = []
+
+        def command(operation, name="", **kwargs):
+            commands.append((operation, name, kwargs["lease"]))
+            return {"version": name or "v1"}
+
+        with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST", "/v1/responses", responses_body(lora_adapter="first")
+            )
+            self.assertEqual(status, 200, payload)
+            response_id = json.loads(payload)["id"]
+            status, _, payload = harness.request_and_wait(
+                "POST",
+                "/v1/responses",
+                responses_body(previous_response_id=response_id, lora_adapter="second"),
+            )
+            self.assertEqual(status, 200, payload)
+
+        self.assertEqual(
+            [
+                name
+                for op, name, _ in commands
+                if op == native_wire.AdapterCommandKind.PIN
+            ],
+            ["first", "second"],
+        )
+        self.assertEqual(
+            [request.frame.adapter_lease for request in runtime.requests],
+            [commands[0][2], commands[2][2]],
+        )
+        self.assertEqual(commands[0][2], commands[1][2])
+        self.assertEqual(commands[2][2], commands[3][2])
+
+    def test_retries_use_the_pinned_version_not_the_lease_for_quarantine(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        for version in ("old", "old", "new"):
+            runtime.adapter_replies.extend([{"version": version}, {}])
+            status, _, payload = harness.request_and_wait(
+                "POST", "/v1/chat/completions", chat_body(lora_adapter="example")
+            )
+            self.assertEqual(status, 200, payload)
+        first, retry, replaced = runtime.requests
+        self.assertNotEqual(first.frame.adapter_lease, retry.frame.adapter_lease)
+        self.assertEqual(first.fingerprint, retry.fingerprint)
+        self.assertNotEqual(first.fingerprint, replaced.fingerprint)
+
+    def test_pin_cleanup_distinguishes_refusal_from_timeout(self):
+        harness = self.harness()
+        for pin_result, expected in (
+            ({"error": "adapter lease already exists"}, 400),
+            ({"version": "v1"}, 400),
+            (TimeoutError("PIN timed out"), 408),
+        ):
+            commands = []
+
+            def command(operation, name="", **kwargs):
+                commands.append((operation, kwargs["lease"]))
+                if operation == native_wire.AdapterCommandKind.PIN:
+                    if isinstance(pin_result, Exception):
+                        raise pin_result
+                    return pin_result
+                return {}
+
+            with mock.patch.object(
+                harness.backend, "adapter_command", side_effect=command
+            ):
+                status, _, _ = harness.request_and_wait(
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(lora_adapter="example", temperature=3),
+                )
+            self.assertEqual(status, expected)
+            if isinstance(pin_result, dict) and "error" in pin_result:
+                self.assertEqual(
+                    [op for op, _ in commands], [native_wire.AdapterCommandKind.PIN]
+                )
+                continue
+            self.assertEqual(
+                [op for op, _ in commands],
+                [
+                    native_wire.AdapterCommandKind.PIN,
+                    native_wire.AdapterCommandKind.RELEASE,
+                ],
+            )
+            self.assertEqual(commands[0][1], commands[1][1])
+            self.assertNotEqual(commands[0][1], 0)
+
+    def test_pin_timeout_at_request_deadline_returns_504_and_releases(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        commands = []
+        original = runtime.adapter_command
+
+        def command(operation, *args, timeout, **kwargs):
+            commands.append((operation, kwargs["lease"]))
+            if operation == native_wire.AdapterCommandKind.PIN:
+                threading.Event().wait(timeout)
+                raise TimeoutError("PIN timed out")
+            return original(operation, *args, timeout=timeout, **kwargs)
+
+        runtime.adapter_replies = [{}]
+        with mock.patch.object(runtime, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST",
+                "/v1/chat/completions",
+                chat_body(lora_adapter="example", timeout=0.05),
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (504, "request_timeout"),
+        )
+        self.assertEqual(
+            [operation for operation, _ in commands],
+            [
+                native_wire.AdapterCommandKind.PIN,
+                native_wire.AdapterCommandKind.RELEASE,
+            ],
+        )
+        self.assertEqual(commands[0][1], commands[1][1])
+        self.assertFalse(runtime.requests)
+
+    def test_expired_pin_refusal_returns_request_timeout_without_release(self):
+        harness = self.harness()
+        commands = []
+
+        def command(operation, name="", *, timeout, **kwargs):
+            commands.append(operation)
+            threading.Event().wait(timeout)
+            return {"error": "adapter lease has expired"}
+
+        with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST",
+                "/v1/chat/completions",
+                chat_body(lora_adapter="example", timeout=0.05),
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (504, "request_timeout"),
+        )
+        self.assertEqual(commands, [native_wire.AdapterCommandKind.PIN])
+
+    def test_pin_early_timeout_remains_engine_busy(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        original = runtime.adapter_command
+
+        def command(operation, *args, **kwargs):
+            if operation == native_wire.AdapterCommandKind.PIN:
+                raise TimeoutError("PIN timed out")
+            return original(operation, *args, **kwargs)
+
+        runtime.adapter_replies = [{}]
+        with mock.patch.object(runtime, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST", "/v1/chat/completions", chat_body(lora_adapter="example")
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (503, "engine_busy"),
+        )
+
     def test_sampling_fields_reach_the_engine_and_are_validated_per_field(self):
         """Messages too, of which Anthropic defines three."""
         runtime = FakeRuntime()
@@ -193,6 +442,7 @@ class SamplingTests(HarnessTestCase):
         """None is dropped, those Anthropic does not define included."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
+        harness.backend.adapter_command = mock.Mock(return_value={"version": "v1"})
         # A value apart from its default for every field.
         sampling = {
             "temperature": 0.5,
@@ -210,6 +460,7 @@ class SamplingTests(HarnessTestCase):
             "seed": 7,
             "priority": "background",
             "cache_salt": "salt",
+            "lora_adapter": "example",
         }
         self.assertEqual(set(fields), set(request_fields.CHAT_GENERATION_FIELDS))
         # A value of each field that Chat refuses.
@@ -225,6 +476,7 @@ class SamplingTests(HarnessTestCase):
                 "priority must be foreground, normal, or background",
             ),
             "cache_salt": ("", "cache_salt must be a non-empty string"),
+            "lora_adapter": (42, "lora_adapter must be a string without NUL"),
             "presence_penalty": (3, "presence_penalty must be a number in [-2, 2]"),
             "frequency_penalty": (-3, "frequency_penalty must be a number in [-2, 2]"),
             "repetition_penalty": (0, "repetition_penalty must be a positive number"),
@@ -237,6 +489,8 @@ class SamplingTests(HarnessTestCase):
                 status, _, payload = harness.request("POST", path, body(**fields))
                 self.assertEqual(status, 200, payload)
                 frame = runtime.requests[0].frame
+                self.assertEqual(frame.adapter, "")
+                self.assertNotEqual(frame.adapter_lease, 0)
                 self.assertEqual(
                     frame.sampling, native_wire.SamplingParameters(**sampling)
                 )

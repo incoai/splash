@@ -906,7 +906,7 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
   const LinearTile tile = plan.configuration().tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
+  return !p.lora && !p.replacement && (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }
@@ -925,7 +925,8 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
+  return !p.lora && !p.replacement &&
+         (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
          config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;

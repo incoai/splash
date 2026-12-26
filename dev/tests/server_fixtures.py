@@ -497,6 +497,8 @@ class FakeRuntime:
         self.status_event = native_peer.status_event()
         self.release_event = native_peer.status_event(weights=RELEASED_WEIGHTS)
         self.release_calls = 0
+        self.adapter_commands = []
+        self.adapter_replies = []
         # The GPU shares set (set_gpu_share), in order, and the last.
         self.gpu_shares = []
         self.gpu_share = None
@@ -530,6 +532,33 @@ class FakeRuntime:
         if not self.ready:
             raise engine_runtime.EngineUnhealthy("native process is not ready")
         return self.status_event
+
+    def adapter_command(
+        self,
+        operation,
+        name="",
+        path="",
+        timeout=5.0,
+        *,
+        lease=0,
+        expiry_unix_micros=0,
+        generation=None,
+    ):
+        if not self.ready:
+            raise engine_runtime.EngineUnhealthy("native process is not ready")
+        if timeout <= 0:
+            raise TimeoutError("adapter command timed out")
+        self.adapter_commands.append((operation, name, lease, path, expiry_unix_micros))
+        reply = self.adapter_replies.pop(0)
+        return wire.StatusJsonEvent(
+            len(self.adapter_commands), json.dumps(reply).encode()
+        )
+
+    def release_adapter(self, lease, generation, timeout=5.0):
+        if generation == self.restart_count + 1 and self.ready:
+            self.adapter_command(
+                wire.AdapterCommandKind.RELEASE, timeout=timeout, lease=lease
+            )
 
     def release_weights(self, timeout=5.0):
         self.release_calls += 1
@@ -1061,6 +1090,7 @@ def main_args(**overrides):
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],
+            "lora_root": None,
             "api_key": None,
             "allow_idle_sleep": False,
             "no_webui": False,
@@ -1263,6 +1293,13 @@ class Harness:
         payload = response.read()
         connection.close()
         return response.status, response.getheader("Content-Type"), payload
+
+    def request_and_wait(self, method, path, body):
+        """For sequential tests that inspect cleanup after the HTTP response."""
+        response = self.request(method, path, body)
+        if not self.server.connections.idle.wait(2):
+            raise AssertionError(f"{method} {path} handler did not finish")
+        return response
 
     def raw_post(self, payload, length):
         connection = self.connection()

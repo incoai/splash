@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -37,6 +38,24 @@ struct PrefillFfnBuffers;
 
 namespace model {
 class KvPageSources;
+class PreparedLoraAdapter;
+using AdapterReuse = std::function<std::shared_ptr<const PreparedLoraAdapter>(std::string_view)>;
+// The registration worker may pack private buffers but not call the engine
+// or Metal backend. These callbacks run a step on the engine's owning thread.
+struct AdapterOwner final {
+  using Action = std::function<void()>;
+  struct Commit {
+    virtual ~Commit() = default;
+    virtual void apply() noexcept = 0;
+  };
+  std::function<void(const Action &, bool needsIdleBackend)> run;
+  // Called on the idle owner thread. Destruction without apply rolls back.
+  std::function<void(std::unique_ptr<Commit>)> stage;
+  std::function<void(const Action &start, const std::function<bool()> &ready, const Action &settle)> gpu;
+  Action notify;
+  // Called on the registration worker; throws when the job must stop.
+  Action checkCancelled;
+};
 } // namespace model
 
 enum class WorkKind : uint8_t { Prefill, Decode };
@@ -146,7 +165,73 @@ struct ThinkingBudget final {
   bool operator==(const ThinkingBudget &) const = default;
 };
 
-// A view of what a model needs to activate a sequence; priority and deadline stay with the engine.
+using RequestAdapter = std::optional<std::shared_ptr<const model::PreparedLoraAdapter>>;
+
+namespace model {
+// Invocation metadata belongs to the prepared version, not the alias that
+// selected it. The returned view lives as long as the request's handle.
+[[nodiscard]] std::span<const uint32_t> adapterInvocationTokens(
+    const RequestAdapter &adapter, std::span<const uint32_t> startup) noexcept;
+
+// One registry per loaded model. The owner thread publishes immutable versions,
+// manages leases, and services the preparation worker between model commands.
+class AdapterRegistry final {
+public:
+  using Prepare = std::function<std::shared_ptr<const PreparedLoraAdapter>(
+      const std::filesystem::path &, const AdapterReuse &, const AdapterOwner &)>;
+  struct Startup {
+    std::vector<std::string> addedTokens;
+    uint32_t firstAddedToken = 0;
+    std::string version;
+  };
+  struct Selection {
+    RequestAdapter adapter;
+    std::array<uint64_t, 2> key{};
+    uint32_t tokenizerSize = 0; // zero uses the model vocabulary
+  };
+  struct Metadata {
+    std::span<const std::string> tokens;
+    uint32_t firstToken;
+    std::optional<std::string_view> version;
+  };
+  // The caller must be able to accept the metadata before a lease or a new
+  // version can be published. Throwing leaves the previous binding untouched.
+  using Accept = std::function<void(const Metadata &)>;
+  struct Progress {
+    bool worked = false;
+    std::string name, version; // nonempty name only on publication
+    bool needsValidation = false;
+  };
+
+  AdapterRegistry(Prepare prepare, std::function<void()> releaseWorkspace,
+                  std::optional<Startup> startup, std::function<uint64_t()> unixMicros,
+                  uint64_t aliasLimit);
+  ~AdapterRegistry();
+  [[nodiscard]] Selection select(const std::string &name, uint64_t lease) const;
+  // Views into the registry, valid until the next mutation.
+  [[nodiscard]] std::vector<std::pair<std::string_view, std::string_view>> list() const;
+  void pin(const std::string &name, uint64_t lease, uint64_t expiry, uint64_t deadline, const Accept &accept);
+  void release(uint64_t lease, uint64_t deadline);
+  [[nodiscard]] std::string unload(const std::string &name, uint64_t deadline);
+  void start(const std::string &name, const std::filesystem::path &path, uint64_t deadline,
+             const std::function<void()> &notify, uint64_t validation = 0);
+  // A serving frontend confirms the exact prepared tokenizer before publication.
+  void resolveTokenizer(uint64_t validation, bool commit, uint64_t deadline);
+  [[nodiscard]] Progress poll(bool idle, const Accept &accept);
+  void expire(uint64_t now);
+  void releaseUnusedWorkspace();
+  [[nodiscard]] std::optional<uint64_t> nextDeadline() const;
+  [[nodiscard]] bool preparing() const noexcept;
+  [[nodiscard]] bool gpuBusy() const noexcept;
+
+private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+} // namespace model
+
+// Immutable view of the fields a model needs to activate a sequence.  Engine
+// priority and deadline policy deliberately do not cross this boundary.
 struct ModelRequest final {
   uint64_t id = 0;
   std::span<const uint32_t> prompt;
@@ -162,6 +247,9 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
   uint32_t restoredTokens = 0;
+  // Omitted selects the startup default. An explicit null pin selects base.
+  RequestAdapter adapter{};
+  std::optional<uint32_t> adapterActivation{};
 };
 
 // An image, or a video's group of two frames, as the run of placeholder tokens it fills, one per merged patch group.
@@ -830,6 +918,8 @@ public:
   [[nodiscard]] virtual CommandLimits commandLimits() const noexcept {
     return {.commandRows = ExecutionLimits::prefillTokenBudget};
   }
+  // Non-null identity for owners that change resident int8 MoE prefill.
+  [[nodiscard]] virtual const void *routedPrefillAdapter(const RequestAdapter &) const noexcept { return nullptr; }
   // By default dense attention in one layer, with nothing read.
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes) const override {
     CommandWork work;
@@ -865,7 +955,16 @@ class RuntimeModel : public Model {
 public:
   ~RuntimeModel() override = default;
 
-  // The fewest rows of each class of prefill chunk whose pipelines the start creates.
+  [[nodiscard]] virtual std::shared_ptr<const PreparedLoraAdapter>
+  prepareRequestAdapter(const std::filesystem::path &, const metal::AllocationAdmission &, const AdapterReuse &,
+                        bool /*baseResident*/, const AdapterOwner &) {
+    throw std::invalid_argument("the running model does not support native LoRA registration");
+  }
+  virtual void releaseAdapterWorkspace() noexcept {}
+
+  // The fewest rows of each class of prefill chunk whose kernels the start
+  // warms (ops::ExecutionPlans::prefillRowClasses, of the target's MoE
+  // blocks and hyper-connection norms).
   [[nodiscard]] virtual std::vector<uint32_t> prefillRowClasses() const = 0;
   [[nodiscard]] virtual std::string activationsDescription(uint32_t contextTokens) const = 0;
   // Actual rows, 1..prefillTokenBudget, not padded ones.

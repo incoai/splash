@@ -1,5 +1,6 @@
 #include "engine/Bootstrap.hpp"
 #include "StderrLine.hpp"
+#include "model/WeightStore.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -352,6 +353,12 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
 
   RuntimeBootstrapReport base = reportForPlan(resources->memoryPlan());
+  if (config.resources.model.lora) {
+    config.nativeLoop.engine.defaultAdapterInvocationTokens = config.resources.model.lora->invocationTokens;
+    config.nativeLoop.startupAdapter = NativeLoopConfig::StartupAdapter{
+        config.resources.model.lora->addedTokens, config.resources.model.lora->firstAddedToken,
+        model::weightDigest("startup:" + resources->cacheIdentity().targetModelSha256)};
+  }
   const uint32_t planContext =
       resources->memoryPlan().maximumContextTokens();
   if (!planContext) {
@@ -449,6 +456,26 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),
         .idleReleaseMilliseconds = 1000.0 * config.resources.idleReleaseSeconds};
+    config.nativeLoop.prepareAdapter = [model = modelRuntime.get(), owner = resources.get()](
+                                           const std::filesystem::path &path, const model::AdapterReuse &reuse,
+                                           const model::AdapterOwner &engineThread) {
+      bool resident = false;
+      engineThread.run([&] { resident = !owner->releasableMemory().released(); }, false);
+      const metal::AllocationAdmission admit = [owner](uint64_t bytes, const auto &allocation) {
+        MemoryGovernor &governor = owner->memoryGovernor();
+        MemoryLedger &ledger = governor.ledger();
+        const ClaimId claim = ledger.open({.cls = ClaimClass::Optional, .timing = NeedTiming::Immediate});
+        struct CloseClaim {
+          MemoryLedger &ledger;
+          ClaimId claim;
+          ~CloseClaim() { ledger.close(claim); }
+        } close{ledger, claim};
+        const MemoryGovernor::Scope scope(governor, claim);
+        return governor.allocationAdmission()(bytes, allocation);
+      };
+      return model->prepareRequestAdapter(path, admit, reuse, resident, engineThread);
+    };
+    config.nativeLoop.releaseAdapterWorkspace = [model = modelRuntime.get()] { model->releaseAdapterWorkspace(); };
     nativeLoop = std::make_unique<NativeRuntime>(
         config.nativeLoop, resources->cache(),
         *modelRuntime, std::move(output), limits);

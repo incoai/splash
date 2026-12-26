@@ -180,16 +180,17 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
 
 
 def _lora_files(lora):
-    """The assembly's files of the PEFT LoRA adapter in the directory lora
-    (assembly.LORA_FILES), which the engine checks as it loads them."""
-    files = {"lora/" + name: lora / name for name in assembly.LORA_FILES}
-    missing = [path.name for path in files.values() if not path.is_file()]
-    if missing:
+    """Preserve the adapter files the engine checks and loads."""
+    if not (lora / "adapter_config.json").is_file():
         raise ModelError(
-            f"lora {lora} is not a PEFT LoRA adapter's directory: it holds no "
-            + " and no ".join(missing)
+            f"lora {lora} is not a PEFT LoRA adapter's directory: "
+            "it holds no adapter_config.json"
         )
-    return files
+    if (lora / "chat_templates").exists():
+        raise ModelError("unsupported LoRA chat_templates directory")
+    names = {path.name for path in lora.iterdir() if path.is_file()}
+    selected = assembly.lora_names(names, lambda name: lora / name)
+    return {"lora/" + name: lora / name for name in selected}
 
 
 def _from_installation(args):

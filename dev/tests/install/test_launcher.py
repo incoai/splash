@@ -646,8 +646,9 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("SPLASH_PORT or 8123", " ".join(output.getvalue().split()))
 
     def test_the_apps_launch_options_are_the_serve_options(self):
-        # The app's table (LaunchOption.all), both ways, but for the options the app
-        # sets itself.
+        # The desktop app offers every option of splash serve but those of one
+        # model, those it sets itself and CLI-only adapter management and
+        # reasoning effort. Check the app's table both ways.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -663,6 +664,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--lora",
+            "--lora-root",
             "--chat-template-file",
             "--reasoning-effort",
         }

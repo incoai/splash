@@ -43,6 +43,8 @@ REQUEST_FIELDS = (
     "head_tokens",
     "thinking_start_count",
     *(f"call_opening_{at}" for at in range(5)),
+    "adapter_count",
+    "adapter_lease",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -159,6 +161,30 @@ def example_video_request():
 def client_messages():
     return {
         "request": example_request(),
+        "request_adapter": replace(example_request(), adapter="café"),
+        "request_lease": replace(example_request(), adapter_lease=42),
+        "adapter_list": p.AdapterCommandFrame(808, p.AdapterCommandKind.LIST),
+        "adapter_register": p.AdapterCommandFrame(
+            809,
+            p.AdapterCommandKind.REGISTER,
+            "café",
+            "/models/lora",
+            deadline_unix_micros=1000,
+        ),
+        "adapter_unload": p.AdapterCommandFrame(
+            810, p.AdapterCommandKind.UNLOAD, "café", deadline_unix_micros=1000
+        ),
+        "adapter_pin": p.AdapterCommandFrame(
+            811,
+            p.AdapterCommandKind.PIN,
+            "café",
+            lease=42,
+            expiry_unix_micros=123456,
+            deadline_unix_micros=1000,
+        ),
+        "adapter_release": p.AdapterCommandFrame(
+            812, p.AdapterCommandKind.RELEASE, lease=42, deadline_unix_micros=1000
+        ),
         "request_image": example_image_request(),
         "image_pixels": example_image_pixels(),
         "request_score": example_score_request(),
@@ -400,6 +426,10 @@ class ProtocolPythonTests(unittest.TestCase):
         data = p.serialize_message(video)
         ((message, _raw),) = native_peer.ClientFrameReader().feed(data)
         self.assertEqual(message, video)
+        adapted_video = replace(video, adapter="café")
+        self.assertEqual(
+            decode_client(p.serialize_message(adapted_video)), adapted_video
+        )
         self.assertEqual(video.image_spans[1].pixel_bytes, 2 * 4 * 16 * 8 * 16 * 3)
         images = replace(video, image_spans=video.image_spans[:1])
         self.assertEqual(
@@ -416,6 +446,38 @@ class ProtocolPythonTests(unittest.TestCase):
         for name, message in client_messages().items():
             with self.subTest(name=name):
                 self.assertEqual(p.serialize_message(message).hex(), golden[name].hex())
+
+    def test_adapter_request_and_commands_round_trip_and_validate(self):
+        for name in (
+            "request_adapter",
+            "adapter_list",
+            "adapter_register",
+            "adapter_unload",
+            "adapter_pin",
+            "adapter_release",
+        ):
+            message = client_messages()[name]
+            self.assertEqual(decode_client(p.serialize_message(message)), message)
+        for adapter in ("é" * 65, "\ud800"):
+            with self.assertRaises(p.ProtocolError):
+                p.serialize_message(replace(example_request(), adapter=adapter))
+        for command in (
+            p.AdapterCommandFrame(1, 255),
+            p.AdapterCommandFrame(
+                1, p.AdapterCommandKind.COMMIT, deadline_unix_micros=1
+            ),
+            p.AdapterCommandFrame(
+                1, p.AdapterCommandKind.ABORT, "x", lease=42, deadline_unix_micros=1
+            ),
+            p.AdapterCommandFrame(1, p.AdapterCommandKind.LIST, "x"),
+            p.AdapterCommandFrame(1, p.AdapterCommandKind.LIST, deadline_unix_micros=1),
+            p.AdapterCommandFrame(1, p.AdapterCommandKind.UNLOAD, "x"),
+            p.AdapterCommandFrame(1, p.AdapterCommandKind.UNLOAD, "x", "/path"),
+            p.AdapterCommandFrame(1, p.AdapterCommandKind.REGISTER, "x"),
+            p.AdapterCommandFrame(1, p.AdapterCommandKind.REGISTER, "x", "a" * 4097),
+        ):
+            with self.subTest(command=command), self.assertRaises(p.ProtocolError):
+                p.serialize_message(command)
 
     def test_events_decode_from_golden(self):
         golden = read_golden()
@@ -623,6 +685,8 @@ class ProtocolPythonTests(unittest.TestCase):
                 request.head_tokens,
                 len(request.thinking_budget.start),
                 *request.call_opening,
+                len(request.adapter.encode("utf-8")),
+                request.adapter_lease,
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.

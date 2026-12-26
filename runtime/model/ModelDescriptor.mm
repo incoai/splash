@@ -18,9 +18,13 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <fstream>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -34,6 +38,33 @@ namespace {
 // Model JSON files are kilobytes; a larger file is refused unread.
 constexpr uint64_t kMaximumJsonBytes = 1 << 20;
 
+// Tokenizer vocabularies can be much larger than model configuration JSON.
+constexpr uint64_t kMaximumTokenizerJsonBytes = uint64_t{256} << 20;
+
+NSData *readBoundedFile(const std::filesystem::path &path, std::string_view label, uint64_t maximum) {
+  std::error_code error;
+  const auto bytes = std::filesystem::file_size(path, error);
+  if (error) throw std::invalid_argument("could not read " + std::string(label) + ": " + error.message());
+  if (bytes > maximum)
+    throw std::invalid_argument(std::string(label) + " exceeds " + std::to_string(maximum) + " bytes");
+  std::ifstream file(path, std::ios::binary);
+  if (!file) throw std::invalid_argument("could not read " + std::string(label));
+  // Read at most one byte beyond the observed size, even if the file grows.
+  NSMutableData *data = [NSMutableData dataWithLength:static_cast<NSUInteger>(bytes + 1)];
+  file.read(static_cast<char *>(data.mutableBytes), static_cast<std::streamsize>(bytes + 1));
+  const auto count = file.gcount();
+  if (file.bad()) throw std::invalid_argument("could not read " + std::string(label));
+  if (static_cast<uint64_t>(count) != bytes)
+    throw std::invalid_argument(std::string(label) + " changed while reading");
+  data.length = static_cast<NSUInteger>(count);
+  return data;
+}
+
+NSData *readTokenizerFile(const std::filesystem::path &path, std::string_view label) {
+  return readBoundedFile(path, label, path.extension() == ".jinja" ? kMaximumJsonBytes : kMaximumTokenizerJsonBytes);
+}
+
+// The bytes of the file at `path`, which errors name as `label`.
 NSData *readFile(const std::filesystem::path &path, std::string_view label) {
   NSString *nativePath = [NSString stringWithUTF8String:path.c_str()];
   if (!nativePath)
@@ -59,13 +90,9 @@ std::string fileDigest(const std::filesystem::path &path, std::string_view label
 }
 
 NSDictionary *readObject(const std::filesystem::path &path,
-                         std::string_view label, std::string *sha256 = nullptr) {
-  std::error_code sizeError;
-  const uintmax_t bytes = std::filesystem::file_size(path, sizeError);
-  if (!sizeError && bytes > kMaximumJsonBytes)
-    throw std::invalid_argument(std::string(label) + " exceeds " +
-                                std::to_string(kMaximumJsonBytes) + " bytes");
-  NSData *data = readFile(path, label);
+                         std::string_view label, std::string *sha256 = nullptr, std::string *raw = nullptr) {
+  NSData *data = readBoundedFile(path, label, kMaximumJsonBytes);
+  if (raw) raw->assign(static_cast<const char *>(data.bytes), data.length);
   if (sha256)
     *sha256 = weightDigest(std::span<const uint8_t>(static_cast<const uint8_t *>(data.bytes), data.length));
   NSError *parseError = nil;
@@ -1392,8 +1419,68 @@ std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::For
 
 namespace {
 
-// Only plain LoRA is applied; a variant that changes what a module computes is refused.
-LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
+// Validate declarations before binding the saved tensors to the actual graph.
+// NSJSONSerialization does not preserve object order. Recover pattern keys
+// from the already validated JSON, decoding strings with the same parser.
+std::vector<std::string> orderedPatternKeys(std::string_view json, std::string_view field) {
+  if (json.starts_with("\xef\xbb\xbf")) json.remove_prefix(3);
+  // Foundation also accepts UTF-16/32, but this scanner reads UTF-8 bytes.
+  if (json.find('\0') != std::string_view::npos)
+    throw std::invalid_argument("LoRA adapter config must be UTF-8");
+  size_t pos = 0;
+  const auto whitespace = [&] { while (pos < json.size() && std::isspace((unsigned char)json[pos])) ++pos; };
+  const auto string = [&]() -> std::string {
+    size_t start = pos++;
+    while (pos < json.size()) {
+      if (json[pos++] == '\\') { ++pos; continue; }
+      if (json[pos - 1] == '"') break;
+    }
+    std::string encoded = "[" + std::string(json.substr(start, pos - start)) + "]";
+    NSData *data = [NSData dataWithBytes:encoded.data() length:encoded.size()];
+    NSArray *parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]] || parsed.count != 1 || ![parsed[0] isKindOfClass:[NSString class]])
+      throw std::invalid_argument("invalid string in LoRA adapter config");
+    return std::string([(NSString *)parsed[0] UTF8String]);
+  };
+  std::function<void()> skip = [&] {
+    whitespace();
+    if (json[pos] == '"') { (void)string(); return; }
+    if (json[pos] == '{' || json[pos] == '[') {
+      const char end = json[pos++] == '{' ? '}' : ']';
+      whitespace();
+      while (json[pos] != end) {
+        if (json[pos] == ',' || json[pos] == ':') ++pos;
+        else skip();
+        whitespace();
+      }
+      ++pos;
+      return;
+    }
+    while (pos < json.size() && std::string_view(",}] \t\r\n").find(json[pos]) == std::string_view::npos) ++pos;
+  };
+  std::vector<std::string> result;
+  whitespace(); ++pos;
+  for (;;) {
+    whitespace();
+    if (json[pos] == '}') break;
+    if (json[pos] == ',') { ++pos; whitespace(); }
+    const auto key = string();
+    whitespace(); ++pos; whitespace();
+    if (key != field || json[pos] != '{') { skip(); continue; }
+    // JSON duplicate keys retain their first position and last value, as in Python.
+    result.clear(); ++pos; whitespace();
+    while (json[pos] != '}') {
+      if (json[pos] == ',') { ++pos; whitespace(); }
+      auto name = string();
+      if (std::find(result.begin(), result.end(), name) == result.end()) result.push_back(std::move(name));
+      whitespace(); ++pos; skip(); whitespace();
+    }
+    ++pos;
+  }
+  return result;
+}
+
+LoraAdapterLayout describeLoraAdapter(NSDictionary *config, std::string_view json) {
   const std::string label = "LoRA adapter config";
   if (requireString(config, @"peft_type", label + " peft_type") != "LORA")
     throw std::invalid_argument("the LoRA adapter is not a PEFT LoRA (peft_type)");
@@ -1409,34 +1496,20 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   const auto set = [&](NSString *key) {
     id value = config[key];
     if (!value || value == [NSNull null]) return false;
-    // An empty KaSA config enables default base truncation and a learned diagonal.
-    if ([key isEqualToString:@"kasa_config"]) return true;
+    // An empty variant configuration can still enable its defaults.
+    if ([key isEqualToString:@"kasa_config"] || [key isEqualToString:@"astra_config"]) return true;
     if ([value isKindOfClass:[NSNumber class]]) return static_cast<bool>([value boolValue]);
     if ([value isKindOfClass:[NSString class]]) return ![value isEqualToString:@"none"];
     if ([value respondsToSelector:@selector(count)]) return [value count] != 0;
     return true;
   };
-  // layers_to_transform and layers_pattern only chose what PEFT trained: the file holds exactly those modules.
+  // Name unsupported inference features together.
   std::string variants;
-  for (NSString *key in @[@"use_dora", @"bias", @"lora_bias", @"fan_in_fan_out",
-                         @"modules_to_save", @"use_qalora", @"trainable_token_indices",
-                         @"layer_replication", @"alora_invocation_tokens", @"target_parameters", @"arrow_config",
-                         @"use_bdlora", @"megatron_config", @"kasa_config"])
-    if (set(key)) {
-      std::string named = key.UTF8String;
-      if ([key isEqualToString:@"target_parameters"]) {
-        id parameters = config[key];
-        std::string list;
-        if ([parameters isKindOfClass:[NSArray class]])
-          for (id parameter in (NSArray *)parameters)
-            if ([parameter isKindOfClass:[NSString class]]) list += (list.empty() ? "" : ", ") + std::string([parameter UTF8String]);
-        named += " (" + (list.empty() ? std::string("parameters") : list) +
-                 ": LoRA of routed experts, which Splash runs none of; it applies lm_head and the decoder layers' "
-                 "self_attn q_proj, k_proj, v_proj, o_proj and gate_proj, linear_attn in_proj_qkv, in_proj_z, "
-                 "in_proj_b, in_proj_a and out_proj, mlp gate_proj, up_proj and down_proj, and mlp.shared_expert's)";
-      }
-      variants += (variants.empty() ? "" : ", ") + named;
-    }
+  for (NSString *key in @[@"fan_in_fan_out",
+                         @"use_qalora", @"layer_replication", @"arrow_config",
+                         @"use_bdlora", @"megatron_config", @"kasa_config", @"astra_config"])
+    if (set(key))
+      variants += (variants.empty() ? "" : ", ") + std::string(key.UTF8String);
   if (!variants.empty())
     throw std::invalid_argument("the LoRA adapter sets " + variants + ", which Splash does not apply");
   const double rank = requireNumber(config[@"r"], label + " r").doubleValue;
@@ -1455,29 +1528,164 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   layout.scale = scaleFloat;
   layout.alpha = alpha;
   layout.rsLora = useRslora;
-  // Patterns are limited to characters that Python's re and std::regex read alike.
-  const auto pattern = [&](NSString *key, const auto &take) {
+  if (stated(config, @"bias")) {
+    const auto bias = requireString(config, @"bias", "LoRA bias");
+    if (bias == "all") layout.baseBias = LoraAdapterLayout::BaseBias::All;
+    else if (bias == "lora_only") layout.baseBias = LoraAdapterLayout::BaseBias::LoraOnly;
+    else if (bias != "none") throw std::invalid_argument("LoRA bias must be none, all or lora_only");
+  }
+  if (id tokens = stated(config, @"trainable_token_indices")) {
+    if ([tokens isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *byModule = (NSDictionary *)tokens;
+      NSString *name = byModule.allKeys.firstObject;
+      if (byModule.count != 1 || !([name isEqualToString:@"embed_tokens"] ||
+                                   [name isEqualToString:@"model.embed_tokens"] ||
+                                   [name isEqualToString:@"model.language_model.embed_tokens"]))
+        throw std::invalid_argument("LoRA trainable_token_indices must identify the target token embedding");
+      tokens = byModule[name];
+    }
+    if (![tokens isKindOfClass:[NSArray class]] || ![(NSArray *)tokens count])
+      throw std::invalid_argument("LoRA trainable_token_indices must be a nonempty list of token IDs");
+    for (id token in (NSArray *)tokens)
+      layout.trainableTokens.push_back(requireWhole(token, "LoRA trainable_token_indices"));
+  }
+  layout.useDora = stated(config, @"use_dora") && requireBoolean(config, @"use_dora", label + " use_dora");
+  layout.loraBias = stated(config, @"lora_bias") && requireBoolean(config, @"lora_bias", label + " lora_bias");
+  if (layout.useDora && layout.loraBias)
+    throw std::invalid_argument("DoRA with a trained LoRA B bias is not supported");
+  const auto readNames = [&](NSString *key, auto &destination) {
+    id value = stated(config, key);
+    if (!value) return;
+    const std::string field(key.UTF8String);
+    if (![value isKindOfClass:[NSArray class]])
+      throw std::invalid_argument("LoRA " + field + " must be an array");
+    for (id name in (NSArray *)value) {
+      if (![name isKindOfClass:[NSString class]] || [(NSString *)name length] == 0)
+        throw std::invalid_argument("LoRA " + field + " must contain non-empty names");
+      destination.emplace_back([(NSString *)name UTF8String]);
+    }
+  };
+  layout.targetModulesKind = LoraAdapterLayout::TargetModules::None;
+  if (id targets = stated(config, @"target_modules")) {
+    if ([targets isKindOfClass:[NSArray class]]) {
+      readNames(@"target_modules", layout.targetModules);
+      layout.targetModulesKind = LoraAdapterLayout::TargetModules::List;
+    } else if ([targets isKindOfClass:[NSString class]]) {
+      NSString *pattern = (NSString *)targets;
+      if ([[pattern lowercaseString] isEqualToString:@"all-linear"]) {
+        layout.targetModulesKind = LoraAdapterLayout::TargetModules::AllLinear;
+      } else {
+        layout.targetModulesKind = LoraAdapterLayout::TargetModules::Regex;
+        layout.targetModulesRegex = pattern.UTF8String;
+        // ECMAScript treats unknown alphabetic escapes as literals, whereas
+        // Python's re gives some of them different meanings. Refuse those
+        // rather than silently matching a different set of modules.
+        for (size_t i = 0; i + 1 < layout.targetModulesRegex.size(); ++i) {
+          if (layout.targetModulesRegex[i] != '\\') continue;
+          const unsigned char escaped = layout.targetModulesRegex[++i];
+          if (std::isalpha(escaped) && std::string_view("dDsSwWbBfnrtv").find(char(escaped)) == std::string_view::npos)
+            throw std::invalid_argument("unsupported escape in LoRA target_modules regex: \\" + std::string(1, char(escaped)));
+        }
+        try {
+          layout.compiledTargetModules = std::make_shared<const std::regex>(layout.targetModulesRegex,
+                                                                            std::regex::ECMAScript);
+        } catch (const std::regex_error &error) {
+          throw std::invalid_argument("unsupported LoRA target_modules regex '" + layout.targetModulesRegex +
+                                      "': " + error.what());
+        }
+      }
+    } else {
+      throw std::invalid_argument("LoRA target_modules must be an array or a regex string");
+    }
+  }
+  if (id layers = stated(config, @"layers_to_transform")) {
+    if ([layers isKindOfClass:[NSArray class]]) {
+      for (id layer in (NSArray *)layers)
+        layout.layersToTransform.push_back(requireWhole(layer, "LoRA layers_to_transform"));
+    } else {
+      layout.layersToTransform.push_back(requireWhole(layers, "LoRA layers_to_transform"));
+    }
+  }
+  if (id pattern = stated(config, @"layers_pattern")) {
+    if ([pattern isKindOfClass:[NSString class]]) {
+      layout.layersPattern.emplace_back([(NSString *)pattern UTF8String]);
+    } else if ([pattern isKindOfClass:[NSArray class]]) {
+      readNames(@"layers_pattern", layout.layersPattern);
+    } else {
+      throw std::invalid_argument("LoRA layers_pattern must be a string or an array of names");
+    }
+    if (!layout.layersPattern.empty() && !stated(config, @"layers_to_transform"))
+      throw std::invalid_argument("LoRA layers_pattern requires layers_to_transform");
+    for (const auto &name : layout.layersPattern) {
+      if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_';
+          }))
+        throw std::invalid_argument("unsupported LoRA layers_pattern: " + name);
+    }
+  }
+  if (stated(config, @"layers_to_transform") && [stated(config, @"target_modules") isKindOfClass:[NSString class]])
+    throw std::invalid_argument("LoRA layers_to_transform conflicts with string target_modules");
+  if (id exclusions = stated(config, @"exclude_modules")) {
+    if ([exclusions isKindOfClass:[NSArray class]]) {
+      layout.excludeModulesKind = LoraAdapterLayout::ExcludeModules::List;
+      readNames(@"exclude_modules", layout.excludeModules);
+    } else if ([exclusions isKindOfClass:[NSString class]]) {
+      layout.excludeModulesKind = LoraAdapterLayout::ExcludeModules::Regex;
+      layout.excludeModulesRegex = [(NSString *)exclusions UTF8String];
+      for (size_t i = 0; i + 1 < layout.excludeModulesRegex.size(); ++i) {
+        if (layout.excludeModulesRegex[i] != '\\') continue;
+        const unsigned char escaped = layout.excludeModulesRegex[++i];
+        if (std::isalpha(escaped) && std::string_view("dDsSwWbBfnrtv").find(char(escaped)) == std::string_view::npos)
+          throw std::invalid_argument("unsupported escape in LoRA exclude_modules regex");
+      }
+      try {
+        layout.compiledExcludeModules = std::make_shared<const std::regex>(layout.excludeModulesRegex, std::regex::ECMAScript);
+      } catch (const std::regex_error &error) {
+        throw std::invalid_argument("unsupported LoRA exclude_modules regex: " + std::string(error.what()));
+      }
+    } else throw std::invalid_argument("LoRA exclude_modules must be an array or a regex string");
+  }
+  readNames(@"target_parameters", layout.targetParameters);
+  readNames(@"modules_to_save", layout.modulesToSave);
+  if (id tokens = stated(config, @"alora_invocation_tokens")) {
+    if (![tokens isKindOfClass:[NSArray class]] || [(NSArray *)tokens count] == 0)
+      throw std::invalid_argument("aLoRA alora_invocation_tokens must be a non-empty array");
+    for (id token in (NSArray *)tokens) {
+      const double tokenId = requireNumber(token, "aLoRA invocation token").doubleValue;
+      if (!(tokenId >= 0 && tokenId <= UINT32_MAX && std::floor(tokenId) == tokenId))
+        throw std::invalid_argument("aLoRA invocation token must be an unsigned integer");
+      layout.invocationTokens.push_back(static_cast<uint32_t>(tokenId));
+    }
+  }
+  const auto pattern = [&](NSString *key, auto &order, auto &compiled, const auto &take) {
     id value = config[key];
     if (!value || value == [NSNull null]) return;
     if (![value isKindOfClass:[NSDictionary class]])
       throw std::invalid_argument("the LoRA adapter's " + std::string(key.UTF8String) + " is not an object");
-    for (id name in (NSDictionary *)value) {
-      const std::string text = [name isKindOfClass:[NSString class]] ? std::string([name UTF8String]) : "";
-      if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) {
-            return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
-          }))
-        throw std::invalid_argument("the LoRA adapter's " + std::string(key.UTF8String) + " key \"" + text +
-                                    "\" is not a module name Splash matches");
+    order = orderedPatternKeys(json, key.UTF8String);
+    for (const std::string &text : order) {
+      for (size_t i = 0; i + 1 < text.size(); ++i) {
+        if (text[i] != '\\') continue;
+        const unsigned char escaped = text[++i];
+        if (std::isalpha(escaped) && std::string_view("dDsSwWbBfnrtv").find(char(escaped)) == std::string_view::npos)
+          throw std::invalid_argument("unsupported escape in LoRA pattern regex: " + text);
+      }
+      try {
+        compiled.push_back(std::make_shared<const std::regex>("(.*\\.)?(" + text + ")$", std::regex::ECMAScript));
+      } catch (const std::regex_error &error) {
+        throw std::invalid_argument("unsupported LoRA pattern regex '" + text + "': " + error.what());
+      }
+      NSString *name = [NSString stringWithUTF8String:text.c_str()];
       take(text, requireNumber(((NSDictionary *)value)[name], label + " " + key.UTF8String + " " + text).doubleValue);
     }
   };
-  pattern(@"rank_pattern", [&](const std::string &name, double value) {
+  pattern(@"rank_pattern", layout.rankPatternOrder, layout.compiledRankPattern, [&](const std::string &name, double value) {
     if (value < 1 || value > LoraAdapterLayout::kMaximumRank || value != std::floor(value))
       throw std::invalid_argument("the LoRA adapter's rank_pattern rank of " + name + " is not in [1, " +
                                   std::to_string(LoraAdapterLayout::kMaximumRank) + "]");
     layout.rankPattern[name] = static_cast<uint32_t>(value);
   });
-  pattern(@"alpha_pattern", [&](const std::string &name, double value) {
+  pattern(@"alpha_pattern", layout.alphaPatternOrder, layout.compiledAlphaPattern, [&](const std::string &name, double value) {
     if (!std::isfinite(value) || value <= 0)
       throw std::invalid_argument("the LoRA adapter's alpha_pattern alpha of " + name + " is not positive");
     layout.alphaPattern[name] = value;
@@ -1491,6 +1699,24 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
   @autoreleasepool {
     std::string sourceIdentity;
     NSDictionary *record = readObject(root / "model.json", "resolved model", &sourceIdentity);
+    if ([record[@"files"] isKindOfClass:[NSDictionary class]]) {
+      NSMutableDictionary *baseFiles = [record[@"files"] mutableCopy];
+      for (NSString *key in [baseFiles allKeys])
+        if ([key hasPrefix:@"lora/"]) [baseFiles removeObjectForKey:key];
+      // Stock assemblies predate the separate base record. Keep their own
+      // cache namespace, never substituting it for an explicit base binding.
+      if (![baseFiles isEqual:record[@"files"]] &&
+          (std::filesystem::exists(root / "base-model.json") ||
+           std::filesystem::exists(root / "lora" / "splash_base_binding.json"))) {
+        std::string baseIdentity;
+        NSDictionary *base = readObject(root / "base-model.json", "resolved base model", &baseIdentity);
+        NSMutableDictionary *expected = [record mutableCopy];
+        expected[@"files"] = baseFiles;
+        if (![base isEqual:expected])
+          throw std::invalid_argument("resolved base model differs from the target assembly");
+        sourceIdentity = std::move(baseIdentity);
+      }
+    }
     requireNumbers(record, "assembly", "model record", {{"version", 1}});
     std::string name = requireString(record, @"model", "model name");
     const std::string targetFormat = requireString(record, @"target_format", "target format");
@@ -1501,15 +1727,20 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
     result.sourceIdentity = std::move(sourceIdentity);
+    result.tokenizerDirectory = root / "tokenizer";
+    if (NSDictionary *sources = [record[@"sources"] isKindOfClass:[NSDictionary class]] ? record[@"sources"] : nil) {
+      if (NSDictionary *target = [sources[@"target"] isKindOfClass:[NSDictionary class]] ? sources[@"target"] : nil) {
+        if (stated(target, @"repo"))
+          result.targetRepository = requireString(target, @"repo", "target source repo");
+        if (stated(target, @"revision"))
+          result.targetRevision = requireString(target, @"revision", "target source revision");
+      }
+    }
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
-      // An adapted shared expert needs the dense SwiGLU path, which cannot run trellis projections.
-      if (!result.oqh.empty())
-        throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
-                                    "choose a different base model.");
       if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
-      result.lora = loraAdapterLayout(root / "lora");
+      result.lora = checkRequestAdapter(result, root / "lora", {}, true);
     }
     return result;
   }
@@ -1517,7 +1748,324 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
 
 LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory) {
   @autoreleasepool {
-    return describeLoraAdapter(readObject(directory / "adapter_config.json", "LoRA adapter config"));
+    std::string json;
+    NSDictionary *config = readObject(directory / "adapter_config.json", "LoRA adapter config", nullptr, &json);
+    return describeLoraAdapter(config, json);
+  }
+}
+
+namespace {
+
+bool sameTokenizerJson(id a, id b) {
+  if (!a || !b) return a == b;
+  if ([a isKindOfClass:[NSNumber class]] && [b isKindOfClass:[NSNumber class]]) {
+    bool aBool = CFGetTypeID((__bridge CFTypeRef)a) == CFBooleanGetTypeID();
+    bool bBool = CFGetTypeID((__bridge CFTypeRef)b) == CFBooleanGetTypeID();
+    return aBool == bBool && [a isEqual:b];
+  }
+  if ([a isKindOfClass:[NSDictionary class]] && [b isKindOfClass:[NSDictionary class]]) {
+    if ([a count] != [b count]) return false;
+    for (NSString *key in a)
+      if (!sameTokenizerJson(a[key], b[key])) return false;
+    return true;
+  }
+  if ([a isKindOfClass:[NSArray class]] && [b isKindOfClass:[NSArray class]]) {
+    if ([a count] != [b count]) return false;
+    for (NSUInteger i = 0; i < [a count]; ++i)
+      if (!sameTokenizerJson(a[i], b[i])) return false;
+    return true;
+  }
+  return [a isEqual:b];
+}
+
+bool sameTokenizerFile(const std::filesystem::path &a, const std::filesystem::path &b) {
+  if (!std::filesystem::is_regular_file(a) || !std::filesystem::is_regular_file(b)) return false;
+  NSData *actual = readTokenizerFile(a, "LoRA tokenizer sidecar");
+  NSData *expected = readTokenizerFile(b, "installed tokenizer");
+  if ([actual isEqualToData:expected]) return true;
+  if (a.extension() != ".json") return false;
+  id x = [NSJSONSerialization JSONObjectWithData:actual options:NSJSONReadingFragmentsAllowed error:nil];
+  id y = [NSJSONSerialization JSONObjectWithData:expected options:NSJSONReadingFragmentsAllowed error:nil];
+  return x && y && sameTokenizerJson(x, y);
+}
+
+NSDictionary *tokenizerObject(const std::filesystem::path &path) {
+  NSData *data = readTokenizerFile(path, "tokenizer");
+  id value = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![value isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("invalid LoRA tokenizer sidecar JSON");
+  return value;
+}
+
+void ordinaryToken(NSDictionary *entry, bool decoder = false) {
+  for (NSString *key in entry) {
+    if (decoder && [key isEqual:@"id"])
+      throw std::invalid_argument("unsupported LoRA added token property");
+    if (decoder && [key isEqual:@"__type"] && [entry[key] isEqual:@"AddedToken"]) continue;
+    if (![key isEqual:@"id"] && ![key isEqual:@"content"] &&
+        ![key isEqual:@"single_word"] && ![key isEqual:@"lstrip"] &&
+        ![key isEqual:@"rstrip"] && ![key isEqual:@"normalized"] &&
+        ![key isEqual:@"special"])
+      throw std::invalid_argument("unsupported LoRA added token property");
+  }
+  for (NSString *key in @[@"single_word", @"lstrip", @"rstrip", @"normalized", @"special"]) {
+    id value = entry[key];
+    if (value && (CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() ||
+                  [value boolValue] != [key isEqual:@"normalized"]))
+      throw std::invalid_argument("unsupported LoRA added token flags");
+  }
+}
+
+std::vector<std::string> tokenizerExtension(const ModelDescriptor &model, const std::filesystem::path &directory,
+                                            uint32_t &first) {
+  const auto installed = model.tokenizerDirectory;
+  const auto basePath = installed / "tokenizer.json";
+  if (installed.empty() || !std::filesystem::is_regular_file(basePath))
+    throw std::invalid_argument("unsupported LoRA tokenizer sidecar: missing installed tokenizer.json");
+  NSDictionary *base = tokenizerObject(basePath);
+  const auto tokenizerPath = directory / "tokenizer.json";
+  if (std::filesystem::exists(tokenizerPath) && !sameTokenizerFile(tokenizerPath, basePath)) {
+    NSMutableDictionary *a = [tokenizerObject(tokenizerPath) mutableCopy], *b = [base mutableCopy];
+    [a removeObjectForKey:@"added_tokens"];
+    [b removeObjectForKey:@"added_tokens"];
+    if (!sameTokenizerJson(a, b))
+      throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target");
+  }
+  NSDictionary *baseModel = requireObject(base, @"model", "installed tokenizer model");
+  NSDictionary *vocab = requireObject(baseModel, @"vocab", "installed tokenizer vocabulary");
+  std::map<uint32_t, std::string> ids;
+  std::map<std::string, uint32_t> texts;
+  auto record = [&](NSString *text, uint32_t id) {
+    const char *utf8 = [text isKindOfClass:[NSString class]] ? text.UTF8String : nullptr;
+    if (!utf8 || !*utf8 || std::string_view(utf8).size() != [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+      throw std::invalid_argument("invalid LoRA tokenizer token text");
+    std::string s(utf8);
+    auto [i, insertedId] = ids.emplace(id, s);
+    auto [t, insertedText] = texts.emplace(s, id);
+    if ((!insertedId && i->second != s) || (!insertedText && t->second != id))
+      throw std::invalid_argument("inconsistent installed tokenizer vocabulary");
+  };
+  for (NSString *text in vocab)
+    record(text, requireWhole(vocab[text], "installed tokenizer vocabulary ID"));
+  id baseAdded = base[@"added_tokens"];
+  if (baseAdded && ![baseAdded isKindOfClass:[NSArray class]])
+    throw std::invalid_argument("invalid installed tokenizer added tokens");
+  for (id item in (NSArray *)(baseAdded ?: @[])) {
+    if (![item isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("invalid installed tokenizer added token");
+    record(item[@"content"], requireWhole(item[@"id"], "installed tokenizer added token ID"));
+  }
+  if (ids.empty() || ids.rbegin()->first == UINT32_MAX || ids.size() != size_t(ids.rbegin()->first) + 1)
+    throw std::invalid_argument("installed tokenizer IDs are not contiguous");
+  first = static_cast<uint32_t>(ids.size());
+  uint32_t capacity = std::visit([](const auto &layout) -> uint32_t {
+    if constexpr (requires { layout.vocabularySize; }) return layout.vocabularySize;
+    else return 0;
+  }, model.target);
+  std::map<uint32_t, std::string> extension;
+  std::set<std::string> candidateTexts;
+  auto add = [&](NSString *text, uint32_t id, std::map<uint32_t, std::string> &candidate) {
+    const char *utf8 = [text isKindOfClass:[NSString class]] ? text.UTF8String : nullptr;
+    if (!utf8 || !*utf8 || std::string_view(utf8).size() != [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+      throw std::invalid_argument("invalid LoRA added token text");
+    std::string s(utf8);
+    if (id < first || id >= capacity || texts.contains(s) || !candidateTexts.insert(s).second ||
+        !candidate.emplace(id, s).second)
+      throw std::invalid_argument("invalid LoRA added token ID or duplicate text");
+  };
+  bool hasCandidate = false;
+  auto merge = [&](const std::map<uint32_t, std::string> &candidate) {
+    if (hasCandidate && extension != candidate)
+      throw std::invalid_argument("inconsistent LoRA tokenizer additions");
+    extension = candidate;
+    candidateTexts.clear();
+    hasCandidate = true;
+  };
+  if (std::filesystem::exists(tokenizerPath) && !sameTokenizerFile(tokenizerPath, basePath)) {
+    NSDictionary *actual = tokenizerObject(tokenizerPath);
+    NSMutableDictionary *a = [actual mutableCopy], *b = [base mutableCopy];
+    [a removeObjectForKey:@"added_tokens"];
+    [b removeObjectForKey:@"added_tokens"];
+    if (!sameTokenizerJson(a, b))
+      throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target");
+    id entries = actual[@"added_tokens"];
+    if (![entries isKindOfClass:[NSArray class]] || [entries count] < [baseAdded count])
+      throw std::invalid_argument("invalid LoRA tokenizer added tokens");
+    for (NSUInteger i = 0; i < [baseAdded count]; ++i)
+      if (!sameTokenizerJson(entries[i], baseAdded[i]))
+        throw std::invalid_argument("LoRA tokenizer changes existing tokens");
+    std::map<uint32_t, std::string> candidate;
+    for (NSUInteger i = [baseAdded count]; i < [entries count]; ++i) {
+      id entry = entries[i];
+      if (![entry isKindOfClass:[NSDictionary class]])
+        throw std::invalid_argument("invalid LoRA added token");
+      ordinaryToken(entry);
+      add(entry[@"content"], requireWhole(entry[@"id"], "LoRA added token ID"), candidate);
+    }
+    merge(candidate);
+  }
+  const auto mappingPath = directory / "added_tokens.json";
+  if (std::filesystem::exists(mappingPath) &&
+      (!std::filesystem::exists(installed / "added_tokens.json") ||
+       !sameTokenizerFile(mappingPath, installed / "added_tokens.json"))) {
+    NSDictionary *mapping = tokenizerObject(mappingPath);
+    if (std::filesystem::exists(installed / "added_tokens.json")) {
+      NSDictionary *old = tokenizerObject(installed / "added_tokens.json");
+      for (NSString *key in old)
+        if (!sameTokenizerJson(mapping[key], old[key]))
+          throw std::invalid_argument("LoRA tokenizer changes existing tokens");
+    }
+    std::map<uint32_t, std::string> candidate;
+    for (NSString *text in mapping) {
+      uint32_t id = requireWhole(mapping[text], "LoRA added token ID");
+      const char *utf8 = text.UTF8String;
+      auto existing = utf8 ? texts.find(utf8) : texts.end();
+      if (existing != texts.end()) {
+        if (existing->second != id) throw std::invalid_argument("LoRA tokenizer changes existing tokens");
+      } else add(text, id, candidate);
+    }
+    merge(candidate);
+  }
+  const auto configPath = directory / "tokenizer_config.json";
+  if (std::filesystem::exists(configPath) &&
+      (!std::filesystem::exists(installed / "tokenizer_config.json") ||
+       !sameTokenizerFile(configPath, installed / "tokenizer_config.json"))) {
+    if (!std::filesystem::exists(installed / "tokenizer_config.json"))
+      throw std::invalid_argument("unsupported LoRA tokenizer sidecar: tokenizer_config.json");
+    NSDictionary *actual = tokenizerObject(configPath);
+    NSDictionary *expected = tokenizerObject(installed / "tokenizer_config.json");
+    NSMutableDictionary *a = [actual mutableCopy], *b = [expected mutableCopy];
+    [a removeObjectForKey:@"added_tokens_decoder"];
+    [b removeObjectForKey:@"added_tokens_decoder"];
+    if (!sameTokenizerJson(a, b)) throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target");
+    id decoder = actual[@"added_tokens_decoder"], old = expected[@"added_tokens_decoder"];
+    if (![decoder isKindOfClass:[NSDictionary class]] ||
+        (old && ![old isKindOfClass:[NSDictionary class]]))
+      throw std::invalid_argument("invalid LoRA tokenizer added_tokens_decoder");
+    for (NSString *key in (NSDictionary *)(old ?: @{}))
+      if (!sameTokenizerJson(decoder[key], old[key]))
+        throw std::invalid_argument("LoRA tokenizer changes existing tokens");
+    std::map<uint32_t, std::string> candidate;
+    for (NSString *key in decoder) {
+      if (old[key]) continue;
+      const char *s = key.UTF8String;
+      uint32_t tokenId = 0;
+      auto end = s + std::strlen(s);
+      auto parsed = std::from_chars(s, end, tokenId);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || std::to_string(tokenId) != s)
+        throw std::invalid_argument("invalid LoRA tokenizer decoder ID");
+      id entry = decoder[key];
+      if (![entry isKindOfClass:[NSDictionary class]])
+        throw std::invalid_argument("invalid LoRA tokenizer decoder entry");
+      ordinaryToken(entry, true);
+      add(entry[@"content"], tokenId, candidate);
+    }
+    merge(candidate);
+  }
+  std::vector<std::string> result;
+  for (const auto &[id, text] : extension) {
+    if (id != first + result.size()) throw std::invalid_argument("LoRA added token IDs have holes");
+    result.push_back(text);
+  }
+  if (result.empty())
+    throw std::invalid_argument("unsupported LoRA tokenizer sidecar: no ordinary token additions");
+  return result;
+}
+
+} // namespace
+
+LoraAdapterLayout checkRequestAdapter(const ModelDescriptor &model, const std::filesystem::path &directory,
+                                      std::string_view targetBaseFingerprint, bool deferBinding) {
+  @autoreleasepool {
+    std::string json;
+    NSDictionary *config = readObject(directory / "adapter_config.json", "LoRA adapter config", nullptr, &json);
+    std::string revision;
+    if (stated(config, @"revision"))
+      revision = requireString(config, @"revision", "LoRA revision");
+    const auto bindingPath = directory / "splash_base_binding.json";
+    const bool bound = std::filesystem::exists(bindingPath);
+    if (bound) {
+      NSDictionary *binding = readObject(bindingPath, "LoRA base binding");
+      const std::string digest = requireString(binding, @"target_model_sha256", "LoRA base binding target_model_sha256");
+      if (digest.size() != 64 || !std::ranges::all_of(digest, [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+          }))
+        throw std::invalid_argument("LoRA base binding target_model_sha256 must be a lowercase SHA-256 digest");
+      if (!deferBinding && targetBaseFingerprint.empty())
+        throw std::invalid_argument("LoRA base binding requires the loaded target's pre-adapter manifest fingerprint");
+      if (!targetBaseFingerprint.empty() && digest != targetBaseFingerprint)
+        throw std::invalid_argument("LoRA base binding target_model_sha256 does not match the prepared target manifest");
+    }
+    if (!bound) {
+      if (!stated(config, @"base_model_name_or_path"))
+        throw std::invalid_argument("LoRA adapter has no base provenance; provide base_model_name_or_path "
+                                    "or a verified splash_base_binding.json");
+      const std::string base = requireString(config, @"base_model_name_or_path", "LoRA base model");
+      const std::string family(model.family());
+      if (base != model.name &&
+          (model.targetRepository.empty() || base != model.targetRepository))
+        throw std::invalid_argument("LoRA base model " + base + " does not match prepared target " + family +
+                                    "; use an adapter with verifiable base provenance");
+      // A branch or tag cannot establish which weights were used for training.
+      const auto commit = [](std::string_view value) {
+        return value.size() == 40 && std::ranges::all_of(value, [](char c) {
+          return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+      };
+      if (!revision.empty() &&
+          (!commit(revision) || !commit(model.targetRevision) || revision != model.targetRevision))
+        throw std::invalid_argument("LoRA revision does not match an immutable prepared target revision; "
+                                    "provide a verified splash_base_binding.json");
+    }
+    // These files can alter model execution or generation but are not loaded
+    // for a request adapter.
+    for (const char *name : {"config.json", "generation_config.json", "preprocessor_config.json",
+                             "processor_config.json", "modeling.py", "configuration.py"})
+      if (std::filesystem::exists(directory / name))
+        throw std::invalid_argument("unsupported LoRA sidecar: " + std::string(name));
+    for (const auto &entry : std::filesystem::directory_iterator(directory))
+      if (entry.path().extension() == ".py")
+        throw std::invalid_argument("unsupported LoRA graph sidecar: " + entry.path().filename().string());
+    for (const char *name : {"special_tokens_map.json", "vocab.json", "merges.txt", "tokenizer.model",
+                             "chat_template.jinja"}) {
+      const auto sidecar = directory / name;
+      if (!std::filesystem::exists(sidecar)) continue;
+      const auto installed = model.tokenizerDirectory / name;
+      if (model.tokenizerDirectory.empty() || !std::filesystem::exists(installed))
+        throw std::invalid_argument("unsupported LoRA tokenizer sidecar: " + std::string(name));
+      if (!sameTokenizerFile(sidecar, installed))
+        throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target: " + std::string(name));
+    }
+    const auto templates = directory / "chat_templates";
+    if (std::filesystem::exists(templates)) {
+      const auto installed = model.tokenizerDirectory / "chat_templates";
+      if (!std::filesystem::is_directory(templates) || !std::filesystem::is_directory(installed))
+        throw std::invalid_argument("unsupported LoRA tokenizer sidecar: chat_templates");
+      for (const auto &entry : std::filesystem::recursive_directory_iterator(templates)) {
+        const auto relative = entry.path().lexically_relative(templates);
+        const auto other = installed / relative;
+        if (entry.is_directory()) {
+          if (!std::filesystem::is_directory(other))
+            throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target: chat_templates");
+        } else if (!sameTokenizerFile(entry.path(), other)) {
+          throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target: chat_templates");
+        }
+      }
+      for (const auto &entry : std::filesystem::recursive_directory_iterator(installed))
+        if (!std::filesystem::exists(templates / entry.path().lexically_relative(installed)))
+          throw std::invalid_argument("LoRA tokenizer sidecar differs from prepared target: chat_templates");
+    }
+    auto layout = describeLoraAdapter(config, json);
+    bool changed = false;
+    for (const char *name : {"tokenizer.json", "added_tokens.json", "tokenizer_config.json"}) {
+      const auto sidecar = directory / name;
+      if (std::filesystem::exists(sidecar) &&
+          (model.tokenizerDirectory.empty() || !sameTokenizerFile(sidecar, model.tokenizerDirectory / name)))
+        changed = true;
+    }
+    if (changed)
+      layout.addedTokens = tokenizerExtension(model, directory, layout.firstAddedToken);
+    return layout;
   }
 }
 

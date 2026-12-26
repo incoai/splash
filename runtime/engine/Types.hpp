@@ -55,6 +55,15 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
+// The immutable adapter's computation fingerprint, not its replaceable alias.
+struct AdapterCacheKey final {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  // One plus the invocation start; zero preserves ordinary adapter keys.
+  uint64_t activation = 0;
+  bool operator==(const AdapterCacheKey &) const = default;
+};
+
 // A tool call opens with `tag`, which may open another message too; `mark` ends what only a call holds next, kAnyToken
 // before fewer tokens. All kAnyToken where no call may open.
 inline constexpr uint32_t kAnyToken = 0xFFFFFFFFU;
@@ -88,11 +97,19 @@ struct EngineRequest final {
   // Set only where a budget caps the thinking.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  AdapterCacheKey adapterCacheKey{};
+  // nullopt selects the startup adapter; a null pointer explicitly selects base.
+  std::optional<std::shared_ptr<const model::PreparedLoraAdapter>> adapter;
+  std::optional<uint32_t> adapterActivation{};
+  uint32_t adapterTokenizerSize = 0;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
-    return {id,           prompt,   images,     imagePixels,
-            maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+    ModelRequest view{id,           prompt,   images,     imagePixels,
+                      maxNewTokens, sampling, constraint, scoreTokens,
+                      flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+    view.adapter = adapter;
+    view.adapterActivation = adapterActivation;
+    return view;
   }
 };
 

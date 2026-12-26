@@ -16,12 +16,17 @@ public:
   explicit Runtime(RuntimeContext context);
   ~Runtime() override;
   void checkHealth() override;
+  [[nodiscard]] std::shared_ptr<const PreparedLoraAdapter>
+  prepareRequestAdapter(const std::filesystem::path &path, const metal::AllocationAdmission &admit,
+                        const AdapterReuse &reuse, bool baseResident, const AdapterOwner &owner) override;
+  void releaseAdapterWorkspace() noexcept override;
   [[nodiscard]] std::optional<uint32_t> statesToActivate() const noexcept override;
   [[nodiscard]] uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart,
                                          bool keepLane) const noexcept override;
   [[nodiscard]] uint64_t startStateBytes() const noexcept override;
   [[nodiscard]] uint64_t imageStartBytes(const ModelRequest &request) const override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
+  [[nodiscard]] const void *routedPrefillAdapter(const RequestAdapter &adapter) const noexcept override;
   [[nodiscard]] bool readIdle() override;
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes) const override;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override;
@@ -108,6 +113,9 @@ private:
   decodeAsync(const BatchPlan &plan, std::span<const ModelBatchItem> items,
               std::function<void()> completion);
 
+  std::unique_ptr<AdapterOwner::Commit>
+  reserveAdapterWorkspace(const PreparedLoraAdapter *version, uint32_t sharedWidth,
+                          const metal::AllocationAdmission &admit);
   friend class RuntimeInstrumentation;
   struct Impl;
   std::unique_ptr<Impl> impl_;

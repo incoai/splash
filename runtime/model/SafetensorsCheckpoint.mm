@@ -3,12 +3,14 @@
 #include "model/WeightStore.hpp"
 
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace splash::model {
@@ -154,6 +156,37 @@ std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &direc
   return paths;
 }
 
+// PEFT's optional shard index must describe exactly the tensors we load.
+void checkAdapterIndex(const std::filesystem::path &directory, const TensorIndex &tensors) {
+  const auto path = directory / "adapter_model.safetensors.index.json";
+  if (!std::filesystem::exists(path)) return;
+  const auto invalid = [] { return WeightStoreError("invalid adapter safetensors index"); };
+  WeightSource file(path);
+  if (file.bytes() > kMaxMetadataBytes) throw invalid();
+  NSMutableData *data = [NSMutableData dataWithLength:static_cast<NSUInteger>(file.bytes())];
+  readWeightBytes(file.descriptor(), 0, {static_cast<uint8_t *>(data.mutableBytes), data.length});
+  id document = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![document isKindOfClass:[NSDictionary class]]) throw invalid();
+  id mapping = document[@"weight_map"];
+  if (![mapping isKindOfClass:[NSDictionary class]] || [mapping count] == 0 ||
+      [mapping count] != tensors.size()) throw invalid();
+  std::set<std::string> indexedShards;
+  for (id key in mapping) {
+    id value = mapping[key];
+    if (![key isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSString class]]) throw invalid();
+    const std::string name = [key UTF8String], shard = [value UTF8String];
+    if (name.empty() || name.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ||
+        shard.empty() || shard.size() != [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ||
+        shard.find('/') != std::string::npos || shard.find('\\') != std::string::npos ||
+        !shard.ends_with(".safetensors")) throw invalid();
+    const auto found = tensors.find(name);
+    if (found == tensors.end() || found->second.file->path().filename() != shard) throw invalid();
+    indexedShards.insert(shard);
+  }
+  for (const auto &shard : shardPaths(directory))
+    if (!indexedShards.contains(shard.filename().string())) throw invalid();
+}
+
 } // namespace
 
 TrellisCode oqhCode(std::string_view name) {
@@ -183,6 +216,7 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
       }
     }
   }
+  checkAdapterIndex(directory, impl_->tensors);
   if (!manifest) return;
   // A projection must have one source: a second spelling would otherwise be silently ignored.
   const auto rejectAlias = [&](const std::string &prefix) {
@@ -249,6 +283,31 @@ std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) c
     result.push_back(it->first);
   return result;
 }
+std::string SafetensorsCheckpoint::contentDigest(const std::function<void()> &checkCancelled) const {
+  if (checkCancelled) checkCancelled();
+  checkUnchanged();
+  CC_SHA256_CTX context;
+  CC_SHA256_Init(&context);
+  auto piece = std::make_unique_for_overwrite<uint8_t[]>(1024 * 1024);
+  for (const auto &source : impl_->files) {
+    if (checkCancelled) checkCancelled();
+    const uint64_t bytes = source->bytes();
+    CC_SHA256_Update(&context, &bytes, sizeof(bytes));
+    for (uint64_t at = 0; at < bytes;) {
+      if (checkCancelled) checkCancelled();
+      const size_t size = std::min<uint64_t>(bytes - at, 1024 * 1024);
+      source->readFile(at, {piece.get(), size});
+      CC_SHA256_Update(&context, piece.get(), static_cast<CC_LONG>(size));
+      at += size;
+    }
+  }
+  if (checkCancelled) checkCancelled();
+  checkUnchanged();
+  std::string digest(CC_SHA256_DIGEST_LENGTH, '\0');
+  CC_SHA256_Final(reinterpret_cast<uint8_t *>(digest.data()), &context);
+  return digest;
+}
+
 void SafetensorsCheckpoint::checkUnchanged() const { for (const auto &source : impl_->files) source->checkUnchanged(); }
 
 } // namespace splash::model

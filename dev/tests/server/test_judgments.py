@@ -1,7 +1,10 @@
+import gc
 import hashlib
 import json
 import math
 import unittest
+import weakref
+from types import SimpleNamespace
 from unittest import mock
 
 from tokenizers import (
@@ -83,6 +86,160 @@ class BoundaryCountingTokenizer(CharTokenizer):
 
 
 class JudgmentTests(HarnessTestCase):
+    def test_slot_labels_do_not_keep_evicted_tokenizers_alive(self):
+        tokenizer = CharTokenizer()
+        labels = scoring.slot_labels(tokenizer)
+        self.assertEqual(labels[:2], ("A", "B"))
+        self.assertIs(scoring.slot_labels(tokenizer), labels)
+        reference = weakref.ref(tokenizer)
+        del tokenizer
+        gc.collect()
+        self.assertIsNone(reference())
+
+    def test_systemone_pins_adapter_across_replacement_and_releases(self):
+        for fail in (False, True):
+            jobs = [
+                SimpleNamespace(adapter="example", adapter_lease=0) for _ in range(2)
+            ]
+            versions = {"example": "old"}
+            leases = {}
+            submitted = []
+
+            def command(
+                operation,
+                name="",
+                path="",
+                timeout=5.0,
+                *,
+                lease=0,
+                expiry_unix_micros=0,
+                generation=None,
+                request_deadline=None,
+            ):
+                if operation == scoring.AdapterCommandKind.PIN:
+                    leases[lease] = versions[name]
+                else:
+                    del leases[lease]
+                return {}
+
+            def submit(job):
+                submitted.append(leases[job.adapter_lease])
+                versions["example"] = "new"
+                if len(submitted) == 2:
+                    del versions["example"]
+                    if fail:
+                        raise RuntimeError("submission failed")
+
+            exchange = SimpleNamespace(
+                app=SimpleNamespace(
+                    backend=SimpleNamespace(
+                        adapter_command=command,
+                        runtime=SimpleNamespace(restart_count=0),
+                    ),
+                    response_model="model",
+                ),
+                client_disconnected=lambda: False,
+                submit=submit,
+                send_json=lambda *args: None,
+            )
+            entries = [(str(i), object(), job) for i, job in enumerate(jobs)]
+            result = SimpleNamespace(prompt_tokens=1, option_logits=(0.0, 1.0))
+            with (
+                mock.patch.object(scoring, "prepare_systemone", return_value=entries),
+                mock.patch.object(scoring, "await_done", return_value=result),
+                mock.patch.object(scoring, "systemone_answer", return_value={}),
+            ):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "submission failed"):
+                        scoring.post_systemone(exchange, {}, FOREVER)
+                else:
+                    scoring.post_systemone(exchange, {}, FOREVER)
+            self.assertEqual(submitted, ["old", "old"])
+            self.assertEqual(leases, {})
+
+    def test_systemone_release_failure_preserves_scoring_outcome(self):
+        for release_error in (
+            scoring.APIError(503, "release failed"),
+            ConnectionResetError("connection lost"),
+        ):
+            for scoring_fails in (False, True):
+                with self.subTest(
+                    release_error=type(release_error).__name__,
+                    scoring_fails=scoring_fails,
+                ):
+                    jobs = [
+                        SimpleNamespace(adapter="example", adapter_lease=0)
+                        for _ in range(2)
+                    ]
+                    entries = [(str(i), object(), job) for i, job in enumerate(jobs)]
+                    commands = []
+                    responses = []
+
+                    def command(operation, *args, **kwargs):
+                        commands.append(operation)
+                        if operation == scoring.AdapterCommandKind.RELEASE:
+                            raise release_error
+                        return {}
+
+                    def submit(job):
+                        if scoring_fails:
+                            raise RuntimeError("scoring failed")
+
+                    exchange = SimpleNamespace(
+                        app=SimpleNamespace(
+                            backend=SimpleNamespace(
+                                adapter_command=command,
+                                runtime=SimpleNamespace(restart_count=0),
+                            ),
+                            response_model="model",
+                        ),
+                        client_disconnected=lambda: False,
+                        submit=submit,
+                        send_json=lambda *args: responses.append(args),
+                    )
+                    result = SimpleNamespace(prompt_tokens=1, option_logits=(0.0, 1.0))
+                    with (
+                        mock.patch.object(
+                            scoring, "prepare_systemone", return_value=entries
+                        ),
+                        mock.patch.object(scoring, "await_done", return_value=result),
+                        mock.patch.object(
+                            scoring, "systemone_answer", return_value={"answer": 1}
+                        ),
+                    ):
+                        if scoring_fails:
+                            with self.assertRaisesRegex(RuntimeError, "scoring failed"):
+                                scoring.post_systemone(exchange, {}, FOREVER)
+                            self.assertEqual(responses, [])
+                        else:
+                            scoring.post_systemone(exchange, {}, FOREVER)
+                            self.assertEqual(
+                                responses,
+                                [
+                                    (
+                                        200,
+                                        {
+                                            "model": "model",
+                                            "answers": {
+                                                "0": {"answer": 1},
+                                                "1": {"answer": 1},
+                                            },
+                                            "usage": {
+                                                "input_tokens": 2,
+                                                "output_tokens": 0,
+                                            },
+                                        },
+                                    )
+                                ],
+                            )
+                    self.assertEqual(
+                        commands,
+                        [
+                            scoring.AdapterCommandKind.PIN,
+                            scoring.AdapterCommandKind.RELEASE,
+                        ],
+                    )
+
     def test_judgments_scores_options_without_generation(self):
         runtime = FakeRuntime(Plan(logits=(1.5, -2.25)))
         harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
@@ -123,6 +280,58 @@ class JudgmentTests(HarnessTestCase):
         self.assertEqual(
             harness.tokenizer.encode(prompt_text + "A"),
             list(request.prompt_tokens) + [ord("A")],
+        )
+
+    def test_scoring_selects_the_requested_adapter(self):
+        runtime = FakeRuntime(*(Plan(logits=(1.5, -2.25)) for _ in range(4)))
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        commands = []
+
+        def command(operation, name="", **kwargs):
+            commands.append((operation, name, kwargs["lease"]))
+            return {"version": "v1"}
+
+        harness.backend.adapter_command = mock.Mock(side_effect=command)
+        for body in (
+            judgment_body(lora_adapter="example"),
+            judgment_body(lora_adapter="base"),
+            {
+                "model": "test-model",
+                "state": "evidence",
+                "lora_adapter": "example",
+                "questions": {
+                    "q": {
+                        "type": "choice",
+                        "criteria": {"yes": "supported", "no": "not supported"},
+                    },
+                    "r": {
+                        "type": "choice",
+                        "criteria": {"yes": "supported", "no": "not supported"},
+                    },
+                },
+            },
+        ):
+            route = "/v1/systemone" if "questions" in body else "/v1/judgments"
+            status, _, payload = harness.request_and_wait("POST", route, body)
+            self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [request.frame.adapter for request in runtime.requests],
+            ["", "base", "", ""],
+        )
+        self.assertEqual(
+            [op for op, _, _ in commands],
+            [
+                scoring.AdapterCommandKind.PIN,
+                scoring.AdapterCommandKind.RELEASE,
+                scoring.AdapterCommandKind.PIN,
+                scoring.AdapterCommandKind.RELEASE,
+            ],
+        )
+        self.assertEqual(commands[0][2], commands[1][2])
+        self.assertEqual(commands[2][2], commands[3][2])
+        self.assertEqual(
+            [request.frame.adapter_lease for request in runtime.requests],
+            [commands[0][2], 0, commands[2][2], commands[2][2]],
         )
 
     def test_judgments_send_the_cache_salt(self):

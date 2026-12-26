@@ -70,6 +70,17 @@ ops::AttentionWorkspace attentionWorkspace(const RuntimeGeometry &geometry, cons
       geometry.layout);
 }
 
+ops::MoeWorkspace expertWorkspace(const QwenTargetGeometry &target, const ops::ExecutionPlans &operators,
+                                  uint32_t rows, ops::StepKind step) {
+  auto bound = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, rows, step);
+  if (target.routedLoraRank) {
+    const uint32_t adaptedRows = step == ops::StepKind::Prefill ? std::min(rows, kPrefillRows) : rows;
+    const auto adapted = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, adaptedRows, step, true);
+    for (auto field : ops::kMoeWorkspaceFields) bound.*field = std::max(bound.*field, adapted.*field);
+  }
+  return bound;
+}
+
 } // namespace
 
 TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
@@ -82,8 +93,7 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
                    .transientBytes = geometry.targetScratch.transient};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
-    shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.expertRows,
-                                       ops::StepKind::Prefill);
+    shape.moe = expertWorkspace(target, operators, target.expertRows, ops::StepKind::Prefill);
   return shape;
 }
 
@@ -96,8 +106,7 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
                                  std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
                                             geometry.layout)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
-    shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
-                                     ops::StepKind::Decode);
+    shape.moe = expertWorkspace(target, operators, target.stepRows(), ops::StepKind::Decode);
   return shape;
 }
 
@@ -192,10 +201,36 @@ PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry, const ops
   return layout;
 }
 
+StartupLoraWorkspace startupLoraWorkspace(const QwenTargetGeometry &target, bool startupAdapter, bool savedHead) {
+  uint32_t width = 0;
+  for (const auto *shapes : {&target.prefillProjections, &target.decodeProjections})
+    for (const auto &shape : *shapes)
+      if (shape.loraValues) width = std::max(width, shape.inputSize);
+  StartupLoraWorkspace result;
+  if (width) {
+    result.inputs = alignUp(bytesFor<uint16_t>(uint64_t{kPrefillRows} * width));
+  }
+  if (startupAdapter || width)
+    result.indices = alignUp(bytesFor<uint32_t>(target.lanes * SPLASH_TARGET_VERIFY_ROWS));
+  if (savedHead) {
+    const uint64_t rows = target.stepStorageRows();
+    result.savedHeadInput = alignUp(bytesFor<uint16_t>(rows * target.hiddenSize));
+    result.savedHeadOutput = alignUp(bytesFor<float>(rows * target.vocabularySize));
+  }
+  if (target.sharedExpertLora && !target.hyperConnected()) {
+    result.sharedIntermediate = alignUp(bytesFor<uint16_t>(uint64_t{kPrefillRows} * target.expertIntermediateSize));
+    result.sharedOutput = alignUp(bytesFor<uint16_t>(uint64_t{kPrefillRows} * target.hiddenSize));
+  }
+  if (target.routedLoraRank)
+    result.routed = alignUp(ops::routedLoraScratchBytes(target.moeShape(), kPrefillRows, target.routedLoraRank));
+  return result;
+}
+
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
+  const auto lora = startupLoraWorkspace(geometry.target, geometry.startupAdapter, geometry.startupSavedHead);
   return checkedAdd(prefillArenaLayout(geometry, operators).bytes,
-                    geometry.targetScratch.prefill,
+                    geometry.targetScratch.prefill + lora.bytes(),
                     "prefill scratch");
 }
 

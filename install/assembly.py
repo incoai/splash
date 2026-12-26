@@ -55,6 +55,60 @@ from . import families, gguf, hub, models
 COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
+LORA_INDEX = "adapter_model.safetensors.index.json"
+LORA_SIDECARS = {
+    "splash_base_binding.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.model",
+    "chat_template.jinja",
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+}
+
+
+def lora_names(names, read_index):
+    """Files visible to adapter admission, including any unsupported sidecars."""
+    names = set(names)
+    weights = {name for name in names if name.endswith(".safetensors")}
+    if LORA_INDEX in names:
+        index = models.read_json(read_index(LORA_INDEX))
+        mapping = index.get("weight_map")
+        if (
+            not isinstance(mapping, dict)
+            or not mapping
+            or any(
+                not isinstance(tensor, str)
+                or not tensor
+                or not isinstance(shard, str)
+                or not shard
+                or "/" in shard
+                or "\\" in shard
+                or shard in {".", ".."}
+                or not shard.endswith(".safetensors")
+                for tensor, shard in mapping.items()
+            )
+        ):
+            raise models.ModelError(f"invalid {LORA_INDEX} weight_map")
+        if set(mapping.values()) != weights:
+            raise models.ModelError(f"{LORA_INDEX} does not match the adapter shards")
+    if not weights:
+        raise models.ModelError(
+            "missing adapter_model.safetensors or adapter weight shards"
+        )
+    return (
+        weights
+        | (names & (LORA_SIDECARS | {"adapter_config.json", LORA_INDEX}))
+        | {name for name in names if name.endswith(".py")}
+    )
+
+
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
@@ -89,10 +143,20 @@ def build(models_root: Path, record, files, current=None) -> Path:
             if verify(kept) == record:
                 return kept
     encoded = models.json_bytes(record)
+    base_record = record | {
+        "files": {
+            name: entry
+            for name, entry in record["files"].items()
+            if not name.startswith("lora/")
+        }
+    }
+    base_encoded = models.json_bytes(base_record) if base_record != record else None
 
     def write(stage):
         link_files(files, stage)
         _write_durably(stage / "model.json", encoded)
+        if base_encoded is not None:
+            _write_durably(stage / "base-model.json", base_encoded)
 
     destination = models_root / ".resolved" / hashlib.sha256(encoded).hexdigest()
     _reuse_or_write(destination, write, verify)
@@ -169,11 +233,30 @@ def _digest_of(path, digest):
 
 
 def verify(assembly: Path, *, full=False):
-    """The record of an assembly, or of what a selection link names, if its links hold
-    the files recorded; with full, by their content."""
-    record = _read(assembly)
-    if record is None:
+    """The record of the assembly at assembly (an entry of .resolved, or a
+    selection link to one) if it verifies: model.json has the shape build
+    records, and each assembly path still links the file it records, with
+    the recorded size and modification time (with full, the recorded
+    content). Needs no Hub access."""
+    record = models.read_json(assembly / "model.json")
+    if not _well_formed(record):
         raise models.ModelError("invalid resolved model record")
+    base_files = {
+        name: entry
+        for name, entry in record["files"].items()
+        if not name.startswith("lora/")
+    }
+    # Stock assemblies without an explicit binding predate the base record.
+    if base_files != record["files"] and (
+        (assembly / "base-model.json").exists()
+        or "lora/splash_base_binding.json" in record["files"]
+    ):
+        expected = models.json_bytes(record | {"files": base_files})
+        if (assembly / "base-model.json").read_bytes() != expected:
+            raise models.ModelError("invalid resolved base model record")
+    # Compare the base record before dropping earlier releases' ctime_ns:
+    # both manifests describe the original files in the original encoding.
+    _normalize_files(record)
     verify_files(assembly, record["files"], full=full)
     return record
 
@@ -208,10 +291,14 @@ def _read(assembly):
     record = models.read_json(assembly / "model.json")
     if not _well_formed(record):
         return None
+    _normalize_files(record)
+    return record
+
+
+def _normalize_files(record):
     record["files"] = {
         name: current_file_record(entry) for name, entry in record["files"].items()
     }
-    return record
 
 
 def current_file_record(entry):

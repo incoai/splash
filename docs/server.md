@@ -214,7 +214,8 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--model` | Required | The upstream model, `OWNER/REPO`, or a GGUF's `OWNER/REPO:VARIANT`; with `--model-dir`, the name the API reports. See [upstream model loading](models.md#upstream-model-loading). |
 | `--model-dir` | None | Prepare a local GGUF file or GGUF/MLX model directory without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
-| `--lora` | None | A local PEFT LoRA adapter directory for a Hub or local model. Splash applies the adapter at runtime. See [LoRA adapters](models.md#lora-adapters). |
+| `--lora` | None | Local PEFT adapter directory applied by default at startup; see [LoRA server configuration](lora.md). |
+| `--lora-root` | None | Existing local directory enabling live adapter management beneath it; see [LoRA server configuration](lora.md). |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | The family's released DFlash2 draft | A repository or local directory with compatible DFlash2 weights. Muse Glimmer also accepts Meta's packed INT4 assistant. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
@@ -1685,8 +1686,8 @@ Allow space for the target and BF16 draft downloads: up to about 21 GB for the
 Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for
 `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model
 from 24 GB, its 11.5 GB PLE table, vision projector and draft included. Other
-variants have different sizes. Downloads use the Hugging Face cache, and
-`brew upgrade splash` keeps the installed models. Splash keeps no other copy of
+variants have different sizes. Rebuilding this checkout keeps the installed
+models. Downloads use the Hugging Face cache; Splash keeps no other copy of
 the weights on disk.
 Agents keep their sessions in their own homes
 ([files Splash writes](#files-splash-writes)).

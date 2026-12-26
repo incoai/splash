@@ -10,9 +10,12 @@
 #include "engine/Cache.hpp"
 #include "engine/NativeRuntime.hpp"
 #include "metal/CommandWatchdog.hpp"
+#include "model/LoraAdapter.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
+#include <mutex>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -20,6 +23,33 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+
+// Empty buffer handles suffice for the control-plane adapter fixtures.
+namespace splash::metal {
+MetalBuffer::MetalBuffer() = default;
+MetalBuffer::~MetalBuffer() = default;
+MetalBuffer::MetalBuffer(const MetalBuffer &) = default;
+MetalBuffer &MetalBuffer::operator=(const MetalBuffer &) = default;
+MetalBuffer::MetalBuffer(MetalBuffer &&) noexcept = default;
+MetalBuffer &MetalBuffer::operator=(MetalBuffer &&) noexcept = default;
+}
+
+// This control-plane binary does not link the model packer. Its friend entry
+// point constructs lightweight versions for exercising real registration.
+namespace splash::model {
+namespace {
+std::shared_ptr<const PreparedLoraAdapter> wireAdapter;
+}
+void attachLoraAdapter(metal::MetalBackend &, std::span<const LoraLayerTargets>,
+                       const std::filesystem::path &path, const LoraAdapterLayout &layout,
+                       QwenTargetWeightsBase &, bool, LoraGdnHeads, bool, float, ops::FloatOutput) {
+  PreparedLoraAdapter adapter;
+  adapter.fingerprint_ = path.filename().string();
+  adapter.firstAddedToken_ = layout.firstAddedToken;
+  adapter.addedTokens_ = layout.addedTokens;
+  wireAdapter = std::make_shared<PreparedLoraAdapter>(std::move(adapter));
+}
+}
 
 using namespace splash;
 using namespace splash::engine;
@@ -1457,6 +1487,434 @@ void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
   }
 }
 
+void testBaseCacheWithAndWithoutStartup() {
+  for (const bool startup : {false, true}) {
+    NativeLoopConfig config;
+    if (startup) config.startupAdapter.emplace();
+    LoopFixture fixture(config);
+    std::vector<uint32_t> matched;
+    for (uint64_t id : {1, 2, 3}) {
+      auto input = request(id);
+      if (id != 1) input.adapter = "base";
+      require(fixture.loop.receive(protocol::peer::serialize(input)), "base selection closed the loop");
+      runUntilIdle(fixture.loop);
+      for (const auto &event : fixture.events())
+        if (const auto *start = std::get_if<protocol::StartEvent>(&event); start && start->requestId == id)
+          matched.push_back(start->matchedPromptTokens);
+    }
+    require(matched == std::vector<uint32_t>{0, startup ? 0u : 64u, 64},
+            "implicit and explicit base must share a prefix only without a startup adapter");
+  }
+}
+
+void testStartupAdapterLease() {
+  uint64_t now = 1'000'000;
+  NativeLoopConfig config;
+  config.startupAdapter = NativeLoopConfig::StartupAdapter{{"new\"token", "next"}, 248077, "startup-version"};
+  config.engine.defaultAdapterInvocationTokens = std::vector<uint32_t>{1};
+  LoopFixture fixture(config);
+  fixture.clocks.emplace([&] { return now; }, [&] { return fixture.monotonic; });
+  auto &loop = fixture.loop;
+  using Kind = protocol::AdapterCommandKind;
+  const auto command = [&](uint64_t id, Kind kind, uint64_t lease, uint64_t expiry) {
+    return loop.receive(protocol::peer::serialize(
+        protocol::AdapterCommandFrame{id, kind, "", "", lease, expiry, 1'900'000}));
+  };
+  require(command(1, Kind::Pin, 42, 1'500'000), "startup pin closed the connection");
+  require(command(2, Kind::Pin, 42, 1'500'000), "duplicate pin closed the connection");
+  auto input = request(7);
+  input.adapterLease = 42;
+  require(loop.receive(protocol::peer::serialize(input)), "leased request failed");
+  runUntilIdle(loop);
+  require(loop.receive(protocol::peer::serialize(request(8))), "default request failed");
+  runUntilIdle(loop);
+  now = 1'500'000;
+  input.requestId = 9;
+  require(loop.receive(protocol::peer::serialize(input)), "expired lease closed the connection");
+  require(command(3, Kind::Pin, 43, 1'500'000), "expired pin closed the connection");
+
+  bool metadata = false, duplicate = false, hit = false, expiredRequest = false, expiredPin = false;
+  for (const auto &event : fixture.events()) {
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event)) {
+      if (status->correlationId == 1)
+        metadata = status->json ==
+                   "{\"version\":\"startup-version\",\"first_added_token\":248077,\"added_tokens\":[\"new\\\"token\",\"next\"]}";
+      if (status->correlationId == 2)
+        duplicate = status->json.find("adapter lease already exists") != std::string::npos;
+      if (status->correlationId == 3)
+        expiredPin = status->json.find("adapter lease has expired") != std::string::npos;
+    }
+    if (const auto *start = std::get_if<protocol::StartEvent>(&event); start && start->requestId == 8)
+      hit = start->matchedPromptTokens == 64;
+    if (const auto *error = std::get_if<protocol::ErrorEvent>(&event); error && error->requestId == 9)
+      expiredRequest = error->message.find("unknown adapter lease") != std::string::npos;
+  }
+  require(metadata && duplicate && hit && expiredRequest && expiredPin && loop.engineHealthy(),
+          "startup lease lost metadata, default cache identity, or expiry");
+}
+
+void testLateAdapterRelease() {
+  uint64_t now = 1'000'000;
+  NativeLoopConfig config;
+  config.startupAdapter = NativeLoopConfig::StartupAdapter{};
+  LoopFixture fixture(config);
+  fixture.clocks.emplace([&] { return now; }, [&] { return fixture.monotonic; });
+  using Kind = protocol::AdapterCommandKind;
+  require(fixture.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{1, Kind::Pin, "", "", 42, UINT64_MAX, 1'900'000})),
+          "startup pin closed the connection");
+  now = 2'000'000;
+  require(fixture.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{2, Kind::Release, "", "", 42, 0, 1'900'000})),
+          "late release closed the connection");
+  auto input = request(9);
+  input.absoluteDeadlineUnixMicros = 3'000'000;
+  input.adapterLease = 42;
+  require(fixture.loop.receive(protocol::peer::serialize(input)), "released lease closed the connection");
+  bool released = false;
+  for (const auto &event : fixture.events())
+    if (const auto *error = std::get_if<protocol::ErrorEvent>(&event); error && error->requestId == 9)
+      released = error->message.find("unknown adapter lease") != std::string::npos;
+  require(released, "late release did not remove the lease");
+}
+
+void testStartupPinRequiresAdapterAndBoundsMetadata() {
+  using Kind = protocol::AdapterCommandKind;
+  const auto pin = protocol::AdapterCommandFrame{1, Kind::Pin, "", "", 42, 1'500'000, 1'900'000};
+  LoopFixture withoutAdapter;
+  require(withoutAdapter.loop.receive(protocol::peer::serialize(pin)), "missing startup adapter closed the loop");
+  bool missing = false;
+  for (const auto &event : withoutAdapter.events())
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event))
+      missing = status->json.find("no startup adapter") != std::string::npos;
+  require(missing, "empty pin selected base without a startup adapter");
+
+  NativeLoopConfig plainConfig;
+  plainConfig.startupAdapter = NativeLoopConfig::StartupAdapter{};
+  LoopFixture plain(plainConfig);
+  require(plain.loop.receive(protocol::peer::serialize(pin)), "plain startup pin closed the loop");
+  require(plain.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{2, Kind::Release, "", "", 42, 0, 1'900'000})),
+          "startup release closed the loop");
+  auto released = request(8);
+  released.adapterLease = 42;
+  require(plain.loop.receive(protocol::peer::serialize(released)), "released lease closed the loop");
+  bool empty = false, releasedLease = false;
+  for (const auto &event : plain.events()) {
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event); status && status->correlationId == 1)
+      empty = status->json == "{}";
+    if (const auto *error = std::get_if<protocol::ErrorEvent>(&event); error && error->requestId == 8)
+      releasedLease = error->message.find("unknown adapter lease") != std::string::npos;
+  }
+  require(empty && releasedLease, "plain startup metadata or release is wrong");
+  LoopFixture restarted(plainConfig);
+  require(restarted.loop.receive(protocol::peer::serialize(released)), "stale lease closed restarted loop");
+  bool stale = false;
+  for (const auto &event : restarted.events())
+    if (const auto *error = std::get_if<protocol::ErrorEvent>(&event); error && error->requestId == 8)
+      stale = error->message.find("unknown adapter lease") != std::string::npos;
+  require(stale, "restarted loop accepted a stale lease");
+
+  NativeLoopConfig config;
+  config.startupAdapter = NativeLoopConfig::StartupAdapter{{std::string(256, '\x1f')}, 248077, "startup-version"};
+  protocol::ProtocolLimits limits;
+  limits.maxStatusJsonBytes = 128;
+  LoopFixture bounded(config, {}, limits);
+  require(bounded.loop.receive(protocol::peer::serialize(pin)), "oversized metadata closed the loop");
+  auto input = request(7);
+  input.adapterLease = 42;
+  require(bounded.loop.receive(protocol::peer::serialize(input)), "missing lease closed the loop");
+  bool refused = false, noLease = false;
+  for (const auto &event : bounded.events()) {
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event))
+      refused = status->json.find("metadata exceeds status limit") != std::string::npos &&
+                status->json.size() <= limits.maxStatusJsonBytes;
+    if (const auto *error = std::get_if<protocol::ErrorEvent>(&event))
+      noLease = error->requestId == 7 && error->message.find("unknown adapter lease") != std::string::npos;
+  }
+  require(refused && noLease && bounded.loop.engineHealthy(),
+          "oversized metadata published a lease or failed the engine");
+}
+
+void testAdapterPinPublicationAndVersion() {
+  model::LoraAdapterLayout layout;
+  layout.firstAddedToken = 100;
+  layout.addedTokens = {"new\"token"};
+  metal::MetalBackend backend("");
+  model::QwenTargetWeightsBase weights;
+  const auto makeAdapter = [&](const char *name) {
+    model::attachLoraAdapter(backend, {}, name, layout, weights, false, {}, false);
+    return std::exchange(model::wireAdapter, {});
+  };
+  const auto working = makeAdapter("/working");
+  layout.addedTokens = {std::string(400, '\x1f')};
+  const auto oversized = makeAdapter("/oversized");
+  layout.addedTokens.clear();
+  const auto plain = makeAdapter("/plain");
+
+  std::mutex mutex;
+  std::condition_variable condition;
+  unsigned notifications = 0;
+  NativeLoopConfig config;
+  config.prepareAdapter = [&](const std::filesystem::path &path, const model::AdapterReuse &,
+                              const model::AdapterOwner &) {
+    if (path == "/working") return working;
+    if (path == "/oversized") return oversized;
+    return plain;
+  };
+  protocol::ProtocolLimits limits;
+  limits.maxStatusJsonBytes = 1300;
+  LoopFixture fixture(config, {}, limits);
+  auto &loop = fixture.loop;
+  loop.setCompletionNotifier([&] {
+    std::lock_guard lock(mutex);
+    ++notifications;
+    condition.notify_one();
+  });
+  using Kind = protocol::AdapterCommandKind;
+  const auto registerAdapter = [&](uint64_t id, const char *path, uint64_t validation = 0) {
+    unsigned previous;
+    {
+      std::lock_guard lock(mutex);
+      previous = notifications;
+    }
+    require(loop.receive(protocol::peer::serialize(
+                protocol::AdapterCommandFrame{id, Kind::Register, "test", path, validation, 0, 1'900'000})),
+            "registration closed the loop");
+    {
+      std::unique_lock lock(mutex);
+      require(condition.wait_for(lock, std::chrono::seconds(3),
+                                 [&] { return notifications > previous; }),
+              "registration worker did not finish");
+    }
+    static_cast<void>(loop.tick());
+  };
+  const auto pin = [&](uint64_t id, uint64_t lease) {
+    require(loop.receive(protocol::peer::serialize(
+                protocol::AdapterCommandFrame{id, Kind::Pin, "test", "", lease, 1'500'000, 1'900'000})),
+            "pin closed the loop");
+  };
+  registerAdapter(1, "/working");
+  pin(2, 42);
+  registerAdapter(3, "/oversized");
+  require(loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{4, Kind::List, "", ""})),
+          "list closed the loop");
+  pin(5, 43);
+  auto input = request(7);
+  input.adapterLease = 43;
+  require(loop.receive(protocol::peer::serialize(input)), "request after refused replacement closed the loop");
+  runUntilIdle(loop);
+  // The physical vocabulary extends past this adapter's last valid ID (100).
+  auto badPrompt = request(8);
+  badPrompt.adapterLease = 43;
+  badPrompt.promptTokens.back() = 101;
+  auto badScore = scoreRequest(9, 2);
+  badScore.adapter = "test";
+  badScore.scoreTokens = {100, 101};
+  require(loop.receive(protocol::peer::serialize(badPrompt)) && loop.receive(protocol::peer::serialize(badScore)),
+          "tokenizer boundary closed the loop");
+  auto valid = scoreRequest(10, 2);
+  valid.adapter = "test";
+  valid.promptTokens.back() = 100;
+  valid.scoreTokens = {99, 100};
+  require(loop.receive(protocol::peer::serialize(valid)), "last logical token closed the loop");
+  runUntilIdle(loop);
+  registerAdapter(6, "/plain");
+  pin(7, 44);
+  const auto resolve = [&](uint64_t id, Kind kind, uint64_t validation) {
+    require(loop.receive(protocol::peer::serialize(
+                protocol::AdapterCommandFrame{id, kind, "", "", validation, 0, 1'900'000})),
+            "tokenizer confirmation closed the loop");
+    static_cast<void>(loop.tick());
+  };
+  registerAdapter(11, "/working", 91);
+  pin(12, 45);
+  resolve(13, Kind::Abort, 91);
+  pin(14, 46);
+  registerAdapter(15, "/working", 92);
+  resolve(16, Kind::Commit, 91);
+  pin(17, 47);
+  resolve(18, Kind::Commit, 92);
+  pin(19, 48);
+
+  bool registered = false, initialPin = false, refused = false, listed = false;
+  bool retainedPin = false, completed = false, plainPin = false;
+  bool promptRejected = false, scoreRejected = false, lastAccepted = false;
+  unsigned previousPins = 0, previews = 0;
+  bool committed = false, newPin = false, staleRefused = false;
+  for (const auto &event : fixture.events()) {
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event)) {
+      if (status->correlationId == 1)
+        registered = status->json == "{\"name\":\"test\",\"version\":\"working\"}";
+      if (status->correlationId == 2 || status->correlationId == 5) {
+        const bool matches = status->json ==
+            "{\"version\":\"working\",\"first_added_token\":100,\"added_tokens\":[\"new\\\"token\"]}";
+        if (status->correlationId == 2) initialPin = matches;
+        else retainedPin = matches;
+      }
+      if (status->correlationId == 3)
+        refused = status->json.find("adapter token metadata exceeds status limit") != std::string::npos;
+      if (status->correlationId == 4)
+        listed = status->json == "{\"adapters\":[{\"name\":\"test\",\"version\":\"working\"}]}";
+      if (status->correlationId == 7)
+        plainPin = status->json == "{\"version\":\"plain\"}";
+      const auto id = status->correlationId;
+      if (id == 11 || id == 15) previews += status->json.find("added_tokens") != std::string::npos;
+      if (id == 12 || id == 14 || id == 17) previousPins += status->json == R"({"version":"plain"})";
+      if (id == 16) staleRefused = status->json.find("unknown adapter tokenizer") != std::string::npos;
+      if (id == 18) committed = status->json == R"({"name":"test","version":"working"})";
+      if (id == 19) newPin = status->json.find("added_tokens") != std::string::npos;
+    }
+    if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId == 10)
+      lastAccepted = true;
+    if (const auto *error = std::get_if<protocol::ErrorEvent>(&event)) {
+      if (error->requestId == 8) promptRejected = error->message.find("prompt token") != std::string::npos;
+      if (error->requestId == 9) scoreRejected = error->message.find("score token") != std::string::npos;
+    }
+    if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId == 7)
+      completed = true;
+  }
+  require(promptRejected, "a leased prompt used a nonexistent token");
+  require(scoreRejected, "a named adapter scored a nonexistent token");
+  require(lastAccepted, "the last token in the selected vocabulary was refused");
+  require(previews == 2 && previousPins == 3 && staleRefused && committed && newPin,
+          "an unconfirmed, aborted or superseded tokenizer replaced the current version");
+  require(registered && initialPin && refused && listed && retainedPin && completed && plainPin &&
+              loop.engineHealthy(),
+          "PIN metadata was not bounded before publication or lost the immutable version");
+}
+
+void testAdapterAliasCapacityBeforePreparation() {
+  bool prepared = false;
+  NativeLoopConfig config;
+  config.prepareAdapter = [&](const std::filesystem::path &, const model::AdapterReuse &, const model::AdapterOwner &)
+      -> std::shared_ptr<const model::PreparedLoraAdapter> {
+    prepared = true;
+    return {};
+  };
+  protocol::ProtocolLimits limits;
+  limits.maxStatusJsonBytes = 128;
+  LoopFixture fixture(config, {}, limits);
+  using Kind = protocol::AdapterCommandKind;
+  require(fixture.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{1, Kind::Register, "test", "/adapter", 0, 0, UINT64_MAX})),
+          "capacity rejection closed the loop");
+  require(!prepared, "capacity rejection allocated an adapter");
+  require(fixture.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{2, Kind::List, "", ""})),
+          "list after capacity rejection closed the loop");
+  const auto events = fixture.events();
+  bool rejected = false, empty = false;
+  for (const auto &event : events)
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event)) {
+      if (status->correlationId == 1)
+        rejected = status->json.find("adapter alias capacity exhausted") != std::string::npos;
+      if (status->correlationId == 2)
+        empty = status->json == "{\"adapters\":[]}";
+    }
+  require(rejected && empty && fixture.loop.engineHealthy(),
+          "capacity rejection changed the registry or failed the engine");
+}
+
+void testOversizedAdapterErrorIsIsolated() {
+  NativeLoopConfig config;
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool notified = false;
+  config.prepareAdapter = [](const std::filesystem::path &, const model::AdapterReuse &, const model::AdapterOwner &)
+      -> std::shared_ptr<const model::PreparedLoraAdapter> {
+    throw std::invalid_argument("unknown tensor: " + std::string(8192, '\x1f'));
+  };
+  protocol::ProtocolLimits limits;
+  limits.maxStatusJsonBytes = 1500;
+  LoopFixture fixture(config, {}, limits);
+  auto &loop = fixture.loop;
+  loop.setCompletionNotifier([&] {
+    std::lock_guard lock(mutex);
+    notified = true;
+    condition.notify_one();
+  });
+  require(loop.receive(protocol::peer::serialize(request(7))) && loop.tick() && loop.commandInFlight(),
+          "the base request did not start a command");
+  {
+    std::lock_guard lock(mutex);
+    notified = false;
+  }
+  require(loop.receive(protocol::peer::serialize(protocol::AdapterCommandFrame{
+              8, protocol::AdapterCommandKind::Register, "invalid", "/adapter", 0, 0, UINT64_MAX})),
+          "the adapter diagnostic closed the connection");
+  {
+    std::unique_lock lock(mutex);
+    require(condition.wait_for(lock, std::chrono::seconds(3), [&] { return notified; }),
+            "the adapter worker did not notify the engine");
+  }
+  runUntilIdle(loop);
+  bool rejected = false, completed = false;
+  for (const auto &message : fixture.events()) {
+    if (const auto *reply = std::get_if<protocol::StatusJsonEvent>(&message); reply && reply->correlationId == 8)
+      rejected = reply->json.starts_with("{\"error\":\"unknown tensor: ") &&
+                 reply->json.size() <= limits.maxStatusJsonBytes;
+    if (const auto *done = std::get_if<protocol::DoneEvent>(&message); done && done->requestId == 7)
+      completed = true;
+  }
+  require(rejected && completed && loop.engineHealthy(), "the failed adapter interrupted the base request");
+}
+
+void testAdapterCommandExpiresDuringPreparation() {
+  uint64_t now = 100;
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool entered = false, release = false;
+  NativeLoopConfig config;
+  config.prepareAdapter = [&](const std::filesystem::path &, const model::AdapterReuse &, const model::AdapterOwner &)
+      -> std::shared_ptr<const model::PreparedLoraAdapter> {
+    std::unique_lock lock(mutex);
+    entered = true;
+    condition.notify_one();
+    if (!condition.wait_for(lock, std::chrono::seconds(3), [&] { return release; }))
+      throw std::runtime_error("the native loop did not release the test registration");
+    return {};
+  };
+  LoopFixture fixture(config);
+  fixture.clocks.emplace([&] { return now; }, [&] { return fixture.monotonic += fixture.clockStep; });
+  using Kind = protocol::AdapterCommandKind;
+  require(fixture.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{1, Kind::Register, "test", "/adapter", 0, 0, 200})),
+          "expired registration closed the loop");
+  {
+    std::unique_lock lock(mutex);
+    require(condition.wait_for(lock, std::chrono::seconds(3), [&] { return entered; }),
+            "the adapter worker did not start");
+  }
+  require(fixture.loop.receive(protocol::peer::serialize(request(7))),
+          "unrelated request was blocked by registration");
+  runUntilIdle(fixture.loop);
+  now = 200;
+  static_cast<void>(fixture.loop.tick());
+  require(fixture.loop.receive(protocol::peer::serialize(
+              protocol::AdapterCommandFrame{2, Kind::List, "", ""})),
+          "list after expired registration closed the loop");
+  bool expired = false, empty = false;
+  for (const auto &event : fixture.events())
+    if (const auto *status = std::get_if<protocol::StatusJsonEvent>(&event)) {
+      if (status->correlationId == 1)
+        expired = status->json.find("adapter command deadline expired") != std::string::npos;
+      if (status->correlationId == 2)
+        empty = status->json == "{\"adapters\":[]}";
+    }
+  bool completed = false;
+  for (const auto &event : fixture.events())
+    if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId == 7)
+      completed = true;
+  {
+    std::lock_guard lock(mutex);
+    release = true;
+  }
+  condition.notify_one();
+  require(expired && empty && completed, "expired preparation blocked unrelated work or was published");
+}
+
 std::span<const test::TestCase> wireTests() {
   static constexpr test::TestCase kTests[] = {
       {"testWireLifecycleAndCacheHit", testWireLifecycleAndCacheHit},
@@ -1467,6 +1925,14 @@ std::span<const test::TestCase> wireTests() {
       {"testTheHeadAndTheCallOpeningReachTheEngine", testTheHeadAndTheCallOpeningReachTheEngine},
       {"testSamplingReachesTheModel", testSamplingReachesTheModel},
       {"testPromptProgress", testPromptProgress},
+      {"testBaseCacheWithAndWithoutStartup", testBaseCacheWithAndWithoutStartup},
+      {"testStartupAdapterLease", testStartupAdapterLease},
+      {"testLateAdapterRelease", testLateAdapterRelease},
+      {"testStartupPinRequiresAdapterAndBoundsMetadata", testStartupPinRequiresAdapterAndBoundsMetadata},
+      {"testAdapterPinPublicationAndVersion", testAdapterPinPublicationAndVersion},
+      {"testAdapterAliasCapacityBeforePreparation", testAdapterAliasCapacityBeforePreparation},
+      {"testOversizedAdapterErrorIsIsolated", testOversizedAdapterErrorIsIsolated},
+      {"testAdapterCommandExpiresDuringPreparation", testAdapterCommandExpiresDuringPreparation},
       {"testCapacityFailureHasOneTerminalFrame", testCapacityFailureHasOneTerminalFrame},
       {"testFatalFramingClosesConnection", testFatalFramingClosesConnection},
       {"testInvalidLimitsAreRejectedAtConstruction", testInvalidLimitsAreRejectedAtConstruction},

@@ -35,10 +35,7 @@ Concurrent Metal work can corrupt int8 prefill and decode sums during
 validation. Setting `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` can hide writes
 between partitions of a split projection.
 
-Tests for [LoRA updates](internals.md#lora-updates) cover the standalone correction
-(`lora-projection`), loading a PEFT adapter and checking the result against
-a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
-`ane-ffn` checks that an updated dense FFN stays on the GPU.
+See the [LoRA guide](lora.md#adapter-hot-swapping) for adapter validation and real adapter pairs.
 
 `make check-native-build` builds every native test, benchmark and tool and
 runs none, then reads the compiled kernels (`make kernel-memory-check`). A

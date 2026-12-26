@@ -744,6 +744,12 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
   Fixture individual(backend, shape, kMaxLanes, float32);
   const uint32_t width = shape.valueHeads * shape.headDimension;
   const uint64_t hiddenBytes = uint64_t{kRows} * width * 2;
+  const uint64_t biasBytes = uint64_t{shape.valueHeads} * 2;
+  auto biases = backend.allocateBuffer(kMaxLanes * biasBytes, BufferStorage::Shared, "lane time biases");
+  auto *biasValues = static_cast<uint16_t *>(biases.contents());
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+    for (uint32_t head = 0; head < shape.valueHeads; ++head)
+      biasValues[lane * shape.valueHeads + head] = floatToBf16(float(lane) * 1.5F - 2.0F);
   const std::string what = caseName("replay across batches", shape, kMaxLanes, layout) +
                            (float32 ? " f32 norm" : " bf16 norm") +
                            (order == GdnHeadOrder::Tiled ? " tiled" : " grouped");
@@ -781,6 +787,8 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       auto buffers = batchBlocks.into(batched.decodeBuffers(layer));
       buffers.states = cells;
+      buffers.timeBias = biases;
+      buffers.laneTimeBias = true;
       if (tables)
         buffers.linearScratch = tables->scratch();
       prepared = GDN::addDecode(batchGraph, buffers, shape, layer, batched.cell.strides(), order, layout);
@@ -791,6 +799,7 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
                                      individual.packedStride * 2);
         single.hidden = backend.view(individual.hidden, stateLane * hiddenBytes, hiddenBytes);
         single.states = individual.laneCells(stateLane);
+        single.timeBias = backend.view(biases, lane * biasBytes, biasBytes);
         (void)GDN::addDecode(individualGraph, single, shape, layer, individual.cell.strides(), order,
                              LinearInput::Plain);
       }
@@ -945,6 +954,15 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
       changed.*member = buffer;
       encodeDecode(graph, changed, production);
     });
+  const uint64_t laneBiasBytes = uint64_t{lanes} * shape.valueHeads * 2;
+  auto laneBias = backend.allocateBuffer(laneBiasBytes, BufferStorage::Shared, "lane time biases");
+  requireExtent(backend, laneBias, laneBiasBytes, 2, "GDN lane time bias",
+                [&](CommandGraph &graph, const MetalBuffer &buffer) {
+                  GdnDecodeBuffers changed = decode;
+                  changed.timeBias = buffer;
+                  changed.laneTimeBias = true;
+                  encodeDecode(graph, changed, production);
+                });
   const uint64_t normElement = float32 ? 4 : 2;
   requireExtent(backend, decode.mixerNorm.buffer, shape.headDimension * normElement, normElement, "norm weight",
                 [&](CommandGraph &graph, const MetalBuffer &buffer) {
@@ -2187,9 +2205,18 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 2)
-      throw std::invalid_argument("usage: gdn-decode METALLIB");
+    const bool biasOnly = argc == 3 && std::string_view(argv[2]) == "lane-bias";
+    if (argc != 2 && !biasOnly)
+      throw std::invalid_argument("usage: gdn-decode METALLIB [lane-bias]");
     MetalBackend backend(argv[1]);
+    if (biasOnly) {
+      const auto &shape = kShapes[0];
+      bufferExtents(backend, shape, LinearInput::Table16, false, kMaxLanes);
+      for (const auto order : {GdnHeadOrder::Grouped, GdnHeadOrder::Tiled})
+        replayAcrossBatches(backend, shape, false, order, LinearInput::Plain);
+      std::cout << "GDN mixed lane bias: PASS\n";
+      return 0;
+    }
     rejectsInvalid(backend);
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : {1U, kMaxLanes})

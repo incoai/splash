@@ -62,6 +62,9 @@ public:
     return overlaps(other, bytes, bytes);
   }
   [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes, uint64_t otherBytes) const noexcept;
+  // Bounds-checked metadata only. A worker can partition its own unpublished
+  // shared allocation without accessing the backend or its command queue.
+  [[nodiscard]] MetalBuffer view(uint64_t offsetBytes, uint64_t lengthBytes) const;
 
 private:
   struct Impl;

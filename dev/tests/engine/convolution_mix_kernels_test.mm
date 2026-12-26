@@ -1554,6 +1554,15 @@ void logitFinishTest(MetalBackend &backend) {
                        : got[i] == -std::numeric_limits<float>::infinity();
     }
   check(ok, "logit finish: 30 tanh(l / 30) for the tokens, -inf for the padding rows");
+  const std::vector<float> infinities{-std::numeric_limits<float>::infinity(),
+                                       std::numeric_limits<float>::infinity()};
+  const MetalBuffer baseline = upload(backend, infinities);
+  CommandGraph plain;
+  ops::LogitFinish::add(plain, baseline, 2, 1, {softcap, 2});
+  run(backend, plain);
+  const auto capped = download<float>(baseline, 2);
+  check(capped[0] == -softcap && capped[1] == softcap,
+        "logit finish without an owned head softcaps infinities as before");
 }
 
 } // namespace

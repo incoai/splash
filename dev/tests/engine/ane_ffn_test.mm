@@ -432,6 +432,11 @@ void takes(const Model &mlx, const Model &gguf) {
     test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(layers, {1, 1})); }, "FFN LoRA updates",
                   "the split planned an FFN with LoRA updates");
   }
+  Projection savedDown = down;
+  savedDown.replacement.slices.emplace_back().rows = down.outputSize;
+  const std::array replaced{narrow[0], narrow[0], SwiGluProjections{&gate, &gate, &savedDown}};
+  test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(replaced, {1, 1})); }, "saved projections",
+                "the split ignored a saved down projection beyond the first two layers");
   // Units that leave the GPU or the ANE no channels.
   for (const uint32_t aneUnits : {0u, AneFfn::units(mlx.layers)})
     test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(mlx.layers, {aneUnits, aneUnits})); }, "no channels",
@@ -1375,13 +1380,15 @@ void program(MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 3 ? argv[2] : "";
-  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
-    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program\n";
+  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program" && mode != "eligibility") {
+    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program|eligibility\n";
     return 2;
   }
   try {
     MetalBackend backend(argv[1]);
-    if (mode == "kernels") {
+    if (mode == "eligibility") {
+      takes(mlxModel(backend), ggufModel(backend));
+    } else if (mode == "kernels") {
       std::vector<float> sign(ANE_FFN_INTERMEDIATE_BLOCK);
       for (float &value : sign) value = rng() & 1 ? -1.0f : 1.0f;
       const MetalBuffer signs = upload(backend, sign);

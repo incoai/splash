@@ -24,6 +24,7 @@
 #include "metal/abi/Gguf.h"
 #include "model/LoraAdapter.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Embedding.hpp"
 #include "ops/Lora.hpp"
 
 #include <algorithm>
@@ -1368,17 +1369,200 @@ void adapter(MetalBackend &backend) {
   section("adapter: a GGUF's GDN out_proj takes A's columns in the tiled value-head order, an MLX's as they are");
 }
 
+void savedProjectionRows(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t n = 64, k = 64, rows = 2;
+  const std::vector<float> base(n * k, 0.03125f), saved(n * k, 0.0625f);
+  const auto savedWeights = bf16Buffer(backend, saved);
+  for (const int mode : {0, 1, 2}) {
+    Projection p = projection({QuantizedSegment::floats(n, k, upload(backend, base.data(), base.size() * 4))});
+    p.replacement.slices.push_back({0, mode == 2 ? n / 2 : n, k, savedWeights, {}, false});
+    const auto plan = linear.plan(p, rows, LinearEpilogue::Residual);
+    const auto storage = plan.storageRows();
+    const Scratch scratch(backend, scratchSize(linear, plan, p, rows));
+    const Guarded input = rowsOf(backend, std::vector<float>(rows * k, 0.5f), k, rows, storage);
+    const Guarded residual = rowsOf(backend, std::vector<float>(rows * n, 0.25f), n, rows, storage);
+    const Guarded output(backend, uint64_t{storage} * n * 2, 0xFF);
+    const LinearLoraRows mixed[]{{1, nullptr, {}, 0, nullptr, &p.replacement}, {1}};
+    CommandGraph graph;
+    static_cast<void>(linear.add(
+        graph, {.input = input.view, .output = output.view, .residual = residual.view, .scratch = scratch.bindings()},
+        p, plan, nullptr, mode == 1 ? std::span<const LinearLoraRows>(mixed) : std::span<const LinearLoraRows>{}));
+    uint32_t products = 0, replacements = 0;
+    for (const auto &dispatch : graph.dispatches()) {
+      products += dispatch.pipelineName.starts_with("gguf_float");
+      replacements += dispatch.pipelineName.starts_with("lora_replace_");
+    }
+    if (products != (mode == 0 ? 0u : 1u) || replacements != 1)
+      fail("saved projection graph mode " + std::to_string(mode));
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto actual = output.halves();
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t col = 0; col < n; ++col) {
+        const bool replaced = (mode != 1 || row == 0) && (mode != 2 || col < n / 2);
+        const float expected = (replaced ? 2.0f : 1.0f) + 0.25f;
+        if (actual[row * n + col] != floatToBf16(expected))
+          fail("saved projection output mode " + std::to_string(mode));
+      }
+    if (!scratch.intact() || !input.intact() || !residual.intact() || !output.intact())
+      fail("saved projection guard");
+  }
+  section("saved projection full, mixed and partial replacements");
+}
+
+void savedEmbeddingRows(MetalBackend &backend) {
+  constexpr uint32_t width = 4, vocab = 3, rows = 4;
+  const std::vector<float> baseValues{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const std::vector<float> savedValues{11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+  const uint32_t tokens[]{2, 1, 0, 2};
+  const uint32_t indices[]{3, 1, rows};
+  const EmbeddingWeights base(vocab, width, StoredRows(bf16Buffer(backend, baseValues), GGUF_FMT_BF16));
+  const EmbeddingWeights saved(vocab, width, StoredRows(bf16Buffer(backend, savedValues), GGUF_FMT_BF16));
+  const auto tokenBuffer = upload(backend, tokens, sizeof(tokens));
+  auto output = test::sharedBuffer(backend, rows * width * sizeof(uint16_t));
+  CommandGraph graph;
+  Embedding::add(graph, tokenBuffer, base, output, rows);
+  Embedding::addOwned(graph, tokenBuffer, saved, output, rows, 3, 0, upload(backend, indices, sizeof(indices)), 0);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *actual = static_cast<const uint16_t *>(output.contents());
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t col = 0; col < width; ++col) {
+      const auto &table = row == 1 || row == 3 ? savedValues : baseValues;
+      if (actual[row * width + col] != floatToBf16(table[tokens[row] * width + col]))
+        fail("saved embedding indexed owner");
+    }
+  CommandGraph contiguous;
+  Embedding::add(contiguous, tokenBuffer, base, output, rows);
+  Embedding::addOwned(contiguous, tokenBuffer, saved, output, rows, 2, 1, {}, 0);
+  static_cast<void>(backend.submitCommandAsync(contiguous.dispatches()).wait());
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t col = 0; col < width; ++col) {
+      const auto &table = row == 1 || row == 2 ? savedValues : baseValues;
+      if (actual[row * width + col] != floatToBf16(table[tokens[row] * width + col]))
+        fail("saved embedding contiguous owner");
+    }
+  section("saved embedding owner rows");
+}
+
+// Muse's uniform Q4_K stores an fp32 scale/offset pair, not a regular
+// Q4_K header. An all-ones row of width 256 has norm 16.
+void uniformDoraNorm(MetalBackend &backend) {
+  constexpr uint32_t n = 64, k = 256;
+  const std::vector<uint8_t> codes(n * k / 2, 0x11);
+  std::vector<float> meta(2 * n), magnitudes(n, 16);
+  for (uint32_t i = 0; i < n; ++i) meta[2 * i] = 1;
+  auto base = QuantizedSegment::planes(Q4K, n, k, upload(backend, codes.data(), codes.size()), {},
+                                        upload(backend, meta.data(), meta.size() * sizeof(float)));
+  base.codes = QuantizedSegment::Codes::Uniform;
+  auto ratios = test::sharedBuffer(backend, n * sizeof(float));
+  CommandGraph graph;
+  lora::addDoraRatios(graph, base, bf16Buffer(backend, std::vector<float>(k)),
+                      bf16Buffer(backend, std::vector<float>(n)),
+                      upload(backend, magnitudes.data(), n * sizeof(float)), ratios, 1, 0);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *actual = static_cast<const float *>(ratios.contents());
+  for (uint32_t i = 0; i < n; ++i)
+    if (actual[i] != 1.0f) fail("uniform Q4_K DoRA norm");
+  section("uniform Q4_K DoRA norm");
+}
+
+void rotatedDoraNorm(MetalBackend &backend) {
+  constexpr uint32_t n = 64, k = GGUF_ROTATION_BLOCK, rank = 3;
+  const auto native = makeNative(Q4K, n, k, rng);
+  std::vector<float> weights;
+  const Packed packed = repack(Q4K, native, n, k, nullptr, &weights);
+  const auto base = QuantizedSegment::planes(Q4K, n, k, upload(backend, packed.w0.data(), packed.w0.size()),
+      upload(backend, packed.w1.data(), packed.w1.size()), upload(backend, packed.meta.data(), packed.meta.size()));
+  const auto a = bf16Values(rank * k, 0.2f), b = bf16Values(n * rank, 0.4f);
+  std::vector<int8_t> signs(k);
+  for (uint32_t j = 0; j < k; ++j) signs[j] = (j % 7 < 3) ? -1 : 1;
+  std::vector<float> magnitude(n, 2.0f);
+  auto ratios = test::sharedBuffer(backend, n * sizeof(float));
+  CommandGraph graph;
+  lora::addDoraRatios(graph, base, bf16Buffer(backend, a), bf16Buffer(backend, b),
+      upload(backend, magnitude.data(), n * sizeof(float)), ratios, rank, 0,
+      InputRotation{upload(backend, signs.data(), signs.size())}, 0.75f);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *actual = static_cast<const float *>(ratios.contents());
+  for (uint32_t row = 0; row < n; ++row) {
+    std::vector<double> unrotated(k);
+    for (uint32_t j = 0; j < k; ++j) unrotated[j] = weights[uint64_t{row} * k + j];
+    for (uint32_t stride = 1; stride < k; stride *= 2)
+      for (uint32_t block = 0; block < k; block += 2 * stride)
+        for (uint32_t j = 0; j < stride; ++j) {
+          const double x = unrotated[block + j], y = unrotated[block + stride + j];
+          unrotated[block + j] = x + y;
+          unrotated[block + stride + j] = x - y;
+        }
+    double norm = 0;
+    for (uint32_t j = 0; j < k; ++j) {
+      double w = 0.75 * signs[j] * unrotated[j] / 32.0;
+      for (uint32_t r = 0; r < rank; ++r) w += double(b[row * rank + r]) * a[r * k + j];
+      norm += w * w;
+    }
+    if (!std::isfinite(actual[row]) || std::fabs(actual[row] - magnitude[row] / std::sqrt(norm)) > 2e-4)
+      fail("rotated DoRA norm");
+  }
+  section("rotated DoRA norm with physical signs");
+}
+
+void peftEpilogue(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t n = 64, k = 64, rank = 32;
+  std::vector<float> weights(n * k, 0.03125f), magnitude(n, 2.0f), bias(n, 0.25f), x(k, 0.5f);
+  Projection p = projection({QuantizedSegment::floats(n, k, upload(backend, weights.data(), weights.size() * 4))});
+  const Update factors = attach(backend, p, rank, {true});
+  auto &segment = p.lora.segments[0];
+  MetalBuffer ratios = test::sharedBuffer(backend, n * sizeof(float));
+  CommandGraph prepare;
+  lora::addDoraRatios(prepare, p.blocks().segments[0], p.lora.a.plane0, segment.b,
+                      upload(backend, magnitude.data(), n * 4), ratios, rank, segment.slot);
+  static_cast<void>(backend.submitCommandAsync(prepare.dispatches()).wait());
+  const auto *actualRatios = static_cast<const float *>(ratios.contents());
+  std::vector<double> expectedRatio(n);
+  for (uint32_t row = 0; row < n; ++row) {
+    double norm = 0;
+    for (uint32_t col = 0; col < k; ++col) {
+      double w = weights[row * k + col];
+      for (uint32_t r = 0; r < rank; ++r)
+        w += double(factors.b[0][row * rank + r]) * factors.a[0][r * k + col];
+      norm += w * w;
+    }
+    expectedRatio[row] = magnitude[row] / std::sqrt(norm);
+    if (std::fabs(actualRatios[row] - expectedRatio[row]) > 1e-4) fail("DoRA norm");
+  }
+  const Corrections correction = corrections(p, factors, x, 1);
+  segment.magnitudeRatio = ratios;
+  const auto dora = run(backend, linear, linear.plan(p, 1), p, x, {}, "DoRA");
+  segment.magnitudeRatio = {};
+  segment.bias = upload(backend, bias.data(), n * 4);
+  const auto biased = run(backend, linear, linear.plan(p, 1), p, x, {}, "B bias");
+  for (uint32_t row = 0; row < n; ++row) {
+    const double base = k * 0.03125 * 0.5;
+    const double wantDora = (base + correction.value[row]) * expectedRatio[row];
+    const double wantBias = base + correction.value[row] + bias[row];
+    if (std::fabs(bf16ToFloat(dora[row]) - wantDora) > 0.03) fail("DoRA output");
+    if (std::fabs(bf16ToFloat(biased[row]) - wantBias) > 0.03) fail("B bias output");
+  }
+  section("DoRA and B bias");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: lora-projection <production-and-test.metallib>\n";
+    const bool epilogue = argc == 3 && std::string_view(argv[2]) == "peft-epilogue";
+    if (argc != 2 && !epilogue) {
+      std::cerr << "usage: lora-projection <production-and-test.metallib> [peft-epilogue]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+      peftEpilogue(backend, linear);
+      uniformDoraNorm(backend);
+      rotatedDoraNorm(backend);
+      savedEmbeddingRows(backend);
+      savedProjectionRows(backend, linear);
+      if (epilogue) return failures ? 1 : 0;
       updates(backend, linear);
       zeroUpdate(backend, linear);
       rounding(backend, linear);

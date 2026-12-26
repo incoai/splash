@@ -579,6 +579,50 @@ void testACommandHoldsOnePriorityTier() {
   }
 }
 
+void testRoutedPrefillOwnersStayApart() {
+  const int firstVersion = 1, secondVersion = 2;
+  DenseSim sim;
+  sim.lane(1, 0, 100);
+  sim.lane(2, 0, 100);
+  sim.lane(3, 0, 100);
+  sim.lane(4, 0, 100);
+  sim.shapes = {{.requestId = 2, .routedAdapter = &firstVersion},
+                {.requestId = 3, .routedAdapter = &firstVersion, .adapterActivation = 50}};
+  const BatchPlan before = sim.plan();
+  require(before.width() == 3 && before.items[0].requestId == 1 &&
+              before.items[1].requestId == 3 && before.items[1].tokenCount == 50 && before.items[2].requestId == 4,
+          "ordinary and pre-activation lanes did not stay apart from routed owners");
+  sim.run(before);
+  sim.scheduler.cancel(1);
+  sim.scheduler.cancel(4);
+  sim.lane(5, 0, 50);
+  const BatchPlan after = sim.plan();
+  require(after.width() == 2 && after.items[0].requestId == 3 && after.items[1].requestId == 2,
+          "an activated lane did not join routed owners apart from an ordinary lane");
+  sim.run(after);
+  sim.scheduler.cancel(2);
+  sim.scheduler.cancel(3);
+  require(sim.plan().items.front().requestId == 5, "the deferred ordinary lane did not progress");
+
+  DenseSim admission;
+  for (uint64_t id = 1; id <= 3; ++id)
+    admission.scheduler.submit(request(id, 100));
+  admission.shapes = {{.requestId = 2, .routedAdapter = &firstVersion}};
+  const std::array candidates{PrefillAdmission{1, 0}, PrefillAdmission{2, 0}, PrefillAdmission{3, 0}};
+  require(admission.scheduler.prefillAdmissionOrder(candidates, admission.in()) == std::vector<uint64_t>({1, 3}),
+          "admission mixed routed and ordinary owners");
+
+  DenseSim routed;
+  for (uint64_t id = 1; id <= 3; ++id)
+    routed.lane(id, 0, 100);
+  routed.shapes = {{.requestId = 1, .routedAdapter = &firstVersion},
+                   {.requestId = 2, .routedAdapter = &secondVersion},
+                   {.requestId = 3, .routedAdapter = &firstVersion}};
+  const BatchPlan separate = routed.plan();
+  require(separate.width() == 2 && separate.items[0].requestId == 1 && separate.items[1].requestId == 3,
+          "routed versions with different layer coverage shared one prefill command");
+}
+
 // The tier admission can select is set by the lanes that prefill or decode,
 // not by those waiting for a mask or for admission.
 void testHighestRunnablePriority() {
@@ -3079,6 +3123,7 @@ constexpr test::TestCase kTests[] = {
     {"testAUnitsWaitEndsWithItsReason", testAUnitsWaitEndsWithItsReason},
     {"testAUnitsWaitLastsOneUnitsTime", testAUnitsWaitLastsOneUnitsTime},
     {"testACommandHoldsOnePriorityTier", testACommandHoldsOnePriorityTier},
+    {"testRoutedPrefillOwnersStayApart", testRoutedPrefillOwnersStayApart},
     {"testHighestRunnablePriority", testHighestRunnablePriority},
     {"testResourceSuspensionReplaysFromCache", testResourceSuspensionReplaysFromCache},
     {"testAdmissionStartsTheLanesOfTheNextCommand", testAdmissionStartsTheLanesOfTheNextCommand},

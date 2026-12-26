@@ -123,6 +123,91 @@ class GeneratedTurnsTests(HarnessTestCase):
         self.assertEqual(self.family.decode(prompt).split(), text.split())
         return now
 
+    def test_adapter_versions_isolate_replies_and_reopen_persisted_turns(self):
+        conversation = Conversation(self, self.family, self.path)
+        app = conversation.harness.app
+        original = app.for_adapter_tokens({"version": "original"}).prompt_tokenizer
+        replacement = app.for_adapter_tokens(
+            {"version": "replacement"}
+        ).prompt_tokenizer
+        with (
+            mock.patch("server.frontend.validate_tokenizer"),
+            mock.patch("server.frontend.check_capabilities"),
+            mock.patch("server.frontend.ConstraintFactory.table"),
+        ):
+            extended = app.for_adapter_tokens(
+                {
+                    "version": "original",
+                    "first_added_token": len(app.tokenizer),
+                    "added_tokens": ["<adapter-ordinary-token-isolation-123>"],
+                }
+            ).prompt_tokenizer
+        base = app.prompt_tokenizer
+        text = original.turns.opening
+        turn = original.open_turn(text, original.encode(text), 0)
+        generated = [
+            token
+            for char in "Read the parser at once."
+            for token in original.tokens(char)
+        ]
+        expected = list(turn.tokens or ()) + generated
+        original.turns.keep(turn, generated)
+        complete = (
+            text
+            + self.family.decode(generated)
+            + self.family.chat_format.stop_tokens[-1]
+        )
+
+        def found(tokenizer):
+            return [
+                list(tokens)
+                for _, _, tokens in tokenizer.turns.find(
+                    complete, 0, 0, tokenizer._parts
+                )
+            ]
+
+        self.assertEqual(found(original), [expected])
+        self.assertEqual(found(replacement), [])
+        self.assertEqual(found(extended), [])
+        self.assertEqual(found(base), [])
+        encoded = original.encode(complete)
+        self.assertNotEqual(encoded, replacement.encode(complete))
+        self.assertEqual(replacement.encode(complete), base.encode(complete))
+        self.assertEqual(extended.encode(complete), base.encode(complete))
+
+        reopened = Conversation(self, self.family, self.path).harness.app
+        same = reopened.for_adapter_tokens({"version": "original"}).prompt_tokenizer
+        other = reopened.for_adapter_tokens({"version": "replacement"}).prompt_tokenizer
+        self.assertEqual(found(same), [expected])
+        self.assertEqual(found(other), [])
+        self.assertEqual(found(reopened.prompt_tokenizer), [])
+        self.assertEqual(same.encode(complete), encoded)
+        self.assertEqual(other.encode(complete), replacement.encode(complete))
+
+    def test_startup_adapter_reply_reuse_survives_restart_but_not_replacement(self):
+        original = Conversation(self, self.family, self.path)
+        original.harness.server.startup_adapter = True
+        original.runtime.adapter_replies.extend([{"version": "startup:old"}, {}])
+        _, held = original.turn()
+
+        cases = (
+            ("startup", "startup:old", True),
+            ("startup", "startup:new", False),
+            ("named", "named-version", False),
+            ("base", None, False),
+        )
+        for selector, version, reuses in cases:
+            with self.subTest(selector=selector, version=version):
+                restarted = self.restarted(original)
+                if selector == "startup":
+                    restarted.harness.server.startup_adapter = True
+                elif selector == "named":
+                    restarted.request["lora_adapter"] = "example"
+                if version is not None:
+                    restarted.runtime.adapter_replies.extend([{"version": version}, {}])
+                prompt, _ = restarted.turn()
+                self.assertEqual(prompt[: len(held)] == held, reuses)
+
     def test_each_familys_next_prompt_extends_the_generated_tokens(self):
         for self.family in served():
             with self.subTest(self.family.name):
