@@ -461,6 +461,13 @@ int main(int argc, char **argv) {
     testTheNamespaceNamesThePackAndTheFormat();
     metal::MetalBackend backend(argv[1]);
     const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+    // --sparse-kv-format: pages of every other format, the target's and the predictor's apart.
+    for (const model::NemoKv kv : {model::NemoKv{ops::SparseKv::Int8, ops::SparseKv::Bf16},
+                                   model::NemoKv{ops::SparseKv::Int4, ops::SparseKv::Int4}}) {
+      ResidentDecoder decoder(backend, std::filesystem::path(argv[2]) / "target", kContext, 0, kLanes, true,
+                              {floor, floor}, std::nullopt, metal::admittedWithin, {}, {}, false, 0, false, false, kv);
+      testConversationsComeBackFromTheSsd(backend, decoder);
+    }
     ResidentDecoder decoder(backend, std::filesystem::path(argv[2]) / "target", kContext, 0, kLanes, true,
                             {floor, floor});
     testConversationsComeBackFromTheSsd(backend, decoder);
