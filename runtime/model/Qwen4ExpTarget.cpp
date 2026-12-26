@@ -306,23 +306,34 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
                                 {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(rows));
   // The down projection runs the low step as its epilogue where it can, which saves a dispatch.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, rows), upPlan = linear.plan(hyper.up, rows);
-  const bool lowInDown =
-      upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, rows, ops::LinearEpilogue::HyperLow) : downPlan);
+  const bool lowInDown = (upPlan.input() == ops::LinearInput::Plain || h.lowTable) &&
+                         ops::Linear::takesHyperLow(downPlan, hyper.down, upPlan.input());
+  // The register tile's low step writes the up projection's table, apart from the one it reads.
+  const bool lowTable = lowInDown && upPlan.input() != ops::LinearInput::Plain;
+  ops::LinearScratch upScratch = scratch;
+  if (lowTable) upScratch.input = h.lowTable, upScratch.sums = h.lowSums;
+  linear.add(step.graph,
+             {.input = h.normalized, .output = h.low, .scratch = scratch,
+              .nextTable = lowTable ? h.lowTable : metal::MetalBuffer{},
+              .nextSums = lowTable ? h.lowSums : metal::MetalBuffer{}},
+             hyper.down, lowInDown ? linear.plan(hyper.down, rows, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared =
-      lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, rows, scratch, upPlan.input());
+      lowTable    ? ops::PreparedInput{h.low, upPlan.input()}
+      : lowInDown ? ops::PreparedInput{}
+                  : ops::HyperConnection::addLow(step.graph, h.low, hs, rows, scratch, upPlan.input());
+  // The mix writes the next projection's table where the up projection reads another.
   const std::optional<ops::LinearPlan> mixPlan =
-      next == ops::LinearInput::Plain ? linear.hyperMixPlan(hyper.up, rows) : std::nullopt;
+      next == ops::LinearInput::Plain || lowTable ? linear.hyperMixPlan(hyper.up, rows, next) : std::nullopt;
+  const bool mixTable = mixPlan && next != ops::LinearInput::Plain;
   if (mixPlan) {
     linear.add(step.graph,
-               {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,
-                .prepared = std::move(prepared)},
+               {.input = h.low, .output = output, .residual = h.normalized, .scratch = upScratch,
+                .nextTable = mixTable ? scratch.input : metal::MetalBuffer{},
+                .nextSums = mixTable ? scratch.sums : metal::MetalBuffer{}, .prepared = std::move(prepared)},
                hyper.up, *mixPlan);
-    return {};
+    return mixTable ? ops::PreparedInput{std::move(output), next} : ops::PreparedInput{};
   }
-  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = upScratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, rows, scratch, next);
 }
