@@ -24,6 +24,16 @@
 #include <thread>
 #include <vector>
 
+namespace splash::ane {
+
+struct HandoffTestAccess final {
+  static Handoff withEvents(std::array<metal::SharedEvent, Handoff::kLanes> events, AwakeClock::duration bound) {
+    return Handoff(std::move(events), bound);
+  }
+};
+
+} // namespace splash::ane
+
 namespace {
 
 using namespace splash;
@@ -371,6 +381,55 @@ void eventsNeverDecrease(MetalBackend &backend) {
   std::cout << "PASS a shared event never decreases\n";
 }
 
+// If event.notify() throws after start() has already handed the job to the agent, the job stays outstanding
+// until it reports (or the cancel bound expires), while a throw from start() itself leaves the handoff idle.
+void notifyFailureKeepsJobOutstanding(MetalBackend &backend) {
+  {
+    ane::Handoff handoff =
+        ane::HandoffTestAccess::withEvents({SharedEvent{}, backend.newSharedEvent()}, kBound);
+    ane::Handoff::Report heldReport;
+    const uint64_t ready = handoff.next(0), done = handoff.next(0);
+    handoff.queue(ready, done,
+                  [&](const SharedEvent &, uint64_t, uint64_t, ane::Handoff::Report report) {
+                    heldReport = std::move(report);
+                  },
+                  0);
+    require(handoff.retired() &&
+                handoff.reason().find("could not watch its ready event") != std::string::npos,
+            "notify failure did not retire handoff with ready-event reason: " + handoff.reason());
+    require(!handoff.idle(), "notify failure after start() erased the in-flight job from outstanding");
+    constexpr auto kReportDelay = std::chrono::milliseconds(40);
+    std::atomic<bool> reported{false};
+    const auto start = AwakeClock::now();
+    std::thread late([report = std::move(heldReport), kReportDelay, &reported]() mutable {
+      std::this_thread::sleep_for(kReportDelay);
+      reported.store(true, std::memory_order_release);
+      report(true);
+    });
+    handoff.cancel("unloading after notify failure");
+    const double elapsed = milliseconds(AwakeClock::now() - start);
+    const bool reportedBeforeCancelReturned = reported.load(std::memory_order_acquire);
+    late.join();
+    require(reportedBeforeCancelReturned && elapsed < milliseconds(kBound + kSlack),
+            "cancel() did not wait for the in-flight job started before notify() threw (" +
+                std::to_string(elapsed) + " ms)");
+    require(handoff.idle(), "handoff was not idle after the in-flight job reported");
+  }
+  {
+    ane::Handoff handoff(backend, kBound);
+    const uint64_t ready = handoff.next(0), done = handoff.next(0);
+    handoff.queue(ready, done,
+                  [](const SharedEvent &, uint64_t, uint64_t, ane::Handoff::Report) {
+                    throw std::runtime_error("start refused");
+                  },
+                  0);
+    require(handoff.retired() && handoff.reason().find("could not start") != std::string::npos,
+            "start failure did not retire handoff with start reason: " + handoff.reason());
+    require(handoff.idle(), "start() throw left a never-started job outstanding");
+  }
+  std::cout << "PASS ready-notify failure keeps started job outstanding until reported\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -391,6 +450,7 @@ int main(int argc, const char *argv[]) {
       }
       times(backend);
       cancels(backend);
+      notifyFailureKeepsJobOutstanding(backend);
     } catch (const std::exception &error) {
       std::cout << "FAIL " << error.what() << '\n';
       return 1;
