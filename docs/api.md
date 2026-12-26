@@ -697,14 +697,19 @@ not give: `["integer", "any"]` constrains no type, and
 - A parameter that may be a string takes the JSON its text spells only when
   that is of another declared type (an integer counts as a number); otherwise
   it stays the text as written.
+- For a parameter that declares `integer` or `number`, a whole float whose
+  magnitude is at most `2^53 - 1` (`2.0`, `1e3`, `120000.0`) is written as an
+  integer; fractional floats and larger values stay floats.
 
 | Declared type | Text | Argument |
 | --- | --- | --- |
 | `integer` | `42` | `42` |
 | `integer` | `4.5` | `4.5` |
+| `number` | `2.0` | `2` |
 | `boolean` | `True` | `true` |
 | `["string", "number"]` | `12` | `12` |
 | `["string", "number"]` | `12:00` | `"12:00"` |
+| `["string", "integer"]` | `120000.0` | `120000` |
 | `["string", "integer"]` | `0800` | `"0800"` |
 | `str` | `42` | `"42"` |
 | `any` | `7` | `"7"` |
