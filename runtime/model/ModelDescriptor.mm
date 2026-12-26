@@ -1,4 +1,5 @@
 #include "ModelDescriptor.hpp"
+#include "Fv51File.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
 #include "SafetensorsImage.hpp"
@@ -228,7 +229,9 @@ static_assert([] {
 
 // MLX, Model Optimizer and compressed-tensors checkpoints are all named safetensors.
 std::string_view sourceName(TargetSource source) {
-  return source == TargetSource::Safetensors ? "safetensors" : "GGUF";
+  if (source == TargetSource::Safetensors) return "safetensors";
+  if (source == TargetSource::Fv51) return "FV51";
+  return "GGUF";
 }
 
 // Families that the README lists under another model's name, which errors also give.
@@ -285,6 +288,12 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const QwenHybri
 // model's own window, above the context Splash serves.
 std::optional<SizeDifference> sizeDifference(NSDictionary *text, const Inkling2LoopLayout &target,
                                              TargetSource source) {
+  if (source == TargetSource::Fv51 && [text[@"model_type"] isEqual:@"neutrino2"]) {
+    // Fermion's flat neutrino2 config omits layer/head dimensions and states
+    // the unpadded vocabulary size at vocab_size; tensor shapes are checked
+    // when the FV51 header opens (Fv51File.mm).
+    return sizeDifference(text, target.family, source, {{"vocab_size", target.vocabularyTokens}});
+  }
   return sizeDifference(text, target.family, source,
                         {{"hidden_size", target.hiddenSize},
                          {"num_hidden_layers", target.weightLayers},
@@ -427,6 +436,16 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
 void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  if (source == TargetSource::Fv51 && [text[@"model_type"] isEqual:@"neutrino2"]) {
+    if (text[@"eos_token_id"])
+      requireNumbers(text, name, "text config", {{"eos_token_id", target.stopTokens.ids[0]}});
+    if (text[@"max_position_embeddings"]) {
+      const uint64_t limit = requireWhole(text[@"max_position_embeddings"], "text config max_position_embeddings");
+      if (!limit || limit > target.modelContextTokens)
+        throw unsupportedModel("text config max_position_embeddings out of Inkling-2-Mini range");
+    }
+    return;
+  }
   requireNumbers(text, name, "text config",
                  {{"unpadded_vocab_size", target.vocabularyTokens},
                   {"sliding_window_size", target.slidingWindow},
@@ -1159,8 +1178,9 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
                                     NSDictionary *draft) {
-  // A flat config holds the text model's keys at its top level.
-  bool flat = false;
+  // A flat config holds the text model's keys at its top level; Fermion's FV51 Neutrino-2 uses model_type "neutrino2".
+  const bool fv51Neutrino2 = targetFormat == "fv51" && [config[@"model_type"] isEqual:@"neutrino2"];
+  bool flat = fv51Neutrino2;
   forEachFamily([&](const auto &layout) {
     flat = flat || (layout.flatConfig && [config[@"model_type"] isEqual:@(std::string(layout.modelType).c_str())]);
   });
@@ -1179,16 +1199,23 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // "mlx-affine" names every safetensors target, as installations record it.
   if (targetFormat == "mlx-affine") targetSource = TargetSource::Safetensors;
   else if (targetFormat == "gguf") targetSource = TargetSource::Gguf;
+  else if (targetFormat == "fv51") targetSource = TargetSource::Fv51;
   else throw std::invalid_argument("unsupported target source format: " + std::string(targetFormat));
   // Families may share a model type, so the sizes choose; a refusal reports the family that matches furthest.
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
-  forEachFamily([&](const auto &layout) {
-    if (!readsModelType(layout, type) || layout.flatConfig != flat || target) return;
-    auto difference = sizeDifference(text, layout, targetSource);
-    if (!difference) target = layout;
-    else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);
-  });
+  if (fv51Neutrino2) {
+    Inkling2LoopLayout layout{};
+    if (const auto difference = sizeDifference(text, layout, targetSource)) nearest = *difference;
+    else target = layout;
+  } else {
+    forEachFamily([&](const auto &layout) {
+      if (!readsModelType(layout, type) || layout.flatConfig != flat || target) return;
+      auto difference = sizeDifference(text, layout, targetSource);
+      if (!difference) target = layout;
+      else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);
+    });
+  }
   if (!target) throw unsupportedModel(nearest ? nearest->difference : "text model type " + type);
   VisionSource visionSource;
   if (visionFormat == "none") visionSource = VisionSource::None;
@@ -1530,6 +1557,13 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
+    if (descriptor.targetSource == TargetSource::Fv51) {
+      if (targetHeaders && weights) {
+        const uint64_t fileBytes = std::filesystem::file_size(findTargetFv51(*targetHeaders));
+        *weights = gguf::WeightModes{.originalBytes = fileBytes, .autoBytes = fileBytes, .differ = false};
+      }
+      return descriptor.family();
+    }
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);

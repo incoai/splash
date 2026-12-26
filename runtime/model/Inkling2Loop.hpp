@@ -21,6 +21,10 @@
 #include <variant>
 #include <vector>
 
+namespace splash::ops {
+struct Fv51InklingWeights;
+} // namespace splash::ops
+
 namespace splash::model {
 
 struct GgufTargetPlan;
@@ -349,6 +353,7 @@ struct Inkling2LoopWeights final : QwenTargetWeightsBase {
   ops::NormWeights embeddingNorm;
   metal::MetalBuffer outputQuery;
   ops::NormWeights finalNorm;
+  std::shared_ptr<ops::Fv51InklingWeights> fv51;
 };
 
 // Throws unless the layout's values agree with each other, the shared dimensions and the kernels' constants.

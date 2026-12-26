@@ -681,7 +681,10 @@ struct Runtime::Impl {
         draftModel(value.model.draft, geometry.draft.longestBlock, value.backend, operators,
                    withoutLora(targetModel->vocabularyProjection()).leadingBits(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
-                   geometry.target.narrowDraftVocabulary),
+                   geometry.target.narrowDraftVocabulary,
+                   std::holds_alternative<Inkling2LoopWeights>(value.model.target)
+                       ? std::get<Inkling2LoopWeights>(value.model.target).fv51.get()
+                       : nullptr),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||

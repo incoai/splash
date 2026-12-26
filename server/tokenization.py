@@ -8,6 +8,7 @@ import secrets
 import sys
 import threading
 from array import array
+from pathlib import Path
 
 from tokenizers import Tokenizer
 
@@ -30,6 +31,43 @@ def load_tokenizer(directory):
     """Loads from local files alone, without the repository's code. The Mistral repair
     must be off: it would replace the folder's own split pattern."""
     # Imported here because it is slow and the engine loads meanwhile.
+    path = Path(directory)
+    if (
+        not (path / "tokenizer_config.json").exists()
+        and (path / "tokenizer.json").exists()
+    ):
+        from transformers import PreTrainedTokenizerFast
+
+        kwargs = {}
+        template = path / "chat_template.jinja"
+        if template.exists():
+            kwargs["chat_template"] = template.read_text(encoding="utf-8")
+        config_path = path / "config.json"
+        if config_path.exists():
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(config.get("max_position_embeddings"), int):
+                kwargs["model_max_length"] = config["max_position_embeddings"]
+            eos_id = config.get("eos_token_id")
+            if isinstance(eos_id, int):
+                tok_json = json.loads(
+                    (path / "tokenizer.json").read_text(encoding="utf-8")
+                )
+                eos = next(
+                    (
+                        t["content"]
+                        for t in tok_json.get("added_tokens", ())
+                        if t.get("id") == eos_id
+                    ),
+                    None,
+                )
+                if eos is not None:
+                    kwargs["eos_token"] = eos
+        return PreTrainedTokenizerFast(
+            tokenizer_file=str(path / "tokenizer.json"),
+            clean_up_tokenization_spaces=False,
+            **kwargs,
+        )
+
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(

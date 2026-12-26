@@ -41,7 +41,7 @@ template <class Use> constexpr void forEachFamily(Use use) {
 }
 
 // Zero is no source: a descriptor that leaves one unset is not valid.
-enum class TargetSource : uint8_t { Safetensors = 1, Gguf };
+enum class TargetSource : uint8_t { Safetensors = 1, Gguf, Fv51 };
 enum class VisionSource : uint8_t { Safetensors = 1, Gguf, None };
 
 // A module's update is `scale` B (A x), scale = alpha / rank, or alpha / sqrt(rank) with rsLora;

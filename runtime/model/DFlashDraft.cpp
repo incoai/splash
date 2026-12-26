@@ -84,10 +84,15 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBloc
                          const ops::ExecutionPlans &operators,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-                         ops::DraftVocabulary narrowSubset)
+                         ops::DraftVocabulary narrowSubset, const ops::Fv51InklingWeights *fv51)
     : weights_(weights), longestBlock_(longestBlock), backend_(backend), operators_(operators),
       selector_(finish.tokens, stopTokens), finish_(finish),
-      contextKvProjections_(contextKvRows(backend, weights)) {
+      contextKvProjections_(contextKvRows(backend, weights)), fv51_(fv51),
+      fv51Scratch_(fv51 ? ops::Fv51Scratch::allocateHeadOnly(
+                              backend, std::max(operators.draftBlockRows(longestBlock, 1) - 1,
+                                                ExecutionLimits::maximumBatchWidth *
+                                                    ExecutionLimits::draftProposalTokens))
+                        : ops::Fv51Scratch{}) {
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
@@ -150,6 +155,7 @@ ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
 uint64_t DFlashDraft::logitFloats(const DFlashDraftStep &step, size_t index) const {
   const ops::Projection &head = vocabularies_[index].head;
   const uint32_t rows = step.holding[index] * (blockRows(static_cast<uint32_t>(step.lanes.size())) - 1);
+  if (fv51_) return uint64_t{rows} * head.outputSize;
   return uint64_t{operators_.decodeLinear().storageRows(rows, head.shape())} * head.outputSize;
 }
 
@@ -323,6 +329,15 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   }
   // The head is the target's weights, so it runs on the target's plans of a decode step, as its scratch is sized. The
   // selector reuses the table the head leaves when the layouts match.
+  if (fv51_) {
+    ops::Normalization::addRms(graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize,
+                               rows);
+    ops::Fv51::addHead(graph, *fv51_, buffers.finalHidden, buffers.logits, layout.vocabularySize, rows, fv51Scratch_,
+                       /*includeTail=*/false);
+    linear.add(graph, {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch},
+               weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+    return;
+  }
   const ops::Linear &target = operators_.decodeLinear();
   ops::PreparedInput prepared = ops::Normalization::addRms(
       graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize, rows, scratch,
