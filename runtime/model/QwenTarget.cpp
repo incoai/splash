@@ -565,6 +565,17 @@ private:
   friend class QwenTarget;
 
   void addPrefillBegin(PrefillStep &) const {}
+  void addPrefillMixerInput(PrefillStep &step, uint32_t index) const {
+    const Layer &layer = weights_.layers[index];
+    const QwenTargetPrefillBuffers &b = step.buffers;
+    step.mixerInput = std::visit(
+        [&](const auto &mixer) {
+          return ops::Normalization::addRms(step.graph, b.hidden[index & 1], layer.inputNorm, b.normalized,
+                                            geometry_.hiddenSize, step.rows, b.linearScratch,
+                                            linear(step).plan(mixer.inputProjection, step.rows).input());
+        },
+        layer.mixer);
+  }
   // A layer that outputs only its read rows puts them over its input's first rows, which its mixer has read.
   void addPrefillLayer(PrefillStep &step, uint32_t index) const {
     const Layer &layer = weights_.layers[index];
@@ -573,11 +584,8 @@ private:
     planOutputRows(step, index);
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
-          const ops::PreparedInput normalized = ops::Normalization::addRms(
-              step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
-              linear(step).plan(mixer.inputProjection, step.rows).input());
           const BlockOutput block{mixerOutput(b, mixer), input};
-          addPrefillMixer(step, mixer, normalized, block);
+          addPrefillMixer(step, mixer, step.mixerInput, block);
           return block.rows;
         },
         layer.mixer);

@@ -346,7 +346,7 @@ bool Qwen4ExpTarget::defersMixer(const PrefillStep &step, uint32_t index) const 
   return step.outputRows() > HYPER_CONNECTION_NORM_STREAM_ROWS && defersCombine(step, index);
 }
 
-void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+void Qwen4ExpTarget::addPrefillMixerInput(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
   const uint32_t rows = step.rows;
@@ -377,18 +377,27 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
         addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
   }
+  step.mixerInput = std::visit(
+      [&](const auto &mixer) {
+        return addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
+                      linear(step).plan(mixer.inputProjection, step.rows).input());
+      },
+      layer.mixer);
+  // The mix just written is what the draft reads as the previous layer's output.
+  if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
+}
+
+void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const Qwen4Scratch &h = step.scratch;
+  const Qwen4ExpLayerWeights &layer = *applications_[index];
+  planOutputRows(step, index);
   std::visit(
       [&](const auto &mixer) {
-        const ops::PreparedInput input =
-            addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
-                   linear(step).plan(mixer.inputProjection, step.rows).input());
-        // The mix just written is what the draft reads as the previous layer's output.
-        if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
-        planOutputRows(step, index);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
-          addPrefillMixer(step, mixer, input, {h.branch, {}});
+          addPrefillMixer(step, mixer, step.mixerInput, {h.branch, {}});
         else
-          addPrefillMixer(step, mixer, input, {h.branch, {}},
+          addPrefillMixer(step, mixer, step.mixerInput, {h.branch, {}},
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);

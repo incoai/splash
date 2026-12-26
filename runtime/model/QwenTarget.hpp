@@ -494,6 +494,8 @@ protected:
     }
     // Read rows alone run on the GPU.
     [[nodiscard]] bool splitsFfn() const noexcept { return aneFfn && readRows.empty(); }
+    // The layout of the next mixer's normalized rows, from the layer's input to its mixer.
+    ops::PreparedInput mixerInput{};
     std::optional<ops::MoePlan> moe{};
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
@@ -570,6 +572,7 @@ protected:
       const uint32_t attentionLayer = steps.front().attentionLayer;
       for (size_t at = 0; at < steps.size(); ++at) {
         if (split && index > range.first) endLayer(at, index - 1);
+        layers.addPrefillMixerInput(steps[at], index);
         layers.addPrefillLayer(steps[at], index);
       }
       const ops::BlockMoeWeights *ffn = layers.moe(index);
@@ -623,6 +626,8 @@ protected:
   void requireLayers(size_t layers, size_t attentionLayers) const;
   void requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const;
 
+  // A family whose mixers' inputs the Neural Engine may project writes them here, ahead of their layer.
+  void addPrefillMixerInput(PrefillStep &, uint32_t) const {}
   // `normalized` must have the input projection's layout; `blocks` holds one list per sequence.
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;

@@ -82,6 +82,7 @@ private:
                                                      QwenPrefillLayers layers) const;
   // The final mix goes to hidden[1], or to a decode step's final hidden rows.
   void addPrefillBegin(PrefillStep &step) const;
+  void addPrefillMixerInput(PrefillStep &step, uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
   // The PLE history after capture.row rows of a sequence that starts at `rowBegin` of the scratch.
   void addCaptureHistory(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rowBegin,
