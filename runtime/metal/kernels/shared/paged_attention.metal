@@ -57,7 +57,8 @@ inline void splash_attention_reduce_phase(
     return;
   const bfloat value = splash_attention_reduce_row<QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS,
                                                    SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead), HeadDim, Window>(
-      partials, statistics, tile, split_count, params.trees != 0, sequence.committed_tokens, fused_row,
+      partials, statistics, tile, split_count, params.trees != 0, sequence.committed_tokens,
+      params.trees == 2 ? sequence.committed_tokens + sequence.row_bound : 0, fused_row,
       thread_index, weights, group_values, splash_group_sinks<QueryHeadsPerKVHead>(group.x, sinks)...);
   const SplashAttentionOutput place = splash_attention_output(
       params, s, rows, tile.first_position - sequence.committed_tokens + fused_row / QueryHeadsPerKVHead);

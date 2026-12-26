@@ -581,6 +581,9 @@ struct ExecutionLimits final {
   static constexpr uint32_t draftContextTokens = SPLASH_DRAFT_SLIDING_WINDOW;
   static constexpr uint32_t maximumDraftTargetLayers = 8;
   static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
+  // The tokens a SoloSpec draft block writes past the committed context: its
+  // anchor and its 31 proposals.
+  static constexpr uint32_t soloSpecBlockRows = SPLASH_SOLOSPEC_BLOCK_ROWS;
   // The retained verify rows, and a last token that never receives a KV row.
   static constexpr uint32_t maximumStepTokens = targetVerifyRows + 1;
   static constexpr uint32_t minimumScoreOptions = 2;
@@ -829,6 +832,11 @@ public:
   // The default fits a model that reads no spilled K/V.
   [[nodiscard]] virtual CommandLimits commandLimits() const noexcept {
     return {.commandRows = ExecutionLimits::prefillTokenBudget};
+  }
+  // The tokens a decode command writes past its lane's committed KV rows:
+  // a verify block by default, a SoloSpec draft block for its runtime.
+  [[nodiscard]] virtual uint32_t decodeWriteRows() const noexcept {
+    return ExecutionLimits::targetVerifyRows;
   }
   // By default dense attention in one layer, with nothing read.
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes) const override {

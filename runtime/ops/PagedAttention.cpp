@@ -149,7 +149,7 @@ kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences
   kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
                              .first_sequence = 0,
                              .rows = rows.rows,
-                             .trees = rows.tree ? 1U : 0U,
+                             .trees = rows.tree ? (sequences.front().bidirectional ? 2U : 1U) : 0U,
                              .last_rows = 0,
                              .kv = layer,
                              .sequence = {},
@@ -308,7 +308,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   // The parts are compiled for the quads layout alone.
   const std::optional<ChunkPartCosts> &costs = sparse ? calibration.chunkListPart : calibration.chunkPart;
-  const bool inParts = step == StepKind::Prefill && costs;
+  // Only the tile kernel can read a block's tree across all its tiles.
+  const bool block = sequences.front().bidirectional;
+  for (const auto &sequence : sequences)
+    if (sequence.bidirectional != block)
+      throw std::invalid_argument("a dispatch cannot mix bidirectional and causal sequences");
+  const bool inParts = step == StepKind::Prefill && costs && !block;
   if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
@@ -591,6 +596,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     if (histories[s].blocks.stride && histories[s].blocks.listRows != planned[s].listRows)
       throw std::invalid_argument("attention block lists have other rows than their plan's");
     // A tree row's ancestors are a bit each, and through lists the rows need their masks too.
+    if (sequences[s].bidirectional && !rows.tree)
+      throw std::invalid_argument("bidirectional attention needs a block tree");
     if (rows.tree && (plan.chunk || planned[s].firstTile || planned[s].rows > 32))
       throw std::invalid_argument("attention tree rows take whole blocks of at most 32 rows");
     if (rows.tree && histories[s].blocks.stride)
@@ -648,7 +655,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     kv::AttentionParams params{.sequences = dispatch.sequences,
                                .first_sequence = dispatch.first,
                                .rows = rows.rows,
-                               .trees = rows.tree ? 1U : 0U,
+                               .trees = rows.tree ? (sequences.front().bidirectional ? 2U : 1U) : 0U,
                                .last_rows = last ? 1U : 0U,
                                .kv = layer,
                                .sequence = {},

@@ -32,6 +32,8 @@ struct ChunkedPrefillParams final {
   uint32_t chunk_tokens = 0;
   uint32_t chunk_stride = 0;
   uint32_t page_table_entries = 0;
+  // A draft block's tree allows each row to see the entire block.
+  bool bidirectional = false;
 };
 
 inline constexpr uint32_t kChunkedPrefillMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;

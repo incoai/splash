@@ -19,7 +19,9 @@ constexpr uint64_t kResidentAllowanceTokens = 65'536;
 constexpr uint32_t kSpillWindowPages = 64;
 
 // Every context holds its speculative rows too.
-uint64_t kvTokens(uint64_t tokens) noexcept { return tokens + model::ExecutionLimits::speculativeScratchTokens; }
+uint64_t kvTokens(const StreamedMemoryInputs &in, uint64_t tokens) noexcept {
+  return tokens + in.speculativeScratchTokens;
+}
 
 // In whole extents, the worst case over the extent sizes: the plan is made before the pool picks one.
 uint64_t extentsBytes(const kv::Layout &layout, uint64_t pages, uint64_t pageBytes) {
@@ -72,10 +74,10 @@ struct SpillFloors final {
   uint64_t indexRunwayBytes = 0;
 
   [[nodiscard]] uint64_t stagingBytes(uint64_t tokens, uint32_t buffers) const {
-    return buffers * extentsBytes(in.kvLayout, kv::pagesOf(kvTokens(tokens)), in.kvLayout.bytesPerLayerPage());
+    return buffers * extentsBytes(in.kvLayout, kv::pagesOf(kvTokens(in, tokens)), in.kvLayout.bytesPerLayerPage());
   }
   [[nodiscard]] uint64_t bytes(uint64_t tokens, uint32_t buffers) const {
-    return geometry.spillFloorBytes(kvTokens(tokens)) + kvTokens(tokens) * model::kLookupIndexTokenBytes +
+    return geometry.spillFloorBytes(kvTokens(in, tokens)) + kvTokens(in, tokens) * model::kLookupIndexTokenBytes +
            indexRunwayBytes + readerTableBytes(in, hotFloorBytes, buffers) +
            std::max(stagingBytes(tokens, buffers), hotFloorBytes);
   }
@@ -220,7 +222,7 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     const uint64_t requested = in.requestedContextTokens;
     const uint64_t tokens = !requested ? cap : spill.enabled ? std::min(cap, requested) : requested;
     const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);
-    const uint64_t pages = kvBlockPages(layout, kv::pagesOf(kvTokens(tokens)), floorBlocks);
+    const uint64_t pages = kvBlockPages(layout, kv::pagesOf(kvTokens(in, tokens)), floorBlocks);
     uint64_t budget = pages;
     while (kvCapacityPagesFor(layout, budget) < pages) ++budget;
     return budget;

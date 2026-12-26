@@ -946,9 +946,9 @@ void testContract() {
           kPageTokens};
   require(chunkedPrefillValidationError(finalCycle).empty(),
           "the final cycle's verification rows exceeded physical KV scratch");
-  ++finalCycle.committed_tokens;
+  finalCycle.committed_tokens = splash::kv::kMaximumPhysicalTokens - finalCycle.chunk_tokens + 1;
   require(chunkedPrefillValidationError(finalCycle) == "context_out_of_range",
-          "physical KV scratch exceeded its fixed fifteen-row allowance");
+          "the final cycle ran past physical KV scratch");
 }
 
 void run(const char *libraryPath) {

@@ -199,6 +199,8 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     if (!step.decode) requirePrefillStates(geometry_, sequence);
     else if (geometry_.stateLayout.auxiliaryBytes && !sequence.auxiliaryIn)
       throw std::invalid_argument("Qwen decode lane without its auxiliary state");
+    if (!step.decode && sequence.tree.contents() != chunk.sequences.front().tree.contents())
+      throw std::invalid_argument("a prefill chunk must share one tree buffer");
     step.chunks[index] = sequence.chunk;
     if (sequence.pageTables.size() != geometry_.kvLayout.blockPages())
       throw std::invalid_argument("a Qwen prefill sequence's page tables do not match its blocks' pages");
@@ -272,9 +274,13 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
 
 void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   step.readRows.clear();
-  // A decode step reads every row's logits.
+  // A decode step reads every row's logits, as does a SoloSpec draft chunk's
+  // every proposal row.
   if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows)
+      geometry_.captureSlot(index) || step.sequences.size() == step.rows ||
+      std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
+        return static_cast<bool>(sequence.tree);
+      }))
     return;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
@@ -512,6 +518,7 @@ void QwenTarget::addCapture(metal::CommandGraph &graph, uint32_t slot, metal::Me
 }
 
 void QwenTarget::addDraftCapture(const PrefillStep &step, uint32_t id, metal::MetalBuffer rows) const {
+  if (!geometry_.captureDraftRows) return;
   if (step.decode) {
     if (const auto slot = geometry_.captureSlot(id))
       addCapture(step.graph, *slot, rows, 0, step.decode->capturedTargetHidden, 0, step.rows);

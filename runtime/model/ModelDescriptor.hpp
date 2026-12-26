@@ -11,6 +11,7 @@
 #include "Qwen4Exp.hpp"
 #include "RopeScaling.hpp"
 #include "SafetensorsCheckpoint.hpp"
+#include "SoloSpec.hpp"
 #include "ops/Vision.hpp"
 
 #include <cstdint>
@@ -60,6 +61,15 @@ struct LoraAdapterLayout final {
   bool operator==(const LoraAdapterLayout &) const = default;
 };
 
+// What a SoloSpec release holds under lora/: the PEFT drafting adapter and its
+// matched LiteTree scorer. Both are recorded so a retrained pair gets a new
+// identity.
+struct SoloSpecLayout final {
+  LoraAdapterLayout adapter;
+  SoloSpecHeadConfig head;
+  bool operator==(const SoloSpecLayout &) const = default;
+};
+
 struct ModelDescriptor final {
   std::string name;
   TargetLayout target;
@@ -78,6 +88,14 @@ struct ModelDescriptor final {
   RopeScaling ropeScaling;
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<LoraAdapterLayout> lora;
+  // The target's SoloSpec release, if its lora/ folder also holds a matched
+  // LiteTree head (litetree/config.json and head.safetensors). Its adapter is
+  // then drafting-only and never applied to baseline verification, so lora is
+  // empty for it.
+  std::optional<SoloSpecLayout> soloSpec;
+  [[nodiscard]] uint32_t decodeWriteRows() const noexcept {
+    return soloSpec ? ExecutionLimits::soloSpecBlockRows : ExecutionLimits::targetVerifyRows;
+  }
 
   [[nodiscard]] bool hasVision() const noexcept {
     return visionSource != VisionSource::None;

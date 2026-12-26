@@ -1598,8 +1598,8 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
 }
 
 uint64_t Engine::workEndOf(const Request &active, const BatchItem &scheduled,
-                           bool prefill) noexcept {
-  uint64_t workEnd = active.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+                           bool prefill) const noexcept {
+  uint64_t workEnd = active.exactTokens.size() + model_.decodeWriteRows();
   if (prefill) {
     workEnd = scheduled.promptOffset + scheduled.tokenCount;
     if (active.stateBoundaryCursor < active.stateBoundaries.size())
@@ -2056,8 +2056,8 @@ Engine::LaneEnd Engine::capacityExhausted(const Request &active,
           .capacity = {active.request.images.empty() ? CapacityLimit::Memory : CapacityLimit::ImageMemory, fits}};
 }
 
-uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
-  constexpr uint64_t rows = model::ExecutionLimits::targetVerifyRows;
+uint32_t Engine::promptTokensHeld(uint64_t kvTokens) const noexcept {
+  const uint64_t rows = model_.decodeWriteRows();
   return static_cast<uint32_t>(
       std::min<uint64_t>(kvTokens > rows ? kvTokens - rows : 0, std::numeric_limits<uint32_t>::max()));
 }

@@ -15,8 +15,12 @@
 // The KV slots past the context that a block at its last position writes.
 #define SPLASH_SPECULATIVE_SCRATCH_TOKENS                                  \
   (SPLASH_TARGET_VERIFY_ROWS - 1u)
+// A SoloSpec draft block's rows (its anchor and 31 proposals): the most rows
+// any decode command writes past the committed context, which the physical
+// token bound allows for.
+#define SPLASH_SOLOSPEC_BLOCK_ROWS 32u
 #define SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS                                  \
-  (SPLASH_MAXIMUM_CONTEXT_TOKENS + SPLASH_SPECULATIVE_SCRATCH_TOKENS)
+  (SPLASH_MAXIMUM_CONTEXT_TOKENS + SPLASH_SOLOSPEC_BLOCK_ROWS)
 // draft_verify_rows takes a thread a verify row (64 x 16 = 1,024, the most),
 // and DraftTreeParams must fit in 4 KB inline.
 #define SPLASH_MAXIMUM_BATCH_WIDTH 64u

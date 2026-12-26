@@ -7,6 +7,7 @@
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
+#include "SoloSpec.hpp"
 #include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -63,6 +64,12 @@ struct LoadedModel final {
   // The memory of every image the weights below are views of.
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
+  // A SoloSpec release's target weights with its drafting adapter attached,
+  // sharing every base buffer with `target` (the adapter is off during
+  // verification). Empty for other models.
+  std::optional<TargetWeights> soloSpecTarget;
+  // The matched LiteTree head's host weights.
+  std::shared_ptr<const SoloSpecHeadWeights> soloSpecHead;
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
@@ -88,6 +95,11 @@ struct LoadedModel final {
     return std::visit([](const auto &weights) {
       return weights.actualAllocatedBytes;
     }, target);
+  }
+  // Only the drafting adapter's Metal buffers are additional; its base weights belong to the target.
+  [[nodiscard]] uint64_t draftActualAllocatedBytes() const noexcept {
+    if (!soloSpecTarget) return draft.actualAllocatedBytes;
+    return std::visit([](const auto &weights) { return weights.actualAllocatedBytes; }, *soloSpecTarget);
   }
   [[nodiscard]] const std::string &targetManifestFingerprint() const noexcept {
     return std::visit([](const auto &weights) -> const std::string & {

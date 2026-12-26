@@ -36,7 +36,10 @@ The paths an assembly links, and what reads each:
   lora/adapter_config.json, lora/adapter_model.safetensors
                          a PEFT LoRA adapter the engine applies to the
                          target as it runs (ModelDescriptor.mm,
-                         LoraAdapter.cpp)
+                         LoraAdapter.cpp), or a SoloSpec drafting adapter
+  lora/litetree/config.json, lora/litetree/head.safetensors
+                         the matched LiteTree scorer of a SoloSpec adapter
+                         (ModelDescriptor.mm, SoloSpec.mm)
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ from . import families, gguf, hub, models
 COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
+SOLOSPEC_FILES = ("litetree/config.json", "litetree/head.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {

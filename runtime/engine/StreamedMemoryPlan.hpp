@@ -43,6 +43,7 @@ struct StreamedMemoryInputs final {
   // The pages of a prefill group's rows.
   uint32_t groupPages = 0;
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  uint32_t speculativeScratchTokens = model::ExecutionLimits::speculativeScratchTokens;
 };
 
 // The share of its slots that an automatic expert store keeps however short memory is, where nothing is lent to it.

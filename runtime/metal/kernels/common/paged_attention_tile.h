@@ -77,14 +77,17 @@ inline SplashAttentionTile splash_attention_tile_part(SplashAttentionTile tile, 
 struct SplashAttentionTree {
   device const SplashTreeRow *rows;
   uint anchor;
+  uint full_end;
+  bool full_block;
 };
 
 inline SplashAttentionTree splash_attention_tree(constant SplashAttentionParams &params,
                                                  constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
                                                  device const SplashTreeRow *tree, uint first_position) {
   if (!params.trees)
-    return {nullptr, 0};
-  return {tree + rows.first + (first_position - sequence.committed_tokens), sequence.committed_tokens};
+    return {nullptr, 0, 0, false};
+  return {tree + rows.first + (first_position - sequence.committed_tokens), sequence.committed_tokens,
+          sequence.committed_tokens + sequence.row_bound, params.trees == 2};
 }
 
 // The position a tile's window starts from. A tree takes its anchor's, as a tree row's depth may be less than its row.
@@ -143,7 +146,7 @@ inline void splash_attention_page_softmax(
     device const float4 *key_scales, device const float4 *value_scales,
     uint token_start,
     uint visible_tokens, uint committed_tokens, uint active_rows,
-    bool tree, uint anchor, uint ancestors, uint depth,
+    bool tree, uint anchor, uint ancestors, uint depth, bool full_block,
     uint thread_index) {
   constexpr uint N = SplashKvPageTokens;
   constexpr uint FusedRows = RowsPerTile * QueryHeadsPerKVHead;
@@ -160,7 +163,7 @@ inline void splash_attention_page_softmax(
   if constexpr (Masked) {
     const uint query_row = fused_row / QueryHeadsPerKVHead;
     const uint causal_end =
-        committed_tokens + min(query_row, active_rows - 1) + 1;
+        full_block ? visible_tokens : committed_tokens + min(query_row, active_rows - 1) + 1;
     // Counted from `start`, one unsigned comparison tests both ends: a token before it wraps past every limit.
     const uint start = splash_attention_window_start<Window>(tree ? anchor + depth : causal_end - 1);
     const uint limit = min(visible_tokens, causal_end) - start;
@@ -346,7 +349,7 @@ inline void splash_paged_attention_tile(
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
   const bool in_tree = tree.rows != nullptr;
-  uint visible_tokens = committed_tokens + active_rows;
+  uint visible_tokens = in_tree && tree.full_block ? tree.full_end : committed_tokens + active_rows;
   uint pages = splash_attention_pages(visible_tokens);
   uint first_page = 0;
   if constexpr (Window != 0)
@@ -461,13 +464,15 @@ inline void splash_paged_attention_tile(
           page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
-          visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
+          visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth,
+          tree.full_block, thread_index);
     else
       splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true>(
           page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
-          visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
+          visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth,
+          tree.full_block, thread_index);
     if constexpr (Packed)
       pending.store(stage);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -567,7 +572,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
           uint Window, class... GroupSinks>
 inline bfloat splash_attention_reduce_row(
     device const float *partials, device const float *statistics, SplashAttentionTile whole, uint slot_stride,
-    bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float2 *weights,
+    bool tree, uint anchor, uint full_end, uint fused_row, uint thread_index, threadgroup float2 *weights,
     threadgroup float *group_values, GroupSinks... group_sinks) {
   constexpr uint PartRows = RowsPerTile / Parts;
   constexpr uint PartM = PartRows * QueryHeadsPerKVHead;
@@ -576,7 +581,7 @@ inline bfloat splash_attention_reduce_row(
           whole, fused_row / PartM, slot_stride);
   if (!tile.active)
     return bfloat(0.0f);
-  uint pages = splash_attention_pages(tile.first_position + tile.active_rows);
+  uint pages = splash_attention_pages(full_end ? full_end : tile.first_position + tile.active_rows);
   if constexpr (Window != 0)
     pages -= splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, tile.first_position));
   const uint per_split = splash_attention_pages_per_split(pages, tile.splits);

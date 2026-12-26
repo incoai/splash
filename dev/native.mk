@@ -15,7 +15,7 @@ CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
-	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
+	model-execution-plans draft-vocabulary solospec command-limits kv-page-cache draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
 	cache-property engine-sim
 # Every hash the weight tests compare against, and how to update them.
@@ -210,6 +210,7 @@ $T/operator-workspace: dev/tests/engine/operator_workspace_test.cc
 $T/execution-plans: dev/tests/engine/execution_plans_test.cc
 $T/kernel-selection: dev/tests/engine/kernel_selection_test.cc $(ENGINE_INSTRUMENTED_METAL_OBJECT)
 $T/model-execution-plans: dev/tests/engine/model_execution_plan_test.cpp
+$T/solospec: dev/tests/engine/solospec_test.cpp
 $T/draft-vocabulary: dev/tests/engine/draft_vocabulary_test.cpp
 $T/command-limits: dev/tests/engine/command_limits_test.cpp
 $T/model-configuration: dev/tests/engine/model_configuration_test.mm

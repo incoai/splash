@@ -95,7 +95,12 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
-  result.draftBytes = draftImageBytes(root / "draft", descriptor.draft);
+  if (descriptor.soloSpec)
+    result.draftBytes = loraAdapterBytes(
+        root / "lora", descriptor.soloSpec->adapter,
+        std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
+  else
+    result.draftBytes = draftImageBytes(root / "draft", descriptor.draft);
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));

@@ -515,6 +515,13 @@ void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   current.metadata.pendingPath = path;
 }
 
+void QwenStateStorage::adoptDecodeFold(uint32_t index) {
+  Lane &current = lane(index);
+  requireAssigned(current);
+  current.metadata.activeParity ^= 1;
+  current.metadata.pendingPath = 0;
+}
+
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::snapshot(uint32_t index) {
   return keep(index, lane(index).metadata.lengths,

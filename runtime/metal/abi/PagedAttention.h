@@ -165,6 +165,7 @@ static_assert(sizeof(SplashAttentionStepParams) == 48 + 4 * SPLASH_MAXIMUM_BATCH
 
 // In tile order: sequence s is entry first_sequence + s of the command's layout and of its page tables. One `kv` serves
 // the whole dispatch, because the GPU is slower to read one per sequence.
+// With `trees` 2 each row attends the whole block.
 struct SplashAttentionParams {
   uint32_t sequences;
   uint32_t first_sequence;

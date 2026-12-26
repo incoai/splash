@@ -130,10 +130,12 @@ void testAnAskedContextBoundsThePlan() {
 void testTheContextBesideMoreIsTheCapacityLessWhatItTakes() {
   ModelMemoryProfile windowed = model();
   windowed.targetKvLayout = {49, 4, 128, kv::Format::Int8, 0, false, 512, 0xffffull};
-  for (const ModelMemoryProfile &profile : {model(), windowed}) {
+  ModelMemoryProfile wide = model();
+  wide.speculativeScratchTokens = 31;
+  for (const ModelMemoryProfile &profile : {model(), windowed, wide}) {
     const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
     const EngineMemoryBreakdown &budget = plan.breakdown();
-    const uint64_t scratch = model::ExecutionLimits::speculativeScratchTokens;
+    const uint64_t scratch = profile.speculativeScratchTokens;
     require(plan.residentTokensBeside(0) == budget.kvCapacityTokens - scratch &&
                 plan.residentTokensBeside(budget.dynamicBudgetBytes) == 0,
             "the context beside nothing is not the KV capacity less the scratch");

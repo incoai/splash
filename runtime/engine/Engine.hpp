@@ -646,8 +646,8 @@ private:
   // How far a running lane's growth may reclaim. The lane that yields first takes nothing in use.
   [[nodiscard]] ReclaimClass growthClass(const Request &active) const;
   // A prefill command's KV first reaches only its first state boundary; the rest follows once that state has buffers.
-  [[nodiscard]] static uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
-                                          bool prefill) noexcept;
+  [[nodiscard]] uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
+                                          bool prefill) const noexcept;
   // Beside a lane of the same command that ended, gives that command up instead of suspending.
   [[nodiscard]] Prepared yieldLane(Request &lane, uint64_t workEnd,
                                    metal::AllocationFailure failure, double nowMilliseconds);
@@ -699,7 +699,7 @@ private:
   [[nodiscard]] std::string memoryShortfall(const Request &request,
                                             const std::optional<ResidentRoom> &room = {}) const;
   // The longest prompt that this much KV holds for a lone lane with its first output token.
-  [[nodiscard]] static uint32_t promptTokensHeld(uint64_t kvTokens) noexcept;
+  [[nodiscard]] uint32_t promptTokensHeld(uint64_t kvTokens) const noexcept;
   // Refuses a Resident start whose images and prompt cannot fit even alone, before it reclaims every cached prefix.
   [[nodiscard]] std::optional<LaneEnd> imagesRefusal(const Request &request, uint32_t restoredTokens) const;
   // Reserves room for the pixels received and those still due; false when that ended the request.

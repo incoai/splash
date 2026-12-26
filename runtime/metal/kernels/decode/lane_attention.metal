@@ -38,7 +38,7 @@ inline void splash_attention_lane_split(
     return;
   splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, false, CacheElement, Int8Queries, false,
                                true>(queries, partials, statistics, nullptr, nullptr, params, page_tables, s, rows,
-                                     group.x, part, split, {params.trees ? tree + rows.first : nullptr, anchor},
+                                     group.x, part, split, {params.trees ? tree + rows.first : nullptr, anchor, 0, false},
                                      scratch, lane, simd_group);
 }
 

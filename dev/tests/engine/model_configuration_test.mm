@@ -175,18 +175,22 @@ constexpr std::string_view kLargeMoeGgufConfig =
     R"("max_position_embeddings":262144,"num_attention_heads":32,"num_key_value_heads":2,)"
     R"("head_dim":256,"num_experts":256,"num_hidden_layers":48,"vocab_size":248320}})";
 
+void writeSource(const std::filesystem::path &root, const SourceModel &model, std::string_view adapter) {
+  std::filesystem::create_directory(root / "draft");
+  test::writeFile(root / "model.json", model.record);
+  test::writeFile(root / "config.json", model.config);
+  test::writeFile(root / "draft" / "config.json", model.draft);
+  if (!adapter.empty()) {
+    std::filesystem::create_directory(root / "lora");
+    test::writeFile(root / "lora" / "adapter_config.json", adapter);
+  }
+}
+
 // The descriptor inspection makes of model's assembly, with the LoRA adapter
 // of `adapter`, its adapter_config.json, where one is given.
 model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapter = {}) {
   const test::TemporaryDirectory root("splash-source-model");
-  std::filesystem::create_directory(root.path() / "draft");
-  test::writeFile(root.path() / "model.json", model.record);
-  test::writeFile(root.path() / "config.json", model.config);
-  test::writeFile(root.path() / "draft" / "config.json", model.draft);
-  if (!adapter.empty()) {
-    std::filesystem::create_directory(root.path() / "lora");
-    test::writeFile(root.path() / "lora" / "adapter_config.json", adapter);
-  }
+  writeSource(root.path(), model, adapter);
   return model::inspectModelRoot(root.path());
 }
 
@@ -2321,6 +2325,30 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen3.8-27B was accepted");
 }
 
+void testSoloSpecAdapter(const std::filesystem::path &fixtures) {
+  const test::TemporaryDirectory root("splash-solospec");
+  writeSource(root.path(), mlxModel(fixtures, "qwen3.8-27b"),
+              R"({"peft_type":"LORA","r":128,"lora_alpha":256,"target_modules":["o_proj","out_proj"]})");
+  const auto tree = root.path() / "lora" / "litetree";
+  test::writeFile(root.path() / "lora" / "adapter_model.safetensors", "");
+  const auto load = [&] { return model::inspectModelRoot(root.path()); };
+  require(load().lora.has_value(), "a plain output adapter was mistaken for SoloSpec");
+  std::filesystem::create_directory_symlink("missing", tree);
+  rejects(load, "litetree/config.json", "a dangling LiteTree link let a draft adapter modify the target");
+  std::filesystem::remove(tree);
+  std::filesystem::create_directory(tree);
+  rejects(load, "litetree/config.json", "a missing LiteTree config let a draft adapter modify the target");
+  std::filesystem::create_symlink("missing", tree / "config.json");
+  rejects(load, "litetree/config.json", "a dangling LiteTree config let a draft adapter modify the target");
+  std::filesystem::remove(tree / "config.json");
+  test::writeFile(tree / "config.json",
+                  R"({"K":20,"d_embed":5120,"d_h":5120,"depth":31,"hid":512,"m_h":32,"r":512,"drop":0.5,"drop_h":0.1})");
+  rejects(load, "litetree/head.safetensors", "SoloSpec without head weights passed inspection");
+  test::writeFile(tree / "head.safetensors", "");
+  const auto descriptor = load();
+  require(descriptor.soloSpec && !descriptor.lora, "SoloSpec did not keep its adapter off the target");
+}
+
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the
 // descriptor takes, and its modules' own from rank_pattern and alpha_pattern;
 // a configuration that changes what a module computes is refused by the key
@@ -2455,6 +2483,7 @@ int main(int argc, char **argv) {
     testFamilies(argv[1]);
     testOqhConfig(argv[1]);
     testLoraAdapter(argv[1]);
+    testSoloSpecAdapter(argv[1]);
     testSources();
     testOneRulePerValue(argv[1]);
     testQuantization(argv[1]);

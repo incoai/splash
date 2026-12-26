@@ -43,6 +43,9 @@ struct RuntimeGeometry final {
   DFlashDraftLayout draft;
   // Set only for a target whose K/V spills to the SSD.
   std::optional<SparseKvShape> spilledKv;
+  // A SoloSpec target drafts with itself and runs no DFlash2 draft: its decode
+  // arenas hold no draft block's rows and no draft tile's padding lanes.
+  bool selfDrafting = false;
   // The chunks of one prefill command, which share its most rows evenly.
   uint32_t prefillChunks = 1;
   bool streamedExperts = false, streamedTable = false;
@@ -65,7 +68,7 @@ struct RuntimeGeometry final {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
-                           model.target),
+                           model.soloSpecTarget ? *model.soloSpecTarget : model.target),
                 kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts);
   }
   // The same, with the cached states in the form `states` holds them.
@@ -97,7 +100,9 @@ struct RuntimeGeometry final {
     target.shardedSelection = shardedSelection;
     target.hyperStreamElement = streamElement;
     result.draft = draft;
+    result.selfDrafting = descriptor.soloSpec.has_value();
     result.target = std::move(target);
+    result.target.captureDraftRows = !result.selfDrafting;
     result.target.kvLayout.format = kvFormat;
     result.target.stateLayout.format = stateFormat;
     result.target.ropeScaling = descriptor.ropeScaling;
@@ -605,6 +610,11 @@ enum class DecodeTensor : uint32_t {
   Locations,
   // Indexed by state lane: a penalized request's penalty words.
   PenaltyState,
+  // A SoloSpec draft pass's hidden rows and logits: one draft block's rows,
+  // the head's outputs, independent of the runtime's lanes (a one-lane
+  // runtime's verify rows are fewer than the block).
+  SoloSpecHidden,
+  SoloSpecLogits,
   Count,
 };
 
@@ -656,6 +666,7 @@ constexpr uint32_t decodeTensorCount =
 // `draftLanes` is what the draft row tensors hold (draftArenaLanes), which may exceed `lanes`.
 [[nodiscard]] constexpr uint32_t decodeTensorArenaLanes(DecodeTensor tensor, uint32_t lanes,
                                                         uint32_t draftLanes) noexcept {
+  if (tensor == DecodeTensor::SoloSpecHidden || tensor == DecodeTensor::SoloSpecLogits) return 1;
   return draftRowTensor(tensor) ? draftLanes : lanes;
 }
 // The shares of a slice of `lanes` lanes. A row tensor's are kDecodeRows rows each and belong to no lane.

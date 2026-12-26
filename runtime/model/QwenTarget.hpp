@@ -111,6 +111,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the experts decode by grid lookups.
   bool moeGridLookupExperts = false;
   bool moeTrellisExperts = false;
+  // Whether the target's layers copy their outputs into the DFlash draft's
+  // captured rows. A SoloSpec target drafts with itself and loads no DFlash
+  // draft, so its prompt chunks capture none and allocate none.
+  bool captureDraftRows = true;
   // Whether a LoRA adapter updates the shared expert, which then runs as a dense FFN beside the MoE passes.
   bool sharedExpertLora = false;
   // What splitting the head's planes adds to its image, which the plan of the files does not count.
@@ -242,6 +246,11 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // A SoloSpec draft chunk's rows as a bidirectional block tree (SplashTreeRow):
+  // all rows share their ancestors' mask, and their depth is their row. None
+  // for an ordinary causal prefill; a chunk with one sets it on its every
+  // sequence.
+  metal::MetalBuffer tree;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -482,7 +491,7 @@ protected:
     std::optional<ops::AttentionPlan> attention{};
     std::optional<ops::AttentionPlan> windowedAttention{};
     [[nodiscard]] ops::AttentionRows attentionRows(bool windowed) const {
-      return {buffers.laneRows, rows, decode ? decode->tree : metal::MetalBuffer{},
+      return {buffers.laneRows, rows, decode ? decode->tree : sequences.front().tree,
               windowed ? buffers.windowedAttentionSplits : buffers.attentionSplits};
     }
     // A prompt chunk's sequences or a decode step's lanes, with the most rows any of them may hold.

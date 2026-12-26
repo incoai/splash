@@ -1,4 +1,5 @@
 #include "model/RuntimeArenas.hpp"
+#include "model/SoloSpec.hpp"
 
 #include "metal/abi/DraftAttention.h"
 #include "ops/PagedAttention.hpp"
@@ -139,8 +140,18 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
                       geometry.draftRotaryPairs()));
   // The draft's context projections share the target's scratch.
   ops::LinearScratchSize linear;
-  for (const auto &projection : geometry.target.prefillProjections)
+  for (auto projection : geometry.target.prefillProjections) {
+    // The base target still runs whole prompt chunks; only the 32-row draft pass needs LoRA scratch.
+    if (geometry.selfDrafting && projection.loraValues) {
+      linear.include(operators.linear().scratchSize(projection, kSoloSpecBlockRows));
+      projection.loraValues = 0;
+    }
     linear.include(operators.linear().scratchSize(projection, rows));
+  }
+  if (geometry.selfDrafting)
+    for (const auto &projection : geometry.target.decodeProjections)
+      if (projection.outputSize == geometry.target.vocabularySize)
+        linear.include(operators.linear().scratchSize(projection, kSoloSpecBlockRows));
   const auto &draft = geometry.draft;
   for (const ops::ProjectionShape projection :
        {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
@@ -169,6 +180,13 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
         result[index] = alignUp(each[index]) * geometry.prefillChunks;
     result[static_cast<uint32_t>(PrefillTensor::GroupCell)] =
         geometry.target.stateLayout.groupCellBytes();
+  }
+  if (geometry.selfDrafting) {
+    // No DFlash2 draft reads the target's captured rows or projects the
+    // draft's context; the SoloSpec draft pass reads its own rows.
+    for (const PrefillTensor tensor : {PrefillTensor::Captured, PrefillTensor::ContextProjected,
+                                       PrefillTensor::ContextHidden, PrefillTensor::ContextKv})
+      result[static_cast<uint32_t>(tensor)] = 0;
   }
   return result;
 }
@@ -293,6 +311,12 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
         kv::attentionListStride(shape->selectedBlocks)));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
+  if (geometry.selfDrafting) {
+    put(DecodeTensor::SoloSpecHidden,
+        bytesFor<uint16_t>(uint64_t{kSoloSpecBlockRows} * geometry.target.hiddenSize));
+    put(DecodeTensor::SoloSpecLogits,
+        bytesFor<float>(uint64_t{kSoloSpecBlockRows} * geometry.target.vocabularySize));
+  }
   return result;
 }
 
@@ -332,6 +356,7 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
 }
 
 uint32_t draftArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  if (geometry.selfDrafting) return geometry.target.lanes;
   uint32_t held = 0;
   for (uint32_t lanes = 1; lanes <= geometry.target.lanes; ++lanes)
     held = std::max(held, draftStepLanes(geometry, operators, lanes));

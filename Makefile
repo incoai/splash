@@ -201,7 +201,7 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE)
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
-ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
+ENGINE_LINKFLAGS := -framework Foundation -framework Accelerate -framework Metal -framework IOKit \
 	-framework IOSurface -framework AVFoundation -framework CoreMedia \
 	-framework CoreVideo
 ENGINE_DEPFLAGS := -MMD -MP
@@ -359,6 +359,7 @@ ENGINE_MM_SOURCES := \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
+	runtime/model/SoloSpec.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \

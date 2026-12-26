@@ -90,9 +90,11 @@ void testContract() {
       (splash::kv::kMaximumPhysicalTokens + kPageTokens - 1) / kPageTokens};
   require(chunkedPrefillValidationError(finalCycle).empty(),
           "the final cycle's verification rows exceeded physical KV scratch");
-  ++finalCycle.committed_tokens;
+  // A SoloSpec draft block gives the physical scratch its 32-row allowance.
+  finalCycle.committed_tokens = splash::kv::kMaximumLogicalTokens + SPLASH_SOLOSPEC_BLOCK_ROWS -
+                                SPLASH_TARGET_VERIFY_ROWS + 1;
   require(chunkedPrefillValidationError(finalCycle) == "context_out_of_range",
-          "physical KV scratch exceeded its fixed fifteen-row allowance");
+          "physical KV scratch exceeded its fixed 32-row allowance");
 }
 
 id<MTLBuffer> makeBuffer(id<MTLDevice> device, uint64_t bytes) {
@@ -186,6 +188,7 @@ struct Case {
   uint32_t maskWords = 0;
   // A row sees its ancestors and itself, through QSA masks only those its row mask holds. Empty: causal rows.
   std::vector<SplashTreeRow> tree;
+  bool bidirectional = false;
   std::vector<uint32_t> rowMasks;
   // The token and the row whose patterns each slot holds: its own, or for a chain of a tree's path its rows'.
   std::vector<uint32_t> tokens;
@@ -434,7 +437,7 @@ std::vector<BFloat16Bits> cpuReference(const Case &data, bool quantized) {
   for (uint32_t queryHead = 0; queryHead < shape.queryHeads(); ++queryHead) {
     uint32_t kvHead = queryHead / shape.queryHeadsPerKvHead;
     for (uint32_t row = 0; row < data.params.row_bound; ++row) {
-      uint32_t visible = data.params.committed_tokens + row + 1;
+      uint32_t visible = data.params.committed_tokens + (data.bidirectional ? data.params.row_bound : row + 1);
       std::vector<double> weights(visible);
       double maximum = -std::numeric_limits<double>::infinity();
       for (uint32_t token = 0; token < visible; ++token) {
@@ -565,7 +568,7 @@ Dispatch runLanes(id<MTLDevice> device, id<MTLCommandQueue> queue,
       std::copy(data.rowMasks.begin(), data.rowMasks.end(), static_cast<uint32_t *>(rowMasks.contents) + first[lane]);
   }
   SplashAttentionParams params{.sequences = width, .first_sequence = 0, .rows = uint32_t(rows),
-                               .trees = trees ? 1U : 0U, .last_rows = 0, .kv = data.pool->layer(kLayer),
+                               .trees = trees ? (data.bidirectional ? 2U : 1U) : 0U, .last_rows = 0, .kv = data.pool->layer(kLayer),
                                .sequence = {}, .tile_sequence = {}};
   id<MTLBuffer> layout = makeBuffer(device, width * sizeof(SplashLaneRows));
   for (uint32_t lane = 0; lane < width; ++lane) {
@@ -1138,6 +1141,19 @@ void run(const char *libraryPath) {
     raggedTrees(device, queue, pipelines, shape, 4'083, shape.sparse() ? 65 : 32, false);
     // The first eight rows end a page, which second tiles read below their first rows.
     raggedTrees(device, queue, pipelines, shape, 120, 32, true);
+    if (!shape.sparse()) {
+      // The first tile ends exactly on a page. Both split and reduce must
+      // include the page holding the remaining 24 rows of a draft block.
+      Case block = makeCase(device, shape, 24, SPLASH_SOLOSPEC_BLOCK_ROWS, 32);
+      block.bidirectional = true;
+      for (uint32_t row = 0; row < block.params.row_bound; ++row)
+        block.tree.push_back({~0u, static_cast<uint16_t>(row ? row - 1 : SPLASH_TREE_ROOT),
+                              static_cast<uint16_t>(row)});
+      fill(block);
+      const Dispatch result = dispatch(device, queue, pipelines.split, pipelines.reduce, block, 1);
+      checkOutput(block, 1, cpuReference(block, true), cpuReference(block, false), result.output,
+                  true, pipelines.splitName + "_full_block");
+    }
     if (shape.sparse()) {
       runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);
       runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true, true);
