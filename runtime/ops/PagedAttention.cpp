@@ -296,7 +296,7 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
 AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
-                                   AttentionVariant variant) {
+                                   AttentionVariant variant, bool splitFree) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   if (variant.windowTokens) layout = layout.forPage(1);
   static_cast<void>(commandRows(sequences, layout));
@@ -312,7 +312,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
-  const bool mayPair = inParts && variant.selectedBlocks && (kernel.pairFormats & kv::formatBit(layout.format));
+  const bool mayPair =
+      inParts && !splitFree && variant.selectedBlocks && (kernel.pairFormats & kv::formatBit(layout.format));
   const bool mayInt8 = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8;
   const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
@@ -320,7 +321,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                   capacity.statisticsBytes / slot.statisticsBytes);
   AttentionPlan plan(layout, queryHeads, sparse, inParts, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
-  if (inParts && !sparse && !variant.windowTokens) {
+  if (inParts && !sparse && !variant.windowTokens && !splitFree) {
     // Whole steps of a page a simdgroup.
     const uint32_t stepPages = layout.headDimension / 32;
     plan.passPages_ = calibration.chunkPassBytes / (2 * kv::kPageTokens * layout.dataBytesPerTokenHead()) /
@@ -337,7 +338,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // selected blocks where their number is known.
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
     const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
-    uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens);
+    uint32_t splits = splitFree ? 1 : attentionSplits(tiles, pages, variant.windowTokens);
     if (sparse && tiles == 1 && variant.selectedBlocks) {
       const uint64_t blocks = listBlocks(visible, chunk.chunk_tokens, variant.selectedBlocks);
       splits = std::min(splits, std::max(splash_sparse_list_splits(static_cast<uint32_t>(blocks)), 1U));
@@ -357,7 +358,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                               .splits = splits,
                                               .listRows = pairs ? kv::kAttentionPairRows : kv::kAttentionListRows};
   }
-  if (inParts) {
+  if (inParts && !splitFree) {
     const std::span<AttentionPlan::Sequence> chunk = std::span(plan.sequences_).first(plan.sequenceCount_);
     const auto partsOf = [&](size_t s, uint32_t rows) {
       return (rows * headGroup + plan.partRows(chunk[s]) - 1) / plan.partRows(chunk[s]);
@@ -391,6 +392,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       chunk[s].splits = runs.passes > 1 ? 1 : partSplits(chunk[s].rows, work, runs.fewestSplits);
       chunk[s].lastSplits = partSplits(1, lastWork, 1);
     }
+  } else if (inParts) {
+    // Split-free: every part of a sequence, its last row's alone too, reads its
+    // whole history in one split and one pass.
+    for (AttentionPlan::Sequence &sequence : std::span(plan.sequences_).first(plan.sequenceCount_))
+      sequence.splits = sequence.lastSplits = 1;
   }
   // Sparse sequences of a verify lane's tiles at most, a prompt's too, take no more splits together than fill the
   // device's threadgroups.

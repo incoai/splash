@@ -1484,7 +1484,7 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::Pag
   require(states.metadata(0).lengths == states.metadata(1).lengths, "capturing states changed the lane's lengths");
   if (plainSplit == capturingSplit) {
     requireCapturingKv(scans ? firstCaptured : end, "capturing states changed the KV of rows before them");
-    require(scans || (capturing.scoreLogits == plain.scoreLogits && bytesOf(states.window(0)) == after),
+    require(scans || (capturing.score.optionLogits == plain.score.optionLogits && bytesOf(states.window(0)) == after),
             "capturing states changed the command's logits or context window");
   }
   executor.end(401);
@@ -1517,8 +1517,9 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::Pag
                             "captured after a restore") == 32,
           "the window captured after a restore took the wrong positions from the restored window");
 
+  // The same from a state at a command's end, as a score too: a score's prefill runs split-free and rounds otherwise.
   if (scans) {
-    beginCold(executor, makeRequest(404, prompt, 1), 0);
+    beginCold(executor, scoring(404, tokens), 0);
     executor.setDraftContextPlan(404, planDraftContext(0, longer, boundaries));
     const std::vector<uint32_t> endedPages = table({prefix, pageRange(15, 50)});
     prefill(404, 0, tokens.first(split), endedPages);
@@ -1540,7 +1541,7 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::Pag
       const ModelStepResult fromEnded =
           prefill(405, secondCaptured, tokens.subspan(secondCaptured), table({endedPages, {119, 120}}), resumedBoundary)
               .first;
-      require(resumed.scoreLogits == fromEnded.scoreLogits &&
+      require(resumed.score.optionLogits == fromEnded.score.optionLogits &&
                   bytesOf(states.current(0).stateBase) == bytesOf(states.current(2).stateBase) &&
                   bytesOf(states.window(0)) == bytesOf(states.window(2)),
               "a restore from a captured state continues otherwise than one from a command that ended there");
@@ -1560,6 +1561,22 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::Pag
 
 // Two pairs of chunks, whose pages the oracle's KV pool holds where the target's experts stream.
 constexpr uint32_t kGroupFixtureRows = model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget;
+
+// A read (RequestReadPrompt) ends with its prompt: it selects no token and waits for no mask.
+void requireReadEndsWithItsPrompt(model::Runtime &executor, std::span<const uint32_t> chat) {
+  constexpr uint32_t rows = 2 * kv::kPageTokens;
+  std::vector<uint32_t> prompt(rows);
+  for (uint32_t index = 0; index < rows; ++index) prompt[index] = chat[index % chat.size()];
+  EngineRequest read = makeRequest(420, prompt, 0);
+  read.flags = RequestReadPrompt;
+  beginCold(executor, read, 0);
+  executor.setDraftContextPlan(read.id, planDraftContext(0, rows, {}));
+  const ModelStepResult result = prefillChunk(executor, read.id, 0, prompt, pageRange(0, rows / kv::kPageTokens));
+  require(result.failure.empty() && result.finished && result.outputTokens.empty() && !result.firstToken &&
+              !waitsForMask(result.nextDecodeStage),
+          "a read did not end with its prompt");
+  executor.end(read.id);
+}
 
 // A prefill group (a command of more than a chunk's rows, run layer by layer) leaves what commands of its chunks leave,
 // bit for bit.
@@ -1637,7 +1654,7 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
     executor.end(chunks);
     start(grouped, image);
     const ModelStepResult group = prefill(grouped, 0, rows);
-    require(group.scoreLogits == last.scoreLogits, which + ": its score logits differ from its chunks'");
+    require(group.score.optionLogits == last.score.optionLogits, which + ": its score logits differ from its chunks'");
     require(kvBytes() == chunkedKv, which + ": its KV differs from its chunks'");
     require(states.metadata(0).lengths == chunkedLengths && bytesOf(states.current(0).stateBase) == chunkedCell,
             which + ": its GDN cell, PLE history or lengths differ from its chunks'");
@@ -1724,15 +1741,15 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
   const std::array<Part, 1> secondChunk{{{1, secondCut, secondRows}}};
   const std::vector<ModelStepResult> firstCommand = command({511, 512}, firstChunk);
   const std::vector<ModelStepResult> secondCommand = command({511, 512}, secondChunk);
-  const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].scoreLogits),
-                                              laneState(1, secondCommand[0].scoreLogits)};
+  const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].score.optionLogits),
+                                              laneState(1, secondCommand[0].score.optionLogits)};
   executor.end(511);
   executor.end(512);
   startLanes({521, 522});
   const std::array<Part, 2> together{{{0, 0, firstRows}, {1, 0, secondRows}}};
   const std::vector<ModelStepResult> grouped = command({521, 522}, together);
   for (uint32_t lane = 0; lane < 2; ++lane) {
-    const LaneState state = laneState(lane, grouped[lane].scoreLogits);
+    const LaneState state = laneState(lane, grouped[lane].score.optionLogits);
     const LaneState &chunked = chunkedLanes[lane];
     const std::string which = "lane " + std::to_string(lane) + " of a two-lane prefill group";
     require(!state.scores.empty() && state.scores == chunked.scores,
@@ -1830,7 +1847,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
                 "a prefill command's pass failed");
         if (pass + 1 < split)
           require(!results[0].consumedPromptTokens && results[0].capturedStates.empty() &&
-                      results[0].scoreLogits.empty() && !results[0].finished,
+                      results[0].score.optionLogits.empty() && !results[0].finished,
                   "a pass before a command's last committed something");
         else
           last = std::move(results[0]);
@@ -1839,7 +1856,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
       require(last.consumedPromptTokens == rows, "a command's last pass did not commit its rows");
     }
     require(captured.size() == capturedAt.size(), "a command did not capture its states");
-    Run result{last.scoreLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
+    Run result{last.score.optionLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
                committedState(states, 0).rings, bytesOf(states.window(0)), {}};
     for (const uint32_t page : pageTable)
       for (const auto &tensor : pages.spans(page)) {
@@ -1956,7 +1973,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
         require(std::ranges::all_of(results,
                                     [](const ModelStepResult &result) {
                                       return !result.consumedPromptTokens && result.capturedStates.empty() &&
-                                             result.scoreLogits.empty() && !result.finished;
+                                             result.score.optionLogits.empty() && !result.finished;
                                     }),
                 "a pass before a two-lane command's last committed something");
       else
@@ -1969,7 +1986,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
                   last[lane].capturedStates.size() == laneCaptures[lane].size(),
               "a two-lane command's last pass did not commit a lane's rows and states");
       LaneRun &run = runs[lane];
-      run.scores = last[lane].scoreLogits;
+      run.scores = last[lane].score.optionLogits;
       for (const uint32_t page : lanePages[lane])
         for (const auto &tensor : pages.spans(page)) {
           const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
@@ -4024,10 +4041,10 @@ void requirePromptEndsShareOneHead(model::Runtime &executor, std::span<const uin
                   which + " selected another first token than lane 0");
           continue;
         }
-        require(result.scoreLogits.size() == options.size(), which + " returned no score logits");
+        require(result.score.optionLogits.size() == options.size(), which + " returned no score logits");
         for (size_t option = 0; option < options.size(); ++option)
-          require(std::fabs(result.scoreLogits[option] - first.scoreLogits[option]) <=
-                      1e-3F * std::max(1.0F, std::fabs(first.scoreLogits[option])),
+          require(std::fabs(result.score.optionLogits[option] - first.score.optionLogits[option]) <=
+                      1e-3F * std::max(1.0F, std::fabs(first.score.optionLogits[option])),
                   which + " read other score logits than lane 0");
       }
       for (const ModelBatchItem &item : items) executor.end(item.requestId);
@@ -4730,7 +4747,7 @@ void requireScoreLaneIgnoresOtherPrompts(model::Runtime &executor, const kv::Pag
     for (size_t at = 0; at < order.size(); ++at) {
       const uint32_t lane = order[at];
       left.firstTokens[lane] = results[at].outputTokens;
-      if (lane == kScored) left.options = results[at].scoreLogits;
+      if (lane == kScored) left.options = results[at].score.optionLogits;
       if (requests[lane].prompt.size() <= kRows[lane]) continue;
       require(results[at].outputTokens.empty() && !results[at].finished &&
                   states.metadata(kOpen).lengths.targetTokens == kRows[kOpen],
@@ -7533,12 +7550,12 @@ int main(int argc, char **argv) {
       ModelStepResult scoredResult =
           prefillChunk(executor, 99, 0, prompt128, pageTable);
       require(scoredResult.finished && scoredResult.outputTokens.empty() &&
-                  scoredResult.scoreLogits.size() == 3,
+                  scoredResult.score.optionLogits.size() == 3,
               "score prefill did not return ordered logits without tokens");
-      for (float logit : scoredResult.scoreLogits)
+      for (float logit : scoredResult.score.optionLogits)
         require(std::isfinite(logit), "score logit is not finite");
-      require(scoredResult.scoreLogits[0] >= scoredResult.scoreLogits[1] &&
-                  scoredResult.scoreLogits[0] >= scoredResult.scoreLogits[2],
+      require(scoredResult.score.optionLogits[0] >= scoredResult.score.optionLogits[1] &&
+                  scoredResult.score.optionLogits[0] >= scoredResult.score.optionLogits[2],
               "greedy decode token is not the maximum scored logit");
       rejects([&] { decodeOne(executor, 99, 128, pageTable); },
               "decode request has no current anchor", "score request allowed a decode step");
@@ -7560,6 +7577,7 @@ int main(int argc, char **argv) {
     requireCyclesVerifyTheirOutputLeft(executor);
     requireConstrainedFirstTokensKeepTheirLanes(executor);
     requireThinkingEndVerifiesItsTokens(executor, model);
+    requireReadEndsWithItsPrompt(executor, samplingSeedTokens);
     if (expertTilesFollowRoutes)
       std::cout << "states_captured_inside_commands=SKIP (the --siblings-only run checks them)\n";
     else

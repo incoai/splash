@@ -13,7 +13,7 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 21
+PROTOCOL_VERSION = 22
 # Magic, protocol version, frame type and payload length.
 FRAME_HEADER_BYTES = 16
 STATUS_SCHEMA_VERSION = 9
@@ -24,6 +24,9 @@ MAX_SCORE_TOKENS = 255
 MAX_THINKING_END_TOKENS = 64
 # In percent of the time; must match the engine's.
 LEAST_GPU_SHARE_PERCENT = 50
+# A score DoneEvent also carries the final position's log-sum-exp over the whole
+# vocabulary and its highest logits, at most this many.
+SCORE_TOP_TOKENS = 20
 # Far above the pixels of the largest image.
 MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 MAX_STATUS_JSON_BYTES = 32 * 1024 * 1024
@@ -223,6 +226,9 @@ class RequestFlag(IntFlag):
     # The thinking opens with a header whose token before the last names the
     # recipient. Needs THINKING_RETURNS and a start of at least 2 tokens.
     THINKING_HEADER = 1 << 4
+    # Read the prompt into the cache and produce nothing. Needs an output budget
+    # of zero and no score tokens.
+    READ_PROMPT = 1 << 6
 
 
 # Set by the request frame itself when some span holds more than one frame:
@@ -318,7 +324,7 @@ class RequestFrame:
     constraint: ConstraintMode
     # Sorted and non-overlapping; the pixels follow when the engine asks for them.
     image_spans: tuple[ImageSpan, ...]
-    # Option token ids for score-only requests; empty means ordinary generation.
+    # Option token ids for score-only requests; empty for ordinary generation and for a read.
     score_tokens: tuple[int, ...]
     # Trailing prompt tokens of the chat template's generation prompt; 0 if unknown.
     # It must leave at least one prompt token.
@@ -504,6 +510,11 @@ class DoneEvent:
     # A LENGTH end short of the request's own maximum, at a memory or SSD quota
     # bound of the engine.
     bounded: bool = False
+    # With option_logits only: log(sum(exp(logit))) over the whole vocabulary
+    # and the highest logits (ids and values, descending).
+    log_normalizer: float = 0.0
+    top_token_ids: tuple[int, ...] = ()
+    top_logits: tuple[float, ...] = ()
 
 
 class CapacityLimit(IntEnum):
@@ -705,7 +716,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
                 _MASK_REQUEST.size + MAX_SIMULATION_TOKENS * 8,
             )
         case FrameType.DONE:
-            bounds = (_DONE.size, _DONE.size + MAX_SCORE_TOKENS * 4)
+            bounds = (
+                _DONE.size,
+                _DONE.size + MAX_SCORE_TOKENS * 4 + 12 + SCORE_TOP_TOKENS * 8,
+            )
         case FrameType.ERROR:
             bounds = (_ERROR.size, _ERROR.size + MAX_ERROR_STRING_BYTES * 2)
         case FrameType.STATUS_JSON:
@@ -1169,9 +1183,59 @@ def _decode_event(frame: Frame) -> EngineEvent:
             cycles,
             logit_count,
         ) = _DONE.unpack_from(payload)
-        logits = _tail(
-            payload, _DONE.size, logit_count, "f", "option logit", request_id
-        )
+        normalizer, top_ids, top_logits = 0.0, (), ()
+        if not logit_count:
+            logits = _tail(
+                payload, _DONE.size, logit_count, "f", "option logit", request_id
+            )
+        else:
+            # Option logits, then the f64 normalizer, the top count, the top
+            # ids and their logits.
+            end = _DONE.size + 4 * logit_count
+            if logit_count > MAX_SCORE_TOKENS:
+                _fatal(
+                    IssueCode.FRAME_TOO_LARGE,
+                    "done option logit count exceeds its limit",
+                    request_id,
+                )
+            if len(payload) < end + 12:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "option logit count does not match the binary event payload",
+                    request_id,
+                )
+            logits = _tail(
+                payload[:end], _DONE.size, logit_count, "f", "option logit", request_id
+            )
+            normalizer, top_count = struct.unpack_from("<dI", payload, end)
+            if top_count > SCORE_TOP_TOKENS or len(payload) != end + 12 + 8 * top_count:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "score readout does not match the binary event payload",
+                    request_id,
+                )
+            top_ids = _tail(
+                payload[: end + 12 + 4 * top_count],
+                end + 12,
+                top_count,
+                "I",
+                "top token",
+                request_id,
+            )
+            top_logits = _tail(
+                payload,
+                end + 12 + 4 * top_count,
+                top_count,
+                "f",
+                "top logit",
+                request_id,
+            )
+            if not math.isfinite(normalizer) or not all(map(math.isfinite, top_logits)):
+                _fatal(
+                    IssueCode.INVALID_COUNT,
+                    "score normalizer and top logits must be finite",
+                    request_id,
+                )
         try:
             reason = FinishReason(reason)
         except ValueError:
@@ -1200,6 +1264,9 @@ def _decode_event(frame: Frame) -> EngineEvent:
             accepted,
             cycles,
             bool(bounded),
+            normalizer,
+            top_ids,
+            top_logits,
         )
         # Each cycle verified at least one drafted token and accepted at most all.
         if accepted > drafted or cycles > drafted or (drafted and not cycles):

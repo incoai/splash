@@ -58,8 +58,8 @@ public:
   [[nodiscard]] static std::optional<bool> awakeHostStepsSpin(MetalBackend &backend);
   // The same without running a check.
   [[nodiscard]] static std::optional<bool> hostStepSpinDecision(const MetalBackend &backend);
-  // Pipelines created from now on run no expert tile on the column tile, so that a route's
-  // output depends on its own row alone. Throws once a pipeline exists.
+  // Pipelines created from now on run no expert tile on the column tile, as a score request's chunk does
+  // (ops::MoeConfig::stagedTiles), so that a route's output depends on its row alone. Throws once a pipeline exists.
   static void stageExpertTiles(MetalBackend &backend);
   // Copies the views bound at `bindings` after the first dispatch of `pipeline` in the next command
   // that has one, looking only in the second of a command's two parts; takeSnapshot() also disarms it.

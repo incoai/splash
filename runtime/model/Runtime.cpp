@@ -1441,6 +1441,12 @@ struct Runtime::Impl {
     entry.lookup.append(tokens);
   }
 
+  // A score request or a read (RequestReadPrompt): it selects no token, and its prefill runs split-free, so a score that
+  // resumes from a read keeps the bits it computes cold.
+  static bool promptOnly(const Request &entry) {
+    return !entry.scoreTokens.empty() || (entry.flags & RequestReadPrompt) != 0;
+  }
+
   // Indexes the request's tokens through `end` while the GPU runs that chunk; a chunk run again adds nothing.
   // Requests that never reach a decode cycle are not indexed.
   static void followPrompt(Request &entry, uint64_t end) {
@@ -1511,10 +1517,14 @@ struct Runtime::Impl {
   void encodeInitialSelections(CommandGraph &graph,
                                std::span<const InitialSelection> lanes,
                                uint32_t width) {
+    // A score request's row runs the head split-free (QwenTarget::addHeadBatch).
+    const bool splitFree = std::ranges::any_of(lanes, [](const InitialSelection &lane) {
+      return lane.entry && promptOnly(*lane.entry);
+    });
     targetModel->addHeadBatch(graph, decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes()),
                              decodeArena->all(DecodeTensor::FinalHidden),
                              decodeArena->all(DecodeTensor::Logits), width,
-                             decodeArena->linearScratch());
+                             decodeArena->linearScratch(), splitFree);
     if (std::ranges::none_of(lanes, &InitialSelection::select))
       return;
     std::array<ops::SamplingPolicy, kLaneCount> policies{};
@@ -2041,7 +2051,7 @@ struct Runtime::Impl {
     ops::RowCopy::add(graph, lastRow, {0, hidden, 0, element}, decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
                       {0, hidden, 0, element}, 1, hidden);
     if (entry.constraint != ConstraintMode::None) return std::nullopt;
-    return InitialSelection{&entry, lane, entry.scoreTokens.empty()};
+    return InitialSelection{&entry, lane, !promptOnly(entry)};
   }
 
   // Encodes a prefill command, or the pass of it that runs `layers`. No part writes the lane's current cell, or the
@@ -2099,6 +2109,13 @@ struct Runtime::Impl {
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
       model.buffers = prefillBuffers(*prefillArena, c);
       model.rows = chunk.rows;
+      // A chunk that prefills a score request runs split-free, so its logits
+      // are the same bits whatever rows share its ragged prefill or how its
+      // prompt is chunked (QwenTargetPrefillBuffers::splitFree).
+      model.buffers.splitFree = std::any_of(chunk.sequences.begin(), chunk.sequences.end(),
+                                            [](const PrefillSequence &sequence) {
+                                              return Impl::promptOnly(*sequence.entry);
+                                            });
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
                       chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
@@ -3464,7 +3481,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       }
       std::optional<uint32_t> selected;
       if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
-          entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
+          !Impl::promptOnly(entry) && entry.constraint == ConstraintMode::None) {
         selected = impl->initialToken(lane);
         if (std::string failure = impl->invalidSelection({&*selected, 1}, lane, 1);
             !failure.empty()) {
@@ -3504,17 +3521,48 @@ Runtime::prefillAsync(const BatchPlan &plan,
           // Raw fp32 logits at the final prompt position, in requested order.
           const float *row =
               contents<float>(impl->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
-          result.scoreLogits.reserve(entry.scoreTokens.size());
+          result.score.optionLogits.reserve(entry.scoreTokens.size());
           for (uint32_t token : entry.scoreTokens) {
             const float logit = row[token];
             if (!std::isfinite(logit)) {
               // A numerical outcome of this request alone: failing its lane lets the batch survive.
-              result.scoreLogits.clear();
+              result.score.optionLogits.clear();
               result.failure = "score logit is not finite";
               entry.resultInvalid = true;
               break;
             }
-            result.scoreLogits.push_back(logit);
+            result.score.optionLogits.push_back(logit);
+          }
+          if (!result.score.optionLogits.empty()) {
+            // Full-vocabulary readout: log-sum-exp in fp64 and the highest
+            // logits (ties toward the lower id), from the same fp32 row, over
+            // the head's tokens: the rows past them pad it, and its finish
+            // writes them -inf (Inkling-2-Mini's 966 of 201,024).
+            const uint32_t vocabulary = impl->geometry.target.tokens();
+            float maximum = -std::numeric_limits<float>::infinity();
+            bool finite = true;
+            for (uint32_t token = 0; token < vocabulary; ++token) {
+              finite = finite && std::isfinite(row[token]);
+              maximum = std::max(maximum, row[token]);
+            }
+            double sum = 0.0;
+            for (uint32_t token = 0; token < vocabulary; ++token)
+              sum += std::exp(static_cast<double>(row[token]) - maximum);
+            const uint32_t top = std::min<uint32_t>(ExecutionLimits::scoreTopTokens, vocabulary);
+            std::vector<uint32_t> ids(vocabulary);
+            std::iota(ids.begin(), ids.end(), 0u);
+            std::partial_sort(ids.begin(), ids.begin() + top, ids.end(), [&](uint32_t a, uint32_t b) {
+              return row[a] != row[b] ? row[a] > row[b] : a < b;
+            });
+            if (!finite) {
+              result.score.optionLogits.clear();
+              result.failure = "score logits are not finite";
+              entry.resultInvalid = true;
+            } else {
+              result.score.logNormalizer = static_cast<double>(maximum) + std::log(sum);
+              result.score.topIds.assign(ids.begin(), ids.begin() + top);
+              for (uint32_t i = 0; i < top; ++i) result.score.topLogits.push_back(row[ids[i]]);
+            }
           }
           result.finished = true;
         } else if (selected) {
@@ -3522,6 +3570,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
           // The client gets the first token now, before the decode cycle that would echo it.
           if (!impl->emitTerminalAnchor(entry, result))
             result.firstToken = entry.pendingToken;
+        } else if (Impl::promptOnly(entry)) {
+          // A read's prompt was all of its work: it selects no token and
+          // waits for no mask.
+          result.finished = true;
         } else {
           // The first token waits for the request's first mask.
           impl->captureFinalHidden(entry, lane);

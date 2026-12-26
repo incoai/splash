@@ -40,7 +40,8 @@ public:
   [[nodiscard]] PromptReads *promptReads() noexcept override;
   // The hidden rows are the final mix, which the head reads without a norm.
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    bool splitFree) const override;
   // The GPU hashes the verify rows' n-grams, and a host step then stages the rows of a streamed table.
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
   // Also writes the blocks that the accepted path completes into the lane's index.

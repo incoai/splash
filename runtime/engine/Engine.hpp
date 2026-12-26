@@ -365,7 +365,7 @@ private:
     // Applied once the work that holds the lane is over; the first end stands.
     std::optional<LaneEnd> pendingEnd;
     std::optional<double> maskRequestedMilliseconds;
-    std::vector<float> scoreLogits;
+    ScoreReadout score; // of the final prompt chunk, until Done
     uint32_t failedRestoreTokens = 0; // where a failed restore would have resumed, until the next start reports it
     uint32_t diskRestoredTokens = 0;  // KV that only the SSD cache held
     struct Restore {
@@ -713,7 +713,7 @@ private:
   // True when the lane published a private capture as it returned its buffers.
   [[nodiscard]] bool saveStagedReply(Request &request);
   void finish(Request &request, EngineFinishReason reason,
-              std::span<const float> optionLogits);
+              const ScoreReadout &score);
   void finishFailure(Request &request, LaneEnd end);
   // The caller signals progress, but not for memory its own pass took, or a retry would extend its own limit.
   void vacateLane(Request &request, bool keepContinuation);

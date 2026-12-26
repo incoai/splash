@@ -66,10 +66,14 @@ enum RequestFlag : uint32_t {
   // The start is a message header whose token before the last names the recipient. Needs RequestThinkingReturns and a
   // start of at least 2 tokens.
   RequestThinkingHeader = 1U << 4,
+  // Read the prompt into the cache and produce nothing. A request without output tokens scores or carries this bit, so
+  // one that lost its score tokens fails rather than reads. Bit 5 is the native protocol's kSpanFramesFlag.
+  RequestReadPrompt = 1U << 6,
 };
 
 inline constexpr uint32_t kRequestFlagBits =
-    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestThinkingHeader;
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestThinkingHeader |
+    RequestReadPrompt;
 
 // In the native request frame's order. The defaults select greedily and change no logits.
 struct SamplingParameters final {
@@ -155,7 +159,8 @@ struct ModelRequest final {
   uint32_t maxNewTokens = 0;
   SamplingParameters sampling;
   ConstraintMode constraint = ConstraintMode::None;
-  // Not empty: score only. Prefill returns the raw final logits at these ids; maxNewTokens must be zero.
+  // Not empty: score only. Prefill returns the final logits at these ids (ModelStepResult::score); maxNewTokens must be
+  // zero.
   std::span<const uint32_t> scoreTokens{};
   // RequestFlag bits.
   uint32_t flags = 0;
@@ -374,6 +379,21 @@ struct ModelBatchItem final {
   }
 };
 
+// A score request's answer at its final prompt position, as the model returns
+// it (ModelStepResult::score) and the engine carries it to its Done event
+// (protocol::DoneEvent::score): the raw logits at the request's scoreTokens, in
+// requested order, and the full-vocabulary readout: the position's log-sum-exp
+// (fp64 over the fp32 logits) and its highest logits, descending. Empty for
+// generation and for cancelled or failed scoring.
+struct ScoreReadout final {
+  std::vector<float> optionLogits{};
+  double logNormalizer = 0.0;
+  std::vector<uint32_t> topIds{};
+  std::vector<float> topLogits{};
+
+  bool operator==(const ScoreReadout &) const = default;
+};
+
 struct ModelStepResult final {
   uint64_t requestId = 0;
   // Zero from every pass but the last.
@@ -386,8 +406,8 @@ struct ModelStepResult final {
   uint32_t acceptedDraftTokens = 0;
   // Trailing output tokens without a KV row: a stop token or the last budgeted one. Never cache a block with them.
   uint32_t outputTokensWithoutKv = 0;
-  // Raw final logits at the request's scoreTokens, in their order.
-  std::vector<float> scoreLogits{};
+  // A score request's answer, with its final prompt chunk.
+  ScoreReadout score{};
   // The states of stateCaptures, in order; empty when the chunk did not commit or the lane did not keep the rows.
   std::vector<std::shared_ptr<const CompositeState>> capturedStates{};
   // This lane's own result is unusable, such as non-finite logits: only its request fails. A GPU fault is an exception.
@@ -585,6 +605,8 @@ struct ExecutionLimits final {
   static constexpr uint32_t maximumStepTokens = targetVerifyRows + 1;
   static constexpr uint32_t minimumScoreOptions = 2;
   static constexpr uint32_t maximumScoreOptions = 255;
+  // Highest final-position logits a score result reports.
+  static constexpr uint32_t scoreTopTokens = 20;
 };
 
 static_assert(ExecutionLimits::draftQueryRows ==

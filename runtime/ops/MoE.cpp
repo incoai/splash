@@ -184,6 +184,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
+  const auto stagePass = [&] {
+    if (plan.configuration().stagedTiles) graph.specializeAlso({MOE_CONSTANT_STAGED_ONLY, 1});
+  };
   // The grouping zeroed the chained passes' counters, which lie past the tile count.
   if (group.chained && range == MOE_TILES_ALL) {
     graph.add(kernel + (mixed ? "_chained_mixed" : "_chained") + slices + activation,
@@ -199,6 +202,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
                       {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]},
                       {MOE_CONSTANT_DOWN_FORMAT0, downFormats[0]}, {MOE_CONSTANT_DOWN_FORMAT1, downFormats[1]}});
+    stagePass();
     graph.addresses(weights.chunks.planes());
     return;
   }
@@ -225,6 +229,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   }
   graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
                     {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]}});
+  stagePass();
   graph.addresses(weights.chunks.planes());
   metal::BufferList downBuffers{scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount,
                                 down.shared.plane0, down.shared.plane1Slot(), down.shared.meta,
@@ -240,6 +245,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]},
                       {MOE_CONSTANT_DOWN_COLUMN_TILES, plan.configuration().downColumnTiles}});
   else graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]}});
+  stagePass();
   graph.addresses(weights.chunks.planes());
 }
 
@@ -275,11 +281,12 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
 namespace {
 
 // Whether a prompt's combine runs the shared slices' down product: on grids of wide down threadgroups, as either needs
-// enough threadgroups; not over int8 rows, nor for an adapted shared expert, whose rows come from dense projections.
+// enough threadgroups; not over int8 rows, nor for an adapted shared expert, whose rows come from dense projections,
+// nor in a score request's chunk, whose rows must not choose their pass.
 bool combinesShared(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
   const MoeConfig config = plan.configuration();
-  return config.downColumnTiles > 1 && !buffers.lanes && plan.shape().sharedSlices && !weights.sharedLora &&
-         !int8Runs(plan, weights).down;
+  return config.downColumnTiles > 1 && !config.stagedTiles && !buffers.lanes && plan.shape().sharedSlices &&
+         !weights.sharedLora && !int8Runs(plan, weights).down;
 }
 
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {

@@ -312,6 +312,18 @@ void ggufMoePlans() {
       covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
              kMoeWorkspaceFields);
     }
+    // A score request's chunk (split-free) takes no int8 passes nor the column tile. Its staged passes gather the rows
+    // that int8 ones read in place, so the prefill bound holds its plans too.
+    for (MoeShape block : {shape, codes}) {
+      block.int8Routes = 1;
+      const MoeWorkspace bound = plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill);
+      for (const uint32_t rows : {33U, 1024U, 2047U, 2048U}) {
+        const MoePlan score = plans.moe(block, kRouterFormat, rows, StepKind::Prefill, true);
+        require(!score.configuration().int8Passes && score.configuration().stagedTiles,
+                "a split-free MoE plan took the int8 passes or left the staged tiles");
+        covers(bound, score.workspace(), 1, kMoeWorkspaceFields);
+      }
+    }
   }
   // Flint's routing has no 16-row passes: a plan of it on them throws.
   MoeShape flint = shape;
@@ -325,6 +337,33 @@ void ggufMoePlans() {
     rejects([&] { (void)MoE::plan(block, 16, MoeConfig{MoeExpertTile::M16}); },
             "16-row passes run one shared slice alone",
             "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 16-row tiles was accepted");
+}
+
+// A score request's chunk plans split-free, whatever rows its command holds: one history split and pass a sequence, its
+// last tile's or part's alone too, on bf16 queries; GDN scans by tokens; one worker a message gate's tile.
+void scorePlansIgnoreTheChunk() {
+  const kv::Layout layout{1, 2, 256};
+  for (const auto [family, cores] :
+       {std::pair{9U, 10U}, {9U, 80U}, {10U, 16U}, {10U, 32U}, {11U, 12U}}) {
+    DeviceCapabilities capabilities = device(family);
+    capabilities.gpuCoreCount = cores;
+    const ExecutionPlans plans(capabilities, Int8Activations::On);
+    const std::string where = " on family " + std::to_string(family) + ", " + std::to_string(cores) + " cores";
+    for (const uint32_t rows : {1U, 12U, 64U, 512U, 2048U})
+      for (const uint32_t history : {0U, 4096U, 32768U, 131072U}) {
+        const std::array sequence{sequenceOf(history, rows)};
+        const AttentionPlan plan = plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout),
+                                                   StepKind::Prefill, {}, true);
+        for (const AttentionPlan &each : {plan, PagedAttention::lastTiles(plan)})
+          require(each.sequences()[0].splits == 1 && each.sequences()[0].passes == 1 &&
+                      each.splitPipeline().find("q8q") == std::string::npos,
+                  "a split-free attention plan split a sequence's history or scored INT8 queries" + where);
+      }
+    require(plans.gdnPrefill(GdnShape{}, true) == GdnPrefillPlan{}, "a split-free GDN prefill scans in blocks" + where);
+    for (const uint32_t rows : {1U, 12U, 64U, 512U, 2048U})
+      require(plans.messageGate(GGUF_FMT_BF16, 3, rows, true) == MessageGatePlan{},
+              "a split-free message gate plan follows its rows" + where);
+  }
 }
 
 // A device that reports no core count gets the plans of kAssumedGpuCores cores.
@@ -704,6 +743,7 @@ int main() {
     decodeStepsRoundNoActivations();
     unknownCoreCount();
     memoryRates();
+    scorePlansIgnoreTheChunk();
     workspaceBounds();
     draftGateUpScratch();
     invalidLookupsAndContextEdges();

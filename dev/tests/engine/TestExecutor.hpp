@@ -392,10 +392,11 @@ public:
       }
       borrower = 0;
       // The step that completes the prompt selects its first token, a replay's never again; a constrained prompt waits
-      // for its mask, a score request returns its option logits.
+      // for its mask, a score request returns its option logits, a read nothing.
       const bool last = !state.replaying &&
                         state.position == prompts.at(item.requestId).size();
-      const bool awaitsMask = state.constrained && last;
+      const bool readsOnly = last && outputLimits.at(item.requestId) == 0;
+      const bool awaitsMask = state.constrained && last && !readsOnly;
       // The wait outlives a suspension, as the host continuation keeps it.
       state.awaitingMask = state.awaitingMask || awaitsMask;
       if (last && !awaitsMask)
@@ -404,13 +405,15 @@ public:
                            awaitsMask ? DecodeStage::ApplyInitialMask
                                       : DecodeStage::Regular,
                            0, 0};
-      if (last && !state.scoreTokens.empty()) {
+      if (readsOnly) {
         step.finished = true;
-        if (invalidScores.contains(item.requestId))
-          step.failure = "score logit is not finite";
-        for (size_t index = 0; step.failure.empty() && index < state.scoreTokens.size();
-             ++index)
-          step.scoreLogits.push_back(static_cast<float>(index) + 0.5f);
+        if (!state.scoreTokens.empty()) {
+          if (invalidScores.contains(item.requestId))
+            step.failure = "score logit is not finite";
+          for (size_t index = 0;
+               step.failure.empty() && index < state.scoreTokens.size(); ++index)
+            step.score.optionLogits.push_back(static_cast<float>(index) + 0.5f);
+        }
       } else if (last && prefillAnchor) {
         // Prefill selected a stop token or the last budgeted token: emitted
         // now, without a KV row, and the request never decodes.

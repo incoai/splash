@@ -94,6 +94,10 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
+  // A split-free workload (a score request's prefill) keeps one K pass, whose outputs equal the prefill tile's bit for
+  // bit: the staged tile unsplit up to one row group's rows, the prefill tile past them.
+  if (w.splitFree)
+    return {.tile = w.rows <= kMaximumDecodeTileRows ? LinearTile::GgufStaged : LinearTile::GgufPrefill};
   const bool matrix = calibration.matmulLanes == MatmulLanes::Quads;
   const bool keepMatrix = step == StepKind::Decode && unit.keepDecodeMatrix;
   if (matrix ? !keepMatrix && prefillTakes(calibration, w.rows, w.matrix, unit) : w.rows > kMaximumStagedRows)
@@ -258,6 +262,8 @@ static LinearConfig int8StepTile(const KernelCalibration &calibration, LinearWor
 
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                               LinearWorkload w, const UnitFormats &unit) noexcept {
+  // Int8 activations would round a score by its chunk's plan.
+  if (w.splitFree) return bf16Projection(calibration, step, w, unit);
   if (int8AtAnyRows(calibration, int8Activations, w, unit.segments))
     return int8StepTile(calibration, w, unit.segments);
   if (int8Activations != Int8Activations::Off && runsDecodeInt8(calibration, step, w, unit))

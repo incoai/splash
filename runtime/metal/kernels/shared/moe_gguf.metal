@@ -16,9 +16,10 @@ struct moe_chained_down_formats {
   }
 };
 
-// Set only by the instrumented backend, to run every tile on the pass's matmuls rather than the column tile.
-constant bool kMoeStagedOnly [[function_constant(MOE_CONSTANT_STAGED_ONLY)]];
-constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
+// 1 in a score request's chunk (ops::MoeConfig::stagedTiles) and under the instrumented backend: every tile runs the
+// pass's matmuls, none the column tile, so that a route's output depends on its own row alone.
+constant uint kMoeStagedOnly [[function_constant(MOE_CONSTANT_STAGED_ONLY)]];
+constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || kMoeStagedOnly == 0;
 
 constant uint kMoeDownColumnTiles [[function_constant(MOE_CONSTANT_DOWN_COLUMN_TILES)]];
 constant bool kMoeOneDownColumnTile = kMoeDownColumnTiles == 1;

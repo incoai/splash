@@ -91,11 +91,14 @@ public:
   };
   void specialize(std::initializer_list<FunctionConstant> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
+    for (const FunctionConstant &constant : constants) specializeAlso(constant);
+  }
+  // Sets one more constant of the last dispatch's pipeline, beside those it has.
+  void specializeAlso(FunctionConstant constant) {
+    if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
     std::vector<uint32_t> &values = dispatches_.back().constants;
-    for (const FunctionConstant &constant : constants) {
-      if (values.size() <= constant.index) values.resize(constant.index + 1, 0);
-      values[constant.index] = constant.value;
-    }
+    if (values.size() <= constant.index) values.resize(constant.index + 1, 0);
+    values[constant.index] = constant.value;
   }
 
   // For a graph encoded only to prepare pipelines, which never runs.

@@ -71,7 +71,8 @@ struct HyperConnection final {
   static void addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
                       HyperShape shape, uint32_t rows);
   // Adds `branches` in order, as addCombine does, then writes bf16 normalized streams and, with `inject`, injection
-  // weights, which may go over a branch's. A groupRows of 0 gives values that differ by rounding.
+  // weights, which may go over a branch's. A groupRows of 0 runs a threadgroup a row, whose values differ by rounding:
+  // a split-free step's at any rows.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, const HyperBranches &branches = {},

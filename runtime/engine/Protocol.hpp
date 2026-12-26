@@ -16,7 +16,7 @@
 // server/protocol.py does the reverse; both must agree on every byte.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 21;
+inline constexpr uint16_t kProtocolVersion = 22;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -154,7 +154,7 @@ inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
 // A spent budget excludes the recipient after these tokens, so they must fit the sampling kernel's context.
 static_assert(kMaximumThinkingStartTokens - 2 <= SPLASH_EXCLUSION_CONTEXT_TOKENS);
 
-// These share the request flags word with the RequestFlag bits, to which bit 4 is left.
+// These share the request flags word with the RequestFlag bits.
 // Asks for PromptProgressEvents.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
 // The request ends with its image spans' frame counts.
@@ -362,8 +362,8 @@ struct DoneEvent {
   uint64_t prefillMicros = 0;
   uint64_t decodeMicros = 0;
   uint64_t wallMicros = 0;
-  // Raw logits at the request's scoreTokens, in their order. Empty for generation and for cancelled or failed scoring.
-  std::vector<float> optionLogits{};
+  // Empty for generation and for cancelled or failed scoring.
+  ScoreReadout score{};
   // Tokens past the cached prefix whose K/V came from cached blocks that another request computed.
   uint32_t deduplicatedTokens = 0;
   // Its speculative decoding; zero without a draft and for scoring.
