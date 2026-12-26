@@ -298,8 +298,9 @@ NVIDIA's Model Optimizer checkpoints (`quantization_config` with
 `nvidia/Qwen3.6-35B-A3B-NVFP4`, load as safetensors targets beside MLX's. Each
 layer they quantize, by `quantized_layers` or else by `quant_algo` for every
 layer the `ignore` patterns leave, must hold NVFP4 in groups of 16 (`NVFP4`,
-`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`), FP8 with one scale
-per 128 × 128 block (`FP8_PB_WO`, its `group_size` 128 where stated, or
+`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`), FP8 with one scale per
+row (`FP8_PER_CHANNEL_PER_TOKEN`, 1D `[rows]` `weight_scale`), FP8 with one
+scale per 128 × 128 block (`FP8_PB_WO`, its `group_size` 128 where stated, or
 `FP8_BLOCK_SCALES`, the name early Qwen3.8-Flash-Next checkpoints give it,
 which load as [fine-grained FP8 targets](#fine-grained-fp8-targets) do) or
 MXFP8 in groups of 32 (`MXFP8`), with the scales Model Optimizer writes by

@@ -648,6 +648,10 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {dense, R"("quant_algo": "NVFP4", "group_size": 16, "ignore": ["mtp*", "model.visual*"])"},
            {dense, R"("quant_algo": "W4A16_NVFP4", "group_size": 16)"},
            {dense, R"("quant_algo": "FP8")"},
+           {dense, R"("quant_algo": "FP8_PER_CHANNEL_PER_TOKEN")"},
+           {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": )"
+                   R"({"quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"}, "model.language_model.layers.0.mlp.experts": )"
+                   R"({"quant_algo": "NVFP4", "group_size": 16}})"},
            // FP8 in 128 x 128 blocks, of the group size stated or not, and by the name early composed
            // Qwen3.8-Flash-Next checkpoints give it.
            {dense, R"("quant_algo": "FP8_PB_WO")"},
@@ -675,8 +679,8 @@ void testQuantization(const std::filesystem::path &fixtures) {
   };
   for (const RefusedModelOptimizer &refused : std::initializer_list<RefusedModelOptimizer>{
            {dense, R"("quant_algo": "W4A8_AWQ")",
-            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or "
-            "MXFP8"},
+            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, "
+            "FP8_PER_CHANNEL_PER_TOKEN, FP8_PB_WO or MXFP8"},
            {dense, R"("quant_algo": "FP8_PB_WO", "group_size": 64)",
             "quantization_config is FP8_PB_WO in blocks of 64; Model Optimizer block FP8 loads in blocks of 128"},
            {dense, R"("quant_algo": "NVFP4", "group_size": 32)", "quantization_config is NVFP4 in groups of 32"},

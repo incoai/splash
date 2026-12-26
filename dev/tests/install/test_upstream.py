@@ -1234,7 +1234,7 @@ class UpstreamTest(unittest.TestCase):
                     }
                 },
                 "quantization_config is W4A8_AWQ; Model Optimizer weights load as "
-                "NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or MXFP8",
+                "NVFP4, W4A16_NVFP4, FP8, FP8_PER_CHANNEL_PER_TOKEN, FP8_PB_WO or MXFP8",
             ),
             (
                 "mxfp4-g64",
