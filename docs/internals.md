@@ -4008,18 +4008,21 @@ release nets only the landing the take as a whole cancelled of what the claim
 was credited.
 
 A prefill command captures the state of each boundary it reaches, in buffers
-reserved before it runs. A junction or a checkpoint retires its lane's
-checkpoint once published, and a checkpoint the same command would capture before it is not captured at all; the prompt's
-replay point and the head's state (below) keep the lane's checkpoint cached,
-and a command captures one before them. Until a state retires it, that
+reserved before it runs. A new checkpoint retires its predecessor once
+published. A junction retires a checkpoint made on the way to it, and the
+command skips a checkpoint it would capture just before that junction.
+A junction at the first planned boundary after a restore keeps the restored
+checkpoint cached. The prompt's replay point and the head's state (below)
+also keep the lane's checkpoint, even one the same command captures.
+Until a state retires it, that
 checkpoint is the lane's recovery point, which a command that is cancelled,
 expires or fails leaves to a retry, so no state takes its buffers, or room a
 reclaim could make of it, before its command. Refused the pool and an admission
 while its lane holds a checkpoint no reader pins, a state ends its command at
-its boundary and is taken from the lane once the command has completed: a
-junction or a checkpoint in that checkpoint's buffers, which it takes first,
-the replay point and the head's state in them only when refused again; an
-uncontended replay point at the engine's limit first lets the ledger take an
+its boundary and is taken from the lane once the command has completed.
+A state that retires the checkpoint takes its buffers first. A state that
+keeps it takes them only when refused again. An uncontended replay point
+at the engine's limit first lets the ledger take an
 idle state cheaper to rebuild (`Cache::cheaperIdlePoint`), and takes the
 checkpoint's buffers once that falls short, refused again or with nothing
 freed at once. A
@@ -4058,12 +4061,18 @@ Higher-priority work does not wait for a lower-priority producer. `/status` expo
 
 Long prefill uses disposable rolling checkpoints every 4096 tokens; none is
 planned within one prefill chunk (2048 tokens) of where the request resumes or
-of its replay boundary. Each retires only once the next one or a junction is
-published, which takes its buffers, when memory refuses others, only after its
-command has completed: a request whose command is cancelled, expires or fails
-keeps it, and a retry resumes there. One only on the SSD retires when that
-state lands.
-The last stays cached once the replay point is published: a later request that
+of its replay boundary. A replacement takes the checkpoint's buffers only
+after its command has completed. A request whose command is cancelled,
+expires or fails keeps it, and a retry resumes there. A checkpoint only on
+the SSD retires when its replacement lands.
+
+For example, a request resumes at 12288 and publishes a junction at 15776
+as its first state. A sibling that matches 15744 tokens misses that junction
+by one KV page but can still resume at 12288. This retains one disposable
+state without planning another capture. Reclaim can still take it before
+the junction.
+
+The last checkpoint stays cached once the replay point is published. A later request that
 shares the prompt up to it, such as another conversation with the same long
 system prompt, resumes there instead of from the start. So does the last one
 below a prompt's head once the head's state is published (below). It stays only

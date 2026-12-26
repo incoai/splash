@@ -869,7 +869,7 @@ void testRestoredCheckpointAtReplayEndBecomesOrdinary() {
   }
 }
 
-void testRetryRetiresCheckpointAtDeeperJunction() {
+void testRetryKeepsRestoredCheckpointAtDeeperJunction() {
   test::EngineHarness h({.pages = 2048,
                          .engine = {.prefillCheckpointTokens = 8192},
                          .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
@@ -899,14 +899,14 @@ void testRetryRetiresCheckpointAtDeeperJunction() {
   require(tickAt(h, 1) && tickAt(h, 2) &&
               events.starts.back() == 16384 &&
               engine.snapshot().junctionMaterializations == 1 &&
-              resources.snapshot().stateCache.entries == 2 &&
-              resources.snapshot().stateCache.checkpointEntries == 0,
-          "retry kept an earlier recovery point after publishing its junction");
+              resources.snapshot().stateCache.entries == 3 &&
+              resources.snapshot().stateCache.checkpointEntries == 1,
+          "retry retired the checkpoint it restored when publishing its junction");
   // Past the junction it checkpoints at 24576, the last before its replay boundary, which stays.
   h.runUntilIdle();
-  require(resources.snapshot().stateCache.entries == 4 &&
-              resources.snapshot().stateCache.checkpointEntries == 1,
-          "retry did not retain its junction, its replay state and its last checkpoint");
+  require(resources.snapshot().stateCache.entries == 5 &&
+              resources.snapshot().stateCache.checkpointEntries == 2,
+          "retry did not retain the restored and last checkpoints on either side of the junction");
 }
 
 void testPinnedCheckpointSkipsReplacementButNotOrdinaryState() {
@@ -1340,8 +1340,8 @@ void testJunctionRetiresEarlierProgressPoint() {
           "the request did not publish its replay state after the junction");
 }
 
-// Of conversations sharing a long system prompt the second resumes from the first's kept last checkpoint and pins a
-// junction where they part, which retires that checkpoint; the third resumes at the junction.
+// The second conversation resumes from the first's last checkpoint. The third prefers their deeper
+// junction, even while the checkpoint is still available for shorter matches.
 void testSecondConversationResumesFromTheLastCheckpoint() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
@@ -1381,10 +1381,10 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
               executor.prefillRows - computed == 12201 - 8192 &&
               counters.junctionMaterializations == 1,
           "the second conversation did not resume from the kept checkpoint");
-  require(counters.resources.stateCache.checkpointEntries == 0 &&
-              counters.resources.stateCache.checkpointRetirements == 2 &&
-              counters.resources.stateCache.entries == 3,
-          "the junction did not retire the checkpoint it supersedes");
+  require(counters.resources.stateCache.checkpointEntries == 1 &&
+              counters.resources.stateCache.checkpointRetirements == 1 &&
+              counters.resources.stateCache.entries == 4,
+          "the junction retired the checkpoint it restored");
 
   const uint32_t restored = executor.restored;
   engine.submit(request(3, conversation(300'000)));
@@ -1392,6 +1392,37 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
   require(events.starts.back() == 12000 && executor.restored == restored + 12000 &&
               events.completedCount == 3 && events.failedCount == 0,
           "the third conversation did not resume from the junction");
+  require(test::evictStep(resources).gave() &&
+              resources.snapshot().stateCache.checkpointEvictions == 1 &&
+              resources.probe(conversation(400'000), {}).cachedTokens() == 12000,
+          "reclaim did not take the restored checkpoint before the junction");
+}
+
+// A and B part at 15776. C shares one fewer KV page, so it needs the checkpoint B restored, not B's junction.
+void testSiblingOnePageBeforeJunctionRestoresCheckpoint() {
+  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  constexpr uint32_t junction = 15776;
+  constexpr uint32_t checkpoint = 12288;
+  const std::vector<uint32_t> a(15827, 1);
+  std::vector<uint32_t> b(a.begin(), a.begin() + junction);
+  b.resize(a.size(), 2);
+  std::vector<uint32_t> c(a.begin(), a.begin() + junction - KvCache::pageTokens);
+  c.resize(15825, 3);
+
+  h.engine.submit(request(1, a));
+  h.runUntilIdle();
+  h.engine.submit(request(2, b));
+  h.runUntilIdle();
+  require(h.events.starts.back() == checkpoint && h.engine.snapshot().junctionMaterializations == 1 &&
+              h.cache.lookup(c, {}).kvBoundary == junction - KvCache::pageTokens,
+          "fixture did not leave the third prompt one page short of the junction");
+
+  const uint32_t computed = h.model.prefillRows;
+  h.engine.submit(request(3, c));
+  h.runUntilIdle();
+  require(h.events.starts.back() == checkpoint && h.model.prefillRows - computed == c.size() - checkpoint &&
+              h.events.completedCount == 3 && h.events.failedCount == 0,
+          "the shorter match recomputed the prefix below the restored checkpoint");
 }
 
 // A prompt that shares less than one checkpoint interval with a cached one finds no checkpoint below where they part,
@@ -1890,7 +1921,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testRepeatedRetriesRollTheRestoredCheckpoint", testRepeatedRetriesRollTheRestoredCheckpoint},
       {"testRetryCancelledBeforeNextCheckpointKeepsItsSource", testRetryCancelledBeforeNextCheckpointKeepsItsSource},
       {"testRestoredCheckpointAtReplayEndBecomesOrdinary", testRestoredCheckpointAtReplayEndBecomesOrdinary},
-      {"testRetryRetiresCheckpointAtDeeperJunction", testRetryRetiresCheckpointAtDeeperJunction},
+      {"testRetryKeepsRestoredCheckpointAtDeeperJunction", testRetryKeepsRestoredCheckpointAtDeeperJunction},
       {"testPinnedCheckpointSkipsReplacementButNotOrdinaryState",
        testPinnedCheckpointSkipsReplacementButNotOrdinaryState},
       {"testPinnedPredecessorTakesNoRoomFromOtherStates", testPinnedPredecessorTakesNoRoomFromOtherStates},
@@ -1903,6 +1934,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testACheckpointBeingWrittenStaysWithItsLane", testACheckpointBeingWrittenStaysWithItsLane},
       {"testJunctionRetiresEarlierProgressPoint", testJunctionRetiresEarlierProgressPoint},
       {"testSecondConversationResumesFromTheLastCheckpoint", testSecondConversationResumesFromTheLastCheckpoint},
+      {"testSiblingOnePageBeforeJunctionRestoresCheckpoint", testSiblingOnePageBeforeJunctionRestoresCheckpoint},
       {"testShortSharedPrefixFindsAndKeepsNoCheckpoint", testShortSharedPrefixFindsAndKeepsNoCheckpoint},
       {"testKeptCheckpointGoesFirstUnderPressure", testKeptCheckpointGoesFirstUnderPressure},
       {"testSharedCheckpointSurvivesPeerReplayPoint", testSharedCheckpointSurvivesPeerReplayPoint},
