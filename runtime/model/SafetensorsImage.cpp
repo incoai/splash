@@ -842,8 +842,8 @@ private:
             weight.file, source, RowOrigin::Safetensors, g};
   }
 
-  // FP8's scale g: one for the tensor, one per row, or one per 128 x 128 block. weight_scale_inv multiplies too,
-  // despite its name.
+  // FP8's scale g: one for the tensor, one per row ([rows, 1] or Model Optimizer's 1D [rows]), or one per 128 x 128
+  // block. weight_scale_inv multiplies too, despite its name.
   gguf::TensorScale fp8Scale(const std::string &module, uint64_t rows, uint64_t columns) const {
     using Shape = std::vector<uint64_t>;
     const std::string name =
@@ -853,7 +853,7 @@ private:
     uint64_t rowsPerValue = 0, rowBlocks = 0;
     if (tensor.shape.empty() || tensor.shape == Shape{1}) {
       rowsPerValue = rows;
-    } else if (tensor.shape == Shape{rows, 1}) {
+    } else if (tensor.shape == Shape{rows, 1} || tensor.shape == Shape{rows}) {
       rowsPerValue = 1;
     } else if (columns % kFp8ScaleBlock == 0 &&
                (tensor.shape == Shape{blockRows, blocks} || tensor.shape == Shape{blockRows, 1, blocks, 1})) {

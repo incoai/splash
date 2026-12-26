@@ -1245,6 +1245,35 @@ void testSyntheticFineGrainedFp8(MetalBackend &backend, const std::filesystem::p
             "source tensor type or shape does not match: lm_head.weight_scale_inv",
             "an F8_E4M3 grid of scales was read");
 
+    // 1D [rows] FP8 per-channel weight_scale (Model Optimizer FP8_PER_CHANNEL_PER_TOKEN) plans identically
+    // to 2D [rows, 1] for both F32 and BF16 scales, while mismatched 1D lengths are rejected.
+    const auto withRowScale = [&](std::string dtype, std::vector<uint64_t> shape) {
+        std::vector<SyntheticTensor> shard = tensors;
+        for (SyntheticTensor &tensor : shard)
+            if (tensor.name == "lm_head.weight_scale_inv") {
+                tensor.name = "lm_head.weight_scale";
+                tensor.dtype = dtype;
+                tensor.shape = shape;
+            }
+        return shard;
+    };
+    for (const std::string dtype : {"F32", "BF16"}) {
+        const splash::model::gguf::TensorRows twoD = scaleOf(withRowScale(dtype, {vocabulary, 1}));
+        const splash::model::gguf::TensorRows oneD = scaleOf(withRowScale(dtype, {vocabulary}));
+        const uint64_t expectedBytes = vocabulary * (dtype == "BF16" ? 2 : 4);
+        require(oneD.type == twoD.type && oneD.rows == twoD.rows && oneD.rowBytes == twoD.rowBytes &&
+                    oneD.scale.rowsPerValue == 1 && oneD.scale.rowsPerValue == twoD.scale.rowsPerValue &&
+                    oneD.scale.blocks == 0 && oneD.scale.blocks == twoD.scale.blocks &&
+                    oneD.scale.bfloat16 == (dtype == "BF16") && oneD.scale.bfloat16 == twoD.scale.bfloat16 &&
+                    !oneD.scale.reciprocal && oneD.scale.bytes == expectedBytes && oneD.scale.bytes == twoD.scale.bytes,
+                "1D [rows] " + dtype + " FP8 weight_scale did not plan identically to [rows, 1]");
+    }
+    for (const std::vector<uint64_t> &badShape : std::initializer_list<std::vector<uint64_t>>{
+             {0}, {vocabulary - 1}, {vocabulary + 1}, {vocabulary, 2}})
+        rejects([&] { scaleOf(withRowScale("F32", badShape)); },
+                "source tensor type or shape does not match: lm_head.weight_scale",
+                "a 1D/2D FP8 weight_scale of wrong shape was accepted");
+
     const auto moe = syntheticTarget<Qwen3_6MoeLayout>();
     const ModelDescriptor moeDescriptor = writeBlockModel(
         root / "moe", moe, splash::test::floatTargetTensors(moe, fp8128, FloatCheckpoint::FineGrainedFp8));

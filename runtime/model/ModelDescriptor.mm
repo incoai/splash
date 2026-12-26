@@ -589,7 +589,7 @@ void requireModelOptimizerQuantization(NSDictionary *quantization, std::vector<g
       throw std::invalid_argument(label + " encodes its scales as " +
                                   requireString(entry, @"weight_scale_encoding", label + " weight_scale_encoding") +
                                   "; Model Optimizer weights load with the scales it writes by default");
-    if (algorithm == "FP8") return;
+    if (algorithm == "FP8" || algorithm == "FP8_PER_CHANNEL_PER_TOKEN") return;
     if (algorithm == "FP8_PB_WO" || algorithm == "FP8_BLOCK_SCALES") {
       if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != kFp8BlockSize)
         throw std::invalid_argument(label + " is " + algorithm + " in blocks of " +
@@ -600,7 +600,8 @@ void requireModelOptimizerQuantization(NSDictionary *quantization, std::vector<g
     const bool mxfp8 = algorithm == "MXFP8";
     if (algorithm != "NVFP4" && algorithm != "W4A16_NVFP4" && !mxfp8)
       throw std::invalid_argument(label + " is " + algorithm +
-                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or MXFP8");
+                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, "
+                                  "FP8_PER_CHANNEL_PER_TOKEN, FP8_PB_WO or MXFP8");
     const uint32_t group = mxfp8 ? 32 : 16;
     if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != group)
       throw std::invalid_argument(label + " is " + algorithm + " in groups of " +
