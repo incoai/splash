@@ -30,12 +30,8 @@ void testByteAccounting() {
   static_assert(compact.bytesPerModelPage() == 655'360);
   static_assert(compact.extentAlignmentPages() == 2);
   static_assert(compact.minimumExtentPages() == 104 && compact.maximumExtentPages() == 306);
-  // A pool's extents hold whole alignment units, so that every tensor region
-  // of an extent starts 64 KiB-aligned: the 512-byte-per-page scale regions
-  // need 128 pages for four KV heads and 256 for two, BF16 one or two. The
-  // size is chosen per pool between half and one and a half times the
-  // 128 MiB target, leaving the fewest of its pages over, the one nearest the
-  // target on a tie, and never a multiple of a smaller size.
+  // Extents hold whole alignment units and are sized per pool, from half to one and a half times 128 MiB: the size that
+  // leaves the fewest pages over, on a tie the one nearest the target, and never a multiple of a smaller size.
   static_assert(kExtentRegionAlignmentBytes == 64 * 1024);
   static_assert(kOracleLayout.extentAlignmentPages() == 128);
   static_assert(kOracleLayout.minimumExtentPages() == 128 &&
@@ -47,31 +43,21 @@ void testByteAccounting() {
   static_assert(compactInt8.extentAlignmentPages() == 256);
   static_assert(compactInt8.minimumExtentPages() == 256 && compactInt8.maximumExtentPages() == 512);
   static_assert(compactInt8.extentPagesFor(255) == 0 && compactInt8.extentPagesFor(511) == 256);
-  // Both sizes leave nothing over, and 512 pages (162.5 MiB) is nearer the
-  // target than 256 (81.25 MiB), but twice 256 pages, which leave no more
-  // over at any budget. With 256 pages over, only 256 leaves nothing.
+  // 512 pages are nearer the target than 256 but twice as many, and leave no fewer over at any budget.
   static_assert(compactInt8.extentPagesFor(10'240) == 256);
   static_assert(compactInt8.extentPagesFor(10'496) == 256);
-  // 448 pages divide by 32, 56 and 64 (128 MiB, the target), twice 32, of
-  // which 56 (112 MiB) is nearest; 97 leaves one page over 32, 48 and 96
-  // extents, three times 32, of which 48 (96 MiB) is nearest.
+  // 32, 56 and 64 divide 448, but 64 is twice 32; 32, 48 and 96 leave one page of 97, but 96 is three times 32.
   static_assert(bf16.extentPagesFor(31) == 0 && bf16.extentPagesFor(448) == 56 &&
                 bf16.extentPagesFor(97) == 48);
   static_assert(!Layout{16, 4, 256, static_cast<Format>(0)}.valid());
   static_assert(kBytesPerModelPage == 1'064'960);
-  // One page's keys (or values) and their scales across the layers.
   static_assert(kOracleLayout.attentionLayers * kKeyDataBytesPerLayerPage == 512 * 1024);
   static_assert(kOracleLayout.attentionLayers * kKeyScaleBytesPerLayerPage == 8 * 1024);
   static_assert(kBytesPerModelPage == 2 * (512 + 8) * 1024);
   static_assert(4608 * kBytesPerModelPage == 4'907'335'680ULL); // 147456 tokens.
 }
 
-// A sliding window: windowedLayers names the layers whose rows read only the
-// windowTokens keys before their own, and either is zero without the other.
-// A page's regions hold the layers no window bounds first, then the windowed
-// ones, each in layer order; without a window a layer's region is the layer.
-// A page holds a region of each layer no window bounds, and a block's window
-// unit the windowed ones on pages of that size.
+// Regions hold the layers no window bounds first, then the windowed ones, each in layer order.
 void testWindows() {
   // Flint's 49 layers: all but 0, 1, 48 and every fourth from 5 windowed.
   constexpr uint64_t windowed = [] {
@@ -82,9 +68,7 @@ void testWindows() {
   }();
   constexpr Layout flint{49, 4, 128, Format::Int8, 0, false, 512, windowed};
   static_assert(flint.valid() && std::popcount(windowed) == 35);
-  // A page holds the 14 layers no window bounds, a block's base unit; its
-  // window unit is 3 pages of the 35 windowed ones, the last holding 7 and 7
-  // slots unused; a block's K/V counts what one page of every layer held.
+  // 14 layers on the base page and 35 on 3 window unit pages, the last of which leaves 7 slots unused.
   static_assert(flint.pageSlots() == 14 && flint.windowUnitPages() == 3 && flint.blockPages() == 4 &&
                 flint.bytesPerModelPage() == 14 * flint.bytesPerLayerPage() && flint.bytesPerModelPage() == 473'088 &&
                 flint.kvBytesPerModelPage() == Layout{49, 4, 128}.bytesPerModelPage() &&
@@ -94,8 +78,6 @@ void testWindows() {
   static_assert(flint.blockPage(5) == 0 && flint.slot(5) == 2 && flint.blockPage(48) == 0 && flint.slot(48) == 13 &&
                 flint.blockPage(2) == 1 && flint.slot(2) == 0 && flint.blockPage(47) == 3 && flint.slot(47) == 6);
   static_assert(Layout{49, 4, 128}.pageSlots() == 49 && Layout{49, 4, 128}.blockPages() == 1);
-  // A window bounds some layers but not all, and a windowed layout has no
-  // block index.
   static_assert(!Layout{2, 4, 128, Format::Int8, 0, false, 512, 0b11}.valid() &&
                 !Layout{2, 4, 128, Format::Int8, 128, true, 512, 0b10, Reads::SelectedBlocks}.valid());
   static_assert(flint.region(0) == 0 && flint.region(1) == 1 && flint.region(5) == 2 &&
@@ -111,10 +93,7 @@ void testWindows() {
       if (flint.windowed(later) == flint.windowed(layer))
         require(flint.region(later) > region, "a class of layers is out of layer order");
   }
-  // A looped target's 48 layers (one per layer application) over 8 KV heads of 128, each sixth from layer 5
-  // attending every key and the other 40 windowed over the 1023 keys before a row's: its 8 full layers' regions
-  // first, in layer order, then the windowed ones', on a page of 8 slots and a
-  // window unit of 5 pages, exactly filled.
+  // 48 layers, each sixth from layer 5 unbounded: 8 on the base page, and 40 that fill 5 window unit pages exactly.
   constexpr Layout looped{48, 8, 128, Format::Int8, 0, false, 1023, 0x7DF7DF7DF7DFull};
   static_assert(looped.valid() && looped.regions(PageForm::Full) == 8 && looped.windowUnitPages() == 5 &&
                 looped.usedSlots(5) == 8 && looped.blockPage(0) == 1 && looped.slot(46) == 7);
@@ -125,8 +104,7 @@ void testWindows() {
     for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
       require(layout.region(layer) == layer && !layout.windowed(layer),
               "a layout without a window moved a layer");
-  // Layers past the mask's 64 are never windowed and come before the
-  // windowed ones.
+  // Layers past the mask's 64 are never windowed and come first.
   constexpr Layout wide{80, 2, 256, Format::Int8, 0, false, 64, 1};
   static_assert(wide.valid() && wide.region(0) == 79 && wide.region(1) == 0 &&
                 wide.region(79) == 78);
@@ -136,22 +114,22 @@ void testWindows() {
 }
 
 void testLayouts() {
-  require(splash_kv_key_element(0, 0, 1) == splash_kv_key_element(0, 0, 0) + 1,
+  require(splash_kv_key_element(0, 0, 1, kHeadDimension) == splash_kv_key_element(0, 0, 0, kHeadDimension) + 1,
           "a key's next dimension is not its next element");
-  require(splash_kv_key_element(0, 1, 0) ==
-              splash_kv_key_element(0, 0, 0) + kHeadDimension,
+  require(splash_kv_key_element(0, 1, 0, kHeadDimension) ==
+              splash_kv_key_element(0, 0, 0, kHeadDimension) + kHeadDimension,
           "a key's next token does not follow its head dimension");
-  require(splash_kv_value_element(0, 1, 0) ==
-              splash_kv_value_element(0, 0, 0) + 1,
+  require(splash_kv_value_element(0, 1, 0, kHeadDimension) ==
+              splash_kv_value_element(0, 0, 0, kHeadDimension) + 1,
           "a value's next token is not its next element");
-  require(splash_kv_value_element(0, 0, 1) ==
-              splash_kv_value_element(0, 0, 0) + kPageTokens,
+  require(splash_kv_value_element(0, 0, 1, kHeadDimension) ==
+              splash_kv_value_element(0, 0, 0, kHeadDimension) + kPageTokens,
           "a value's next dimension does not follow the page's tokens");
   require(splash_kv_key_element(kKvHeads - 1, kPageTokens - 1,
-                                kHeadDimension - 1) == kElementsPerLayerPage - 1,
+                                kHeadDimension - 1, kHeadDimension) == kElementsPerLayerPage - 1,
           "the last key element is not the layer page's last");
   require(splash_kv_value_element(kKvHeads - 1, kPageTokens - 1,
-                                  kHeadDimension - 1) == kElementsPerLayerPage - 1,
+                                  kHeadDimension - 1, kHeadDimension) == kElementsPerLayerPage - 1,
           "the last value element is not the layer page's last");
 }
 

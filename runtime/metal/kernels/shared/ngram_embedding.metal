@@ -10,20 +10,15 @@
 
 using namespace metal;
 
-// The n-gram embedding (metal/abi/NgramEmbedding.h), the Qwen4 architecture's
-// PLE (model/Qwen4Exp.hpp), over a row's fp32 hyper-connected streams
-// [rows][streams][hidden].
+// The n-gram embedding (metal/abi/NgramEmbedding.h) over a row's streams [rows][streams][hidden].
 
-// The gate of a row: per stream the scaled dot product of the normalized
-// key (the gathered n-gram rows' key projection) and the normalized stream,
-// through a signed square root (of at least kNgramScoreFloor) and a sigmoid,
-// gates the value projection. Writes the gated values (fp32, added to the
-// streams) and their per-stream normalization (bf16), which the dilated
-// convolution reads.
+// Per stream: sigmoid of the signed square root of the scaled dot of the normalized key and stream gates the value.
+// Writes the gated values (fp32) and their per-stream normalization (bf16), the dilated convolution's input.
 constant constexpr float kNgramScoreFloor = 1e-6f;
+template <class Stream>
 kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
                                  device const bfloat *value [[buffer(1)]],
-                                 device const float *streams [[buffer(2)]],
+                                 device const Stream *streams [[buffer(2)]],
                                  device const float *key_norm [[buffer(3)]],
                                  device const float *query_norm [[buffer(4)]],
                                  device const float *convolution_norm [[buffer(5)]],
@@ -38,12 +33,12 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
   if (row >= p.rows) return;
   const uint width = p.streams * p.hidden;
   device const bfloat *k = key + ulong(row) * width;
-  device const float *x = streams + ulong(row) * width;
+  device const Stream *x = streams + ulong(row) * width;
   device const bfloat *v = value + ulong(row) * p.hidden;
   float key_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f}, query_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint s = 0; s < p.streams; ++s)
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
-      const float kv = float(k[s * p.hidden + d]), qv = x[s * p.hidden + d];
+      const float kv = float(k[s * p.hidden + d]), qv = float(x[s * p.hidden + d]);
       key_sums[s] += kv * kv;
       query_sums[s] += qv * qv;
     }
@@ -55,7 +50,7 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
     const float qs = rsqrt(query_sums[s] / p.hidden + kRmsEpsilon);
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
       const uint c = s * p.hidden + d;
-      dots[s] += (float(k[c]) * ks * key_norm[c]) * (x[c] * qs * query_norm[c]);
+      dots[s] += (float(k[c]) * ks * key_norm[c]) * (float(x[c]) * qs * query_norm[c]);
     }
   }
   reduce_streams(dots, p.streams, scratch, lane, sg);
@@ -64,7 +59,7 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
     const float score = dots[s] / sqrt(float(p.hidden));
     gate[s] = splash_sigmoid(sign(score) * sqrt(max(abs(score), kNgramScoreFloor)));
   }
-  // The gated values' norms: every stream holds the value times one gate.
+  // Every stream holds the value times one gate, so one sum serves all norms.
   float value_sum = 0.0f;
   for (uint d = tid; d < p.hidden; d += kRowThreads) {
     const float vv = float(v[d]);
@@ -84,23 +79,15 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
     }
   }
 }
+HYPER_STREAM_KERNELS(HYPER_STREAM_INSTANCE, ngram_embedding_gate)
 
-// The depthwise convolution over each of a command's sequences' rows (a
-// prompt chunk's sequences, or a verify step's lanes), threadgroup (row,
-// channel group, sequence) of sequence s's rows its entry of the command's
-// layout: tap k of channel c (taps[c][k]) reads the input (taps - 1 - k) *
-// dilation rows back, before the sequence's first row from its history;
-// silu of the sum and the gated values are added to the streams. With
-// write_history, the sequence's history after its rows. A verify block's rows
-// (p.tree, a row's place in `tree`) count back along their paths; a prompt's
-// bind another buffer for the tree, which they do not read. A row past its
-// sequence's rows and history, or a sequence whose rows run past the
-// command's, writes nothing. `lanes` holds each sequence's history before its
-// rows, then with write_history its history after them.
+// Depthwise: tap k reads the input (taps - 1 - k) * dilation rows back, before the sequence's first row from its
+// history. A verify block's rows (p.tree) count back along their paths.
+template <class Stream>
 kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
                                  device const float *taps [[buffer(1)]],
                                  device const float *gated [[buffer(2)]],
-                                 device float *streams [[buffer(3)]],
+                                 device Stream *streams [[buffer(3)]],
                                  device const SplashLaneRows *layout [[buffer(4)]],
                                  device const SplashTreeRow *tree [[buffer(5)]],
                                  constant NgramEmbeddingParams &p [[buffer(6)]],
@@ -112,7 +99,7 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
   if (c >= width || s >= p.sequences) return;
   const SplashLaneRows rows = layout[s];
   if (ulong(rows.first) + rows.rows > p.rows) return;
-  const uint sets = 1 + p.write_history;
+  const uint sets = p.tree ? 1 : 2;
   device const bfloat *sequence = input + ulong(rows.first) * width;
   device const bfloat *history_in = splash_lane_buffer<const bfloat>(lanes, s, sets, 0);
   const int history = int((p.taps - 1) * p.dilation);
@@ -120,7 +107,7 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
     return t >= 0 ? float(sequence[ulong(t) * width + c]) : float(history_in[ulong(history + t) * width + c]);
   };
   if (row < rows.rows) {
-    // The row's path and depth: a prompt's rows are a chain.
+    // A prompt's rows are a chain.
     const uint packed = rows.first + row;
     const uint path = p.tree ? tree[packed].ancestors : 0u;
     const int depth = p.tree ? int(tree[packed].depth) : int(row);
@@ -130,19 +117,16 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
       sum += taps[ulong(c) * p.taps + k] * at(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back);
     }
     const ulong i = ulong(packed) * width + c;
-    streams[i] += gated[i] + splash_silu(sum);
-  } else if (p.write_history && row - rows.rows < uint(history)) {
-    // Rows past the sequence's write its history: row rows + j holds row
-    // rows - history + j.
+    streams[i] = Stream(float(streams[i]) + (gated[i] + splash_silu(sum)));
+  } else if (!p.tree && row - rows.rows < uint(history)) {
+    // Row rows + j writes history row j, input row rows - history + j.
     const int j = int(row - rows.rows);
     splash_lane_buffer<bfloat>(lanes, s, sets, 1)[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));
   }
 }
+HYPER_STREAM_KERNELS(HYPER_STREAM_INSTANCE, ngram_embedding_conv)
 
-// The history after a sequence's first `rows` rows, or the rows of a
-// verify block's `path` (a row mask, its `rows` rows in order): its history
-// before, then the convolution inputs; threadgroup (j, y) writes row j's
-// channels from y x kRowThreads on.
+// The history after a sequence's first `rows` rows, or after the `rows` rows of a verify block's `path` (a row mask).
 inline void ngram_history_rows(device const bfloat *input, device const bfloat *history_in,
                                device bfloat *history_out, constant NgramEmbeddingParams &p, uint rows,
                                uint path, uint2 group, uint tid) {
@@ -159,8 +143,7 @@ inline void ngram_history_rows(device const bfloat *input, device const bfloat *
   history_out[ulong(j) * width + c] = input[ulong(row) * width + c];
 }
 
-// The history after a prefill sequence's first p.rows rows (a state captured
-// inside its command).
+// For a state captured inside a prefill command.
 kernel void ngram_embedding_history(device const bfloat *input [[buffer(0)]],
                                     device const bfloat *history_in [[buffer(1)]],
                                     device bfloat *history_out [[buffer(2)]],
@@ -170,14 +153,8 @@ kernel void ngram_embedding_history(device const bfloat *input [[buffer(0)]],
   ngram_history_rows(input, history_in, history_out, p, p.rows, 0, group, tid);
 }
 
-// The history after each lane's accepted path of its verify block, a row
-// mask the GPU wrote (acceptance's retained rows, paths[l]) of the lane's
-// rows its entry of the step's layout holds: threadgroup (j, y, lane), from
-// the lane's history before to its history after, its two entries of
-// `lanes`. A fold (p.fold_rows) takes the path's first p.fold_rows rows
-// alone, the history the commit writes where the lane retained exactly
-// those, and a path of fewer leaves its history after as it was. A lane
-// whose rows run past the step's writes nothing.
+// The history after each lane's accepted path (paths[l], a row mask the GPU wrote). A fold takes the path's first
+// p.fold_rows rows alone, and a shorter path leaves its history after as it was.
 kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
                                    device const uint *paths [[buffer(1)]],
                                    device const SplashLaneRows *layout [[buffer(2)]],
@@ -197,14 +174,8 @@ kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
                      p, taken, path, group.xy, tid);
 }
 
-// The table rows of each lane's rows of a verify step (model/Qwen4Steps.cpp
-// qwen4PleRows on the CPU): heads of the 2- to ngram-gram hashes of the row's
-// token and those before it on its path, cut at EOS or the sequence's start.
-// A thread per row of the step (of whole threadgroups, whose threads past the
-// step's rows write nothing). A row of no lane (VerifyRowsParams) takes the
-// table rows of lane 0's anchor, whose token it carries: rows of the table,
-// which the step's PLE gathers by them, and the same rows, which a streamed
-// table stages once.
+// The table rows of each verify row: heads of the 2- to ngram-gram hashes along its path, cut at EOS or the sequence's
+// start, as qwen4PleRows computes them on the CPU. A row of no lane takes lane 0's anchor's.
 kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  device const SplashTreeRow *tree [[buffer(1)]],
                                  device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -213,15 +184,13 @@ kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  constant NgramHashParams &p [[buffer(5)]],
                                  uint index [[thread_position_in_grid]]) {
   if (index >= p.rows) return;
-  // The row hashed and its lane.
   uint lane = splash_lane_of_row(lane_rows, p.lanes, index), at = index;
   if (lane == ~0u) {
     lane = 0;
     at = lane_rows[0].first;
   }
   const uint first = lane_rows[lane].first;
-  // The row's token, then the ngram - 1 tokens before it: its parents' up to
-  // the anchor, then those before the lane's first row; EOS from a cut on.
+  // The row's token, then its ancestors' up to the anchor, then those before the lane's first row; EOS from a cut on.
   ulong context[NGRAM_EMBEDDING_MAXIMUM_NGRAM] = {tokens[at]};
   bool cut = false;
   uint row = at - first;

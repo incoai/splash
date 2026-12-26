@@ -4,7 +4,7 @@
 #include "model/SafetensorsCheckpoint.hpp"
 
 #include <algorithm>
-#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,9 +16,7 @@ namespace {
 using vision::Plan;
 using vision::Section;
 
-// The image's sections in file order, each 16 KiB aligned after the header
-// block, and the mmproj tensors each is written from: q's, k's and v's
-// stacked, and the class token's two.
+// The sections in file order.
 vision::PlannedSections sections(const ops::VisionLayout &l) {
   vision::PlannedSections result;
   result.add({"v.patch_embd.weight"}, "v.patch_embd.weight", l.hiddenSize, l.patchDimension, l.paddedPatchDimension);
@@ -48,8 +46,7 @@ vision::PlannedSections sections(const ops::VisionLayout &l) {
   return result;
 }
 
-// The metadata of a clip inkling2v mmproj of this layout, whose image size
-// is what its position grid covers (its nominal size).
+// The image size of the metadata is the one the position grid covers.
 void requireMetadata(const GgufFile &gguf, const ops::VisionLayout &layout) {
   vision::requireClipMetadata(gguf, "clip.vision.projector_type", "inkling2v", layout,
                               SPLASH_INKLING_VISION_NORM_EPSILON);
@@ -57,20 +54,14 @@ void requireMetadata(const GgufFile &gguf, const ops::VisionLayout &layout) {
     throw WeightStoreError("vision metadata mismatch: clip.vision.image_size");
 }
 
-// How a safetensors checkpoint names the tower's tensors: transformers'
-// Inkling2VisionModel's under model.vision_tower. (an MLX conversion's, a
-// fine-tune transformers saved), the release's own, its backbone under
-// model.visual.backbone. beside its projector's two matrices
-// model.visual.proj_in and proj_out, or either with the release's
-// model.visual. renamed vision_tower. (oMLX's keep the backbone's names; an
-// nvfp4 conversion gives it transformers' instead, without its backbone. and
-// merger).
+// How checkpoints name the tower's tensors: transformers' names, the release's own, and conversions that rename the
+// prefix of either.
 struct CheckpointNames {
   std::string_view tower;     // the backbone's prefix
   std::string_view projector; // proj_in's and proj_out's, or empty for the merger's
   bool release;               // the release's block names (ln_1, ls_1.gamma, mlp.c_fc)
   bool positionWeight;        // position_embedding.weight, not position_embedding
-  std::string_view owner;     // the prefix of every tensor of the tower's
+  std::string_view owner;     // the prefix of all of the tower's tensors
 };
 constexpr CheckpointNames kCheckpointNames[] = {
     {"model.vision_tower.", "", false, true, "model.vision_tower."},
@@ -78,21 +69,19 @@ constexpr CheckpointNames kCheckpointNames[] = {
     {"vision_tower.backbone.", "vision_tower.", true, false, "vision_tower."},
     {"vision_tower.", "vision_tower.", false, false, "vision_tower."},
 };
-// Each owner is a tower's prefix, which the installer keeps out of the
-// target's shards.
+// The installer keeps these prefixes out of the target's shards.
 static_assert(std::ranges::all_of(kCheckpointNames, [](const CheckpointNames &names) {
   return std::ranges::find(vision::kCheckpointPrefixes, names.owner) != std::ranges::end(vision::kCheckpointPrefixes);
 }));
 
-// The names of the checkpoint's tower: those whose patch embedding it holds,
-// else transformers', which a refusal then names.
+// Told by the patch embedding; without one transformers' names, which the refusal then names.
 const CheckpointNames &checkpointNames(const SafetensorsCheckpoint &checkpoint) {
   for (const CheckpointNames &names : kCheckpointNames)
     if (checkpoint.find(std::string(names.tower) + "embeddings.patch_embedding.weight")) return names;
   return kCheckpointNames[0];
 }
 
-// The name the checkpoint gives the tower's tensor its mmproj names `gguf`.
+// The checkpoint's name for the tensor that an mmproj calls `gguf`.
 std::string checkpointName(const std::string &gguf, const CheckpointNames &names) {
   const bool release = names.release;
   const std::string tower(names.tower), projector(names.projector);
@@ -107,7 +96,6 @@ std::string checkpointName(const std::string &gguf, const CheckpointNames &names
   const auto suffix = gguf.substr(gguf.rfind('.'));  // .weight or .bias
   const auto stem = gguf.substr(0, gguf.size() - suffix.size());
   if (stem == "v.pre_ln") return tower + (release ? "ln_pre" : "pre_layernorm") + suffix;
-  // v.blk.N.PART
   const std::string blockPrefix = "v.blk.";
   if (stem.rfind(blockPrefix, 0) != 0) throw std::logic_error("unknown Inkling vision tensor " + gguf);
   const auto dot = stem.find('.', blockPrefix.size());
@@ -120,14 +108,13 @@ std::string checkpointName(const std::string &gguf, const CheckpointNames &names
   if (part == "attn_out") return layer + "self_attn.out_proj" + suffix;
   if (part == "ffn_up") return layer + (release ? "mlp.c_fc" : "mlp.fc1") + suffix;
   if (part == "ffn_down") return layer + (release ? "mlp.c_proj" : "mlp.fc2") + suffix;
-  // A LayerScale is a vector of its own: ls1.weight and ls2.weight in an mmproj.
+  // A LayerScale is a vector of its own.
   if (part == "ls1") return layer + (release ? "ls_1.gamma" : "lambda_1");
   if (part == "ls2") return layer + (release ? "ls_2.gamma" : "lambda_2");
   throw std::logic_error("unknown Inkling vision tensor " + gguf);
 }
 
-// The row-major shape a checkpoint gives a tensor of the section: a stacked
-// part's rows of the section's, a vector's.
+// Row-major, for one of the `parts` tensors stacked in the section.
 std::vector<uint64_t> checkpointShape(const Section &s, uint32_t parts) {
   const uint64_t rows = s.rows / parts;
   if (s.columns == 1) return {rows};
@@ -143,38 +130,20 @@ Plan inklingVisionPlan(const ops::VisionLayout &layout) {
 
 void bindInklingMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &plan) {
   requireMetadata(gguf, layout);
-  vision::bindPlannedSections(gguf, sections(layout), kInklingVisionFormats, layout.patchSize, plan);
+  vision::bindPlannedSections(gguf, kInklingVisionFormats, plan);
 }
 
-void bindInklingCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
+void bindInklingCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &, Plan &plan) {
   const CheckpointNames &names = checkpointNames(checkpoint);
-  const vision::PlannedSections planned = sections(layout);
-  if (planned.sections.size() != plan.sections.size()) throw std::logic_error("Inkling vision plan mismatch");
-  std::set<std::string, std::less<>> used;
-  for (size_t index = 0; index < plan.sections.size(); ++index) {
-    Section &s = plan.sections[index];
-    const std::vector<std::string> &tensors = planned.sections[index].tensors;
-    const auto shape = checkpointShape(s, static_cast<uint32_t>(std::max<size_t>(tensors.size(), 1)));
-    for (const std::string &gguf : tensors) {
-      const std::string name = checkpointName(gguf, names);
-      const SourceTensor &tensor = vision::checkpointTensor(checkpoint, name);
-      if (tensor.shape != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);
-      if (tensor.dtype != "BF16" && tensor.dtype != "F16" && tensor.dtype != "F32")
-        throw WeightStoreError("vision tensor " + name + " in " + tensor.file->path().string() + " is " + tensor.dtype +
-                               "; preparation reads BF16, F16 or F32");
-      used.insert(name);
-      s.inputs.push_back({name, tensor});
-    }
-    // Its linear patch embedding orders a patch's values [patch-row,
-    // patch-col, channel], which the writer reorders to the image's.
+  vision::CheckpointTensors source(checkpoint);
+  for (Section &s : plan.sections) {
+    const auto shape = checkpointShape(s, static_cast<uint32_t>(std::max<size_t>(s.tensors.size(), 1)));
+    for (const std::string &gguf : s.tensors) s.inputs.push_back(source.input(checkpointName(gguf, names), {shape}));
+    // The checkpoint orders a patch's values [patch-row, patch-col, channel]; the writer reorders them.
     if (s.gguf == "v.patch_embd.weight") s.patch = true;
   }
-  // Every tensor of the tower's is one it binds, as an mmproj's is: a bias
-  // or a layer the tower does not take would change what it computes.
-  std::string unused;
-  for (const std::string &name : checkpoint.names(names.owner))
-    if (!used.contains(name)) unused += (unused.empty() ? "" : ", ") + name;
-  if (!unused.empty()) throw WeightStoreError("checkpoint tensors the vision tower does not use: " + unused);
+  source.requireAllRead(std::span(&names.owner, 1));
+  vision::placeQuantizedMatrices(plan);
 }
 
 ops::VisionWeights readInklingVision(WeightFile &file, const ops::VisionLayout &layout, const Plan &plan) {
@@ -192,7 +161,7 @@ ops::VisionWeights readInklingVision(WeightFile &file, const ops::VisionLayout &
     ops::VisionBlock block;
     block.norm1 = read.norm("norm1");
     block.qkv = read.affine(3 * layout.hiddenSize, layout.hiddenSize, "qkv", name + "attn_qkv.weight");
-    // Each output projection's LayerScale follows its bias.
+    // The order of the file: each output projection's LayerScale follows its bias.
     block.projection = read.affine(layout.hiddenSize, layout.hiddenSize, "proj", name + "attn_out.weight");
     block.projection.scale = read.values(layout.hiddenSize, 1, "ls1");
     block.norm2 = read.norm("norm2");

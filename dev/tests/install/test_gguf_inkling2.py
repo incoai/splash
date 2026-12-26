@@ -1,15 +1,5 @@
-"""Inkling 2's GGUFs (general.architecture inkling2_loop): the configuration
-and tokenizer the installer derives from a header like
-unsloth/Inkling-2-Mini-GGUF's Mainline_Support/Inkling-2-Mini-UD-Q4_K_M
-file (revision ae9327c5fbc7333116ba32eee78bb5d2bbefae4f), and from one in
-Unsloth's own layout (inkling2), its root Inkling-2-Mini-UD-Q4_K_M.gguf
-(revision 45fd08764f2b0bf16b03a5483a80e5c7aaec8772). Their architecture
-metadata and tensor tables, read from the files' headers, are fixtures
-(dev/tests/fixtures/model-configs/inkling-2-mini, gguf-*-inkling2.json
-Unsloth's layout), and so are the config.json and the chat template of the
-release they were made from, thinkingmachines/Inkling-2-Mini (revision
-b85c3cfa615fc413cc9af3379f491b963f3b586a), which the header's
-tokenizer.chat_template holds byte for byte."""
+"""Inkling 2's GGUFs: what derives from unsloth/Inkling-2-Mini-GGUF's headers in
+llama.cpp's layout (revision ae9327c5fbc7) and in Unsloth's own (45fd08764f2b)."""
 
 import json
 import struct
@@ -69,9 +59,7 @@ INKLING2_SPLIT = {
     "behavior": "Isolated",
     "invert": False,
 }
-# The keys model_config derives for every architecture that Inkling 2's
-# release names otherwise, by the release's key: the engine's check reads the
-# sizes of every family by these names.
+# Every family's names of the sizes, by the release's own.
 GENERIC = {
     "max_position_embeddings": "model_max_length",
     "num_experts": "n_routed_experts",
@@ -83,10 +71,8 @@ UNSLOTH_LOOP_BOUNDS = "inkling2.loop.core_start, inkling2.loop.core_end"
 
 
 def header_values(metadata="gguf-metadata.json"):
-    """The header's metadata: the fixture's architecture metadata (of
-    llama.cpp's converter's layout, or `metadata`) and a tokenizer of Inkling
-    2's 200058 tokens, its added tokens at their IDs. The vocabulary holds
-    "abc" whole, which no merge makes."""
+    """The header's metadata with a tokenizer of Inkling 2's 200058 tokens, which holds
+    "abc" whole though no merge makes it."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["ab", "abc"]
     tokens += [f"[base{index}]" for index in range(BASE - len(tokens))]
     return json.loads((FIXTURES / metadata).read_text()) | {
@@ -102,6 +88,34 @@ def header_values(metadata="gguf-metadata.json"):
         "tokenizer.ggml.add_eos_token": False,
         "tokenizer.chat_template": TEMPLATE,
     }
+
+
+def projector_header(matrices="BF16", **changed):
+    """The metadata and the tensors, without data, of a projector like Unsloth's
+    inkling2v mmproj, its matrices of type `matrices`."""
+    values = {
+        "general.architecture": "clip",
+        "general.type": "mmproj",
+        "clip.has_vision_encoder": True,
+        "clip.vision.projection_dim": 2304,
+        "clip.vision.image_size": 640,
+        "clip.vision.patch_size": 20,
+        "clip.vision.embedding_length": 1024,
+        "clip.vision.feed_forward_length": 4096,
+        "clip.vision.block_count": 23,
+        "clip.vision.attention.head_count": 16,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+        "clip.vision.projector_type": "inkling2v",
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.spatial_merge_size": 2,
+    } | changed
+    return values, [
+        ("v.patch_embd.weight", [20, 20, 3, 1024], GGML["F32"], b""),
+        ("v.blk.0.attn_q.weight", [1024, 1024], GGML[matrices], b""),
+        ("mm.1.weight", [4096, 4096], GGML[matrices], b""),
+        ("mm.2.weight", [4096, 2304], GGML[matrices], b""),
+    ]
 
 
 def float32(value):
@@ -125,36 +139,8 @@ class Inkling2GgufTests(unittest.TestCase):
         )
         return gguf.Metadata(path)
 
-    def projector(
-        self, name="mmproj-Inkling-2-Mini-BF16.gguf", matrices="BF16", **changed
-    ):
-        """A header like Unsloth's inkling2v mmproj (its metadata, and its
-        patch embedding's and projector's tensors among its matrices, of type
-        `matrices`), without data."""
-        values = {
-            "general.architecture": "clip",
-            "general.type": "mmproj",
-            "clip.has_vision_encoder": True,
-            "clip.vision.projection_dim": 2304,
-            "clip.vision.image_size": 640,
-            "clip.vision.patch_size": 20,
-            "clip.vision.embedding_length": 1024,
-            "clip.vision.feed_forward_length": 4096,
-            "clip.vision.block_count": 23,
-            "clip.vision.attention.head_count": 16,
-            "clip.vision.image_mean": [0.5] * 3,
-            "clip.vision.image_std": [0.5] * 3,
-            "clip.vision.projector_type": "inkling2v",
-            "clip.vision.attention.layer_norm_epsilon": 1e-5,
-            "clip.vision.spatial_merge_size": 2,
-        } | changed
-        tensors = [
-            ("v.patch_embd.weight", [20, 20, 3, 1024], GGML["F32"], b""),
-            ("v.blk.0.attn_q.weight", [1024, 1024], GGML[matrices], b""),
-            ("mm.1.weight", [4096, 4096], GGML[matrices], b""),
-            ("mm.2.weight", [4096, 2304], GGML[matrices], b""),
-        ]
-        path = fixture_files.write_gguf(self.root / name, values, tensors)
+    def projector(self, name="mmproj-Inkling-2-Mini-BF16.gguf", **options):
+        path = fixture_files.write_gguf(self.root / name, *projector_header(**options))
         return gguf.Metadata(path, tensors=True)
 
     def test_the_projector_derives_the_release_s_vision_config(self):
@@ -245,11 +231,7 @@ class Inkling2GgufTests(unittest.TestCase):
             upstream._image_processor(repo, families.named("Qwen3.8-27B"))
 
     def test_the_derived_config_is_inkling_2_s_own(self):
-        # The release's shape, its text model under text_config, with the
-        # keys and values of that text_config the header states, each as the
-        # float32 the header holds where it is a float; the sizes every
-        # architecture's states, by their names; and the release's
-        # eos_token_id, which it states beside text_config.
+        # The release states its eos_token_id beside text_config.
         config = gguf.model_config(self.metadata())
         release = json.loads((FIXTURES / "config.json").read_text())
         self.assertEqual(set(config), {"model_type", "text_config"})
@@ -423,10 +405,8 @@ class Inkling2GgufTests(unittest.TestCase):
                     gguf.model_config(self.metadata(values))
 
     def test_unsloth_s_layout_derives_the_same_config(self):
-        # Unsloth's layout states its layer counts and arrays per layer
-        # application (48: the loop's twelve layers three times), its loop by
-        # other keys and no loop.varying, over the same tensors: the config is
-        # the converter's layout's.
+        # Unsloth's layout counts layer applications: 48, the loop's twelve layers three
+        # times.
         values = header_values(UNSLOTH_METADATA)
         self.assertEqual(values["inkling2.block_count"], 48)
         self.assertEqual(
@@ -435,9 +415,7 @@ class Inkling2GgufTests(unittest.TestCase):
         )
 
     def test_unsloth_s_layout_maps_applications_to_weight_layers(self):
-        # Two passes of layers 4-19 of 24: 40 applications. A weight layer past
-        # the loop reads its application's value (layer 20's at 36), and the
-        # loop's from its first pass.
+        # Two passes of layers 4-19 of 24: layer 20's value is at 36.
         values = header_values(UNSLOTH_METADATA)
         weight = [layer % 4 != 3 for layer in range(LAYERS)]
         applications = weight[:20] + weight[4:]
@@ -541,10 +519,7 @@ class Inkling2GgufTests(unittest.TestCase):
         self.assertEqual(files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
 
     def test_a_header_labelled_llama4_is_refused(self):
-        # llama4, the GGUF converter's label of an o200k tokenizer, is taken
-        # from Muse Glimmer's GGUFs alone: an Inkling 2 header under it, in
-        # either layout, would lose its own profile's ignore_merges ("abc"
-        # whole here), and is refused as a header of an unknown profile is.
+        # Under llama4 it would lose its own profile's ignore_merges.
         for metadata in ("gguf-metadata.json", UNSLOTH_METADATA):
             with self.subTest(metadata=metadata):
                 values = header_values(metadata) | {"tokenizer.ggml.pre": "llama4"}

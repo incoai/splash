@@ -1,11 +1,7 @@
 #pragma once
 
-// Parameters of the n-gram embedding kernels (kernels/shared/ngram_embedding.metal,
-// ops/NgramEmbedding.cpp), the Qwen4 architecture's PLE: the hashes of each
-// token's 2- to n-gram select rows of a table, whose key and value
-// projections gate a value per stream of a hyper-connected residual
-// (metal/abi/HyperConnection.h), added to the streams through a dilated
-// convolution.
+// Parameters of the n-gram embedding kernels (kernels/shared/ngram_embedding.metal, ops/NgramEmbedding.cpp),
+// Qwen4's PLE.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -15,49 +11,25 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/HyperConnection.h"
 
-// The gate (ngram_embedding_gate) of `rows` rows over `streams` streams of
-// `hidden` values, and the dilated convolution (ngram_embedding_conv) of a
-// command's `sequences` sequences of its `rows` rows: `taps` taps `dilation`
-// rows apart, whose history is the (taps - 1) * dilation rows before a
-// sequence's first. Sequence s's rows are entry s of the command's layout
-// (SplashLaneRows, metal/abi/VerifyTree.h): a prompt chunk's sequences' as its
-// host writes them, a verify step's lanes' as its proposer does.
-// ngram_embedding_conv writes each sequence's history after its rows when
-// write_history is set; ngram_embedding_history writes the history after a
-// sequence's first `rows` rows, and ngram_embedding_commit the history after
-// a lane's accepted path of its verify block, a row mask the GPU wrote, or
-// with fold_rows set (a decode capture's fold) after the path's first
-// fold_rows rows alone. With
-// `tree` set the convolution's sequences are verify blocks of at most 32
-// rows, trees (metal/abi/VerifyTree.h) whose row's taps follow its path: the
-// input `back` rows before a row is its path's row at its depth less back,
-// or before the block's anchor the history's.
+// The gate and the dilated convolution: `taps` taps `dilation` rows apart, whose history is the
+// (taps - 1) * dilation rows before a sequence's first. With `tree` set, taps follow a row's path (VerifyTree.h);
+// without, the convolution also writes the next history.
 struct NgramEmbeddingParams {
   uint32_t rows;
   uint32_t hidden;
   uint32_t streams;
   uint32_t taps;
   uint32_t dilation;
-  uint32_t write_history;
   uint32_t tree;
   uint32_t sequences;
   uint32_t fold_rows;
 };
 
-static_assert(sizeof(NgramEmbeddingParams) == 36,
-              "n-gram embedding parameters are 36 bytes on both sides");
+static_assert(sizeof(NgramEmbeddingParams) == 32,
+              "n-gram embedding parameters are 32 bytes on both sides");
 
-// The table rows (the n-gram hash, model/Qwen4Steps.hpp qwen4PleRows) of each
-// of `lanes` lanes' rows of a verify step of `rows` rows on the GPU
-// (ngram_embedding_hash), and none past them: lane l's rows as the step's
-// proposer lays them out (SplashLaneRows, metal/abi/VerifyTree.h), each row's
-// from its token and the ngram - 1 tokens before it on its path, its tree
-// row's parents' and then the tokens before the lane's first row, nearest
-// first (NGRAM_EMBEDDING_NONE for none), and a row of no lane's lane 0's
-// anchor's (metal/abi/Sampling.h VerifyRowsParams). The hash mixes the
-// n-grams of 2 to `ngram` tokens, at most NGRAM_EMBEDDING_MAXIMUM_NGRAM, with
-// a multiplier per n-gram position; each n-gram's heads_per_ngram heads take
-// its hash modulo their row counts (`vocabularies`) past their `offsets`.
+// The table rows of a verify step's tokens: the hash mixes n-grams of 2 to `ngram` tokens along each row's path;
+// each head takes it modulo its row count past its offset.
 #define NGRAM_EMBEDDING_NONE 0xffffffffu
 #define NGRAM_EMBEDDING_MAXIMUM_NGRAM 3u
 #define NGRAM_EMBEDDING_MAXIMUM_HEADS 16u

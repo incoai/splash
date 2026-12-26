@@ -146,11 +146,23 @@ class PromptToolsTests(unittest.TestCase):
                 self.assertEqual("<think>" in rendered, effort != "none")
         self.assertFalse(self.runtime.requests)
 
+    def test_the_tools_signature_follows_the_order_of_their_properties(self):
+        harness = Harness(self.runtime, tokenizer=self.tokenizer, max_context=512)
+        self.addCleanup(harness.close)
+        jobs = []
+        for order in ("xy", "yx"):
+            schema = {"type": "object", "properties": {name: {} for name in order}}
+            compare = {"name": "compare", "parameters": schema}
+            body = {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": compare}],
+            }
+            jobs.append(harness.app.prepare(body, deadline=FOREVER))
+        self.assertNotEqual(jobs[0].prompt_tokens, jobs[1].prompt_tokens)
+        self.assertNotEqual(jobs[0].tools_signature, jobs[1].tools_signature)
+
     def test_message_tools_join_the_top_level_tools_where_none_render_in_place(self):
-        # This template declares tools after the conversation, where no
-        # declaration can follow the turns before a later one: its tools
-        # render with the top-level tools, as the count of the prompt's
-        # tokens does.
+        # The template declares tools after the conversation.
         ask = {"role": "user", "content": "hello"}
         weather = {"type": "function", "function": {"name": "weather"}}
         time = {"type": "function", "function": {"name": "time"}}

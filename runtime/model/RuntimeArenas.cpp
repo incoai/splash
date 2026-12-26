@@ -9,28 +9,19 @@ namespace splash::model {
 
 std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeometry &target, const TargetRows &shape) {
   std::array<uint64_t, targetTensorCount> result{};
-  auto put = [&](TargetTensor tensor, uint64_t bytes) {
-    auto &size = result[static_cast<uint32_t>(tensor)];
-    size = std::max(size, bytes);
-  };
+  auto put = [&](TargetTensor tensor, uint64_t bytes) { result[static_cast<uint32_t>(tensor)] = bytes; };
   const uint64_t rows = shape.rows;
-  // Each of a chunk's sequences stages its rows in whole KV blocks
-  // (ops::PagedAttention), the last of each block's rows unused.
-  const uint64_t stagedRows = rows + uint64_t{shape.lanes} * (kTileRows - 1);
-  // Hidden0: the residual stream's rows, of its element (residualElement).
-  // Hidden1: as many bf16 rows, a bf16 stream's second hidden rows; where
-  // the stream is fp32, a narrowed layer's read rows of it alone, fp32, a
-  // row a sequence (MuseGlimmerTarget::addPrefillLayer), at most one a lane,
-  // which a prompt chunk's bytes hold many times over. Normalized: the bf16
-  // rows the norms write.
+  // Each sequence starts on a whole KV block, so the last block of each may have unused rows.
+  const uint64_t stagedRows = rows + uint64_t{shape.lanes} * (kv::kPageTokens - 1);
+  // Hidden1 is also large enough for the few fp32 rows a layer uses where the residual stream is fp32.
   put(TargetTensor::Hidden0, rows * target.hiddenSize * ops::elementBytes(target.residualElement()));
   put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
-  // The GDN layers' scratch, which a target without them has none of.
+  // Zero for a target without GDN layers.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;
   put(TargetTensor::GdnPacked, bytesFor<uint16_t>(gdnRows * target.packedGdnWidth));
-  put(TargetTensor::GdnKeyRows, bytesFor<uint16_t>(gdnRows * target.gdnKeyRowsWidth()));
-  put(TargetTensor::GdnValues, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
+  put(TargetTensor::GdnKeyRows, bytesFor<uint16_t>(ops::gdnScratchRows(gdnRows) * target.gdnKeyRowsWidth()));
+  put(TargetTensor::GdnValues, bytesFor<uint16_t>(ops::gdnScratchRows(gdnRows) * target.attentionWidth));
   put(TargetTensor::GdnDecay, bytesFor<float>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
@@ -46,17 +37,18 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
     if (target.kvLayout.windowTokens) put(TargetTensor::WindowedAttentionSplits, sizeof(SplashAttentionSplits));
   }
   put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(rows * target.attentionWidth));
-  // The rows a mixer adds its output to, which the FFN adds to.
+  // The rows a mixer adds its output to, for the FFN to add to.
   if (target.mixersAddToHidden()) {
     put(TargetTensor::GdnOutput, bytesFor<uint16_t>(gdnRows * target.hiddenSize));
     put(TargetTensor::AttentionOutput, bytesFor<uint16_t>(rows * target.hiddenSize));
   }
   put(TargetTensor::RopeCos, bytesFor<float>(rows * target.rotaryPairs));
   put(TargetTensor::RopeSin, bytesFor<float>(rows * target.rotaryPairs));
+  put(TargetTensor::Transient, shape.transientBytes);
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
       put(moeScratchTensor<TargetTensor>(field), shape.moe.*ops::kMoeScratchFields[field].bytes);
-  // A prefill group's tensors hold every chunk's rows, each chunk's aligned.
+  // A prefill group's tensors hold every chunk's rows, each chunk aligned.
   if (shape.chunks > 1) {
     TargetRows chunk = shape;
     chunk.rows = shape.chunkRows;
@@ -71,7 +63,6 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
 
 namespace {
 
-// The attention workspace of a step of `kind` of the target's family.
 ops::AttentionWorkspace attentionWorkspace(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
                                            ops::StepKind kind) {
   return std::visit(
@@ -85,29 +76,23 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
   const QwenTargetGeometry &target = geometry.target;
   TargetRows shape{.rows = kPrefillRows,
                    .chunks = geometry.prefillChunks,
-                   .chunkRows = geometry.prefillChunkRows,
-                   .lanes = geometry.target.lanes,
-                   // Any one sequence's splits: a chunk's sequences share the
-                   // workspace in turn where they do not fit together.
+                   .chunkRows = target.commandRows / geometry.prefillChunks,
+                   .lanes = target.lanes,
+                   // For one sequence: those that do not fit together take turns.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {},
-                   .stepSplits = false};
+                   .transientBytes = geometry.targetScratch.transient};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
-    shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
+    shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.expertRows,
+                                       ops::StepKind::Prefill);
   return shape;
 }
 
 TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const QwenTargetGeometry &target = geometry.target;
-  // The attention of a step of its lanes, and the MoE plan of every step of
-  // up to its most rows.
   TargetRows shape{.rows = target.stepStorageRows(),
-                   .chunks = 1,
-                   .chunkRows = target.stepStorageRows(),
                    .lanes = target.lanes,
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
-                   .moe = {},
-                   .stepSplits = ops::decodeStepSplits(target.lanes, target.kvLayout.reads) &&
+                   .stepSplits = target.kvLayout.reads == kv::Reads::EveryPage &&
                                  std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
                                             geometry.layout)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
@@ -118,15 +103,11 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
 
 namespace {
 
-// The prefill tensors of a command of `rows` rows (prefillTensorBytes).
 std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometry &geometry,
                                                             const ops::ExecutionPlans &operators,
                                                             uint32_t rows) {
   std::array<uint64_t, prefillTensorCount> result{};
-  auto put = [&](PrefillTensor tensor, uint64_t bytes) {
-    auto &size = result[static_cast<uint32_t>(tensor)];
-    size = std::max(size, bytes);
-  };
+  auto put = [&](PrefillTensor tensor, uint64_t bytes) { result[static_cast<uint32_t>(tensor)] = bytes; };
   put(PrefillTensor::InputTokens, bytesFor<uint32_t>(rows));
   put(PrefillTensor::Captured,
       bytesFor<uint16_t>(uint64_t{rows} *
@@ -134,7 +115,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::GateIntermediate,
       bytesFor<uint16_t>(uint64_t{rows} *
                          geometry.target.intermediateSize));
-  // Three rotary axes per row (Qwen3.5 M-RoPE); text rows repeat one value.
+  // Three rotary axes per row; text rows repeat one value.
   put(PrefillTensor::TargetPositions,
       bytesFor<uint32_t>(uint64_t{rows} * 3));
   put(PrefillTensor::DraftPositions, bytesFor<uint32_t>(rows));
@@ -156,10 +137,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::DraftRopeSin,
       bytesFor<float>(uint64_t{rows} *
                       geometry.draftRotaryPairs()));
-  // The split partials and counters, the rotated rows, the register tile's
-  // tables of the plans of up to 32 rows and the int8 tile's codes and scales
-  // of a full chunk: the target's, and the draft's context projections' on
-  // the draft's plans.
+  // The draft's context projections share the target's scratch.
   ops::LinearScratchSize linear;
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
@@ -182,15 +160,15 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
 std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometry &geometry,
                                                             const ops::ExecutionPlans &operators) {
   std::array<uint64_t, prefillTensorCount> result = prefillTensorBytes(geometry, operators, kPrefillRows);
-  // A prefill group's tensors hold every chunk's rows, each chunk's aligned,
-  // and its chain's scratch cell.
+  // A prefill group's tensors hold every chunk's rows, each chunk aligned, and its chain has a scratch cell.
   if (geometry.prefillChunks > 1) {
     const std::array<uint64_t, prefillTensorCount> each =
-        prefillTensorBytes(geometry, operators, geometry.prefillChunkRows);
+        prefillTensorBytes(geometry, operators, geometry.target.commandRows / geometry.prefillChunks);
     for (uint32_t index = 0; index < result.size(); ++index)
       if (result[index] && prefillGroupTensor(static_cast<PrefillTensor>(index)))
         result[index] = alignUp(each[index]) * geometry.prefillChunks;
-    result[static_cast<uint32_t>(PrefillTensor::GroupCell)] = groupCellBytes(geometry.target.stateLayout);
+    result[static_cast<uint32_t>(PrefillTensor::GroupCell)] =
+        geometry.target.stateLayout.groupCellBytes();
   }
   return result;
 }
@@ -225,16 +203,12 @@ std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
   std::array<uint64_t, decodeTensorCount> result{};
-  const auto draftWorkspace =
-      operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape());
+  const uint32_t block = operators.draftBlockRows(geometry.draft.longestBlock, 1);
+  const auto draftWorkspace = operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape(block));
   const auto samplingWorkspace = ops::Sampling::workspace(kDecodeRows);
-  const auto selectorWorkspace = ops::DraftSelector::workspace(kDraftProposalTokens);
-  auto put = [&](DecodeTensor tensor, uint64_t bytes) {
-    auto &size = result[static_cast<uint32_t>(tensor)];
-    size = std::max(size, bytes);
-  };
-  // A step's packed rows (decodeRowTensor) and a lane's verify block's
-  // positions: kDecodeRows a lane.
+  const auto selectorWorkspace = ops::DraftSelector::workspace(block - 1);
+  auto put = [&](DecodeTensor tensor, uint64_t bytes) { result[static_cast<uint32_t>(tensor)] = bytes; };
+  // Sizes are per lane; first the step's rows.
   const uint64_t r = kDecodeRows;
   put(DecodeTensor::InputTokens, bytesFor<uint32_t>(r));
   put(DecodeTensor::DraftPositions, bytesFor<uint32_t>(r));
@@ -248,9 +222,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<uint16_t>(r * geometry.draft.targetHiddenSize()));
   put(DecodeTensor::DraftQueryKeys, draftWorkspace.queryKeysBytes);
   put(DecodeTensor::DraftQueryValues, draftWorkspace.queryValuesBytes);
-  // A lane's verify block's positions, the first kDraftRows of which its
-  // draft's rows take and one a retained row of which its context commit
-  // takes, so one RoPE table per lane serves both.
+  // One table per lane serves the verify block, the draft and its context commit, which all use a prefix of it.
   put(DecodeTensor::DraftRopeCos,
       bytesFor<float>(r * geometry.draftRotaryPairs()));
   put(DecodeTensor::DraftRopeSin,
@@ -259,15 +231,11 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<uint16_t>(r * geometry.target.hiddenSize));
   put(DecodeTensor::Logits,
       bytesFor<float>(r * geometry.target.vocabularySize));
+  put(DecodeTensor::HeadRanks, r * sizeof(GgufRankedRow));
   put(DecodeTensor::ArgmaxValues, samplingWorkspace.argmaxValuesBytes);
   put(DecodeTensor::ArgmaxIndices, samplingWorkspace.argmaxIndicesBytes);
   put(DecodeTensor::TargetPartialMasses, samplingWorkspace.partialMassesBytes);
   put(DecodeTensor::TargetVocabularyRows, samplingWorkspace.vocabularyRowsBytes);
-  put(DecodeTensor::TargetVocabularyRanges,
-      samplingWorkspace.vocabularyRangesBytes);
-  put(DecodeTensor::TargetVocabularyArrivals,
-      samplingWorkspace.vocabularyArrivalsBytes);
-  put(DecodeTensor::SamplingUniforms, bytesFor<float>(kSamplingUniformCount));
   put(DecodeTensor::ConstraintMasks,
       bytesFor<uint32_t>(uint64_t{ExecutionLimits::maximumStepTokens} *
                          geometry.maskWords()));
@@ -276,15 +244,12 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::RetainedRows, sizeof(uint32_t));
   put(DecodeTensor::AcceptedCount, sizeof(uint32_t));
   put(DecodeTensor::LaneLayout, sizeof(ops::LaneRows));
-  // The draft's own rows: its block's, kDraftRows a lane.
-  const uint64_t d = kDraftRows;
+  // The draft's own rows.
+  const uint64_t d = block;
   put(DecodeTensor::DraftInputTokens, bytesFor<uint32_t>(d));
   put(DecodeTensor::DraftAttentionLengths, sizeof(DraftAttentionBatchParams));
-  for (uint32_t index = 0; index < 2; ++index) {
-    put(static_cast<DecodeTensor>(
-            static_cast<uint32_t>(DecodeTensor::DraftHidden0) + index),
-        bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
-  }
+  put(DecodeTensor::DraftHidden0, bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
+  put(DecodeTensor::DraftHidden1, bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
   put(DecodeTensor::DraftNormalized,
       bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
   put(DecodeTensor::DraftDynamic,
@@ -307,14 +272,11 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::TopPartialIds, selectorWorkspace.partialIdsBytes);
   put(DecodeTensor::TopPartialValues, selectorWorkspace.partialValuesBytes);
   put(DecodeTensor::TreeRows, bytesFor<ops::TreeRow>(r));
-  put(DecodeTensor::VerifySources, bytesFor<uint32_t>(r));
-  // A lane's tree takes a verify block's rows.
+  // A lane's tree has as many rows as its verify block.
   const uint64_t v = ExecutionLimits::targetVerifyRows;
   put(DecodeTensor::DraftTreeTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::DraftTrees, bytesFor<ops::TreeRow>(v));
   put(DecodeTensor::DraftTreeScores, bytesFor<float>(2 * v));
-  put(DecodeTensor::DraftTreeDraws, bytesFor<uint8_t>(v * SPLASH_TREE_CHILDREN));
-  put(DecodeTensor::DraftTreeNext, bytesFor<float>(v * SPLASH_DRAFT_CANDIDATES));
   put(DecodeTensor::DraftTreeCaps, bytesFor<float>(v));
   put(DecodeTensor::DraftTreeSizes, sizeof(uint32_t));
   put(DecodeTensor::ChainTokens, bytesFor<uint32_t>(SPLASH_TREE_CHAIN_TOKENS));
@@ -324,12 +286,11 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
   if (geometry.target.kvLayout.indexDimension)
     put(DecodeTensor::IndexTable, bytesFor<SplashKvPage>(kMaximumPageTableEntries));
-  // A location for every entry of a verify lane's lists: a list a part of
-  // each tile of its rows (kv::attentionLists), each of
-  // kv::attentionListStride entries.
+  // One location for every entry of every attention list of a verify lane.
   if (const auto &shape = geometry.spilledKv)
-    put(DecodeTensor::Locations, bytesFor<uint32_t>(uint64_t{kv::attentionLists(shape->verifyRows)} *
-                                                    kv::attentionListStride(shape->selectedBlocks)));
+    put(DecodeTensor::Locations, bytesFor<uint32_t>(
+        uint64_t{kv::attentionLists(shape->verifyRows, kv::kAttentionListRows)} *
+        kv::attentionListStride(shape->selectedBlocks)));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
   return result;
@@ -337,8 +298,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
 
 namespace {
 
-// A draft projection of `outputSize` by `inputSize` as its checkpoint stores
-// it (DraftCheckpoint). The selector and convolutions always use af4g64.
+// The selector and the convolutions never use Q4_K.
 ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, bool fractionalQ4 = false) {
   const uint32_t format = fractionalQ4 ? GGUF_FMT_Q4K : GGUF_FMT_AF4G64;
   return ops::Projection(outputSize, inputSize,
@@ -351,26 +311,24 @@ ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, bool fr
 uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators, uint32_t lanes) {
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
-  const uint32_t rows = lanes * kDraftRows;
+  const uint32_t rows = lanes * operators.draftBlockRows(d.longestBlock, lanes);
   uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
   for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
                                       {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input, d.fractionalQ4)));
-  // The lanes' proposal rows, packed (DFlashDraft::addHead): the selector's
-  // rows, and the target's vocabulary head and the draft's view of its
-  // subset's rows, which its blocks are planned as, as the target's weights
-  // give them (QwenTargetGeometry::finish), in one plan or in passes.
-  const uint32_t proposals = lanes * kDraftProposalTokens;
+  // The lanes' packed proposal rows go through the selector and the vocabulary head, whole or as a subset's view.
+  const uint32_t proposals = rows - lanes;
   storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
   for (const ops::ProjectionShape &shape : t.decodeProjections)
     if (shape.inputSize == t.hiddenSize &&
         (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
          (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
           shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
-      storage = std::max(storage, operators.decodeLinear().headStorageRows(proposals, shape));
-  return (storage + kDraftRows - 1) / kDraftRows;
+      storage = std::max(storage, operators.decodeLinear().storageRows(proposals, shape));
+  const uint32_t block = operators.draftBlockRows(d.longestBlock, 1);
+  return (storage + block - 1) / block;
 }
 
 uint32_t draftArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
@@ -398,30 +356,23 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
     const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const auto &d = geometry.draft;
   ops::LinearScratchSize result;
-  // A step's rows: the target's projections, the vocabulary head shared with
-  // the draft among them, and the draft's context projections.
+  // The vocabulary head, shared with the draft, is among the target's projections.
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
-  // The draft's own block, kDraftRows a lane.
   for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},
        {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
        {d.intermediateSize, d.hiddenSize}, {d.hiddenSize, d.intermediateSize},
        {d.selectorRank, d.hiddenSize}})
-    result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
+    result.include(operators.draftLinear().scratchSize(shape, operators.draftStepRows(d.longestBlock, geometry.target.lanes)));
   return result;
 }
 
 uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
                          const ops::ExecutionPlans &operators) {
-  // Metal allocates a buffer in whole host pages and the memory ledger
-  // charges what it allocates, so the arena allocates each scratch buffer
-  // beside its base in whole pages and the plan counts them so: counted as
-  // the fields' sum, Qwen3.8-Flash-Next's 122,880 bytes of linear sums took
-  // 131,072, and the 8,192 bytes the plan left out cost one request's KV a
-  // whole extent, 8,192 tokens of its context at --max-memory 9.4G.
+  // Metal allocates whole host pages and the ledger charges them, so round up each buffer, not the sum.
   const ops::LinearScratchSize linear = DecodeArena::linearScratchSize(geometry, operators);
   uint64_t bytes = decodeArenaBaseBytes(geometry, operators);
   for (const uint64_t scratch : {DecodeArena::gateScratchBytes(geometry, operators), linear.input, linear.sums,

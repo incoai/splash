@@ -31,18 +31,17 @@ cachedPlan(uint32_t replayBegin, uint32_t replayEnd,
       {materializationBoundaries.begin(), materializationBoundaries.size()});
 }
 
-// The rows a plan captures for the boundaries of one purpose.
-uint64_t purposeRows(const DraftContextPlan &plan,
-                     DraftBoundaryPurpose purpose) {
+// The rows of the prompt's end, the last boundary, and those of the cached states before it.
+uint64_t activeRows(const DraftContextPlan &plan) {
+  return plan.boundaries.back().boundary - plan.boundaries.back().captureBegin;
+}
+uint64_t cachedRows(const DraftContextPlan &plan) {
   uint64_t rows = 0;
-  for (const DraftBoundaryPlan &boundary : plan.boundaries) {
-    if (boundary.purpose == purpose)
-      rows += boundary.boundary - boundary.captureBegin;
-  }
-  return rows;
+  for (const DraftBoundaryPlan &boundary : plan.boundaries)
+    rows += boundary.boundary - boundary.captureBegin;
+  return rows - activeRows(plan);
 }
 
-// The capture spans that start a new draft window.
 uint32_t resets(const DraftContextPlan &plan) {
   return static_cast<uint32_t>(std::count_if(
       plan.captureSpans.begin(), plan.captureSpans.end(),
@@ -100,9 +99,7 @@ void testFinalFullBlockBound() {
   require(draftContextRows(plan) <= 2079,
           "ordinary 10K draft work exceeded W+31 rows");
 
-  // When prompt end itself is Page32-aligned, exact lookup must back off one
-  // whole input block. Preserving both that cache state and the active prompt
-  // state needs W+32 rows; dropping one row would corrupt one of the rings.
+  // Exact lookup backs off one input block from an aligned prompt end, and both states then need W + 32 rows.
   const auto aligned = cachedPlan(0, 4096, {4064});
   require(draftContextRows(aligned) == 2080,
           "Page32-aligned prompt lost a required draft-context row");
@@ -111,9 +108,7 @@ void testFinalFullBlockBound() {
 void testBenchmarkWorkIncludesRecoveryPoints() {
   const uint32_t interval = engine::kPrefillCheckpointTokens;
   using benchmark::expectedDraftContextRows;
-  // No checkpoint lies within one prefill chunk of an end: not 8192 before
-  // the 10K prompt's replay boundary at 9984, nor 12288 before the 14K
-  // prompt's at 14080.
+  // No checkpoint within one prefill chunk of an end: not 8192 before 9984, nor 12288 before 14080.
   require(expectedDraftContextRows(10000, interval) == 4112,
           "10K cold benchmark omitted rolling recovery windows");
   require(expectedDraftContextRows(14096, interval, 9984) == 2064,
@@ -138,8 +133,7 @@ void testJunctionDistancesAndReservation() {
     require(plan.captureSpans.size() == 1 && plan.captureSpans[0].begin == 2048 &&
                 plan.captureSpans[0].end == 6000,
             "near junction did not continue its materialized state");
-    require(purposeRows(plan, DraftBoundaryPurpose::Materialization) == 2048 &&
-                purposeRows(plan, DraftBoundaryPurpose::Active) == 1904,
+    require(cachedRows(plan) == 2048 && activeRows(plan) == 1904,
             "near junction attribution is wrong");
   }
   {
@@ -156,7 +150,7 @@ void testJunctionDistancesAndReservation() {
     const auto plan = activePlan(0, 7000);
     require(plan.captureSpans.size() == 1 && plan.captureSpans[0].begin == 4952,
             "denied junction performed hidden draft work");
-    require(purposeRows(plan, DraftBoundaryPurpose::Materialization) == 0,
+    require(cachedRows(plan) == 0,
             "denied junction was counted as materialization work");
   }
 }
@@ -165,22 +159,15 @@ void testJunctionAndLatestReplayAreBothMaterialized() {
   const auto plan = cachedPlan(0, 10000, {4096, 9984});
   require(plan.boundaries.size() == 3,
           "two cache states and active end were not retained");
-  require(
-      plan.boundaries[0].boundary == 4096 &&
-          plan.boundaries[0].purpose == DraftBoundaryPurpose::Materialization &&
-          plan.boundaries[1].boundary == 9984 &&
-          plan.boundaries[1].purpose == DraftBoundaryPurpose::Materialization &&
-          plan.boundaries[2].boundary == 10000 &&
-          plan.boundaries[2].purpose == DraftBoundaryPurpose::Active,
-      "cache-state boundaries are not ordered before active prompt end");
+  require(plan.boundaries[0].boundary == 4096 && plan.boundaries[1].boundary == 9984 &&
+              plan.boundaries[2].boundary == 10000,
+          "cache-state boundaries are not ordered before active prompt end");
   require(plan.captureSpans.size() == 2 && plan.captureSpans[0].begin == 2048 &&
               plan.captureSpans[0].end == 4096 &&
               plan.captureSpans[1].begin == 7936 &&
               plan.captureSpans[1].end == 10000,
           "junction/latest draft windows were not planned minimally");
-  require(purposeRows(plan, DraftBoundaryPurpose::Materialization) == 4096 &&
-              purposeRows(plan, DraftBoundaryPurpose::Active) == 16 &&
-              draftContextRows(plan) == 4112,
+  require(cachedRows(plan) == 4096 && activeRows(plan) == 16 && draftContextRows(plan) == 4112,
           "two-boundary draft work attribution is wrong");
 }
 
@@ -217,10 +204,7 @@ void testSparseCheckpointWindowsAndShortResume() {
       cachedPlan(0, 33001, {8192, 16384, 24576, 32768, 32992});
   require(plan.captureSpans.size() == 4 && plan.boundaries.size() == 6,
           "sparse checkpoints were truncated to the old fixed plan size");
-  require(draftContextRows(plan) == 4 * 2048 + 233 &&
-              purposeRows(plan, DraftBoundaryPurpose::Materialization) ==
-                  4 * 2048 + 224 &&
-              purposeRows(plan, DraftBoundaryPurpose::Active) == 9,
+  require(draftContextRows(plan) == 4 * 2048 + 233 && cachedRows(plan) == 4 * 2048 + 224 && activeRows(plan) == 9,
           "sparse checkpoints rebuilt draft across uncaptured prompt gaps");
   uint64_t dispatchedRows = 0;
   for (uint32_t begin = 0; begin < 33001; begin += 1376) {
@@ -280,9 +264,7 @@ void testCheckpointWindowsAcrossSmallDispatches() {
   }
 }
 
-// A restored plan continues the restored draft ring, and its first capture
-// does not reset it, exactly when its first boundary is within one window of
-// the restore; a cold plan restores none.
+// A restored ring is continued exactly when the first boundary is within one window of the restore.
 void testRestoresDraftStateFlag() {
   constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
   for (const auto &[plan, restores] :

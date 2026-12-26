@@ -165,10 +165,12 @@ class PairedServingTests(unittest.TestCase):
             self.assertEqual(serving_regression.finish_report(args, report), 0)
             self.assertTrue(report["qualification"]["positive_primary_gain"])
             mutations = [copy.deepcopy(report) for _ in range(4)]
-            mutations[0]["cases"][0]["comparison"].update(abba.compare(1, 0.9, 1.1, 1))
+            mutations[0]["cases"][0]["comparison"].update(
+                abba.compare([[1], [0.9], [1.1], [1]])
+            )
             mutations[1]["cases"][0]["comparison"]["output_equal"] = False
             mutations[2]["cases"][0]["comparison"]["short_ttft_ms"] = abba.compare(
-                1, 1.1, 1.1, 1
+                [[1], [1.1], [1.1], [1]]
             )
             mutations[3]["cleanup_errors"] = ["server did not stop"]
             for changed in mutations:
@@ -531,6 +533,21 @@ class PairedServingTests(unittest.TestCase):
             )
         self.assertEqual(order, ["base", "candidate", "candidate", "base"])
         self.assertFalse(live)
+
+    def test_primary_gain_and_peer_regression_preserve_abba_order(self):
+        rows = [
+            {
+                "seconds_per_token": cost,
+                "short_ttft_ms": latency,
+                "responses": [{"message_sha256": "same"}],
+            }
+            for cost, latency in [(1, 100), (0.9, 111), (0.91, 110), (1.01, 101)]
+        ]
+        report = serving_regression.summarize(rows)
+        self.assertEqual(report["rounds"], [1, 0.9, 0.91, 1.01])
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["short_ttft_ms"]["rounds"], [100, 111, 110, 101])
+        self.assertEqual(report["short_ttft_ms"]["verdict"], "fail")
 
     def test_noisy_speedup_and_changed_outputs_do_not_disappear(self):
         rows = [

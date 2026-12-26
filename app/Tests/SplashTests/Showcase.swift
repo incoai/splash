@@ -5,14 +5,11 @@ import Testing
 
 @testable import Splash
 
-/// What the tests show: the source checkout's runtime, and a conversation that holds every kind
-/// of reply and message.
+/// What the tests show: the checkout's runtime and a conversation with every kind of reply.
 enum Showcase {
-    /// The source checkout these tests run from, whose runtime files the page's scripts come from.
     static let runtime = Runtime(root: URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../.."))
 
-    /// Fails a test that draws Markdown without the checkout's Markdown scripts
-    /// (`Runtime.markdownScripts`), where the page would show the replies as plain text.
+    /// Without the checkout's Markdown scripts the page would show the replies as plain text.
     static func requireScripts() throws {
         for script in runtime.markdownScripts {
             try #require(FileManager.default.fileExists(atPath: script.path(percentEncoded: false)), "\(script.path(percentEncoded: false)) is missing")
@@ -33,7 +30,6 @@ enum Showcase {
                     model: "mlx-community/Qwen3-30B-A3B-4bit", tokensPerSecond: 39.6, stopped: true),
     ])
 
-    /// A reply with every kind of Markdown a reply holds.
     static let reply = """
         # Getting started with Splash
 
@@ -75,11 +71,8 @@ enum Showcase {
         - Done
         """
 
-    /// A picture the user attached: a square gradient, as PNG.
-    /// The picture attached, its file in `attachments`.
     static let pictureAttachment = Attachment.image(picture)
 
-    /// The showcase's attachments: a folder of the process's own, with the picture's file.
     static let attachments: URL = {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-showcase-\(ProcessInfo.processInfo.processIdentifier)")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -87,7 +80,6 @@ enum Showcase {
         return folder
     }()
 
-    /// A PDF of `pages` pages of the picture, written at `url`.
     static func pdf(pages: Int, at url: URL) throws -> URL {
         let document = PDFDocument()
         for index in 0..<pages {

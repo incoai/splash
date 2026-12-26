@@ -281,7 +281,7 @@ def measure(server, args, prompts, context):
 
 
 def summarize(rounds):
-    result = abba.compare(*(row["seconds_per_token"] for row in rounds))
+    result = abba.compare([[row["seconds_per_token"]] for row in rounds])
     result["output_equal"] = (
         len({tuple(r["message_sha256"] for r in row["responses"]) for row in rounds})
         == 1
@@ -294,7 +294,7 @@ def summarize(rounds):
         "active_gap_max_ms",
     ):
         if all(row.get(name, 0) > 0 for row in rounds):
-            result[name] = abba.compare(*(row[name] for row in rounds))
+            result[name] = abba.compare([[row[name]] for row in rounds])
     return result
 
 

@@ -53,8 +53,7 @@ void check(bool condition, std::string_view expression, std::string_view test,
   check(static_cast<bool>(expression), #expression, testName, __LINE__)
 
 const ProtocolLimits kLimits{};
-// A server whose tower takes video: Muse Glimmer's 14-pixel patches and its
-// groups' 2x2 pool.
+// A server whose tower takes video: Muse Glimmer's 14-pixel patches and its groups' 2x2 pool.
 const ProtocolLimits kVideoLimits = [] {
   ProtocolLimits limits;
   limits.imagePatchPixels = 14;
@@ -62,8 +61,7 @@ const ProtocolLimits kVideoLimits = [] {
   return limits;
 }();
 
-// Payload offsets of the request's fixed fields, each the previous field's
-// offset plus that field's size.
+// Payload offsets of the request's fixed fields, each the previous field's offset plus that field's size.
 namespace request_offset {
 constexpr size_t priority = 8;
 constexpr size_t constraint = priority + 1;
@@ -87,7 +85,8 @@ constexpr size_t cacheSalt = flags + 4;
 constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
 constexpr size_t thinkingStart = headTokens + 4;
-static_assert(thinkingStart + 4 == kRequestFixedBytes);
+constexpr size_t callOpening = thinkingStart + 4;
+static_assert(callOpening + 20 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -192,14 +191,14 @@ RequestFrame exampleRequest() {
   request.constraint = ConstraintMode::TokenMask;
   request.generationPromptTokens = 2;
   request.headTokens = 2;
+  request.callOpening = {200022, {splash::engine::kAnyToken, 200023, 40, 33255}};
   request.cacheSalt = {0x8899aabbccddeeffULL, 0x0011223344556677ULL};
   request.thinkingBudget =
       ThinkingBudget{4096, {198, 248069}, 248058, {200001, 200008}};
   return request;
 }
 
-// An image of the request's span, as a decoded request holds it: without its
-// pixels, which the engine asks for.
+// An image of the request's span, as a decoded request holds it: without its pixels, which the engine asks for.
 ImageSpan exampleSpan(uint32_t offset, uint64_t digestLo, uint64_t digestHi, uint32_t contentHeight = 0,
                       uint32_t contentWidth = 0) {
   ImageSpan span{offset, 1, 2, 2, digestLo, digestHi, contentHeight, contentWidth};
@@ -248,9 +247,8 @@ RequestFrame exampleProgressRequest() {
   return request;
 }
 
-// An image, then a video's two groups of two frames, 4x8 patches pooled into
-// two tokens each, as test_protocol_python.py's; the frame counts follow the
-// thinking tokens (kSpanFramesFlag).
+// An image, then a video's two groups of two frames, 4x8 patches pooled into two tokens each, as
+// test_protocol_python.py's.
 RequestFrame exampleVideoRequest() {
   RequestFrame request = exampleRequest();
   request.promptTokens = {7, 3, 9, 4, 4, 8, 4, 4, 6};
@@ -298,7 +296,7 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
       {"ready",
        ReadyEvent{4, 524'288, false, 248'320, {248'044, 248'046}, 9}},
       {"ready_vision", ReadyEvent{4, 524'288, true, 150'144,
-                                  {150'001, 150'003, 150'005, 150'018}, 9}},
+                                  {150'001, 150'003, 150'005, 150'018}, 9, "/caches/0123/splash-replies"}},
       {"start_failed_memory",
        StartFailedEvent{StartFailureKind::MemoryBudget,
                         {ShortfallBound::MaxMemory, 10'858'659'840ULL,
@@ -343,6 +341,10 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
        ErrorEvent{FailureClass::RequestError, 91, false, "kv_disk_quota",
                   "this request's KV needs more of the SSD cache", 0,
                   {splash::engine::CapacityLimit::DiskQuota, 8191}}},
+      {"error_disk_space",
+       ErrorEvent{FailureClass::RequestError, 91, false, "kv_disk_quota",
+                  "its volume has too little free space", 0,
+                  {splash::engine::CapacityLimit::DiskSpace, 8191}}},
       {"error_engine", ErrorEvent{FailureClass::EngineUnhealthy, 0, false,
                                   "gpu_fault", "Metal command buffer failed"}},
       {"error_protocol",
@@ -391,10 +393,8 @@ std::vector<uint8_t> supervisionBudgets() {
   return bytes;
 }
 
-// Each client frame the server writes decodes to its message, each event
-// serializes to exactly the bytes the server decodes, the server times the
-// engine by the engine's own budgets, and it sends at most the images the
-// engine takes.
+// Each client frame the server writes decodes to its message, and each event serializes to exactly the bytes the server
+// decodes.
 void testGoldenVectors(const char *path) {
   constexpr std::string_view test = "golden vectors";
   const auto golden = readGolden(path);
@@ -465,10 +465,8 @@ void expectEventIssue(std::string_view test, const EngineEvent &invalid,
   }
 }
 
-// A span of two frames is a video's group, which only a tower that pools
-// them takes, pooled by its pool: its tokens a sixteenth of its patches, its
-// sides multiples of four; the frame counts are a word a span, after the
-// thinking tokens, with the flag alone; one frame needs none.
+// A span of two frames is a video's group, which only a tower that pools them takes; the frame counts are a word a
+// span, after the thinking tokens, with the flag alone.
 void testVideoSpans() {
   constexpr std::string_view test = "video spans";
   const RequestFrame video = exampleVideoRequest();
@@ -498,21 +496,17 @@ void testVideoSpans() {
   const auto cut = decodeClient(counts, kVideoLimits);
   CHECK(test, !cut && cut.issue->code == IssueCode::InvalidPayloadLength &&
                   cut.issue->message.find("frame count") != std::string::npos);
-  // Without the flag the decoded spans are one frame each: the groups'
-  // tokens no longer match their grids.
+  // Without the flag the decoded spans are one frame each: the groups' tokens no longer match their grids.
   expectRequestIssue(test, unflagged, IssueCode::InvalidCount, kVideoLimits);
-  // A group's grid is pooled by any side its tower gives (the protocol holds
-  // it to the tower's), never by none; an image's never. A grid of no sides
-  // is never valid, under a pool of none or one whose unit, 2 * pool, wraps
-  // to 0.
+  // A group's grid is pooled by any side its tower gives, an image's never. A grid of no sides is never valid, under a
+  // pool of none or one whose unit, 2 * pool, wraps to 0.
   CHECK(test, (splash::ops::ImageGrid{12, 12, 0, 0, 2, 3}.valid()) &&
                   !(splash::ops::ImageGrid{0, 0, 0, 0, 2, 0}.valid()) &&
                   !(splash::ops::ImageGrid{0, 0, 0, 0, 2, 1U << 31}.valid()) &&
                   !(splash::ops::ImageGrid{4, 4, 0, 0, 2, 0}.valid()) &&
                   !(splash::ops::ImageGrid{4, 4, 0, 0, 1, 2}.valid()) &&
                   !(splash::ops::ImageGrid{4, 4, 0, 0, 3, 2}.valid()));
-  // A request of an image alone with the flag and its count of one is the
-  // same.
+  // A request of an image alone with the flag and its count of one is the same.
   RequestFrame image = video;
   image.imageSpans.resize(1);
   CHECK(test, roundTrip(image, kVideoLimits) == image);
@@ -558,8 +552,7 @@ void testScoreRequestAndDoneLogits() {
   sampling.sampling = {0.8f, 0.95f, 32};
   expectRequestIssue(test, sampling, IssueCode::InvalidSampling);
 
-  // A score request reads raw logits: it may carry any seed, and no other
-  // sampling option.
+  // A score request reads raw logits: it may carry any seed, and no other sampling option.
   RequestFrame seeded = request;
   seeded.sampling.seed = 99;
   CHECK(test, roundTrip(seeded) == seeded);
@@ -631,8 +624,7 @@ void testScoreRequestAndDoneLogits() {
   expectEventIssue(test, lengthScored, IssueCode::InvalidCount);
 }
 
-// Client frames arrive one after another on one stream; the engine's events
-// leave the same way.
+// Client frames arrive one after another on one stream; the engine's events leave the same way.
 void testClientAndEventStreams() {
   constexpr std::string_view test = "client and event streams";
   std::vector<uint8_t> clients;
@@ -740,10 +732,7 @@ void testLargeIncrementalFrameHasNoGeometricCapacitySlack() {
     CHECK(test, step.frame->payload.size() == 8);
 }
 
-// An image's pixels are its frame: decoding keeps them in the frame's buffer
-// instead of copying them out. A frame holds one image's at most, of the
-// most patches in the tower's patches, and names a request; the engine checks
-// the rest against the span (Engine::providePixels).
+// Decoding keeps an image's pixels in the frame's buffer. A frame holds at most the most patches and names a request.
 void testImagePixelsFrame() {
   constexpr std::string_view test = "image pixels frame";
   ImagePixelsFrame expected{91, 3, {}};
@@ -914,8 +903,7 @@ void testMalformedPayloadClassification() {
   expect(undefinedConstraint, IssueCode::InvalidEnumValue);
 }
 
-// Every rejection of a request's prompt or image spans is that request's own
-// error.
+// Every rejection of a request's prompt or image spans is that request's own error.
 void testPromptAndImageSpanRejections() {
   constexpr std::string_view test = "prompt and image span rejections";
   RequestFrame empty = exampleRequest();
@@ -945,8 +933,7 @@ void testPromptAndImageSpanRejections() {
                        span.gridHeight = span.gridWidth = span.tokens = 0;
                      }),
                      IssueCode::InvalidCount);
-  // A grid at the patch limit, and the smallest even-sided one past it, in
-  // prompts that hold their tokens.
+  // A grid at the patch limit, and the smallest even-sided one past it, in prompts that hold their tokens.
   auto withGrid = [&](uint32_t gridWidth) {
     RequestFrame result = withSpan([&](ImageSpan &span) {
       span.gridHeight = 2;
@@ -960,8 +947,7 @@ void testPromptAndImageSpanRejections() {
   CHECK(test, roundTrip(largest) == largest);
   expectRequestIssue(test, withGrid(splash::ops::kMaximumImagePatches / 2 + 2),
                      IssueCode::InvalidCount);
-  // A grid whose patch count would wrap to zero in 32 bits, as its pixel
-  // bytes do in 64, with no tokens.
+  // A grid whose patch count would wrap to zero in 32 bits, as its pixel bytes do in 64, with no tokens.
   const RequestFrame wrapped = withSpan([](ImageSpan &span) {
     span.gridHeight = span.gridWidth = 1U << 28;
     span.tokens = 0;
@@ -1006,8 +992,7 @@ void testPromptAndImageSpanRejections() {
   const auto refused = decodeClient(trailing, kLimits);
   CHECK(test, !refused && refused.issue && refused.issue->failureClass == FailureClass::RequestError &&
                   refused.issue->code == IssueCode::InvalidPayloadLength && refused.issue->requestId == image.requestId);
-  // A tower of 20-pixel patches (Inkling's) bounds its images' content by
-  // them.
+  // A tower of 20-pixel patches (Inkling's) bounds its images' content by them.
   ProtocolLimits inkling;
   inkling.imagePatchPixels = 20;
   const RequestFrame wide = withSpan([](ImageSpan &span) { span.contentHeight = 40; });
@@ -1019,11 +1004,8 @@ void testPromptAndImageSpanRejections() {
   CHECK(test, validateLimits(none).has_value());
 }
 
-// The sampling parameters are one block after the image span count:
-// temperature, top_p, top_k, the presence, frequency and repetition
-// penalties, min_p and the seed. A request takes any top_k and is refused a
-// subnormal temperature, a penalty or a min_p outside its range, and as a
-// score request anything but the defaults.
+// The sampling parameters are one block after the image span count. A request is refused a subnormal temperature, a
+// penalty or a min_p outside its range, and as a score request anything but the defaults.
 void testSamplingBlock() {
   constexpr std::string_view test = "sampling block";
   RequestFrame request = exampleRequest();
@@ -1035,8 +1017,7 @@ void testSamplingBlock() {
   constexpr float nan = std::numeric_limits<float>::quiet_NaN();
   constexpr float inf = std::numeric_limits<float>::infinity();
   constexpr float normalMinimum = std::numeric_limits<float>::min();
-  // The kernels divide by a sampling temperature, and Metal flushes a
-  // subnormal one to zero.
+  // The kernels divide by a sampling temperature, and Metal flushes a subnormal one to zero.
   for (const float temperature :
        {std::numeric_limits<float>::denorm_min(), 1e-40f,
         std::nextafter(normalMinimum, 0.0f), -1.0f, nan, inf}) {
@@ -1067,8 +1048,7 @@ void testSamplingBlock() {
     invalid.sampling.minP = minP;
     expectInvalid(invalid);
   }
-  // The limits themselves, the smallest and largest repetition, min_p's 0
-  // and 1, and any top_k, 0 keeping every token.
+  // The limits themselves, the smallest and largest repetition, min_p's 0 and 1, and any top_k, 0 keeping every token.
   for (const SamplingParameters limit :
        {SamplingParameters{0.8f, 0.95f, 32, -2.0f, 2.0f,
                            std::numeric_limits<float>::denorm_min(), 0.0f},
@@ -1081,8 +1061,7 @@ void testSamplingBlock() {
     CHECK(test, roundTrip(valid) == valid);
   }
 
-  // Greedy requests carry penalties and min_p too; score requests carry
-  // none.
+  // Greedy requests carry penalties and min_p too; score requests carry none.
   RequestFrame greedy = exampleScoreRequest();
   greedy.scoreTokens.clear();
   greedy.logicalMaxOutputTokens = 16;
@@ -1100,11 +1079,8 @@ void testSamplingBlock() {
   }
 }
 
-// The flags word follows the generation prompt count. Any request can ask
-// for its prompt's progress, unconstrained generation can ignore
-// end-of-sequence; an undefined bit, or that flag on a constrained or score
-// request, is the request's own error. Thinking that opens again at a header
-// needs to open again and a start of 2 tokens or more.
+// The flags word follows the generation prompt count. An undefined bit, or a flag on a request that cannot take it, is
+// the request's own error.
 void testRequestFlags() {
   constexpr std::string_view test = "request flags";
   RequestFrame request = exampleIgnoreEosRequest();
@@ -1152,12 +1128,8 @@ void testRequestFlags() {
   expectRequestIssue(test, header, IssueCode::InvalidCount);
 }
 
-// A thinking budget's tokens, end and start token counts and alsoEnds follow
-// the cache salt and its start tokens after its end tokens end the frame;
-// without one, the tokens word is kNoThinkingBudget, the others are zero and
-// no token follows. Its end holds 1 to kMaximumThinkingEndTokens tokens and
-// only the last may end thinking; its start holds at most
-// kMaximumThinkingStartTokens.
+// A thinking budget's words follow the cache salt, and its start tokens after its end tokens end the frame; without
+// one, the tokens word is kNoThinkingBudget and the others are zero. Only the last end token may end thinking.
 void testThinkingBudget() {
   constexpr std::string_view test = "thinking budget";
   const size_t at = kFrameHeaderBytes + request_offset::thinkingBudget;
@@ -1235,8 +1207,7 @@ std::string jsonOfExactSize(size_t bytes) {
   return "{\"x\":\"" + std::string(bytes - 8, 'a') + "\"}";
 }
 
-// The status JSON is opaque and only its size is bounded; a client frame over
-// the frame limit is refused at its header.
+// The status JSON is opaque and only its size is bounded; a client frame over the frame limit is refused at its header.
 void testBoundedArbitraryStatusJsonAndFrames() {
   constexpr std::string_view test = "bounded status JSON and frames";
   ProtocolLimits limits;
@@ -1320,8 +1291,7 @@ void testFailureTaxonomy() {
   expectEventIssue(test,
                    TokensEvent{8, std::numeric_limits<uint32_t>::max(), {1}},
                    IssueCode::IntegerOverflow);
-  // A mask request's tokens are a tree: a parent each, the first the root,
-  // and every other one's before it.
+  // A mask request's tokens are a tree: a parent each, the first the root, and every other one's before it.
   expectEventIssue(test, MaskRequestEvent{8, 1, 4, {101, 102}, {kNoMaskParent}}, IssueCode::InvalidCount);
   expectEventIssue(test, MaskRequestEvent{8, 1, 4, {101, 102}, {0, 0}}, IssueCode::InvalidConstraint);
   expectEventIssue(test, MaskRequestEvent{8, 1, 4, {101, 102, 103}, {kNoMaskParent, 0, 2}},
@@ -1333,12 +1303,11 @@ void testFailureTaxonomy() {
   expectEventIssue(test,
                    ErrorEvent{FailureClass::RequestError, 5, false, "bad", "", 60},
                    IssueCode::InvalidErrorClassification);
-  // Only a request's capacity failure says what it lacked, and what fits
-  // only with what it lacked.
+  // Only a request's capacity failure says what it lacked, and what fits only with what it lacked.
   using splash::engine::CapacityLimit;
   expectEventIssue(test,
                    ErrorEvent{FailureClass::RequestError, 5, false, "bad", "", 0,
-                              {static_cast<CapacityLimit>(5), 0}},
+                              {static_cast<CapacityLimit>(6), 0}},
                    IssueCode::InvalidEnumValue);
   expectEventIssue(test,
                    ErrorEvent{FailureClass::EngineUnhealthy, 0, false, "bad", "", 0,
@@ -1350,9 +1319,8 @@ void testFailureTaxonomy() {
                    IssueCode::InvalidErrorClassification);
 }
 
-// A client frame's failure is its request's error only when the frame names
-// the request; with request id 0 it closes the stream, however else the
-// frame is malformed.
+// A client frame's failure is its request's error only when the frame names the request; with request id 0 it closes
+// the stream.
 void testUnnamedRequestFailuresAreFatal() {
   constexpr std::string_view test = "unnamed request failures";
   auto expect = [&](const ClientMessage &message, IssueCode code,
@@ -1380,9 +1348,7 @@ void testUnnamedRequestFailuresAreFatal() {
          FailureClass::ProtocolFatal);
   expect(MaskResponseFrame{91, 0, {1}, {}}, IssueCode::InvalidRequestId,
          FailureClass::RequestError);
-  // A mask response's forced tokens hold at most a row and a token for each
-  // token of the largest request, after each of its rows: four words where a
-  // request simulates one token.
+  // A mask response's forced tokens hold at most a row and a token for each token of the largest request.
   ProtocolLimits oneToken;
   oneToken.maxSimulationTokens = 1;
   expect(MaskResponseFrame{91, 7, {1}, {0, 5, 1, 6, 1, 7}}, IssueCode::LimitExceeded,

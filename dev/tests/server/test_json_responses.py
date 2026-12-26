@@ -1,6 +1,5 @@
 import concurrent.futures
 import gc
-import http.client
 import json
 import math
 import time
@@ -185,9 +184,7 @@ class JsonResponseTests(unittest.TestCase):
             TEXT,
         )
         self.plan(harness)
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",
@@ -455,9 +452,7 @@ class JsonResponseTests(unittest.TestCase):
                     else:
                         body["messages"][0]["extra"] = "NUMBER"
                     data = json.dumps(body).replace('"NUMBER"', number).encode()
-                    connection = http.client.HTTPConnection(
-                        *harness.server.server_address, timeout=3
-                    )
+                    connection = harness.connection()
                     try:
                         connection.request(
                             "POST", path, data, {"Content-Type": "application/json"}

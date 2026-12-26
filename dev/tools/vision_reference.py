@@ -77,9 +77,8 @@ ROPE_THETA = 10000.0
 INKLING_PATCH = 20
 INKLING_NORM_EPS = 1e-5
 INKLING_PAD = -1.0
-# Muse Glimmer 1.5's tower: its projector type, the temporal slots of a
-# patch, and the epsilon of its LayerNorms and of the text model's
-# weightless RMS norm of every input row, an image's too.
+# The epsilon is its LayerNorms' and the text model's weightless RMS norm's of every
+# input row.
 MUSE_PROJECTOR = "muse-glimmer-1.5"
 MUSE_TEMPORAL = 2
 # The side of the average pool of a video group's patch grid after ln_post:
@@ -276,21 +275,26 @@ def read_tensors(directory: Path, names, *, codes=False) -> dict:
 
 
 def fixture_family(root: Path) -> str:
-    """Select the pinned reference by the vision weights, independently
-    of the text model's quantization. An installation may serve text alone.
-    """
+    """The pinned reference of the vision weights; empty without a tower, or for one
+    MLX quantized, which has none."""
     model = json.loads((root / "model.json").read_text())
     if model["vision_format"] == "none":
+        return ""
+    vision = root / "vision"
+    names = safetensors_names(vision)
+    if any(
+        name.removeprefix("model.").startswith("vis") and name.endswith(".scales")
+        for name in names
+    ):
         return ""
     family = model["family"].lower()
     if family != "muse-glimmer-1.5-30b":
         return family
-    vision = root / "vision"
     if model["vision_format"] == "safetensors":
         packed = any(
             name.removeprefix("model.")
             == "vision_tower.layers.0.attn.q_proj.weight_packed"
-            for name in safetensors_names(vision)
+            for name in names
         )
     else:
         types = gguf.Metadata(vision / "mmproj.gguf", tensors=True).tensors
@@ -598,12 +602,6 @@ def rotate_pairs(x):
     return np.stack([-pairs[..., 1], pairs[..., 0]], axis=-1).reshape(x.shape)
 
 
-def inkling_layer_norm(x, weight, bias):
-    mean = x.mean(axis=-1, keepdims=True)
-    variance = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
-    return (x - mean) / np.sqrt(variance + INKLING_NORM_EPS) * weight + bias
-
-
 def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarray:
     """Returns (patches / 4, 2304) fp32 language-space embeddings, row-major
     over the merged grid."""
@@ -617,7 +615,9 @@ def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarra
     cls = weights["v.class_embd"] + weights["v.class_position_embd.weight"]
     x = np.concatenate([cls[None, :], x], axis=0)
     tokens = x.shape[0]
-    x = inkling_layer_norm(x, weights["v.pre_ln.weight"], weights["v.pre_ln.bias"])
+    x = layer_norm(
+        x, weights["v.pre_ln.weight"], weights["v.pre_ln.bias"], INKLING_NORM_EPS
+    )
     cos, sin = inkling_rope(grid_h, grid_w, head_dim)
     scale = head_dim**-0.5
     for block in range(layout.depth):
@@ -628,8 +628,8 @@ def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarra
                 values @ weights[p + name + ".weight"].T + weights[p + name + ".bias"]
             )
 
-        normalized = inkling_layer_norm(
-            x, weights[p + "ln1.weight"], weights[p + "ln1.bias"]
+        normalized = layer_norm(
+            x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], INKLING_NORM_EPS
         )
         heads = (tokens, layout.heads, head_dim)
         queries = project(normalized, "attn_q").reshape(heads)
@@ -645,8 +645,8 @@ def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarra
             tokens, layout.hidden
         )
         x = x + weights[p + "ls1.weight"] * project(context, "attn_out")
-        normalized = inkling_layer_norm(
-            x, weights[p + "ln2.weight"], weights[p + "ln2.bias"]
+        normalized = layer_norm(
+            x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], INKLING_NORM_EPS
         )
         hidden = gelu_erf(project(normalized, "ffn_up"))
         x = x + weights[p + "ls2.weight"] * project(hidden, "ffn_down")

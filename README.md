@@ -129,8 +129,9 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Qwen4-35B-A3B, Inkling-2-Mini and Muse Glimmer default to BF16 activations.
-Other models use `auto`. Eligible models use the Neural Engine for prefill
+On M5 and later Macs, Splash reads prompts with
+[INT8 activations](docs/server.md#activation-precision) where the weights allow
+it, except on Inkling-2-Mini. Eligible models use the Neural Engine for prefill
 when faster.
 
 The server listens on localhost without authentication by default. For LAN
@@ -197,7 +198,7 @@ ship precompiled, with no Xcode or local tuning required.
 
 ## More
 
-- [What’s new in Splash 1.9.1](docs/release-notes/1.9.1.md)
+- [What’s new in Splash 1.9.2](docs/release-notes/1.9.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from

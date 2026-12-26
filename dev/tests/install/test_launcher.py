@@ -460,12 +460,8 @@ class LauncherTests(unittest.TestCase):
                     execute.assert_not_called()
 
     def test_a_unix_socket_is_bound_and_given_up_before_model_work(self):
-        """A --host of unix:PATH is tried as the server binds it: a free path
-        and one a killed server left its socket at go on, the path left clear
-        for the server, under the port's lock and record; a path a server
-        holds, one still loading too, fails the start before any model work,
-        named without the port it does not listen on, and stays that
-        server's."""
+        """A path that a server holds, one still loading too, fails the start before any
+        model work."""
         with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
             runtime = Path(temporary) / "runtime"
             path = Path(temporary) / "splash.sock"
@@ -511,10 +507,8 @@ class LauncherTests(unittest.TestCase):
             )
 
     def test_real_port_probe_rejects_a_listener_on_another_address_of_the_port(self):
-        # SO_REUSEADDR lets 127.0.0.1 bind beside another process's wildcard
-        # listener, IPv4 or dual-stack (python -m http.server), and take its
-        # loopback clients; and 0.0.0.0 bind beside a loopback listener,
-        # which keeps the clients the launcher connects to 127.0.0.1.
+        # SO_REUSEADDR lets 127.0.0.1 bind beside another process's wildcard listener,
+        # and 0.0.0.0 beside a loopback one.
         for listen, host in (
             ("0.0.0.0", "127.0.0.1"),
             ("::", "127.0.0.1"),
@@ -590,9 +584,7 @@ class LauncherTests(unittest.TestCase):
                         launcher.parse_args([*arguments, "--port", value])
 
     def test_serve_refuses_abbreviated_options(self):
-        # serve takes its options by their full names, as the desktop app
-        # passes every one: an abbreviation would change meaning as options are
-        # added.
+        # An abbreviation would change meaning as options are added.
         for arguments in (
             ["--po", "9000"],
             ["--po=9000"],
@@ -654,10 +646,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("SPLASH_PORT or 8123", " ".join(output.getvalue().split()))
 
     def test_the_apps_launch_options_are_the_serve_options(self):
-        # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself and the effort of every request.
-        # Check the app's table (LaunchOption.all, docs/package.md) both ways.
-        # A removed flag would fail every start, and a new one would never show.
+        # The app's table (LaunchOption.all), both ways, but for the options the app
+        # sets itself.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -922,14 +912,8 @@ class LauncherTests(unittest.TestCase):
         execute.assert_not_called()
 
     def test_an_agent_command_names_the_server_that_holds_its_port(self):
-        """An agent command that finds no ready server at 127.0.0.1:PORT,
-        where a server holds the port nonetheless, names it: its PID and
-        model, where it listens, a UNIX socket or another address, and its
-        phase as its serve record says, from the start on. Of one that
-        listens where the command asks and says it is ready, it says only
-        that it does not answer, as a server that is stopping does not (it
-        was told that agent commands need a ready server on loopback, which
-        that server said it was)."""
+        """One that listens where the command asks and says it is ready may be
+        stopping."""
         with (
             tempfile.TemporaryDirectory(dir="/tmp") as temporary,
             socket.socket() as unused,
@@ -1001,9 +985,7 @@ class LauncherTests(unittest.TestCase):
     def test_an_exited_servers_lock_names_no_server_nor_another_pids_record_a_phase(
         self,
     ):
-        """The lock and the record a server that exited leaves name no server
-        to an agent command, and a record of another process's says nothing
-        of the server holding the lock."""
+        """Nor does a record of another process's."""
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
             port = unused.getsockname()[1]
@@ -1048,11 +1030,7 @@ class LauncherTests(unittest.TestCase):
         agent.assert_not_called()
 
     def test_an_agent_command_says_what_is_known_of_a_ready_161_server(self):
-        """A 1.6.1 server's lock names no --host. Of one whose record says
-        ready and that does not answer at 127.0.0.1:PORT, an agent command
-        says that it does not answer, which it may not as it stops or where
-        it listens on another address (it said there was no ready server and
-        that agent commands need a ready one, beside `phase ready`)."""
+        """Its lock names no --host."""
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
             port = unused.getsockname()[1]
@@ -1082,11 +1060,7 @@ class LauncherTests(unittest.TestCase):
         agent.assert_not_called()
 
     def test_an_ipv6_host_is_refused_before_model_work(self):
-        """The server listens on IPv4 alone: a start with --host :: or ::1 is
-        refused as it checks the address, so a server that holds the port
-        under either is never ready, as an agent command that finds one
-        says it is not (a ready one on ::1 would be on loopback, where the
-        command does not reach it)."""
+        """The server listens on IPv4 alone."""
         for host in ("::", "::1"):
             with (
                 self.subTest(host=host),
@@ -1156,9 +1130,6 @@ class LauncherTests(unittest.TestCase):
         execute.assert_called_once()
 
     def test_the_server_s_key_never_follows_a_redirect(self):
-        """The server never redirects: a request of the launcher's to it takes
-        a redirect for the error it reports, so the server's key reaches no
-        address the redirect names."""
         requests = []
 
         class Redirecting(BaseHTTPRequestHandler):
@@ -1357,11 +1328,8 @@ class LauncherTests(unittest.TestCase):
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_an_offline_source_build_says_its_packages_come_from_no_index(self):
-        # Under --offline (PIP_NO_INDEX) a source checkout's environment
-        # installs no package it lacks, as a new pin after an update: its
-        # failure says how to install them. A Mac without Xcode's Metal tools
-        # (platform-check), a compile's failure, or one online, is the
-        # build's alone.
+        # Only a missing package under --offline is said so; other failures are the
+        # build's.
         for offline, failing, said in (
             (True, "install-environment", "start it once without --offline"),
             (True, "platform-check", None),
@@ -1399,9 +1367,8 @@ class LauncherTests(unittest.TestCase):
             runtime = Path(temporary)
             with (runtime / "build.lock").open("a+") as other:
                 fcntl.flock(other, fcntl.LOCK_EX)
-                # The other build ends once the launcher says it waits, or
-                # after ten seconds: one that waits without a word fails
-                # instead of hanging.
+                # After ten seconds at most, so that a wait without a word fails instead
+                # of hanging.
                 ended = threading.Timer(10, fcntl.flock, (other, fcntl.LOCK_UN))
                 ended.start()
                 self.addCleanup(ended.cancel)
@@ -1501,10 +1468,12 @@ class LauncherTests(unittest.TestCase):
             )
 
     def test_offline_local_draft_reuses_the_exact_installed_revision(self):
-        root = launcher.paths.MODELS
-        base = launcher.model_artifacts.selection_link(root, MODEL_ID, revision="v2")
+        base = launcher.model_artifacts.Selection.of(
+            launcher.paths.MODELS, MODEL_ID, revision="v2"
+        ).link
         base.mkdir(parents=True)
         (base / "model.json").touch()
+        self.enterContext(mock.patch.object(launcher.cached, "present"))
         with tempfile.TemporaryDirectory() as draft:
             for flag, value in [(["--offline"], "0"), ([], "1")]:
                 with (
@@ -1615,9 +1584,7 @@ class LauncherTests(unittest.TestCase):
     def test_an_offline_source_checkout_installs_its_environment_from_no_index(
         self,
     ):
-        """--offline reaches no network from a source checkout either: the
-        make that brings its environment up to date runs pip with no package
-        index (PIP_NO_INDEX), so a requirement it lacks fails the build."""
+        """Its make runs pip with no package index (PIP_NO_INDEX)."""
         for offline in (False, True):
             with (
                 self.subTest(offline=offline),
@@ -1827,12 +1794,8 @@ class LauncherTests(unittest.TestCase):
         )
 
     def test_a_stop_the_launcher_takes_ends_the_held_program(self):
-        # In a launcher process of its own, with the stop sent to the process,
-        # as Ctrl+C and the app send it: the kernel hands it to any thread that
-        # has it unblocked. It comes as the program is spawned, held until the
-        # program exists, or while the program runs. The 50 ms give a stop
-        # that another thread took the time to be raised in the spawn, where
-        # nothing would end the program.
+        # The kernel hands a stop sent to the process to any thread that has it
+        # unblocked. The 50 ms let another thread raise it in the spawn.
         program = "\n".join(
             (
                 "import os, signal, subprocess, sys, threading, time",
@@ -1979,10 +1942,7 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("make", command)
 
     def test_python_programs_write_bytecode_only_as_the_launcher_does(self):
-        # A runtime inside a signed app must not gain __pycache__ folders: a
-        # launcher run with -B or PYTHONDONTWRITEBYTECODE gives the installer
-        # and the server PYTHONDONTWRITEBYTECODE (the server's PDF workers,
-        # started with no environment, have -B of their own).
+        # A runtime inside a signed app must not gain __pycache__ folders.
         for flag in (False, True):
             with (
                 self.subTest(dont_write_bytecode=flag),
@@ -2017,9 +1977,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotIn("-B", argv)
 
     def test_a_packaged_runtimes_programs_read_no_user_site_packages(self):
-        # The bundled Python reads them ahead of the runtime's pinned
-        # packages; the installer and the server do not inherit the -s the
-        # commands run the launcher with. A checkout's .venv reads none.
+        # The bundled Python reads them ahead of the runtime's pinned packages.
         for packaged in (False, True):
             with self.subTest(packaged=packaged):
                 os.environ.pop("PYTHONNOUSERSITE", None)
@@ -2268,9 +2226,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(relayed.getvalue(), output)
 
     def test_an_installer_failure_is_said_once(self):
-        """The installer says its failure on stderr itself, beside the error
-        event the launcher records it by, so the launcher does not say it
-        again; an installer that ended without one is said by the launcher."""
+        """The installer says it on stderr; the launcher says one that ended without a
+        word."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with socket.socket() as probe:
@@ -2337,10 +2294,8 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(record.read_text(), '{"pid":123,"phase":"starting"}')
 
     def test_a_refused_serve_command_line_is_recorded_at_its_port(self):
-        """A serve command line the launcher refuses is recorded with the
-        message it printed at the port it names, under that port's lock, over
-        a record an earlier process left; one another process holds keeps
-        that process's."""
+        """Under that port's lock: where another process holds it, that process's record
+        stays."""
         stale = json.dumps({"pid": os.getpid(), "phase": "ready"})
         for arguments in (
             ["--port", "9123"],
@@ -2401,11 +2356,7 @@ class LauncherTests(unittest.TestCase):
     def test_a_start_whose_starting_record_cannot_be_written_fails_before_model_work(
         self,
     ):
-        """A start that cannot record it began, a directory in its record's
-        place, fails at once with one error naming the record and the
-        system's error, before any model work, and releases its port's lock:
-        otherwise an earlier process's record, a stale ready one of the same
-        pid among them, would say how this start goes."""
+        """An earlier process's record would say how this start goes."""
         with tempfile.TemporaryDirectory() as temporary:
             runtime = Path(temporary)
             record = runtime / "serve-8000.json"
@@ -2428,9 +2379,6 @@ class LauncherTests(unittest.TestCase):
                 fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_start_refused_whose_record_cannot_be_written_says_its_refusal(self):
-        """A start the launcher refuses once its record cannot be written, a
-        directory in its place after it recorded the start, prints its
-        refusal, not the record's failure."""
         with tempfile.TemporaryDirectory() as temporary:
             runtime = Path(temporary)
             record = runtime / "serve-8000.json"

@@ -1,32 +1,26 @@
 #pragma once
 
-// Parameter layout of the dense attention (kernels/shared/dense_attention.metal)
-// and its host dispatch (ops/DenseAttention.hpp).
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
 #include <stdint.h>
 #endif
 
-// Query rows of one head a dense_attention threadgroup takes, its threads
-// (four simdgroups whose softmax gives each row four lanes; a static_assert
-// in shared/dense_attention.metal ties the two together), and the keys of
-// one key tile, which a threadgroup reads whole.
+// A threadgroup's query rows of one head and its threads, and the keys of one tile.
 #define SPLASH_DENSE_ATTENTION_ROWS 32u
 #define SPLASH_DENSE_ATTENTION_THREADS 128u
 #define SPLASH_DENSE_ATTENTION_KEYS 128u
+// The same of the kernel that keeps its scores in matmul2d's lanes. Each of its simdgroups owns 16 of the rows.
+#define SPLASH_DENSE_ATTENTION_LANE_ROWS 128u
+#define SPLASH_DENSE_ATTENTION_LANE_THREADS 256u
+#define SPLASH_DENSE_ATTENTION_LANE_KEYS 64u
 
-// Queries and keys hold each head's dimensions padded with zeros to a
-// multiple of 16, the K extent a matmul takes; the zeros add nothing to the
-// dot products. Values and the output hold the dimensions alone.
+// Queries and keys are zero-padded to a multiple of 16 dimensions, the K extent a matmul takes.
 inline constexpr uint32_t splash_dense_attention_padded(uint32_t dimensions) {
   return (dimensions + 15u) / 16u * 16u;
 }
 
-// The attention of `rows` rows, each over every one of their keys and
-// values. Element (head, row, dimension) of a tensor lies head * its head
-// stride + row * its row stride + dimension elements from its buffer's
-// start.
+// Strides are in elements; `rows` is both the query rows and the keys.
 struct DenseAttentionParams {
   uint32_t rows;
   float scale;

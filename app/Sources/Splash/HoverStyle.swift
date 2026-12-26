@@ -1,15 +1,11 @@
 import SwiftUI
 
-/// The look of the app's own buttons: plain, with a rounded highlight under the pointer, a little
-/// deeper while pressed or `held` (a control whose menu is open, the conversation open); faded
-/// while disabled.
+/// The look of the app's own buttons: plain, with a rounded highlight under the pointer.
 struct HoverStyle: ButtonStyle {
-    /// Room between the label and the highlight's edge.
     var padding = EdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6)
     var shape = AnyShape(.rect(cornerRadius: 7))
     var held = false
-    /// Whether the pointer is over what the button is part of, for a row with a button of its own
-    /// laid over it, which takes the pointer from the label; nil for the label's own hover.
+    /// The pointer's state for a row with a button laid over its label; nil for the label's own hover.
     var hovered: Bool?
 
     func makeBody(configuration: Configuration) -> some View {
@@ -31,8 +27,6 @@ struct HoverStyle: ButtonStyle {
                 .padding(padding)
                 .background(.quaternary.opacity(!enabled ? 0 : configuration.isPressed || held ? 1 : (hovered ?? hovering) ? 0.75 : 0), in: shape)
                 .contentShape(shape)
-                // At once, as AppKit's own controls light up: a fade would redraw the window in
-                // each of its frames as the pointer crosses one row after another.
                 .onHover { hovering = $0 }
         }
     }
@@ -40,23 +34,18 @@ struct HoverStyle: ButtonStyle {
 
 extension ButtonStyle where Self == HoverStyle {
     static var hover: HoverStyle { HoverStyle() }
-    /// The highlight on the label's own bounds, for a label that pads itself.
     static var hoverFlush: HoverStyle { HoverStyle(padding: EdgeInsets()) }
-    /// The highlight across a row of a form, which keeps its text where the row's other text is.
     static var hoverRow: HoverStyle { HoverStyle(padding: EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)) }
-    /// `hoverRow` for a row with a button of its own laid over it (`HoverStyle.hovered`).
     static func hoverRow(hovered: Bool) -> HoverStyle { HoverStyle(padding: Self.hoverRow.padding, hovered: hovered) }
 }
 
 extension View {
-    /// Undoes `hoverRow`'s room, so that the row's text stays in line with the form's.
     func hoverRowAligned() -> some View {
         padding(.horizontal, -8).padding(.vertical, -4)
     }
 }
 
-/// The button of a row's menu, laid over the row while the pointer is on it: a square, `trailing`
-/// from the row's end.
+/// The button of a row's menu, laid over the row while the pointer is on it.
 struct RowMenuButton<Actions: View>: View {
     let trailing: CGFloat
     @ViewBuilder let actions: () -> Actions
@@ -75,8 +64,7 @@ struct RowMenuButton<Actions: View>: View {
     }
 }
 
-/// A button that copies, and says so: its label shows a check for 1.5 s, which another copy holds
-/// longer, as the transcript page's copy buttons do.
+/// A button that copies and shows a check for 1.5 s.
 struct CopyButton<Label: View>: View {
     let copy: () -> Void
     @ViewBuilder let label: (_ copied: Bool) -> Label
@@ -98,13 +86,11 @@ struct CopyButton<Label: View>: View {
 }
 
 extension CopyButton where Label == CopyGlyph {
-    /// With the copy symbol, which turns into a check.
     init(copy: @escaping () -> Void) {
         self.init(copy: copy) { CopyGlyph(copied: $0) }
     }
 }
 
-/// The mark of a control that opens a popup menu.
 struct MenuChevron: View {
     var body: some View {
         Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
@@ -112,7 +98,6 @@ struct MenuChevron: View {
 }
 
 extension NSPasteboard {
-    /// Puts `string` on the general pasteboard, in place of what it held.
     static func put(_ string: String) {
         general.clearContents()
         general.setString(string, forType: .string)
@@ -127,8 +112,7 @@ struct CopyGlyph: View {
     }
 }
 
-/// A row of a form that folds and unfolds the rows after it, its chevron turned while they show,
-/// any detail after its title.
+/// A row of a form that folds and unfolds the rows after it.
 struct DisclosureRow: View {
     let title: String
     @Binding var open: Bool

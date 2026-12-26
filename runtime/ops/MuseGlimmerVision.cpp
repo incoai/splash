@@ -1,6 +1,5 @@
 #include "MuseGlimmerVision.hpp"
 
-#include "Checked.hpp"
 #include "metal/abi/DenseAttention.h"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
@@ -20,36 +19,20 @@ namespace {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
-constexpr uint64_t kBf16Bytes = 2;
-constexpr uint64_t kFloatBytes = 4;
-
-// The tower muse_glimmer_vision.metal is specialized for: its widths, heads,
-// patches and position grid; its depth and its projector's width are its
-// weights' (requireLayout), as its projections' sizes are DenseLinear's to
-// check (requireWeights). Its heads of 96 need no padding for the dense
-// attention.
+// The tower muse_glimmer_vision.metal is specialized for. Its depth and its projector's width are its weights' to set.
 constexpr VisionLayout kTower = kMuseGlimmerVisionLayout;
 static_assert(kTower.heads * kTower.headDimension == kTower.hiddenSize &&
                   kTower.headDimension == splash_dense_attention_padded(kTower.headDimension) &&
                   kTower.mergedHiddenSize == kTower.hiddenSize * kTower.spatialMerge * kTower.spatialMerge,
               "Muse Glimmer vision kernels' assumptions");
-// A window's side in patches, the position table's (the reference's
-// window_size over the patch); a block attends each window or the whole
-// image (museGlimmerAttendsWhole).
+// A window's side in patches. A block attends each window or the whole image.
 constexpr uint32_t kWindowSide = kTower.positionGridSide;
-// The MLP runs over the rows in runs of this many, so its 8960-wide rows
-// take a quarter of the largest image's (DenseLinear computes a row the same
-// in a projection of any rows).
+// The MLP runs over the rows in runs of this many, which keeps its wide scratch small.
 constexpr uint32_t kMlpRows = 4096;
 static_assert(kMlpRows % 64 == 0, "an MLP run starts on a whole row tile");
 
-// Scratch tensor byte sizes for one encoder sized to maximumPatches. The
-// projections read whole row tiles; the q|k and v rows hold a key tile past
-// them, which a last window's attention reads from its first row (masked);
-// the merger reads its input as (patches / 4, 6144). A tensor shares its
-// space with one whose use ends before its own begins: the attention's
-// output rows the patches', and after the blocks the projector's rows the
-// v rows' and the MLP's.
+// A last window's attention reads a key tile past the q|k and v rows. Tensors share space only where one's use ends
+// before the other's begins.
 std::array<uint64_t, 8> scratchLayout(const VisionLayout &layout, uint32_t maximumPatches) {
   const uint64_t rows = DenseLinear::paddedRows(maximumPatches);
   const uint64_t keyRows = rows + DenseAttention::paddedKeys(1);
@@ -70,17 +53,11 @@ std::array<uint64_t, 8> scratchLayout(const VisionLayout &layout, uint32_t maxim
   };
 }
 
-// The kernels fix the tower's widths, heads, patches and grid; its depth and
-// projector width are its weights' (kernelsTake).
 void requireLayout(const VisionLayout &layout) {
   if (layout.tower != VisionTower::MuseGlimmer || !kernelsTake(layout))
     throw std::invalid_argument("Muse Glimmer vision kernels are specialized for its tower's widths");
 }
 
-// Every weight the kernels read: bf16 [output][input] matrices, or Q4_1 and
-// Q8_0 planes of them (the blocks'), with a bias per output (the patch
-// embedding's and the projector's zero), LayerNorm weights and biases, and
-// the learned position of every cell of the grid.
 void requireWeights(const VisionWeights &model) {
   const VisionLayout &layout = model.layout;
   if (model.blocks.size() != layout.depth)
@@ -115,18 +92,17 @@ void requireWeights(const VisionWeights &model) {
 uint64_t MuseGlimmerVision::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
   requireLayout(layout);
   requireEncoderPatches(maximumPatches);
-  // A tensor of each Scratch, in their order.
   static_assert(std::tuple_size_v<decltype(scratchLayout(layout, maximumPatches))> ==
                 static_cast<size_t>(Scratch::Count));
   return ScratchArena::bytes(scratchLayout(layout, maximumPatches));
 }
 
-// The arena's padding rows stay finite: only finite rows are written over
-// them.
+// The arena's padding rows stay finite: only finite rows are written over them.
 MuseGlimmerVision::MuseGlimmerVision(metal::MetalBackend &backend, const VisionWeights &model,
                                      uint32_t maximumPatches)
-    : backend_(backend), model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()) {
-  // Its layout, patches and scratch's size first, then its weights.
+    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
+      attention_(backend.capabilities()) {
+  // Check the layout and sizes before the weights.
   static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
   arena_ = ScratchArena(backend, scratchLayout(model.layout, maximumPatches));
@@ -157,16 +133,11 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
   const MetalBuffer &values = scratch(Scratch::Values);
   const MetalBuffer &context = scratch(Scratch::Patches);
   const MetalBuffer &intermediate = scratch(Scratch::Intermediate);
-  // `buffer` from row `row` of `width` values of `bytes` each on.
-  const auto from = [&](const MetalBuffer &buffer, uint64_t row, uint64_t width, uint64_t bytes) {
-    const uint64_t offset = row * width * bytes;
-    return backend_.view(buffer, offset, buffer.sizeBytes() - offset);
+  const auto from = [](const MetalBuffer &buffer, uint64_t row, uint64_t width, uint64_t bytes) {
+    return buffer.from(row * width * bytes);
   };
 
-  // The attention of a run of rows, over its own keys alone: its queries,
-  // keys and values are the q|k and v rows from its first on (the keys after
-  // q's 1536 values), its output the context rows, each head's 96 values
-  // after the heads before it.
+  // The attention of a run of rows over its own keys alone, which lie after q's values in a q|k row.
   struct Run {
     DenseAttentionTensors tensors;
     uint32_t rows;
@@ -178,8 +149,7 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
                 {from(context, first, hiddenSize, kBf16Bytes), head, hiddenSize}},
                rows};
   };
-  // The whole image's, and each window's: windows row-major, each one run of
-  // rows (the kernels' window order).
+  // Windows lie row-major, each one run of rows, as the kernels order them.
   const std::vector<Run> whole{run(0, tokens)};
   std::vector<Run> windows;
   for (uint32_t top = 0, first = 0; top < grid.height; top += kWindowSide)
@@ -190,8 +160,7 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
     }
 
   graph.add("muse_glimmer_vision_patchify", {pixels, scratch(Scratch::Patches)}, frameParams, {tokens, 1, 1});
-  // The positions start the rows the patch embedding (it has no bias) adds
-  // to; the LayerNorm after it starts the residual stream.
+  // The patch embedding adds to the positions, and the LayerNorm after it starts the residual stream.
   graph.add("muse_glimmer_vision_prepare_positions",
             {model_.positionTable, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)}, gridParams,
             {tokens, 1, 1});
@@ -207,7 +176,7 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
     graph.add("muse_glimmer_vision_rope", {queryKey, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
               {tokens, 1, 1});
     for (const Run &attention : museGlimmerAttendsWhole(index, layout.depth) ? whole : windows)
-      DenseAttention::add(graph, attention.tensors, heads, head, attention.rows, scale);
+      attention_.add(graph, attention.tensors, heads, head, attention.rows, scale);
     dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
     Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
     for (uint32_t first = 0; first < tokens; first += kMlpRows) {
@@ -219,9 +188,7 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
     }
   }
 
-  // The merger's input rows in the merged grid's raster order (a video
-  // group's of its pooled grid), then the projector: its first rows where
-  // the v rows were, its second where the merger's input was.
+  // The projector's first rows reuse the v rows' space, its second ones the merger input's.
   Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
   graph.add("muse_glimmer_vision_merge", {normalized, intermediate}, frameParams, {merged, 1, 1});
   dense_.add(graph, model_.mergerUpProjection, projector, layout.mergedHiddenSize, intermediate, values,

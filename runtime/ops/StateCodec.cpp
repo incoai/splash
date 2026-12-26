@@ -17,7 +17,6 @@ StateCodecParams params(const StateCodecShape &shape) {
           static_cast<uint32_t>(uint64_t{shape.rows} * shape.columns / SPLASH_STATE_CODEC_THREAD_VALUES), 0};
 }
 
-// Each layer's values and codes, to the last layer's end.
 void requireExtents(const StateCodecShape &shape, const metal::MetalBuffer &state, const metal::MetalBuffer &codes) {
   if (!shape.valid())
     throw std::invalid_argument("invalid state codec shape");
@@ -48,8 +47,7 @@ void StateCodec::addDequantize(metal::CommandGraph &graph, metal::MetalBuffer co
   add(graph, "state_dequantize", std::move(codes), std::move(state), shape);
 }
 
-// 16 bytes a thread: a layer's state is whole blocks of values, each of 64
-// bytes or more.
+// 16 bytes a thread: a layer's state is whole blocks of 64 bytes or more.
 void StateCodec::addCopy(metal::CommandGraph &graph, metal::MetalBuffer from, metal::MetalBuffer to,
                          StateCodecShape shape) {
   if (!shape.valid() || shape.codesLayerBytes < shape.stateBytes())

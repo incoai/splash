@@ -3,42 +3,17 @@
 #include "metal/kernels/common/kv_nvfp4.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
-// Sparse paged attention: a tile of RowsPerTile query rows of one KV head
-// attends only to the blocks of SPLASH_ATTENTION_BLOCK_TOKENS tokens its block
-// list names, each entry a block and the tile's rows that attend it
-// (metal/abi/PagedAttention.h), or, without a list, to every block of its
-// history. Its KV layout keeps values token-major like keys
-// (kv::Layout::valuesTokenMajor), so each block's keys and values are a
-// contiguous run of its page. A step gathers SplashSparseStep::Blocks blocks'
-// keys into threadgroup memory, a tile of Tokens tokens, and runs the same
-// MPP QK as the page loop on it; the softmax masks each row's tokens in
-// blocks it does not attend and past its causal end; the step's values then
-// take the keys' place for PV. A format whose stage is not its pages'
-// element (NVFP4's, staged BF16) expands each block of a token's values into
-// the stage as it gathers it, and the tile is then its staged format's.
-// Splits share the list out in equal runs of whole partition units.
+// A part of a tile attends only to the blocks its list names. A step gathers several blocks' keys into threadgroup
+// memory as one matmul tile, scores them, and then puts the values in their place.
 
-// The list entry of a step's slot past the list's end.
+// A step's slot past the list's end.
 constant uint SplashSparseNoEntry = 0xffffffffu;
-// Splits take runs of whole units of this many blocks, a multiple of every
-// format's step, so that the split and reduce kernels of either format share
-// one partition.
+// A multiple of every format's step, so that the split and reduce kernels of all formats share one partition.
 constant uint SplashSparsePartitionBlocks = SPLASH_SPARSE_PARTITION_BLOCKS;
-// A split takes at least this many entries of a long list: it writes
-// partials of every row of its part, which the reduce reads back, and
-// fewer blocks per split would move more partials than KV. A short list
-// (one below the QSA budget, or a lane's without one) spreads over at least
-// SplashSparseMinimumSplits splits of a partition unit each instead, as the
-// page loop's history does, so that a single lane's few threadgroups do not
-// leave the GPU idle.
-constant uint SplashSparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
-constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
 template <typename CacheElement, uint QueryHeadsPerKVHead> struct SplashSparseStep {
-  // 32 tokens, or 16 of a group of twelve staged BF16: there 32 took a 12-core
-  // M6 14-20% more a verify layer at four lanes of 8 rows, if 11-15% less at
-  // four of 16 and at eight, and a 16-core M5 Pro from 5% less to 2% more.
+  // A larger group staged as BF16 takes 16 tokens a step instead of 32, which suits steps of few rows.
   static constexpr constant uint Blocks =
       sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 || QueryHeadsPerKVHead <= 8 ? 8 : 4;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
@@ -52,17 +27,9 @@ static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 12>::Blocks
 static_assert(SplashKvPageTokens % SplashSparseBlockTokens == 0,
               "a page holds whole blocks");
 
-// The entries one split takes of a list of `count`, of at most `splits`
-// splits: an equal share in whole partition units, of at least
-// SplashSparseSplitBlocks entries, over at least SplashSparseMinimumSplits
-// splits where the list has as many units. It depends on the list and the
-// splits the step's tiles share (ops::PagedAttention::plan). Every split past
-// the written ones takes none.
+// An equal share in whole partition units. Splits past the written ones take none.
 inline uint splash_sparse_split_entries(uint count, uint splits) {
-  const uint units = (count + SplashSparsePartitionBlocks - 1) / SplashSparsePartitionBlocks;
-  const uint used = clamp(max((count + SplashSparseSplitBlocks - 1) / SplashSparseSplitBlocks,
-                              min(SplashSparseMinimumSplits, units)),
-                          1u, splits);
+  const uint used = clamp(splash_sparse_list_splits(count), 1u, splits);
   const uint share = (count + used - 1) / used;
   return (share + SplashSparsePartitionBlocks - 1) / SplashSparsePartitionBlocks *
          SplashSparsePartitionBlocks;
@@ -73,26 +40,18 @@ inline uint splash_sparse_written_splits(uint count, uint splits) {
   return per_split ? (count + per_split - 1) / per_split : 0;
 }
 
-// The blocks a tile's rows see without a list: every block up to the last
-// row's token.
 inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) {
   return (first_position + active_rows + SplashSparseBlockTokens - 1) /
          SplashSparseBlockTokens;
 }
 
-// The entries of list `index` of the bound lists, at most its stride, or
-// without a stride (no lists bound) the blocks of the part's history.
+// Without a stride no lists are bound, and the part sees every block of its history.
 inline uint splash_sparse_list_count(device const uint *counts, uint stride, uint index,
                                      uint first_position, uint active_rows) {
   return stride ? min(counts[index], stride) : splash_sparse_history_blocks(first_position, active_rows);
 }
 
-// The scratch of a sparse tile: the step's list entries and precomputed block
-// base pointers (key rows and, for scaled formats, key scales), its staged
-// keys or values [token][dimension] and, for INT8, per-token scales, and the
-// page loop's scores, probabilities and row statistics. Each format's holds
-// only what it reads: with INT8's scales in it too, a verify layer of a
-// 16-core M5 Pro took up to 4% longer over NVFP4 and BF16 pages.
+// Each format has only the fields it reads, because unused threadgroup memory slows the tile.
 template <typename CacheElement, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
 struct SplashSparseScratch {
   static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
@@ -147,8 +106,7 @@ struct SplashSparseScratch<SplashKvNvfp4, QueryHeadsPerKVHead, RowsPerTile, Head
   atomic_uint rescale;
 };
 
-// Expands `Tokens` tokens of NVFP4 keys or values from precomputed block base
-// pointers into the BF16 stage, a 16-byte code pair (32 dimensions) a thread.
+// A 16-byte code pair (32 dimensions) a thread.
 template <uint KVHeads, uint HeadDim, uint Tokens>
 inline void splash_sparse_gather_nvfp4(
     threadgroup bfloat *stage, device const uchar *const threadgroup *key_rows,
@@ -183,10 +141,7 @@ inline void splash_sparse_gather_nvfp4(
   }
 }
 
-// Copies one tensor's rows of the step's tokens (keys or values, both
-// token-major) from precomputed block base pointers into the stage, 16 bytes a
-// thread at a time; tokens of a slot past the list's end are zero, so that
-// their products are too.
+// 16 bytes a thread at a time. Tokens of a slot past the list's end are zero, so that their products are too.
 template <uint HeadDim, typename CacheElement, uint Tokens>
 inline void splash_sparse_gather(
     threadgroup typename SplashKvFormat<CacheElement>::Staged *stage,
@@ -209,14 +164,22 @@ inline void splash_sparse_gather(
   }
 }
 
-// One softmax lane of a step: eight consecutive tokens (two blocks) of one
-// fused row, whose key-scaled scores become value-scaled bf16 probabilities
-// as in splash_attention_page_softmax. A token counts when the row's bit of
-// its block's entry (its row of the part) is set and it is not past the row's
-// causal end, nor, for a tree's row (SplashAttentionTree), a row of its block
-// off its path or, through a list, one its row mask (`attended`, the
-// indexer's of the part's rows) leaves out; rows past the part's active ones
-// mirror the last active row.
+// The same of INT8 blocks, into [dimension][token].
+template <uint HeadDim, uint Tokens>
+inline void splash_sparse_gather_blocks(threadgroup int8_t *stage, device const int8_t *const threadgroup *key_rows,
+                                        ulong delta, uint thread_index) {
+  constexpr uint BlockChunks = HeadDim * SplashSparseBlockTokens / 16, RowBlocks = Tokens / SplashSparseBlockTokens;
+  for (uint chunk = thread_index; chunk < RowBlocks * BlockChunks; chunk += 256) {
+    const uint slot = chunk / BlockChunks, at = chunk % BlockChunks;
+    device const int8_t *block = key_rows[slot];
+    const uint4 tokens = block ? reinterpret_cast<device const uint4 *>(block + delta)[at] : uint4(0);
+    threadgroup uint *row = reinterpret_cast<threadgroup uint *>(stage) + (at / 8 * 32 + at % 8) * RowBlocks + slot;
+#pragma unroll
+    for (uint word = 0; word < 4; ++word) row[word * 8 * RowBlocks] = tokens[word];
+  }
+}
+
+// Eight consecutive scores, two blocks, of a fused row. Rows past the active ones mirror the last active row.
 template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized>
 inline void splash_sparse_softmax_lane(
     threadgroup const float *scores, threadgroup bfloat *probabilities,
@@ -234,8 +197,7 @@ inline void splash_sparse_softmax_lane(
   const uint column = lane_index % LanesPerRow * TokensPerLane;
   const uint row = min(fused_row / QueryHeadsPerKVHead, active_rows - 1);
   const uint causal_end = first_position + row + 1;
-  // Of a tree's block, the row's path, through a list only its rows in
-  // blocks the row attends: every other token sees all of it.
+  // In a tree's block a row sees only its own path and, through a list, only the rows `attended` names.
   const uint anchor = tree.rows ? tree.anchor : causal_end;
   const uint ancestors = tree.rows ? tree.rows[row].ancestors & (attended ? attended[row] : ~0u) : 0u;
   uint allowed = 0;
@@ -297,28 +259,8 @@ inline void splash_sparse_softmax_lane(
   }
 }
 
-// One part of a tile over its split's run of the part's block list (`list`,
-// `count` entries), or with a null list over its history's blocks, writing
-// its rows of the split's partials and statistics as the page loop does: the
-// part's RowsPerTile rows, first_row of the tile's SPLASH_ATTENTION_TILE_ROWS
-// on, its list's rows, at first_position on, a tree's (`tree`) each masked to
-// its path's rows of its block and, through a list, to those of them its row
-// mask holds (`attended`, a word per row of the part, null without a list);
-// queries are its fused rows [row][query head][dimension] of one KV head.
-// A Located tile reads an entry's block where the list's `locations`
-// (metal/abi/PagedAttention.h) name, a place in a page of location_pages,
-// unless the location is SPLASH_ATTENTION_PAGED; another tile takes no
-// locations. An entry past the tile's history counts as none, so no list makes
-// the tile read past its page table.
-// One initial barrier publishes the first step's metadata. Each step then
-// publishes keys and scales before QK, scores before the values replace the
-// keys, and values, probabilities and row statistics before PV. With another
-// step to run, its metadata loads alongside PV, after the rescale of the
-// running output: the tile's registers peak in the rescale, and loads issued
-// before it held theirs through it, which made the tiles of 96 rows (before
-// they ran in parts) spill more to the stack and run slower. A fourth barrier
-// publishes that metadata and
-// protects PV's stage until the next gather.
+// `list` is null for the whole history. Entries past the history count as none, so that no list makes the tile read
+// past its page table. A Located tile takes `locations`.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
           typename CacheElement, bool Located = false>
 inline void splash_sparse_attention_tile(
@@ -335,9 +277,9 @@ inline void splash_sparse_attention_tile(
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr bool Nvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
+  constexpr bool InBlocks = splash_kv_in_blocks<CacheElement, true>();
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  // A slot holds the whole tile's fused rows, an entry a bit per row of the
-  // part.
+  // A slot holds the whole tile's fused rows.
   constexpr uint SlotM = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
@@ -355,18 +297,18 @@ inline void splash_sparse_attention_tile(
   auto qt = tensor(tile_queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
   auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto pt = tensor(scratch.probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
-  // The stage holds the step's keys, then its values, both [token][dimension].
+  constexpr ushort StageRow = InBlocks ? N : D, StageRows = InBlocks ? D : N;
   tensor<threadgroup Staged, dextents<int, 2>, tensor_inline> kv_stage(
-      scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+      scratch.stage, dextents<int, 2>{StageRow, StageRows}, array<int, 2>{1, StageRow});
   auto q0 = qt.slice<D, M>(0, 0);
   auto p0 = pt.template slice<N, M>(0, 0);
-  auto stage0 = kv_stage.template slice<D, N>(0, 0);
+  auto stage0 = kv_stage.template slice<StageRow, StageRows>(0, 0);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
   constexpr auto qk_descriptor =
-      matmul2d_descriptor(M, N, D, false, true, false,
+      matmul2d_descriptor(M, N, D, false, !InBlocks, false,
                           matmul2d_descriptor::mode::multiply);
   constexpr auto pv_descriptor =
-      matmul2d_descriptor(M, D, N, false, false, true,
+      matmul2d_descriptor(M, D, N, false, InBlocks, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_descriptor, execution_simdgroups<8>> qk;
   matmul2d<pv_descriptor, execution_simdgroups<8>> pv;
@@ -422,18 +364,24 @@ inline void splash_sparse_attention_tile(
       }
     }
   };
+  // Offsets in bytes from the step's keys and their scales.
+  const auto gather = [&](ulong data, ulong scales) __attribute__((always_inline)) {
+    if constexpr (Nvfp4)
+      splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(scratch.stage, scratch.key_rows, scratch.key_scale_rows, data,
+                                                      scales, thread_index);
+    else if constexpr (InBlocks)
+      splash_sparse_gather_blocks<HeadDim, N>(scratch.stage, scratch.key_rows, data, thread_index);
+    else
+      splash_sparse_gather<HeadDim, CacheElement, N>(scratch.stage, scratch.key_rows, data / sizeof(CacheElement),
+                                                     thread_index);
+  };
   load_step_meta(begin);
   if (thread_index == 0)
     atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint step = begin; step < end; step += Blocks) {
-    if constexpr (Nvfp4) {
-      splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(
-          scratch.stage, scratch.key_rows, scratch.key_scale_rows, 0u, 0u, thread_index);
-    } else {
-      splash_sparse_gather<HeadDim, CacheElement, N>(scratch.stage, scratch.key_rows, 0u, thread_index);
-    }
+    gather(0, 0);
     if constexpr (Quantized) {
       if (thread_index < N) {
         const uint slot_index = thread_index / SplashSparseBlockTokens;
@@ -459,16 +407,8 @@ inline void splash_sparse_attention_tile(
     step_scores.store(st.template slice<N, M>(0, 0));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // The values replace the keys in the stage while the softmax reads only
-    // the scores and scales.
-    if constexpr (Nvfp4) {
-      splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(
-          scratch.stage, scratch.key_rows, scratch.key_scale_rows, addressing.values_offset,
-          addressing.value_scales_offset - addressing.key_scales_offset, thread_index);
-    } else {
-      splash_sparse_gather<HeadDim, CacheElement, N>(
-          scratch.stage, scratch.key_rows, addressing.values_offset / sizeof(CacheElement), thread_index);
-    }
+    // The softmax reads only the scores and scales, so the values may already replace the keys.
+    gather(addressing.values_offset, addressing.value_scales_offset - addressing.key_scales_offset);
     threadgroup const float *k_scales = nullptr;
     threadgroup const float *v_scales = nullptr;
     if constexpr (Quantized) {
@@ -490,10 +430,13 @@ inline void splash_sparse_attention_tile(
         running[index] *= scratch.previous_scale[coordinates[1]];
       }
     }
+    // Load the next metadata only after the rescale, where the tile's registers peak: held through it, the loads
+    // would spill to the stack.
     const bool has_next = step + Blocks < end;
     if (has_next)
       load_step_meta(step + Blocks);
     pv.run(p0, stage0, running);
+    // Publishes that metadata, and keeps the next gather off the stage until PV has read it.
     if (has_next)
       threadgroup_barrier(mem_flags::mem_threadgroup);
   }
