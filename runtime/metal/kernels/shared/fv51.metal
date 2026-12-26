@@ -2,6 +2,7 @@
 using namespace metal;
 #include "metal/abi/Fv51.h"
 #include "metal/kernels/common/message_gate.h"
+#include "metal/kernels/common/softcapped_swiglu.h"
 
 namespace {
 
@@ -86,8 +87,8 @@ __attribute__((always_inline)) inline ushort4 trellis_hash4(ushort4 s0, thread u
 }
 
 // 1-row 4-step trellis decode; sign-flips x so the ALU overlaps with L2 codebook loads.
-template <typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline void trellis_acc4(thread half4 &acc0, thread half4 &acc1, ushort4 s0,
+template <typename Acc4, typename XPtr, typename CbPtr>
+__attribute__((always_inline)) inline void trellis_acc4(thread Acc4 &acc0, thread Acc4 &acc1, ushort4 s0,
                                                         XPtr x_chunk, CbPtr cb128k, uint x_base) {
   ushort4 h0;
   ushort4 i0 = trellis_hash4(s0, h0);
@@ -100,8 +101,8 @@ __attribute__((always_inline)) inline void trellis_acc4(thread half4 &acc0, thre
   if (h0.z & 0x1000u) x2.z = -x2.z; if (h0.z & 0x2000u) x2.w = -x2.w;
   if (h0.w & 0x1000u) x3.z = -x3.z; if (h0.w & 0x2000u) x3.w = -x3.w;
 
-  acc0 = fma(w0, x0, acc0); acc1 = fma(w1, x1, acc1);
-  acc0 = fma(w2, x2, acc0); acc1 = fma(w3, x3, acc1);
+  acc0 = fma(Acc4(w0), Acc4(x0), acc0); acc1 = fma(Acc4(w1), Acc4(x1), acc1);
+  acc0 = fma(Acc4(w2), Acc4(x2), acc0); acc1 = fma(Acc4(w3), Acc4(x3), acc1);
 }
 
 inline uint fshl32(uint hi, uint lo, uint shift) {
@@ -204,14 +205,14 @@ __attribute__((always_inline)) inline void trellis_walk_chunk_576(const device u
   }
 }
 
-template <typename XPtr, typename CbPtr>
+template <typename Acc4 = half4, typename XPtr, typename CbPtr>
 __attribute__((always_inline)) inline float trellis_chunk_576(const device uchar *chunk, uint r, uint lane,
                                                               XPtr x_chunk, CbPtr cb128k) {
-  half4 acc0 = half4(0.0h);
-  half4 acc1 = half4(0.0h);
+  Acc4 acc0 = Acc4(0);
+  Acc4 acc1 = Acc4(0);
   trellis_walk_chunk_576(chunk, r, lane, [&](ushort4 s0, ushort4 s1, uint x_base) __attribute__((always_inline)) {
-    trellis_acc4(acc0, acc1, s0, x_chunk, cb128k, x_base);
-    trellis_acc4(acc0, acc1, s1, x_chunk, cb128k, x_base + 4u);
+    trellis_acc4<Acc4>(acc0, acc1, s0, x_chunk, cb128k, x_base);
+    trellis_acc4<Acc4>(acc0, acc1, s1, x_chunk, cb128k, x_base + 4u);
   });
   float4 sum = float4(acc0) + float4(acc1);
   return sum.x + sum.y + sum.z + sum.w;
@@ -305,25 +306,26 @@ __attribute__((always_inline)) inline void trellis_load4_signed(ushort4 s0, CbPt
   if (h0.w & 0x1000u) w3.z = -w3.z; if (h0.w & 0x2000u) w3.w = -w3.w;
 }
 
-// 2-row trellis decode with 2 half4 accumulators and 4 parallel codebook loads.
-template <typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline void trellis_acc4_2r(thread half4 &a0, thread half4 &a1, ushort4 s0,
+// 2-row trellis decode with 2 accumulators and 4 parallel codebook loads.
+template <typename Acc4, typename XPtr, typename CbPtr>
+__attribute__((always_inline)) inline void trellis_acc4_2r(thread Acc4 &a0, thread Acc4 &a1, ushort4 s0,
                                                            XPtr xr0, XPtr xr1, CbPtr cb128k, uint x_off) {
   half4 w0, w1, w2, w3;
   trellis_load4_signed(s0, cb128k, w0, w1, w2, w3);
-  a0 = fma(w0, xr0[x_off + 0u], a0); a0 = fma(w1, xr0[x_off + 1u], a0);
-  a0 = fma(w2, xr0[x_off + 2u], a0); a0 = fma(w3, xr0[x_off + 3u], a0);
-  a1 = fma(w0, xr1[x_off + 0u], a1); a1 = fma(w1, xr1[x_off + 1u], a1);
-  a1 = fma(w2, xr1[x_off + 2u], a1); a1 = fma(w3, xr1[x_off + 3u], a1);
+  Acc4 fw0 = Acc4(w0), fw1 = Acc4(w1), fw2 = Acc4(w2), fw3 = Acc4(w3);
+  a0 = fma(fw0, Acc4(xr0[x_off + 0u]), a0); a0 = fma(fw1, Acc4(xr0[x_off + 1u]), a0);
+  a0 = fma(fw2, Acc4(xr0[x_off + 2u]), a0); a0 = fma(fw3, Acc4(xr0[x_off + 3u]), a0);
+  a1 = fma(fw0, Acc4(xr1[x_off + 0u]), a1); a1 = fma(fw1, Acc4(xr1[x_off + 1u]), a1);
+  a1 = fma(fw2, Acc4(xr1[x_off + 2u]), a1); a1 = fma(fw3, Acc4(xr1[x_off + 3u]), a1);
 }
 
-template <typename XPtr, typename CbPtr>
+template <typename Acc4 = half4, typename XPtr, typename CbPtr>
 __attribute__((always_inline)) inline float2 trellis_chunk_576_2r(const device uchar *chunk, uint rate, uint lane,
                                                                   XPtr xr0, XPtr xr1, CbPtr cb128k) {
-  half4 a0 = half4(0.0h), a1 = half4(0.0h);
+  Acc4 a0 = Acc4(0), a1 = Acc4(0);
   trellis_walk_chunk_576(chunk, rate, lane, [&](ushort4 s0, ushort4 s1, uint x_base) __attribute__((always_inline)) {
-    trellis_acc4_2r(a0, a1, s0, xr0, xr1, cb128k, x_base);
-    trellis_acc4_2r(a0, a1, s1, xr0, xr1, cb128k, x_base + 4u);
+    trellis_acc4_2r<Acc4>(a0, a1, s0, xr0, xr1, cb128k, x_base);
+    trellis_acc4_2r<Acc4>(a0, a1, s1, xr0, xr1, cb128k, x_base + 4u);
   });
   float4 s0 = float4(a0), s1 = float4(a1);
   return float2(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w);
@@ -463,7 +465,7 @@ __attribute__((always_inline)) inline half r51_block_2304(const device bfloat *x
     uint idx = j * 256u + tid;
     acc = fma(q9[blk * 9u + j], signs[idx] * float(xr[idx]), acc);
   }
-  return half(fwht256_tg(acc, sg, lane, buf));
+  return half(clamp(fwht256_tg(acc, sg, lane, buf), -65504.0f, 65504.0f));
 }
 
 // Unpacks 16 NF3 weights (4 half4 vectors) from one 32-bit low word and 16-bit high word.
@@ -529,7 +531,8 @@ __attribute__((always_inline)) inline void fv51_moe_dn_single(const device uchar
   const device uchar *chunk = dn_pay + off + chunk_idx * ulong(r * 576u);
   const constant half4 *x_chunk = dn_rot + ulong(route) * 288ul + ulong(sg) * 144ul;
 
-  red[tid] = trellis_chunk_576(chunk, r, lane, x_chunk, exp_cb128k);
+  // Accumulate in fp32: un-normed SoftcappedSwiglu<4, 25> outputs (up to +-100) can overflow fp16 sums.
+  red[tid] = trellis_chunk_576<float4>(chunk, r, lane, x_chunk, exp_cb128k);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < 32u) {
     float sum = red[lane] + red[lane + 32u];
@@ -675,7 +678,7 @@ kernel void fv51_r51_3072_fused(const device bfloat *x [[buffer(0)]],
     float acc = fma(q0, z0, fma(q1, z1, q2 * z2));
     threadgroup float buf[4][32];
     float out_v = fwht128_tg(acc, sg, lane, buf);
-    x_rot[ulong(row) * 3072ul + tg.x * 128u + tid] = half(out_v);
+    x_rot[ulong(row) * 3072ul + tg.x * 128u + tid] = half(clamp(out_v, -65504.0f, 65504.0f));
     return;
   }
 
@@ -1015,7 +1018,7 @@ kernel void fv51_moe_topk_route(const device float *scores [[buffer(0)]],
   threadgroup float sh_ranked[128];
   threadgroup float sh_sig[128];
   float logit = row_logits[tid];
-  float sig = 1.0f / (1.0f + exp(-logit));
+  float sig = splash_sigmoid(logit);
   sh_sig[tid] = sig;
   sh_ranked[tid] = sig + bias[tid];
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1027,9 +1030,9 @@ kernel void fv51_moe_topk_route(const device float *scores [[buffer(0)]],
   threadgroup float ordered[8];
   ulong base = ulong(row) * 8ul;
   for (uint rank = 0u; rank < 8u; ++rank) {
-    float best = ls[0];
+    float best = -INFINITY;
     uint best_s = 0u;
-    for (uint s = 1u; s < 4u; ++s) {
+    for (uint s = 0u; s < 4u; ++s) {
       if (ls[s] > best) {
         best = ls[s];
         best_s = s;
@@ -1038,6 +1041,7 @@ kernel void fv51_moe_topk_route(const device float *scores [[buffer(0)]],
     float row_best = simd_max(best);
     uint cand = (best == row_best) ? (lane + best_s * 32u) : 0xFFFFFFFFu;
     uint winner = simd_min(cand);
+    if (winner >= 128u) winner = rank;
     if (cand == winner) ls[best_s] = -INFINITY;
     if (lane == 0u) {
       ordered[rank] = sh_sig[winner];
@@ -1093,11 +1097,11 @@ kernel void fv51_moe_swiglu_r51(const device float *gu_in [[buffer(0)]],
     uint idx = j * 128u + tid;
     float g = gr[idx];
     float u = gr[idx + 1152u];
-    float act = (100.0f * tanh(g * 0.25f) * tanh(u * 0.04f)) / (1.0f + exp(-g));
+    float act = SoftcappedSwiglu<4, 25>::value(u, g);
     acc = fma(dn_q9[blk * 9u + j], dn_signs[idx] * act, acc);
   }
   threadgroup float buf[4][32];
-  dn_rot[ulong(route) * 1152ul + blk * 128u + tid] = half(fwht128_tg(acc, sg, lane, buf));
+  dn_rot[ulong(route) * 1152ul + blk * 128u + tid] = half(clamp(fwht128_tg(acc, sg, lane, buf), -65504.0f, 65504.0f));
 }
 
 // MoE down trellis projection: constant dn_rot + constant exp_cb128k, inline 4-wide SIMD hash.
@@ -2002,10 +2006,11 @@ kernel void fv51_moe_dn_2r(const device uchar *dn_pay [[buffer(0)]],
   const device uchar *chunk = dn_pay + off + chunk_idx * ulong(r * 576u);
   ulong sg_off = ulong(sg) * 144ul;
 
-  float2 partial = trellis_chunk_576_2r(chunk, r, lane,
-                                        dn_rot + ulong(rt0) * 288ul + sg_off,
-                                        dn_rot + ulong(rt1) * 288ul + sg_off,
-                                        exp_cb128k);
+  // Accumulate in fp32: un-normed SoftcappedSwiglu<4, 25> outputs (up to +-100) can overflow fp16 sums.
+  float2 partial = trellis_chunk_576_2r<float4>(chunk, r, lane,
+                                                dn_rot + ulong(rt0) * 288ul + sg_off,
+                                                dn_rot + ulong(rt1) * 288ul + sg_off,
+                                                exp_cb128k);
   threadgroup float2 red2[2][32];
   red2[sg][lane] = partial;
   threadgroup_barrier(mem_flags::mem_threadgroup);
