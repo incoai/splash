@@ -350,6 +350,11 @@ OPTIONS = {
         {"secret-key": "secret-key"},
         ("", "two words", "key\n", "非ASCII"),
     ),
+    "--api-key-file": values(
+        "--api-key-file",
+        {"/tmp/splash.key": Path("/tmp/splash.key")},
+        ("", "   "),
+    ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
     # The flag alone is on; 1, true, 0 and false spell on and off, as
@@ -585,8 +590,8 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but for those refused together, each without the other.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--api-key-file"),
+            ("--reasoning-effort", "--recalibrate-ane", "--api-key"),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)
@@ -652,7 +657,10 @@ class ServeOptionsTests(unittest.TestCase):
             },
         )
         self.assertFalse(any("secret-key" in argument for argument in argv))
-        self.assertEqual(environment, {"SPLASH_API_KEY": "secret-key"})
+        expected_environment = (
+            {} if "--api-key" in left_out else {"SPLASH_API_KEY": "secret-key"}
+        )
+        self.assertEqual(environment, expected_environment)
         with mock.patch.dict(os.environ, environment):
             served = api.parse_args([*SERVER_ARGS, *argv])
         for option in serve_options.SERVE_OPTIONS:
