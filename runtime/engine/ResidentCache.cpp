@@ -48,6 +48,7 @@ std::string residentCacheNamespace(std::string_view packIdentity, bool quantized
     canonical << "experts " << expertsPerToken << '\n';
   if (kv != model::NemoKv{})
     canonical << "kv " << ops::sparseKvFormat(kv.target).name << ' ' << ops::sparseKvFormat(kv.predictor).name << '\n';
+  if (kv.window) canonical << "kv window " << kv.window << ' ' << kv.kept << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 

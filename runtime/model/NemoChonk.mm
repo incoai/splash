@@ -2139,6 +2139,20 @@ bool NemoChonk::readsExperts(uint64_t expertMemoryBytes) noexcept {
   return expertMemoryBytes > 0 && expertMemoryBytes < totalExpertMemoryBytes();
 }
 
+uint32_t nemoFineSlot(std::span<const uint32_t> pages, std::span<const uint64_t> starts, const uint32_t *chosen,
+                      uint64_t windowPages, uint64_t commandStart) noexcept {
+  uint32_t least = UINT32_MAX, oldest = 0;
+  double leastScore = 0;
+  for (uint32_t slot = 0; slot < pages.size(); ++slot) {
+    if (pages[slot] == UINT32_MAX) return slot;
+    if (starts[slot] < starts[oldest]) oldest = slot;
+    if (starts[slot] + windowPages >= commandStart) continue;
+    const double score = double(chosen[pages[slot]]) / double(commandStart - starts[slot]);
+    if (least == UINT32_MAX || score < leastScore) least = slot, leastScore = score;
+  }
+  return least == UINT32_MAX ? oldest : least;
+}
+
 // The slots of a window: its tokens, those kept behind it, what one command appends and each lane's partial pages.
 static uint32_t finePageCount(const NemoKv &kv, uint64_t rows, uint32_t lanes) {
   if (!kv.window) return 0;
@@ -3067,25 +3081,11 @@ struct NemoChonk::Impl final {
     kvHistoryReleased = true;
   }
 
-  // The slot a new page takes: a free one, else the one behind the window whose page was chosen least for its age, or
-  // the oldest where none is behind it.
-  // The window ends where the command begins: nothing has chosen from the pages the command itself starts.
+  // Without kept pages the slots are taken in turn.
   uint32_t takeSlot(uint64_t commandStart) {
-    const uint32_t slots = static_cast<uint32_t>(finePages.size());
-    if (!chosenKeys) return std::exchange(nextFine, (nextFine + 1) % slots);
-    const auto *chosen = static_cast<const uint32_t *>(chosenKeys.contents());
-    const uint64_t window = kvFormats.window / kv::kPageTokens;
-    uint32_t least = UINT32_MAX, oldest = 0;
-    double leastScore = 0;
-    for (uint32_t slot = 0; slot < slots; ++slot) {
-      if (finePages[slot] == UINT32_MAX) return slot;
-      if (fineStarts[slot] < fineStarts[oldest]) oldest = slot;
-      if (fineStarts[slot] + window >= commandStart) continue;
-      const uint64_t age = commandStart - fineStarts[slot];
-      const double score = double(chosen[finePages[slot]]) / double(age);
-      if (least == UINT32_MAX || score < leastScore) least = slot, leastScore = score;
-    }
-    return least == UINT32_MAX ? oldest : least;
+    if (!chosenKeys) return std::exchange(nextFine, (nextFine + 1) % static_cast<uint32_t>(finePages.size()));
+    return nemoFineSlot(finePages, fineStarts, static_cast<const uint32_t *>(chosenKeys.contents()),
+                        kvFormats.window / kv::kPageTokens, commandStart);
   }
 
   // Gives slots to the pages each lane of the batch starts; the pages that held them are INT4 alone from then on.

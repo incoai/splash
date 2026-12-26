@@ -237,6 +237,22 @@ void pagedAttention(MetalBackend &backend, bool int8Index) {
 // --sparse-kv-format: what a format stores is within half a step of the
 // values, and attention over it is that of BF16 over the same rounded values,
 // split over threadgroups and through an address table too.
+void fineSlots() {
+  using splash::model::nemoFineSlot;
+  // Pages 5, 3, 7 and 4 began 0th, 10th, 20th and 30th; a command starts at the 40th.
+  const std::array<uint32_t, 4> pages{5, 3, 7, 4};
+  const std::array<uint64_t, 4> starts{0, 10, 20, 30};
+  std::array<uint32_t, 8> chosen{};
+  chosen[5] = 80, chosen[3] = 30, chosen[7] = 30, chosen[4] = 0;
+  require(nemoFineSlot(pages, starts, chosen.data(), 10, 40) == 1, "the page chosen least for its age keeps its slot");
+  require(nemoFineSlot(pages, starts, chosen.data(), 9, 40) == 3, "the window holds a page behind it");
+  chosen[3] = 90;
+  require(nemoFineSlot(pages, starts, chosen.data(), 10, 40) == 2, "a page chosen often lost its slot");
+  require(nemoFineSlot(pages, starts, chosen.data(), 40, 40) == 0, "with every page in the window the oldest goes");
+  const std::array<uint32_t, 4> free{5, 3, UINT32_MAX, 4};
+  require(nemoFineSlot(free, starts, chosen.data(), 10, 40) == 2, "a free slot was not taken");
+}
+
 void sparseKvFormats(MetalBackend &backend) {
   using splash::ops::SparseKv;
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS, width = SPARSE_MQA_WIDTH;
@@ -3381,6 +3397,7 @@ int main(int argc, char **argv) {
       q8Prefill(backend, int8);
       attentionSplitBoundaryParity(backend, int8);
     }
+    fineSlots();
     sparseKvFormats(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);

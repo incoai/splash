@@ -314,7 +314,7 @@ engine::RuntimeResourcesConfig cacheConfig(uint64_t diskBytes) {
 // A conversation whose K/V and state left memory, as it ran short or in an
 // idle release, comes back from the SSD: the same logits, bit for bit, and the same text, where without a quota the
 // prompt is read again from its start.
-void testConversationsComeBackFromTheSsd(metal::MetalBackend &backend, ResidentDecoder &decoder) {
+void testConversationsComeBackFromTheSsd(metal::MetalBackend &backend, ResidentDecoder &decoder, bool windowed = false) {
   // One token past whole pages, where the replay point lies: the cold run
   // ends a command there too, so both take the same chunks.
   constexpr uint32_t point = 7 * kv::kPageTokens;
@@ -333,9 +333,11 @@ void testConversationsComeBackFromTheSsd(metal::MetalBackend &backend, ResidentD
       require(back.start.matchedPromptTokens == (quota ? point : 0) &&
                   back.start.stateSource == (quota ? engine::StateSource::Disk : engine::StateSource::None),
               "a conversation that left memory did not come back as the quota says");
+      // A window's bits are not on the SSD: what comes back is INT4 alone.
       for (const Events *run : {&warm, &back})
-        require(run->text == cold.text && run->logits.size() == cold.logits.size() &&
-                    !std::memcmp(run->logits.data(), cold.logits.data(), cold.logits.size() * sizeof(float)),
+        require((windowed && quota && run == &back) ||
+                    (run->text == cold.text && run->logits.size() == cold.logits.size() &&
+                     !std::memcmp(run->logits.data(), cold.logits.data(), cold.logits.size() * sizeof(float))),
                 "a resumed prompt differs from a cold one");
     }
   }
@@ -396,7 +398,10 @@ void testTheNamespaceNamesThePackAndTheFormat() {
               name != engine::residentCacheNamespace(first, false, 100, 10, 6) &&
               name == engine::residentCacheNamespace(first, false, 100, 10, LATENT_ROUTES) &&
               name != engine::residentCacheNamespace(first, false, 100, 10, 0, {.target = ops::SparseKv::Int8}) &&
-              name != engine::residentCacheNamespace(first, false, 100, 10, 0, {.predictor = ops::SparseKv::Int8}),
+              name != engine::residentCacheNamespace(first, false, 100, 10, 0, {.predictor = ops::SparseKv::Int8}) &&
+              engine::residentCacheNamespace(first, false, 100, 10, 0, {.target = ops::SparseKv::Int4}) !=
+                  engine::residentCacheNamespace(first, false, 100, 10, 0,
+                                                 {.target = ops::SparseKv::Int4, .window = 512}),
           "a namespace does not follow the pack and the format");
   std::filesystem::remove(root.path() / "model.json");
   bool refused = false;
@@ -463,10 +468,11 @@ int main(int argc, char **argv) {
     const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
     // --sparse-kv-format: pages of every other format, the target's and the predictor's apart.
     for (const model::NemoKv kv : {model::NemoKv{ops::SparseKv::Int8, ops::SparseKv::Bf16},
-                                   model::NemoKv{ops::SparseKv::Int4, ops::SparseKv::Int4}}) {
+                                   model::NemoKv{ops::SparseKv::Int4, ops::SparseKv::Int4},
+                                   model::NemoKv{ops::SparseKv::Int4, ops::SparseKv::Int4, 64, 64}}) {
       ResidentDecoder decoder(backend, std::filesystem::path(argv[2]) / "target", kContext, 0, kLanes, true,
                               {floor, floor}, std::nullopt, metal::admittedWithin, {}, {}, false, 0, false, false, kv);
-      testConversationsComeBackFromTheSsd(backend, decoder);
+      testConversationsComeBackFromTheSsd(backend, decoder, kv.window != 0);
     }
     ResidentDecoder decoder(backend, std::filesystem::path(argv[2]) / "target", kContext, 0, kLanes, true,
                             {floor, floor});

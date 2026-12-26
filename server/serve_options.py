@@ -218,6 +218,23 @@ def parse_sparse_kv_format(value):
     return formats[0] if len(set(formats)) == 1 else value
 
 
+# model::NemoKv::maximumRefined
+MAX_SPARSE_KV_WINDOW = 65536
+
+
+def parse_sparse_kv_window(value):
+    counts = value.split(",")
+    if (
+        len(counts) > 2
+        or not all(re.fullmatch("[1-9][0-9]{0,5}", count) for count in counts)
+        or sum(map(int, counts)) > MAX_SPARSE_KV_WINDOW
+    ):
+        raise argparse.ArgumentTypeError(
+            f"must be TOKENS or TOKENS,IMPORTANT, together up to {MAX_SPARSE_KV_WINDOW}"
+        )
+    return value
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -785,6 +802,21 @@ SERVE_OPTIONS = (
             "memory of fp8 and int8, int4 about two thirds (default: fp8)",
         ),
         engine=EngineArgument("--sparse-kv-format"),
+    ),
+    ServeOption(
+        "--sparse-kv-window",
+        "memory",
+        dict(
+            type=parse_sparse_kv_window,
+            default=None,
+            metavar="TOKENS",
+            help="NemoChonk Nano with --sparse-kv-format int4: the newest "
+            "tokens of all requests keep four more bits a key and value, and "
+            "with TOKENS,IMPORTANT as many older ones that attention reads "
+            "most; what comes back from the SSD cache is int4 alone "
+            "(default: none)",
+        ),
+        engine=EngineArgument("--sparse-kv-window"),
     ),
     ServeOption(
         "--sparse-kv-memory",

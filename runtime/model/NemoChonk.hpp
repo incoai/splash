@@ -97,12 +97,19 @@ struct NemoProposalDist final {
 struct NemoKv final {
   ops::SparseKv target = ops::SparseKv::Fp8;
   ops::SparseKv predictor = ops::SparseKv::Fp8;
-  // The newest tokens whose INT4 keys and values have four more bits each; 0 for none.
+  // --sparse-kv-window: the newest tokens whose INT4 keys and values have four more bits each; 0 for none.
   uint32_t window = 0;
   // As many tokens behind the window keep theirs, in the pages attention chose keys of most often for their age.
   uint32_t kept = 0;
+  static constexpr uint32_t maximumRefined = 65'536;
   bool operator==(const NemoKv &) const = default;
 };
+
+// The slot a new page takes of those whose `pages` were the `starts`-th to begin: a free one (~0), else the one behind
+// the window whose page was chosen least for its age, or the oldest where none is behind it. The window ends at
+// `commandStart`: nothing has chosen from the pages a command itself starts.
+[[nodiscard]] uint32_t nemoFineSlot(std::span<const uint32_t> pages, std::span<const uint64_t> starts,
+                                    const uint32_t *chosen, uint64_t windowPages, uint64_t commandStart) noexcept;
 
 struct NemoLayout final {
   bool q8Trunk = false;

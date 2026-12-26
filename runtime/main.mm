@@ -139,7 +139,8 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N] [--output-keep-list FILE]"
       " [--mtp-keep-list FILE] [--ane-delta on|off] [--row-bits 4] [--head-screen on|off]"
-      " [--sparse-kv-format fp8|bf16|int8|int4[,PREDICTOR]] [--sparse-kv-memory BYTES|auto]"
+      " [--sparse-kv-format fp8|bf16|int8|int4[,PREDICTOR]] [--sparse-kv-window TOKENS[,IMPORTANT]]"
+      " [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");

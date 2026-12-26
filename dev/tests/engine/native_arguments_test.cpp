@@ -403,6 +403,13 @@ void testRefusals() {
     refuses({"auto", "auto", "--sparse-kv-format", formats},
             "--sparse-kv-format takes fp8, bf16, int8 or int4, or two of them as TARGET,PREDICTOR");
   refuses({"auto", "auto", "--sparse-kv-format", "fp8,int4"}, "--sparse-kv-format requires a NemoChonk target");
+  for (const char *window : {"0", "8K", "512,", "512,0", ",512", "1,2,3", "65536,1", ""})
+    refuses({"auto", "auto", "--sparse-kv-window", window},
+            "--sparse-kv-window takes TOKENS or TOKENS,IMPORTANT, together up to 65536");
+  refuses({"auto", "auto", "--sparse-kv-window", "8192", "--sparse-kv-format", "int8"},
+          "--sparse-kv-window requires --sparse-kv-format int4");
+  refuses({"auto", "auto", "--sparse-kv-window", "512,7680", "--sparse-kv-format", "int4"},
+          "--sparse-kv-format requires a NemoChonk target");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

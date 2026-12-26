@@ -195,7 +195,18 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       const auto predictor = comma == value.npos ? target : ops::parseSparseKv(value.substr(comma + 1));
       if (!target || !predictor)
         throw UsageError("--sparse-kv-format takes fp8, bf16, int8 or int4, or two of them as TARGET,PREDICTOR");
-      resources.sparseKv = {*target, *predictor};
+      resources.sparseKv.target = *target;
+      resources.sparseKv.predictor = *predictor;
+    } else if (option == "--sparse-kv-window") {
+      const size_t comma = value.find(',');
+      uint32_t window = 0, kept = 0;
+      if (!parsePositive(value.substr(0, comma), window) ||
+          (comma != value.npos && !parsePositive(value.substr(comma + 1), kept)) ||
+          uint64_t{window} + kept > model::NemoKv::maximumRefined)
+        throw UsageError("--sparse-kv-window takes TOKENS or TOKENS,IMPORTANT, together up to " +
+                         std::to_string(model::NemoKv::maximumRefined));
+      resources.sparseKv.window = window;
+      resources.sparseKv.kept = kept;
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -268,6 +279,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-dir requires --persistent-cache on");
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
+  if (resources.sparseKv.window && resources.sparseKv.target != ops::SparseKv::Int4 &&
+      resources.sparseKv.predictor != ops::SparseKv::Int4)
+    throw UsageError("--sparse-kv-window requires --sparse-kv-format int4");
   if (result.residentTarget) {
     if (loopAdapter)
       throw UsageError("this target runs without a loop adapter");

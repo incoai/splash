@@ -678,6 +678,7 @@ class LauncherTests(unittest.TestCase):
             "--row-bits",
             "--head-screen",
             "--sparse-kv-format",
+            "--sparse-kv-window",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

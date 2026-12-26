@@ -167,6 +167,11 @@ OPTIONS = {
         {"int8": "int8", "bf16,int4": "bf16,int4", "int4,int4": "int4"},
         ("", "nvfp4", "INT8", "int8,", "int8,int4,fp8"),
     ),
+    "--sparse-kv-window": values(
+        "--sparse-kv-window",
+        {"8192": "8192", "512,7680": "512,7680"},
+        ("", "0", "8K", "512,", "512,0", "1,2,3", "65536,1"),
+    ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
