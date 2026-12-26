@@ -275,10 +275,116 @@ void bufferExtents(MetalBackend &backend, GdnStateFormat format) {
                               });
 }
 
+// Shapes whose layer strides are unaligned (2-byte, 4-byte, and 1-byte):
+// exercises scalar and byte-wise fallbacks across quantize, dequantize, scale
+// reads/writes, zero/non-finite blocks, inter-layer padding sentinels, and
+// state_copy without misaligned vector accesses.
+void oddLayerStride(MetalBackend &backend, GdnStateFormat format) {
+  const uint64_t element = splash::ops::elementBytes(format);
+  constexpr uint32_t kCols = 96; // three 32-element blocks per layer (finite, all-zero, non-finite)
+  for (const auto [stateStride, codesStride] :
+       std::initializer_list<std::pair<uint64_t, uint64_t>>{{384, 106}, {388, 107}, {385, 107}}) {
+    const std::string label = std::string(splash::ops::formatName(format)) + " strides (" +
+                              std::to_string(stateStride) + ", " + std::to_string(codesStride) + "): ";
+    const StateCodecShape shape{2, 1, kCols, stateStride, codesStride, format};
+    require(shape.valid(), label + "shape invalid");
+    std::vector<float> values = stateValues(shape, 77 + stateStride + codesStride);
+    // Both aligned layer 0 and unaligned layer 1 exercise finite (block 0),
+    // all-zero (block 1), and non-finite NaN/Inf (block 2).
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+      for (uint32_t i = 32; i < 64; ++i) values[layer * kCols + i] = 0.0F;
+      values[layer * kCols + 67] = std::numeric_limits<float>::quiet_NaN();
+      values[layer * kCols + 82] = std::numeric_limits<float>::infinity();
+    }
+    if (format == GdnStateFormat::BFloat16)
+      for (float &value : values)
+        if (std::isfinite(value)) value = codecWiden(codecBf16(value));
+    MetalBuffer state = splash::test::sharedBuffer(backend, 2 * shape.stateLayerBytes);
+    MetalBuffer codes = splash::test::sharedBuffer(backend, 2 * shape.codesLayerBytes);
+    MetalBuffer decoded = splash::test::sharedBuffer(backend, 2 * shape.stateLayerBytes);
+    std::memset(codes.contents(), 0x5A, codes.sizeBytes());
+    std::memset(decoded.contents(), 0x5A, decoded.sizeBytes());
+    for (uint32_t layer = 0; layer < 2; ++layer)
+      for (uint32_t i = 0; i < kCols; ++i) {
+        std::byte *at = data<std::byte>(state) + layer * shape.stateLayerBytes + i * element;
+        const float value = values[layer * kCols + i];
+        if (format == GdnStateFormat::Float32)
+          std::memcpy(at, &value, 4);
+        else {
+          const uint16_t narrow = codecBf16(value);
+          std::memcpy(at, &narrow, 2);
+        }
+      }
+    CommandGraph graph;
+    StateCodec::addQuantize(graph, state, codes, shape);
+    StateCodec::addDequantize(graph, codes, decoded, shape);
+    submit(backend, graph);
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+      const auto *layerCodes = data<uint8_t>(codes) + layer * shape.codesLayerBytes;
+      const std::vector<uint8_t> reference =
+          splash::test::stateCodesReference(values.data() + layer * kCols, 1, kCols);
+      require(std::memcmp(layerCodes, reference.data(), reference.size()) == 0,
+              label + "codes/scales mismatch on layer " + std::to_string(layer));
+      for (uint64_t pad = shape.codesBytes(); pad < shape.codesLayerBytes; ++pad)
+        require(layerCodes[pad] == 0x5A, label + "codes padding corrupted on layer " + std::to_string(layer));
+      const std::byte *layerDecoded = data<std::byte>(decoded) + layer * shape.stateLayerBytes;
+      for (uint64_t pad = shape.stateBytes(); pad < shape.stateLayerBytes; ++pad)
+        require(std::to_integer<uint8_t>(layerDecoded[pad]) == 0x5A,
+                label + "decoded padding corrupted on layer " + std::to_string(layer));
+      for (uint32_t block = 0; block < 3; ++block) {
+        uint16_t scale = 0;
+        std::memcpy(&scale, layerCodes + kCols + block * 2, 2);
+        const float widenedScale = codecWiden(scale);
+        for (uint32_t j = 0; j < 32; ++j) {
+          const uint32_t i = block * 32 + j;
+          const float exact = static_cast<float>(static_cast<int8_t>(layerCodes[i])) * widenedScale;
+          if (format == GdnStateFormat::Float32) {
+            float got = 0.0F;
+            std::memcpy(&got, layerDecoded + i * 4, 4);
+            require(std::isnan(exact) ? std::isnan(got) : (got == exact), label + "decoded f32 mismatch");
+          } else {
+            uint16_t got = 0;
+            std::memcpy(&got, layerDecoded + i * 2, 2);
+            require(std::isnan(exact) ? std::isnan(codecWiden(got)) : (got == codecBf16(exact)),
+                    label + "decoded bf16 mismatch");
+          }
+        }
+      }
+    }
+    std::cout << label << "unaligned fallback matches reference\n";
+  }
+  for (const uint64_t copyStride : {uint64_t{388}, uint64_t{385}}) {
+    const std::string label =
+        std::string(splash::ops::formatName(format)) + " state_copy stride=" + std::to_string(copyStride) + ": ";
+    const StateCodecShape shape{2, 1, kCols, copyStride, copyStride, format};
+    require(shape.valid(), label + "shape invalid");
+    MetalBuffer from = splash::test::sharedBuffer(backend, 2 * copyStride);
+    MetalBuffer to = splash::test::sharedBuffer(backend, 2 * copyStride);
+    std::memset(from.contents(), 0x33, from.sizeBytes());
+    std::memset(to.contents(), 0xA5, to.sizeBytes());
+    for (uint32_t layer = 0; layer < 2; ++layer)
+      for (uint64_t i = 0; i < shape.stateBytes(); ++i)
+        data<uint8_t>(from)[layer * copyStride + i] = static_cast<uint8_t>(layer * 97 + i * 13 + 7);
+    CommandGraph graph;
+    StateCodec::addCopy(graph, from, to, shape);
+    submit(backend, graph);
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+      require(std::memcmp(data<uint8_t>(from) + layer * copyStride, data<uint8_t>(to) + layer * copyStride,
+                          shape.stateBytes()) == 0,
+              label + "copied bytes mismatch on layer " + std::to_string(layer));
+      for (uint64_t pad = shape.stateBytes(); pad < copyStride; ++pad)
+        require(data<uint8_t>(to)[layer * copyStride + pad] == 0xA5,
+                label + "state_copy padding corrupted on layer " + std::to_string(layer));
+    }
+    std::cout << label << "matches reference\n";
+  }
+}
+
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
   for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16}) {
     bufferExtents(backend, format);
+    oddLayerStride(backend, format);
     for (const splash::ops::GdnShape &gdn : splash::test::familyGdnShapes()) {
       const uint32_t rows = gdn.valueHeads * gdn.headDimension;
       runCase(backend, rows, 1, format, 0);
