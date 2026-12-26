@@ -156,6 +156,28 @@ class StatusContractTests(unittest.TestCase):
 
 
 class StatusRouteTests(HarnessTestCase):
+    def test_resident_experts_keep_their_architecture(self):
+        runtime = FakeRuntime()
+        architecture = json.loads(GOLDEN.read_text())["architecture"]
+        runtime.status_event = native_peer.status_event(architecture=architecture)
+        status, _, payload = self.harness(runtime).request("GET", "/status")
+        self.assertEqual(status, 200)
+        snapshot = json.loads(payload)
+        self.assertIsNone(snapshot.get("streamed_experts"))
+        self.assertEqual(
+            snapshot["architecture"],
+            {
+                "family": "Qwen4-35B-A3B",
+                "gguf_architecture": "qwen4exp",
+                "layers": 40,
+                "hidden_size": 2048,
+                "attention_heads": 16,
+                "kv_heads": 2,
+                "experts": 256,
+                "experts_per_token": 8,
+            },
+        )
+
     def test_ready_is_503_while_a_stop_drains(self):
         # A draining server answers every new request with 503
         # server_shutdown, and /ready says it is not ready for one.

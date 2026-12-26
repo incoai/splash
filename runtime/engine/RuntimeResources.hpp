@@ -243,6 +243,9 @@ public:
   [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
   void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
+  [[nodiscard]] model::ModelArchitecture architecture() const {
+    return model::architectureOf(model_.descriptor.target);
+  }
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;

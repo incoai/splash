@@ -744,6 +744,17 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     });
     w.key("identity");
     writeIdentity(w, start.cacheIdentity);
+    w.object("architecture", [&] {
+      const auto &target = start.architecture;
+      w.field("family", target.family)
+          .field("gguf_architecture", target.ggufArchitecture)
+          .field("layers", target.layers)
+          .field("hidden_size", target.hiddenSize)
+          .field("attention_heads", target.attentionQueryHeads)
+          .field("kv_heads", target.attentionKvHeads)
+          .field("experts", target.experts)
+          .field("experts_per_token", target.expertsPerToken);
+    });
     w.key("memory_plan");
     writeJson(w, plan);
     w.object("memory_actual", [&] {

@@ -29,6 +29,15 @@ namespace splash::model {
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
                                   MuseGlimmerLayout>;
 
+[[nodiscard]] inline ModelArchitecture architectureOf(const TargetLayout &target) {
+  return std::visit(
+      [](const auto &layout) -> ModelArchitecture {
+        return {layout.family, layout.ggufArchitecture, layout.layers, layout.hiddenSize,
+                layout.attentionQueryHeads, layout.attentionKvHeads, layout.experts, layout.expertsPerToken};
+      },
+      target);
+}
+
 // In the order refusals name them.
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{},  Qwen3_6MoeLayout{}, kQwen3_5_122BLayout,  Qwen4ExpLayout{},
                                       kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{}};

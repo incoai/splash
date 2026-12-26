@@ -450,6 +450,19 @@ struct SparseKvShape final {
   bool operator==(const SparseKvShape &) const = default;
 };
 
+// The served text target, independent of weight storage and residency.
+// Layers count applications, including repeated passes of a loop.
+struct ModelArchitecture final {
+  std::string_view family;
+  std::string_view ggufArchitecture;
+  uint32_t layers;
+  uint32_t hiddenSize;
+  uint32_t attentionQueryHeads;
+  uint32_t attentionKvHeads;
+  uint32_t experts;
+  uint32_t expertsPerToken;
+};
+
 struct ModelCapabilities final {
   uint32_t vocabularySize = 0;
   uint32_t maximumContextTokens = 0;
