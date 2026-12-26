@@ -84,7 +84,7 @@ struct LatentExpertStoreOptions final {
   uint32_t routes = LATENT_ROUTES;
   // Minimum prefill row count and distinct routed experts before reading all missing experts of layer + 1 ahead.
   uint32_t prefillAheadMinRows = 1024u;
-  uint32_t prefillAheadMinDistinct = 416u;
+  uint32_t prefillAheadMinDistinct = 128u;
   // Retain demand reads for small decode steps as reclaimable system file
   // pages outside memoryBytes. No speculative reads or prefill populate it.
   bool fileCache = false;

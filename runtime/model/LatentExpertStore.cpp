@@ -377,7 +377,7 @@ struct LatentExpertStore::Impl final {
   uint32_t numLayers = 0;
   uint32_t prefillLayers = 0;
   uint32_t prefillAheadMinRows = 1024u;
-  uint32_t prefillAheadMinDistinct = 416u;
+  uint32_t prefillAheadMinDistinct = 128u;
 
   // The slots of one size, with their own recycling order. Its chunks are
   // chunks[firstChunk ...]. Only a store of one pool is elastic.
@@ -1375,7 +1375,7 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
   const uint32_t prefillLayers = options.prefillLayers ? std::min<uint32_t>(options.prefillLayers, planned.size())
                                                        : static_cast<uint32_t>(planned.size());
   const uint32_t aheadMinRows = options.prefillAheadMinRows ? options.prefillAheadMinRows : 1024u;
-  const uint32_t aheadMinDistinct = options.prefillAheadMinDistinct ? options.prefillAheadMinDistinct : 416u;
+  const uint32_t aheadMinDistinct = options.prefillAheadMinDistinct ? options.prefillAheadMinDistinct : 128u;
   std::vector<uint32_t> poolOf;
   const bool plain = std::ranges::all_of(layouts, [](const LayerLayout &l) {
     return l.w1.format == GGUF_FMT_MXFP4 && l.w2.format == GGUF_FMT_MXFP4;
