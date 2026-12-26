@@ -305,19 +305,28 @@ double StepCosts::price(const Table &table, uint32_t rows, uint32_t cap) {
   if (point == points.end())
     throw std::invalid_argument("a step of more rows than its lane count's table");
   // A rising class is a line from its first rows' point.
-  const double atRows = point->rises && point != points.begin()
+  const double atRows = point->rises && point != points.begin() && rows < point->last
                             ? std::prev(point)->milliseconds +
                                   (point->milliseconds - std::prev(point)->milliseconds) *
                                       (double(rows) - std::prev(point)->last) / (point->last - std::prev(point)->last)
                             : point->milliseconds;
-  return atRows + (cap > point->cap ? wider : cap < point->cap ? -wider : 0.0);
+  const double adjusted = atRows + (cap > point->cap ? wider : cap < point->cap ? -wider : 0.0);
+  // A downward cap adjustment cannot drop below the table's smallest measured
+  // point (nor above this point's own cost), keeping every priced step
+  // strictly positive even under a noisy wide-cap measurement.
+  return cap < point->cap ? std::max(adjusted, std::min(atRows, points.front().milliseconds)) : adjusted;
 }
 
 double StepCosts::price(const Basis &basis, uint32_t rows, uint32_t cap) {
   const Table &below = *basis.below;
   const uint32_t held = cap == kNarrowCap ? narrowRows(below.lanes, below.points) : below.points.back().last;
   const Table &nearer = rows <= held ? below : *basis.above;
-  return price(nearer, rows, cap) + (double(basis.lanes) - nearer.lanes) * basis.perLane;
+  const double base = price(nearer, rows, cap);
+  const double adjusted = base + (double(basis.lanes) - nearer.lanes) * basis.perLane;
+  // A downward lane extrapolation from the wider table cannot drop below the
+  // smaller table's anchor cost (nor above the wider table's own price),
+  // keeping every interpolated step strictly positive.
+  return basis.lanes < nearer.lanes ? std::max(adjusted, std::min(base, below.points.front().milliseconds)) : adjusted;
 }
 
 void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
@@ -334,6 +343,8 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
   // A stall is capped, not dropped: with no history cost learned yet, every cycle of a long history would read as a
   // stall and perPass_ would never learn.
   const double table = price(*basis, step.rows, step.laneCap), predicted = table + perPass_ * passes;
+  if (!timed(table) || !timed(predicted))
+    return;
   const double wall = std::min(milliseconds, kMostOverPrice * predicted);
   if (const auto own = std::ranges::find(tables_, step.lanes, &Table::lanes); own != tables_.end()) {
     own->residual = kContextDecay * own->residual + (wall - predicted);
@@ -344,7 +355,8 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
     return;
   passesTimesExcess_ = kContextDecay * passesTimesExcess_ + passes * (wall - table);
   passesSquared_ = kContextDecay * passesSquared_ + passes * passes;
-  perPass_ = passesSquared_ > 0.0 ? std::max(passesTimesExcess_ / passesSquared_, 0.0) : 0.0;
+  const double slope = passesSquared_ > 0.0 ? passesTimesExcess_ / passesSquared_ : 0.0;
+  perPass_ = std::isfinite(slope) ? std::max(slope, 0.0) : 0.0;
 }
 
 std::optional<double> StepCosts::residual(uint32_t lanes) const noexcept {
@@ -370,12 +382,19 @@ StepCosts::Choice StepCosts::choose(std::span<const std::vector<float>> chances,
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
               .milliseconds = price(*basis, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
+  double bestRate = timed(best.milliseconds) ? best.expected / best.milliseconds : -1.0;
+  if (!std::isfinite(bestRate))
+    bestRate = -1.0;
   for (uint32_t rows = lanes + 1; rows <= bound; ++rows) {
     const uint32_t cap = capOf(rows);
     const double milliseconds = price(*basis, rows, cap) + perPass_ * pool.passes[rows - lanes];
-    if (milliseconds <= cycleBoundMilliseconds &&
-        pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
+    if (!timed(milliseconds) || milliseconds > cycleBoundMilliseconds)
+      continue;
+    const double rate = pool.expected[rows - lanes] / milliseconds;
+    if (std::isfinite(rate) && rate > bestRate) {
       best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
+      bestRate = rate;
+    }
   }
   return best;
 }
