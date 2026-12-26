@@ -3307,6 +3307,24 @@ or a host pass returned counts as returned (`MemoryGovernor::unseenBytes`), as a
 pool's growth counts as grown, each for no longer than the settle second after
 it (`kHostSettleMilliseconds`), so that nothing is paid twice.
 
+Under a warning, a cold start can count memory an earlier start in the same
+admission pass has already freed for KV (`MemoryGovernor::setAside`). The
+governor records it once the earlier start gets a lane. Checking whether an
+exchange fits leaves that record intact. Each intervening allocation reduces
+the KV amount. The governor leaves room for the earlier starts' replay state
+under both the engine limit and the host margin before counting any KV.
+It can count only what fits under both limits after outstanding host
+refusals, up to the other lanes' projected KV growth. The cache must still cover
+any remaining growth of the other lanes, the new buffer, the new lane's KV
+and replay state, any host deficit and the claims ahead of it.
+
+The governor clears both amounts when a pass begins or a lane leaves. A
+start restoring a prefix may need KV immediately, before it enters service.
+Its exchange counts no prepaid KV and clears the KV amount once the lane
+is granted. Replay still needs its room. At normal pressure other
+claims can use the memory, so the full check applies. Pooled starts keep the
+checks described below.
+
 The exchange can use copied pages and states, dead leaves and opportunistic
 reply states. It can also shrink the expert store above its floor if no
 higher-priority lane is running. If these sources fall short, the exchange takes
