@@ -3733,9 +3733,17 @@ The grant that ends a logged wait logs `granted`, since a wait can end in an
 attempt that runs no `free()`, as the pages it waited for land; and a need
 `free()` met whose attempt is still refused logs `met, yet refused again`, the
 ledger having counted room the attempt did not find; the request then waits
-for its next try rather than fail. `/status` shows the
-cache's pages (`kv.pages_cache`), its evicted states (`state.evictions`) and
-the pools' shrinks (`memory_governor.accounts`).
+for its next try rather than fail.
+
+A need marked `hostRefused` logs `refused by the host` unless the line
+already says `met past the host`. When both the host and the engine limit
+refuse a reservation, the host rule takes precedence. An immediate start
+exchange clears the flag on the need it asks the cache to cover, so its
+line can say `met` without the marker even after a host refusal. An unmarked
+line alone cannot establish that the engine reached its limit.
+
+`/status` shows the cache's pages (`kv.pages_cache`), its evicted states
+(`state.evictions`) and the pools' shrinks (`memory_governor.accounts`).
 
 A claim for memory nothing needs yet, such as the Index runway's refill with
 no Spill lane in service, takes only what costs nothing. The runway refills

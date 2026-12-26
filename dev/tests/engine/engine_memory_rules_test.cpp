@@ -1585,6 +1585,7 @@ void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
 // though the host's counters show the release late.
 void testAStartPaysALaggingHostWithOneStoreChunk() {
   for (const double lag : {0.0, 900.0}) {
+    std::string exchange;
     test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 8,
                            .memory = test::FakeMemory::Config{.readingLagMilliseconds = lag},
                            .limits = {.limitBytes = 8 * 32768}, .shape = [](Executor &m) { m.maximumLanes = m.lanes = 2; }});
@@ -1601,6 +1602,10 @@ void testAStartPaysALaggingHostWithOneStoreChunk() {
     const uint64_t reserve = test::GovernorLimits{}.hostSpareReserveBytes + kHostMarginBytes;
     h.memory->setHost(h.memory->hostBytes() - reserve - h.memory->total() + 512, MemoryPressure::Warning);
     h.governor->setPressure(MemoryPressure::Warning);
+    h.governor->ledger().setDecisionLog([&](std::string_view line) {
+      if (line.starts_with("Memory: start claim of request 2 ") && line.find(": met, took") != std::string_view::npos)
+        exchange = line;
+    });
     h.engine.submit(waitRequest(2, 60, 5000, 8));
     for (const double end = h.now() + 3 * kHostSettleMilliseconds; h.now() < end; h.advanceTo(h.now() + 10)) {
       if (!h.engine.commandInFlight()) {
@@ -1612,6 +1617,8 @@ void testAStartPaysALaggingHostWithOneStoreChunk() {
     require(h.events.outputs.contains(2) && experts.units() == 13,
             "host readings " + std::to_string(lag) + " ms late left " + std::to_string(experts.units()) +
                 " of 14 store chunks" + (h.events.outputs.contains(2) ? "" : ", the start waiting"));
+    require(!exchange.empty() && exchange.find("refused by the host") == std::string::npos,
+            "the paid exchange did not log its own unmarked need");
   }
 }
 
