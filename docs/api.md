@@ -766,12 +766,15 @@ other way, and a message to any other recipient but `self`, `user` and
 `commentary`, a declared tool's name in another letter case included, is a call
 only once its block opens, right after the header, and otherwise the text it
 holds, its header with it. Its template writes a namespace's function
-`NAMESPACE.NAME`, and the model may write a tool of no namespace so too: a call
-to `read.read` is returned as the declared `read`'s, where the request declares
-neither `read.read` nor another tool in a namespace `read`. Where the namespace
-is another declared tool's name, or such a name ends in the two joined, whatever
-the case and the separators, the call may mean either tool and names neither, as
-`bash.read` where `bash` or `mcp_bash_read` is declared beside `read`. Where the recipient is not a
+`NAMESPACE.NAME`, and the model may write a tool of no namespace so too: an
+unmatched `A.B` resolves to whichever side uniquely matches a declared tool
+(`read.read` as `read`, `write.command` as `write`, `ls.` as `ls`), where the
+request declares neither `A.B` nor another tool in a namespace `A`. Where the
+other side matches a different declared tool, or both sides have letters and
+another declared tool ends in the two joined, whatever the case and the
+separators, the call may mean either tool and names neither, as `bash.read`
+where `bash` or `mcp_bash_read` is declared beside `read`, or `read.file` where
+`read_file` is declared beside `read`. Where the recipient is not a
 declared tool's own name, the name in the block's `<atem:invoke name="...">` is
 read first, by the same rule, and the recipient only where that names no declared
 tool; where neither does, the recipient is returned as written. A value ends at
