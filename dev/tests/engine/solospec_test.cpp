@@ -121,7 +121,7 @@ void testHeadLoader() {
           "a head with a missing tensor was accepted");
 }
 
-void testZeroScoreLattice() {
+SoloSpecHeadWeights testHead() {
   SoloSpecHeadConfig c{.candidates = 2, .dEmbed = 8, .dHidden = 8, .depth = 2, .hidden = 4, .mH = 2, .rank = 2};
   SoloSpecHeadWeights head;
   head.config = c;
@@ -149,6 +149,13 @@ void testZeroScoreLattice() {
   head.mlp0Bias = zeros(H);
   head.mlp2Weight = zeros((K + 2) * H);
   head.mlp2Bias = zeros(K + 2);
+  return head;
+}
+
+void testZeroScoreLattice() {
+  const auto head = testHead();
+  const auto &c = head.config;
+  const uint64_t K = c.candidates, S = K + 1, D = c.depth, dE = c.dEmbed, dH = c.dHidden;
   SoloSpecScorer scorer(c, head);
   std::vector<uint32_t> ids{4, 5, 6, 7};
   std::vector<float> embeddings(5 * dE, 0.0F);
@@ -183,6 +190,40 @@ void testZeroScoreLattice() {
       }
     }
   }
+}
+
+void testProjectionRollover() {
+  auto head = testHead();
+  head.vocabularyWeight[0] = 1.0F;
+  const auto &c = head.config;
+  const auto project = [&](SoloSpecScorer &scorer, const std::vector<uint32_t> &ids) {
+    std::vector<float> rows(ids.size() * c.dEmbed, 1.0F);
+    for (size_t i = 0; i < ids.size(); ++i) rows[i * c.dEmbed] = float(ids[i] % 5);
+    scorer.projectEmbeddingRows(ids, rows);
+  };
+  const std::vector<uint32_t> candidates{2, 8192, 8192, 8193};
+  const std::vector<float> logProb(candidates.size(), -2.0F);
+  const std::vector<uint16_t> hidden(c.depth * c.dHidden, 0);
+  const auto score = [&](SoloSpecScorer &scorer) {
+    project(scorer, {1, 2, 8192, 8192, 8193});
+    return scorer.scores(candidates, logProb, 1, hidden);
+  };
+  SoloSpecScorer cold(c, head), warm(c, head);
+  const auto expected = score(cold);
+  std::vector<uint32_t> ids(8191);
+  for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i + 1;
+  project(warm, ids);
+  require(score(warm) == expected, "SoloSpec rollover changed scores for cached and new tokens");
+  require(warm.cachedRows() <= 8192, "SoloSpec projection cache exceeded its bound");
+  ids.push_back(8192);
+  project(warm, ids);
+  project(warm, {1, 2, 2});
+  require(warm.cachedRows() == 8192, "SoloSpec cache hits evicted rows at capacity");
+  require(score(warm) == expected, "SoloSpec scores changed at full cache capacity");
+  ids.push_back(8193);
+  rejects([&] { project(warm, ids); }, "capacity", "SoloSpec accepted an oversized projection group");
+  require(warm.scores(candidates, logProb, 1, hidden) == expected,
+          "SoloSpec rejected projection invalidated the previous group");
 }
 
 void testTree() {
@@ -223,6 +264,7 @@ int main() {
   try {
     testHeadLoader();
     testZeroScoreLattice();
+    testProjectionRollover();
     testTree();
     std::cout << "solospec: PASS\n";
     return 0;
