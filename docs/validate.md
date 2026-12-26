@@ -14,8 +14,9 @@ test and the app's own tasks until it returns. `make
 check-native-cpu` builds production and runs native CPU tests without a GPU;
 `make check-native-metal` requires a supported Metal device and runs the kernel
 tests under shader validation, then `test-sanitizers-metal`. Without validation
-it runs the Neural Engine split's checks (`ane-ffn` `split`, `faults` and
-`program`, and `ane-program-faults`), the starts whose memory audit holds
+it runs the Neural Engine splits' checks (`ane-ffn` `split`, `faults` and
+`program`, `ane-mixers` `split` and `faults`, `overlap`, and
+`ane-program-faults`), the starts whose memory audit holds
 Metal's own count to the backend's (`runtime-resources`, `pressure-serving`:
 validation adds memory of its own there), `relative-attention` a second time,
 and again what validation compiles to other values: the tests' bitwise sections,
@@ -270,6 +271,8 @@ the other. Per model, `release-check`:
   context the baseline's holds without it. `ANE_FFN_SHARE=SHARE` runs
   every round at that share instead, which the split rounds to whole channel
   units (0.44 of the 27B's 34 runs as 15 of them, 0.441; 0: the GPU alone).
+  A MoE target's mixers split at share 1; a `BASELINE` from before that split
+  takes `ANE_FFN_SHARE=0`.
 
 Where the Mac's memory cannot hold a model's weight images, or its largest
 Metal buffer cannot hold one of them, as for Qwen3.8-Flash-Next,

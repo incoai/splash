@@ -2495,8 +2495,10 @@ vocabulary head. The adapted target checks every proposal. If the adapter
 changes which tokens the target prefers, it may accept fewer draft tokens.
 
 If the adapter changes any dense FFN gate, up or down projection, Splash
-runs the dense FFNs on the GPU. Adapters that leave these projections
-unchanged can still use [Neural Engine prefill](internals.md#neural-engine-prefill).
+runs the dense FFNs on the GPU, and if it changes any query, key, value or gate
+projection of a MoE model's mixers, it runs those on the GPU. Adapters that
+leave these projections unchanged can still use
+[Neural Engine prefill](internals.md#neural-engine-prefill).
 
 Splash pads adapter ranks to multiples of 32. Active adapters stay in memory
 when `--idle-release` or `POST /v1/memory/release` releases the base weights.

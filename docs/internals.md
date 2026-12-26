@@ -2354,6 +2354,12 @@ them.
 
 ## Neural Engine prefill
 
+The Neural Engine takes a part of a long prompt's prefill where a start measures
+that this is faster: of a dense target its FFNs' channels, as follows, and of a
+MoE target its [mixers' input projections](#mixers-of-moe-targets). Both are an
+`ops::AneSplit`, which holds the programs, the hand-off, the breaker and the
+pause.
+
 For dense targets, Splash can split each layer's FFN by intermediate
 channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest
 prompt chunk that benefits from the split. If a [LoRA adapter](#lora-updates)
@@ -2398,9 +2404,9 @@ ANE's weights from the block planes one layer ahead into double-buffered
 IOSurfaces, in a pipeline of the planes' format (`ANE_FFN_CONSTANT_FORMAT`), and
 adds the ANE's partial down projection to its own. A shared event for each step
 of the command orders its evaluations between the GPU's packing and that join
-inside the one prefill command (`metal::EventStep`); each signal ends a Metal
-command buffer, so the queue holds 512. MoE targets, the mixers and decode stay on the
-GPU.
+inside the one prefill command (`metal::EventStep`); a signal ends a Metal
+command buffer, two with no work between them one, so the queue holds 512. A dense target's mixers stay on the
+GPU, as does every decode.
 
 A dense FFN whose output passes a post norm before it adds to the residual
 (Muse Glimmer's) splits too (`AneFfn::End::PostNorm`, from the layout's
@@ -2451,16 +2457,77 @@ ANE idle through the mixer, took 31.9 ms. Every row computes what one step of
 the command's rows computes, and each share of a split of two what a split of
 that share alone computes (`ane-ffn split`).
 
+### Mixers of MoE targets
+
+A MoE target's experts leave the Neural Engine nothing to split: a tile's rows
+route to other experts than the next's. Its mixers begin with one dense
+projection of every row, the queries, keys, values and gates of an attention or
+a GDN layer in one matrix. The Neural Engine takes that projection whole
+(`runtime/ops/AneMixers.cpp`), of the Qwen MoE families
+(`QwenHybridLayout::overlapsMixers`): Qwen3.6-35B-A3B, Qwen3.5-122B-A10B,
+Qwen4-35B-A3B and Qwen3.8-Flash-Next. Inkling-2-Mini's mixers project several
+inputs with convolutions between them and stay on the GPU, as do Flint's.
+
+The projection is what its layer waits for, so within one chunk the GPU would
+wait too. A command therefore holds two chunks, the halves of its rows in whole
+attention tiles, 4,096 rows at most, which take turns at each layer
+(`QwenTarget::addOverlappedLayers`): the first chunk's mixer and experts, then
+the second's, which scans and attends from the state and the K/V the first left
+at that layer. A turn ends with the next layer's normalized input, which goes to
+the Neural Engine; the GPU then runs the other chunk's turn and finds the
+projection done. The first layer's projection runs on the GPU, which would only
+wait for it. The two chunks may be one prompt's or two prompts'. They share the
+prefill scratch but the few tensors that live across a turn (`ownsRows` in
+`Qwen4Steps.cpp`), so a turn leaves nothing else there, and a command whose
+chunks take turns has no [lead](#which-prompt-leads).
+
+A layer's weights are converted to fp16 on the GPU a layer ahead, into the set of
+two that the layer before the last used, and the rows are divided by their
+largest magnitude, which the join multiplies back. The Neural Engine takes fp16
+values under 2^-14 for zero, so each layer's weights are first multiplied by the
+largest power of two that keeps every sum of products within fp16's range, and
+the join divides by it: over Qwen4-35B-A3B's layers this took the largest error
+from the GPU's projections from 0.15% to 0.12%. Two programs each project half
+of the output channels, which an Ultra's two Neural Engines run at once and one
+engine runs in the time of the whole; a function multiplies the two halves of
+the input apart, which takes an M3 Ultra 24% less time at 2,560 values. Each
+program holds a function for 256, 512, 768, 1,024, 1,536 and 2,048 rows for each
+width, and a chunk runs on the least that holds it. A row's result does not
+depend on its place, its neighbours or the function. One evaluation of each
+program a chunk and layer fits the client's 127 in flight up to 64 layers.
+
+The split serves a target whose weights lie in memory whole: where the experts
+stream, the layers wait for the SSD. A [LoRA adapter](#lora-updates) that
+updates a mixer's input projection keeps the GPU alone.
+
+A prompt that prefills alone takes commands of two chunks
+(`CommandLimits::overlapRows`), and so do two short prompts together; beside a
+decoding lane of its priority a command holds a chunk at most, so that the
+[gap](#units-beside-decoding-lanes) stays what it is, and overlaps its halves
+where it reaches the split's least rows. On an 80-core M3 Ultra, a cold prompt's
+prefill took:
+
+| Tokens | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Qwen3.6-35B-A3B |
+|---|---|---|---|
+| 2,048 | 561 → 502 ms (−10.6%) | 1,162 → 1,006 ms (−13.4%) | 482 → 388 ms (−19.4%) |
+| 4,096 | 1,141 → 889 ms (−22.0%) | 2,356 → 1,824 ms (−22.6%) | 981 → 727 ms (−25.9%) |
+| 8,192 | 2,318 → 1,816 ms (−21.7%) | 4,775 → 3,712 ms (−22.3%) | 2,071 → 1,564 ms (−24.5%) |
+| 32,752 | 9,571 → 7,557 ms (−21.0%) | 19,627 → 15,363 ms (−21.7%) | 11,239 → 9,189 ms (−18.2%) |
+
+(Q8_0 GGUFs, Qwen3.6-35B-A3B as UD-Q8_K_XL; GPU time of one prompt over INT8
+KV, `decode-profile` with `--ane off`, `on`, `on`, `off`, runs of a side within
+0.5%.)
+
 ### Context beside the split
 
 Startup decides the split on the loaded model before it allocates the KV cache
-(`runtime/engine/AneFfnStartup.cpp`), once it has built the memory governor,
+(`runtime/engine/AneSplitStartup.cpp`), once it has built the memory governor,
 which is the same with the split or without, every step arithmetic.
 `--disable-ane`, a target the split does not take
 and a Mac whose private ANE interface does not resolve (`ane::unavailable`,
-which compiles nothing) leave the GPU alone; a dense target whose layers it
-does not take, or a Mac without the interface, says why, a MoE target says
-nothing. The split's buffers are a memory category of their own (`Neural Engine
+which compiles nothing) leave the GPU alone; a target whose layers it
+does not take, or a Mac without the interface, says why, one with neither a
+dense FFN nor a mixer it takes says nothing. The split's buffers are a memory category of their own (`Neural Engine
 split`), which comes out of the KV cache, the more of it the more channels the
 ANE takes: with `--max-context` the split takes at most the channels whose plan
 still holds that context, and if even the fewest do not, the GPU runs alone and
@@ -2471,7 +2538,8 @@ an M6's split of 3 of 39 units took 45% of the context and prefilled no
 faster, where one of 22, for half of a larger context, prefilled 1.4K tokens in
 27% less time.
 
-The automatic SSD cache [gives way](server.md#memory-and-context) to the split.
+The automatic SSD cache [gives way](server.md#memory-and-context) to the FFN's
+split.
 While the split may run, the plan holds the largest split the model could take
 (all its channel units but one, or the most whose plan holds the context asked,
 or with none asked that half), whatever the split then takes, so that without
@@ -2496,6 +2564,13 @@ holds less, as once the Mac's memory budget shrank, serves that, with
 `--disable-ane`, a target the split does not take and a Mac without the
 interface serve the context without the split.
 
+The mixers' split takes its memory whole or not at all: surfaces for two chunks
+and two layers' weights, and the prefill scratch of the second chunk
+(`ModelMemoryPlan::overlapChunks`): 223 MiB on Qwen4-35B-A3B, 14 of them
+scratch, and 310 MiB of surfaces on Qwen3.8-Flash-Next. It runs where the plan
+with it holds the context asked for and as many requests at once as the plan
+without.
+
 ### Set-up and calibration
 
 The start sets the split up as its warmup's last step (`engine::finishAneFfn`),
@@ -2506,7 +2581,7 @@ least memory the engine holds, and on the runtime's own prefill buffers, so that
 once it serves it holds no memory past the plan's (calibration times no split of
 more units than the plan holds); the audit runs again with it. The runtime and
 the scheduler take the split from their next command
-(`RuntimeModel::setAneFfn`), and a prefill of the least rows it takes creates
+(`RuntimeModel::setAneSplit`), and a prefill of the least rows it takes creates
 its kernels, one per GGUF format, before a request waits on them (skipped where
 memory is refused it).
 
@@ -2626,6 +2701,21 @@ record's mixer 21.6 ms against none and calibrated again (0.29 from 770 rows,
 0.41 in two steps). The warmup's mixer repeats within 0.7% from one start to the
 next on every Mac measured, a cold first start beside the ANE compiler's work
 included. A start busier than its calibration's never drops it.
+
+### Calibration of the mixers' split
+
+The mixers' split has nothing to choose but its least rows. Once the start has
+prefilled a full chunk on the GPU alone, it builds the split, checks every
+function against the GPU's projection of the same rows, within 1% of its
+root mean square, and times whole prefill commands over the model's first five
+layers (`RuntimeModel::timePrefill`), as the split's gain lies in what the chunks
+overlap: 4,096 rows with, alone, with, with and alone, the first untimed as it
+wakes the Neural Engine. Where that gains less than 5% the GPU alone serves;
+otherwise the start halves the rows while they still gain 5%, down to 512. It
+took 3.0 s on an M3 Ultra with Qwen4-35B-A3B, and later starts, which recall it,
+1.6 s. The record is the FFN split's, under a key of its own, and is dropped for
+a busier Mac's in the same way. Two starts in a row without a gain or without a
+split leave the GPU alone until the key changes, or until `--recalibrate-ane`.
 
 ### Refused splits
 
@@ -2770,6 +2860,11 @@ serving, and the request runs on the GPU alone. A split that stopped unloads its
 program at the next idle release once the ANE has reported every evaluation, and
 keeps it unloaded.
 
+The mixers' split stops and pauses in the same way, its evaluations judged
+against the GPU alone's whole layers; a command then holds a chunk again
+(`Runtime::commandLimits`), and one that ran again on the GPU gives the bits
+of a server that never had the split.
+
 A split command's Metal command buffers run a layer each, or half of one in two
 steps. The one in four whose layer attends to its whole history takes longer
 with every token of it, the others do not, so the engine judges a command's
@@ -2815,6 +2910,24 @@ steps from 1,024, as a calibrated split does;
 `backend_regression` runs every round at the share and least chunk rows that a
 start of the candidate calibrates, the larger share of a split of two in both.
 
+The mixers' split rounds in fp16 where the GPU's projection rounds in bf16
+outputs: against the products in fp64 both err by 0.17-0.18% of the projection.
+Every rounding moves a MoE target, whose routes turn on near ties, so the split
+moves it as far as a prompt cut elsewhere moves the GPU alone. Over code and
+documentation, 325 positions each of prefixes of 1.5K to 8K tokens
+(`teacher-logits --ane on` against `--command-rows 1312`), the KL from the GPU
+alone:
+
+| | the split | commands of 1,312 rows on the GPU alone |
+|---|---|---|
+| Qwen4-35B-A3B, code | 0.0068 | 0.0060 |
+| Qwen4-35B-A3B, documentation | 0.0121 | 0.0130 |
+| Qwen3.8-Flash-Next, code | 0.0096 | 0.0089 |
+| Qwen3.8-Flash-Next, documentation | 0.0155 | 0.0136 |
+
+Of the 1,230 positions whose likeliest token the GPU alone puts 0.1 or more
+ahead of the next, 33 change it under the split and 30 under the other cut.
+
 ### Tests of the split
 
 `make test-engine-cpu` runs
@@ -2823,7 +2936,7 @@ line of text and the breaker on timings it is given, also under the sanitizers,
 `ane-ffn-breaker`, the breaker on commands Macs timed, healthy and beside
 another client, the pause and probe, the late party of a stalled buffer and a
 command that shared the GPU, also under the sanitizers,
-and `ane-ffn-startup`, each outcome of a start on a model it plays, a
+and `ane-split-startup`, each outcome of a start on a model it plays, a
 remembered calibration and one whose fit at the units it chose moves them among
 them, the automatic context, the same in each
 where the split may run, and a relaunch's, which holds the first engine's
@@ -2841,6 +2954,15 @@ fault of an evaluation it injects at each layer, a program that does not load
 again and evaluations slower than the GPU alone, which the breaker pauses at
 the first command and stops at the probe after it, and the private
 client's failures, limits, unload and load, and cache files on a small program.
+`ane-mixers` checks the mixers' split in the same way: its kernels against CPU
+references, every function against the GPU's projection, what it takes and
+plans, and each fault. `overlap` runs whole commands of two chunks through the
+serving runtime, on a small Qwen3.6 MoE and a small Qwen3.8-Flash-Next: a
+prompt's bits must not depend on the prompt that takes turns with it, two chunks
+of one prompt must compute what the GPU alone does up to its own rounding, and a
+command whose evaluation fails must give the GPU's bits. With a model's folder
+it runs the same on that model, a lead before two chunks among them; `make
+test-real` does so.
 `handoff` runs the event handoff against an agent the CPU plays in each way it
 can fail, and `ane-program-faults` checks that an Objective-C exception and a
 changed method signature fail as `std::runtime_error`. `make test-real` runs
@@ -4462,10 +4584,12 @@ the credit lost as `long_prompt_ms`.
 
 #### Chunks, groups and passes
 
-The leader takes a chunk, or a group of the model's command rows (four chunks),
-evenly split, where its command runs in passes over the model's layers: on a
-target whose weights stream (`CommandLimits::streamsWeights`), or for a lane
-whose history has Index pages or may gain them, which a group reads once.
+The leader takes a chunk, or two that [take turns](#mixers-of-moe-targets)
+beside the Neural Engine while no lane of its priority or a higher one decodes,
+or a group of the model's command rows (four chunks), evenly split, where its
+command runs in passes over the model's layers: on a target whose weights stream
+(`CommandLimits::streamsWeights`), or for a lane whose history has Index pages
+or may gain them, which a group reads once.
 
 A group runs in passes contended or not, each of no more layers than fit in G,
 the decode gap target, 500 ms unless `--decode-gap` sets it
