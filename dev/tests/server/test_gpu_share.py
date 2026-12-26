@@ -1,8 +1,6 @@
-"""POST /v1/gpu-share over HTTP: a request sets the share of the time the
-engine keeps the GPU at work, a whole percent from 50 to 100, and the answer
-is the engine's report of it."""
+"""POST /v1/gpu-share over HTTP: a whole percent from 50 to 100, answered with the
+engine's report."""
 
-import http.client
 import json
 import unittest
 from unittest import mock
@@ -14,9 +12,7 @@ from server import runtime as engine_runtime
 class GpuShareTests(HarnessTestCase):
     def post(self, harness, body, headers=None):
         """A POST of `body` as JSON, and its status and body."""
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",

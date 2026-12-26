@@ -1,9 +1,7 @@
 #pragma once
 
-// The fakes' time: one Mac and target (TimingProfile), fitted to recorded
-// commands (TimingProfile.cpp), the work the fake model reports for a
-// prefill command or pass (TimedWork) and the times its commands take
-// (prefillTimes, decodeTimes).
+// The fakes' time: a Mac and target fitted to recorded commands (TimingProfile), the work the fake model reports
+// (TimedWork), and the times its commands take (prefillTimes, decodeTimes).
 
 #include "TestImmediateTicket.hpp"
 #include "model/CommandCost.hpp"
@@ -29,23 +27,18 @@ using SlotCurve = std::array<std::pair<uint32_t, double>, 2>;
 
 struct TimingProfile final {
   std::string_view name;
-  // Layer l (from 0) attends when (l + 1) % attentionEvery == 0, at `reach`
-  // (a window, or block-sparse); with fullAttentionEvery, an attending layer
-  // l with l % fullAttentionEvery == 0 attends every key whatever `reach`
-  // says (a windowed target's full-attention layers).
+  // Layer l attends when (l + 1) % attentionEvery == 0, at `reach`; where l % fullAttentionEvery == 0 it attends every
+  // key instead.
   uint32_t layers = 48, attentionEvery = 4, fullAttentionEvery = 0;
   model::AttentionReach reach{};
   // A command's or pass's turnaround u; a measured u replaces the default.
   double turnaroundMilliseconds = 0;
-  // GPU work of a whole command (every layer): per chunk the rows fill, per
-  // row, per 1e6 query-key pairs and block-index pairs over the layers run,
-  // and per distinct expert a layer routes.
+  // GPU work of a whole command: per chunk, per row, per 1e6 query-key and block-index pairs, and per distinct expert a
+  // layer routes.
   double chunkMilliseconds = 0, rowMilliseconds = 0, megapairMilliseconds = 0, indexMegapairMilliseconds = 0;
   double expertMilliseconds = 0;
-  // The Neural Engine FFN split: the least rows of a command it takes
-  // (CommandLimits::minimumUnitRows), none without one, and a row's time in
-  // those commands in place of rowMilliseconds, and where it has one their
-  // turnaround in place of turnaroundMilliseconds.
+  // The Neural Engine split: the least rows it takes, none without one, and a row's time and the turnaround in those
+  // commands.
   uint32_t splitRows = 0;
   double splitRowMilliseconds = 0, splitTurnaroundMilliseconds = 0;
   // SSD reads of a prefill: weights read on demand and spilled K/V.
@@ -53,16 +46,13 @@ struct TimingProfile final {
   // A command's host steps take at least hostFloorMilliseconds (every
   // layer's); compute hides hiddenShare of its reads.
   double hostFloorMilliseconds = 0, hiddenShare = 0;
-  // A decode command's wall by width at measuredResidentShare; decode reads
-  // more or fewer experts at another residency at this rate, and each lane
-  // whose history holds Index pages adds spillDecodeMilliseconds of hot-block
-  // reads.
+  // A decode command's wall by width at measuredResidentShare. Reads at another residency take
+  // decodeWeightBytesPerMillisecond, and a lane of spilled history adds spillDecodeMilliseconds.
   std::array<double, model::ExecutionLimits::maximumBatchWidth> decodeMilliseconds{};
   double decodeWeightBytesPerMillisecond = 0;
   double spillDecodeMilliseconds = 0;
-  // Routed experts: zero for a dense target. `routing` is the measured
-  // distinct experts one layer of a command of `rows` rows routes (rows,
-  // experts), log-linear between its points.
+  // Routed experts: zero for a dense target. `routing` holds the measured distinct experts a layer routes, log-linear
+  // between its points.
   struct Experts final {
     uint32_t experts = 0, topK = 0;
     uint64_t expertBytes = 0;
@@ -83,9 +73,7 @@ struct TimingProfile final {
   uint64_t seed = 1;
 };
 
-// A recorded prefill command, and a recorded prompt of commands of
-// ExecutionLimits::prefillTokenBudget rows from `position` (TTFT, for the
-// targets whose commands were not recorded one by one).
+// A recorded prefill command, and a recorded prompt for targets whose commands were not recorded one by one.
 struct MeasuredCommand final {
   uint32_t rows = 0;
   double wallMilliseconds = 0, hostWaitMilliseconds = 0;
@@ -138,21 +126,16 @@ struct MeasuredPrompt final {
   return std::min({experts, double(rows) * profile.experts.topK, double(profile.experts.experts)});
 }
 
-// What the profile's time of a prefill command or pass counts: the work the
-// model reports (Model::prefillWork), and the rows, the chunks they fill in
-// order, the layers run and the block-index pairs over them, which the
-// engine does not read.
+// What the time of a command or pass counts: the work the model reports, the rows, their chunks, the layers and the
+// block-index pairs.
 struct TimedCommand final {
   model::CommandWork work;
   uint32_t rows = 0, chunks = 0, layers = 0;
   uint64_t indexPairs = 0;
 };
 
-// What a prefill command or pass takes on the profile, its layers routing
-// `distinctPerLayer` experts each: compute (its layers' share of the whole
-// command's, its rows at the split's time where it takes them, the pairs it
-// counts and its experts), the reads compute does not hide, at least its
-// layers' share of the host floor, and its turnaround.
+// What a command or pass takes: compute, the reads that compute does not hide, at least its layers' share of the host
+// floor, and its turnaround.
 [[nodiscard]] inline CommandTimes prefillTimes(const TimingProfile &profile, const TimedCommand &command,
                                                double distinctPerLayer) noexcept {
   const model::CommandWork &work = command.work;
@@ -184,10 +167,8 @@ struct TimedCommand final {
   return prefillTimes(profile, command, distinctExperts(profile, command.rows));
 }
 
-// A decode command of `width` lanes verifying `rows` rows at the experts'
-// residency, `spillLanes` of its lanes reading spilled K/V. A width past
-// those the profile measured (decodeMilliseconds holds zeros there) throws:
-// its command would take no time, and every bound on it would hold.
+// A decode command of `width` lanes. A width the profile did not measure throws: its command would take no time, and
+// every bound on it would hold.
 [[nodiscard]] inline CommandTimes decodeTimes(const TimingProfile &profile, uint32_t width, uint32_t rows,
                                               double residentShare, uint32_t spillLanes) {
   if (!(profile.decodeMilliseconds.at(width - 1) > 0.0))
@@ -201,40 +182,34 @@ struct TimedCommand final {
                               spillLanes * profile.spillDecodeMilliseconds};
 }
 
-// The fake model's work (Model::prefillWork) on its profile: the pass's
-// layers, its attending layers' pairs at their reach and block-index pairs,
-// the pairs of the target's heaviest attention layer, the experts its rows
-// route that are not resident (once per command or pass, the measured
-// routing), and a streaming lane's Index pages' history over its attending
-// layers. The residency is the experts pool's now, or the profile's measured
-// one without a pool.
+// The fake model's work on its profile, the misses by the experts pool's residency now, or the profile's without a
+// pool.
 class TimedWork final : public model::PrefillWorkSource {
 public:
   explicit TimedWork(const TimingProfile &profile, std::function<double()> residentShare = {})
       : profile_(profile), residentShare_(std::move(residentShare)) {}
 
-  [[nodiscard]] model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes, uint32_t first,
-                                               uint32_t passesLeft) const override {
-    return command(lanes, first, passesLeft).work;
+  [[nodiscard]] model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes) const override {
+    return command(lanes, 0, 1).work;
   }
-  // What the profile times of the pass (TimedCommand).
-  [[nodiscard]] TimedCommand command(std::span<const model::PrefillLane> lanes, uint32_t first,
-                                     uint32_t passesLeft) const {
+  // What the profile times of the pass (TimedCommand). The lanes' history holds `indexPages` pages of only an index.
+  [[nodiscard]] TimedCommand command(std::span<const model::PrefillLane> lanes, uint32_t first, uint32_t passesLeft,
+                                     uint64_t indexPages = 0) const {
     uint32_t rows = 0;
     for (const model::PrefillLane &lane : lanes)
       rows += lane.rows;
-    return timed(lanes, first, passesLeft, distinctExperts(profile_, rows));
+    return timed(lanes, first, passesLeft, distinctExperts(profile_, rows), indexPages);
   }
   // The time the pass takes (prefillTimes).
-  [[nodiscard]] CommandTimes times(std::span<const model::PrefillLane> lanes, uint32_t first,
-                                   uint32_t passesLeft) const {
-    return prefillTimes(profile_, command(lanes, first, passesLeft));
+  [[nodiscard]] CommandTimes times(std::span<const model::PrefillLane> lanes, uint32_t first, uint32_t passesLeft,
+                                   uint64_t indexPages = 0) const {
+    return prefillTimes(profile_, command(lanes, first, passesLeft, indexPages));
   }
   // A prompt of one repeated token from position 0: it routes the
   // warm-up's experts.
   [[nodiscard]] TimedCommand warmupCommand(uint32_t rows) const {
     const model::PrefillLane lane{.rows = rows};
-    return timed({&lane, 1}, 0, 1, profile_.warmupDistinctExperts);
+    return timed({&lane, 1}, 0, 1, profile_.warmupDistinctExperts, 0);
   }
   [[nodiscard]] CommandTimes warmupTimes(uint32_t rows) const {
     return prefillTimes(profile_, warmupCommand(rows), profile_.warmupDistinctExperts);
@@ -246,7 +221,7 @@ public:
 
 private:
   [[nodiscard]] TimedCommand timed(std::span<const model::PrefillLane> lanes, uint32_t first, uint32_t passesLeft,
-                                   double distinctPerLayer) const {
+                                   double distinctPerLayer, uint64_t indexPages) const {
     const model::LayerRange range = model::passLayers(first, passesLeft, profile_.layers);
     // The attending and full-attention layers the pass runs, and the
     // target's.
@@ -264,7 +239,7 @@ private:
     const uint32_t allAttending = profile_.layers / profile_.attentionEvery;
     TimedCommand result{.layers = range.end - range.first};
     model::CommandWork &work = result.work;
-    uint64_t reachPairs = 0, densePairs = 0, indexPairs = 0, indexPages = 0;
+    uint64_t reachPairs = 0, densePairs = 0, indexPairs = 0;
     const uint64_t block = profile_.reach.blockTokens;
     // Complete blocks before each row of [0, end), summed.
     const auto blocks = [block](uint64_t end) {
@@ -277,7 +252,6 @@ private:
       densePairs += model::denseAttentionPairs(lane.position, lane.rows);
       if (block && lane.rows)
         indexPairs += blocks(uint64_t{lane.position} + lane.rows) - blocks(lane.position);
-      indexPages += lane.indexPages;
     }
     result.chunks = (result.rows + model::ExecutionLimits::prefillTokenBudget - 1) /
                     model::ExecutionLimits::prefillTokenBudget;

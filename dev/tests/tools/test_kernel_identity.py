@@ -102,9 +102,8 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertEqual((status, lines[0]), (1, "different: verify_split"))
 
     def test_anonymous_classes_and_alias_names_are_compared_in_order(self):
-        # A lambda's class, which the frontend numbers across the source file
-        # and the linker again where two modules take one name, and a class's
-        # mangled name in the alias metadata, which a template value renames.
+        # The frontend numbers a lambda's class across the source file, and the linker
+        # again.
         module = (
             'source_filename = "moe_expert"\n\n'
             "%class.anon{0} = type {{ float, i32 }}\n\n"
@@ -124,9 +123,7 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertEqual((status, lines[0]), (1, "different: moe_expert"))
 
     def test_struct_names_are_compared_in_order(self):
-        # A kernel's parameter struct and a quoted one, which the library's
-        # linker names after the first module's struct of the same layout: a
-        # struct of that layout added elsewhere renames them.
+        # The linker names a struct after the first one of its layout in the library.
         module = (
             'source_filename = "gguf_decode"\n\n'
             "%struct.{0} = type {{ i32, i32, i32, i32, i32 }}\n"
@@ -157,9 +154,7 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertEqual((status, lines[0]), (1, "different: gguf_decode"))
 
     def test_class_and_union_names_are_compared_in_order(self):
-        # A library class and an anonymous union, which the library's linker
-        # numbers across the library: a change anywhere renumbers them in a
-        # kernel it did not touch.
+        # The linker numbers them across the library.
         module = (
             'source_filename = "relative_attention"\n\n'
             '%"class.metal::cooperative_tensor{0}" = type {{ [{2} x float] }}\n'

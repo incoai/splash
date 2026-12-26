@@ -41,7 +41,7 @@ def fields(choice):
 
 
 def difference(first, current):
-    for name in dict.fromkeys([*first, *current]):
+    for name in sorted(first | current, key=lambda field: field == "finish_reason"):
         a, b = first.get(name), current.get(name)
         if a == b:
             continue

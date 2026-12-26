@@ -77,6 +77,22 @@ class GreedyTests(HarnessTestCase):
         self.assertEqual(rows[6]["speculation"]["cycles"], 7)
         self.assertNotIn(salts[0], json.dumps(result))
 
+    def test_tool_call_presence_differs_before_finish_reason(self):
+        plain = {"finish_reason": "stop"}
+        called = {"tool_calls[0].name": "record", "finish_reason": "tool_calls"}
+        self.assertEqual(
+            greedy.difference(plain, called),
+            {"field": "tool_calls[0].name", "missing": "first"},
+        )
+        self.assertEqual(
+            greedy.difference(called, plain),
+            {"field": "tool_calls[0].name", "missing": "current"},
+        )
+        self.assertEqual(
+            greedy.difference(plain, {"finish_reason": "length"})["field"],
+            "finish_reason",
+        )
+
     def test_prefix_and_missing_fields(self):
         self.assertEqual(
             greedy.difference({"content": "a"}, {"content": "a🙂"}),

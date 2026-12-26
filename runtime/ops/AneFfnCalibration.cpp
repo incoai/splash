@@ -13,29 +13,14 @@
 namespace splash::ops::ane_ffn {
 namespace {
 
-// The split's predicted gain below which the GPU runs the FFN alone.
+// The predicted gain below which the GPU runs the FFN alone.
 constexpr double kMinimumGain = 0.05;
-// How much longer than the GPU's alone a chunk's split layer may take and
-// the chunk still split: six timings of each function's split layer of
-// Qwen3.8-27B on an M5 Max spread over ±3%, and on the layers calibration
-// fits (Measurement::chunks) over ±1.6% for the median function and ±3% at
-// most, and the FFN takes about half of a prefill, so a chunk that splits
-// within this prefills at most about 1% slower.
+// How much longer than the GPU's alone a chunk's split layer may take: about the spread of its timings.
 constexpr double kChunkNoise = 0.02;
-// The first word of a Calibration's text, which a change to its fields
-// renumbers.
+// Renumbered when a Calibration's fields change.
 constexpr std::string_view kCalibrationTag = "ane-ffn-calibration-4";
 
-// The GPU alone's milliseconds of a chunk's FFN layer by its rows: the line
-// through its timings, which the GPU follows within 1% between them.
-Line gpuAlone(const std::array<ChunkTimings::Gpu, 2> &gpu) {
-  const auto &[low, high] = gpu;
-  const double slope = (high.milliseconds - low.milliseconds) / (high.rows - low.rows);
-  return {low.milliseconds - slope * low.rows, slope};
-}
-
-// The split layer of the function that holds a step of `rows` rows; infinite
-// where none does.
+// Infinite where no function holds `rows` rows.
 double functionLayer(const ChunkTimings &timings, uint32_t rows) {
   const auto function = std::ranges::find_if(timings.functions, [&](const ChunkTimings::Function &timed) {
     return timed.least <= rows && rows <= timed.rows;
@@ -43,12 +28,9 @@ double functionLayer(const ChunkTimings &timings, uint32_t rows) {
   return function == timings.functions.end() ? std::numeric_limits<double>::infinity() : function->split;
 }
 
-// The shares calibration times the split at.
 constexpr std::array<double, 2> kTimedShares{0.4, 0.8};
 
-// A share's timing: its split's GPU part, and its layer less the GPU alone
-// read right before it. The high share's program also holds a function of
-// half the rows.
+// The high share's program also holds a function of half the rows.
 Timing share(uint32_t aneUnits, uint32_t units, uint32_t rows, bool half, const Readers &read) {
   read.load(aneUnits, half);
   const double gpu = read.gpuPart(), alone = read.alone(rows);
@@ -57,16 +39,14 @@ Timing share(uint32_t aneUnits, uint32_t units, uint32_t rows, bool half, const 
 
 } // namespace
 
-// Up to 40 units of 512 channels, the units nearest the shares themselves,
-// Qwen3.8-27B's 14 and 27 of 34: the low share's are never more than half
-// the high one's, rounded up, and the high one's are within the limit.
+// The units nearest the timed shares, the low at most half the high one's.
 Timings time(uint32_t units, uint32_t rows, const Readers &read, uint32_t limited) {
   const uint32_t high = std::min(nearestUnits(kTimedShares[1], units), limited);
   Timings timings;
   timings.low = share(std::min(nearestUnits(kTimedShares[0], units), (high + 1) / 2), units, rows, false, read);
   timings.high = share(high, units, rows, true, read);
   timings.gpuAlone = timings.high.alone;
-  timings.highHalf = read.split(rows / 2, read.alone(rows / 2));
+  timings.highHalf = read.evaluation(rows / 2);
   return timings;
 }
 
@@ -86,31 +66,20 @@ uint32_t nearestUnits(double share, uint32_t units) {
   return static_cast<uint32_t>(std::clamp<long>(std::lround(share * units), 1, units - 1));
 }
 
-// Not a number where either part is not. A model of two steps has its
-// halves' line, whatever its mixer.
+// Not a number where either part is not. Two steps follow the halves' line, whatever the mixer.
 double Model::operator()(double share) const noexcept {
   const double a = halves.slope ? halves(share) : ane(share), g = mixer + gpu(share) + u * a;
   return a > g ? a : g;
 }
 
-// The model, from the split's layers as they run between stand-ins for the
-// mixer (Measurement). The GPU's part alone gives G at both shares. At the
-// high share, near 0.8, the ANE's part takes the longer on every Mac measured
-// (Qwen3.8-27B's fastest split gives the ANE 7 to 27 of its 34 units): the
-// split layer there is A, which scales with the ANE's channels. The low
-// share's split layer gives u where the GPU's part takes the longer there
-// (refit). Where the ANE's part does not take the longer at the high share,
-// A comes out longer than it is, and the choice smaller.
+// G from the GPU's part at both shares, A from the high share's split layer, u from the low share's (refit).
 Model fit(const Timing &low, const Timing &high) {
   if (!(low.share < high.share)) throw std::invalid_argument("ANE FFN calibration needs a low and a high share");
   const double slope = (high.gpu - low.gpu) / (high.share - low.share);
   return refit({{low.gpu - slope * low.share, slope}, {0.0, high.split / high.share}, {}}, low.share, low.split);
 }
 
-// The high share's step of half the rows gives H as its full chunk gives A:
-// a half costs the ANE more than half a full chunk (its 0.97 share of
-// Qwen3.8-27B's FFN 29.7 ms at 1,024 rows against 54.5 at 2,048 on a 20-core
-// M5 Pro).
+// The high share's evaluation of half the rows gives H: the other step's work hides the rest of a hand-off.
 Model twoSteps(Model oneStep, const Timings &timings) {
   if (!(timings.mixer >= 0.0 && std::isfinite(timings.mixer)))
     throw std::invalid_argument("ANE FFN calibration's mixer is not usable");
@@ -119,30 +88,15 @@ Model twoSteps(Model oneStep, const Timings &timings) {
   return oneStep;
 }
 
-// Where the GPU's part takes the longer at `share`, the split layer there
-// exceeds it by the bandwidth the ANE's part takes beside it, which gives u (a
-// tenth to a third on an M6, at the low share). Where the ANE's part takes
-// the longer there, the split layer's excess over A is the ANE's own, which
-// says nothing of u. On an M5 Max the ANE's part takes the longer from below
-// 0.4, so the low share leaves u at none, and T a unit short of T's least
-// comes out shorter than it is: Qwen3.8-27B's G(6/34) of 13.2 ms against a
-// split layer of 13.8 there (u = 0.06), which chose 6 units in half the
-// calibrations against the 7 a sweep of given shares found fastest.
+// Where the GPU's part takes the longer, the split layer exceeds it by the bandwidth that gives u; elsewhere not.
 Model refit(Model model, double share, double split) {
   const double gpu = model.gpu(share), ane = model.ane(share);
   if (gpu > ane) model.u = std::clamp((split - gpu) / ane, 0.0, 1.0);
   return model;
 }
 
-// The units whose T, or T a unit either way, is least at its longest: the
-// timings can put T's least a unit off, and a unit past where the ANE's part
-// takes the longer costs the ANE's time per unit, a unit short of it the
-// GPU's. Where the ANE's is the longer (M5 Max: 1.7 ms a unit of Qwen3.8-27B's
-// full-chunk layer against the GPU's 0.6), the choice keeps below T's least;
-// where the GPU's is (M6), it need not. Chunks of fewer rows, which the ANE
-// pads up to its functions' rows, move T's least lower still; minimumRows
-// keeps the split from the chunks it loses. The choice runs only if T there
-// gains kMinimumGain on the GPU alone.
+// The units whose T, or T a unit either way within `maxAneUnits`, is least at its longest, as the timings can put T's
+// least a unit off; none unless T there gains kMinimumGain on the GPU alone.
 std::optional<uint32_t> choose(const Model &model, double gpuAlone, uint32_t units, uint32_t maxAneUnits) {
   if (!maxAneUnits || maxAneUnits >= units) throw std::invalid_argument("ANE FFN choice of no feasible units");
   std::vector<double> at(units);
@@ -151,7 +105,7 @@ std::optional<uint32_t> choose(const Model &model, double gpuAlone, uint32_t uni
     if (!(at[aneUnits] > 0.0 && std::isfinite(at[aneUnits]))) return std::nullopt;
   }
   const auto longest = [&](uint32_t aneUnits) {
-    return std::max({at[aneUnits], at[std::max(aneUnits - 1, 1u)], at[std::min(aneUnits + 1, units - 1)]});
+    return std::max({at[aneUnits], at[std::max(aneUnits - 1, 1u)], at[std::min(aneUnits + 1, maxAneUnits)]});
   };
   uint32_t chosen = 1;
   for (uint32_t aneUnits = 2; aneUnits <= maxAneUnits; ++aneUnits)
@@ -160,13 +114,14 @@ std::optional<uint32_t> choose(const Model &model, double gpuAlone, uint32_t uni
   return chosen;
 }
 
-// A chunk splits while its function's split layer takes at most kChunkNoise
-// longer than the GPU's layer alone of the chunk's rows (gpuAlone). Every
-// chunk a function runs takes about as long as the function's own rows: the
-// ANE's part runs them and takes the longer. The functions do not cost the
-// ANE in proportion to their rows (on an M5 Max 640 rows took 93% of 768's,
-// 512 rows 73%), so each is timed, and each row count it runs checked: a
-// batch's chunk sums its lanes' rows.
+Line gpuAlone(const std::array<ChunkTimings::Gpu, 2> &gpu) {
+  const auto &[low, high] = gpu;
+  const double slope = (high.milliseconds - low.milliseconds) / (high.rows - low.rows);
+  return {low.milliseconds - slope * low.rows, slope};
+}
+
+// A chunk splits while its function's split layer takes at most kChunkNoise longer than the GPU's alone. Each
+// function is timed, as they do not cost the ANE in proportion to their rows.
 std::optional<uint32_t> minimumRows(const ChunkTimings &timings) {
   const auto &[low, high] = timings.gpu;
   const std::vector<ChunkTimings::Function> &functions = timings.functions;
@@ -185,13 +140,7 @@ std::optional<uint32_t> minimumRows(const ChunkTimings &timings) {
   return minimum;
 }
 
-// The candidate must split every chunk the incumbent splits, each of them in
-// at most kChunkNoise longer, both split layers timed alike: more units can
-// cost chunks a full one does not show. Qwen3.8-27B UD-Q4_K_M on an M5 Max
-// took 10 of 34 units on the refitted model, whose full chunk prefilled
-// 1.5-2.0% faster than 9's but which split from 780 rows against 575, so that
-// chunks of 640 and 672 rows ran 12% slower. Below the incumbent's least
-// rows the candidate splits only what its own least rows allow.
+// The candidate must split every chunk the incumbent does: more units can cost smaller chunks what a full one hides.
 bool slowerNowhere(const ChunkTimings &candidate, const ChunkTimings &incumbent) {
   const std::optional<uint32_t> candidateLeast = minimumRows(candidate), incumbentLeast = minimumRows(incumbent);
   if (!incumbentLeast) return true;
@@ -226,10 +175,8 @@ std::string Calibration::text() const {
   return text.str();
 }
 
-// A record of units holds least rows of one step or units of two steps, or
-// both, the GPU alone at ascending rows of usable milliseconds, and fewer
-// than kRefusals refusals; one of none holds neither, and one refusal or
-// kRefusals.
+// A record of units holds least rows or units of two steps and fewer than kRefusals refusals; one of none holds
+// neither, and one refusal or kRefusals.
 std::optional<Calibration> Calibration::parse(std::string_view text) {
   std::istringstream in{std::string(text)};
   std::string tag;
@@ -253,22 +200,8 @@ std::optional<Calibration> Calibration::parse(std::string_view text) {
   return calibration;
 }
 
-// Each layer the GPU waits for the Neural Engine's evaluations before it joins
-// the ANE's part to its own: one step's evaluations that take as long as the
-// GPU alone's FFN layers, or two pipelined steps' as long as its whole layers,
-// beside which they run, make the split slower than the GPU alone, whatever
-// the rest of the layer takes: the breaker trips there, and never short of it. An
-// evaluation counts against the GPU alone's layer of its function's rows,
-// which the chunk pads up to, so the GPU alone would take no longer over the
-// chunk; the reason scales the command's ratio to a layer of the most rows.
-// At the units calibration chooses, at or just below where the parts meet
-// (choose), an evaluation takes at most about as long as the GPU's part
-// (Qwen3.8-27B on an M5 Max: 13.2 ms against the GPU alone's 19.0). An M5
-// Pro's commands of two steps took 0.66-0.67 of the GPU alone's layers
-// through seven minutes of prefill; beside another client of the ANE at their
-// priority, 1.77; behind one at a higher priority, 12.7. Each command is
-// judged on its own: one slow evaluation, as a function's first after its
-// program loads again, weighs little among a command's.
+// Evaluations as long as the GPU alone's FFN layers (one step) or whole layers (two steps) make the split slower
+// whatever the rest takes. Each counts against the GPU alone at its function's rows, which the chunk pads up to.
 Breaker::Breaker(const std::array<ChunkTimings::Gpu, 2> &gpu, double mixer) {
   const auto &[low, high] = gpu;
   if (!(low.rows < high.rows)) throw std::invalid_argument("ANE FFN breaker needs the GPU alone at two row counts");
@@ -280,9 +213,9 @@ Breaker::Breaker(const std::array<ChunkTimings::Gpu, 2> &gpu, double mixer) {
   mostRows_ = high.rows;
 }
 
-std::optional<double> Breaker::alone(uint32_t rows, uint32_t layers, bool pipelined) const {
+std::optional<double> Breaker::alone(uint32_t rows, uint32_t layers, bool whole) const {
   if (!gpu_) return std::nullopt;
-  return layers * ((*gpu_)(rows) + (pipelined ? mixer_ * rows / mostRows_ : 0.0));
+  return layers * ((*gpu_)(rows) + (whole ? mixer_ * rows / mostRows_ : 0.0));
 }
 
 std::string Breaker::judge(uint32_t rows, uint32_t layers, bool pipelined, double milliseconds) const {
@@ -310,21 +243,22 @@ Pause::Verdict Pause::finished(AwakeClock::time_point now, bool split, bool losi
   return Verdict::Paused;
 }
 
-std::optional<Late> late(double longestBuffer, double medianBuffer, double longestEvaluation) noexcept {
-  if (!(longestBuffer > 1.0 && longestBuffer > 10.0 * medianBuffer)) return std::nullopt;
-  return longestEvaluation >= (longestBuffer - medianBuffer) / 2 ? Late::NeuralEngine : Late::Gpu;
+double median(const Seconds &command) noexcept {
+  return command.buffers.empty() ? 0.0 : command.buffers[command.buffers.size() / 2];
 }
 
-// Split commands of Qwen3.8-27B MLX 4-bit on a 20-core M5 Pro took the GPU
-// 0.80-1.33 of the GPU alone's time over their layers through 1,179 commands
-// of cold prompts beside display sleep and wake, the screen saver, every core
-// busy and memory at the system's warning, the most a 640-row command in one
-// step, whose GPU alone counts no mixer; beside another process keeping the
-// GPU busy with compute buffers of 1 s, 10.6-21.1. Three times sits over
-// twice the first and under a third of the second. The image encodes ahead of
-// a command are no work of its layers.
-bool shared(double gpuMilliseconds, double encodeMilliseconds, double aloneMilliseconds) noexcept {
-  return gpuMilliseconds - encodeMilliseconds >= 3.0 * aloneMilliseconds;
+std::optional<Late> late(const Seconds &command) noexcept {
+  const std::vector<double> &buffers = command.buffers;
+  if (buffers.empty()) return std::nullopt;
+  const double longest = buffers.back(), usual = buffers[(buffers.size() - 1) * 9 / 10];
+  if (!(longest > 1.0 && longest > 10.0 * usual)) return std::nullopt;
+  return command.evaluation >= (longest - usual) / 2 ? Late::NeuralEngine : Late::Gpu;
+}
+
+// Twice the GPU alone is well past what a split command takes by itself, and well below what it takes beside
+// another process that keeps the GPU busy.
+bool shared(const Seconds &command) noexcept {
+  return command.alone > 0.0 && median(command) >= 2.0 * command.alone;
 }
 
 } // namespace splash::ops::ane_ffn
