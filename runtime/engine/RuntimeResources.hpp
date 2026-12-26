@@ -15,6 +15,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/NemoChonk.hpp"
 #include "model/QwenState.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
@@ -187,6 +188,9 @@ struct RuntimeResourcesConfig {
   // --head-screen: the resident target's tokens from a two-bit screen of its
   // output head (NemoChonk).
   bool headScreen = false;
+  // --sparse-kv-format: what the resident target and its predictor keep their
+  // keys and values as.
+  model::NemoKv sparseKv;
   // Allows cached reads of streamed experts during decode.
   bool expertFileCache = false;
   // The target size of the hot block cache for spilled KV; none keeps its floor.

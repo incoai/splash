@@ -4,6 +4,7 @@
 #include "metal/abi/LatentExperts.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
+#include "ops/SparseKv.hpp"
 
 #include <functional>
 #include <memory>
@@ -154,6 +155,8 @@ struct SparseHistory final {
   metal::MetalBuffer values, valueScales;
   // One 128-byte vector and either a UE8M0 (FP8) or FP16 (INT8) scale per token.
   metal::MetalBuffer index, indexScales;
+  // Of the keys and values; BF16 leaves their scales empty.
+  SparseKv kv = SparseKv::Fp8;
 };
 
 // Scratch belongs to one command at a time. Each layer consumes the preceding

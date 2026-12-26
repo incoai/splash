@@ -394,7 +394,9 @@ void testTheNamespaceNamesThePackAndTheFormat() {
               name != engine::residentCacheNamespace(first, false, 101, 10) &&
               name != engine::residentCacheNamespace(first, false, 100, 11) &&
               name != engine::residentCacheNamespace(first, false, 100, 10, 6) &&
-              name == engine::residentCacheNamespace(first, false, 100, 10, LATENT_ROUTES),
+              name == engine::residentCacheNamespace(first, false, 100, 10, LATENT_ROUTES) &&
+              name != engine::residentCacheNamespace(first, false, 100, 10, 0, {.target = ops::SparseKv::Int8}) &&
+              name != engine::residentCacheNamespace(first, false, 100, 10, 0, {.predictor = ops::SparseKv::Int8}),
           "a namespace does not follow the pack and the format");
   std::filesystem::remove(root.path() / "model.json");
   bool refused = false;

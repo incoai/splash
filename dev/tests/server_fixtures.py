@@ -1080,6 +1080,7 @@ def main_args(**overrides):
             "ane_delta": False,
             "row_bits": None,
             "head_screen": False,
+            "sparse_kv_format": "fp8",
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

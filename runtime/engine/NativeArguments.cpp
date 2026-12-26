@@ -188,6 +188,14 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.rowBits = 4;
     } else if (option == "--head-screen") {
       resources.headScreen = isFirst("on", "off");
+    } else if (option == "--sparse-kv-format") {
+      // One format for both, or the target's and the predictor's.
+      const size_t comma = value.find(',');
+      const auto target = ops::parseSparseKv(value.substr(0, comma));
+      const auto predictor = comma == value.npos ? target : ops::parseSparseKv(value.substr(comma + 1));
+      if (!target || !predictor)
+        throw UsageError("--sparse-kv-format takes fp8, bf16, int8 or int4, or two of them as TARGET,PREDICTOR");
+      resources.sparseKv = {*target, *predictor};
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -281,6 +289,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--row-bits requires a NemoChonk target");
   } else if (resources.headScreen) {
     throw UsageError("--head-screen requires a NemoChonk target");
+  } else if (resources.sparseKv != model::NemoKv{}) {
+    throw UsageError("--sparse-kv-format requires a NemoChonk target");
   } else {
     model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
     try {

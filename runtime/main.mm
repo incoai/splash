@@ -139,7 +139,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N] [--output-keep-list FILE]"
       " [--mtp-keep-list FILE] [--ane-delta on|off] [--row-bits 4] [--head-screen on|off]"
-      " [--sparse-kv-memory BYTES|auto]"
+      " [--sparse-kv-format fp8|bf16|int8|int4[,PREDICTOR]] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
@@ -276,6 +276,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   layout.q8Trunk |= quantizeTrunk;
   layout.int8Activations = resources.int8Activations.value_or(ops::Int8Activations::On) == ops::Int8Activations::On &&
                            device.gpuClass() >= GpuClass::Apple10;
+  layout.kv = resources.sparseKv;
   const auto draftPath = resources.modelRoot / "draft";
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
@@ -344,7 +345,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir, admit,
                                                resources.outputKeepList, resources.mtpKeepList, resources.aneDelta,
-                                               resources.rowBits, resources.headScreen, layout.int8Activations);
+                                               resources.rowBits, resources.headScreen, layout.int8Activations,
+                                               layout.kv);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +

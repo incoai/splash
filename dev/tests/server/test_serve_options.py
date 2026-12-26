@@ -162,6 +162,11 @@ OPTIONS = {
     "--ane-delta": ([(["--ane-delta"], True)], []),
     "--row-bits": values("--row-bits", {"4": 4}, ("", "3", "5", "8", "four")),
     "--head-screen": ([(["--head-screen"], True)], []),
+    "--sparse-kv-format": values(
+        "--sparse-kv-format",
+        {"int8": "int8", "bf16,int4": "bf16,int4", "int4,int4": "int4"},
+        ("", "nvfp4", "INT8", "int8,", "int8,int4,fp8"),
+    ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
@@ -448,6 +453,8 @@ class ServeOptionsTests(unittest.TestCase):
                 "28G",
                 "--experts-per-token",
                 "6",
+                "--sparse-kv-format",
+                "int8,int4",
             ]
         )
         api._resident_options(args)
@@ -461,7 +468,7 @@ class ServeOptionsTests(unittest.TestCase):
             self.assertEqual(native[native.index("--activations") + 1], mode)
         for flag, value in (
             ("--max-concurrent-requests", "2"),
-            ("--kv-format", "bf16"),
+            ("--sparse-kv-format", "int8,int4"),
             ("--expert-memory", str(28 << 30)),
             ("--experts-per-token", "6"),
             ("--gpu-share", "65"),
@@ -469,6 +476,7 @@ class ServeOptionsTests(unittest.TestCase):
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
+            ("--kv-format", "bf16"),
             ("--kv-format", "nvfp4"),
             ("--state-format", "bf16"),
         ):

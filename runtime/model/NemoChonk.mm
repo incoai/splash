@@ -2184,6 +2184,7 @@ uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, NemoLayout l
 
 struct NemoChonk::Impl final {
   // --output-keep-list's tokens, one a head row; none for the whole head.
+  const NemoKv kvFormats;
   const std::vector<uint32_t> keptTokens;
   // --mtp-keep-list's tokens, the draft head's base; none for the first head rows.
   const std::vector<uint32_t> draftList;
@@ -2409,8 +2410,9 @@ struct NemoChonk::Impl final {
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
        std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep,
-       std::vector<uint32_t> drafts, bool useAneDelta, uint32_t rowBits, bool useHeadScreen, bool int8Activations)
-      : keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
+       std::vector<uint32_t> drafts, bool useAneDelta, uint32_t rowBits, bool useHeadScreen, bool int8Activations,
+       NemoKv kvAs)
+      : kvFormats(kvAs), keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window, expertStreaming.perToken, int8Activations) {
@@ -2882,20 +2884,24 @@ struct NemoChonk::Impl final {
       return shared(backend, size, name);
     };
     const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
+    // A format without scales (BF16) keeps none.
+    auto scales = [&](const char *name, const ops::SparseKvFormat &format) {
+      return format.scaleBytes ? cache(name, positions * format.scaleBytes) : MetalBuffer{};
+    };
+    const auto &targetKv = ops::sparseKvFormat(kvFormats.target);
+    const auto &predictorKv = ops::sparseKvFormat(kvFormats.predictor);
     for (size_t i = 0; i < targetSparse; ++i)
-      history.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
-                         cache("sparse key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("sparse values", positions * SPARSE_MQA_WIDTH),
-                         cache("sparse value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("index keys", positions * SPARSE_INDEX_WIDTH),
-                         cache("index scales", indexScaleBytes)});
+      history.push_back({cache("sparse keys", positions * targetKv.bytes), scales("sparse key scales", targetKv),
+                         cache("sparse values", positions * targetKv.bytes), scales("sparse value scales", targetKv),
+                         cache("index keys", positions * SPARSE_INDEX_WIDTH), cache("index scales", indexScaleBytes),
+                         kvFormats.target});
     if (hasPredictor) {
-      history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH),
-                         cache("predictor key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("predictor values", positions * SPARSE_MQA_WIDTH),
-                         cache("predictor value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
+      history.push_back({cache("predictor keys", positions * predictorKv.bytes),
+                         scales("predictor key scales", predictorKv),
+                         cache("predictor values", positions * predictorKv.bytes),
+                         scales("predictor value scales", predictorKv),
                          cache("predictor index", positions * SPARSE_INDEX_WIDTH),
-                         cache("predictor index scales", indexScaleBytes)});
+                         cache("predictor index scales", indexScaleBytes), kvFormats.predictor});
     }
 
     // Collect every non-KV base buffer (excluding aliases/views) so idle and
@@ -4396,13 +4402,13 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
                      std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
                      const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList,
-                     bool aneDelta, uint32_t rowBits, bool headScreen, bool int8Activations)
+                     bool aneDelta, uint32_t rowBits, bool headScreen, bool int8Activations, NemoKv kv)
     : impl_(std::make_unique<Impl>(
           backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk, expertStreaming,
           std::move(draftDirectory), prefillChunks,
           outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
           mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta, rowBits,
-          headScreen, int8Activations)) {}
+          headScreen, int8Activations, kv)) {}
 
 void NemoChonk::dequantBlock(uint32_t type, const uint8_t *block, float *out) { dequantGgmlBlock(type, block, out); }
 
@@ -4746,13 +4752,19 @@ void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
 
 uint64_t NemoChonk::pageBytes(NemoLayout layout) {
   const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
-  const uint64_t layerBytes = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) +
-                              SPARSE_INDEX_WIDTH + ops::SparseHistory::indexScaleBytes(layout.int8Activations);
-  return kv::kPageTokens * (targetLayers + layout.hasPredictor) * layerBytes;
+  const auto layerBytes = [&](ops::SparseKv kv) -> uint64_t {
+    const auto &format = ops::sparseKvFormat(kv);
+    return 2 * (format.bytes + format.scaleBytes) + SPARSE_INDEX_WIDTH +
+           ops::SparseHistory::indexScaleBytes(layout.int8Activations);
+  };
+  return kv::kPageTokens *
+         (targetLayers * layerBytes(layout.kv.target) + layout.hasPredictor * layerBytes(layout.kv.predictor));
 }
 
 uint64_t NemoChonk::kvPageBytes() const noexcept {
-  return pageBytes({.hasPredictor = impl_->hasPredictor, .int8Activations = impl_->text.int8Activations()});
+  return pageBytes({.hasPredictor = impl_->hasPredictor,
+                    .int8Activations = impl_->text.int8Activations(),
+                    .kv = impl_->kvFormats});
 }
 
 std::string NemoChonk::packIdentity(const std::filesystem::path &root) {

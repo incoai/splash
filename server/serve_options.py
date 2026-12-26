@@ -206,6 +206,18 @@ def parse_sparse_kv_memory(value):
     return _size(value, "use auto, or a size such as 1200M", {"AUTO": None})
 
 
+SPARSE_KV_FORMATS = ("fp8", "bf16", "int8", "int4")
+
+
+def parse_sparse_kv_format(value):
+    formats = value.split(",")
+    if len(formats) > 2 or not set(formats) <= set(SPARSE_KV_FORMATS):
+        raise argparse.ArgumentTypeError(
+            f"must be one of {', '.join(SPARSE_KV_FORMATS)}, or two as TARGET,PREDICTOR"
+        )
+    return formats[0] if len(set(formats)) == 1 else value
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -759,6 +771,20 @@ SERVE_OPTIONS = (
             "a grammar or a penalty reads every row (default: off)",
         ),
         engine=EngineArgument("--head-screen", text=_spelled("on")),
+    ),
+    ServeOption(
+        "--sparse-kv-format",
+        "memory",
+        dict(
+            type=parse_sparse_kv_format,
+            default="fp8",
+            metavar="FORMAT",
+            help="NemoChonk Nano: what the sparse attention layers and the "
+            "predictor keep their keys and values as, fp8, bf16, int8 or int4, "
+            "or two of them as TARGET,PREDICTOR; bf16 takes about twice the "
+            "memory of fp8 and int8, int4 about two thirds (default: fp8)",
+        ),
+        engine=EngineArgument("--sparse-kv-format"),
     ),
     ServeOption(
         "--sparse-kv-memory",
@@ -1352,10 +1378,11 @@ def check_serve_arguments(parser, args):
 # What the resident target serves with where the command line sets nothing:
 # its SSD cache is asked for with a size.
 RESIDENT_DEFAULTS = {"--max-cache-disk": 0}
-# The resident target loads the published weights and has one KV layout.
+# The resident target loads the published weights and names its KV's format
+# itself (--sparse-kv-format).
 # None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
-    "--kv-format": "bf16",
+    "--kv-format": None,
     "--verify-rows": "all",
     "--loop-adapter": None,
     "--chat-template-file": None,

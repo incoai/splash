@@ -399,6 +399,10 @@ void testRefusals() {
   for (const char *experts : {"0", "11", "six", ""})
     refuses({"auto", "auto", "--experts-per-token", experts}, "--experts-per-token requires an integer in [1, 10]");
   refuses({"auto", "auto", "--experts-per-token", "6"}, "--experts-per-token requires a NemoChonk target");
+  for (const char *formats : {"nvfp4", "INT8", "int8,", ",int8", "int8,int4,fp8", ""})
+    refuses({"auto", "auto", "--sparse-kv-format", formats},
+            "--sparse-kv-format takes fp8, bf16, int8 or int4, or two of them as TARGET,PREDICTOR");
+  refuses({"auto", "auto", "--sparse-kv-format", "fp8,int4"}, "--sparse-kv-format requires a NemoChonk target");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

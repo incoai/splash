@@ -234,6 +234,134 @@ void pagedAttention(MetalBackend &backend, bool int8Index) {
           "INT8 key scale exceeded the FP16 range");
 }
 
+// --sparse-kv-format: what a format stores is within half a step of the
+// values, and attention over it is that of BF16 over the same rounded values,
+// split over threadgroups and through an address table too.
+void sparseKvFormats(MetalBackend &backend) {
+  using splash::ops::SparseKv;
+  constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS, width = SPARSE_MQA_WIDTH;
+  constexpr uint32_t rows = 5, keys = page + 9, query = SPARSE_QUERY_HEADS * width;
+  const auto pages = sharedBuffer(backend, 8);
+  static_cast<uint32_t *>(pages.contents())[0] = 1;
+  static_cast<uint32_t *>(pages.contents())[1] = 0;
+  const auto tables = std::make_shared<const std::vector<MetalBuffer>>(std::vector<MetalBuffer>{pages});
+  std::mt19937 rng(47);
+  std::normal_distribution<float> normal;
+  const auto q = sharedBuffer(backend, rows * query * 2);
+  const auto positions = zeros(backend, rows * SPARSE_KEYS * 4);
+  for (uint32_t i = 0; i < rows * query; ++i) bits(q)[i] = roundBfloat16(normal(rng));
+  // Keys, then values; a row of zeros, one with a zero half and one of a lone negative peak.
+  const auto raw = sharedBuffer(backend, 2 * keys * width * 2);
+  for (uint32_t i = 0; i < 2 * keys * width; ++i) bits(raw)[i] = roundBfloat16(normal(rng) * float(1 + i / width % 7));
+  std::fill_n(bits(raw), width + width / 2, 0);
+  std::fill_n(bits(raw) + 2 * width, width, 0);
+  bits(raw)[2 * width + 37] = roundBfloat16(-3);
+  const SparseRows store{0, keys, width, 1, 0}, range{keys - rows, rows, keys, 1, 0};
+  SparseRows splitRange = range;
+  splitRange.splits = 2;
+  SparseBatchRows batchStore{keys, width, 1, 0, {}}, batch{rows, keys, 1, 0, {}};
+  batchStore.total_rows = std::min<uint32_t>(keys, SPARSE_MAX_BATCH_ROWS);
+  for (uint32_t r = 0; r < batchStore.total_rows; ++r) batchStore.row[r] = {.position = r, .page_table = 0};
+  for (uint32_t r = 0; r < rows; ++r) batch.row[r] = {.position = keys - rows + r, .page_table = 0};
+  SparseBatchRows splitBatch = batch;
+  splitBatch.splits = 2;
+  const auto slot = [&](uint32_t pos) { return (1 - pos / page) * page + pos % page; };
+
+  for (const SparseKv kv : {SparseKv::Fp8, SparseKv::Int8, SparseKv::Int4}) {
+    const auto &format = splash::ops::sparseKvFormat(kv);
+    const std::string name(format.name);
+    MetalBuffer codes[2], scales[2], rounded[2], batchCodes[2], batchScales[2];
+    CommandGraph graph;
+    for (uint32_t part = 0; part < 2; ++part) {
+      codes[part] = zeros(backend, 2 * page * format.bytes);
+      scales[part] = zeros(backend, 2 * page * format.scaleBytes);
+      batchCodes[part] = zeros(backend, 2 * page * format.bytes);
+      batchScales[part] = zeros(backend, 2 * page * format.scaleBytes);
+      rounded[part] = zeros(backend, 2 * page * width * 2);
+      const auto x = backend.view(raw, uint64_t{part} * keys * width * 2, uint64_t{keys} * width * 2);
+      graph.add("sparse_quantize_" + name, {x, codes[part], scales[part], pages}, store,
+                {keys * width / 128, 1, 1}, {128, 1, 1});
+      graph.add("sparse_quantize_" + name + "_batch", {x, batchCodes[part], batchScales[part]}, batchStore,
+                {batchStore.total_rows * width / 128, 1, 1}, {128, 1, 1});
+      graph.addresses(tables);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+    for (uint32_t part = 0; part < 2; ++part) {
+      const auto *code = static_cast<const uint8_t *>(codes[part].contents());
+      const auto *scale = static_cast<const uint8_t *>(scales[part].contents());
+      for (uint32_t k = 0; k < keys; ++k) {
+        const uint64_t at = slot(k);
+        if (k < batchStore.total_rows)
+          require(!std::memcmp(code + at * format.bytes,
+                               static_cast<const uint8_t *>(batchCodes[part].contents()) + at * format.bytes,
+                               format.bytes) &&
+                      !std::memcmp(scale + at * format.scaleBytes,
+                                   static_cast<const uint8_t *>(batchScales[part].contents()) + at * format.scaleBytes,
+                                   format.scaleBytes),
+                  name + " KV through an address table differs");
+        const uint16_t *src = bits(raw) + (uint64_t{part} * keys + k) * width;
+        for (uint32_t c = 0; c < width; ++c) {
+          float value, step;
+          if (kv == SparseKv::Fp8) {
+            const uint8_t byte = code[at * width + c];
+            const int exponent = byte >> 3 & 15, mantissa = byte & 7;
+            const float magnitude = exponent ? std::ldexp(1.0F + mantissa / 8.0F, exponent - 7) : mantissa * 0x1p-9F;
+            const float unit = std::ldexp(1.0F, int(scale[at * 2 + c / 128]) - 127);
+            value = (byte & 128 ? -magnitude : magnitude) * unit;
+            step = std::max(std::ldexp(1.0F, std::max(exponent, 1) - 10), 0x1p-9F) * unit;
+          } else {
+            const auto *steps = reinterpret_cast<const _Float16 *>(scale + at * format.scaleBytes);
+            const float unit = float(steps[kv == SparseKv::Int8 ? c / 128 : c / 32]);
+            const int level = kv == SparseKv::Int8 ? int(int8_t(code[at * width + c]))
+                                                   : int(code[at * width / 2 + c / 2] >> (c % 2 * 4) & 15) - 8;
+            value = level * unit;
+            // The end of the range opposite an INT4 peak stops a level short.
+            step = std::abs(unit) * (kv == SparseKv::Int4 && level == 7 ? 2.0F : 1.0F);
+          }
+          require(std::abs(value - widenBfloat16(src[c])) <= step * 0.505F, name + " KV is over half a step off");
+          bits(rounded[part])[at * width + c] = roundBfloat16(value);
+        }
+      }
+    }
+
+    const auto out = sharedBuffer(backend, rows * query * 2), expected = sharedBuffer(backend, rows * query * 2);
+    const auto batchOut = sharedBuffer(backend, rows * query * 2);
+    const auto splitOut = sharedBuffer(backend, rows * query * 2), splitBatchOut = sharedBuffer(backend, rows * query * 2);
+    const auto partials = sharedBuffer(backend, uint64_t{rows} * 2 * query * 4);
+    const auto meta = sharedBuffer(backend, uint64_t{rows} * 2 * SPARSE_QUERY_HEADS * 8);
+    CommandGraph attend;
+    attend.add("sparse_mqa_bf16", {q, rounded[0], rounded[1], positions, expected, pages}, range, {1, rows, 1},
+               {128, 1, 1});
+    attend.add("sparse_mqa_" + name, {q, codes[0], scales[0], codes[1], scales[1], positions, out, pages}, range,
+               {1, rows, 1}, {128, 1, 1});
+    attend.add("sparse_mqa_" + name + "_batch", {q, codes[0], scales[0], codes[1], scales[1], positions, batchOut},
+               batch, {1, rows, 1}, {128, 1, 1});
+    attend.addresses(tables);
+    attend.add("sparse_mqa_split_" + name,
+               {q, codes[0], scales[0], codes[1], scales[1], positions, partials, meta, pages}, splitRange,
+               {2, rows, 1}, {128, 1, 1});
+    attend.add("sparse_mqa_reduce", {partials, meta, splitOut}, splitRange, {SPARSE_QUERY_HEADS, rows, 1},
+               {width, 1, 1});
+    attend.add("sparse_mqa_split_" + name + "_batch",
+               {q, codes[0], scales[0], codes[1], scales[1], positions, partials, meta}, splitBatch, {2, rows, 1},
+               {128, 1, 1});
+    attend.addresses(tables);
+    attend.add("sparse_mqa_reduce", {partials, meta, splitBatchOut}, splitRange, {SPARSE_QUERY_HEADS, rows, 1},
+               {width, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(attend.dispatches()).wait());
+    for (uint32_t i = 0; i < rows * query; ++i) {
+      const float want = widenBfloat16(bits(expected)[i]);
+      require(std::isfinite(want) && std::abs(widenBfloat16(bits(out)[i]) - want) <= 0.01F + 0.01F * std::abs(want),
+              name + " attention differs from BF16 over the same values");
+      require(bits(batchOut)[i] == bits(out)[i], name + " attention through an address table differs");
+      require(bits(splitBatchOut)[i] == bits(splitOut)[i], name + " split attention through an address table differs");
+      require(std::abs(widenBfloat16(bits(splitOut)[i]) - want) <= 0.01F + 0.01F * std::abs(want),
+              name + " split attention differs");
+    }
+  }
+}
+
 // Compare the batched and one-row projections with different routes per
 // token, partially filled tiles and repeated use of each expert.
 void groupedExperts(MetalBackend &backend) {
@@ -1312,6 +1440,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
       {},
       sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
       sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
+      splash::ops::SparseKv::Bf16,
   };
   {
     auto rawK = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
@@ -3225,6 +3354,7 @@ int main(int argc, char **argv) {
       q8Prefill(backend, int8);
       attentionSplitBoundaryParity(backend, int8);
     }
+    sparseKvFormats(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);

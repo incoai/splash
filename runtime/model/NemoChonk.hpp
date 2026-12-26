@@ -7,6 +7,7 @@
 #include "model/GgufImage.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
+#include "ops/SparseKv.hpp"
 
 #include <array>
 #include <cstdint>
@@ -92,10 +93,18 @@ struct NemoProposalDist final {
   std::span<const float> probs;
 };
 
+// --sparse-kv-format: the sparse layers' keys and values and the predictor's.
+struct NemoKv final {
+  ops::SparseKv target = ops::SparseKv::Fp8;
+  ops::SparseKv predictor = ops::SparseKv::Fp8;
+  bool operator==(const NemoKv &) const = default;
+};
+
 struct NemoLayout final {
   bool q8Trunk = false;
   bool hasPredictor = true;
   bool int8Activations = false;
+  NemoKv kv = {};
 };
 
 struct NemoExpertStreaming final {
@@ -171,7 +180,8 @@ public:
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
             const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {},
-            bool aneDelta = false, uint32_t rowBits = 0, bool headScreen = false, bool int8Activations = false);
+            bool aneDelta = false, uint32_t rowBits = 0, bool headScreen = false, bool int8Activations = false,
+            NemoKv kv = {});
   ~NemoChonk();
   // --row-bits 4: Q5_K blocks of 176 bytes as Q4_K blocks of 144 with scales fitted
   // anew, and the values of one block of either format.
