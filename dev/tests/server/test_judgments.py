@@ -1,5 +1,4 @@
 import hashlib
-import http.client
 import json
 import math
 import unittest
@@ -37,9 +36,8 @@ TURNS_TEMPLATE = (
 
 
 def byte_tokenizer(template):
-    """A byte-level BPE tokenizer for `template` with Qwen's turn tokens, a
-    token per byte between them. Like a model's, it refuses text that holds a
-    lone surrogate, and a prompt splits after its last <|im_end|>."""
+    """A byte-level BPE tokenizer for `template` with Qwen's turn tokens; it refuses a
+    lone surrogate, and splits after the last <|im_end|>."""
     vocabulary = {char: byte for byte, char in byte_alphabet().items()}
     backend = Tokenizer(models.BPE(vocabulary, []))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -54,11 +52,8 @@ def byte_tokenizer(template):
 
 
 class BoundaryCountingTokenizer(CharTokenizer):
-    """Counts whole-prompt tokenizations: one to prepare the prompt plus
-    one per answer-slot boundary check. An optional clock advances on each
-    of them so a test can expire a deadline inside the boundary pass. A
-    frontend's startup probe encodes the generation prompts, which this
-    tokenizer renders as its whole prompt, so a test counts from `serving`."""
+    """Counts whole-prompt tokenizations, from `serving` on, as a frontend's startup
+    probe makes some; its clock can expire a deadline."""
 
     def __init__(self, clock=None, step=0.0):
         super().__init__()
@@ -190,9 +185,7 @@ class JudgmentTests(HarnessTestCase):
     def test_judgments_rejects_nonfinite_state(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         connection.request(
             "POST",
             "/v1/judgments",
@@ -207,12 +200,8 @@ class JudgmentTests(HarnessTestCase):
         self.assertEqual(runtime.requests, [])
 
     def test_scoring_reads_a_lone_surrogate_as_a_replacement_character(self):
-        # JSON spells a lone surrogate, such as half of an emoji a client cut,
-        # which the tokenizer refuses. A scoring prompt reads it as U+FFFD, as
-        # any request's does, whether the prompt's end encodes on its own or
-        # the whole prompt does: a judgment row with one answers as the row
-        # with U+FFFD in its place, with the digest of that text, and so does
-        # a System One question.
+        # As any request's text does, whether the prompt's end encodes on its own or the
+        # whole prompt does.
         for template in (TURNS_TEMPLATE, TURNS_TEMPLATE.replace("<|im_end|>", "")):
             split = "<|im_end|>" in template
             with self.subTest(split=split):
@@ -365,6 +354,8 @@ class JudgmentTests(HarnessTestCase):
             {"type": "noul", "criteria": ["yes"]},
             {"type": "score", "criteria": [None]},
             {"type": "choice", "criteria": {str(i): None for i in range(256)}},
+            {"type": "noul", "images": []},
+            {"type": "noul", "criteria": {"yes": "supported"}},
         ):
             with self.subTest(question=invalid):
                 status, _, payload = harness.request(
@@ -387,6 +378,26 @@ class JudgmentTests(HarnessTestCase):
                     )
                 )
         self.assertEqual(runtime.requests, [])
+
+    def test_systemone_refuses_a_field_it_does_not_read(self):
+        runtime = FakeRuntime(*(Plan(logits=(1.0, 0.0)) for _ in range(9)))
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        choice = {"type": "choice", "criteria": {"billing": None, "sales": None}}
+        score = {"type": "score", "criteria": ["Later", "Today"]}
+        questions = {"first": {"type": "noul"}, "team": choice, "urgency": score}
+        body = {"state": "evidence", "model": "test-model", "questions": questions}
+        unset = {"type": "noul", "instructions": None, "criteria": None, "assets": None}
+        nulls = body | {"questions": questions | {"first": unset}}
+        for sent in (body, body | {"temperature": 0.0}, nulls):
+            status, _, payload = harness.request("POST", "/v1/systemone", sent)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(json.loads(payload)["answers"].keys(), questions.keys())
+        status, _, payload = harness.request(
+            "POST", "/v1/systemone", body | {"images": []}
+        )
+        self.assertEqual(status, 422, payload)
+        [error] = json.loads(payload)["detail"]
+        self.assertEqual(error["loc"], ["body", "images"])
 
     def test_systemone_singleton_domains_need_no_native_request(self):
         runtime = FakeRuntime()
@@ -417,28 +428,31 @@ class JudgmentTests(HarnessTestCase):
         class QuestionRenderFails(CharTokenizer):
             def apply_chat_template(self, messages, **kwargs):
                 if messages[0].get("content") == scoring.SYSTEMONE_SYSTEM:
-                    raise ValueError("the template cannot render this question")
+                    raise failure
                 return super().apply_chat_template(messages, **kwargs)
 
-        runtime = FakeRuntime()
-        harness = self.harness(
-            runtime, tokenizer=QuestionRenderFails(), max_context=8192
-        )
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/systemone",
-            {
-                "model": "test-model",
-                "state": "Some evidence",
-                "questions": {"supported": {"type": "noul"}},
-            },
-        )
-        self.assertEqual(status, 400, payload)
-        self.assertEqual(
-            json.loads(payload)["error"]["message"],
-            "question prompt could not be rendered",
-        )
-        self.assertEqual(runtime.requests, [])
+        # A panic in a Rust library is no Exception.
+        for failure in (ValueError("not this question"), BaseException("a panic")):
+            with self.subTest(failure=failure):
+                runtime = FakeRuntime()
+                harness = self.harness(
+                    runtime, tokenizer=QuestionRenderFails(), max_context=8192
+                )
+                status, _, payload = harness.request(
+                    "POST",
+                    "/v1/systemone",
+                    {
+                        "model": "test-model",
+                        "state": "Some evidence",
+                        "questions": {"supported": {"type": "noul"}},
+                    },
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertEqual(
+                    json.loads(payload)["error"]["message"],
+                    "question prompt could not be rendered",
+                )
+                self.assertEqual(runtime.requests, [])
 
     def test_systemone_shared_deadline_cancels_only_current_question(self):
         blocked = Plan(logits=(0.0, 1.0), block=True)

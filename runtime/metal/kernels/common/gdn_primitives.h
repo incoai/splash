@@ -5,12 +5,8 @@
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/verify_tree.h"
 
-// The convolution inputs before a command's first row: the rows a state
-// cell carries, or after `consumed` rows (in `rows`) the last of those rows
-// and the carried ones: row r of the carried state the rows leave, at(r, c)
-// its channel c. The consumed rows are the first of `rows`, or, given a path
-// (a decode step's pending path, a row mask of its previous step's tape),
-// the rows the path holds in its order.
+// The convolution inputs before a command's first row: at(r, c) is channel c of row r of the state that the `consumed`
+// rows leave. `path`, a row mask, gives their order.
 struct GdnConvHistory {
   device const bfloat *row_of[SPLASH_GDN_CONVOLUTION_TAPS - 1];
 
@@ -18,22 +14,19 @@ struct GdnConvHistory {
 };
 
 inline GdnConvHistory gdn_conv_history(device const bfloat *carried, device const bfloat *rows, uint conv_dim,
-                                       uint rows_width, uint consumed, uint path = 0) {
+                                       uint rows_width, uint consumed, uint path) {
   constexpr uint Carried = SPLASH_GDN_CONVOLUTION_TAPS - 1;
   GdnConvHistory history;
   for (uint row = 0; row < Carried; ++row) {
     const uint source = consumed + row;
-    const uint index = source - Carried;
     history.row_of[row] = source < Carried ? carried + source * conv_dim
-                                           : rows + (path ? splash_path_row(path, index) : index) * rows_width;
+                                           : rows + splash_path_row(path, source - Carried) * rows_width;
   }
   return history;
 }
 
-// The rows of a token's convolution inputs, at its taps' positions: the
-// token at `depth` of a path, its own row and its predecessors' of the
-// command at rows path_rows[tap] (tap position depth + tap, the token's own
-// the last), the path's tokens before the command's rows from the history.
+// The rows at a token's taps, its own the last. The token is at `depth` of a path; path_rows[tap] is the command's row
+// at position depth + tap, and positions before the command come from the history.
 struct GdnConvTaps {
   device const bfloat *row_of[SPLASH_GDN_CONVOLUTION_TAPS];
 };
@@ -49,19 +42,26 @@ inline GdnConvTaps gdn_conv_taps(device const bfloat *packed, uint packed_width,
   return taps;
 }
 
-// The same for a token of the command's rows in order, the path of a
-// prompt's rows.
-inline GdnConvTaps gdn_conv_taps(device const bfloat *packed, uint packed_width, GdnConvHistory history,
-                                 uint token) {
-  constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS, Carried = Taps - 1;
-  uint rows[Taps];
-  for (uint tap = 0; tap < Taps; ++tap)
-    rows[tap] = token + tap - Carried;
-  return gdn_conv_taps(packed, packed_width, history, token, rows);
-}
+// The convolution inputs of a run of a prompt's rows: the rows a state cell carries, then the run's.
+struct GdnConvRows {
+  device const bfloat *carried, *packed;
+  uint conv_dim, packed_width, tokens;
 
-// Causal convolution of one channel over a token's taps, rounded to bf16 and
-// gated by SiLU.
+  // Past the run's end its last row, for kernels that take whole blocks.
+  device const bfloat *at(uint row) const {
+    constexpr uint Carried = SPLASH_GDN_CONVOLUTION_TAPS - 1;
+    return row < Carried ? carried + row * conv_dim
+                         : packed + ulong(min(row - Carried, tokens - 1)) * packed_width;
+  }
+  GdnConvTaps taps(uint token) const {
+    GdnConvTaps taps;
+    for (uint tap = 0; tap < SPLASH_GDN_CONVOLUTION_TAPS; ++tap)
+      taps.row_of[tap] = at(token + tap);
+    return taps;
+  }
+};
+
+// Causal convolution of one channel, rounded to bf16 before the SiLU.
 inline bfloat gdn_conv_silu(GdnConvTaps taps, device const bfloat *conv_weights, uint channel) {
   constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS;
   float value = 0.0f;
@@ -71,9 +71,29 @@ inline bfloat gdn_conv_silu(GdnConvTaps taps, device const bfloat *conv_weights,
   return bfloat(splash_silu(value));
 }
 
-// The gates of one (token, value head): beta = sigmoid(b) and
-// decay = exp(a_scale * softplus(bf16(a + dt_bias))), the softplus rounded to
-// bf16 as the reference does.
+// The same of N consecutive tokens of a run, from `token` on: the same bits, widened.
+template <uint N>
+inline vec<float, N> gdn_conv_tokens(GdnConvRows rows, float4 weights, uint channel, uint token) {
+  constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS;
+  float inputs[N + Taps - 1];
+#pragma clang loop unroll(full)
+  for (uint row = 0; row < N + Taps - 1; ++row)
+    inputs[row] = float(rows.at(token + row)[channel]);
+  vec<float, N> value = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint tap = 0; tap < Taps; ++tap) {
+    vec<float, N> taken;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i)
+      taken[i] = inputs[tap + i];
+    value += taken * weights[tap];
+  }
+  value = vec<float, N>(vec<bfloat, N>(value));
+  return vec<float, N>(vec<bfloat, N>(splash_silu(value)));
+}
+
+// beta = sigmoid(b), decay = exp(a_scale * softplus(bf16(a + dt_bias))), the softplus rounded to bf16 as the
+// reference does.
 struct GdnGates {
   bfloat beta;
   float decay;
@@ -96,44 +116,26 @@ inline GdnGates gdn_gates(device const bfloat *packed_row,
   return gates;
 }
 
-// The position of value head `head` among the GDN output's head blocks: the
-// head itself, or with `tiled` llama.cpp's GGUF order, which puts value head
-// j of every key head next to each other (GDNGatePrefillParams).
+// Where value head `head` lies in the GDN output. `tiled` is llama.cpp's GGUF order, which puts value head j of every
+// key head next to each other.
 template <uint KeyHeads, uint ValueHeads>
 inline uint gdn_output_head(uint head, bool tiled) {
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
   return tiled ? (head % HeadsPerKey) * KeyHeads + head / HeadsPerKey : head;
 }
+template <uint KeyHeads, uint ValueHeads>
+inline uint gdn_value_head(uint output, bool tiled) {
+  constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
+  return tiled ? output % KeyHeads * HeadsPerKey + output / KeyHeads : output;
+}
 
-// Gated RMSNorm of the recurrent row of one task (token, value head), one
-// thread per dimension, stored at the head's output position. Prefill
-// dispatches one task per threadgroup; decode runs gdn_decode_gate, which
-// reproduces these rows bitwise. The norm weights are read in their stored
-// type W: bfloat for an MLX target's, float for a GGUF's F32 norms.
-template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, class W>
-inline void
-gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
-               device const W *norm_weight, device bfloat *hidden, uint task,
-               bool tiled, threadgroup float *scratch, uint thread_index,
-               uint lane, uint simd_group, bool sigmoid_gate = false) {
-  constexpr uint Simdgroups = 4, ZOffset = ConvDim;
-  static_assert(HeadDim == Simdgroups * 32, "one thread per dimension");
-  uint token = task / ValueHeads;
-  uint head = task % ValueHeads;
-  ulong base = ulong(task) * HeadDim;
-  ulong hidden_base =
-      (ulong(token) * ValueHeads +
-       gdn_output_head<KeyHeads, ValueHeads>(head, tiled)) *
-      HeadDim;
-  float value = float(recurrent[base + thread_index]);
-  const float inverse = rms_inverse_of_sums<Simdgroups>(
-      value * value, HeadDim, scratch, thread_index, lane, simd_group);
-  bfloat normalized =
-      bfloat(value * inverse * float(norm_weight[thread_index]));
-  float gate = float(packed[token * PackedWidth + ZOffset + head * HeadDim +
-                            thread_index]);
-  // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
-  float gated = sigmoid_gate ? splash_sigmoid(gate) : splash_silu(gate);
-  hidden[hidden_base + thread_index] = bfloat(float(normalized) * gated);
+// The gated RMSNorm of a value head's 128 dimensions by one simdgroup, four a lane in any split. `column` holds the
+// lane's dimensions lane + 32 i, so that prompt and decode sum the squares in one order. Qwen3.5 gates by silu(z), the
+// Qwen4 architecture by sigmoid(z).
+inline bfloat4 gdn_gated_norm(float4 column, float4 value, float4 weight, float4 z, bool sigmoid_gate) {
+#pragma clang fp reassociate(off)
+  const float4 squares = simd_sum(column * column);
+  const float inverse = rsqrt((((0.0f + squares.x) + squares.y) + squares.z + squares.w) / 128 + kRmsEpsilon);
+  const bfloat4 normalized = bfloat4((value * inverse) * weight);
+  return bfloat4((float4(normalized) * (sigmoid_gate ? float4(1.0f) : z)) / (1.0f + fast::exp2(-1.44269504089f * z)));
 }

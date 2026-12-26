@@ -37,8 +37,7 @@ class LocalServeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SPLASH_PORT", None)
         os.environ["HF_HUB_CACHE"] = str(self.root / "cache")
-        # The preparation the launcher runs records whose each pin is in its
-        # home's Application Support (paths.PIN_OWNERS): the test's, not the
+        # Pin records go to the home's Application Support: the test's, not the
         # account's.
         os.environ["HOME"] = str(self.root / "home")
         keep_stop_signals(self)
@@ -51,9 +50,7 @@ class LocalServeTests(unittest.TestCase):
 
     @staticmethod
     def prepared_towers():
-        """The preparation helper as the launcher runs it, but for the
-        engine's vision-check, which refuses the fixtures' towers
-        (installer_fixtures.prepared_towers)."""
+        """The engine's vision-check refuses the fixtures' towers."""
         run = launcher._run_held
         helper = (
             "import runpy; from unittest import mock; from install import upstream; "
@@ -298,9 +295,6 @@ class LocalPreparationCommandTests(unittest.TestCase):
         )
 
     def test_helper_reports_refusals_and_interruptions_without_a_traceback(self):
-        """A refusal reaches the launcher as a serve record failure, which it
-        reports and records as its own: the reason alone, as the app names the
-        files."""
         for failure, status, refusal in (
             (
                 local.ModelError("bad model"),

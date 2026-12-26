@@ -6,8 +6,6 @@
 
 using namespace metal;
 
-// ---- weight preparation: native GGUF rows -> MDGG0001 planes (metal/abi/QuantFormat.h) ----
-// One thread per (row n, 32-wide K group g) of a chunk the host staged in image order.
 // Word w of the little-endian string of 32 slot values of `bits` bits each (1, 2, 4 or 8).
 static inline uint gguf_bit_word(thread const uchar *slots, uint bits, uint w) {
   const uint per = 32 / bits;
@@ -26,24 +24,21 @@ static inline void gguf_store_pairs(thread const uchar *slots, device uchar *dst
     ((device uint *)dst)[c] = word;
   }
 }
-// A group of a format that keeps its native bytes (metal/abi/QuantFormat.h): group j's plane0 and plane1 bytes of
-// the block from `at0` and `at1` on, and once per block the meta unit from `atMeta`.
+// Group j of a format that keeps its native bytes; the block's meta unit is copied once, with group 0.
 static inline void gguf_copy_native(device const uchar *blk, uint j, constant QuantFormat &f, uint at0, uint at1,
                                     uint atMeta, device uchar *out0, device uchar *out1, device uchar *meta) {
   for (uint i = 0; i < f.plane0_bytes; ++i) out0[i] = blk[at0 + f.plane0_bytes * j + i];
   for (uint i = 0; i < f.plane1_bytes; ++i) out1[i] = blk[at1 + f.plane1_bytes * j + i];
   if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[atMeta + i];
 }
-// Nibbles 0..3 of x at bits 0, 8, 16, 24 to bits 0, 16, 4, 20: four consecutive 4-bit codes as a pair word holds
-// them (gguf_store_pairs).
+// Four consecutive 4-bit codes, at bits 0, 8, 16 and 24 of x, as a pair word holds them.
 static inline uint gguf_nibble_pairs(uint x) {
   return (x & 0xFu) | ((x >> 12) & 0xF0u) | ((x << 8) & 0xF0000u) | ((x >> 4) & 0xF00000u);
 }
-// Group j of a Q4_K (qs at byte 16) or Q5_K (qs at 48, with fifth bits) block from its words: a few shifts a word
-// instead of a byte load and a pack per element. Pair word c is qs words c and 4 + c; the fifth bits, bit j of
-// qh[4k..4k+3] gathered by the multiply, go to slots 8 (k % 4) + 4 (k / 4) on.
+// Pair word c is qs words c and 4 + c; the multiply gathers bit j of qh[4k..4k+3], which goes to slots
+// 8 (k % 4) + 4 (k / 4) on.
 static inline void gguf_repack_k_words(device const uchar *blk, uint qs_at, bool fifth, uint j, device uchar *out0,
-                                       device uchar *out1, device uchar *meta) {
+                                       device uchar *out1) {
   device const uint *qs = (device const uint *)(blk + qs_at + (j / 2) * 32);
   uint4 pairs;
   for (uint c = 0; c < 4; ++c)
@@ -57,12 +52,24 @@ static inline void gguf_repack_k_words(device const uchar *blk, uint qs_at, bool
       bits |= ((((qh[k] >> j) & 0x01010101u) * 0x204081u) >> 21 & 0xFu) << (8 * (k % 4) + 4 * (k / 4));
     *(device uint *)out1 = bits;
   }
-  device const uint *head = (device const uint *)blk;
-  if (j == 0) *(device uint4 *)meta = uint4(head[0], head[1], head[2], head[3]);
 }
-// Group j of an MLX affine (or zero-point) block's codes, from `codes` on, into its planes: element e of group j is code 32 j + e
-// of the codes' bit string. The planes keep its low 2 (2, 3 bits) or 4 bits (4, 5, 6) and the rest as Q2_K, Q3_K,
-// Q4_K, Q5_K and Q6_K do; 8 bits as Q8_0.
+static inline void gguf_copy_k_head(device const uchar *blk, device uchar *meta) {
+  device const uint *head = (device const uint *)blk;
+  *(device uint4 *)meta = uint4(head[0], head[1], head[2], head[3]);
+}
+// A uniform Q4_K block's meta unit, o the fp16 nearest its min over s. Any other block gets a NaN scale, which the
+// loader refuses.
+static inline void gguf_repack_uniform_meta(device const uchar *blk, device uchar *meta) {
+  const uint4 head = *(device const packed_uint4 *)blk;
+  const half2 d = as_type<half2>(head.x);
+  const float min = -float(d.y) * float(head.z & 63);
+  const bool scaled = (head.x & 0x7FFFu) != 0;
+  const half o = scaled ? half(min / float(d.x)) : 0.0h;
+  const bool uniform = quant_uniform_q4k(head.y, head.z, head.w) && (scaled || min == 0.0f);
+  *(device ushort2 *)meta = uniform ? ushort2(head.x, as_type<ushort>(o)) : ushort2(0x7E00);
+}
+// Group j of an MLX affine or zero-point block: element e is code 32 j + e of the bit string at `codes`.
+// The planes split each code into low and high bits as the K-quants of the same width do.
 static inline void gguf_repack_affine_codes(device const uchar *codes, uint fmt, uint j, device uchar *out0,
                                             device uchar *out1) {
   const uint bits = quant_affine_bits(fmt), low = bits == 8 ? 8 : bits <= 3 ? 2 : 4;
@@ -77,15 +84,42 @@ static inline void gguf_repack_affine_codes(device const uchar *codes, uint fmt,
   if (low == 4) gguf_store_pairs(lo, out0); else gguf_store_bits(lo, low, out0);
   if (bits != low) gguf_store_bits(hi, bits - low, out1);
 }
-// Group j of 4-bit codes whose element e is in bits 4 (e % 2) of byte e / 2 of the group's 16 bytes from `codes`
-// on (NVFP4's, and MXFP4's as MLX packs it).
+// Group j of 4-bit codes, element e in bits 4 (e % 2) of byte e / 2 of the group's 16 bytes.
 static inline void gguf_repack_nibbles(device const uchar *codes, uint j, device uchar *out0) {
   uchar lo[32];
   for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = (codes[16 * j + e / 2] >> (4 * (e % 2))) & 15;
   gguf_store_bits(lo, 4, out0);
 }
-// Where group g of row n of a tensor of G groups a row in format f writes: its plane0 and plane1 units and its
-// block's meta unit, each plane [rows / QUANT_TILE_ROWS][units][QUANT_TILE_ROWS].
+// The sign word of an IQ3_XXS or IQ2_XXS group: 7 signs of elements 8l..8l+6 at bit 7l, the scale at bit 28.
+// Cycle l starts at the scale's bit l and turns at each negated element.
+static inline uint gguf_xxs_word(device const uchar *bytes) {
+  const uint native = uint(bytes[0]) | uint(bytes[1]) << 8 | uint(bytes[2]) << 16 | uint(bytes[3]) << 24;
+  uint word = 0;
+  for (uint l = 0; l < 4; ++l) {
+    const uint signs = (native >> (7 * l)) & 127, all = signs | (popcount(signs) & 1) << 7;
+    uint bit = (native >> (28 + l)) & 1;
+    word |= bit << l;
+    for (uint step = 1; step < 8; ++step) {
+      bit ^= (all >> (step < 4 ? 2 * step : 2 * step - 7)) & 1;
+      word |= bit << (4 * step + l);
+    }
+  }
+  return word;
+}
+// A group's 8-bit codes, each with the bits of `flip` turned, into split planes (GGUF_FMT_SPLIT).
+static inline void gguf_repack_split(device const uchar *codes, uchar flip, device uchar *leading, device uchar *last) {
+  uchar low[32], fifth[32], two[32], third[32];
+  for (uint e = 0; e < 32; ++e) {
+    const uchar code = codes[e] ^ flip;
+    const uint slot = quant_slot(e);
+    low[slot] = (code >> 3) & 15, fifth[slot] = code >> 7, two[slot] = code & 3, third[slot] = (code >> 2) & 1;
+  }
+  gguf_store_pairs(low, leading);
+  gguf_store_bits(fifth, 1, leading + 16);
+  gguf_store_bits(two, 2, last);
+  gguf_store_bits(third, 1, last + 8);
+}
+// Where group g of row n writes; each plane is [rows / QUANT_TILE_ROWS][units][QUANT_TILE_ROWS].
 struct GgufRepackOutput {
   device uchar *out0, *out1, *meta;
 };
@@ -95,30 +129,44 @@ static inline GgufRepackOutput gguf_repack_output(constant QuantFormat &f, uint 
   return {plane0 + quant_tile_index(n, g, G) * f.plane0_bytes, plane1 + quant_tile_index(n, g, G) * f.plane1_bytes,
           meta_plane + quant_tile_index(n, b, G / f.meta_groups) * f.meta_bytes};
 }
-// Group g (32 wide) of row n of a tensor of G groups a row in format fmt: its native row from `row` on, written
-// into its plane0, plane1 and meta planes, each [rows / QUANT_TILE_ROWS][units][QUANT_TILE_ROWS]. Q4_K and Q5_K
-// blocks are read as words, Q2_0's, PQ2_0's and the 16-bit formats' as halfwords: their sizes are multiples of
-// those, and rows are whole blocks after a tensor start on 8 bytes, in the file (model/GgufFile.cpp) and in the
-// staging (pages of buffers bound at offset 0).
-static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, uint n, uint g, device uchar *plane0,
+// Reads some formats as words or halfwords: a GGUF's tensors start on 8 bytes, a safetensors file's 16-bit rows on 2
+// (storedRepackRows), and block sizes are multiples of the unit read.
+static inline void gguf_repack_group(device const uchar *row, uint layout, uint G, uint n, uint g, device uchar *plane0,
                                      device uchar *plane1, device uchar *meta_plane) {
+  const uint fmt = layout & (GGUF_FMT_Q4K_UNIFORM - 1);
   constant QuantFormat &f = kQuantFormats[fmt];
   const uint b = g / f.meta_groups, j = g % f.meta_groups;   // native block b holds meta unit b
   device const uchar *blk = row + ulong(b) * f.block_bytes;
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
   device uchar *out0 = o.out0, *out1 = o.out1, *meta = o.meta;
+  if (layout == GGUF_FMT_Q4K_UNIFORM) {
+    gguf_repack_k_words(blk, 16, false, j, out0, out1);
+    meta = meta_plane + quant_tile_index(n, b, G / f.meta_groups) * QUANT_UNIFORM_META_BYTES;
+    if (j == 0) gguf_repack_uniform_meta(blk, meta);
+    return;
+  }
+  if (layout != fmt) {
+    const uint unit = f.block_bytes - f.block_elements;   // the codes follow the meta unit
+    gguf_repack_split(blk + unit + 32 * j, fmt == GGUF_FMT_Q80 ? 128 : 0,
+                      plane0 + quant_tile_index(n, g, G) * QUANT_LEADING_BYTES,
+                      plane1 + quant_tile_index(n, g, G) * QUANT_TRAILING_BYTES);
+    if (j == 0) for (uint i = 0; i < unit; ++i) meta[i] = blk[i];
+    return;
+  }
   uchar lo[32], hi[32];   // per slot: the (low) code and its high bits
-  if (quant_affine_format(fmt) || quant_zero_point_format(fmt)) {   // MLX affine {s, z, codes}, zero-point {meta, codes}
+  if (quant_affine_format(fmt) || quant_zero_point_format(fmt)) {   // affine {s, z, codes}, zero-point {meta, codes}
     gguf_repack_affine_codes(blk + 4, fmt, j, out0, out1);
     if (j == 0) for (uint i = 0; i < 4; ++i) meta[i] = blk[i];
     return;
   }
   switch (fmt) {
     case GGUF_FMT_Q4K:
-      gguf_repack_k_words(blk, 16, false, j, out0, out1, meta);
+      gguf_repack_k_words(blk, 16, false, j, out0, out1);
+      if (j == 0) gguf_copy_k_head(blk, meta);
       break;
     case GGUF_FMT_Q5K:
-      gguf_repack_k_words(blk, 48, true, j, out0, out1, meta);
+      gguf_repack_k_words(blk, 48, true, j, out0, out1);
+      if (j == 0) gguf_copy_k_head(blk, meta);
       break;
     case GGUF_FMT_IQ4XS: {
       for (uint l = 0; l < 16; ++l) { const uchar q = blk[8 + 16 * j + l]; lo[quant_slot(l)] = q & 15; lo[quant_slot(16 + l)] = q >> 4; }
@@ -160,9 +208,9 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) { for (uint i = 0; i < 4; ++i) meta[i] = blk[80 + i]; for (uint i = 0; i < 16; ++i) meta[4 + i] = blk[i]; }
       break;
     }
-    case GGUF_FMT_PQ20: case GGUF_FMT_Q20: {   // block_pq2_0 {d, qs[32]}, block_q2_0 {d, qs[16]}: element e of group
-                                               // j is bits 2 (e % 4) of qs[8 j + e / 4], so qs byte k goes whole to
-                                               // word k / 2 % 2 at bit 16 (k % 2) + 8 (k / 4)
+    case GGUF_FMT_PQ20: case GGUF_FMT_Q20: {
+      // {d, qs}: element e of group j is bits 2 (e % 4) of qs[8 j + e / 4], so qs byte k goes whole to
+      // word k / 2 % 2 at bit 16 (k % 2) + 8 (k / 4).
       device const ushort *qs = (device const ushort *)(blk + 2 + 8 * j);
       const uint q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
       *(device uint2 *)out0 = uint2((q0 & 0xFFu) | (q2 & 0xFFu) << 8 | (q0 >> 8) << 16 | (q2 >> 8) << 24,
@@ -191,20 +239,30 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       break;
     }
     case GGUF_FMT_FP8: case GGUF_FMT_FP8128: case GGUF_FMT_MXFP8: {
-      // the meta unit (FP8's g, MXFP8's e), then E4M3 values[256, 128 or 32]
+      // The meta unit (FP8's g, MXFP8's e), then E4M3 values.
       for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = blk[f.meta_bytes + 32 * j + e];
       gguf_store_bits(lo, 8, out0);
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];
       break;
     }
     case GGUF_FMT_BF16: case GGUF_FMT_F16: case GGUF_FMT_BF1664: case GGUF_FMT_F1664: {
-      // 256 values (64 in the 64-element forms), element e of group j value 32 j + e; no scale: g = 1
+      // Element e of group j is value 32 j + e. No scale is stored: g = 1.
       device const ushort *values = (device const ushort *)blk + 32 * j;
       for (uint e = 0; e < 32; ++e) ((device ushort *)out0)[quant_slot(e)] = values[e];
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }
-    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS:   // {d, qs[64 | 32], signs and scales[32] | scales[8]}
+    case GGUF_FMT_IQ3XXS:   // {d, qs[64], signs and scales[32]}: entry t covers elements 4t..4t+3
+      for (uint c = 0; c < 4; ++c) { out0[2 * c] = blk[2 + 8 * j + c]; out0[2 * c + 1] = blk[6 + 8 * j + c]; }
+      *(device uint *)(out0 + 8) = gguf_xxs_word(blk + 66 + 4 * j);
+      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
+      break;
+    case GGUF_FMT_IQ2XXS:   // {d, {qs[4], signs and scale}[8]}: entry l covers elements 8l..8l+7
+      for (uint h = 0; h < 2; ++h) { out0[2 * h] = blk[2 + 8 * j + h]; out0[2 * h + 1] = blk[4 + 8 * j + h]; }
+      *(device uint *)(out0 + 4) = gguf_xxs_word(blk + 6 + 8 * j);
+      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
+      break;
+    case GGUF_FMT_IQ2XS:   // {d, qs[32], scales[8]}
       gguf_copy_native(blk, j, f, 2, 66, 0, out0, out1, meta);
       break;
     case GGUF_FMT_IQ1S:   // {d, qs[32], qh[8] (16-bit)}
@@ -234,10 +292,8 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
   }
 }
 
-// Group g of row n of an MLX affine, MXFP4 or MXFP8 tensor of G groups a row in format fmt, from its planes as stored
-// (model/GgufPreparation.hpp storedPlanes): its codes, scales and biases from `codes`, `scales` and `biases` on,
-// `bytes[p]` a row of each, into its planes as gguf_repack_group writes those of the native block that
-// readSafetensorsRows (model/GgufPreparation.cpp) builds of them, bit for bit.
+// The same for an MLX affine, MXFP4 or MXFP8 tensor kept as stored planes; `bytes[p]` is plane p's bytes per row.
+// Must give the same bits as repacking the native block built from those planes.
 static inline void gguf_repack_stored_group(device const uchar *codes, device const uchar *scales,
                                             device const uchar *biases, constant uint *bytes, uint fmt, uint G,
                                             uint n, uint g, device uchar *plane0, device uchar *plane1,
@@ -264,6 +320,7 @@ static inline void gguf_repack_stored_group(device const uchar *codes, device co
   }
 }
 
+// Native GGUF rows into planes, one thread per row n and 32-wide K group g.
 kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
                         constant GgufRepackParams &p [[buffer(2)]], uint t [[thread_position_in_grid]]) {
   const uint G = p.input_size / 32;
@@ -272,16 +329,8 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
   gguf_repack_group(src + ulong(n) * p.src_row_bytes, p.fmt, G, n, g, dst, dst + p.dst_plane1, dst + p.dst_meta);
 }
 
-// Streamed experts into their slots (model/ExpertStore.cpp): threadgroup (x, y, z) repacks, as gguf_repack does, the
-// (row, 32-wide K group) pairs of one QUANT_TILE_ROWS-row tile and MOE_EXPERT_LOAD_SPAN groups of projection z of job
-// y, from the rows the host staged for it, its native rows or its stored planes from staging + its sources on
-// (metal/abi/MoE.h), into the planes of slot slots[y], in the chunks of the table at the index after the parameters
-// (moe_expert_chunk). Thread i takes row i % QUANT_TILE_ROWS of the tile and every
-// (MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS)-th group of the span from i / QUANT_TILE_ROWS: a SIMD group's stores
-// are consecutive units of the tile's planes, and each row's span of staged bytes is read by one threadgroup. A grid
-// of a pair a thread in row order instead stores 32 units a tile row apart and reads a row from many threadgroups;
-// past what the caches hold (a prefill's hundreds of experts) that cost about 4x a copy of the bytes, against
-// 1.1-1.4x in this order. The grid's jobs are the host's (an indirect grid it writes in the step before).
+// Streamed experts into their slots. Threads run over one tile's rows first, so that a SIMD group writes consecutive
+// units and one threadgroup reads each row's span: plain row order is several times slower past the caches.
 kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device const uint *slots [[buffer(1)]],
                             device const ulong *sources [[buffer(2)]], constant MoeExpertLoadParams &p [[buffer(3)]],
                             constant ulong *chunks [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],

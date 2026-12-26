@@ -26,10 +26,7 @@ enum Preference {
     static let olderServerPort = "serverPort"
 }
 
-/// How a model starts: `splash serve --model MODEL --port PORT --offline` and the launch options
-/// set, each an option of `LaunchOption.all`; one not set is the server's default. The API key is
-/// kept in the Keychain (`AppState` reads and writes it) and reaches the server in its environment,
-/// never its command line.
+/// How a model starts. The API key reaches the server in its environment, never its command line.
 struct ServeSettings: Equatable {
     static let defaultPort = 8000
 
@@ -37,18 +34,13 @@ struct ServeSettings: Equatable {
     /// `splash serve` takes otherwise.
     var values: [String: String] = [:]
     var apiKey: String?
-    /// The files of model files on this Mac that only their own start passes: a GGUF's vision
-    /// projector (`--mmproj`), which Text only leaves out (`textOnly`), and a draft in place of its
-    /// family's (`--draft-model`).
+    /// The files chosen for the model: a vision projector for model files on this Mac, and a draft.
     var projector: String?
     var draft: String?
     var lora: String?
     /// A template overrides rendering at launch, for both local and downloaded models.
     var chatTemplate: String?
-    /// Whether the model takes Weights (`--weights`), as one does whose 16-bit weights Auto loads
-    /// in 8 bits (`ModelFamily.weights`), which its start's settings say (`AppState.settings`):
-    /// what a start that ran out of this Mac's memory with them as stored can set
-    /// (`Server.problem`).
+    /// Whether the model takes `--weights`, which can help a start that ran out of memory (`Server.problem`).
     var takesWeights = false
 
     /// Whether the model starts without its vision, as Text only has it (`--language-only`), which
@@ -124,10 +116,7 @@ struct ServeSettings: Equatable {
         return URL(string: "http://\(localName):\(port)")!
     }
 
-    /// The ID the API reports for the model files at `path`: local/ and the file's or folder's name,
-    /// made a repository name as the server takes one: each run of other characters than letters,
-    /// digits and _ becomes one -, unless it is a single . or -; neither begins or ends the name, of
-    /// at most 96 characters, nor does .git end it.
+    /// The ID the API reports for the model files at `path`, made of their name as the server makes it.
     static func localID(_ path: String) -> String {
         var name = URL(filePath: path).lastPathComponent
         if name.hasSuffix(".gguf") { name.removeLast(5) }
@@ -143,9 +132,7 @@ struct ServeSettings: Equatable {
         apiKey.map { ["SPLASH_API_KEY": $0] } ?? [:]
     }
 
-    /// The options a model of `family` starts with: those set but the ones it does not take
-    /// (`ModelFamily.takes`), whose values stay kept for a model that does, and the ones set to
-    /// the family's own default (`ModelFamily.standard`), which a start need not pass.
+    /// The options a start of a model of `family` passes: not those it does not take, nor those at its own default.
     func usable(by family: ModelFamily) -> ServeSettings {
         ServeSettings(values: values.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
                       apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate)
@@ -159,9 +146,7 @@ struct ServeSettings: Equatable {
             || families.contains { usable(by: $0).values != values }
     }
 
-    /// These options with the ones a model of `family` can use, those the card shows, back at their
-    /// defaults; values kept for the others stay, for a model that can use them, and the API key,
-    /// which is no default's to replace.
+    /// With the options a model of `family` can use back at their defaults.
     func defaults(for family: ModelFamily) -> ServeSettings {
         ServeSettings(values: values.filter { !family.uses($0.key) }, apiKey: apiKey)
     }
@@ -188,11 +173,7 @@ struct ServeSettings: Equatable {
         [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384].filter { $0 < memory }
     }
 
-    /// The concurrency limits the menu offers on a Mac with `memory` GB besides the default's 4:
-    /// 32 and 64 only past 36 GB, as every lane takes memory. A start holds each lane's share of the
-    /// decode arena whether it runs a request or not (its logits, masks and tables), and a running
-    /// request its lane's state, its cells' recurrent-state tapes among it. A model running says
-    /// how many its memory runs at typical contexts (`Server.Concurrency`).
+    /// What the menu offers besides the default's 4: 32 and 64 only past 36 GB, as every lane takes memory.
     static func concurrencyLimits(memory: Int) -> [Int] {
         [1, 2, 8, 16, 32, 64].filter { $0 <= 16 || memory > 36 }
     }
@@ -204,13 +185,7 @@ struct ServeSettings: Equatable {
     static let leastQueueSize = 32
 }
 
-/// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
-/// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
-/// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
-/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--lora`, `--chat-template-file`)
-/// and `--reasoning-effort`, left to the command line. `--loop-adapter`
-/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
-/// start fetches before the server starts offline (`Server`).
+/// An option of the Server screen; `all` leaves out those the app sets, those of one model, and `--reasoning-effort`.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -308,30 +283,14 @@ struct LaunchOption: Identifiable, Sendable {
         return items.flatMap { $0.hasPrefix("-") ? ["\(flag)=\($0)"] : [flag, $0] }
     }
 
-    /// The choices its menu offers for a model of `family`: those its models take, but the one
-    /// that is the family's default, which the menu's default item names (`standard(for:)`).
-    func choices(for family: ModelFamily) -> [(value: String, title: String)] {
-        guard case .choice(_, let choices, _) = kind else { return [] }
-        // Thinking for a model whose efforts all render alike: its one other state.
-        if flag == ModelFamily.effort, family.efforts() == [ModelFamily.thinkingOn], family.reasoning?.efforts.isEmpty == true {
-            return [(ModelFamily.thinkingOn, "Thinking")]
-        }
-        // Thinking's efforts in the model's order.
-        if flag == ModelFamily.effort, let efforts = family.efforts() {
-            return efforts.compactMap { effort in choices.first { $0.value == effort } }
-        }
-        return choices.filter { family.takes(flag, $0.value) && $0.value != family.standard(flag) }
-    }
-
-    /// What its menu calls the default for a model of `family`: the choice that is the family's
-    /// default, where the default is the family's, else its own name for it.
-    func standard(for family: ModelFamily) -> String {
-        guard case .choice(let standard, let choices, _) = kind else { return "" }
-        // Thinking for a model that thinks unasked and whose efforts all render alike.
-        if flag == ModelFamily.effort, let reasoning = family.reasoning, reasoning.efforts.isEmpty, reasoning.thinks != false {
-            return "Thinking"
-        }
-        return choices.first { $0.value == family.standard(flag) }?.title ?? standard
+    /// What its menu offers for a model of `family`: the values its models take, nil the default, which stands first
+    /// under the option's own name for it where it is none of them.
+    func choices(for family: ModelFamily) -> [(value: String?, title: String)] {
+        guard case .choice(let standard, let all, _) = kind else { return [] }
+        let levels = flag == ModelFamily.effort ? family.reasoning?.levels : nil
+        let choices = (levels ?? all.filter { family.takes(flag, $0.value) })
+            .map { (value: $0.value == family.standard(flag) ? nil : $0.value, title: $0.title) }
+        return choices.contains { $0.value == nil } ? choices : [(value: nil, title: standard)] + choices
     }
 
     /// Whether `value` is one this option takes: a choice, or a value typed in as its field shows it.
@@ -352,25 +311,41 @@ struct LaunchOption: Identifiable, Sendable {
     }
 }
 
-/// What the models of one family make of the launch options, as the runtime reports it for each
-/// family (`install/families.py`): the flags of the options none of them can use, which the Server
-/// screen leaves out and a start doesn't pass, and the context they serve: their own window, and
-/// the most past it, as far as YaRN stretches it; a longer context length set stays kept for a
-/// model that serves it, and a start passes Auto. Every option is used by a family not known.
-/// What a model's own chat template makes of the reasoning efforts, as its server reports it at
-/// `/v1/models` and its installation records it: whether a request that sends none thinks, the
-/// efforts the template renders differently (none where they all render alike), and the one it
-/// renders for a request that sends none.
+/// What a chat template makes of the efforts: whether a request naming none thinks, those it renders apart, and its default.
 struct ModelReasoning: Decodable, Hashable, Sendable {
+    /// Nil where the model decides.
     var thinks: Bool?
+    /// Least first, without none; empty where thinking is only on or off.
     var efforts: [String] = []
+    /// The one of `efforts` that a request naming none gets, nil for none of them; the menus read `initial`.
     var standard: String?
 
     enum CodingKeys: String, CodingKey {
         case thinks, efforts, standard = "default"
     }
+
+    /// The menus' choices, from the most effort to none; medium stands for all that render alike.
+    var levels: [(value: String, title: String)] {
+        (efforts.isEmpty ? [(value: "medium", title: "Thinking")] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
+            + [(value: "none", title: Self.title("none"))]
+    }
+
+    /// The effort of `levels` that a request naming none gets; nil where that is none of them.
+    var initial: String? { thinks == false ? "none" : efforts.isEmpty ? "medium" : standard }
+
+    /// What `levels` lists `effort` as: any that turns on a thinking that is only on or off, as medium.
+    func level(_ effort: String) -> String { efforts.isEmpty && effort != "none" ? "medium" : effort }
+
+    static func title(_ effort: String) -> String {
+        switch effort {
+        case "none": "No Thinking"
+        case "xhigh": "Extra High"
+        default: effort.capitalized
+        }
+    }
 }
 
+/// What the models of one family make of the launch options, as `install/families.py` reports it.
 struct ModelFamily: Decodable, Equatable, Sendable {
     var unusable: Set<String> = []
     var contextTokens: Int?
@@ -378,6 +353,8 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The repositories of the drafts the family named before its own, as `former_drafts`: an
     /// installation of one awaits the family's (`AppState.awaitingDraft`); nil for a family not known.
     var formerDrafts: [String]?
+    /// How many kinds of source its vision tower loads from (`InstalledModel.refusedTowerSources`); nil for a family not known.
+    var towerSources: Int?
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
@@ -391,7 +368,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--ple-file-cache"])
 
     enum CodingKeys: String, CodingKey {
-        case formerDrafts = "former_drafts"
+        case formerDrafts = "former_drafts", towerSources = "tower_sources"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
         case kvFormats = "kv_formats"
     }
@@ -401,8 +378,6 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 
     /// The option that sets how much a model thinks for requests that don't say.
     static let effort = "--default-reasoning-effort"
-    /// The effort Thinking passes to turn on the thinking of a model whose efforts all render alike.
-    static let thinkingOn = "medium"
 
     /// This family for a model whose chat template makes `reasoning` of the efforts.
     func thinking(_ reasoning: ModelReasoning?) -> ModelFamily {
@@ -411,37 +386,16 @@ struct ModelFamily: Decodable, Equatable, Sendable {
         return family
     }
 
-    /// The value its models start with where the option `flag` is not set, for an option whose
-    /// default is the family's or the model's: `--activations`, and Thinking where the model's
-    /// template renders a request that sends no effort like one of its efforts, or doesn't think.
-    /// nil for any other.
+    /// What its models start with where `flag` is not set, for an option whose default is theirs; nil for any other.
     func standard(_ flag: String) -> String? {
-        if flag == "--activations" { return activations ?? "auto" }
-        guard flag == Self.effort, let reasoning else { return nil }
-        return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
+        switch flag {
+        case "--activations": activations ?? "auto"
+        case Self.effort: reasoning?.initial
+        default: nil
+        }
     }
 
-    /// The efforts Thinking offers besides its default for the model picked, as its template
-    /// renders them, in the Chat's order: each effort it renders differently from the most to the
-    /// least, then No Thinking; or where they all render alike the one other state, thinking on or
-    /// off. nil where its record doesn't say.
-    func efforts() -> [String]? {
-        guard let reasoning else { return nil }
-        if reasoning.efforts.isEmpty { return [reasoning.thinks == false ? Self.thinkingOn : "none"] }
-        return (reasoning.efforts.reversed() + ["none"]).filter { $0 != standard(Self.effort) }
-    }
-
-    /// Where the default stands among the choices of the option `flag`'s menu: first, but for
-    /// Thinking of a model whose record says its efforts, where it stands in their order.
-    func standardIndex(_ flag: String) -> Int {
-        guard flag == Self.effort, let reasoning else { return 0 }
-        if reasoning.efforts.isEmpty { return reasoning.thinks == false ? 1 : 0 }
-        return (reasoning.efforts.reversed() + ["none"]).firstIndex { $0 == standard(flag) } ?? 0
-    }
-
-    /// This family for a model whose weights `--weights auto` loads otherwise or not (`quantizable`;
-    /// nil where its record doesn't say, as before a start of 1.7.4 has assembled it, and for no
-    /// model): only one with weights to load otherwise can use `--weights`.
+    /// Only a model with weights that `--weights auto` loads otherwise can use `--weights`.
     func weights(quantizable: Bool?) -> ModelFamily {
         var family = self
         if quantizable != true { family.unusable.insert("--weights") }
@@ -454,11 +408,11 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// Whether its models take `value` for the option `flag`: one they can use, and no refusal;
-    /// for Thinking, an effort the model picked has (`efforts`), or its default.
+    /// for Thinking, one of the levels of the model picked.
     func takes(_ flag: String, _ value: String) -> Bool {
         guard uses(flag), refusal(flag, value) == nil else { return false }
-        guard flag == Self.effort, let efforts = efforts() else { return true }
-        return efforts.contains(value) || standard(flag) == value
+        guard flag == Self.effort, let reasoning else { return true }
+        return reasoning.levels.contains { $0.value == value }
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
@@ -623,7 +577,7 @@ extension LaunchOption {
                           custom: nil)),
         LaunchOption(
             flag: "--verify-rows", title: "Prefer repeatable output",
-            help: "Verify the full draft at each step. This can slow replies. Changes in cache or workload can still affect output.",
+            help: "Verify a fixed number of drafted tokens at each step. This can slow replies. Changes in cache or workload can still affect output.",
             section: .inference, kind: .choice(standard: "Off", choices: [("all", "On")], custom: nil)),
         LaunchOption(
             flag: "--disable-ane", title: "Neural Engine for long prompts",
@@ -636,7 +590,7 @@ extension LaunchOption {
             requires: [Requirement("Turn on “Neural Engine for long prompts”.") { $0["--disable-ane"] != "true" }]),
         LaunchOption(
             flag: "--activations", title: "Activation precision",
-            help: "Auto uses 8-bit activations for some operations on M5 and newer Macs to improve speed. Choose 16-bit to avoid this loss of precision.",
+            help: "Auto uses 8-bit activations for some operations on M5 and newer Macs to improve speed. There it also rounds the residual streams of Qwen4 and Qwen3.8-Flash-Next. Choose 16-bit to avoid this loss of precision.",
             section: .inference, kind: .choice(standard: "Auto", choices: [("auto", "Auto"), ("bf16", "16-bit")], custom: nil)),
     ]
 
@@ -684,8 +638,8 @@ extension LaunchOption {
             help: "Used when a request leaves the thinking level unspecified. Chat has its own setting.",
             section: .api,
             kind: .choice(standard: "Model’s Default",
-                          choices: [("none", "No Thinking"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"),
-                                    ("high", "High"), ("xhigh", "Extra High"), ("max", "Max")], custom: nil)),
+                          choices: ["none", "minimal", "low", "medium", "high", "xhigh", "max"].map { ($0, ModelReasoning.title($0)) },
+                          custom: nil)),
         LaunchOption(
             flag: "--thinking-token-budget", title: "Thinking token limit",
             help: "Limit how many tokens the model can spend thinking unless the request specifies its own limit.",
@@ -717,9 +671,7 @@ extension LaunchOption {
             flag: "--sampling-default", title: "Sampling defaults",
             help: "The sampling of requests that set none; the Server page shows a field for each setting (`Sampling`).",
             section: .api,
-            kind: .text(Value(prompt: "temperature=0.7",
-                              message: "Name=value pairs, split at commas, each name one of \(samplingNames.formatted(.list(type: .or))); top_k a whole number.",
-                              parse: { samplingDefaults($0) }), list: true)),
+            kind: .text(Value(prompt: "temperature=0.7", message: "", parse: { samplingDefaults($0) }), list: true)),
     ]
 
     private static let requests: [LaunchOption] = [
@@ -779,12 +731,12 @@ extension LaunchOption {
     /// What the options of the SSD cache need: the cache itself.
     private static let ssdCache = Requirement("Turn on the SSD cache by choosing a size.") { $0["--max-cache-disk"] != "0" }
 
-    /// A size typed in, as `splash serve` takes one: bytes, or a number with K, M or G.
+    /// A size typed in: a number with K, M or G, or bytes as `splash serve` takes them, from a million on.
     private static func size(example: String) -> Value {
         Value(prompt: example, message: "A size with K, M or G, such as \(example).",
               parse: { text in
                   let value = text.trimmingCharacters(in: .whitespaces).uppercased().replacing(/\s+/, with: "")
-                  return value.wholeMatch(of: /\d+(\.\d+)?[KMG]|\d+/) != nil ? value : nil
+                  return value.wholeMatch(of: /\d+(\.\d+)?[KMG]|\d{7,}/) != nil ? value : nil
               },
               title: { $0.replacing(/([KMG])$/) { " \($0.1)B" } })
     }
@@ -798,17 +750,12 @@ extension LaunchOption {
               })
     }
 
-    /// The sampling settings server/serve_options.py's `parse_sampling_default` takes.
-    private static let samplingNames = ["temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty", "repetition_penalty", "min_p"]
-
-    /// `text` as name=value pairs split at commas and spaces, each a sampling setting and a number,
-    /// a whole one for top_k, as the server parses them, or nil for anything else. The server
-    /// refuses a value out of a setting's range as it starts.
+    /// Pairs of a sampling setting and a number, or nil; the server refuses a value out of range.
     private static let samplingDefaults: @Sendable (String) -> String? = { text in
         let pairs = items(text)
         let valid = pairs.allSatisfy { pair in
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2, samplingNames.contains(String(parts[0])) else { return false }
+            guard parts.count == 2, (Sampling.main + Sampling.more).contains(where: { $0.name == parts[0] }) else { return false }
             return parts[0] == "top_k" ? Int(parts[1]) != nil : Double(parts[1]) != nil
         }
         return !pairs.isEmpty && valid ? pairs.joined(separator: ", ") : nil
@@ -820,9 +767,7 @@ extension LaunchOption {
     }
 }
 
-/// The sampling settings of `--sampling-default`, which the Server page shows a field each: what a
-/// request that names none gets. They are kept as the option keeps them, name=value pairs split
-/// at commas, so that what 1.7.3's one field kept reads into the fields.
+/// The settings of `--sampling-default`, a field each on the Server page, kept as name=value pairs split at commas.
 enum Sampling {
     struct Setting: Identifiable, Sendable {
         let name: String
@@ -830,8 +775,7 @@ enum Sampling {
         let help: String
         /// The value that leaves the model's choice as it is, which a family that publishes none has.
         let neutral: String
-        /// What the server takes for it, as its refusal says, and whether a number is that.
-        let message: String
+        /// Whether the server takes a number for it.
         let accepts: @Sendable (Double) -> Bool
         var id: String { name }
     }
@@ -839,22 +783,22 @@ enum Sampling {
     /// Those shown first, whose defaults a model's family publishes.
     static let main = [
         Setting(name: "temperature", title: "Temperature", help: "How freely the model picks its words: 0 always takes the likeliest, higher values vary more.",
-                neutral: "1", message: "A number from 0 to 2.", accepts: { 0...2 ~= $0 }),
+                neutral: "1", accepts: { 0...2 ~= $0 }),
         Setting(name: "top_p", title: "Top P", help: "Picks only among the likeliest words that together make up this share of the probability.",
-                neutral: "1", message: "A number above 0, up to 1.", accepts: { $0 > 0 && $0 <= 1 }),
+                neutral: "1", accepts: { $0 > 0 && $0 <= 1 }),
         Setting(name: "top_k", title: "Top K", help: "Picks only among this many of the likeliest words; 0 sets no limit.",
-                neutral: "0", message: "A whole number, 0 for no limit.", accepts: { $0 >= -1 && $0 == $0.rounded() }),
+                neutral: "0", accepts: { $0 >= -1 && $0 == $0.rounded() }),
     ]
     /// The others, under More sampling options.
     static let more = [
         Setting(name: "presence_penalty", title: "Presence penalty", help: "Makes words already used less likely, however often they were.",
-                neutral: "0", message: "A number from -2 to 2.", accepts: { -2...2 ~= $0 }),
+                neutral: "0", accepts: { -2...2 ~= $0 }),
         Setting(name: "frequency_penalty", title: "Frequency penalty", help: "Makes words less likely the more often they were used.",
-                neutral: "0", message: "A number from -2 to 2.", accepts: { -2...2 ~= $0 }),
+                neutral: "0", accepts: { -2...2 ~= $0 }),
         Setting(name: "repetition_penalty", title: "Repetition penalty", help: "Divides the likelihood of words already in the conversation; 1 changes nothing.",
-                neutral: "1", message: "A number above 0.", accepts: { $0 > 0 }),
+                neutral: "1", accepts: { $0 > 0 }),
         Setting(name: "min_p", title: "Min P", help: "Drops words less likely than this share of the likeliest one.",
-                neutral: "0", message: "A number from 0 to 1.", accepts: { 0...1 ~= $0 }),
+                neutral: "0", accepts: { 0...1 ~= $0 }),
     ]
 
     /// The settings kept in `stored`, the option's value, by name.
@@ -881,9 +825,7 @@ enum Sampling {
         return setting.name == "top_k" ? Int(exactly: number).map(String.init) : text
     }
 
-    /// What `setting`'s empty field shows for a model of `family`: the value its requests get, its
-    /// family's published one or the neutral one; Off for no top_k limit; for a family not known,
-    /// that the model's default applies.
+    /// What `setting`'s empty field shows: the value `family` gives it, or that the model's default applies.
     static func placeholder(_ setting: Setting, _ family: ModelFamily) -> String {
         guard main.contains(where: { $0.name == setting.name }) else { return setting.neutral }
         guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
@@ -892,26 +834,19 @@ enum Sampling {
     }
 }
 
-/// How much of the time the model may keep the GPU busy, in percent (`--gpu-share`), which the
-/// model running takes at once (`Server.share`). High Performance uses 100 by default. The
-/// lowest preset matches LEAST_GPU_SHARE_PERCENT in the server.
+/// `--gpu-share`, in percent; the lowest preset is the server's LEAST_GPU_SHARE_PERCENT.
 enum GpuShare {
     static let least = 50
     static let presets = [(value: "75", title: "Balanced"), (value: String(least), title: "Power Saver")]
 }
 
-/// How far apart, in tokens, the SSD cache writes a conversation's earlier turns
-/// (`--cache-history-spacing`): `splash serve`'s default and floor, serve_options.py's
-/// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING, which a test holds these to
-/// (ServeSettingsTests), and dev/tests/server/test_serve_options.py those to the engine's.
+/// `--cache-history-spacing`, in tokens: serve_options.py's default and floor, which a test holds these to.
 enum HistorySpacing {
     static let standard = 8192
     static let floor = 4096
 }
 
-/// The decode gap targets `--decode-gap` takes, in milliseconds: `splash serve`'s default,
-/// serve_options.py's DEFAULT_DECODE_GAP_MS, and the longest, the engine's loop-stall budget,
-/// server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds these to.
+/// `--decode-gap`, in milliseconds: serve_options.py's default and the engine's loop-stall budget, which a test pins.
 enum DecodeGap {
     static let standard = 500
     static let most = 30_000
@@ -958,9 +893,7 @@ enum ContextLength {
         "Past the model’s own window\(window.map { ", \(figure($0))," } ?? "") it stretches it with YaRN, which changes answers at every length."
     }
 
-    /// The most context `splash serve` takes, its MAX_CONTEXT_TOKENS, which a test holds this
-    /// to (ServeSettingsTests); dev/tests/install/test_families.py holds that to the most any
-    /// family serves.
+    /// The most context `splash serve` takes, its MAX_CONTEXT_TOKENS, which a test holds this to.
     static let ceiling = 1_048_576
 
     /// A length typed as `--max-context` takes it: a token count, with K for 1024 tokens or M for

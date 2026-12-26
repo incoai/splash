@@ -1,24 +1,6 @@
 #pragma once
 
-// Flint (RecursiveSI/flint; GGUF architecture flint, model type flint): a
-// pre-norm decoder of the Qwen MoE's blocks whose layers all attend, as a
-// layout of the Qwen hybrid's with no GDN layers (QwenHybridLayout). What it
-// changes are values of the blocks the Qwen targets share:
-//  - Attention of 32 query heads over 4 KV heads of 128, with no output
-//    gate, a learned sink per query head (a logit in the softmax's
-//    denominator that adds no value) and, on 35 of its 49 layers, a sliding
-//    window of the 513 keys that end at a row, rotated by RoPE over whole
-//    heads (theta 1e4); its other 14 layers attend every key with no RoPE.
-//  - Plain RMS norms (x * rsqrt(mean(x^2) + eps) * w), as a GGUF stores them.
-//  - Its first two layers' FFN is a dense SwiGLU; the others' a MoE that
-//    weights its top 6 of 256 experts by their sigmoid scores over the sum
-//    of theirs, beside an ungated shared expert twice as wide as a routed
-//    one, which runs as two slices of the routed width (ops::MoeShape).
-//  - Four tokens end a turn, and no mask token is its own: a DFlash2 draft
-//    chooses one of its reserved special tokens.
-// Its target is the Qwen3.5 architecture's (model/QwenTarget.cpp) over its
-// layers: every layer attends and none keeps GDN state. Its weights load from
-// a GGUF or an MLX checkpoint (model/SafetensorsImage.hpp).
+// Flint (RecursiveSI/flint): a Qwen hybrid layout without GDN layers.
 
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
@@ -28,16 +10,12 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
-#include <memory>
-#include <optional>
 #include <string_view>
 #include <variant>
 
 namespace splash::model {
 
-// Flint's sliding layers, a bit per layer (every layer attends): those from
-// layer 2 to 47 but every fourth from layer 5 (5, 9, ..., 45), which with
-// layers 0, 1 and 48 attend every key, without RoPE.
+// Bit i: layer i slides. The others attend every key, without RoPE.
 inline constexpr uint64_t kFlintSlidingLayers = [] {
   uint64_t layers = 0;
   for (uint32_t layer = 2; layer < 48; ++layer)
@@ -46,14 +24,11 @@ inline constexpr uint64_t kFlintSlidingLayers = [] {
 }();
 
 struct FlintLayout final : QwenHybridLayout {
-  // Its config's model type, whose keys its config.json holds at its top
-  // level, and its GGUFs' architecture; an MLX checkpoint of it loads too.
+  // Its config.json holds the model's keys at its top level.
   static constexpr std::string_view modelType = "flint";
   static constexpr bool flatConfig = true;
   static constexpr std::string_view ggufArchitecture = "flint";
 
-  // Flint's, its first family (kFamilies). Its context is the native one:
-  // its full layers have no RoPE to stretch.
   constexpr FlintLayout()
       : QwenHybridLayout{{.nativeContextTokens = 262'144,
                           .layers = 49,
@@ -90,33 +65,17 @@ struct FlintLayout final : QwenHybridLayout {
   bool operator==(const FlintLayout &) const = default;
 };
 
-// A leading layer's dense SwiGLU.
-struct FlintDenseFfnWeights final {
-  ops::Projection gate;
-  ops::Projection up;
-  ops::Projection down;
-
-  [[nodiscard]] ops::SwiGluProjections projections() const noexcept { return {&gate, &up, &down}; }
-};
-
-// A layer: its mixer, an attention with its sinks, the norms before it and
-// before the FFN, and the FFN, dense on the leading layers and a MoE block on
-// the others (QwenTargetDimensions::isMoeLayer).
 struct FlintLayerWeights final {
   ops::NormWeights inputNorm;
   QwenMixerWeights mixer;
   ops::NormWeights postAttentionNorm;
-  std::variant<FlintDenseFfnWeights, ops::BlockMoeWeights> ffn;
+  // Dense in a leading layer.
+  std::variant<QwenDenseFfnWeights, ops::BlockMoeWeights> ffn;
 };
 
 using FlintWeights = QwenTargetWeights<FlintLayout, FlintLayerWeights>;
 
-[[nodiscard]] FlintWeights loadFlintWeights(metal::MetalBackend &backend, FlintLayout layout,
-                                            const QwenTargetFiles &files);
-
-// A layer's FFN: its MoE block, null for a leading layer's, and a leading
-// layer's dense SwiGLU, empty for the others.
-[[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const FlintLayerWeights &layer) noexcept;
-[[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const FlintLayerWeights &layer) noexcept;
+[[nodiscard]] FlintWeights loadTargetWeights(metal::MetalBackend &backend, FlintLayout layout,
+                                             const QwenTargetFiles &files);
 
 } // namespace splash::model

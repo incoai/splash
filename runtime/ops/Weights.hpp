@@ -18,17 +18,9 @@
 
 namespace splash::ops {
 
-// How selection classes a weight unit's quantized segments together (a
-// projection or a gate/up pair; FormatClassifier):
-// GridLookup when every segment's register-tile operands come from grid
-// lookups (IQ3_XXS, the IQ2 formats, IQ1); GridLookupOrQ2K when every one is
-// GridLookup or Q2_K, at least one Q2_K; otherwise FourBitsOrMore when every
-// one has at least four bits per weight (quant_four_bits) or none is
-// quantized; otherwise UnderFourBits.
-enum class FormatClass : uint8_t { GridLookup, GridLookupOrQ2K, UnderFourBits, FourBitsOrMore };
-inline constexpr size_t kFormatClasses = 4;
+// The table tiles of 8 rows that fit the register tile.
+inline constexpr uint32_t kRegisterTableTiles = 4;
 
-// Whether a format's weights come from grid lookups.
 [[nodiscard]] constexpr bool gridLookup(uint32_t format) noexcept {
   switch (format) {
   case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S:
@@ -37,14 +29,12 @@ inline constexpr size_t kFormatClasses = 4;
   }
 }
 
-// Whether the matrix tile decodes a format's weights for next to nothing beside
-// the matmul that runs on them, so that a plan stays on it where the prefill
-// tile's threadgroups are few (MatrixLaw::lightFromThreadgroups): MLX's, Q4_K's
-// and the other formats of at most four bits a weight without a grid lookup or
-// a split code. Over the 27B's down projection (5120 x 17408) on a 32-core M5
-// Max the prefill tile took 2-14% more time than the matrix tile in 12 of them
-// at 192 rows and 1% less to 13% more at 384; in 18 others 19% less to 13% more
-// and 25% less to 4% more.
+// The most table tiles at which the register tile is faster than the staged tile.
+[[nodiscard]] constexpr uint32_t registerTiles(uint32_t format) noexcept {
+  return gridLookup(format) ? 0 : format == GGUF_FMT_Q2K ? 1 : kRegisterTableTiles;
+}
+
+// Whether decoding costs next to nothing beside the matmul, so that few prefill threadgroups are not worth it.
 [[nodiscard]] constexpr bool lightDecode(uint32_t format) noexcept {
   switch (format) {
   case GGUF_FMT_Q4K: case GGUF_FMT_IQ4XS: case GGUF_FMT_IQ4NL: case GGUF_FMT_Q40: case GGUF_FMT_Q41:
@@ -57,81 +47,45 @@ inline constexpr size_t kFormatClasses = 4;
   }
 }
 
-// The FormatClass of the quantized segments' formats it is given.
-class FormatClassifier final {
-public:
-  constexpr void add(uint32_t format) noexcept {
-    grid_ &= gridLookup(format) || format == GGUF_FMT_Q2K;
-    q2k_ |= format == GGUF_FMT_Q2K;
-    fourBits_ &= quant_four_bits(format);
-    any_ = true;
-  }
-  [[nodiscard]] constexpr FormatClass formatClass() const noexcept {
-    if (any_ && grid_) return q2k_ ? FormatClass::GridLookupOrQ2K : FormatClass::GridLookup;
-    return fourBits_ ? FormatClass::FourBitsOrMore : FormatClass::UnderFourBits;
-  }
-
-private:
-  bool grid_ = true, q2k_ = false, fourBits_ = true, any_ = false;
+// What selection reads of a unit's quantized segments, all together. The defaults stand for unknown formats.
+struct SegmentFormats final {
+  bool lightDecode = true;
+  bool registerTakes = true;
+  uint32_t registerTiles = kRegisterTableTiles;  // the most of any segment's
+  bool decodeInt8Takes = false;
+  // The fewest inputs one scale covers on the int8 prefill tile; 0 for none or if the tile does not take a segment.
+  uint32_t prefillInt8Inputs = 0;
+  bool prefillLookups = false;  // the int8 prefill tile looks up the codes of one at least
+  bool matrixInt8Takes = false, int8Teams = false;
+  bool split = false;           // a vocabulary head's split planes
+  // Bits per weight in sixteenths, a pair's mean; 0 if unknown, which counts as the most a format stores.
+  uint32_t weightBits16 = 0;
+  auto operator<=>(const SegmentFormats &) const = default;
 };
+class Projection;
+[[nodiscard]] SegmentFormats segmentFormats(std::span<const Projection *const> projections) noexcept;
 
 struct ProjectionShape final {
   uint32_t outputSize = 0;
   uint32_t inputSize = 0;
-  // Its quantized segments multiply the rotated input (InputRotation), which
-  // takes LinearScratch::rotated.
+  // The quantized segments multiply the rotated input, which needs LinearScratch::rotated.
   bool rotated = false;
-  // The Apple9 register tile takes all its quantized segments
-  // (quant_register_tensor); a projection with one it does not take stages
-  // whatever its rows (Linear::storageRows, scratchSize).
-  bool registerFormats = true;
-  // The FormatClass of its quantized segments, whose RegisterBoundary row
-  // bounds the register tile (Linear::storageRows).
-  FormatClass formatClass = FormatClass::FourBitsOrMore;
-  // Every quantized segment's weights decode for next to nothing (lightDecode),
-  // which keeps its plans on the matrix tile for more rows (prefillTakes); a
-  // shape that names no formats bounds the plans of the most rows.
-  bool lightDecode = true;
-  // The bits per weight its quantized segments store together, its float
-  // ones aside, in sixteenths, rounded down; 0 where it has none or they are
-  // unknown, which Apple10's staged split law takes for the most a format
-  // stores as it weighs a split's partials against the weights. The bits,
-  // with the wave law from 4.5, decide whether a plan of one table tile of
-  // rows runs the 16-row tile, never at 0 (KernelSelection.cpp).
-  uint32_t weightBits16 = 0;
-  // The int8 prefill tile takes all its quantized segments
-  // (quant_prefill_int8_format), of which it has one at least; a shape that
-  // names no formats bounds a projection the tile takes
-  // (Linear::scratchSize).
-  bool prefillInt8Formats = true;
-  // The int8 decode tiles take all its quantized segments' formats
-  // (quant_decode_int8_format), of which it has one at least: rotated, a
-  // decode plan may run them (UnitFormats::decodeInt8Takes).
-  bool decodeInt8Formats = false;
-  // The output columns its plans are selected for, those of one of the
-  // tensors side by side it holds (Projection::sideBySide) or of the view it
-  // is planned as (Projection::plannedAs); 0 for its own.
+  // A shape without formats must bound a projection the int8 prefill tile takes.
+  SegmentFormats formats{.prefillInt8Inputs = 64, .matrixInt8Takes = true};
+  // The output columns its plans are selected for, when not its own; 0 otherwise.
   uint32_t planOutputs = 0;
-  // The values of a row of its LoRA update's t = A x (ProjectionLora::values);
-  // zero when no adapter applies.
+  // The values of a row of its LoRA update's t = A x; 0 without an adapter.
   uint32_t loraValues = 0;
   // The vocabulary head can receive an update in place in its FP32 output.
   bool float32Output = false;
-  // Its quantized segments are oQh tensors (QuantizedSegment::Layout::Trellis),
-  // whose input rotation covers blocks of rotationBlock inputs.
+  // oQh segments, whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
-// Prism ML's input rotation (metal/abi/Gguf.h, GGUF_ROTATION_BLOCK): a block
-// projection whose weights were stored for rotated inputs multiplies H (D x)
-// of its input x in its quantized segments, its float segments x itself; a
-// token table stored rotated gathers its rows as D (H r). D is one int8 sign
-// per input. An oQh projection's (Projection with trellis segments) rotates
-// blocks of `block` inputs, the largest power of two dividing K up to
-// TRELLIS_ROTATION_MAX, and reads D as bits: its segments' first K / 32 sign
-// words, which they share.
+// Weights stored for rotated inputs multiply H (D x); a token table stored rotated gathers D (H r).
+// D is one int8 sign per input, or for oQh segments (`bits`) one bit per input. Float segments read x itself.
 struct InputRotation final {
   metal::MetalBuffer signs;
   uint32_t block = GGUF_ROTATION_BLOCK;
@@ -139,32 +93,20 @@ struct InputRotation final {
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(signs); }
 };
 
-// The element type a projection writes: bf16, or fp32 for the vocabulary
-// head's logits and a float segment's router scores.
+// fp32 is for the vocabulary head's logits and the router's scores.
 enum class FloatOutput : uint8_t { BFloat16, Float32 };
 [[nodiscard]] constexpr uint64_t elementBytes(FloatOutput type) noexcept {
   return type == FloatOutput::Float32 ? sizeof(float) : sizeof(uint16_t);
 }
 
-// A prepared tensor occupying a projection's output columns
-// [columnOffset, columnOffset + outputSize), in one of three layouts. Planes:
-// repacked planes in the GGUF_FMT_* format formatId (metal/abi/QuantFormat.h),
-// which the block tiles read. Rows: the tensor's rows as stored, a row of
-// inputSize values per output column in plane0, which the float projection
-// multiplies unrounded in fp32 (kernels/shared/gguf_float.metal): F32 values
-// (formatId kFloat32, which no GGUF_FMT_* format names) or BF16 values
-// (GGUF_FMT_BF16), as a GGUF keeps a tensor unquantized, or a quantized
-// format's native blocks, each value the fp32 its decode gives, as the token
-// gather decodes it. A segment of rows is a float segment (isFloat); the MoE
-// router is one, in the format its checkpoint holds it. Trellis keeps packed
-// FITQ tiles, sign bits and row scales. The source container is not part of it.
+// A prepared tensor at output columns [columnOffset, columnOffset + outputSize). Planes: repacked GGUF planes.
+// Rows: values or native blocks as stored, multiplied in fp32 (a "float" segment). Trellis: packed FITQ tiles.
 struct QuantizedSegment final {
-  // The formatId of F32 rows.
+  // The formatId of F32 rows; no GGUF_FMT_* has this value.
   static constexpr uint32_t kFloat32 = 0xffffffff;
   enum class Layout : uint8_t { Planes, Rows, Trellis };
 
-  // FITQ tiles stay packed. Each matrix has its own input and output signs
-  // and a scale per output row. Expert matrices are concatenated by plane.
+  // Each matrix has its own signs and scales; expert matrices are concatenated by plane.
   [[nodiscard]] static QuantizedSegment trellis(uint32_t code, uint32_t rotIn, uint32_t rotOut,
                                                 uint32_t outputSize, uint32_t inputSize, metal::MetalBuffer words,
                                                 metal::MetalBuffer signs, metal::MetalBuffer scales);
@@ -172,16 +114,13 @@ struct QuantizedSegment final {
   [[nodiscard]] static QuantizedSegment planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                                metal::MetalBuffer plane0, metal::MetalBuffer plane1,
                                                metal::MetalBuffer meta);
-  // Rows of F32 or BF16 values or of a quantized format's native blocks,
-  // whole ones each (rowBytes); throws for F16 and any other formatId.
+  // F32 or BF16 values, or whole native blocks of a quantized format; throws for any other formatId.
   [[nodiscard]] static QuantizedSegment rows(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                              metal::MetalBuffer rows);
-  // Rows of F32 values.
   [[nodiscard]] static QuantizedSegment floats(uint32_t outputSize, uint32_t inputSize, metal::MetalBuffer values) {
     return rows(kFloat32, outputSize, inputSize, std::move(values));
   }
-  // The bytes of a row of `inputSize` values in formatId's rows; 0 for a
-  // formatId that has none, or a row of a partial native block.
+  // 0 for a formatId without rows, or for a partial native block.
   [[nodiscard]] static uint64_t rowBytes(uint32_t formatId, uint32_t inputSize) noexcept;
 
   metal::MetalBuffer plane0;
@@ -193,11 +132,15 @@ struct QuantizedSegment final {
   uint32_t formatId = kFloat32;
   Layout layout = Layout::Rows;
   uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
-  // A Q4_K projection with one pair of F32 coefficients per block keeps
-  // Q4_K's plans and reductions. Only the kernels and metadata stride differ.
-  bool uniformQ4K = false;
-  [[nodiscard]] uint32_t kernelFormat() const noexcept { return uniformQ4K ? GGUF_FMT_Q4K_UNIFORM : formatId; }
-  [[nodiscard]] uint32_t metaBytes() const noexcept { return uniformQ4K ? 8u : format().meta_bytes; }
+  // Uniform: one coefficient pair a Q4_K block; plans and reductions stay Q4_K's. Split: a head's split planes, or
+  // (Leading) the first of them read alone.
+  enum class Codes : uint32_t {
+    Whole = 0, Uniform = GGUF_FMT_Q4K_UNIFORM, Split = GGUF_FMT_SPLIT, Leading = GGUF_FMT_LEADING
+  };
+  Codes codes = Codes::Whole;
+  // Of split planes: fp32 [outputSize], as gguf_split_norms writes them.
+  metal::MetalBuffer norms{};
+  [[nodiscard]] uint32_t kernelFormat() const noexcept { return formatId + uint32_t(codes); }
 
   [[nodiscard]] bool isTrellis() const noexcept { return layout == Layout::Trellis; }
 
@@ -206,13 +149,11 @@ struct QuantizedSegment final {
   [[nodiscard]] bool quantizedRows() const noexcept {
     return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16;
   }
-  // The plane geometry or native block of a GGUF_FMT_* format.
-  [[nodiscard]] const QuantFormat &format() const noexcept { return kQuantFormats[formatId]; }
-  // The kernel name suffix of its format: its kQuantFormats name, "f32" for
-  // F32 rows.
-  [[nodiscard]] const char *name() const noexcept;
-  // The buffer bound in plane1's slot: a format without a second plane binds
-  // its meta plane there, which its kernels never read as plane1.
+  // Only valid for a GGUF_FMT_* format.
+  [[nodiscard]] QuantFormat format() const noexcept { return quant_planes(kernelFormat()); }
+  // The kernel name suffix of its format.
+  [[nodiscard]] std::string name() const;
+  // A format without a second plane binds its meta plane there; its kernels never read it as plane1.
   [[nodiscard]] const metal::MetalBuffer &plane1Slot() const noexcept { return plane1 ? plane1 : meta; }
 };
 
@@ -220,16 +161,11 @@ struct BlockWeights final {
   std::vector<QuantizedSegment> segments;
 };
 
-// A LoRA adapter's update of a projection: a segment's output columns add
-// B (A x) of the projection's input x, with the module's scale folded
-// into the packed factors. `a` holds consecutive bf16 rows of shape
-// [slots * rank][inputSize] so one dispatch computes every t = A x.
-// Segments viewing the same tensor share a slot. The storage rank covers
-// the largest slot of this projection, padded with
-// zeros to whole GGUF_STAGED_STEP tiles. Without an update the rank is 0.
+// A LoRA update: a segment's columns add B (A x), the module's scale folded into the factors. `a` is
+// [slots * rank][inputSize]; the rank covers the largest slot, padded with zeros to whole GGUF_STAGED_STEP tiles.
 struct ProjectionLora final {
   struct Segment final {
-    // bf16 rows [the segment's outputSize][rank]; none: no update.
+    // bf16 rows [the segment's outputSize][rank]; empty for no update.
     metal::MetalBuffer b;
     uint32_t slot = 0;
   };
@@ -243,11 +179,7 @@ struct ProjectionLora final {
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }
 };
 
-// A projection of outputSize x inputSize. Its segments tile its leading
-// output columns in order: each takes every input and starts where the
-// previous one ends; the columns past the last are padding. A view of some of
-// its segments (segmentView) keeps their columns. A default value holds no
-// segments, which a reader replaces.
+// Segments tile the leading output columns in order; columns past the last are padding.
 class Projection final {
 public:
   Projection() = default;
@@ -263,8 +195,7 @@ public:
       covered += s.outputSize;
     }
     if (!isTrellis()) return;
-    // oQh segments of one input share its rotation: the block and the input
-    // sign words their planes 1 begin with, which the first segment's lends.
+    // The segments share one rotation, so all must have the first one's block and input sign words.
     const QuantizedSegment &first = weights_.segments.front();
     for (const QuantizedSegment &s : weights_.segments) {
       if (s.isFloat()) continue;
@@ -286,59 +217,23 @@ public:
       // Bits per weight in sixteenths: a code's words per 256-weight tile, times two.
       uint32_t bits16 = 0;
       for (const QuantizedSegment &s : weights_.segments) bits16 = std::max(bits16, 2 * s.trellisCode);
-      return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true, .registerFormats = false,
-              .weightBits16 = bits16, .prefillInt8Formats = false, .planOutputs = planOutputs_,
+      return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true,
+              .formats = {.registerTakes = false, .weightBits16 = bits16}, .planOutputs = planOutputs_,
               .float32Output = destination == FloatOutput::Float32, .trellis = true,
               .rotationBlock = rotation.block};
     }
-    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true, light = true;
-    FormatClassifier classes;
-    // The quantized segments' weights and the bytes of their native blocks.
-    uint64_t weights = 0, bytes = 0;
-    for (const QuantizedSegment &s : weights_.segments) {
-      registerFormats &= s.isFloat() || quant_register_tensor(s.formatId, s.inputSize);
-      if (s.isFloat()) continue;
-      prefillInt8Formats &= quant_prefill_int8_format(s.formatId);
-      decodeInt8Formats &= quant_decode_int8_format(s.formatId);
-      classes.add(s.formatId);
-      light &= lightDecode(s.formatId);
-      const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
-      weights += n;
-      bytes += n * s.format().block_bytes / s.format().block_elements;
-    }
-    return {outputSize,
-            inputSize,
-            static_cast<bool>(rotation),
-            registerFormats,
-            classes.formatClass(),
-            light,
-            weights ? uint32_t(128 * bytes / weights) : 0,
-            weights && prefillInt8Formats,
-            weights && decodeInt8Formats,
-            planOutputs_,
-            lora.values(),
-            destination == FloatOutput::Float32};
+    const Projection *self = this;
+    return {.outputSize = outputSize, .inputSize = inputSize, .rotated = static_cast<bool>(rotation),
+            .formats = segmentFormats(std::span(&self, 1)), .planOutputs = planOutputs_,
+            .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32};
   }
 
-  // Two or three projections of one input, each one unrotated tensor of one
-  // shape and format, as one projection of their outputs side by side in
-  // order, whose plans are those of one of them alone (planOutputs,
-  // Linear::plan): every tile runs a fused projection's segments at one
-  // configuration, each the bits of its own projection's on it
-  // (gguf-projection), so each segment computes the bits of its tensor's own
-  // plan, in one dispatch where the tiles fuse them. None for tensors of
-  // other shapes or formats. Inkling-2-Mini's key and value projections of
-  // one row run so (Inkling2LoopTarget).
+  // Projections of one input as one projection of their outputs side by side, planned as one of them alone, so that
+  // each segment computes the bits of its own plan. None unless all are one unrotated tensor of one shape and format.
   [[nodiscard]] static std::optional<Projection> sideBySide(std::span<const Projection *const> projections);
-  // The output columns its plans are selected for: one tensor's of a
-  // projection side by side, a wider view's of one planned as it, 0 for its
-  // own.
+  // 0 unless its plans are selected for other output columns than its own.
   [[nodiscard]] uint32_t planOutputs() const noexcept { return planOutputs_; }
-  // The projection planned as one of `columns` output columns (planOutputs):
-  // a view of no more of a tensor's rows planned as a wider view of them
-  // takes that view's configuration and storage rows on every device, and so
-  // never more scratch than it (DFlashDraft's vocabularies). Throws for a
-  // view of more rows than `columns`, which could take more.
+  // Takes the configuration and storage rows of a view of `columns` columns, and so no more scratch than that view.
   [[nodiscard]] Projection plannedAs(uint32_t columns) const {
     if (outputSize > columns)
       throw std::invalid_argument("a projection is planned as one of fewer output columns than its own");
@@ -352,45 +247,30 @@ public:
     uint32_t first = 0;
     uint32_t count = 0;
   };
-  // Views of a projection of one tensor (Linear.cpp): over the rows of
-  // `ranges`, whole QUANT_TILE_ROWS tiles of them (an empty range holds
-  // none), which become its output columns in order and multiply its input,
-  // rotation and destination as it does; or, of an unrotated quantized
-  // tensor, over the leading `inputs` inputs of each of its rows, whole quant
-  // groups and meta units, which reads its planes as they are (planeInputs()).
-  // A view of rows keeps the tensor's LoRA update over its rows; a view of
-  // leading inputs has none, its caller adding the update's share of the
-  // inputs it leaves out as well.
+  // Views of a projection of one tensor: whole QUANT_TILE_ROWS tiles of its rows, which become its output columns,
+  // or the leading inputs of every row, without LoRA: the caller must add that update over all inputs.
   [[nodiscard]] Projection rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   [[nodiscard]] Projection leadingInputs(uint32_t inputs) const;
-  // A view of its segments [first, first + count), past its last one those it
-  // has, each at its own output columns of the projection's outputSize, the
-  // columns of its other segments those of none: the segments one fused
-  // dispatch runs of a projection of more than it takes (Linear.cpp). It
-  // multiplies its input, rotation and destination as the projection does,
-  // and holds no LoRA update, which Linear adds over the whole projection.
+  // Reads split planes by their leading bits alone.
+  [[nodiscard]] Projection leadingBits() const;
+  // Whether Linear::addRankedHead takes it at `rows`: one row group's at most, as past it top-k ranks cost more than a
+  // whole read.
+  [[nodiscard]] bool ranks(uint32_t rows) const noexcept;
+  // Segments [first, first + count), clipped, at their own columns, without the LoRA update.
   [[nodiscard]] Projection segmentView(size_t first, size_t count) const;
-  // Whether the view of leading inputs takes it: its own planes, not a view,
-  // of one unrotated quantized tensor.
+  // Whether leadingInputs() takes it: one unrotated quantized tensor, not itself a view.
   [[nodiscard]] bool takesPlaneViews() const noexcept;
-  // The inputs each row of the weight planes holds when the projection reads
-  // only their first inputSize, a view of leadingInputs(); zero for
-  // inputSize. Only the prefill residual tiles of quantized weights take such
-  // a view, whose kernels read the planes' stride (Linear::add).
+  // The inputs a row of the planes holds if the projection reads only the first of them, else 0.
   [[nodiscard]] uint32_t planeInputs() const noexcept { return planeInputs_; }
 
   uint32_t outputSize = 0;
   uint32_t inputSize = 0;
-  // fp32 only for plain decode plans (Linear::plan), which keep the tile of
-  // the bf16 plan.
+  // fp32 only for plain decode plans.
   FloatOutput destination = FloatOutput::BFloat16;
   InputRotation rotation;
-  // Keep a decode projection on the matrix tile across row groups where
-  // switching its reduction order changes the keys and values it stores.
+  // Decode plans in bf16 stay on the matrix tile at any rows, as another order of sums changes the K/V they store.
   bool keepDecodeMatrix = false;
-  // The projection's LoRA update, which Linear adds wherever it runs the
-  // projection; a loader attaches it (one ProjectionLora::Segment per
-  // segment).
+  // Attached by a loader.
   ProjectionLora lora;
 
 private:
@@ -399,24 +279,17 @@ private:
   uint32_t planOutputs_ = 0;
 };
 
-// A token table's rows as stored, gathered, never multiplied (Embedding.cpp):
-// whole native blocks of a GGUF format (metal/abi/QuantFormat.h), or BF16 or
-// F16 values at any width (quant_stored_row_bytes), which a GGUF or a
-// safetensors checkpoint may keep unquantized. A default value holds no rows,
-// which a reader replaces.
+// A token table's rows as stored: gathered, never multiplied.
 struct StoredRows final {
   StoredRows() = default;
-  // Rows of a GGUF_FMT_*; throws for any other formatId.
+  // Throws if formatId is no GGUF_FMT_*.
   StoredRows(metal::MetalBuffer rows, uint32_t formatId);
   metal::MetalBuffer rows;
   uint32_t formatId = 0;
-  // Its format's native block and kernel name suffix.
   [[nodiscard]] const QuantFormat &format() const noexcept;
 };
 
-// A token table of outputSize rows of inputSize values, which Embedding
-// gathers. It is intentionally a separate type: no table may be bound as a
-// projection.
+// A token table. A separate type so that none can be bound as a projection.
 class EmbeddingWeights final {
 public:
   EmbeddingWeights() = default;
@@ -427,7 +300,7 @@ public:
 
   uint32_t outputSize = 0;
   uint32_t inputSize = 0;
-  // Rows stored rotated, gathered as D (H r) (InputRotation).
+  // Set if the rows are stored rotated, to be gathered as D (H r).
   InputRotation rotation;
 
 private:

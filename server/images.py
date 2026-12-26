@@ -1,12 +1,4 @@
-"""Decode images and prepare them as patch-aligned uint8 RGB within the pixel
-budget, as the served family's vision tower takes them (ImageFormat): Qwen's
-resized into its grid, Inkling's padded to it, Muse Glimmer's resized into
-the grid nearest its shape, as its video frames are (videos.py).
-
-The engine handles normalization and vision inference. Grid geometry and a
-content digest identify image prefixes; a byte-budgeted cache reuses images
-resent in chat history, and gives the pixels the engine asks for.
-"""
+"""Decodes images into patch-aligned uint8 RGB, as each family's tower takes them."""
 
 import base64
 import hashlib
@@ -24,41 +16,24 @@ from .lru import LRUCache
 PATCH = 16
 MERGE = 2
 FACTOR = PATCH * MERGE
-# Inkling 2's tower: 20-pixel patches, merged 2x2 into one token of 40x40.
 INKLING_PATCH = 20
 INKLING_FACTOR = INKLING_PATCH * MERGE
-# Muse Glimmer's tower: 14-pixel patches, merged 2x2 into one token of 28x28
-# (patch_size and merge_size of its release's processor_config.json).
 MUSE_PATCH = 14
 MUSE_FACTOR = MUSE_PATCH * MERGE
-# The 8-pixel checkerboard of light and darker grey Inkling's preprocessing
-# composites a transparent image onto (transformers' Inkling2ImageProcessor).
+# The checkerboard Inkling's preprocessing composites a transparent image onto.
 CHECKERBOARD = 8
 CHECKERBOARD_GREYS = (204, 153)
-# Qwen3-VL's shortest_edge floor; the serving cap below is far below the model's.
+# Qwen3-VL's shortest_edge floor.
 MIN_PIXELS = 65_536
-# Serving default and largest cap: 16,384 patches, the protocol's per-image ceiling.
+# 16,384 patches, the protocol's per-image ceiling.
 MAX_PIXELS = 4_194_304
-# An image's longer side over its shorter one, at most (Qwen2-VL's smart resize).
+# The longer side over the shorter, at most (Qwen2-VL's smart resize).
 MAX_ASPECT = 200
-# Bound codec work before full-resolution decode, independently of the model's
-# resized input budget, together with a JPEG's scans (MAX_JPEG_SCANS). Ordinary
-# screenshots and up to 32 MP photos fit here.
+# Bounds the work of a full-resolution decode, whatever the resized budget.
 MAX_SOURCE_PIXELS = 32 * 1024 * 1024
-# A JPEG of more pixels decodes at a half, a quarter or an eighth of its size
-# (libjpeg's scaled decode, Pillow's draft), the smallest still at least the
-# size it is resized to. Its own pixels are bounded apart, by this and by its
-# scans, as its decoder still passes over every block of a scan's components
-# at full size, and holds every block's coefficients, two bytes a sample,
-# where it has more than one scan: at twice MAX_SOURCE_PIXELS, about the
-# memory of a decode at MAX_SOURCE_PIXELS.
+# A larger JPEG decodes reduced, though its decoder still visits every block.
 MAX_JPEG_SOURCE_PIXELS = 2 * MAX_SOURCE_PIXELS
-# A JPEG decoder passes over every block of a scan's components for each of its
-# scans, however few bytes a scan holds: one that codes each block's band as
-# zeros in EOB runs takes about 50 bytes, so pixels alone let a file of a few
-# megabytes ask for minutes and one at the byte limit for hours. libjpeg's
-# default progressive scripts write 6 scans for grey, 10 for YCbCr, 14 for RGB
-# and 18 for CMYK.
+# Each scan visits every block, however few bytes it holds: pixels bound only one.
 MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
@@ -68,9 +43,7 @@ class ImageError(ValueError):
     pass
 
 
-# What Anthropic's API says of an image it cannot process. Its clients act on
-# the words: Claude Code replaces that image in the conversation with a note
-# and goes on, where any other 400 fails every later request that resends it.
+# Anthropic's words, on which Claude Code replaces the image instead of failing.
 UNPROCESSABLE = "Could not process image"
 
 
@@ -81,17 +54,14 @@ class PreparedImage:
     pixels: bytes
     digest_lo: int
     digest_hi: int
-    # The side of a grid patch in pixels, the tower's.
+    # The side of a grid patch in pixels.
     patch: int = PATCH
-    # The image's own pixels at the grid's top left, before its padding to
-    # whole tokens; zero, the whole grid.
+    # The image's own size before its padding; zero, the whole grid.
     content_height: int = 0
     content_width: int = 0
-    # The frames its pixels hold back to back, each of the grid: one for an
-    # image, a temporal group's for a video's (videos.py).
+    # The grids its pixels hold back to back, a temporal group's for a video.
     frames: int = 1
-    # The side of the square of merged cells the tower averages into one
-    # token after its last norm: one for an image.
+    # The side of the square of merged cells the tower averages into one token.
     pool: int = 1
 
     @property
@@ -101,25 +71,29 @@ class PreparedImage:
         return (self.grid_height // side) * (self.grid_width // side)
 
 
-# What standard base64 decoding is lenient about (decode_base64): ASCII
-# whitespace, as `base64` on Linux wraps its output at 76 columns, and the
-# URL-safe alphabet's two characters.
-_BASE64_LENIENCE = str.maketrans(
-    {" ": None, "\t": None, "\n": None, "\r": None, "-": "+", "_": "/"}
-)
+# Taken beside the standard alphabet: whitespace and the URL-safe characters.
+_BASE64_ALPHABET = bytes.maketrans(b"-_", b"+/")
+_BASE64_WHITESPACE = b" \t\n\r"
 
 
-def decode_base64(encoded: str) -> bytes:
-    """The bytes of a base64 text, standard or URL-safe, wrapped or not,
-    padded or not; a ValueError for any other text."""
-    text = encoded.translate(_BASE64_LENIENCE)
-    return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+def data_url_header(url: str) -> tuple[str, int]:
+    """The header and payload offset, without copying the base64 text."""
+    end = url.find(",")
+    return (url[:end], end + 1) if end >= 0 else (url, len(url))
+
+
+def decode_base64(encoded: str, start: int = 0) -> bytes:
+    """Decodes base64, standard or URL-safe, wrapped or not, padded or not."""
+    text = encoded[start:].encode("ascii")
+    # Avoid a second full-size copy of an ordinary data URL's payload.
+    if any(char in text for char in b"-_" + _BASE64_WHITESPACE):
+        text = text.translate(_BASE64_ALPHABET, _BASE64_WHITESPACE)
+    text += b"=" * (-len(text) % 4)
+    return base64.b64decode(text, validate=True)
 
 
 def base64_limit(size: int) -> int:
-    """The longest base64 text of size bytes that decode_base64 takes,
-    which bounds a text before it is decoded: padded, and wrapped at 76
-    columns with a two-character break after each line."""
+    """The longest base64 text of `size` bytes: padded, and wrapped at 76 columns."""
     characters = 4 * ((size + 2) // 3)
     return characters + 2 * ((characters + 75) // 76)
 
@@ -127,13 +101,13 @@ def base64_limit(size: int) -> int:
 def decode_data_url(url) -> bytes:
     if not isinstance(url, str) or not url.startswith("data:"):
         raise ImageError("only data: image URLs are supported")
-    header, _, encoded = url.partition(",")
+    header, start = data_url_header(url)
     if ";base64" not in header:
         raise ImageError("image data URLs must be base64-encoded")
-    if len(encoded) > base64_limit(MAX_IMAGE_BYTES):
+    if len(url) - start > base64_limit(MAX_IMAGE_BYTES):
         raise ImageError("image exceeds the size limit")
     try:
-        raw = decode_base64(encoded)
+        raw = decode_base64(url, start)
     except (ValueError, TypeError) as error:
         raise ImageError("image data URL is not valid base64") from error
     if len(raw) > MAX_IMAGE_BYTES:
@@ -142,18 +116,12 @@ def decode_data_url(url) -> bytes:
 
 
 def max_patches(max_pixels: int) -> int:
-    """The most patches an image resized within max_pixels can have: its
-    sides are whole merge units, so its patch count is a multiple of 4."""
+    """The most patches within max_pixels: a multiple of 4, as sides are merge units."""
     return max_pixels // (PATCH * PATCH) // 4 * 4
 
 
 def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
-    """Upstream Qwen2VL smart-resize: patch/merge-aligned sides inside the
-    pixel budget with the aspect ratio preserved as closely as possible."""
-    if height <= 0 or width <= 0:
-        raise ImageError("image dimensions must be positive")
-    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
-        raise ImageError("invalid image pixel budget")
+    """Qwen2-VL's smart resize: merge-aligned sides within the pixel budget."""
     if max(height, width) / min(height, width) > MAX_ASPECT:
         raise ImageError(f"absolute aspect ratio must be at most {MAX_ASPECT}")
     h_bar = round(height / FACTOR) * FACTOR
@@ -166,8 +134,7 @@ def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
         beta = math.sqrt(MIN_PIXELS / (height * width))
         h_bar = math.ceil(height * beta / FACTOR) * FACTOR
         w_bar = math.ceil(width * beta / FACTOR) * FACTOR
-    # Upscaling to the minimum can also overshoot a small serving cap after
-    # alignment. The hard cap takes precedence over that soft minimum.
+    # Upscaling to the minimum can overshoot a small cap, which takes precedence.
     while h_bar * w_bar > max_pixels:
         if h_bar >= w_bar and h_bar > FACTOR:
             h_bar -= FACTOR
@@ -176,20 +143,12 @@ def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
     return h_bar, w_bar
 
 
-# A JPEG marker that a segment's length follows, or EOI: 0xFF and a code from
-# 0xC0 to 0xFE but RSTn and SOI. TEM, RSTn and SOI stand alone, and so does a
-# reserved code (0x02 to 0xBF): libjpeg refuses one between segments, and at a
-# restart in a scan passes over it to the next marker without reading a length.
+# A marker that a length follows, or EOI; TEM, RSTn, SOI and reserved ones have none.
 _JPEG_SEGMENT = re.compile(rb"\xff[\xc0-\xcf\xd9-\xfe]")
 
 
 def _jpeg_scans(payload: bytes) -> int:
-    """The scans a JPEG's decoder reads, as libjpeg finds them: its SOS
-    markers before its EOI, stepping over each segment by its length. An
-    0xFF in a scan's entropy-coded data is stuffed with a zero, so the next
-    marker ends it. Bytes inside a segment, such as an EXIF thumbnail's, and
-    data after the image, such as a gain map or a motion photo's video, are
-    not its scans."""
+    """The SOS markers before a JPEG's EOI, stepping over each segment by its length."""
     scans = 0
     position = 2
     while marker := _JPEG_SEGMENT.search(payload, position):
@@ -204,13 +163,7 @@ def _jpeg_scans(payload: bytes) -> int:
 
 
 def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
-    """A payload's image, opened from its header and not yet decoded, and
-    the height and width `size` gives its stored ones, once the work its
-    decode asks for is bounded: by its scans if it is a JPEG, and by its
-    pixels. A JPEG of more pixels than MAX_SOURCE_PIXELS decodes at the
-    smallest of a half, a quarter or an eighth of its size that is still at
-    least the one `size` gives (MAX_JPEG_SOURCE_PIXELS); that size is its
-    own's, as for any image, so its grid is the same."""
+    """The image, and what `size` gives its stored sides, asked before any decoding."""
     from PIL import Image
 
     jpeg = payload.startswith(b"\xff\xd8")
@@ -220,8 +173,12 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
     decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
     pixels = decoded.height * decoded.width
     if pixels <= MAX_SOURCE_PIXELS:
-        return decoded, size(decoded.height, decoded.width)
-    # A multi-picture JPEG (MPO) decodes its first picture as a JPEG.
+        sides = size(decoded.height, decoded.width)
+        if decoded.mode == "I;16":
+            # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
+            decoded = decoded.point(lambda value: value / 256)
+        return decoded, sides
+    # A multi-picture JPEG (MPO) decodes its first picture.
     if decoded.format not in ("JPEG", "MPO"):
         raise ImageError(
             f"source image exceeds the pixel limit: {pixels} pixels > "
@@ -233,9 +190,7 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
             f"source image exceeds the pixel limit: {pixels} pixels > "
             f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG image"
         )
-    # Its decoder passes over no more blocks than one's at MAX_SOURCE_PIXELS
-    # and MAX_JPEG_SCANS: 50 scans at MAX_JPEG_SOURCE_PIXELS, more than the 18
-    # of libjpeg's default progressive scripts.
+    # The blocks visited are bounded, not the scans or the pixels alone.
     if scans * pixels > MAX_JPEG_SCANS * MAX_SOURCE_PIXELS:
         raise ImageError(UNPROCESSABLE)
     height, width = size(decoded.height, decoded.width)
@@ -247,12 +202,7 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
 
 
 def _upright(decoded):
-    """Turns a decoded image upright in place and reports whether its sides
-    swapped. Cameras store the sensor's orientation and an EXIF tag that
-    turns it upright for display; show the model the upright one. The tag
-    tells whether the sides swap (orientations 5 to 8), not the decoded
-    size: a JPEG decoded reduced (_open) can be square where its own sides,
-    which its size is taken from, are not."""
+    """Turns an image upright in place; whether its sides swapped, by its EXIF tag."""
     from PIL import ExifTags, ImageOps
 
     stored = decoded.size
@@ -267,12 +217,12 @@ def _upright(decoded):
 
 
 def digest(grid_height, grid_width, pixels, content=None):
-    """The 128-bit digest of a grid's pixels and, for an image padded to it,
-    its own pixels' height and width, which the encoder pads past."""
+    """The 128-bit digest of a grid's pixels and, for a padded image, its own size."""
     head = struct.pack("<II", grid_height, grid_width)
     if content is not None:
         head += struct.pack("<II", *content)
-    digest = hashlib.sha256(head + pixels)
+    digest = hashlib.sha256(head)
+    digest.update(pixels)
     return struct.unpack_from("<QQ", digest.digest())
 
 
@@ -288,8 +238,7 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
             if _upright(decoded):
                 height, width = width, height
             if decoded.has_transparency_data:
-                # Composite onto white as Qwen's preprocessing does: transparent
-                # pixels usually store black, which hides dark content.
+                # As Qwen's preprocessing: transparent pixels usually store black.
                 rgba = decoded.convert("RGBA")
                 image = Image.new("RGB", rgba.size, (255, 255, 255))
                 image.paste(rgba, mask=rgba)
@@ -308,18 +257,7 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
-    """The size Inkling's preprocessing gives an image: its own, which it
-    pads to whole 40-pixel tokens, unless those exceed the patch budget the
-    serving cap gives (max_patches, the encoder's bound, in Qwen's 16-pixel
-    patches; at the default, 4,096 of Inkling's tokens, llama.cpp's budget).
-    Then its sides are scaled alike, a pixel each at least, to the largest
-    size whose padded tokens fit the budget: its aspect ratio stays within a
-    pixel's rounding, and the padding takes up the rest. The reference
-    processor never resizes."""
-    if height <= 0 or width <= 0:
-        raise ImageError("image dimensions must be positive")
-    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
-        raise ImageError("invalid image pixel budget")
+    """The image's own size, scaled down only if its padded tokens exceed the budget."""
     tokens = max_patches(max_pixels) // (MERGE * MERGE)
 
     def fits(first, second):
@@ -336,8 +274,7 @@ def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
         """The shorter side, scaled as the longer one is to side."""
         return max(1, (shorter * side + longer // 2) // longer)
 
-    # The tokens grow with the longer side, so a bisection finds the largest
-    # that fits; one pixel always does.
+    # The tokens grow with the longer side: bisect for the largest that fits.
     low, high = 1, longer
     while low < high:
         middle = (low + high + 1) // 2
@@ -349,11 +286,7 @@ def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
 
 
 def composite_on_checkerboard(rgba):
-    """An RGBA image as RGB over Inkling's checkerboard, in integers as its
-    processor rounds them: (rgb a + grey (255 - a) + 127) // 255, the grey
-    204 where the 8-pixel squares' row and column sum to an even number, 153
-    elsewhere. A band of rows at a time, of about a megapixel, so an image
-    of the source limit costs about its own pixels' memory again."""
+    """An RGBA image over Inkling's checkerboard, rounded as its processor does."""
     import numpy as np
     from PIL import Image
 
@@ -375,26 +308,17 @@ def composite_on_checkerboard(rgba):
 
 
 def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """Decode an image as Inkling 2's processor prepares it: upright, RGB (a
-    transparent one composited onto its checkerboard), at its own size
-    (inkling_size), padded right and bottom with zeros to whole 40-pixel
-    tokens of 2x2 patches of 20 pixels, and digest the pixels with its own
-    size. The reference pads with -1 on the 0-255 scale, which no uint8
-    holds: the frame's padding is zero, and the encoder, which the span's
-    content size tells where the image ends, takes it as -1."""
+    """An image as Inkling 2 takes it; the encoder reads its zero padding as -1."""
     from PIL import Image
 
     try:
-        # The size is its stored sides', swapped if it turns: inkling_size
-        # swaps with its sides.
         decoded, (height, width) = _open(
             payload, lambda height, width: inkling_size(height, width, max_pixels)
         )
         with decoded:
             if _upright(decoded):
                 height, width = width, height
-            # A transparent image is resized first, its alpha premultiplied,
-            # so its checkerboard keeps 8-pixel squares at any size.
+            # Resized before it is composited, so that the squares keep their 8 pixels.
             transparent = decoded.has_transparency_data
             image = decoded.convert("RGBA" if transparent else "RGB")
             if (image.height, image.width) != (height, width):
@@ -426,17 +350,8 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
 
 
 def nearest_grid(height: int, width: int, side: int, cells: int):
-    """The grid of `side`-pixel cells Muse Glimmer's preprocessing resizes a
-    picture of height x width into (smart_resize of its reference image and
-    video processors, its arithmetic as written there): as many cells as the
-    picture holds, or where those exceed `cells`, as many as `cells` holds
-    at its aspect ratio; of the grids a cell under or over that on either
-    side, within `cells`, the one whose ratio is nearest the picture's. Where
-    two are as near, as for every square between two sizes, it is the first
-    as a set of the four lists them, the reference's own choice, which the
-    expression below keeps by being the reference's. Its rows and columns;
-    None for a strip so narrow that even one row of cells exceeds `cells`,
-    which the reference would hand its tower over the limit."""
+    """Muse's smart_resize in rows and columns; None if one row exceeds `cells`."""
+    # Ties go by the set's order, as in the reference: keep its expression.
     rows, columns = height / side, width / side
     ratio = columns / rows
     if rows * columns > cells:
@@ -457,15 +372,7 @@ def nearest_grid(height: int, width: int, side: int, cells: int):
 
 
 def muse_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
-    """The size Muse Glimmer's preprocessing gives an image (nearest_grid):
-    whole 28-pixel tokens within the token budget. The budget is the serving
-    cap's (max_patches, in Qwen's 16-pixel patches): at the default 4,096
-    tokens, max_image_tokens of the release's processor_config.json. A strip
-    so narrow that even one row of tokens exceeds the budget is refused."""
-    if height <= 0 or width <= 0:
-        raise ImageError("image dimensions must be positive")
-    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
-        raise ImageError("invalid image pixel budget")
+    """The size in whole 28-pixel tokens within the token budget."""
     tokens = max_patches(max_pixels) // (MERGE * MERGE)
     grid = nearest_grid(height, width, MUSE_FACTOR, tokens)
     if grid is None:
@@ -478,20 +385,13 @@ def muse_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
 
 
 def prepare_muse(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """Decode an image as Muse Glimmer's processor prepares it: upright, RGB
-    as its mode converts (the processor composites nothing: a transparent
-    pixel shows the colour it stores), resized into its grid (muse_size)
-    with the Lanczos filter the processor names, in 2x2 patches of 14
-    pixels, and digest the pixels."""
+    """An image as Muse Glimmer takes it; transparent pixels show their colour."""
     from PIL import Image
 
     stored = []
 
     def size(height, width):
-        """The size of its stored sides or of those turned, the larger on
-        each side: the grid nearest a shape is not always its transpose's
-        transposed, and a JPEG decoded reduced (_open) stays at least the
-        size it has upright, which its tag tells only once it is decoded."""
+        """The larger of the stored and the turned sides' grids, on each side."""
         stored[:] = height, width
         sizes = (
             muse_size(height, width, max_pixels),
@@ -522,14 +422,7 @@ def prepare_muse(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
 
 @dataclass(frozen=True)
 class ImageFormat:
-    """How a family's vision tower takes an image: the side of its grid's
-    patches in pixels (the engine's ImageSpan counts them), the preparation
-    of a payload within a pixel cap, whether a checkpoint may leave its
-    processor's configuration out (defaulted): Inkling2ImageProcessor's is its
-    class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's; and the temporal slots of a
-    patch, which an image's one frame fills (temporal_patch_size of its
-    processor's configuration, which states none for a tower of one)."""
+    """How a tower takes images; `defaulted`: its processor's config may be missing."""
 
     name: str
     patch: int
@@ -544,51 +437,39 @@ MUSE_IMAGES = ImageFormat("muse", MUSE_PATCH, prepare_muse, temporal_patch=2)
 
 
 class ImageCache:
-    """Byte-budgeted LRU of prepared images keyed by the raw image bytes, and
-    the descriptions of more of them: an image as prepared but without its
-    pixels, which a request takes (describe)."""
+    """Byte-budgeted LRU of prepared images, and descriptions of more without pixels, by
+    the text of their data URLs: a known image is not decoded to find it."""
 
-    # Cached prepared images.
     BUDGET_BYTES = 256 * 1024 * 1024
-    # The images it describes without their pixels, a few hundred bytes each.
     DESCRIPTIONS = 4096
 
-    def __init__(self, preparation=prepare):
-        # The served family's preparation (ImageFormat.prepare).
+    def __init__(self, preparation=prepare, max_pixels=MAX_PIXELS):
         self._prepare = preparation
+        self._max_pixels = max_pixels
         self._lock = threading.Lock()
         self._entries = LRUCache(self.BUDGET_BYTES)
-        self._descriptions = LRUCache(self.DESCRIPTIONS, self.DESCRIPTIONS)
+        self._descriptions = LRUCache(self.DESCRIPTIONS)
 
     @staticmethod
-    def key(payload: bytes, max_pixels: int) -> bytes:
-        """What the cache keeps the image of `payload` prepared within
-        `max_pixels` by."""
-        return hashlib.sha256(struct.pack("<I", max_pixels) + payload).digest()
+    def key(url: str) -> bytes:
+        return hashlib.sha256(url.encode("utf-8", "surrogatepass")).digest()
 
-    def prepare(self, payload: bytes, max_pixels: int, key=None) -> PreparedImage:
-        """The image of `payload` prepared within `max_pixels`; `key` is its
-        key, where the caller has it."""
-        key = key or self.key(payload, max_pixels)
+    def prepare(self, url: str, key=None) -> PreparedImage:
+        key = key or self.key(url)
         with self._lock:
             prepared = self._entries.get(key)
-        if prepared is None:
-            prepared = self._prepare(payload, max_pixels)
-            with self._lock:
-                self._entries.put(key, prepared, len(prepared.pixels))
+        prepared = prepared or self._prepare(decode_data_url(url), self._max_pixels)
         with self._lock:
-            if self._descriptions.get(key) is None:
-                self._descriptions.put(key, replace(prepared, pixels=b""), 1)
+            self._entries.put(key, prepared, len(prepared.pixels))
+            self._descriptions.put(key, replace(prepared, pixels=b""), 1)
         return prepared
 
-    def describe(self, payload: bytes, max_pixels: int) -> PreparedImage:
-        """The image of `payload` prepared within `max_pixels`, without its
-        pixels (empty): prepared only where the cache does not remember it,
-        which it does longer than its pixels."""
-        key = self.key(payload, max_pixels)
+    def describe(self, url: str) -> PreparedImage:
+        """The prepared image without its pixels, which the cache remembers longer."""
+        key = self.key(url)
         with self._lock:
             described = self._descriptions.get(key)
-        return described or replace(self.prepare(payload, max_pixels, key), pixels=b"")
+        return described or replace(self.prepare(url, key), pixels=b"")
 
     def stats(self) -> dict:
         with self._lock:
