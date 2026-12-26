@@ -2196,6 +2196,24 @@ void testPoolFloorBoundsEveryTake() {
   }
 }
 
+// A start refused by the host distinguishes its short line from an unmarked one and logs once per kind across retries.
+void testAStartLogsTheHostRefusal() {
+  MemoryLedger ledger;
+  std::vector<std::string> lines;
+  ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
+  const ClaimId claim = ledger.open(request(4, RequestPriority::Normal, ClaimClass::Start));
+  for (const bool host : {false, false, true, true, false}) {
+    const Need need{.bytes = 128 * kMiB, .hostRefused = host, .unheldStateBuffer = true};
+    require(ledger.free(claim, need, 0, MemoryPressure::Normal).outcome == FreeOutcome::Short,
+            "a start with no room or victims was not short");
+  }
+  require(lines.size() == 2 && lines[0].find(": short") != std::string::npos &&
+              lines[0].find("refused by the host") == std::string::npos &&
+              lines[1].find("refused by the host") != std::string::npos &&
+              lines[1].find(": short") != std::string::npos,
+          "a start refused by the host did not log once distinctly from an unmarked short");
+}
+
 // A logged decision logs one line, a met one with what it took; a retry that decides the same again logs nothing.
 void testEachDecisionLogsOneLine() {
   FakeMemory memory({});
@@ -2357,10 +2375,16 @@ void testAMetRefusedAgainLogsOnce() {
   ledger.granted(claim);
   ledger.refusedAfterMet(claim, need);
   require(lines.size() == 2, "past a grant, a met refused again did not log afresh");
+  const Need hostNeed{.bytes = 64 * kMiB, .hostRefused = true, .pages = 1};
+  ledger.refusedAfterMet(claim, hostNeed);
+  ledger.refusedAfterMet(claim, hostNeed);
+  require(lines.size() == 3 && lines[0].find("refused by the host") == std::string::npos &&
+              lines[2].find("refused by the host") != std::string::npos,
+          "a host-refused met refused again did not log once with its marker");
   const ClaimId host = ledger.open(request(0, RequestPriority::Normal, ClaimClass::Host));
   ledger.refusedAfterMet(host, need);
   ledger.refusedAfterMet(host, need);
-  require(lines.size() == 4 && lines[3].find("Memory: host claim needs") != std::string::npos,
+  require(lines.size() == 5 && lines[4].find("Memory: host claim needs") != std::string::npos,
           "a claim of no request did not log each met refused again");
 }
 
@@ -2401,7 +2425,8 @@ void testAHostExemptionLogsMetPastTheHost() {
   for (int retry = 0; retry < 3; ++retry)
     require(fixture.governor->free(claim, {.bytes = 128 * kMiB, .hostRefused = true}).outcome == FreeOutcome::Met,
             "a refused need of work in service was not met past the host");
-  require(lines.size() == 1 && lines[0].find(": met past the host") != std::string::npos,
+  require(lines.size() == 1 && lines[0].find(": met past the host") != std::string::npos &&
+              lines[0].find("refused by the host") == std::string::npos,
           "the host exemption did not log one met line: " + (lines.empty() ? std::string() : lines.back()));
 }
 
@@ -2872,6 +2897,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testAShortfallTakesAtMostOneUnitBeyondIt", testAShortfallTakesAtMostOneUnitBeyondIt},
       {"testALaggingHostReadingTakesNoSecondRelease", testALaggingHostReadingTakesNoSecondRelease},
       {"testPoolFloorBoundsEveryTake", testPoolFloorBoundsEveryTake},
+      {"testAStartLogsTheHostRefusal", testAStartLogsTheHostRefusal},
       {"testEachDecisionLogsOneLine", testEachDecisionLogsOneLine},
       {"testARequestMetFromCacheLogsNothing", testARequestMetFromCacheLogsNothing},
       {"testAGrantOfOtherMemoryKeepsAKvNeedsLines", testAGrantOfOtherMemoryKeepsAKvNeedsLines},

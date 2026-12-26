@@ -67,7 +67,7 @@ bool newDecision(ClaimState &claim, const Need &need, uint8_t decision) {
   return fresh;
 }
 
-void describe(std::ostringstream &line, const ClaimSpec &spec, const Need *need) {
+void describe(std::ostringstream &line, const ClaimSpec &spec, const Need *need, bool noteHostRefusal) {
   line << std::fixed << std::setprecision(1) << "Memory: " << className(spec.cls) << " claim";
   if (spec.requestId)
     line << " of request " << spec.requestId;
@@ -80,6 +80,8 @@ void describe(std::ostringstream &line, const ClaimSpec &spec, const Need *need)
     line << ", " << need->stateBuffers << " state buffers";
   if (need->unheldStateBuffer)
     line << ", a state buffer no cached state holds";
+  if (noteHostRefusal && need->hostRefused)
+    line << ", refused by the host";
 }
 
 } // namespace
@@ -920,7 +922,8 @@ void MemoryLedger::log(const ClaimSpec &spec, const Need &need, const Run *run, 
   if (!log_)
     return;
   std::ostringstream line;
-  describe(line, spec, &need);
+  // Exempted decisions already log "met past the host".
+  describe(line, spec, &need, !exempted);
   line << ": " << outcomeName(result.outcome);
   if (exempted)
     line << " past the host";
@@ -950,7 +953,7 @@ void MemoryLedger::note(const ClaimSpec &spec, const Need *need, std::string_vie
   if (!log_)
     return;
   std::ostringstream line;
-  describe(line, spec, need);
+  describe(line, spec, need, true);
   line << ": " << what;
   log_(line.str());
 }

@@ -3733,7 +3733,11 @@ The grant that ends a logged wait logs `granted`, since a wait can end in an
 attempt that runs no `free()`, as the pages it waited for land; and a need
 `free()` met whose attempt is still refused logs `met, yet refused again`, the
 ledger having counted room the attempt did not find; the request then waits
-for its next try rather than fail. `/status` shows the
+for its next try rather than fail. A need the host refused adds
+`refused by the host` unless the line already logs `met past the host`. An
+unmarked line does not mean the engine's memory limit was reached, and when
+both checks refuse a reservation the host rule takes precedence. `/status`
+shows the
 cache's pages (`kv.pages_cache`), its evicted states (`state.evictions`) and
 the pools' shrinks (`memory_governor.accounts`).
 
