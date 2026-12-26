@@ -181,6 +181,9 @@ public:
                                                  uint64_t bytes = 0, ClaimId claim = {}) {
     return exchangePrepayment(spec, exchange, bytes, claim).has_value();
   }
+  // The KV that one admission pass's exchanges set aside for lanes they started. The pass's next exchange need not find
+  // it in the cache again; every allocation lowers it. The engine drops it as a pass begins or a lane leaves.
+  void setAside(uint64_t bytes) noexcept { setAsideBytes_ = bytes; }
   // What free() would find, up to `enough`; takes nothing. `kept` chains are left out.
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;
   // For a claim of no bytes; only tryReserve() weighs a Floor claim against wired memory.
@@ -258,6 +261,7 @@ private:
   // opened, or as a start's exchange began, less what that set aside.
   ClaimId scope_;
   int64_t paidUpTo_ = 0;
+  uint64_t setAsideBytes_ = 0;
   double nextHostPassMilliseconds_ = 0.0;
   bool released_ = false;
   // The transfers in flight after the released engine's last pass.

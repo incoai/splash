@@ -247,6 +247,8 @@ bool MemoryGovernor::tryReserve(uint64_t bytes, metal::AllocationFailure &failur
     ledger_.allocationRefused();
     return false;
   }
+  // Whatever allocates may take what exchanges set aside.
+  setAsideBytes_ = saturatingSubtract(setAsideBytes_, bytes);
   // A pool's growth reaches the host's counters only as it fills.
   if (claim.spec.cls == ClaimClass::Growth)
     settling_.push_back(settling(static_cast<int64_t>(bytes), host));
@@ -387,7 +389,9 @@ std::optional<uint64_t> MemoryGovernor::exchangePrepayment(const ClaimSpec &spec
     return std::nullopt;
   if (!bytes && exchange.pooled == StartExchange::Reuse::FullProjection)
     return 0;
-  const uint64_t deficit = hostRule(host).deficitBytes(ledger_.hostRefusedWaitingBytes(claim), 0);
+  const HostRule rule = hostRule(host);
+  const uint64_t refused = ledger_.hostRefusedWaitingBytes(claim);
+  const uint64_t deficit = rule.deficitBytes(refused, 0);
   if (!bytes && deficit)
     return std::nullopt;
   if (!bytes && exchange.pooled == StartExchange::Reuse::RestoredPrompt)
@@ -396,7 +400,14 @@ std::optional<uint64_t> MemoryGovernor::exchangePrepayment(const ClaimSpec &spec
   projected.bytes = saturatingAdd(projected.bytes, saturatingAdd(bytes, deficit));
   ClaimSpec immediate = spec;
   immediate.timing = NeedTiming::Immediate;
-  const uint64_t offer = ledger_.available(immediate, projected, 0, systemPressure_);
+  // The cache need not cover again what this pass set aside for the other lanes' KV, as far as the limit and the host
+  // still leave it. At the normal level any claim could take it.
+  if (bytes) {
+    const uint64_t left = systemPressure_ == MemoryPressure::Warning ? std::min(exchange.peerBytes, roomBytes()) : 0;
+    setAsideBytes_ = std::min(setAsideBytes_, left);
+    setAsideBytes_ = saturatingSubtract(setAsideBytes_, rule.deficitBytes(saturatingAdd(refused, setAsideBytes_), 0));
+  }
+  const uint64_t offer = ledger_.available(immediate, projected, bytes ? setAsideBytes_ : 0, systemPressure_);
   if (offer == projected.bytes)
     return saturatingAdd(exchange.prepayBytes, deficit);
   // Cache that would pay once written is written first, not dropped.
@@ -438,8 +449,10 @@ FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExch
   }
   // Put back what the claim lacks: a refusal of what its own takes allocate says nothing of it.
   ledger_.refused(claim, refusal);
-  if (prepay && result.outcome == FreeOutcome::Met && !result.laterBytes && result.nowBytes)
+  if (prepay && result.outcome == FreeOutcome::Met && !result.laterBytes && result.nowBytes) {
     paidUpTo_ = before - static_cast<int64_t>(*prepay);
+    result.setAsideBytes = saturatingAdd(setAsideBytes_, exchange->growthBytes);
+  }
   return result;
 }
 

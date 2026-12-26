@@ -113,6 +113,8 @@ struct Need final {
 struct StartExchange final {
   Need projected;
   uint64_t prepayBytes = 0;  // already included in projected.bytes
+  uint64_t growthBytes = 0;  // the KV in prepayBytes
+  uint64_t peerBytes = 0;    // the other lanes' KV, as far as memory already set aside may cover it
   enum class Reuse : uint8_t { None, RestoredPrompt, FullProjection };
   Reuse pooled = Reuse::None;
 };
@@ -131,6 +133,8 @@ struct FreeResult final {
   uint64_t nettedBytes = 0;
   // The part of nettedBytes that the claim's own takes had credited.
   uint64_t nettedCredited = 0;
+  // For a start whose exchange paid: what MemoryGovernor::setAside() keeps once it has its lane.
+  uint64_t setAsideBytes = 0;
 
   [[nodiscard]] bool gave() const noexcept {
     return outcome == FreeOutcome::Met || nowBytes || laterBytes || pages || stateBuffers;

@@ -1472,6 +1472,87 @@ void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
   f.ledger().close(start);
 }
 
+// The 32 bytes of KV that a pass's first exchange set aside pay for as much of the next start's projection. That start
+// finds the cache short by exactly those bytes, so it waits once one of them is gone or may not count.
+void testAPassCountsTheKvItsExchangesSetAsideOnce() {
+  enum class Case { Counted, CacheShort, Allocated, Unheld, HostUses, LimitUses, HeldAhead, Landing, NormalLevel,
+                    Floors, Pooled, Dropped };
+  for (const Case test : {Case::Counted, Case::CacheShort, Case::Allocated, Case::Unheld, Case::HostUses,
+                          Case::LimitUses, Case::HeldAhead, Case::Landing, Case::NormalLevel, Case::Floors,
+                          Case::Pooled, Case::Dropped}) {
+    Fixture f(host(2 * kGiB, MemoryPressure::Warning), kMiB);
+    TestSource cache("cache", &f.memory);
+    const auto fill = [&](uint64_t key, uint64_t bytes) {
+      cache.units.push_back(unit(key, bytes));
+      f.memory.hold("cache", bytes);
+    };
+    fill(1, 112);
+    fill(2, test == Case::CacheShort ? 143 : 144);
+    f.ledger().addSource(cache);
+    // A lane takes 64 bytes of buffers, then grows by 32 of KV and 16 of replay state. The engine keeps what the
+    // exchange of one it started set aside.
+    const auto starts = [&](uint64_t id, uint64_t peerKv, uint64_t peerFloors = 0) {
+      const StartExchange exchange{.projected = {.bytes = peerKv + peerFloors + 48, .afterStart = true},
+                                   .prepayBytes = 48, .growthBytes = 32, .peerBytes = peerKv};
+      const ClaimId claim = f.ledger().open(request(id, RequestPriority::Normal, ClaimClass::Start));
+      const MemoryGovernor::Scope scope(*f.governor, claim);
+      const auto admit = [&] { return f.memory.allocate(f.governor->allocationAdmission(), "lane", 64); };
+      require(admit().failure == metal::AllocationFailure::HostPressure, "the host did not refuse a lane");
+      if (id > 2 && test == Case::NormalLevel)
+        f.governor->setPressure(MemoryPressure::Normal);
+      const FreeResult freed =
+          f.governor->free(claim, f.governor->need(claim, Need{.unheldStateBuffer = true}), &exchange);
+      if (freed.outcome != FreeOutcome::Met) {
+        require(!freed.setAsideBytes, "an exchange that did not pay set memory aside");
+        return false;
+      }
+      require(admit(), "an exchange did not pay for its lane");
+      f.governor->setAside(freed.setAsideBytes);
+      return true;
+    };
+    // An older lane, which no exchange paid for, still grows by 32 of KV.
+    require(starts(2, 32) && cache.taken == std::vector<uint64_t>{1}, "the first exchange took the wrong memory");
+    const ClaimId other = f.ledger().open(request(9, RequestPriority::Foreground));
+    if (test == Case::Allocated)
+      require(f.allocateFreeing(other, 1), "a lane in service did not grow past the host");
+    if (test == Case::Unheld) {
+      const MemoryGovernor::Scope scope(*f.governor, other);
+      require(f.memory.allocate(f.governor->unheldAdmission(), "unheld", 1), "planned memory was refused");
+    }
+    if (test == Case::HostUses) {
+      f.memory.setHost(62 * kGiB - kHostMarginBytes - f.memory.total() - 31, MemoryPressure::Warning);
+      static_cast<void>(f.pass(2.0));
+    }
+    if (test == Case::LimitUses)
+      f.memory.holdUntracked(kMiB - f.memory.total() - 31);
+    if (test == Case::HeldAhead)
+      waitForItsCopies(f.ledger(), other, {.bytes = 1});
+    if (test == Case::Landing)
+      cache.units[0].write = cache.units[0].later = true;
+    if (test == Case::Pooled) {
+      // One that takes its buffers from the pool counts none of it, and leaves it to the next.
+      const auto fits = [&](uint64_t own) {
+        return f.governor->exchangeFitsElseWritesAhead(
+            request(4, RequestPriority::Normal, ClaimClass::Start),
+            {.projected = {.bytes = 64 + own}, .prepayBytes = own, .growthBytes = own, .peerBytes = 64});
+      };
+      require(fits(80) && !fits(81), "a pooled start counted what the pass set aside");
+    }
+    if (test == Case::Dropped)
+      f.governor->setAside(0);
+    const bool counts = test == Case::Counted || test == Case::Pooled;
+    require((test == Case::Floors ? starts(3, 0, 64) : starts(3, 64)) == counts &&
+                cache.taken.size() == (counts ? 2U : 1U),
+            "case " + std::to_string(static_cast<int>(test)) +
+                (counts ? " paid for a peer's KV twice" : " counted memory that a peer's KV cannot take"));
+    if (!counts)
+      continue;
+    // Both lanes' KV counts for a third start, and that of all three does not pay for a fourth.
+    fill(3, 144);
+    require(starts(5, 96) && !starts(6, 128), "the pass did not count each lane's KV once");
+  }
+}
+
 // What a lane needs (ClaimSpec::laneNeeds), refused by the host, is met in place by any unit its class may take
 // before it passes the host.
 void testWhatALaneNeedsIsMetInPlaceBeforeTheHost() {
@@ -2801,6 +2882,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testAStartExchangePaysForOneRetryBesideTheLanes", testAStartExchangePaysForOneRetryBesideTheLanes},
       {"testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing",
        testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing},
+      {"testAPassCountsTheKvItsExchangesSetAsideOnce", testAPassCountsTheKvItsExchangesSetAsideOnce},
       {"testAccountsSumToCharged", testAccountsSumToCharged},
       {"testSnapshotRendersEveryAccount", testSnapshotRendersEveryAccount},
       {"testWaitingClaimHoldsRoomForItsRank", testWaitingClaimHoldsRoomForItsRank},
