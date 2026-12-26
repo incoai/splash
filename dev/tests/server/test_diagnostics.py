@@ -654,7 +654,9 @@ class DiagnosticsTests(HarnessTestCase):
         ):
             diagnostics.print_status("Ready · model")
             console_written()
-            self.assertRegex(lines.readline(), rb"^[\d:]{8} Ready \\xb7 model\n$")
+            self.assertRegex(
+                lines.readline().decode("ascii"), rf"^{LOG_TIME} Ready \\xb7 model\n$"
+            )
 
     def test_a_console_that_stops_draining_holds_up_no_caller(self):
         # 1024 lines wait, the 100 after them are dropped and counted.

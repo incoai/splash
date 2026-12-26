@@ -466,7 +466,7 @@ class RequestFailureTests(HarnessTestCase):
                     )
                     self.assertRegex(
                         stderr.getvalue(),
-                        r"^\d{2}:\d{2}:\d{2} Error · internal_server_error · "
+                        rf"^{LOG_TIME} Error · internal_server_error · "
                         rf"{type(fault).__name__} · server/backend\.py:\d+\n$",
                     )
                     status, _, _ = harness.request(
