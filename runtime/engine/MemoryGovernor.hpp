@@ -181,9 +181,8 @@ public:
                                                  uint64_t bytes = 0, ClaimId claim = {}) {
     return exchangePrepayment(spec, exchange, bytes, claim).has_value();
   }
-  // The KV that one admission pass's exchanges set aside for lanes they started. The pass's next exchange need not find
-  // it in the cache again; every allocation lowers it. The engine drops it as a pass begins or a lane leaves.
-  void setAside(uint64_t bytes) noexcept { setAsideBytes_ = bytes; }
+  // Commit a paid start's reserve only when it gets a lane. A new pass or a departing lane clears it.
+  void setAside(ExchangeReserve reserve) noexcept { setAside_ = reserve; }
   // What free() would find, up to `enough`; takes nothing. `kept` chains are left out.
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;
   // For a claim of no bytes; only tryReserve() weighs a Floor claim against wired memory.
@@ -199,9 +198,12 @@ public:
   void growToTargets(double nowMilliseconds, MemoryPressure pressure);
 
 private:
-  // The bytes that must remain free after the allocation, any host deficit with them; none: no exchange.
-  [[nodiscard]] std::optional<uint64_t> exchangePrepayment(const ClaimSpec &spec, const StartExchange &exchange,
-                                                           uint64_t bytes, ClaimId claim);
+  struct Prepayment final {
+    uint64_t bytes = 0;   // what must stay free after this allocation, including the host deficit
+    uint64_t peerKv = 0;  // the part of earlier exchanges still available for the other lanes' KV
+  };
+  [[nodiscard]] std::optional<Prepayment> exchangePrepayment(const ClaimSpec &spec, const StartExchange &exchange,
+                                                            uint64_t bytes, ClaimId claim);
 
   // The host at one sample, and what it admits.
   struct HostRule final {
@@ -261,7 +263,7 @@ private:
   // opened, or as a start's exchange began, less what that set aside.
   ClaimId scope_;
   int64_t paidUpTo_ = 0;
-  uint64_t setAsideBytes_ = 0;
+  ExchangeReserve setAside_;
   double nextHostPassMilliseconds_ = 0.0;
   bool released_ = false;
   // The transfers in flight after the released engine's last pass.

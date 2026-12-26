@@ -114,9 +114,16 @@ struct StartExchange final {
   Need projected;
   uint64_t prepayBytes = 0;  // already included in projected.bytes
   uint64_t growthBytes = 0;  // the KV in prepayBytes
-  uint64_t peerBytes = 0;    // the other lanes' KV, as far as memory already set aside may cover it
+  uint64_t peerBytes = 0;    // the other lanes' KV in projected.bytes
+  bool restores = false;
   enum class Reuse : uint8_t { None, RestoredPrompt, FullProjection };
   Reuse pooled = Reuse::None;
+};
+
+// Only the KV is part of the next start's projection. Replay still needs its own room.
+struct ExchangeReserve final {
+  uint64_t kvBytes = 0;
+  uint64_t replayBytes = 0;
 };
 
 // AllowHostExemption is for work in service that the host refused, ImmediateExchange for a start that it refused.
@@ -134,7 +141,7 @@ struct FreeResult final {
   // The part of nettedBytes that the claim's own takes had credited.
   uint64_t nettedCredited = 0;
   // For a start whose exchange paid: what MemoryGovernor::setAside() keeps once it has its lane.
-  uint64_t setAsideBytes = 0;
+  std::optional<ExchangeReserve> setAside{};
 
   [[nodiscard]] bool gave() const noexcept {
     return outcome == FreeOutcome::Met || nowBytes || laterBytes || pages || stateBuffers;

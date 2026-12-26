@@ -160,11 +160,11 @@ StartExchange Engine::startExchange(const Request &start) {
   const Reuse pooled = fullyPooled && tokens <= available            ? Reuse::FullProjection
                        : restored && !capture && first <= available ? Reuse::RestoredPrompt
                                                                      : Reuse::None;
-  // One that restores may read KV back at once, which the host refuses a start: the cache must hold that much more.
   return {.projected = projected,
           .prepayBytes = growth + replay,
           .growthBytes = growth,
-          .peerBytes = restored ? 0 : peerKv,
+          .peerBytes = peerKv,
+          .restores = restored != 0,
           .pooled = pooled};
 }
 

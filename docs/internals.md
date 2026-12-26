@@ -3309,16 +3309,19 @@ it (`kHostSettleMilliseconds`), so that nothing is paid twice.
 
 Under a warning, a cold start can count memory an earlier start in the same
 admission pass has already freed for KV (`MemoryGovernor::setAside`). The
-governor records it once the earlier start gets a lane. Each intervening
-allocation reduces the amount. The next exchange can count at most the other
-lanes' projected KV growth, the remaining engine budget and the host's spare
-memory beyond its margin and outstanding refusals. The cache must still cover
-the new buffer, the new lane's KV and replay state, any host deficit and the
-claims ahead of it.
+governor records it once the earlier start gets a lane. Checking whether an
+exchange fits leaves that record intact. Each intervening allocation reduces
+the KV amount. The governor leaves room for the earlier starts' replay state
+under both the engine limit and the host margin before counting any KV.
+It can count only what fits under both limits after outstanding host
+refusals, up to the other lanes' projected KV growth. The cache must still cover
+any remaining growth of the other lanes, the new buffer, the new lane's KV
+and replay state, any host deficit and the claims ahead of it.
 
-The governor clears the amount when a pass begins or a lane leaves. An
-exchange for a restored prefix clears it too, since that start may need to
-read KV back immediately, before it enters service. At normal pressure other
+The governor clears both amounts when a pass begins or a lane leaves. A
+start restoring a prefix may need KV immediately, before it enters service.
+Its exchange counts no prepaid KV and clears the KV amount once the lane
+is granted. Replay still needs its room. At normal pressure other
 claims can use the memory, so the full check applies. Pooled starts keep the
 checks described below.
 
