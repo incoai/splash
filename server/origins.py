@@ -1,12 +1,8 @@
 """Parse HTTP authorities, browser origins and --allowed-origin values.
-
-Standard library only: the launcher checks --allowed-origin with it before
-.venv exists.
-"""
+Standard library only: the launcher imports it before .venv exists."""
 
 from urllib.parse import urlsplit
 
-# Every origin: in --allowed-origin, and in Access-Control-Allow-Origin.
 ANY_ORIGIN = "*"
 DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -28,9 +24,7 @@ def parse_authority(value):
 
 
 def parse_origin(value):
-    # An origin as a browser serializes it: a scheme and an authority and
-    # nothing after them. A port it does not name is its scheme's default.
-    # No browser sends a *, which only a pattern holds.
+    # As a browser serializes it: a scheme and an authority, nothing after them.
     if "*" in value or any(ord(char) <= 32 or ord(char) >= 127 for char in value):
         raise ValueError("invalid origin")
     parsed = urlsplit(value)
@@ -45,8 +39,7 @@ def parse_origin(value):
 
 
 def parse_allowed_origin(value):
-    """An --allowed-origin value as validate_headers compares it: ANY_ORIGIN,
-    or an origin's scheme, host and port."""
+    """ANY_ORIGIN, or an origin's scheme, host and port."""
     if value == ANY_ORIGIN:
         return ANY_ORIGIN
     if "*" in value:

@@ -41,10 +41,8 @@ def dropped_warning(count):
 
 
 def exited(command, both):
-    """Run `command` from the checkout with its stdout, and its stderr too when
-    `both`, on a pipe nobody reads, full already: its exit status, None once
-    10 s pass first, the seconds it ran and what it wrote on a separate
-    stderr."""
+    """Run `command` with its output on a full pipe nobody reads: its status, None past
+    10 s, its seconds and its separate stderr."""
     unread, written, _ = full_pipe()
     try:
         started = time.monotonic()
@@ -154,9 +152,7 @@ class DiagnosticsTests(HarnessTestCase):
             )
 
     def test_a_request_that_runs_out_of_time_is_one_error_line(self):
-        # The server meets the deadline of a request the engine still runs,
-        # plain and streamed: the request ends once, with one line, not an
-        # Error line of the handler's and the backend's Cancelled after it.
+        # Not the handler's Error line and the backend's Cancelled after it.
         for stream in (False, True):
             runtime = FakeRuntime(Plan(block=True))
             harness = self.harness(runtime, request_logger=diagnostics.print_request)
@@ -475,11 +471,8 @@ class DiagnosticsTests(HarnessTestCase):
     def test_the_started_line_names_the_kwargs_effort_where_the_template_reads_it(
         self,
     ):
-        """The reasoning_effort a request's chat_template_kwargs set is the
-        effort the Started line names where the template reads it, and the
-        server's default where it reads only enable_thinking, which renders
-        by that default alone (the line named the kwargs' effort there too,
-        `effort medium (chat_template_kwargs)`)."""
+        """Where the template reads only enable_thinking, the server's default is
+        named."""
         body = chat_body(chat_template_kwargs={"reasoning_effort": "medium"})
         for template, said in (
             (None, "effort absent → low · thinking on"),
@@ -600,10 +593,8 @@ class DiagnosticsTests(HarnessTestCase):
         )
 
     def test_concurrent_console_lines_stay_whole(self):
-        # Status lines on stdout and errors on stderr, both on one unbuffered
-        # file, as `python -u server.py > log 2>&1` or launchd writes them:
-        # 800 lines, fewer than the console holds waiting, so that none is
-        # dropped however slowly it writes them.
+        # Stdout and stderr on one file, 800 lines, fewer than the console holds
+        # waiting.
         with tempfile.TemporaryFile() as log:
             streams = [
                 io.TextIOWrapper(
@@ -653,11 +644,19 @@ class DiagnosticsTests(HarnessTestCase):
             console_written()
         self.assertRegex(output.getvalue(), r"^\d{2}:\d{2}:\d{2} Ready\n$")
 
+    def test_a_character_the_console_cannot_encode_is_escaped(self):
+        read, written = os.pipe()
+        with (
+            open(read, "rb") as lines,
+            open(written, "w", encoding="ascii") as console,
+            mock.patch("sys.stdout", console),
+        ):
+            diagnostics.print_status("Ready · model")
+            console_written()
+            self.assertRegex(lines.readline(), rb"^[\d:]{8} Ready \\xb7 model\n$")
+
     def test_a_console_that_stops_draining_holds_up_no_caller(self):
-        # With a line being written, the next 1024 wait and the 100 after them
-        # are dropped and counted; the waiting ones are written, in order,
-        # once the console drains, and a warning on stderr says how many were
-        # dropped.
+        # 1024 lines wait, the 100 after them are dropped and counted.
         drained = threading.Event()
         console = StalledConsole(drained)
         self.addCleanup(console_written)
@@ -688,9 +687,7 @@ class DiagnosticsTests(HarnessTestCase):
         self.assertRegex(errors.getvalue(), rf"^{dropped_warning(100)}\n$")
 
     def test_the_exit_writes_the_last_lines_and_its_engines(self):
-        # An engine writes its last lines, such as the persistent cache's, as
-        # it stops, here once its input ends, while the process exits: the
-        # exit writes them, and keeps the process's status.
+        # An engine writes its last lines as it stops, while the process exits.
         engine = "import sys; sys.stdin.read(); sys.stderr.write('Stopped\\n')"
         program = (
             "import subprocess, sys; from server import diagnostics; "
@@ -713,10 +710,7 @@ class DiagnosticsTests(HarnessTestCase):
         self.assertEqual(result.stderr, "Stopped\n")
 
     def test_an_exit_on_a_console_that_stopped_draining_takes_its_second(self):
-        # Its stdout, or both streams as 2>&1 gives them, on a pipe nobody
-        # reads: the exit gives up on its lines after the console's second
-        # and keeps the process's status, without -u, as docs/models.md
-        # starts the server, as with it.
+        # It gives up on its lines after the console's second, with -u and without.
         program = (
             "from server import diagnostics; "
             "[diagnostics.print_line(f'line {n}') for n in range(10)]; "
@@ -735,10 +729,7 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertLess(elapsed, 5.0)
 
     def test_an_uncaught_exception_is_a_console_line(self):
-        # Python's report of an exception nothing caught, in the main thread,
-        # as server.main's of a bug, or in another, comes after the lines
-        # printed before it; on a stderr nobody reads, the process still exits
-        # with its status after the console's second.
+        # Also on a stderr nobody reads.
         before = "\n".join(
             (
                 "import threading",

@@ -1,6 +1,4 @@
-"""Decode a video in a disposable, sandboxed process of the engine binary
-(its video-frames command) with supervised memory and time budgets, as PDFs
-render in theirs: the process is a document_worker.Worker."""
+"""Decode a video in a sandboxed engine process within time and memory budgets."""
 
 import json
 import os
@@ -16,31 +14,16 @@ from .errors import APIError, held_on_disk, write_all
 
 MAX_SECONDS = 60.0
 MAX_MEMORY_BYTES = 1024 * 1024 * 1024
-# A decoded frame's pixels at most: a frame of 8K, the largest the Mac's
-# decoders take.
+# An 8K frame, the largest the Mac's decoders take.
 MAX_FRAME_PIXELS = 8192 * 4320
-# The decoder's track line at most, and its reason on stderr.
+# Of the decoder's track line, and of its reason on stderr.
 MAX_LINE_BYTES = 4096
-READ_BYTES = 1 << 20
-# A frame as the decoder writes it: its upright width and height,
-# little-endian; its RGB rows follow. Its time is its index's (videos.py).
+# A frame's width and height; its RGB rows follow.
 FRAME_HEADER = struct.Struct("<II")
-# sysexits(3)'s EX_DATAERR: the decoder could not take the file as a video,
-# and says why on stderr.
+# sysexits(3)'s EX_DATAERR; the reason is on stderr.
 NOT_A_VIDEO = 65
-# The decoder parses whatever video a request sends, so it runs under a
-# profile that refuses all that decoding does without: it reads the system's
-# libraries, its own binary and the one video file, and the metadata of the
-# folders on the way to its binary, which CoreFoundation resolves its bundle
-# by; it writes only to the descriptors it is given. VideoToolbox decodes in
-# its own service, com.apple.coremedia.videodecoder, which runs sandboxed by
-# the system and hands each frame back as an IOSurface, which the decoder
-# maps through IOSurfaceRootUserClient; the decoder's conversion to RGB finds
-# no GPU and converts on the CPU. Of the sysctls it reads only whether the
-# Mac is a virtual machine, which VideoToolbox asks. It learns nothing of
-# other processes (document_worker.PROFILE). _sandbox() names the binary, the
-# video and the folders on the way to the binary by their real paths, which
-# the kernel checks.
+# VideoToolbox decodes in a service of its own, which returns frames as IOSurfaces, and
+# asks whether the Mac is a virtual machine.
 PROFILE = """(version 1)
 (deny default)
 (allow sysctl-read (sysctl-name "kern.hv_vmm_present"))
@@ -59,10 +42,7 @@ PROFILE = """(version 1)
 
 
 def _sandbox(engine, video):
-    """sandbox-exec's command that runs the engine binary at the real path
-    `engine` under PROFILE on the video at the real path `video`, the
-    folders on the way to the binary named; paths go in as parameters,
-    which need no quoting, as the document worker's do."""
+    """Takes real paths, which go in as parameters and need no quoting."""
     parameters = {"ENGINE": engine, "VIDEO": video}
     folders = sorted({str(path) for path in Path(engine).parents})
     filters = []
@@ -79,8 +59,7 @@ def _sandbox(engine, video):
 
 
 class _Decoder:
-    """The decoder's worker, its output read as it comes between the
-    worker's checks of its time and memory."""
+    """The decoder's output, read between the worker's checks of its time and memory."""
 
     def __init__(self, worker):
         self.worker = worker
@@ -96,7 +75,7 @@ class _Decoder:
             ready, _, _ = select.select([self.fd], [], [], document_worker.POLL_SECONDS)
             if not ready:
                 continue
-            count = os.readv(self.fd, [view[filled : filled + READ_BYTES]])
+            count = os.readv(self.fd, [view[filled:]])
             if not count:
                 break
             filled += count
@@ -105,7 +84,6 @@ class _Decoder:
         return buffer
 
     def line(self):
-        """The first line of its output, without its end."""
         found = bytearray()
         while not found.endswith(b"\n") and len(found) <= MAX_LINE_BYTES:
             byte = self.read(1)
@@ -115,9 +93,7 @@ class _Decoder:
         return bytes(found).rstrip(b"\n")
 
     def failure(self, errors):
-        """Why the decoder ended before its output did, once it has ended;
-        its worker's wait raises the errors of its supervision and of a
-        sandbox that could not start it."""
+        """Why the decoder ended early; the worker's own errors raise."""
         self.worker.process.stdout.close()
         status = self.worker.wait()
         if status == NOT_A_VIDEO:
@@ -135,13 +111,8 @@ class _Decoder:
 
 
 def video_frames(binary, payload, suffix, choose, take, remaining):
-    """Decode the video `payload`, a file of `suffix`, in a worker within the
-    `remaining` seconds of its request, infinite when it has no deadline, and
-    the worker's own limits: `choose` gives the indices of the frames wanted
-    from the video's frame count and rate, ascending, a frame named twice
-    taken twice, and `take` takes each of them in turn, as its index among
-    those, its height and width and its RGB rows. Returns what `choose`
-    gave."""
+    """`choose` gives ascending indices, repeats allowed, from the frame count and rate;
+    `take` gets the height, width and RGB rows of each in turn."""
     worker = document_worker.Worker(
         name="video decoder",
         work="video processing",
@@ -151,13 +122,9 @@ def video_frames(binary, payload, suffix, choose, take, remaining):
         remaining=remaining,
     )
     engine = os.path.realpath(binary)
-    # Left in this order, the worker's process stops before its files close.
+    # In this order the process stops before its files close.
     with ExitStack() as files, worker:
-        # The video, private and named, for AVFoundation opens a file by its
-        # path, and written whole before the decoder starts, unbuffered, so
-        # that closing it has nothing left to write (write_all); a disk that
-        # cannot hold it or the decoder's error output refuses the video
-        # with the 503 of one the server cannot take now (held_on_disk).
+        # Named, as AVFoundation opens a path; unbuffered: closing writes nothing.
         with held_on_disk("video", worker.code):
             video = files.enter_context(
                 tempfile.NamedTemporaryFile(suffix=suffix, buffering=0)
@@ -170,8 +137,7 @@ def video_frames(binary, payload, suffix, choose, take, remaining):
         process = worker.start(
             subprocess.Popen,
             [*_sandbox(engine, path), engine, "video-frames", path],
-            # Unbuffered: the indices go at once, and a closed pipe has
-            # nothing left to flush.
+            # Unbuffered: a closed pipe has nothing left to flush.
             bufsize=0,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -191,7 +157,7 @@ def video_frames(binary, payload, suffix, choose, take, remaining):
             process.stdin.close()
         except OSError:
             raise decoder.failure(errors) from None
-        for position in range(len(indices)):
+        for _ in indices:
             header = decoder.read(FRAME_HEADER.size)
             if len(header) < FRAME_HEADER.size:
                 raise decoder.failure(errors)
@@ -205,5 +171,4 @@ def video_frames(binary, payload, suffix, choose, take, remaining):
             rgb = decoder.read(width * height * 3)
             if len(rgb) < width * height * 3:
                 raise decoder.failure(errors)
-            take(position, height, width, rgb)
-        return indices
+            take(height, width, rgb)

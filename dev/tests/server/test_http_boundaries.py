@@ -1,4 +1,3 @@
-import http.client
 import io
 import json
 import tempfile
@@ -292,9 +291,7 @@ class HttpBoundaryTests(HarnessTestCase):
         harness = self.harness(FakeRuntime())
 
         def get(path):
-            connection = http.client.HTTPConnection(
-                *harness.server.server_address, timeout=3
-            )
+            connection = harness.connection()
             connection.request("GET", path)
             response = connection.getresponse()
             result = (

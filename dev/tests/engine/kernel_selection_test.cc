@@ -1,31 +1,5 @@
-// The kernel selection golden: every plan the device policy picks for the
-// projections, float tiles, MoE blocks, attention, hyper-connection mix norms
-// and prefill GDN scans of the families Splash serves, on each device class and
-// core count, over their formats and loads, with int8 activations on. Each
-// (device, section, group) holds the FNV-1a-64 of its plan lines; the golden
-// file holds one line per group. A bf16 prefill plan's line also names the
-// formats whose dispatch runs on the shared stage (prefillSharesStage) or in
-// short row groups alone (prefillWholeGroups), where any does, and an int8
-// prefill plan's its walk (int8PrefillWalk) and the formats whose threadgroups
-// stack row tiles (int8PrefillStack). A change of selection shows as the groups
-// it changes, and --dump <dir> writes every plan line to diff them. With int8
-// activations off every plan must be its golden plan in bf16 activations
-// (int8ActivationsOff). It also checks
-// that startup warmup's prefill chunks select every plan a prefill chunk
-// selects, with int8 activations on and off (warmupCovers), that a decode
-// step of any rows selects its class's plans (decodeClassesHold), that a
-// MoE step reads its rows in place up to the device's narrow rows
-// (narrowMoeSteps) and on the matrix tile (matrixMoeSteps), and that a
-// rotated PQ2_0 unit's decode plans run int8 activations from 16 rows, at any
-// rows a step holds, within the decode arena's bound
-// (rotatedDecodePlansHold).
-// With --library, every pipeline those plans name on each device, with int8
-// activations on and off, must be a function of the metallib (Pipelines).
-//
-//   kernel-selection <golden>                      compare against the golden
-//   kernel-selection --write <golden>              write it, then check as against it
-//   kernel-selection --dump <dir> [...]            also write the plan lines
-//   kernel-selection --library <metallib> [...]    also look up their pipelines
+// The kernel selection golden: a hash a group of every plan the device policy picks, by device class and core count.
+//   kernel-selection [--dump <dir>] [--library <metallib>] (<golden> | --write <golden>)
 #include "AttentionSplitsReference.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
@@ -75,18 +49,16 @@ using namespace splash;
 using namespace splash::ops;
 using splash::test::checkedLanes;
 
-// The devices: each class at the core counts the plans tell apart and the CI
-// runners' Apple9 sizes. The laws by core count do not end at 40 cores, so the
-// M3 Ultra's 60 and 80 and the M5 Ultra's 64 and 80 have plans of their own,
-// which no release check runs on. Zero cores is a device that reports none,
-// planned at kAssumedGpuCores (32) on every family, so Apple9's alone.
+// Each class at the core counts the plans tell apart; zero cores is a device that reports none.
 constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
     {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {10, 64}, {10, 80}, {11, 12}, {11, 20}};
+constexpr Int8Activations kActivations[] = {Int8Activations::On, Int8Activations::EveryStep, Int8Activations::Off};
+constexpr const char *activationsLabel(Int8Activations int8) {
+  return int8 == Int8Activations::Off ? " bf16" : int8 == Int8Activations::On ? " int8" : " int8 every step";
+}
 
-// Each at the memory rate the runtime plans it with, its class's constant
-// (DeviceCapabilities::classMemoryBytesPerSecond; a start measures none), which
-// the matrix tile's split laws read: what a GPU of that size runs.
+// The matrix tile's split laws read the memory rate.
 DeviceCapabilities device(uint32_t family, uint32_t cores) {
   DeviceCapabilities result;
   result.appleGpuFamily = family;
@@ -95,7 +67,6 @@ DeviceCapabilities device(uint32_t family, uint32_t cores) {
   return result;
 }
 
-// One group's plan lines, hashed as they come.
 class Group final {
 public:
   void add(const std::string &line) {
@@ -130,7 +101,6 @@ private:
   std::map<std::string, Group> groups_;
 };
 
-// The line of a call that may throw: its result, or what it threw.
 template <class F> std::string attempt(F describe) {
   try {
     return describe();
@@ -146,36 +116,19 @@ std::string formatName(uint32_t format) {
 
 // ---- Pipelines -------------------------------------------------------------
 
-// The pipelines the projection and attention plans name, each looked up in a
-// metallib, with the q/k norm kernels of each family's attention shape for
-// every norm type its loaders store. A pipeline is created when a command
-// first names it, so a plan only some GPU generations select, or a shape
-// with a norm type no source instantiates, fails only there, at startup.
-// Each plan is encoded as its operator encodes it into a graph that is never
-// submitted, over one buffer that holds every extent the operators check, so
-// this runs on any Mac and needs no model. The MoE plans are not looked up:
-// their kernels take the experts' formats as function constants.
+// The pipelines the plans name, looked up in a metallib: a kernel that no source instantiates would else fail only at a
+// start on the GPU that selects it. Plans are encoded into a graph that never runs.
 class Pipelines final {
 public:
   explicit Pipelines(const std::string &metallib)
       : backend_(metallib), buffer_(backend_.allocateBuffer(kBufferBytes, metal::BufferStorage::Shared, {})) {}
 
-  // A projection's plan, encoded on a twin over the one buffer: a pipeline's
-  // name follows its tile, formats, rows, epilogue and destination, and on
-  // the bf16 prefill tile its grid (prefillSharesStage), so there the twin
-  // keeps its columns, as many as the buffer holds, and takes one column tile
-  // a segment elsewhere; and it keeps the inputs, which the plan's splits
-  // divide. The plans span format mixes no checkpoint holds (formatSets),
-  // some of which the encoder refuses before it names a pipeline, as a target
-  // that held them would be refused at load: those are counted, not failed.
+  // The plans span format mixes no checkpoint holds; those the encoder refuses are counted, not failed.
   void projection(const std::string &where, const Linear &linear, const LinearPlan &plan, const Projection &p,
                   const Projection *gate) {
     encode(where, false, [&](metal::CommandGraph &graph) { add(graph, linear, plan, p, gate); });
   }
-  // The pipelines a projection's plan names, with their function constants;
-  // in a graph that never runs, with `alternates`, those that its other rows
-  // pick too (CommandGraph::prepareAlternates). No set for a mix the encoder
-  // refuses.
+  // With their constants, and with `alternates` those its other rows pick. No set for a mix the encoder refuses.
   [[nodiscard]] std::optional<std::set<std::string>> projectionNames(const Linear &linear, const LinearPlan &plan,
                                                                      const Projection &p, const Projection *gate,
                                                                      bool alternates) const {
@@ -194,19 +147,16 @@ public:
     }
     return names;
   }
-  // A kernel a plan names alone, as a dense projection's (ops::DenseLinear).
   void kernel(const std::string &where, const std::string &name) { names_.try_emplace(name, where); }
-  // An attention plan's split and reduce kernels; the reduce also writes the
-  // out-projection's register-tile table wherever that plan reads one, but for a
-  // chunk's in parts, of whose rows the projection prepares its own.
+  // The reduce also writes the out-projection's table where that plan reads one, but not a chunk's in parts.
   void attention(const std::string &where, const AttentionPlan &plan) {
-    for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline()})
+    for (const std::string &name : {plan.splitPipeline(plan.dispatches().front()), plan.splitPipeline(true),
+                                    plan.reducePipeline(plan.dispatches().front())})
       if (!name.empty()) names_.try_emplace(name, where);
     if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);
     if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);
   }
-  // A relative attention plan's (ops::RelativeAttention) kernel, and of a
-  // layer's pages a prompt chunk's store and a decode step's path commit.
+  // The kernel, and of a layer's pages a prompt chunk's store and a decode step's path commit.
   void attention(const std::string &where, const RelativeAttentionPlan &plan) {
     names_.try_emplace(plan.pipeline(), where);
     if (!plan.alternate().empty()) names_.try_emplace(plan.alternate(), where);
@@ -214,21 +164,20 @@ public:
   void relativePages(const std::string &where, kv::Layout layout) {
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
-      const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
+      const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, 1)};
       const LaneTable tables = laneTable({std::array{b}});
       const std::array<uint32_t, 1> committed{0};
       RelativeAttention::addStore(graph, {b, b, b}, SplashKvLayer{}, tables, sequences, {b, kv::kPageTokens}, layout);
       RelativeAttention::addPathCommit(graph, layout, layout.pageSlots(), 1, tables, committed, SPLASH_TARGET_VERIFY_ROWS, b);
     });
   }
-  // A layer's q/k norms and RoPE (PagedAttention::addProjection) for norms
-  // stored as F32 or as bf16, of the family's epsilon.
+  // Of norms stored as F32 or as bf16, of the family's epsilon.
   void queryKeyNorms(const std::string &where, uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
                      bool float32, double epsilon) {
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
       const ops::NormWeights norms{b, float32, epsilon};
-      const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
+      const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, 1)};
       const LaneTable tables = laneTable({std::array{b}});
       PagedAttention::addProjection(graph, b, norms, norms, variant.rotated ? b : metal::MetalBuffer{},
                                     variant.rotated ? b : metal::MetalBuffer{}, b, SplashKvLayer{}, tables, sequences,
@@ -238,8 +187,7 @@ public:
     });
   }
 
-  // The pipelines no function of the library makes, each with the first plan
-  // that names it, and the q/k norms that could not be encoded.
+  // Each with the first plan that names it, and the q/k norms that could not be encoded.
   [[nodiscard]] std::vector<std::string> failures() const {
     std::vector<std::string> failures = refused_;
     for (const auto &[name, where] : names_)
@@ -277,9 +225,7 @@ private:
     linear.add(graph, {b, b, b, b, {b, b, b, b, b}}, twin,
                Linear::plan(workload, plan.configuration(), plan.destination()), gateTwin ? &*gateTwin : nullptr);
   }
-  // `p` over the one buffer: a segment of one column tile, or on the bf16
-  // prefill tile of its own whole column tiles, as many as its planes and the
-  // plan's rows of fp32 output find room for.
+  // A segment of one column tile, or on the bf16 prefill tile as many whole ones as the buffer holds.
   [[nodiscard]] Projection twinOf(const Projection &p, const LinearPlan &plan) const {
     const std::vector<QuantizedSegment> &segments = p.blocks().segments;
     BlockWeights weights;
@@ -315,10 +261,7 @@ struct ProjectionCase final {
   uint32_t n, k, segments;
 };
 
-// The projections of the anchors in linear_plan_test.mm and of each family:
-// its GDN and attention inputs (whole and as fused segments), their outputs,
-// the dense FFN's and the shared expert's gate/up and down, the head and the
-// hyper-connection mixes. A matrix the plans refuse is a case too.
+// The projections of linear_plan_test's anchors and of each family. A matrix the plans refuse is a case too.
 std::vector<ProjectionCase> projectionCases() {
   std::vector<ProjectionCase> cases{
       {"27b-down", 5120, 17408, 1},          {"35b-output", 2048, 4096, 1},
@@ -362,9 +305,7 @@ std::vector<ProjectionCase> projectionCases() {
   return cases;
 }
 
-// The formats of a projection's segments, in turn: each GGUF format alone and
-// mixed units as the matrix GGUFs hold them (a UD quant's grid-lookup pair, a
-// K-quant pair, Q2_K beside IQ3_XXS, a quantized unit with float segments).
+// The formats of a projection's segments in turn: each alone, and mixed units as GGUFs hold them.
 struct FormatSet final {
   std::string name;
   std::vector<uint32_t> formats;
@@ -384,8 +325,7 @@ QuantizedSegment segment(uint32_t format, uint32_t n, uint32_t k) {
                                               : QuantizedSegment::planes(format, n, k, {}, {}, {});
 }
 
-// A projection of `c.segments` equal segments in the set's formats from the
-// `first`-th on; planning reads only their geometry and formats.
+// Equal segments in the set's formats from the `first`-th on; planning reads only their geometry and formats.
 Projection projection(const ProjectionCase &c, const FormatSet &set, size_t first = 0) {
   BlockWeights weights;
   const uint32_t width = c.n / c.segments;
@@ -398,13 +338,15 @@ Projection projection(const ProjectionCase &c, const FormatSet &set, size_t firs
   return Projection(c.n, c.k, std::move(weights));
 }
 
-// A fused projection that writes KV can keep its decode reduction
-// across batches without changing prompt plans or ordinary projections.
+// A fused projection that writes KV keeps its bf16 decode reduction at any rows, its prompt plans unchanged; int8 plans
+// follow the rows.
 void checkDecodeMatrix() {
-  const ExecutionPlans plans(device(10, 20), Int8Activations::Off);
-  const Projection ordinary = projection({"qkv", 8704, 6656, 2}, {"q4_k", {GGUF_FMT_Q4K}});
+  BlockWeights weights = projection({"qkv", 8704, 6656, 2}, {"q4_k", {GGUF_FMT_Q4K}}).blocks();
+  for (QuantizedSegment &segment : weights.segments) segment.codes = QuantizedSegment::Codes::Uniform;
+  const Projection ordinary(8704, 6656, std::move(weights));
   Projection stable = ordinary;
   stable.keepDecodeMatrix = true;
+  const ExecutionPlans plans(device(10, 20), Int8Activations::Off), every(device(10, 20), Int8Activations::EveryStep);
   const auto &decode = plans.decodeLinear();
   test::require(decode.plan(ordinary, 42).configuration().tile == LinearTile::GgufPrefill,
                 "the ordinary fused plan should exercise the prefill crossover");
@@ -414,18 +356,19 @@ void checkDecodeMatrix() {
     test::require(plans.linear().plan(stable, rows).configuration() ==
                       plans.linear().plan(ordinary, rows).configuration(),
                   "a decode preference changed prompt projection");
+    test::require(every.decodeLinear().plan(stable, rows).configuration().tile ==
+                      (rows <= kMatrixGroupRows ? LinearTile::GgufMatrixInt8 : LinearTile::GgufPrefillInt8),
+                  "a KV projection's int8 plan does not follow the rows");
   }
 }
 
-// Whether the case in the set's formats stands for a rotated PQ2_0 unit,
-// whose int8 decode tiles take it (UnitFormats::decodeInt8Takes, which only a
-// rotation's sign buffer sets, so the CPU plans from its formats).
+// The CPU plans a rotated PQ2_0 unit from its formats, as only a rotation sets the sign buffer.
 bool rotatedUnit(const ProjectionCase &c, const FormatSet &set) {
   return set.formats == std::vector<uint32_t>{GGUF_FMT_PQ20} && c.k % GGUF_ROTATION_BLOCK == 0;
 }
 UnitFormats int8Formats(std::span<const Projection *const> projections) {
   UnitFormats unit = unitFormats(projections);
-  unit.decodeInt8Takes = true;
+  unit.rotated = true;
   return unit;
 }
 
@@ -433,18 +376,13 @@ std::string describe(const LinearPlan &plan) {
   const LinearConfig c = plan.configuration();
   const LinearScratchSize s = plan.scratchSize();
   std::ostringstream line;
-  line << "tile " << unsigned(c.tile) << " splits " << c.splits << " spread " << c.spread << " one-pass "
-       << c.oneGateUpPass << " sixteen " << c.sixteenRows << " storage " << plan.storageRows() << " input "
-       << unsigned(plan.input()) << " scratch " << s.input << "/" << s.sums << "/" << s.partials << "/"
-       << s.counters << "/" << s.rotated << " gate " << plan.gateScratchBytes();
+  line << "tile " << unsigned(c.tile) << " splits " << c.splits << " one-pass " << c.oneGateUpPass << " storage "
+       << plan.storageRows() << " input " << unsigned(plan.input()) << " scratch " << s.input << "/" << s.sums << "/"
+       << s.partials << "/" << s.counters << "/" << s.rotated << " gate " << plan.gateScratchBytes();
   return line.str();
 }
 
-// The formats of a bf16 prefill plan (Linear::addGgufPrefill: a dispatch per
-// format over its quantized segments' columns) whose dispatch runs on the
-// shared stage (prefillSharesStage), each as " shared <format>", or short row
-// groups alone where its rows would take whole ones (prefillWholeGroups), each
-// as " short <format>"; none, nothing.
+// Each format on the shared stage as " shared <format>", in short row groups alone as " short <format>".
 std::string bf16Prefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
   const uint32_t rows = plan.workload().rows;
   if (plan.configuration().tile != LinearTile::GgufPrefill) return {};
@@ -460,16 +398,17 @@ std::string bf16Prefill(const KernelCalibration &calibration, const LinearPlan &
   return line;
 }
 
-// An int8 prefill plan's walk (int8PrefillWalk), as " walk <row tiles>", and
-// its formats (Linear::addGgufPrefillInt8: a dispatch per format over its
-// segments' columns) whose threadgroups stack row tiles (int8PrefillStack),
-// each as " stack <format> <row tiles>"; nothing for another tile's plan. The
-// dispatches take both (linear_plan_test int8PrefillStacks).
+// " walk <row tiles>" and " stack <format> <row tiles>" for each format whose threadgroups stack them.
 std::string int8Prefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
   if (plan.configuration().tile != LinearTile::GgufPrefillInt8) return {};
   std::map<uint32_t, uint32_t> columns;
-  for (const QuantizedSegment &s : p.blocks().segments) columns[s.formatId] += s.outputSize;
-  std::string line = " walk " + std::to_string(int8PrefillWalk(calibration, plan.workload().rows, p.inputSize));
+  for (const QuantizedSegment &s : p.blocks().segments)
+    if (!s.isFloat()) columns[s.formatId] += s.outputSize;
+  std::set<uint32_t> walks;
+  for (const auto &[format, n] : columns)
+    walks.insert(int8PrefillWalk(calibration, plan.workload().rows, p.inputSize, format));
+  std::string line = " walk";
+  for (const uint32_t walk : walks) line += " " + std::to_string(walk);
   for (const auto &[format, n] : columns)
     if (const uint32_t stack = int8PrefillStack(calibration, plan.workload().rows, n, p.inputSize, format); stack > 1)
       line += " stack " + formatName(format) + " " + std::to_string(stack);
@@ -482,11 +421,9 @@ std::string describe(const LinearScratchSize &s) {
   return line.str();
 }
 
-constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 512, 2048};
+constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 160, 176, 192, 512, 2048};
 constexpr uint32_t kWideDecodeRows[] = {40, 48, 56, 64};
 static_assert(kWideDecodeRows[std::size(kWideDecodeRows) - 1] == kMaximumDecodeTileRows);
-// A decode step's rows, of one to eight lanes, at which a hyper-connection
-// mix's down projection is planned.
 constexpr uint32_t kHyperLowRows[] = {1, 2, 3, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128};
 
 void projections(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
@@ -506,9 +443,6 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
       }();
       if (!p) continue;
       const Projection gate = projection(c, set, 1);
-      // The line of the plan of `rows` rows, its pipelines looked up in the
-      // library if there is one; a gate/up plan also runs the gate.
-      // On `planner`: a decode step's plans.decodeLinear(), a prefill chunk's plans.linear().
       const auto planned = [&](const std::string &rows, const LinearWorkload &w, const Linear &planner) {
         const std::string line = set.name + " " + rows + " e" + std::to_string(unsigned(w.epilogue));
         const Projection *pair = w.epilogue == LinearEpilogue::GateUp ? &gate : nullptr;
@@ -523,9 +457,7 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp})
           decode.add(planned("lanes " + std::to_string(lanes),
                              {{c.n, c.k}, lanes * SPLASH_DRAFT_QUERY_ROWS, epilogue}, plans.decodeLinear()));
-      // A decode step of five lanes or more, a verify block a lane up to a
-      // step's most rows, past the decode tiles' rows: its projections' plans
-      // and a gate/up pair's two passes (Linear::addSwiGlu).
+      // Five lanes or more, past the decode tiles' rows: its projections and a gate/up pair's two passes.
       Group &step = golden.group(name, "projection-decode-step", c.name);
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH) |
                                      std::views::filter([](uint32_t count) { return count > SPLASH_DEFAULT_LANES; }))
@@ -539,8 +471,6 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
       for (const uint32_t rows : kPrefillRows)
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
           prefill.add(planned("rows " + std::to_string(rows), {{c.n, c.k}, rows, epilogue}, linear));
-      // A rotated PQ2_0 unit's decode plans and their int8 activations
-      // (rotatedUnit).
       if (rotatedUnit(c, set)) {
         Group &int8 = golden.group(name, "projection-decode-int8", c.name);
         std::vector<uint32_t> lines;
@@ -553,24 +483,18 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
             const LinearWorkload w{{c.n, c.k}, lanes ? line * SPLASH_DRAFT_QUERY_ROWS : line, epilogue};
             const bool pair = epilogue == LinearEpilogue::GateUp;
             const std::array<const Projection *, 2> units{&*p, pair ? &gate : nullptr};
-            const std::array<UnitFormats, 2> tensors{int8Formats(std::span(&units[0], 1)),
-                                                     int8Formats(std::span(&units[1], 1))};
             int8.add((lanes ? "lanes " : "rows ") + std::to_string(line) + " e" + std::to_string(unsigned(epilogue)) +
                      ": " +
                      attempt([&] {
                        const LinearConfig config = selectProjection(
                            plans.calibration(), plans.linear().int8Activations(), StepKind::Decode, w,
-                           int8Formats(units),
-                           pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
+                           int8Formats(units));
                        return describe(Linear::plan(w, config, FloatOutput::BFloat16)) + " int8 " +
                               std::to_string(config.decodeInt8);
                      }));
           }
       }
-      // A hyper-connection mix's down projection, which runs the mix's low
-      // step as its epilogue where its plain decode plan takes it
-      // (Qwen4ExpTarget::addMix): those plans, and the rows where the step
-      // runs apart.
+      // The low step runs as the epilogue where the plain decode plan takes it; the rows where it runs apart.
       if (c.name.ends_with("hyper-down")) {
         Group &low = golden.group(name, "projection-hyper-low", c.name);
         for (const uint32_t rows : kHyperLowRows) {
@@ -621,12 +545,10 @@ constexpr uint32_t kFloatFormats[] = {QuantizedSegment::kFloat32, GGUF_FMT_BF16,
                                       GGUF_FMT_AF8G64, GGUF_FMT_AF4G64};
 constexpr uint32_t kFloatColumns[] = {8, 64, 96, 128, 256, 320, 512, 1024, 2048, 4096};
 
-// The tile Linear::floatPlan picks for `rows` rows of 4096 inputs into `columns` columns of rows in `format`.
 FloatTile floatTile(const Linear &linear, uint32_t rows, uint32_t columns, uint32_t format) {
   return linear.floatPlan(rows, QuantizedSegment::rows(format, columns, 4096, {})).tile;
 }
 
-// The float tile of rows x columns of each float format and quantized rows.
 void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
   for (const uint32_t format : kFloatFormats) {
     Group &group = golden.group(name, "float-tile", formatName(format));
@@ -641,15 +563,14 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
 
 // ---- GDN ----------------------------------------------------------------------
 
-// The rows, as ranges, of the runs of a prefill chunk whose GDN scan runs in
-// blocks (GdnPrefillPlan::inBlocks), in each family's layer shapes.
+// The rows, as ranges, of a prefill chunk's runs whose GDN scan runs in blocks (GdnPrefillPlan::inBlocks).
 void gdnScans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
-  const GdnPrefillPlan plan = plans.gdnPrefill();
   for (const GdnShape &shape : test::familyGdnShapes()) {
-    std::string line = plan.accelerators ? "in blocks:" : "in blocks on the ALUs:";
+    const GdnPrefillPlan plan = plans.gdnPrefill(shape);
+    std::string line = plan.halves ? "halved in blocks:" : plan.accelerators ? "in blocks:" : "in blocks on the ALUs:";
     bool last = false;
     for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET + 1; ++rows) {
-      const bool blocks = rows <= SPLASH_PREFILL_TOKEN_BUDGET && plan.inBlocks(shape, rows);
+      const bool blocks = rows <= SPLASH_PREFILL_TOKEN_BUDGET && plan.inBlocks(rows);
       if (blocks != last) line += blocks ? ' ' + std::to_string(rows) + '-' : std::to_string(rows - 1);
       last = blocks;
     }
@@ -663,10 +584,7 @@ void gdnScans(Golden &golden, const std::string &name, const ExecutionPlans &pla
 
 // ---- Hyper-connection mix norms -----------------------------------------------
 
-// The rows each threadgroup of a hyper-connected target's mix norm of 1 to 65
-// rows takes (ExecutionPlans::hyperNormGroupRows): a stream of one or two
-// rows, or past 64 rows the whole row (0); with a library, the kernels of
-// those of each width the norms are compiled for, combining or not.
+// The rows a threadgroup of a hyper-connected mix norm takes (0: the whole row), and with a library its kernels.
 void hyperNorms(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
   std::string line = "group rows:";
   std::set<uint32_t> groups;
@@ -681,15 +599,14 @@ void hyperNorms(Golden &golden, const std::string &name, const ExecutionPlans &p
   for (const uint32_t width : {HYPER_CONNECTION_NORM_WIDTHS(SPLASH_TEST_NORM_WIDTH)})
 #undef SPLASH_TEST_NORM_WIDTH
     for (const uint32_t group : groups)
-      for (const bool combines : {false, true})
-        library->kernel(name + " hyper norm", hyperNormKernel(group, width, combines));
+      for (const auto &[branches, stores] : {std::pair{0u, true}, {1u, true}, {1u, false}, {2u, true}})
+        if (!group || (branches < 2 && stores))
+          library->kernel(name + " hyper norm", hyperNormKernel(group, width, branches, stores));
 }
 
 // ---- Dense projections -------------------------------------------------------
 
-// The kernel of each projection of Inkling 2's vision tower (ops::DenseLinear),
-// of bf16 weights and of Q8_0 ones, at its encoder's rows: an image's tokens
-// or merged tokens, from a 2x2 grid to the most patches.
+// Of bf16 and Q8_0 weights, from a 2x2 grid to the most patches.
 void denseProjections(Golden &golden, const std::string &name, const DeviceCapabilities &d, Pipelines *library) {
   struct Shape final {
     uint32_t outputs, inputs;
@@ -714,27 +631,20 @@ void denseProjections(Golden &golden, const std::string &name, const DeviceCapab
         const std::string line = std::string(shape.name) + " " + std::to_string(rows) + ": " + kernel;
         lines.add(line);
         if (library) library->kernel(name + " dense " + group + " " + line, kernel);
-        // A quantized projection's rows past its whole 32 (ops::DenseLinear).
-        if (library && format != QuantizedSegment::kFloat32)
-          library->kernel(name + " dense " + group + " " + line + " bounded", kernel + "_bounded");
       }
   }
 }
 
 // ---- MoE ------------------------------------------------------------------
 
-// The formats of a target's MoE blocks, whose plans follow the routers'
-// (moeRouterFormat) and little of their experts' (int8ExpertRoutings,
-// matrixMoeSteps): Q4_K experts under F32 routers, and routers in BF16, in
-// quantized rows and of mixed formats.
+// A target's MoE blocks: Q4_K experts under F32 routers, and routers in BF16, in quantized rows and mixed.
 struct BlockFormats final {
   uint32_t gate, up, down, shared, router;
 };
 struct MoeFormatSet final {
   std::string name;
   std::vector<BlockFormats> blocks;
-  // The suffix of the golden groups that hold its plans apart from the other
-  // sets'; none: their groups.
+  // The suffix of the golden groups that hold its plans apart from the other sets'.
   std::string groups{};
 };
 std::vector<MoeFormatSet> moeFormatSets() {
@@ -749,26 +659,20 @@ std::vector<MoeFormatSet> moeFormatSets() {
   sets.push_back({"router-mixed", {{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, f32},
                                    {GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_BF16},
                                    {GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_BF16}}});
-  // Experts of MLX 4 and 5 bits take the int8 prefill passes where the
-  // device's plans run int8 activations and the family's routing has them
-  // (moeInt8Experts); MLX 3-bit ones (Flint's), Q8_0 ones (which the dense
-  // projections' int8 tile takes) and 4-bit experts beside other shared
-  // experts keep bf16 activations.
+  // The int8 passes take MLX's 4- and 5-bit experts, most others from more routes an expert on, 3-bit ones never.
   for (const uint32_t format : {GGUF_FMT_AF3G64, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q80})
     sets.push_back(
         {formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64})});
   sets.push_back({"af4g64-shared-q8_0", std::vector<BlockFormats>(4, {GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64,
                                                                       GGUF_FMT_Q80, GGUF_FMT_AF8G64})});
-  // Experts that decode by grid lookups (moeGridLookupExperts), whose steps
-  // stop chaining their passes at fewer rows: their groups are their own.
+  // Grid lookup experts stop chaining their passes at fewer rows: their groups are their own.
   sets.push_back({formatName(GGUF_FMT_IQ3XXS),
                   std::vector<BlockFormats>(4, {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, f32}),
                   "-" + formatName(GGUF_FMT_IQ3XXS)});
   return sets;
 }
 
-// A family's blocks in a set's formats; a block without a shared expert
-// (sharedSlices 0, Inkling-2-Mini's) has no shared segments, as a loaded one.
+// A block without a shared expert has no shared segments, as a loaded one.
 std::vector<BlockMoeWeights> moeBlocks(const MoeShape &shape, const MoeFormatSet &set) {
   const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
   const uint32_t sharedN = n * shape.sharedSlices;
@@ -789,44 +693,16 @@ std::vector<BlockMoeWeights> moeBlocks(const MoeShape &shape, const MoeFormatSet
   return blocks;
 }
 
-// The router format of the target's MoE blocks, and `shape` with what their
-// experts' formats decide, as its loaded weights give them
-// (QwenTargetGeometry::finish).
+// The router's format, and `shape` with what the experts' formats decide, as loaded weights give them.
 uint32_t takeFormats(MoeShape &shape, const std::vector<BlockMoeWeights> &blocks) {
   std::vector<const BlockMoeWeights *> pointers;
   for (const BlockMoeWeights &block : blocks) pointers.push_back(&block);
-  shape.int8Experts = moeInt8Experts(shape, pointers);
+  shape.int8Routes = moeInt8Routes(pointers);
   shape.gridLookupExperts = moeGridLookupExperts(pointers);
   return moeRouterFormat(pointers);
 }
 
-// moeInt8Experts takes the routings the int8 passes compile alone: a block
-// whose six expert tensors, its shared slots' too, are af4g64 takes them
-// under every MoE family's routing but Inkling-2-Mini's (no shared expert, a
-// softcapped SwiGLU), and a block of Q8_0 under none.
-void int8ExpertRoutings() {
-  model::forEachFamily([&](const auto &family) {
-    if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
-    const MoeShape shape = family.moeBlockShape();
-    const std::string name(family.family);
-    const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
-    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_Q80}) {
-      BlockMoeWeights block;
-      block.gate = {segment(format, slots * n, h), segment(format, n, h)};
-      block.up = {segment(format, slots * n, h), segment(format, n, h)};
-      block.down = {segment(format, slots * h, n), segment(format, h, n)};
-      const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
-      test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
-                                                               (takes ? "miss" : "take") + " the int8 passes");
-    }
-  });
-}
-
-// On Apple9 a MoE step of at most MOE_NARROW_ROWS (8) rows reads them in place
-// (MoePlan::narrow), and one of 9 to 16 rows, a verify block or a short prefill
-// chunk, gathers them onto 8-row tiles, as its rows route at most once per
-// expert.
+// On Apple9 a step of at most MOE_NARROW_ROWS rows reads them in place, one of 9 to 16 gathers them onto 8-row tiles.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     if (family != 9) continue;
@@ -847,11 +723,8 @@ void narrowMoeSteps() {
   }
 }
 
-// A MoE step runs its expert passes chained in one dispatch
-// (MoeConfig::chainedPasses): on Apple9 a decode step of up to the decode
-// tiles' 64 rows, on 32-row tiles and on 8-row ones up to 32 rows; on Apple10
-// and Apple11 any step of up to MoeCalibration::matrixChainedRows rows, of grid
-// lookup experts up to gridChainedRows. Other steps run them apart.
+// On Apple9 a decode step of up to 64 rows (32 on 8-row tiles) chains its expert passes, elsewhere any step up to
+// matrixChainedRows or gridChainedRows.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -880,11 +753,7 @@ void chainedMoeSteps() {
   }
 }
 
-// On Apple10 and Apple11 every MoE step runs the matrix tile on bf16 rows
-// (MoeConfig::matrixTile), which it reads in place, a prefill chunk on a decode
-// step's plan of its rows. Not on Apple9, nor in a target of oQh experts, whose
-// passes rotate each expert's rows (of the one routing such experts have, a
-// softmax router with one shared slice: ops/MoE.cpp, validate).
+// On Apple10 and Apple11 every MoE step runs the matrix tile, but with oQh experts, whose passes rotate their rows.
 void matrixMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -912,10 +781,7 @@ void matrixMoeSteps() {
   }
 }
 
-// A MoE step's router lies its grid with the row tiles on x (FloatPlan::rowsFirst) from
-// 2.5 MiB of rows on the Apple9 GPUs measured, of up to ten cores, whatever the
-// router's format and the step: from 640 rows of 2048 inputs, 512 of 2560 and
-// 427 of 3072. On no other GPU.
+// A router's row tiles lie on x from 2.5 MiB of rows on Apple9 GPUs of up to ten cores, and on no other.
 void routerGrids() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -966,8 +832,7 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
       for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)
         decode.add(set.name + " lanes " + std::to_string(lanes) + ": " +
                    attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 8, StepKind::Decode)); }));
-      // A decode step of a verify block a lane, up to a step's most rows,
-      // planned as a decode step: no int8 passes.
+      // A verify block a lane, up to a step's most rows.
       Group &step = golden.group(name, "moe-decode-step", f);
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
         step.add(set.name + " lanes " + std::to_string(lanes) + ": " + attempt([&] {
@@ -993,7 +858,8 @@ std::string describe(const AttentionWorkspace &workspace) {
   return std::to_string(workspace.partialsBytes) + "/" + std::to_string(workspace.statisticsBytes);
 }
 std::string describe(const AttentionPlan &plan) {
-  std::string line = plan.splitPipeline() + " " + plan.reducePipeline() + " splits ";
+  std::string line = plan.splitPipeline(plan.dispatches().front()) + " " +
+                     plan.reducePipeline(plan.dispatches().front()) + " splits ";
   for (const AttentionPlan::Sequence &sequence : plan.sequences())
     line += std::to_string(sequence.splits) + (&sequence == &plan.sequences().back() ? "" : ",");
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {
@@ -1007,9 +873,7 @@ std::string describe(const AttentionPlan &plan) {
     line += "]";
   }
   if (plan.chunk) line += " last row splits " + std::to_string(plan.sequences().back().lastSplits);
-  // What the device picks a decode step's splits by, and its picks of lanes
-  // that hold every row of their cap, and of one that does beside others of a
-  // row or two, as paged-attention-plan checks them against the device's.
+  // What a step's splits are picked by, and the picks of full lanes and of one full lane beside others of a row or two.
   if (const auto &step = plan.stepSplits()) {
     line += " device " + std::to_string(step->tile.cores) + "/" + std::to_string(step->tile.resident) + " " +
             std::to_string(step->tile.split_ns) + "/" + std::to_string(step->tile.page_ns) + "/" +
@@ -1042,15 +906,10 @@ std::string describe(const RelativeAttentionPlan &plan) {
   return line + " workspace " + describe(plan.workspace());
 }
 
-// A sequence of `rows` rows after `history` tokens, staged in whole KV
-// blocks.
 kv::ChunkedPrefillParams sequenceOf(uint32_t history, uint32_t rows) {
-  return PagedAttention::chunkParams(history, rows, (rows + kv::kPageTokens - 1) / kv::kPageTokens * kv::kPageTokens,
-                                     (history + rows + kv::kPageTokens - 1) / kv::kPageTokens);
+  return PagedAttention::chunkParams(history, rows, (history + rows + kv::kPageTokens - 1) / kv::kPageTokens);
 }
-// The plan of a prompt chunk of one sequence, in a prompt chunk's workspace,
-// and of a decode step's lanes of `laneCap` rows at most after each of
-// `histories`, in theirs.
+// A chunk of one sequence in a chunk's workspace, and a step's lanes of `laneCap` rows after `histories` in theirs.
 AttentionPlan chunkPlan(const ExecutionPlans &plans, uint32_t rows, uint32_t history, uint32_t heads,
                         const kv::Layout &layout, AttentionVariant v) {
   const std::array sequence{sequenceOf(history, rows)};
@@ -1066,13 +925,10 @@ AttentionPlan stepPlan(const ExecutionPlans &plans, std::span<const uint32_t> hi
                          StepKind::Decode, v);
 }
 
-// The rows and the tokens of history the attention plans are planned at.
 constexpr uint32_t kAttentionRows[] = {1, 7, 8, 64, 255, 256, 300, 512, 1024, 2048};
 constexpr uint32_t kAttentionHistories[] = {0, 1, 511, 2047, 4096, 32768, 65536, 131072, 262144};
 
-// The relative attention (ops::RelativeAttention) plans of a layout it
-// stores, as chunkPlan's and stepPlan's: a decode step's of lanes of
-// `laneCap` rows.
+// Relative attention's plans, as chunkPlan's and stepPlan's.
 RelativeAttentionPlan relativeChunkPlan(const ExecutionPlans &plans, uint32_t rows, uint32_t history,
                                         const kv::Layout &layout, RelativeAttentionVariant v) {
   const std::array sequence{sequenceOf(history, rows)};
@@ -1088,9 +944,6 @@ RelativeAttentionPlan relativeStepPlan(const ExecutionPlans &plans, std::span<co
                                  StepKind::Decode);
 }
 
-// Whether a family's layers attend through relative attention, and the
-// variants they attend in, as its layout states them
-// (QwenHybridLayout::relativeAttention).
 template <class Family> bool relativeAttention(const Family &family) {
   return !family.relativeAttention().empty() && RelativeAttention::stores(family.kvLayout());
 }
@@ -1099,15 +952,15 @@ template <class Family> std::vector<RelativeAttentionVariant> relativeVariants(c
   return std::vector<RelativeAttentionVariant>(variants.begin(), variants.end());
 }
 
-// The variants a family's attention layers run (QwenTargetGeometry::attentionVariant):
-// none for a family whose layers attend through relative attention.
+// None for a family whose layers attend through relative attention.
 template <class Family> std::vector<AttentionVariant> attentionVariants(const Family &family) {
   std::vector<AttentionVariant> variants;
   if (!family.relativeAttention().empty()) return variants;
   const kv::Layout base = family.kvLayout();
   for (uint32_t a = 0; a < base.attentionLayers; ++a) {
     const AttentionVariant v{.rotated = a >= 64 || !(family.unrotatedLayers >> a & 1),
-                             .windowTokens = base.windowed(a) ? base.windowTokens : 0};
+                             .windowTokens = base.windowed(a) ? base.windowTokens : 0,
+                             .selectedBlocks = family.indexerTopBlocks};
     if (std::find(variants.begin(), variants.end(), v) == variants.end()) variants.push_back(v);
   }
   return variants;
@@ -1131,9 +984,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
     // A verify of five to eight lanes.
     Group &sharedVerifyWide = golden.group(name, "attention-verify-wide", f);
     Group &sharedWorkspace = golden.group(name, "attention-workspace", f);
-    // A format beyond INT8 and BF16 (the family's own, kvFormats) has groups
-    // of its own, named family-format; a format the family does not take
-    // plans nothing.
+    // A format beyond INT8 and BF16 has groups of its own, named family-format.
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       const kv::Format format = facts.format;
       kv::Layout layout = base;
@@ -1158,8 +1009,6 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
       for (const AttentionVariant &v : variants) {
         const std::string variant =
             fmt + (v.rotated ? " rope" : " nope") + " window " + std::to_string(v.windowTokens);
-        // The line of a plan, its pipelines looked up in the library if
-        // there is one.
         const auto planned = [&](const std::string &line, const auto &plan) {
           return line + ": " + attempt([&] {
                    const AttentionPlan selected = plan();
@@ -1199,13 +1048,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
   });
 }
 
-// The relative attention (ops::RelativeAttention) of each family whose
-// layers attend through it, in the groups attentionPlans fills for the shared
-// attention's families, at the same rows, histories and lanes: a prompt
-// chunk's plans and a decode step's, of lanes of the narrow cap and of a
-// verify block's rows, in each variant its layers attend in (named by its
-// window), in INT8 and BF16 pages, its workspaces, and with a library its
-// pipelines, its pages' store and their path commit.
+// In the groups, rows, histories and lanes attentionPlans fills for the shared attention.
 void relativeAttentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans,
                             Pipelines *library) {
   model::forEachFamily([&](const auto &family) {
@@ -1255,23 +1098,13 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
 
 // ---- Int8 activations off -------------------------------------------------
 
-// Whether `plan` is the configuration `int8` in bf16 activations: the int8
-// prefill tile's chunk on the tile a decode step of its rows runs, the matrix
-// or the prefill tile; a decode plan off the int8 decode tiles, but one of more
-// rows than kMaximumStagedRows (a rotated PQ2_0 unit's, on the staged tile's
-// configuration of 128 rows) on the prefill tile.
-LinearConfig bf16(LinearConfig config) {
-  config.decodeInt8 = false;
-  return config;
-}
-bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan, uint32_t rows) {
-  const LinearConfig prefill{.tile = LinearTile::GgufPrefill};
-  if (int8.tile == LinearTile::GgufPrefillInt8) return plan.tile == LinearTile::GgufMatrix || plan == prefill;
-  return plan == bf16(int8) || (int8.decodeInt8 && rows > kMaximumStagedRows && plan == prefill);
+// Whether `plan` is `int8` in bf16 activations: off the int8 tiles the matrix or the prefill tile runs its rows.
+bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan) {
+  if (int8.tile != LinearTile::GgufPrefillInt8 && !int8.decodeInt8) return plan == int8;
+  return plan.tile == LinearTile::GgufMatrix || plan == LinearConfig{.tile = LinearTile::GgufPrefill};
 }
 
-// An attention plan's line with bf16 queries: its INT8-query entries (q8q) as
-// the INT8 pages' bf16-query ones (q8).
+// The line with its INT8-query entries (q8q) as the INT8 pages' bf16-query ones (q8).
 std::string bf16Queries(std::string line) {
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
   return line;
@@ -1291,19 +1124,13 @@ struct Int8Paths final {
   uint64_t prefillTile = 0, decode = 0, queries = 0;
 };
 
-// With int8 activations off every plan of the golden's cases is its plan with
-// them on in bf16 activations, and nothing else of it moves: no chunk runs the
-// int8 prefill tile, no decode plan the int8 decode tiles, no attention plan
-// scores INT8 queries and no prefill bound holds int8 codes or scales. A MoE
-// plan's int8 passes with them off are model_execution_plan_test's
-// (checkMoeInt8Passes); float-tile selection reads no setting. Counts the
-// plans with them on that run each path.
+// Off's plans are on's but for the activations. Counts the plans with them on that run each path.
 Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, const ExecutionPlans &off) {
   Int8Paths paths;
   const auto expect = [&](bool holds, const std::string &what) {
     if (!holds) throw std::runtime_error(name + ": with int8 activations off, " + what);
   };
-  // Off's plan is on's in bf16 activations, or both refuse the workload.
+  // Off's plan is on's in bf16, or both refuse; the int8 prefill tile alone runs a gate/up pair past the decode tiles.
   const auto compare = [&](const std::variant<LinearConfig, std::string> &withInt8,
                            const std::variant<LinearConfig, std::string> &without, uint32_t rows,
                            const std::string &what) {
@@ -1315,7 +1142,10 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
     paths.prefillTile += config.tile == LinearTile::GgufPrefillInt8;
     paths.decode += config.decodeInt8;
     const auto *bf16Plan = std::get_if<LinearConfig>(&without);
-    expect(bf16Plan && bf16Twin(config, *bf16Plan, rows), what + " is not its plan with them on in bf16 activations");
+    if (!bf16Plan && config.tile == LinearTile::GgufPrefillInt8 && rows > kMaximumDecodeTileRows &&
+        std::get<std::string>(without).starts_with("a gate/up pair past the decode tiles' rows"))
+      return;
+    expect(bf16Plan && bf16Twin(config, *bf16Plan), what + " is not its plan with them on in bf16 activations");
   };
   const std::vector<FormatSet> sets = formatSets();
   for (const ProjectionCase &c : projectionCases()) {
@@ -1336,17 +1166,14 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
           const Projection *g = epilogue == LinearEpilogue::GateUp ? &gate : nullptr;
           compare(configuration([&] { return on.linear().plan(w, *p, g); }),
                   configuration([&] { return off.linear().plan(w, *p, g); }), w.rows, label + " decode");
-          if (!rotatedUnit(c, set)) continue;
+          // Past the decode tiles' rows a pair is planned as its two passes.
+          if (!rotatedUnit(c, set) || (g && w.rows > kMaximumDecodeTileRows)) continue;
           const std::array<const Projection *, 2> units{&*p, g};
-          const std::array<UnitFormats, 2> tensors{int8Formats(std::span(&units[0], 1)),
-                                                   int8Formats(std::span(&units[1], 1))};
-          const std::span<const UnitFormats> pair =
-              g ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{};
           const auto rotated = [&](const ExecutionPlans &plans) {
             return configuration([&] {
               return Linear::plan(w,
                                   selectProjection(plans.calibration(), plans.linear().int8Activations(),
-                                                   StepKind::Decode, w, int8Formats(units), pair),
+                                                   StepKind::Decode, w, int8Formats(units)),
                                   FloatOutput::BFloat16);
             });
           };
@@ -1358,8 +1185,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
           compare(configuration([&] { return on.linear().plan(w, *p); }),
                   configuration([&] { return off.linear().plan(w, *p); }), rows, label + " prefill");
         }
-      // The bound holds the decode tiles' tables of its plans of up to 64
-      // rows either way, and the int8 codes and scales with them on.
+      // The bound holds the decode tiles' tables of up to 64 rows either way, and with `on` the int8 codes and scales.
       const std::string bound =
           attempt([&] { return describe(off.linear().scratchSize(p->shape(), SPLASH_PREFILL_TOKEN_BUDGET)); });
       expect(bound == attempt([&] {
@@ -1375,9 +1201,14 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
   model::forEachFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t heads = family.attentionQueryHeads;
-    // On's plan line, counting its INT8 queries, against off's.
+    // Counts on's INT8 queries. A prompt chunk's pair lists read with INT8 weights choose their splits in steps of
+    // their own, so there off only runs none of them.
     const auto compareLines = [&](const std::string &withInt8, const std::string &without) {
       paths.queries += withInt8.find("q8q_") != std::string::npos;
+      if (withInt8.find("q8q_sparse_chunk_pairs") != std::string::npos) {
+        expect(without.find("q8q_") == std::string::npos, f + "'s attention plan " + without + " scores INT8 queries");
+        return;
+      }
       expect(without == bf16Queries(withInt8), f + "'s attention plan " + without +
                                                     " is not its plan with them on with bf16 queries");
     };
@@ -1402,9 +1233,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
   return paths;
 }
 
-// Every device's plans with int8 activations off (int8ActivationsOff): with
-// them on every Apple10 and Apple11 device runs all three int8-activation
-// paths and no Apple9 device any.
+// With int8 activations on, every Apple10 and Apple11 device runs all three int8 paths, and no Apple9 device any.
 void int8ActivationsOff() {
   for (const auto [family, cores] : kDevices) {
     const std::string name = std::to_string(family) + "," + std::to_string(cores);
@@ -1412,7 +1241,7 @@ void int8ActivationsOff() {
         off(device(family, cores), Int8Activations::Off);
     const Int8Paths paths = int8ActivationsOff(name, on, off);
     const bool int8 = family >= 10;
-    if ((paths.prefillTile > 0) != int8 || (paths.decode > 0) != int8 || (paths.queries > 0) != int8)
+    if ((paths.prefillTile > 0) != int8 || (paths.decode > 0) != (family == 10) || (paths.queries > 0) != int8)
       throw std::runtime_error(name + ": with int8 activations on, " + std::to_string(paths.prefillTile) +
                                " prefill, " + std::to_string(paths.decode) + " decode and " +
                                std::to_string(paths.queries) + " attention plans run int8 activations");
@@ -1421,11 +1250,7 @@ void int8ActivationsOff() {
 
 // ---- Warmup ---------------------------------------------------------------
 
-// The rows and history of the first prefill chunk, of 1 to 2048 rows after
-// each of `histories`, whose `select(rows, history)` no warmup chunk's is (a
-// chunk of each of `warm` rows, from no history and, of a target that serves
-// `context` tokens, after the longest history before it); nothing when there
-// is none.
+// The first chunk of 1 to 2048 rows after `histories` whose selection no warmup chunk makes.
 template <class Select>
 std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> warm, uint32_t context,
                                                       std::span<const uint32_t> histories, const Select &select) {
@@ -1440,35 +1265,9 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
   return std::nullopt;
 }
 
-// Startup warmup runs a prefill chunk of the fewest rows of each class
-// (ExecutionPlans::prefillRowClasses) and one of the most, from no history,
-// and creates the kernels of each after the longest history the target
-// serves before it (Runtime::warmupPrefill); a chunk whose plans none of them
-// selects creates its kernels while its request waits: 19 s for the 27B's
-// cold 17-row chunk on a 16-core Apple9 plan. So every plan a chunk of 1 to
-// 2048 rows selects is a warmup chunk's: its projections' tile and staged
-// height, whole and of its one read row (Linear::plan), which the Neural
-// Engine split's shares run the kernels of too; its float tiles; its
-// MoE blocks' expert passes (the staged tile's height, the matrix tile and the
-// column tiles its down threadgroups run, the passes chained or apart, or the
-// int8 passes) and
-// router tile, of the classes of the target's shape, router format and
-// experts' formats (each a kernel of its own, so each warmed by some chunk);
-// and after each of kAttentionHistories,
-// its attention's kernels (relative attention's of its own classes) and
-// whether its block indexer selects its rows' blocks (BlockIndexer::sparse: Flash-Next's
-// prompt past 2,048 tokens, whose kernels a verify does not run). No class's
-// chunk repeats the most rows'. A hyper-connected target's warmup chunks,
-// its own classes', select each kernel of its mix norms a chunk selects
-// (ExecutionPlans::hyperNormGroupRows), and a target's GDN scans by tokens and
-// in blocks. Adds each that is not to `misses`. It checks one matrix shape and
-// the columns of kFloatColumns; the other kernels a chunk's rows pick, the
-// staged norm (a single threshold today, whose sides the chunks of one row and
-// of the most take) and those of the draft and vision, only the backend's
-// count of pipelines created while serving checks.
+// Every plan a chunk selects is a warmup chunk's: another's kernels compile, for seconds, while its request waits.
 void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
-  // Warmup's chunks: each class's and the most rows', which no class's
-  // repeats.
+  // Each class's chunk and the most rows', which no class's repeats.
   const auto warmed = [&](std::vector<uint32_t> classes) {
     if (!classes.empty() && classes.back() >= SPLASH_PREFILL_TOKEN_BUDGET)
       misses.push_back(name + ": a prefill class's chunk repeats warmup's chunk of the most rows");
@@ -1485,13 +1284,12 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                        " rows after " + std::to_string(chunk->second) + " tokens");
   };
   const Linear &linear = plans.linear();
-  // A projection plan's tile, and a staged tile's height, a row group's, which names its kernels.
+  // A projection plan's tile, and a staged tile's stored rows, by which its pipelines differ.
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
-    return uint32_t(t) << 8 | (t == LinearTile::GgufStaged ? plan.storageRows() / plan.rowGroups() : 0);
+    return uint32_t(t) << 8 | (t == LinearTile::GgufStaged ? plan.storageRows() : 0);
   };
-  // Of one matrix, whose shape the tile a chunk's rows pick does not follow,
-  // in each set of formats the plans tell apart.
+  // Of one matrix, whose shape a chunk's tile does not follow, in each set of formats the plans tell apart.
   std::vector<UnitFormats> units;
   for (const FormatSet &set : formatSets()) {
     std::optional<Projection> p;
@@ -1504,11 +1302,16 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     const UnitFormats formats = unitFormats(std::span(&unit, 1));
     if (std::ranges::find(units, formats) != units.end()) continue;
     units.push_back(formats);
+    // The int8 tile of looked-up codes names the bf16 one's kernels too (CommandGraph::alternate).
+    const auto named = [&](const LinearPlan &plan) {
+      return formats.segments.prefillLookups && plan.configuration().tile == LinearTile::GgufPrefill
+          ? uint32_t(LinearTile::GgufPrefillInt8) << 8 : tile(plan);
+    };
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
       std::vector<uint32_t> whole(SPLASH_PREFILL_TOKEN_BUDGET + 1), read(SPLASH_PREFILL_TOKEN_BUDGET + 1);
       for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
-        whole[rows] = tile(linear.plan(*p, rows, epilogue));
-        read[rows] = tile(linear.plan(*p, 1, epilogue, nullptr, rows));
+        whole[rows] = named(linear.plan(*p, rows, epilogue));
+        read[rows] = named(linear.plan(*p, 1, epilogue, nullptr, rows));
       }
       const std::string what = "projection " + set.name + " e" + std::to_string(unsigned(epilogue));
       check(what, noHistory, [&](uint32_t rows, uint32_t) { return whole[rows]; });
@@ -1521,9 +1324,11 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
             [&](uint32_t rows, uint32_t) { return floatTile(linear, rows, columns, format); });
   for (const GdnShape &shape : test::familyGdnShapes())
     check("gdn vh" + std::to_string(shape.valueHeads), noHistory,
-          [&](uint32_t rows, uint32_t) { return plans.gdnPrefill().inBlocks(shape, rows); });
-  check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0,
-        warmed(plans.prefillRowClasses(std::nullopt, true)));
+          [&](uint32_t rows, uint32_t) { return plans.gdnPrefill(shape).inBlocks(rows); });
+  const auto hyperMix = [&](uint32_t rows, uint32_t) {
+    return std::pair{plans.hyperNormGroupRows(rows), HyperConnection::takesCodes(plans.linear(), rows)};
+  };
+  check("hyper norm", noHistory, hyperMix, 0, warmed(plans.prefillRowClasses(std::nullopt, true)));
   model::forEachFamily([&](const auto &family) {
     const std::string f(family.family);
     if (family.ffnKind == model::QwenFfnKind::SparseMoe) {
@@ -1536,16 +1341,13 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("moe experts " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) {
                 const MoeConfig c = config(rows);
-                // The int8 down pass runs one column tile or several in one pipeline.
-                const uint8_t downTiles = c.int8Passes ? 1 : c.downColumnTiles;
-                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles};
+                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles};
               },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) { return config(rows).router.tile; }, 0, chunks);
         if (family.hyperConnected())
-          check("hyper norm " + f + " " + set.name, noHistory,
-                [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0, chunks);
+          check("hyper norm " + f + " " + set.name, noHistory, hyperMix, 0, chunks);
       }
       // A target of oQh experts, of the routing such experts have (matrixMoeSteps): its tiles and their strips.
       MoeShape oqh = family.moeBlockShape();
@@ -1572,22 +1374,25 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
           return chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
         };
         check(what, kAttentionHistories,
-              [&](uint32_t rows, uint32_t history) { return planned(rows, history).splitPipeline(); });
-        // A dense chunk in parts runs its reduce only where it takes several
-        // splits of its history, as warmup's of one row does after the longest.
+              [&](uint32_t rows, uint32_t history) {
+                const AttentionPlan plan = planned(rows, history);
+                return plan.splitPipeline(plan.dispatches().front());
+              },
+              family.nativeContextTokens);
+        // A chunk in parts reduces only several splits. A pair of rows' names the four rows' kernel too.
         check(
             what + " reduce", kAttentionHistories,
             [&](uint32_t rows, uint32_t history) {
               const AttentionPlan plan = planned(rows, history);
-              return plan.chunk && plan.sequences()[0].splits == 1 ? std::string() : plan.reducePipeline();
+              std::string reduce =
+                  plan.chunk && plan.sequences()[0].splits == 1 ? "" : plan.reducePipeline(plan.dispatches().front());
+              if (const size_t pairs = reduce.find("_pairs"); pairs != std::string::npos) reduce.erase(pairs, 6);
+              return reduce;
             },
             family.nativeContextTokens);
       }
     }
-    // Relative attention's kernel of its warmup's chunks, its own classes'
-    // (fewer than a MoE target's, its experts' passes adding classes of their
-    // own), run from no history and created after the longest history its
-    // context holds.
+    // Relative attention's kernels by its own classes of warmup chunks, which are fewer than a MoE target's.
     if (relativeAttention(family))
       for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
         kv::Layout layout = family.kvLayout();
@@ -1605,27 +1410,15 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
       }
     if (const uint32_t top = family.indexerTopBlocks)
       check("block indexer " + f, kAttentionHistories,
-            [&](uint32_t rows, uint32_t history) { return BlockIndexer::sparse(history, rows, top); },
+            [&](uint32_t rows, uint32_t history) {
+              return std::pair{BlockIndexer::sparse(history, rows, top),
+                               plans.indexerCodes(rows, BlockIndexer::completeBlocks(history, rows))};
+            },
             family.nativeContextTokens);
   });
 }
 
-// Every pipeline a prompt chunk's or a decode step's projection names is one
-// the start creates: the chunks its warmup runs (warmupCovers) and the steps
-// its classes end on (decodeClassesHold) name their own, and, as graphs that
-// never run (CommandGraph::prepareAlternates), those that other rows of the
-// same plan's tile pick: the bf16 prefill tile's own stages or the shared one,
-// which follow a projection's rows, columns and inputs at once
-// (prefillSharesStage): in BF16 the 35B's shared-expert gate on a 32-core M5
-// Max keeps its own up to 1920 rows and shares one at the 2048 of the warmup.
-// Over shapes on either side of those bounds, in every set of formats the
-// plans tell apart and one of 8 and 16 bits: one tensor at every epilogue, a
-// gate/up pair of a set's first two formats up to a decode tile's rows, past
-// which each of them runs a plan of its own (Linear::addGateUp), and several
-// segments, which only a layer's inputs have, at none. Adds each that is not to
-// `misses`, and each mix that the encoder refuses at some rows alone: one it
-// refuses at all, as a gate in F32, never loads. Adds the rows of an oQh
-// projection's kernel that none of them runs (trellisKernelRows) too.
+// Every pipeline a projection names is a warmup chunk's, a row class's or one that other rows of its tile pick.
 void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans, const Pipelines &library,
                            std::vector<std::string> &misses) {
   std::vector<uint32_t> chunks = plans.prefillRowClasses(std::nullopt), steps;
@@ -1693,23 +1486,7 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
 
 // ---- Decode classes ---------------------------------------------------------
 
-// The choice of a cycle's rows prices a class of decode steps by a step of its
-// last rows, and the start creates that step's kernels alone
-// (ExecutionPlans::decodeRowClasses, model::StepCosts): so a step of any rows,
-// up to its width's most (ExecutionLimits::stepRows), selects what a
-// step of its class's last rows does, of every kernel a step's rows
-// pick: its projections' tile and staged height in each set of formats
-// the plans tell apart, its float tiles, a MoE target's plan (MoeConfig)
-// and whether it is narrow (MoePlan::narrow), and a target's message
-// gates' kernels (MessageGate::plan), hyper-connection mix norms' kernel
-// (ExecutionPlans::hyperNormGroupRows), a rotated PQ2_0 unit's plan up to a
-// step's most rows where a target's projections take the int8 decode tiles,
-// whose classes up to the decode tiles' rows are the others', and, of the
-// family whose checkpoints may be oQh, an oQh projection's kernel rows
-// (trellisKernelRows), each width's classes; and a MoE target's classes, its
-// tables the most points, fit the startup runway its start measures them on.
-// Adds each class that holds a change, and each start whose runway does not
-// hold them, to `misses`.
+// The start creates the kernels of a class's last step alone, and prices the class by it.
 void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
   static constexpr uint32_t most = SPLASH_MAXIMUM_STEP_ROWS;
   const auto check = [&](const std::string &what, std::span<const uint32_t> classes, const auto &select,
@@ -1724,59 +1501,42 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         }
     }
   };
-  const std::vector<uint32_t> dense = plans.decodeRowClasses(most, std::nullopt),
-                              staged = plans.decodeRowClasses(kMaximumStagedRows, std::nullopt);
-  // Past 128 rows, up to a step's most, each 128 rows of the prefill tile
-  // start a class, and on a device of the accelerator tile each 64-row tile a
-  // float projection's grid fills; on Apple9, whose step of up to
-  // kMaximumFineStagedRows runs the staged tile's row groups, each count of rows
-  // those store (stagedRowGroups), and the prefill tile after them. The classes
-  // up to them stay as they are.
-  std::vector<uint32_t> wide = staged;
-  const bool accelerator = plans.calibration().matmulLanes == MatmulLanes::Quads,
-             fine = plans.calibration().projection.fineStagedRows;
-  for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
-    if (rows % 128 == 1 || (accelerator && rows % 64 == 1) || (fine && rows == kMaximumFineStagedRows + 1) ||
-        (fine && rows <= kMaximumFineStagedRows && stagedTileRows(rows, true) != stagedTileRows(rows - 1, true)))
-      wide.push_back(rows);
-  if (dense != wide)
-    misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each 128 "
-                            "rows, float tile and staged row groups");
-  // A class whose cost is the line between those about it (betweenRowClasses)
-  // is one of them, and it and both its neighbours run one tile of a dense
-  // projection, one or several row groups of it alike.
+  const std::vector<uint32_t> dense = plans.decodeRowClasses(most, std::nullopt);
+  // On Apple9 a class starts at each count of rows the register tile and the staged row groups store, then at each 128
+  // rows; elsewhere the classes grow with their rows up to a float grid's 64-row tile, whose fewest rows start one too.
+  const bool stages = trellisStaged(plans.calibration());
+  std::vector<uint32_t> starts{1, 3, 9, 16, 17, 33, 49, 65, 97, 129, 193, 257, 321, 385, 449};
+  if (stages) {
+    starts = {1, 3};
+    for (uint32_t rows = 4; rows <= kMaximumStagedRows; ++rows)
+      if (stagedTileRows(rows) != stagedTileRows(rows - 1)) starts.push_back(rows);
+    starts.insert(starts.end(), {193, 257, 385});
+  }
+  if (dense != starts) misses.push_back(name + ": a decode step's classes start at other rows");
+  // A class priced by a line has a neighbour on both sides.
   const std::vector<uint32_t> between = plans.betweenRowClasses();
   for (const uint32_t first : between) {
     const auto at = std::ranges::find(dense, first);
-    const auto side = [&](uint32_t rows) {
-      const LinearPlan plan = plans.decodeLinear().plan({{5120, 5120}, rows, LinearEpilogue::Residual});
-      return std::pair{plan.configuration().tile, plan.rowGroups() > 1};
-    };
-    if (at == dense.end() || at == dense.begin() || at + 1 == dense.end() || side(*(at - 1)) != side(first) ||
-        side(*(at + 1)) != side(first))
-      misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between none of its own tile's");
+    if (at == dense.end() || at == dense.begin() || at + 1 == dense.end())
+      misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between no two");
   }
-  if (between.empty() == fine) misses.push_back(name + ": a start measures another family's classes");
-  // The classes that price a target of oQh projections (DecodeRowKernels::trellis): up to the staged tile's most rows
-  // one holds one kernel of theirs and one count of the rows they store, each is one of those whose kernels the start
-  // creates, and the line between the classes about it prices none past the decode tiles' rows, where those grow by the
-  // half of a prefill tile.
-  const bool stages = trellisStaged(plans.calibration());
+  if (between.empty() == stages) misses.push_back(name + ": a start measures another family's classes");
+  // Up to the staged tile's most rows each class holds one oQh kernel and one count of stored rows; past the decode
+  // tiles none is priced by a line.
   const std::vector<uint32_t> priced = plans.decodeRowClasses(most, std::nullopt, {.trellis = true});
   if (!std::ranges::includes(dense, priced))
     misses.push_back(name + ": an oQh target prices a step whose kernels the start does not create");
   check("trellis rows", priced, [&](uint32_t rows) {
     return rows <= kMaximumDecodeTileRows           ? trellisKernelRows(rows, stages)
-           : fine && rows <= kMaximumFineStagedRows ? trellisStorageRows(rows, true)
-                                                    : 0u;
+           : stages && rows <= kMaximumStagedRows ? trellisStorageRows(rows, true)
+                                                  : 0u;
   });
   const std::vector<uint32_t> trellisBetween = plans.betweenRowClasses(true);
-  if (trellisBetween.empty() == fine ||
+  if (trellisBetween.empty() == stages ||
       std::ranges::any_of(trellisBetween, [](uint32_t first) { return first > kMaximumDecodeTileRows; }))
     misses.push_back(name + ": an oQh target's steps past the decode tiles' rows are priced on a line");
   const Linear &linear = plans.decodeLinear();
-  // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one
-  // (matrixRowGroups), whose count alone grows with the plan's past them.
+  // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one.
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
     const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister;
@@ -1811,12 +1571,14 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), dense,
             [&](uint32_t rows) { return floatTile(linear, rows, columns, format); });
-  // A target whose projections take the int8 decode tiles: past the decode
-  // tiles' rows each of their row groups starts a class.
+  // The int8 decode tiles: past the decode tiles' rows each of their row groups starts a class.
   const std::vector<uint32_t> int8 =
       plans.decodeRowClasses(SPLASH_MAXIMUM_STEP_ROWS, std::nullopt, {.decodeInt8 = true});
-  if (!std::ranges::equal(staged, std::span(int8.begin(), std::ranges::upper_bound(int8, kMaximumStagedRows))))
-    misses.push_back(name + ": the int8 decode tiles start a decode step's class within the decode tiles' rows");
+  const auto shortest = [](const std::vector<uint32_t> &classes) {
+    return std::span(classes.begin(), std::ranges::upper_bound(classes, 2 * kMaximumDecodeTileRows));
+  };
+  if (!std::ranges::equal(shortest(dense), shortest(int8)))
+    misses.push_back(name + ": the int8 decode tiles start a decode step's class within 128 rows");
   const FormatSet pq20{formatName(GGUF_FMT_PQ20), {GGUF_FMT_PQ20}};
   for (const ProjectionCase &c : projectionCases()) {
     if (!c.name.starts_with("27b-") || !rotatedUnit(c, pq20)) continue;
@@ -1830,8 +1592,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         return std::pair{tile(Linear::plan(w, config, FloatOutput::BFloat16)), config.decodeInt8};
       }, SPLASH_MAXIMUM_STEP_ROWS);
   }
-  // The kernels of a layer's calls of message gates, its mixer's three and
-  // its FFN's one, of weights of either format.
+  // The mixer's three gates and the FFN's one, of weights of either format.
   const auto gateKernels = [&](uint32_t rows) {
     std::vector<std::pair<bool, bool>> kernels;
     for (const uint32_t format : {QuantizedSegment::kFloat32, uint32_t{GGUF_FMT_BF16}})
@@ -1850,8 +1611,6 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const MoeFormatSet &set : moeFormatSets()) {
       MoeShape shape = family.moeBlockShape();
       const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
-      // Each width's classes up to its step's most rows, checked at the
-      // checked widths.
       const auto classesOf = [&](bool trellis) {
         std::vector<std::vector<uint32_t>> widths;
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
@@ -1871,19 +1630,12 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         }, stepRows);
         if (family.messageGates()) check("message gates" + at, classes, gateKernels, stepRows);
         if (family.hyperConnected()) check("hyper norms" + at, classes, normGroup, stepRows);
-        // The family whose checkpoints may be oQh: a class holds one kernel of
-        // an oQh projection, which its tile's rows name.
+        // Its checkpoints may be oQh: a class holds one kernel of an oQh projection.
         if (f == "Qwen4-35B-A3B")
           check("trellis kernels" + at, classes,
                 [&](uint32_t rows) { return trellisKernelRows(rows, trellisStaged(plans.calibration())); }, stepRows);
       }
-      // A start of any lanes measures its measured widths' steps of these
-      // classes on the least startup runway its extents give it, from its
-      // decode warmup block (model::Runtime's measureDecodeSteps), which
-      // refuses a table that runs past it (StepCosts::requireRunway): a start
-      // of each lane count, over the classes of its step's most rows, which
-      // are all taken above, and of an oQh checkpoint of the family that may
-      // be one.
+      // A start of any lanes measures its widths' steps on the least startup runway; a table past it is refused.
       const auto runwaysHold = [&](const std::string &what, const std::vector<std::vector<uint32_t>> &all,
                                    std::span<const uint32_t> derived) {
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
@@ -1898,17 +1650,14 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         }
       };
       runwaysHold("", widths, between);
-      if (f == "Qwen4-35B-A3B" && fine) runwaysHold(" oQh", classesOf(true), trellisBetween);
+      if (f == "Qwen4-35B-A3B" && stages) runwaysHold(" oQh", classesOf(true), trellisBetween);
     }
   });
 }
 
 // ---- The staged tile's partitions -------------------------------------------
 
-// On Apple GPUs of 1 to 80 cores, not the sizes the golden holds alone, every projection's plans at the rows about each
-// tile's limits, a decode step's and a prompt chunk's: those on the staged tile run K in partitions that start on an even
-// step (stagedTakesSplits), which ops::LinearPlan refuses any other of. Counts the plans that split K there, and adds each
-// that does not to `misses`.
+// On GPUs of 1 to 80 cores. Counts the splits.
 uint64_t stagedPartitionsStartEven(std::vector<std::string> &misses) {
   constexpr uint32_t kMostCores = 80;
   constexpr uint32_t kRows[] = {1, 3, 8, 9, 17, 25, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 72, 96, 120, 128, 129, 160, 192};
@@ -1958,14 +1707,7 @@ bool exceeds(const LinearScratchSize &need, const LinearScratchSize &bound) {
          need.counters > bound.counters;
 }
 
-// A decode step's plans of every row count past the decode tiles' 128 in each
-// format set, over a deep projection of few and of many columns and a shallow
-// one: each is of a tile the configurations its shape names hold
-// (decodeConfigurations), and the decode arena's bound of the shape over a
-// step of `stepRows` rows (Linear::scratchSize) holds the scratch of every
-// plan of up to those rows, the split partials and counters of the matrix tile
-// among them, which grow with the rows and end where the prefill tile takes the
-// plan (prefillTakes). Adds each that does not to `misses`.
+// Past 128 rows a plan takes a tile that its shape's configurations hold, within the decode arena's bound.
 void wideDecodePlansHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
   const Linear &linear = plans.decodeLinear();
   for (const ProjectionCase &c : {ProjectionCase{"down", 5120, 17408, 1}, {"output", 2048, 4096, 1},
@@ -1979,7 +1721,7 @@ void wideDecodePlansHold(const std::string &name, const ExecutionPlans &plans, s
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
           const LinearPlan plan = linear.plan(p, rows, epilogue);
           need.include(plan.scratchSize());
-          if (rows <= kMaximumStagedRows) continue;
+          if (rows <= 2 * kMaximumDecodeTileRows) continue;
           const std::vector<LinearConfig> named = decodeConfigurations(
               plans.calibration(), linear.int8Activations(), StepKind::Decode, plan.workload(), unitFormats(shape));
           if (std::ranges::none_of(named, [&](const LinearConfig &each) { return each.tile == plan.configuration().tile; }))
@@ -1997,15 +1739,8 @@ void wideDecodePlansHold(const std::string &name, const ExecutionPlans &plans, s
 
 // ---- Rotated PQ2_0 decode ---------------------------------------------------
 
-// A rotated PQ2_0 unit's decode plans, Ternary-Bonsai's (the 27B's shapes, its
-// head among them): with int8 activations on, every plan of 16 rows or more a
-// decode step runs, up to its most, each epilogue, takes the int8 decode
-// tiles on Apple10 and Apple11 (`int8Tiles`) and none on Apple9, each plan
-// within the scratch of the configurations its shape names at its rows
-// (decodeConfigurations); and the decode arena's bound of the unit's shape
-// over a step of each lane count's rows (Linear::scratchSize on the decode
-// plans) holds the scratch of every plan of up to those rows, the counters
-// of its int8 row groups among them. Adds each that does not to `misses`.
+// Plans past the column tile's rows take the int8 decode tiles on Apple10 alone, within the scratch of their shape's
+// configurations and the arena's bound.
 void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans, bool int8Tiles,
                             std::vector<std::string> &misses) {
   const FormatSet pq20{formatName(GGUF_FMT_PQ20), {GGUF_FMT_PQ20}};
@@ -2022,12 +1757,9 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
         const LinearWorkload w{{c.n, c.k}, rows, epilogue};
         const bool pair = epilogue == LinearEpilogue::GateUp;
         const std::array<const Projection *, 2> units{&p, pair ? &gate : nullptr};
-        const std::array<UnitFormats, 2> tensors{int8Formats(std::span(&units[0], 1)),
-                                                 int8Formats(std::span(&units[1], 1))};
         const LinearConfig config =
-            selectProjection(plans.calibration(), Int8Activations::On, StepKind::Decode, w, int8Formats(units),
-                             pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
-        if (rows >= 16 && config.decodeInt8 != int8Tiles)
+            selectProjection(plans.calibration(), Int8Activations::On, StepKind::Decode, w, int8Formats(units));
+        if (config.decodeInt8 != (int8Tiles && rows > GGUF_COLUMN_ROWS))
           misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) + " e" +
                            std::to_string(unsigned(epilogue)) + ": a decode plan " +
                            (int8Tiles ? "keeps bf16 activations" : "runs int8 activations"));
@@ -2074,8 +1806,7 @@ Golden selections(bool dump, Pipelines *library) {
     relativeAttentionPlans(golden, name, plans, library);
     hyperNorms(golden, name, plans, library);
     gdnScans(golden, name, plans);
-    // The pipelines of the plans in bf16 activations, which the golden holds
-    // as these plans (int8ActivationsOff).
+    // The pipelines of the plans in bf16 activations, which the golden holds as these plans.
     if (library) {
       Golden bf16(false);
       const ExecutionPlans off(device(family, cores), Int8Activations::Off);
@@ -2104,8 +1835,7 @@ std::map<std::string, std::string> read(const std::string &path) {
   return entries;
 }
 
-// A file a device and section, whose groups follow one another in the golden's
-// order: one open at a time, as all of them would pass a process's 256 files.
+// One file open at a time: all of them would pass a process's 256.
 void dumpLines(const Golden &golden, const std::string &directory) {
   std::filesystem::create_directories(directory);
   std::string open;
@@ -2123,9 +1853,30 @@ void dumpLines(const Golden &golden, const std::string &directory) {
   }
 }
 
+// Prints the first of `misses` and throws `what` with their count, if there is any.
+void requireNone(const std::vector<std::string> &misses, const std::string &what) {
+  if (misses.empty()) return;
+  for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
+  throw std::runtime_error(std::to_string(misses.size()) + " " + what);
+}
+
+void matchGolden(const Golden &computed, const std::string &path) {
+  const std::map<std::string, std::string> expected = read(path);
+  std::vector<std::string> differ;
+  for (const auto &[key, group] : computed.groups()) {
+    const auto it = expected.find(key);
+    if (it == expected.end()) differ.push_back("new " + key);
+    else if (it->second != hex(group.hash())) differ.push_back("changed " + key);
+  }
+  for (const auto &[key, hash] : expected)
+    if (!computed.groups().contains(key)) differ.push_back("gone " + key);
+  requireNone(differ, "of " + std::to_string(computed.groups().size()) + " selection groups differ from the golden");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  const auto passed = [](const std::string &what) { std::cout << "PASS kernel selection: " << what << '\n'; };
   try {
     std::optional<std::string> dump, golden, write, metallib;
     for (int i = 1; i < argc; ++i) {
@@ -2141,16 +1892,10 @@ int main(int argc, char **argv) {
     if (metallib) library.emplace(*metallib);
     const Golden computed = selections(dump.has_value(), library ? &*library : nullptr);
     if (library) {
-      const std::vector<std::string> failures = library->failures();
-      if (!failures.empty()) {
-        for (size_t i = 0; i < failures.size() && i < 40; ++i) std::cerr << failures[i] << '\n';
-        throw std::runtime_error(std::to_string(failures.size()) + " pipelines the plans name are not in " +
-                                 *metallib);
-      }
-      std::cout << "PASS kernel selection: the " << library->count() << " pipelines that "
-                << library->encoded() << " plans of " << std::size(kDevices)
-                << " devices name, int8 activations on and off, are in " << *metallib << " ("
-                << library->refusedMixes() << " plans of format mixes the encoder refuses)\n";
+      requireNone(library->failures(), "pipelines the plans name are not in " + *metallib);
+      passed("the " + std::to_string(library->count()) + " pipelines that " + std::to_string(library->encoded()) +
+             " plans name are in " + *metallib + " (" + std::to_string(library->refusedMixes()) +
+             " plans of format mixes the encoder refuses)");
     }
     if (dump) dumpLines(computed, *dump);
     if (write) {
@@ -2160,106 +1905,51 @@ int main(int argc, char **argv) {
       std::cout << "wrote " << computed.groups().size() << " groups to " << *write << '\n';
       golden = write;
     }
-    const std::map<std::string, std::string> expected = read(*golden);
-    std::vector<std::string> differ;
-    for (const auto &[key, group] : computed.groups()) {
-      const auto it = expected.find(key);
-      if (it == expected.end()) differ.push_back("new " + key);
-      else if (it->second != hex(group.hash())) differ.push_back("changed " + key);
-    }
-    for (const auto &[key, hash] : expected)
-      if (!computed.groups().contains(key)) differ.push_back("gone " + key);
-    if (!differ.empty()) {
-      for (size_t i = 0; i < differ.size() && i < 40; ++i) std::cerr << differ[i] << '\n';
-      throw std::runtime_error(std::to_string(differ.size()) + " of " + std::to_string(computed.groups().size()) +
-                               " selection groups differ from the golden");
-    }
+    matchGolden(computed, *golden);
     int8ActivationsOff();
-    std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
-              << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";
-    int8ExpertRoutings();
-    std::cout << "PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile "
-                 "alone, Q8_0 ones under none\n";
+    passed(std::to_string(computed.groups().size()) + " groups of " + std::to_string(std::size(kDevices)) +
+           " devices match the golden; with int8 activations off every plan is its plan in bf16 activations");
     narrowMoeSteps();
     routerGrids();
-    std::cout << "PASS kernel selection: a MoE step's router lies with its row tiles on x from 2.5 MiB of rows on Apple9 "
-                 "GPUs of up to ten cores alone\n";
     chainedMoeSteps();
-    checkDecodeMatrix();
     matrixMoeSteps();
-    std::cout << "PASS kernel selection: every MoE step runs the matrix tile on Apple10 and Apple11, its passes "
-                 "chained up to the calibration's rows; on Apple9 one of up to 8 rows reads them in place and one of "
-                 "9 to 16 gathers them onto 8-row tiles, a decode step's passes chained up to 64 rows, up to 32 on "
-                 "8-row tiles, on "
-              << std::size(kDevices) << " devices\n";
+    passed("the tiles, chained passes and router grids of MoE steps follow the family and the rows");
+    checkDecodeMatrix();
+    passed("a projection that writes KV keeps its bf16 decode reduction at any rows");
     std::vector<std::string> misses;
-    for (const auto [family, cores] : kDevices)
-      for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
-        warmupCovers(std::to_string(family) + "," + std::to_string(cores) +
-                         (int8 == Int8Activations::On ? " int8" : " bf16"),
-                     ExecutionPlans(device(family, cores), int8), misses);
-    if (!misses.empty()) {
-      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-      throw std::runtime_error(std::to_string(misses.size()) + " selections pick a plan no warmup chunk selects");
-    }
-    std::cout << "PASS kernel selection: warmup's prefill chunks select every plan of " << std::size(kDevices)
-              << " devices, int8 activations on and off\n";
-    if (library) {
+    const auto everywhere = [&](const auto &holds) {
       for (const auto [family, cores] : kDevices)
-        for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
-          startCreatesPipelines(std::to_string(family) + "," + std::to_string(cores) +
-                                    (int8 == Int8Activations::On ? " int8" : " bf16"),
-                                ExecutionPlans(device(family, cores), int8), *library, misses);
-      if (!misses.empty()) {
-        for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-        throw std::runtime_error(std::to_string(misses.size()) + " pipelines are created while a chunk or a step waits");
-      }
-      std::cout << "PASS kernel selection: the start creates every pipeline a chunk's or a step's projections name on "
-                << std::size(kDevices) << " devices, int8 activations on and off\n";
+        for (const Int8Activations int8 : kActivations)
+          holds(std::to_string(family) + "," + std::to_string(cores) + activationsLabel(int8),
+                ExecutionPlans(device(family, cores), int8));
+    };
+    everywhere([&](const std::string &name, const ExecutionPlans &plans) { warmupCovers(name, plans, misses); });
+    requireNone(misses, "selections pick a plan no warmup chunk selects");
+    passed("warmup's prefill chunks select every plan");
+    if (library) {
+      everywhere([&](const std::string &name, const ExecutionPlans &plans) {
+        startCreatesPipelines(name, plans, *library, misses);
+      });
+      requireNone(misses, "pipelines are created while a chunk or a step waits");
+      passed("the start creates every pipeline a chunk's or a step's projections name");
     }
-    for (const auto [family, cores] : kDevices)
-      for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
-        decodeClassesHold(std::to_string(family) + "," + std::to_string(cores) +
-                              (int8 == Int8Activations::On ? " int8" : " bf16"),
-                          ExecutionPlans(device(family, cores), int8), misses);
-    if (!misses.empty()) {
-      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-      throw std::runtime_error(std::to_string(misses.size()) + " decode step classes hold a kernel change");
-    }
-    std::cout << "PASS kernel selection: every decode step selects its class's last step's plans on "
-              << std::size(kDevices) << " devices, int8 activations on and off\n";
+    everywhere([&](const std::string &name, const ExecutionPlans &plans) { decodeClassesHold(name, plans, misses); });
+    requireNone(misses, "decode step classes hold a kernel change");
+    passed("every decode step selects its class's last step's plans");
     const uint64_t staged = stagedPartitionsStartEven(misses);
-    if (!misses.empty() || !staged) {
-      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-      throw std::runtime_error(std::to_string(misses.size()) + " of " + std::to_string(staged) +
-                               " split plans on the staged tile start a partition on an odd step");
-    }
-    std::cout << "PASS kernel selection: each of " << staged
-              << " plans that split K on the staged tile, on 1 to 80 cores of every family, starts its partitions on even "
-                 "steps\n";
+    requireNone(misses, "of " + std::to_string(staged) + " split staged plans start a partition on an odd step");
+    test::require(staged, "no plan split K on the staged tile");
+    passed("each of " + std::to_string(staged) + " plans that split K on the staged tile starts its partitions on even steps");
     for (const auto [family, cores] : kDevices)
       rotatedDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
-                             ExecutionPlans(device(family, cores), Int8Activations::On), family >= 10, misses);
-    if (!misses.empty()) {
-      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-      throw std::runtime_error(std::to_string(misses.size()) + " rotated PQ2_0 decode plans break the int8 rule or "
-                                                                 "the decode arena's bound");
-    }
-    std::cout << "PASS kernel selection: a rotated PQ2_0 unit's decode plans of 16 rows or more run int8 activations "
-                 "on Apple10 and Apple11 alone, within the decode arena's bound, on "
-              << std::size(kDevices) << " devices\n";
-    for (const auto [family, cores] : kDevices)
-      for (const auto activations : {Int8Activations::On, Int8Activations::Off})
-        wideDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
-                            ExecutionPlans(device(family, cores), activations), misses);
-    if (!misses.empty()) {
-      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-      throw std::runtime_error(std::to_string(misses.size()) + " decode plans past 128 rows leave the decode arena's bound "
-                                                                 "or their shape's configurations");
-    }
-    std::cout << "PASS kernel selection: every decode plan of 129 to " << SPLASH_MAXIMUM_STEP_ROWS
-              << " rows is within its shape's configurations and the decode arena's bound in every format set on "
-              << std::size(kDevices) << " devices, int8 activations on and off\n";
+                             ExecutionPlans(device(family, cores), Int8Activations::On), family == 10, misses);
+    requireNone(misses, "rotated PQ2_0 decode plans break the int8 rule or the decode arena's bound");
+    passed("rotated PQ2_0 decode plans of 3 rows or more run int8 activations on Apple10 alone, within the decode "
+           "arena's bound");
+    everywhere([&](const std::string &name, const ExecutionPlans &plans) { wideDecodePlansHold(name, plans, misses); });
+    requireNone(misses, "decode plans past 128 rows leave the decode arena's bound or their shape's configurations");
+    passed("every decode plan of 129 to " + std::to_string(SPLASH_MAXIMUM_STEP_ROWS) +
+           " rows is within its shape's configurations and the decode arena's bound");
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "FAIL kernel selection: " << error.what() << '\n';

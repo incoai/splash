@@ -1,8 +1,4 @@
-// Inkling-2-Mini's GGUF plan (Inkling2LoopLayout's ggufTargetPlan), of
-// either layout of its GGUFs (GgufLayout): its metadata checked key by key
-// (gguf::MetadataCheck), and its images, a layer image per weight layer, then
-// the head's and the embedding's, which the shared planner lays out from the
-// tensors each holds (gguf::planTargetImages).
+// Inkling-2-Mini's GGUF plan: its metadata check and its images, for either layout of its GGUFs (GgufLayout).
 
 #include "model/GgufImage.hpp"
 #include "model/GgufTarget.hpp"
@@ -18,15 +14,8 @@
 namespace splash::model {
 namespace {
 
-// The two layouts of Inkling 2's GGUFs, of the same tensors of its weight
-// layers: llama.cpp's converter's (inkling2_loop,
-// Inkling2LoopLayout::ggufArchitecture), and Unsloth's own (inkling2, the
-// root files of unsloth/Inkling-2-Mini-GGUF), which states its layer counts
-// and per-layer arrays per layer application (`perApplication`), its loop by
-// other keys and no loop.varying, names a loop layer's message gates by the
-// input they gate (`gates`, in the order of its message queries: the q, k, v
-// and FFN inputs) and keeps every loop layer's message queries in rows of two
-// tensors of them all (messageQueries).
+// llama.cpp's converter's layout (inkling2_loop), and Unsloth's own (inkling2), which states its arrays per layer
+// application and keeps every loop layer's message queries as rows of two tensors.
 struct GgufLayout final {
   std::string_view architecture;
   bool perApplication;
@@ -46,15 +35,11 @@ constexpr GgufLayout kUnslothLayout{"inkling2",
                                     "num_loops",
                                     {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"}};
 
-// The layout of `file`, by its architecture; MetadataCheck refuses any other.
 const GgufLayout &ggufLayout(const GgufFile &file) {
   return file.metadata().architecture() == kUnslothLayout.architecture ? kUnslothLayout : kConverterLayout;
 }
 
-// A loop layer's message queries, of its q, k, v and FFN inputs: the
-// converter's loop_msg_query of the four; or, in Unsloth's layout, a q and an
-// FFN row of loop_res_query and a k and a v row of loop_kv_res_query, two a
-// loop layer in its order.
+// The q, k, v and FFN queries: one tensor, or Unsloth's loop_res_query (q, FFN) and loop_kv_res_query (k, v).
 gguf::Section messageQueries(const Inkling2LoopLayout &layout, const GgufLayout &gguf, uint32_t index) {
   const uint64_t rows = 4 * uint64_t{layout.hiddenSize};
   const std::string name = "blk." + std::to_string(index) + ".loop_msg_query.weight";
@@ -70,24 +55,9 @@ gguf::Section messageQueries(const Inkling2LoopLayout &layout, const GgufLayout 
            {"loop_res_query.weight", q + 1, 1}}};
 }
 
-// llama.cpp's converter writes its header (inkling2_loop.*): the shared
-// sizes, the attention's head counts as one per weight layer
-// (attention.head_count and head_count_kv arrays), no RoPE
-// (rope.dimension_count 0, no rope.freq_base), its context and its
-// vocabulary's rows and tokens, the sliding heads' widths and window and the
-// sliding layers (a bool per weight layer), the relative bias, the clips,
-// the log scaling, the convolutions' taps, the block residual's period, the
-// loop (its start, end, passes, gate rank, and the same passes for every
-// token: loop.varying false), the softcaps, the experts and their routing's
-// scale (expert_weights_scale), and the experts' width, which it also
-// writes as feed_forward_length (every FFN is a MoE). It writes no shared
-// expert's keys and no gating function. Unsloth's layout states the same
-// under its own architecture but its layer count and arrays per application
-// and its loop's keys (GgufLayout). Every mismatch is named at once.
 void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, const GgufLayout &gguf) {
   gguf::MetadataCheck check(file, gguf.architecture);
   const uint32_t layers = gguf.perApplication ? layout.layers : layout.weightLayers;
-  // An array of a value per layer (weight layer or application), each the layer's.
   const auto perLayer = [layers](auto value) {
     return [layers, value](std::span<const double> values) {
       bool matches = values.size() == layers;
@@ -95,7 +65,6 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
       return matches;
     };
   };
-  // Whether a layer slides: a weight layer as it does, an application as its weight layer does.
   const auto slides = [&](uint32_t layer) {
     return gguf.perApplication ? !layout.schedule().full(layer) : layout.slides(layer);
   };
@@ -137,32 +106,7 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
   check.finish();
 }
 
-// A weight layer's image, in the order its loader reads it
-// (model/Inkling2Loop.cpp readLayer): the block mix queries of its mixer's
-// input (attn_res_query: none in layer 0, three rows in a full layer); a
-// sliding layer's norm (attn_norm), or a full layer's norms of its q, k and v
-// inputs (attn_{q,k,v}_inp_norm) and the projections that add to its key's
-// and value's taps (attn_{k,v}_conv_proj, BF16 in its GGUF); the queries,
-// gate and relative scores (Q8_0 in its GGUF) and the sink projection (BF16,
-// or a quantized one's F32 values: llama-quantize's files quantize it as the
-// queries, and the projection's fused tiles take at most three segments),
-// which the loader packs into one projection of the q input; the keys and
-// values; the queries' and relative scores' learned scales (attn_q_clip,
-// attn_rel_clip); the relative bias; the key and value convolutions; the
-// output projection and its convolution (attn_post_conv); the FFN input's
-// block mix query and norm, the router and routed experts (the fused gate
-// and up, ffn_gate_up_exps, each NVFP4 with an expert's F32 .scale in layers
-// 0-19), the router's bias (exp_probs_b) and the FFN output's convolution;
-// and in a loop layer its message queries and its q, k, v and FFN gates
-// (F32, as BF16 rows where they hold BF16's values, or a quantized gate's F32
-// values), by the names of the file's layout. The small F32 tensors as
-// stored.
-// Whether a loop layer's call of message gates, its q, k and v gates or its
-// FFN gate (kInkling2LoopGateCalls), mixes formats as its image would store
-// them, BF16 as stored and F32 holding BF16's values as BF16
-// (gguf::floatKernelType), any other as F32: the gates' kernels take a call's
-// gates in one format, so such a call's gates load as F32, its BF16 ones
-// widened exactly (some quantized GGUFs keep BF16 gates beside Q8_0 ones).
+// The kernels take a call's gates in one format, so gates that mix BF16 with other formats all load as F32.
 bool mixedCall(const GgufFile &file, const std::string &layer, const GgufLayout &gguf, Inkling2LoopGateCall call,
                const gguf::PlanOptions &options) {
   bool bfloat16 = false, other = false;
@@ -210,7 +154,6 @@ std::vector<gguf::Section> layerImage(const Inkling2LoopLayout &layout, const Gg
   add(Kind::Values, "ffn_res_query.weight", hidden);
   add(Kind::Norm, "ffn_norm.weight", hidden);
   add(Kind::Router, "ffn_gate_inp.weight", layout.experts, hidden);
-  // The prefix of the layer's expert tensors (Builder::routedExperts).
   sections.push_back({Kind::RoutedExperts, p, layout.experts, layout.expertIntermediateSize});
   add(Kind::Values, "exp_probs_b.bias", layout.experts);
   add(Kind::Values, "ffn_post_conv.weight", hidden * taps);
@@ -228,9 +171,6 @@ std::vector<gguf::Section> layerImage(const Inkling2LoopLayout &layout, const Gg
   return sections;
 }
 
-// The head's image before the head itself (output.weight): the token
-// table's norm, which the embedding's rows read after their gather, the
-// head's block mix query and the final norm.
 std::vector<gguf::Section> headImage(const Inkling2LoopLayout &layout) {
   using Kind = gguf::Section::Kind;
   return {{Kind::Norm, "token_embd_norm.weight", layout.hiddenSize},
@@ -240,8 +180,7 @@ std::vector<gguf::Section> headImage(const Inkling2LoopLayout &layout) {
 
 } // namespace
 
-// The sections of its images by llama.cpp's converter's names, which its
-// safetensors plan reads checkpoints by too.
+// By the converter's names, which the safetensors plan shares.
 std::vector<gguf::Section> inkling2::layerSections(const Inkling2LoopLayout &layout, uint32_t index) {
   return layerImage(layout, kConverterLayout, index);
 }

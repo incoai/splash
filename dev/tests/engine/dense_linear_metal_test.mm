@@ -1,37 +1,11 @@
-// ops::DenseLinear (kernels/shared/dense_linear.metal) and the LayerNorm
-// before it (ops::Normalization::addLayer, kernels/shared/normalization.metal)
-// against fp64 references, as the vision tower runs them:
-//
-// - every epilogue (none, GELU tanh and erf into bf16, an fp32 residual
-//   updated in place, as it is or scaled per output, a LayerScale's) at row
-//   counts below, on and past the 64-row tile; the rows past a projection's
-//   rows, followed by NaN, are left as they were;
-// - every tile the rule picks, reached through devices of each GPU class
-//   and core count: the same bits on each, at every epilogue;
-// - a row's bits at any offset in its buffer and in a projection of any
-//   rows;
-// - each buffer at the extent the operators require, refused one element
-//   short;
-// - the LayerNorm into bf16 rows and into fp32 rows, its input's own among
-//   them;
-// - Q8_0 weights (an Inkling 2 mmproj's), as the planes a GGUF image holds,
-//   at every epilogue and those rows and more, on the bf16 prefill tile,
-//   against fp64 of the Q8_0 values within the tile's error, its fp16 stage
-//   of each weight (2^-11 of it);
-// - Q4_1 weights (a Muse Glimmer 1.5 mmproj's) as their planes, in its
-//   tower's two shapes, 1536 x 1536 and 8960 x 1536, at every epilogue and
-//   at 1, 31, 64, 1000 and 2049 rows: a short group, whole groups, and many
-//   with rows past the last whole 32; against fp64 of the values GGML
-//   dequantizes, d q + m, within the same error and that of a weight below
-//   fp16's normal range.
-//
-//   dense-linear METALLIB
+// ops::DenseLinear and the LayerNorm before it against fp64, on both sides of each tile: dense-linear METALLIB.
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/DenseLinear.hpp"
 #include "ops/Normalization.hpp"
@@ -137,35 +111,33 @@ const char *epilogueName(DenseEpilogue epilogue) {
   return "";
 }
 
-// Random weights of `outputs` x `inputs` in `format` as the planes of a GGUF
-// image (metal/abi/QuantFormat.h), and their values, each exact in fp32:
-// Q8_0's an F16 scale of 2^-10 to 2^-8 and 32 int8 codes a block; Q4_1's an
-// F16 scale d of 2^-7 to 2^-5, an F16 minimum m of -6.5 d to -8.5 d and 32
-// codes of four bits a block, the values d q + m about zero, some of them
-// below fp16's normal range (GgufFormatReference.hpp's native rows, and the
-// planes and the values it reads of them).
+// The planes of a GGUF image and their values, each exact in fp32; Q4_1's lie about zero, some below fp16's normal
+// range.
 struct QuantizedWeights final {
   QuantizedSegment segment;
   std::vector<float> values;
 };
 QuantizedWeights quantizedWeights(MetalBackend &backend, uint32_t format, uint32_t outputs, uint32_t inputs) {
-  if (format == GGUF_FMT_Q41) {
+  if (format == GGUF_FMT_Q41 || quant_affine_format(format)) {
+    const auto stored = gguf_reference::Fmt(format);
     std::uniform_real_distribution<float> exponent(-7.0F, -5.0F), centre(6.5F, 8.5F);
-    // A block's scale, then its minimum, in turn.
     float d = 0.0F;
     uint64_t drawn = 0;
     const std::vector<uint8_t> native =
-        gguf_reference::makeNative(gguf_reference::Q41, outputs, inputs, rng, [&] {
+        format != GGUF_FMT_Q41 ? gguf_reference::makeNative(stored, outputs, inputs, rng)
+                               : gguf_reference::makeNative(stored, outputs, inputs, rng, [&] {
           const bool minimum = drawn++ % 2;
           if (!minimum) d = std::exp2(exponent(rng));
           return gguf_reference::f2h(minimum ? -d * centre(rng) : d);
         });
     std::vector<float> values;
-    const gguf_reference::Packed packed = gguf_reference::repack(gguf_reference::Q41, native, outputs, inputs, &values);
+    const gguf_reference::Packed packed = gguf_reference::repack(stored, native, outputs, inputs, &values);
+    MetalBuffer plane1 = packed.w1.empty() ? MetalBuffer{} : sharedBuffer(backend, packed.w1.size());
+    if (plane1) std::memcpy(plane1.contents(), packed.w1.data(), packed.w1.size());
     MetalBuffer plane0 = sharedBuffer(backend, packed.w0.size()), meta = sharedBuffer(backend, packed.meta.size());
     std::memcpy(plane0.contents(), packed.w0.data(), packed.w0.size());
     std::memcpy(meta.contents(), packed.meta.data(), packed.meta.size());
-    return {QuantizedSegment::planes(GGUF_FMT_Q41, outputs, inputs, plane0, {}, meta), std::move(values)};
+    return {QuantizedSegment::planes(format, outputs, inputs, plane0, plane1, meta), std::move(values)};
   }
   require(format == GGUF_FMT_Q80, "no random planes of the format");
   const uint32_t groups = inputs / 32;
@@ -188,19 +160,13 @@ QuantizedWeights quantizedWeights(MetalBackend &backend, uint32_t format, uint32
   return {QuantizedSegment::planes(GGUF_FMT_Q80, outputs, inputs, plane0, {}, meta), std::move(values)};
 }
 
-// What a projection stored and the kernel it ran.
 struct Projected final {
   std::vector<uint8_t> bits;
   std::string kernel;
 };
 
-// One projection of `rows` rows of `inputs` into `outputs`, its values drawn
-// from `seed`, against fp64 unless `exact` is false: an output may differ by
-// bf16 rounding of its magnitude (fp32 for the residuals, of the scaled sum
-// and the residual each) plus fp32 accumulation over the inputs. The input
-// holds whole row tiles, the rows past `rows` large finite values; NaN follows
-// the output's rows, which must survive. `format` is the weights': bf16, or
-// the planes of a quantized one (GGUF_FMT_Q80, GGUF_FMT_Q41).
+// Against fp64 unless `exact` is false. The rows past `rows` in its last tile are large finite values, and the NaN
+// behind its output's rows must survive.
 Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32_t rows, uint32_t outputs,
                          uint32_t inputs, DenseEpilogue epilogue, bool exact = true, uint32_t seed = 17,
                          uint32_t format = QuantizedSegment::kFloat32) {
@@ -223,20 +189,19 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
   const MetalBuffer output = residual ? f32Buffer(backend, r, tail)
                                       : bf16Buffer(backend, std::vector<float>(size_t(rows) * outputs, 0.0F), tail);
   const DenseWeights weights{q8 ? MetalBuffer{} : bf16Buffer(backend, w), bf16Buffer(backend, b),
-                             bf16Buffer(backend, scale), quantized.segment};
+                             bf16Buffer(backend, scale),
+                             q8 ? std::vector{quantized.segment} : std::vector<QuantizedSegment>{}};
   DenseLinear::requireWeights(weights, outputs, inputs, label);
   CommandGraph graph;
   dense.add(graph, weights, outputs, inputs, bf16Buffer(backend, x),
             backend.view(output, 0, size_t(rows) * outputs * (residual ? 4 : 2)), rows, epilogue);
-  // A quantized projection's rows past its whole 32 run the bounded instance.
   const std::string kernel = graph.dispatches().front().pipelineName;
   const std::string selected = dense.kernel(rows, outputs, inputs, epilogue, format);
-  require(kernel == selected || (q8 && rows < 32 && kernel == selected + "_bounded"),
-          label + ": ran " + kernel + ", not its selection");
+  require(kernel == selected, label + ": ran " + kernel + ", not its selection");
   require(!q8 || kernel.rfind(std::string("gguf_prefill_") + kQuantFormats[format].name + "_dense", 0) == 0,
           label + ": ran " + kernel + ", not its format's dense tile");
   run(backend, graph);
-  // Row m against fp64: its first output out of its bound, or nothing.
+  // What is out of its bound, or nothing.
   const auto checkRow = [&](uint32_t m) -> std::string {
     double inputMagnitude = 0.0;
     for (uint32_t k = 0; k < inputs; ++k) inputMagnitude += std::fabs(x[size_t(m) * inputs + k]);
@@ -246,11 +211,9 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
         sum += double(x[size_t(m) * inputs + k]) * w[size_t(n) * inputs + k];
         magnitude += std::fabs(double(x[size_t(m) * inputs + k]) * w[size_t(n) * inputs + k]);
       }
-      // The tile stages each quantized weight in fp16: 2^-11 of it, and of a
-      // Q4_1 weight below fp16's normal range, where its scaled code and its
-      // minimum cancel, half a subnormal step, 2^-25.
+      // The tile stages weights in fp16: 2^-11 of each, and half a subnormal step where code and offset cancel.
       double rounding = q8 ? 0x1p-11 * magnitude : 0.0;
-      if (format == GGUF_FMT_Q41) rounding += 0x1p-25 * inputMagnitude;
+      if (q8 && format != GGUF_FMT_Q80) rounding += 0x1p-25 * inputMagnitude;
       double expected = sum;
       if (epilogue == DenseEpilogue::GeluTanh || epilogue == DenseEpilogue::GeluErf) {
         expected = gelu(epilogue, sum);
@@ -275,8 +238,7 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
       if (std::string failure = checkRow(m); !failure.empty()) return failure;
     return {};
   };
-  // A large projection's rows in as many runs as the host has cores; the
-  // failure of the earliest rows is the one thrown.
+  // In as many runs as the host has cores; the failure of the earliest rows is the one thrown.
   const uint32_t checked = exact ? rows : 0;
   const uint32_t runs = uint64_t{checked} * outputs * inputs < (uint64_t{1} << 26)
                             ? 1
@@ -306,10 +268,7 @@ DeviceCapabilities deviceOf(uint32_t appleGpuFamily, uint32_t cores) {
   return device;
 }
 
-// One projection through the rule on Apple9, Apple10 and Apple11 devices of
-// 1 to 64 cores, which reach each of its tiles at this grid (three row tiles
-// by four 64-column tiles, of the inputs the 64 x 128 tile takes): each tile
-// runs, the first against fp64, to the same bits at every epilogue.
+// Devices of 1 to 64 cores reach each tile at this grid: the first against fp64, the others to its bits.
 void testTiles(MetalBackend &backend) {
   constexpr uint32_t rows = 130, outputs = 256;
   const uint32_t inputs = KernelCalibration::of(deviceOf(11, 1)).denseTile.wideInputs;
@@ -330,8 +289,7 @@ void testTiles(MetalBackend &backend) {
   }
 }
 
-// Rows 0..rows-1 of one input, projected from offset 0 and from offset 7 of
-// a buffer whose other rows differ: the same bits, at every epilogue.
+// The same rows from two offsets of a buffer whose other rows differ: the same bits, at every epilogue.
 void testOffsets(MetalBackend &backend, const DenseLinear &dense) {
   constexpr uint32_t rows = 150, outputs = 256, inputs = 384, shift = 7;
   const std::vector<float> w = randomBf16(size_t(outputs) * inputs, 0.1F), b = randomBf16(outputs, 0.5F);
@@ -372,9 +330,7 @@ void testProjectionExtents(MetalBackend &backend, const DenseLinear &dense) {
   requireExtent(backend, output, output.sizeBytes(), 4, "dense output", [&](CommandGraph &g, const MetalBuffer &v) {
     dense.add(g, {weight, bias}, outputs, inputs, input, v, rows, DenseEpilogue::Residual);
   });
-  // The weights' contract (DenseLinear::requireWeights): their bytes, and
-  // sizes of whole tiles, which a tile of 128 columns or a sum of 128-input
-  // chunks would otherwise cut short without an error.
+  // DenseLinear::requireWeights: the weights' bytes, and sizes of whole tiles.
   requireExtent(backend, weight, weight.sizeBytes(), 2, "dense weight", [&](CommandGraph &g, const MetalBuffer &v) {
     DenseLinear::requireWeights({v, bias}, outputs, inputs, "dense");
     dense.add(g, {v, bias}, outputs, inputs, input, output, rows);
@@ -383,10 +339,7 @@ void testProjectionExtents(MetalBackend &backend, const DenseLinear &dense) {
     DenseLinear::requireWeights({weight, v}, outputs, inputs, "dense");
     dense.add(g, {weight, v}, outputs, inputs, input, output, rows);
   });
-  // A LayerScale's scales, which requireWeights takes where a projection has
-  // them: the scaled residual reads them as its owner checked them, as it
-  // reads the weights and the bias (their owner states which projections
-  // need them, ops/InklingVision.cpp).
+  // The scaled residual reads its scales as the owner checked them with requireWeights.
   const MetalBuffer scale = sharedBuffer(backend, size_t(outputs) * 2);
   requireExtent(backend, scale, scale.sizeBytes(), 2, "dense scale", [&](CommandGraph &g, const MetalBuffer &v) {
     DenseLinear::requireWeights({weight, bias, v}, outputs, inputs, "dense");
@@ -397,11 +350,8 @@ void testProjectionExtents(MetalBackend &backend, const DenseLinear &dense) {
                           "dense weights of " + std::to_string(o) + " x " + std::to_string(i) + " were accepted");
 }
 
-// LayerNorm with bias of fp32 rows into bf16 rows, and into fp32 rows in
-// place (Inkling 2's tower's first, epsilon 1e-5) and into others, at a
-// width that is not a multiple of the 256 threads and at epsilons of 1e-5 and
-// Qwen's tower's 1e-6, against fp64 within bf16 rounding, or fp32's; the row
-// after the rows, NaN, stays.
+// Of fp32 rows into bf16 rows, and into fp32 rows in place and into others, at a width that is no multiple of the 256
+// threads; the NaN row after the rows stays.
 void testLayerNorm(MetalBackend &backend) {
   for (const float epsilon : {1e-5F, 1e-6F})
     for (const FloatOutput element : {FloatOutput::BFloat16, FloatOutput::Float32})
@@ -458,7 +408,6 @@ void testLayerNorm(MetalBackend &backend) {
   requireExtent(backend, input, input.sizeBytes(), 4, "norm output", [&](CommandGraph &g, const MetalBuffer &v) {
     Normalization::addLayer(g, input, {weight, bias}, v, width, rows, 1e-5F, FloatOutput::Float32);
   });
-  // The weights' contract (Normalization::requireLayer).
   requireExtent(backend, weight, weight.sizeBytes(), 2, "norm weight", [&](CommandGraph &g, const MetalBuffer &v) {
     Normalization::requireLayer({v, bias}, width, "norm");
     Normalization::addLayer(g, input, {v, bias}, output, width, rows, 1e-5F);
@@ -474,9 +423,23 @@ void testLayerNorm(MetalBackend &backend) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
-      require(argc == 2, "usage: dense-linear METALLIB");
+      // The projections alone whose values validation does not keep.
+      const bool unjudged = argc == 3 && std::string_view(argv[2]) == "unjudged";
+      require(argc == 2 || unjudged, "usage: dense-linear METALLIB [unjudged]");
       MetalBackend backend(argv[1]);
       const DenseLinear dense(backend.capabilities());
+      for (const uint32_t rows : {1U, 65U, 130U}) {
+        const bool kept = splash::test::validationKeeps(backend.capabilities().appleGpuFamily, GGUF_FMT_AF8G32, rows);
+        if (unjudged && kept) continue;
+        for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
+          for (const DenseEpilogue epilogue : kEpilogues)
+            if (quant_affine_format(format))
+              (void)testProjection(backend, dense, rows, 256, 384, epilogue, splash::test::judges(kept), 17, format);
+      }
+      if (unjudged) {
+        std::cout << "dense_linear_metal_test unjudged: PASS\n";
+        return 0;
+      }
       for (const DenseEpilogue epilogue : kEpilogues)
         for (const uint32_t rows : {1U, 5U, 63U, 64U, 65U, 130U}) {
           (void)testProjection(backend, dense, rows, 128, 128, epilogue);
@@ -487,22 +450,20 @@ int main(int argc, char **argv) {
           (void)testProjection(backend, dense, rows, 128, 128, epilogue, true, 17, GGUF_FMT_Q80);
           (void)testProjection(backend, dense, rows, 384, 1024, epilogue, true, 17, GGUF_FMT_Q80);
         }
-      // Muse Glimmer 1.5's tower's Q4_1 projections: its attention's and its
-      // MLP's up-projection.
+      // Muse Glimmer 1.5's Q4_1 projections.
       for (const DenseEpilogue epilogue : kEpilogues)
         for (const uint32_t rows : {1U, 31U, 64U, 1000U, 2049U}) {
           (void)testProjection(backend, dense, rows, 1536, 1536, epilogue, true, 17, GGUF_FMT_Q41);
           (void)testProjection(backend, dense, rows, 8960, 1536, epilogue, true, 17, GGUF_FMT_Q41);
         }
-      // The weights' contract takes planes of those two formats alone.
       {
         const QuantizedWeights q4 = quantizedWeights(backend, GGUF_FMT_Q41, 128, 128);
         QuantizedSegment other = q4.segment;
         other.formatId = GGUF_FMT_Q40;
         const MetalBuffer bias = bf16Buffer(backend, std::vector<float>(128, 0.0F));
-        DenseLinear::requireWeights({{}, bias, {}, q4.segment}, 128, 128, "dense");
-        splash::test::rejects([&] { DenseLinear::requireWeights({{}, bias, {}, other}, 128, 128, "dense"); },
-                              "dense is not Q8_0 or Q4_1 planes of 128 x 128",
+        DenseLinear::requireWeights({{}, bias, {}, {q4.segment}}, 128, 128, "dense");
+        splash::test::rejects([&] { DenseLinear::requireWeights({{}, bias, {}, {other}}, 128, 128, "dense"); },
+                              "dense takes Q8_0, Q4_1 or MLX affine planes or bf16 rows of 128 inputs, not q40",
                               "planes of a format no dense instance is compiled for were accepted");
       }
       testTiles(backend);

@@ -7,18 +7,12 @@
 
 using namespace metal;
 
-// A looped Qwen4's adapter (model/Qwen4Loop.hpp), on rows of the fp32 streams
-// [streams][hidden]: the entry into a pass after the first and the mixers
-// inside it, each scaling a projection's values to a reference stream's RMS,
-// rms(x) = sqrt(mean(x^2) + eps) per stream. A threadgroup of kRowThreads
-// threads per row, kernels for each width of HYPER_CONNECTION_NORM_WIDTHS.
+// A looped Qwen4's adapter on rows of streams [streams][hidden], with rms(x) = sqrt(mean(x^2) + eps) per stream.
 
-// streams = anchor + gs (n rms(anchor) / rms(n) - anchor)
-//         + gm delta rms(anchor) / rms(delta), per stream,
-// of streams the pass before's exit e, which it keeps in `exits`, and n its
-// RMS norm times `norm`.
-template <uint Hidden>
-inline void loop_entry_row(device float *streams, device float *exits, device const float *anchor,
+// streams = anchor + gs (n rms(anchor) / rms(n) - anchor) + gm delta rms(anchor) / rms(delta), per stream, n being
+// the RMS norm of the last pass's exit times `norm`; the exit is kept in `exits`.
+template <uint Hidden, class Stream>
+inline void loop_entry_row(device Stream *streams, device Stream *exits, device const Stream *anchor,
                            device const float *delta, device const float *norm, device const float *state_gate,
                            device const float *mix_gate, uint row, uint tid, uint lane, uint sg,
                            threadgroup float *scratch) {
@@ -47,16 +41,16 @@ inline void loop_entry_row(device float *streams, device float *exits, device co
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       const float a = anchor[base + c], e = streams[base + c];
-      exits[base + c] = e;
-      streams[base + c] =
-          a + state_gate[c] * (e * norm[c] * state_scale - a) + mix_gate[c] * delta[base + c] * delta_scale;
+      exits[base + c] = streams[base + c];
+      streams[base + c] = Stream(a + state_gate[c] * (e * norm[c] * state_scale - a) +
+                                 mix_gate[c] * delta[base + c] * delta_scale);
     }
   }
 }
 
 // streams = kappa streams + gamma delta rms(streams) / rms(delta), per stream.
-template <uint Hidden>
-inline void loop_mixer_row(device float *streams, device const float *delta, device const float *kappa,
+template <uint Hidden, class Stream>
+inline void loop_mixer_row(device Stream *streams, device const float *delta, device const float *kappa,
                            device const float *gamma, uint row, uint tid, uint lane, uint sg,
                            threadgroup float *scratch) {
   constexpr uint kValues = Hidden / kRowThreads;
@@ -75,15 +69,15 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
     const float scale = sqrt(squares[s] / Hidden + kRmsEpsilon) / sqrt(deltas[s] / Hidden + kRmsEpsilon);
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
-      streams[base + c] = kappa[c] * streams[base + c] + gamma[c] * delta[base + c] * scale;
+      streams[base + c] = Stream(kappa[c] * float(streams[base + c]) + gamma[c] * delta[base + c] * scale);
     }
   }
 }
 
-#define LOOP_ADAPTER_KERNELS(hidden)                                                                            \
-  kernel void loop_adapter_entry_##hidden(                                                                       \
-      device float *streams [[buffer(0)]], device float *exits [[buffer(1)]],                                    \
-      device const float *anchor [[buffer(2)]], device const float *delta [[buffer(3)]],                         \
+#define LOOP_ADAPTER_KERNELS(hidden, Stream, suffix)                                                            \
+  kernel void loop_adapter_entry_##hidden##suffix(                                                               \
+      device Stream *streams [[buffer(0)]], device Stream *exits [[buffer(1)]],                                  \
+      device const Stream *anchor [[buffer(2)]], device const float *delta [[buffer(3)]],                        \
       device const float *norm [[buffer(4)]], device const float *state_gate [[buffer(5)]],                      \
       device const float *mix_gate [[buffer(6)]], constant HyperConnectionParams &p [[buffer(7)]],               \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
@@ -93,8 +87,8 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
     loop_entry_row<hidden>(streams, exits, anchor, delta, norm, state_gate, mix_gate, row, tid, lane, sg,        \
                            scratch);                                                                             \
   }                                                                                                              \
-  kernel void loop_adapter_mixer_##hidden(                                                                       \
-      device float *streams [[buffer(0)]], device const float *delta [[buffer(1)]],                              \
+  kernel void loop_adapter_mixer_##hidden##suffix(                                                               \
+      device Stream *streams [[buffer(0)]], device const float *delta [[buffer(1)]],                             \
       device const float *kappa [[buffer(2)]], device const float *gamma [[buffer(3)]],                          \
       constant HyperConnectionParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],                \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                         \
@@ -104,6 +98,9 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
     loop_mixer_row<hidden>(streams, delta, kappa, gamma, row, tid, lane, sg, scratch);                           \
   }
 
-HYPER_CONNECTION_NORM_WIDTHS(LOOP_ADAPTER_KERNELS)
+#define LOOP_ADAPTER_WIDTH(hidden) HYPER_STREAM_KERNELS(LOOP_ADAPTER_KERNELS, hidden)
 
+HYPER_CONNECTION_NORM_WIDTHS(LOOP_ADAPTER_WIDTH)
+
+#undef LOOP_ADAPTER_WIDTH
 #undef LOOP_ADAPTER_KERNELS

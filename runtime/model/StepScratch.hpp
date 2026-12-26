@@ -10,18 +10,11 @@
 
 namespace splash::model {
 
-// A runtime's step scratch: the buffers its commands compute in (the prefill
-// and decode arenas, and a target's own), which hold nothing between
-// requests but what their owners wrote before any step ran. The engine gives
-// it back with the weights while it holds no request (WeightMemory) and
-// takes it again before the next one runs, in one admission, where its owners
-// write again what they wrote at construction: a restored buffer holds what a
-// constructed one does, and the views of it stay the same handles
-// (MetalBackend::releaseMemory).
+// A runtime's step scratch, given back with the weights while the engine holds no request; its
+// views stay valid across a release.
 class StepScratch final : public WeightMemory {
 public:
-  // `buffers` whole, and `write`, which their owners ran on them at
-  // construction and which runs again once they come back.
+  // `write` writes what the buffers held at construction, and runs again after each restore.
   StepScratch(metal::MetalBackend &backend, std::vector<metal::MetalBuffer> buffers, std::function<void()> write)
       : backend_(backend), buffers_(std::move(buffers)), write_(std::move(write)) {}
 
@@ -33,7 +26,7 @@ public:
     released_ = true;
   }
 
-  // All of it or none (MetalBackend::restoreMemory).
+  // All of it or none.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override {
     if (!released_) throw std::logic_error("step scratch is not released");
     backend_.restoreMemory(buffers_, admit, "the step scratch");

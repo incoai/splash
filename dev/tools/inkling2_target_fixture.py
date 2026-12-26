@@ -28,8 +28,7 @@ import numpy as np
 from dev.tools.inkling2_reference import InklingModel, forward
 from dev.tools.reference_common import rms_norm
 
-# The rows the test compares (inkling2_target_test.mm kSampledRows): the
-# first, either side of a page and of the window's and extent's edge, the last.
+# Must match kSampledRows in inkling2_target_test.mm.
 ROWS = (0, 1, 2, 3, 511, 512, 1022, 1023, 1024, 1099)
 COMMANDS = (
     "build/engine-tests/inkling2-target build/splash.metallib --write-fixture DIR",

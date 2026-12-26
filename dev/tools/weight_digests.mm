@@ -16,7 +16,6 @@
 // is refused before any image loads, naming the options.
 #import <Foundation/Foundation.h>
 
-#include "engine/MemoryPlan.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
@@ -55,19 +54,11 @@ int main(int argc, char **argv) {
       metal::MetalBackend backend(argv[1]);
       const std::filesystem::path root = std::filesystem::canonical(argv[2]);
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
-      // A start of the engine without --max-memory loads no weights past its
-      // automatic Metal memory budget, and a load past it can fail in a Metal
-      // command for memory: refuse it before any image loads.
-      const auto &device = backend.capabilities();
-      const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
-                                                                         device.physicalMemoryBytes);
-      if (const uint64_t bytes = tools::weightBytes(root, descriptor, options); bytes > budget)
-        throw std::runtime_error("the weights need " + std::to_string(bytes / engine::kMiB) +
-                                 " MiB, and the Metal memory budget is " + std::to_string(budget / engine::kMiB) +
-                                 " MiB; --expert-memory SIZE streams a MoE target's routed experts and "
-                                 "--ple-memory SIZE a Qwen3.8-Flash-Next target's PLE table");
-      const model::LoadedModel loaded = model::loadModel(backend, root, descriptor, options);
+      const model::LoadedModel loaded = tools::loadModel(backend, root, descriptor, options);
+      tools::loadVision(loaded);
       const auto images = loaded.images->contents();
+      for (const auto &image : images)
+        if (image.bytes.empty()) throw std::runtime_error(std::string(image.component) + " holds no bytes");
       std::vector<std::string> digests(images.size());
       model::parallelFor(images.size(), [&](size_t index, unsigned) {
         digests[index] = model::weightDigest(images[index].bytes);

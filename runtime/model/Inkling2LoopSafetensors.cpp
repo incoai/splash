@@ -1,21 +1,4 @@
-// Inkling-2-Mini's safetensors plan (Inkling2LoopLayout's
-// safetensorsTargetPlan): the sections its GGUF plan lays out
-// (model/Inkling2LoopSections.hpp), each read from a checkpoint by its names
-// there, which the shared planner plans (safetensors::planTargetImages). The
-// release's names (thinkingmachines/Inkling-2-Mini, model.llm.*) come first;
-// its MLX converters' are aliases of them: oMLX's (model.*, a sliding layer's
-// queries, keys, values, relative scores, gate and sinks fused into one
-// in_proj, a full layer's queries, relative scores, gate and sinks into its
-// q_proj and its convolution's projections into its k_proj and v_proj, its
-// message gates packed a loop layer's in two tensors, transposed), mlx-vlm's
-// (model.language_model.*, transformers' names) and mlx-lm's
-// (language_model.model.*, its experts' gate and up apart). Each holds the
-// release's tensors as llama.cpp's converter reads them into its GGUFs
-// (conversion/inkling2.py), checked value for value against the release and
-// its GGUF: the relative bias and a full layer's static convolution taps
-// stored transposed (the taps last first), the experts' gate and up rows
-// interleaved (but in mlx-lm's), and the release's message queries in two
-// tensors of every loop layer's.
+// Inkling-2-Mini's safetensors plan: its GGUF plan's sections by the names of the release or an MLX conversion.
 
 #include "model/Inkling2Loop.hpp"
 #include "model/Inkling2LoopSections.hpp"
@@ -33,8 +16,7 @@ namespace {
 
 using safetensors::SectionSource;
 
-// The names a checkpoint takes, told by its token table's: the release's,
-// oMLX's, mlx-vlm's or mlx-lm's.
+// Told by the name of a checkpoint's token table.
 enum Names : uint8_t { Release, OMlx, MlxVlm, MlxLm, kNamings };
 constexpr std::array<std::string_view, kNamings> kTables{"model.llm.embed", "model.embed",
                                                          "model.language_model.embed_tokens",
@@ -49,8 +31,7 @@ Names namesOf(const SafetensorsCheckpoint &checkpoint) {
                          "language_model.model.embed_tokens (mlx-lm's)");
 }
 
-// A section of a weight layer's image and its source in each naming, after
-// the layer's prefix: a tensor, or a module (a projection's, the router's).
+// A section and its source in each naming, after the layer's prefix: a tensor or a module.
 struct Alias final {
   std::string_view section;
   std::array<std::string_view, kNamings> names;
@@ -89,10 +70,7 @@ constexpr Alias kLayerAliases[] = {
      {"mlp_sconv.weight", "mlp_conv", "post_mlp_convolution.conv1d.weight", "mlp_sconv.conv.weight"}},
 };
 
-// oMLX's rows of its fused projections: a sliding layer's in_proj (queries,
-// keys, values, relative scores, gate, sinks) and a full layer's q_proj
-// (queries, relative scores, gate, sinks), k_proj and v_proj (keys or values,
-// then their convolution's projection).
+// The rows of oMLX's fused projections.
 struct FusedRows final {
   std::string_view section, module;
   bool sliding;
@@ -122,33 +100,26 @@ FusedRows fusedRows(const Inkling2LoopLayout &layout, std::string_view section, 
   throw WeightStoreError("oMLX names no rows for " + std::string(section));
 }
 
-// The release's controllers and mlx-vlm's and mlx-lm's message gates by the
-// gate's input (loop_{q,k,v,ffn}_ctrl_*), and the names of each one's
-// projections (down, forget, gain).
+// By the gate's input, loop_{q,k,v,ffn}_ctrl_* in the GGUF.
 constexpr std::array<std::string_view, 4> kGateInputs{"q", "k", "v", "ffn"};
 constexpr std::array<std::string_view, 4> kControllers{"attn", "k", "v", "mlp"};
 constexpr std::array<std::string_view, 3> kGateProjections{"down", "forget", "gain"};
 constexpr std::array<std::string_view, 3> kMessageGateProjections{"down_proj", "forget_gate_proj",
                                                                   "message_gate_proj"};
 
-// The sources of section `rest` of weight layer `layer` (blk.<layer>.<rest>)
-// in `checkpoint`, of `names`.
 std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint, Names names,
                                         const Inkling2LoopLayout &layout, uint32_t layer, std::string_view rest,
                                         const gguf::PlanOptions &options) {
   const std::string model(kModels[names]), p = model + "layers." + std::to_string(layer) + ".";
   const bool sliding = layout.slides(layer);
   const uint64_t hidden = layout.hiddenSize;
-  // The release's block mix queries, of every layer in one list each: a
-  // mixer's input's of layer i in attn_queries.(i - 1), an FFN's in
-  // mlp_queries.i.
+  // The mixer's query of layer i is attn_queries.(i - 1), the FFN's mlp_queries.i.
   if (rest == "attn_res_query.weight")
     return {{names == Release ? model + "attn_res.attn_queries." + std::to_string(layer - 1)
                               : p + (names == OMlx ? "attn_input.query" : "attention_input.query")}};
   if (rest == "ffn_res_query.weight" && names == Release)
     return {{model + "attn_res.mlp_queries." + std::to_string(layer)}};
-  // A key's or value's convolution taps: a full layer's static taps,
-  // transposed and last first.
+  // A full layer's static taps are stored transposed and last first.
   for (const std::string_view input : {"k", "v"}) {
     if (rest != "attn_" + std::string(input) + "_conv.weight") continue;
     const std::string sconv = (names == Release || names == OMlx ? "attn." : "self_attn.") + std::string(input);
@@ -168,7 +139,7 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
                           : names == MlxVlm ? "self_attn.rel_logits_proj.proj"
                                              : "self_attn.rel_proj"),
              .transposed = true}};
-  // The routed experts: gate and up the windows of the release's row pairs.
+  // The release interleaves the experts' gate and up rows.
   if (rest.empty()) {
     if (names == MlxLm)
       return {{p + "mlp.switch_mlp.gate_proj"}, {p + "mlp.switch_mlp.up_proj"}, {p + "mlp.switch_mlp.down_proj"}};
@@ -178,9 +149,7 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
             {.name = gateUp, .windows = 2, .window = 1},
             {experts + (names == MlxVlm ? "down_proj" : "w2")}};
   }
-  // A loop layer's message queries: the release's rows of its two lists,
-  // each loop layer's two of each, its q and FFN queries and its k and v
-  // queries; mlx-vlm's and mlx-lm's rows of one list.
+  // The release holds two rows a loop layer in each of two lists, the others four in one.
   if (rest == "loop_msg_query.weight") {
     const uint64_t index = layer - layout.loopFirstLayer;
     if (names == Release) {
@@ -194,18 +163,7 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
     const std::string list = model + "message_input.query";
     return {{.name = checkpoint.find(list) ? list : model + "message_queries", .first = 4 * index, .rows = 4}};
   }
-  // A loop layer's message gates: oMLX's packed and transposed, a gate's
-  // down projection rows of its loop_down and its gain and forget the column
-  // windows of its rows of loop_gain_forget; the others' tensors, by the
-  // release's names (which mlx-lm's earlier conversions keep) or mlx-vlm's
-  // and mlx-lm's. The gates' kernels take a call's gates in one format
-  // (ops::MessageGate): the mixer's q, k and v gates, or the FFN's
-  // (kInkling2LoopGateCalls). A call whose projections mix BF16 and F32, an
-  // F32 one holding BF16's values counting as BF16 (it loads as BF16 rows:
-  // gguf::floatKernelType, as mlx-community's conversions keep a
-  // gate's forget and gain F32 of the release's BF16 values beside its BF16
-  // down projection), takes its BF16 rows widened to F32, exactly; one of a
-  // single format keeps it.
+  // The kernels take a call's gates in one format: a call that mixes BF16 and F32 widens its BF16 rows to F32.
   const auto controller = [&](size_t gate, size_t projection) {
     return p + "controllers." + std::string(kControllers[gate]) + "." + std::string(kGateProjections[projection]) +
            "_weight";
@@ -247,7 +205,6 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
       }
       return {{.name = gateTensor(gate, projection), .widened = mixedCall(gate)}};
     }
-  // Every other section by its aliases, oMLX's projections as its fused rows.
   for (const Alias &alias : kLayerAliases) {
     if (alias.section != rest) continue;
     if (names == OMlx && alias.names[OMlx].empty()) {
@@ -260,7 +217,6 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
                          std::string(rest));
 }
 
-// The sources of a head or embedding section.
 std::vector<SectionSource> headSources(Names names, std::string_view section) {
   const std::string model(kModels[names]);
   const bool release = names == Release;
@@ -274,7 +230,6 @@ std::vector<SectionSource> headSources(Names names, std::string_view section) {
   throw WeightStoreError("no Inkling-2-Mini checkpoint tensor is known for " + std::string(section));
 }
 
-// The sources of section `name` in `checkpoint`, of `names`.
 std::vector<SectionSource> sources(const SafetensorsCheckpoint &checkpoint, Names names,
                                    const Inkling2LoopLayout &layout, std::string_view name,
                                    const gguf::PlanOptions &options) {

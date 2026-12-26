@@ -4,21 +4,8 @@
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/lane_table.h"
 
-// A decode step's q/k projection writes every row it holds into its page
-// slot (splash_store_kv_slot, attention_qkv_prepare.h), a lane's at the
-// slots of its rows of its block; its commit here moves the accepted path's
-// rows to the slots of their depths, and the rows past them stay unreachable
-// until the next command starting at the same logical position overwrites
-// them.
-
-// Moves a lane's accepted path's K/V of one KV head of one layer region
-// (SplashKvPathCommitParams): its row at depth k from the slot of its row to
-// that of its depth, a threadgroup of HeadDim threads per (region and KV
-// head, lane): threads copy one stored element each (two dimensions per
-// byte for 4-bit pages), and the first threads also copy a scale apiece.
-// Rows move in order of depth: a row's target is a slot only an earlier
-// row read (rows 0, 2, 3 move 2 to 1, then 3 to 2), as every later row sits
-// past it. A row at its depth stays: a chain's path moves nothing.
+// Moves each accepted row's K/V from the slot of its row to that of its depth, in
+// order of depth: a target is a slot only an earlier row read.
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
 inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint path, uint committed,
                                      SplashKvLayer kv, uint head, uint dimension) {
@@ -26,6 +13,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
   using Format = SplashKvFormat<CacheElement>;
   constexpr uint Width = Bytes::TokenData / sizeof(typename Format::Stored);
   constexpr uint Scales = Bytes::TokenScale / sizeof(typename Format::Scale);
+  constexpr bool InBlocks = splash_kv_in_blocks<CacheElement, ValuesTokenMajor>();
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
     const uint row = ctz(rows);
@@ -36,10 +24,10 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     const SplashKvPageTensors<CacheElement> source = addressing.page(page_table[from / SplashKvPageTokens]);
     const SplashKvPageTensors<CacheElement> target = addressing.page(page_table[to / SplashKvPageTokens]);
     if (dimension < Width) {
-      target.keys[splash_kv_key_index<KVHeads, Width>(0, 0, target_place, dimension)] =
-          source.keys[splash_kv_key_index<KVHeads, Width>(0, 0, source_place, dimension)];
-      target.values[splash_kv_value_index<KVHeads, Width, ValuesTokenMajor>(0, 0, target_place, dimension)] =
-          source.values[splash_kv_value_index<KVHeads, Width, ValuesTokenMajor>(0, 0, source_place, dimension)];
+      target.keys[splash_kv_key_index<Width, InBlocks>(target_place, dimension)] =
+          source.keys[splash_kv_key_index<Width, InBlocks>(source_place, dimension)];
+      target.values[splash_kv_value_index<Width, ValuesTokenMajor, InBlocks>(target_place, dimension)] =
+          source.values[splash_kv_value_index<Width, ValuesTokenMajor, InBlocks>(source_place, dimension)];
     }
     if (dimension < Scales) {
       target.key_scales[target_place * Scales + dimension] = source.key_scales[source_place * Scales + dimension];
@@ -48,8 +36,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
   }
 }
 
-// Grid {regions x KV heads, lanes}; paths: each lane's accepted path, as
-// acceptance wrote it; page_tables: each lane's page table, a lane table.
+// Grid {regions x KV heads, lanes}.
 #define PAGED_ATTENTION_PATH_COMMIT(Name, Heads, HeadDim, CacheElement, ValuesTokenMajor)                         \
   kernel void Name(device const uint *paths [[buffer(0)]],                                                       \
                    constant SplashKvPathCommitParams &params [[buffer(1)]],                                      \
