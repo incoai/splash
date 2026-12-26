@@ -1,6 +1,5 @@
-# A launcher that starts as `splash serve` does, one step at a time as the test signals it with
-# a file in the runtime's folder, then answers as a ready server of a model that sees images and
-# thinks at three efforts (MainViewTests, ComposerTests).
+# A launcher that starts like `splash serve`, each step awaiting a file the test writes
+# to the runtime's folder.
 import json
 import os
 import runpy
@@ -32,7 +31,7 @@ runpy.run_path(str(Path(__file__).with_name("app_bound.py")))["end_with_app"]()
 record("loading")
 after("loaded")
 if (root / "refused").exists():
-    sys.exit(1)  # as the engine refuses a model it cannot serve
+    sys.exit(1)
 record("warming", warmup={"steps_done": 3, "steps": 10})
 after("warm")
 
@@ -57,10 +56,8 @@ class Handler(BaseHTTPRequestHandler):
                 ]
             }
         if self.path == "/status":
-            # A request answering, which this status goes on reporting once the test has
-            # finished it, from a snapshot taken before, as the server answers while its engine
-            # is busy, saying how long before; or those the test writes, from a snapshot as many
-            # milliseconds old as it writes to "stale", ten minutes where it writes none.
+            # Milliseconds since the status snapshot, from the file "stale"; ten minutes
+            # if empty.
             running = []
             age = None
             if (root / "stale").exists():
@@ -86,11 +83,9 @@ class Handler(BaseHTTPRequestHandler):
                 "transport": {
                     "status_stale": age is not None,
                     "status_age_ms": age or 0.0,
-                    # Its engine failed and is starting again while the test's "recovering" is.
                     "recovering": (root / "recovering").exists(),
                 },
             }
-            # An SSD cache the disk left off, with the engine's reason the test writes.
             if (root / "cache-off").exists():
                 body["disk"] = {"capacity_bytes": 0, "off_reason": (root / "cache-off").read_text()}
         overloaded = root / "overload-status"
@@ -106,21 +101,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        # GPU use, its percent written for the test to read; refused as an earlier version's server
-        # refuses it where the test writes "refuse-gpu-share"; busy (503) once where it writes
-        # "busy-gpu-share", and each time while its engine recovers ("recovering"); taken by an
-        # engine in a long command (202) where it writes "later-gpu-share".
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        refused = self.path != "/v1/gpu-share" or (root / "refuse-gpu-share").exists()
-        recovering = (root / "recovering").exists()
-        busy = not refused and (recovering or (root / "busy-gpu-share").exists())
-        if busy:
-            (root / "busy-gpu-share").unlink(missing_ok=True)
-        elif not refused:
+        busy = root / "busy-gpu-share"
+        taken = not busy.exists() and not (root / "recovering").exists()
+        if taken:
             (root / "gpu-share").write_text(str(body["percent"]))
+        busy.unlink(missing_ok=True)
         data = b"{}"
         later = (root / "later-gpu-share").exists()
-        self.send_response(404 if refused else 503 if busy else 202 if later else 200)
+        self.send_response(503 if not taken else 202 if later else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -128,14 +117,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def stop():
-    # As a server that stops restarting its engine: its record says why, then it exits.
     after("broken")
     record("failed", failure={"kind": "stopped", "message": "x"})
     os._exit(69)
 
 
 def answer():
-    # As the server logs a request the engine takes, then ends.
     after("answering")
     print(
         time.strftime("%H:%M:%S") + " Started · request 1 · input 13 · cached 0",

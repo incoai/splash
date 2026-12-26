@@ -18,39 +18,28 @@ import urllib.request
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
-    # Run as a script by the PATH wrappers and ./splash: import siblings as
-    # the install package.
+    # Run as a script: import siblings as the install package.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "install"
 
-# The options, the record and the console serve shares with the server, in
-# modules of the standard library alone: the launcher runs before .venv
-# exists.
+# The launcher runs before .venv exists: standard library modules only.
 from server import diagnostics, serve_options, serve_record, unix_socket
 
-from . import clients, paths
+from . import cached, clients, paths
 from . import models as model_artifacts
 
 ROOT = paths.ROOT
 RUNTIME_DIR = paths.RUNTIME
-# Either stops `splash serve` wherever it is. The programs with handlers of
-# their own, the installer it runs and the server it executes, start with
-# them blocked, not ignored, until those handlers are in place, so one sent
-# meanwhile waits for its handler instead of being lost or ending the
-# program in a traceback. make and the device check run with them unblocked.
+# Blocked, not ignored, while a program with handlers of its own starts, so a
+# stop sent meanwhile waits for its handler.
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
-# Seconds a held program has to end after the launcher passes it a stop, as
-# an installer removing its scratch folder does (within 0.1 s here), before
-# it is killed.
+# Before a held program is killed.
 HELD_STOP_SECONDS = 2
 
 
 class LauncherError(RuntimeError):
-    """A refusal of the launcher's, of a serve_record kind. said: whether the
-    program that failed printed it already, so the launcher records it
-    without printing it again. subject: what the launcher could not do, as
-    "cannot prepare PATH", which the printed line puts before the message
-    and the record leaves to the app."""
+    """A refusal, of a serve_record kind; said: already printed by the program
+    that failed; subject: precedes the message in the printed line only."""
 
     def __init__(
         self, message, kind=serve_record.INTERNAL, *, said=False, subject=None
@@ -62,16 +51,13 @@ class LauncherError(RuntimeError):
 
 
 class ArgumentRefusal(SystemExit):
-    """A command line the launcher refuses, with argparse's status 2."""
-
     def __init__(self, message):
         super().__init__(2)
         self.message = message
 
 
 class _Parser(argparse.ArgumentParser):
-    """An argument parser whose refusal carries its message (ArgumentRefusal),
-    which serve records."""
+    """An argument parser that raises its refusal as an ArgumentRefusal."""
 
     def error(self, message):
         try:
@@ -81,11 +67,8 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _run_held(command, *, relay=None, **options):
-    """Run a program that unblocks the stop signals itself, holding them from
-    its spawn. One the launcher takes meanwhile is passed to the program as
-    SIGTERM, which has HELD_STOP_SECONDS to end, removing what it made, then
-    is killed. With `relay`, each line of its output goes there as it
-    comes."""
+    """Run a program that unblocks the stop signals itself, passing it those
+    the launcher takes as SIGTERM; relay receives each line of its output."""
     signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     if relay is not None:
         options |= {"stdout": subprocess.PIPE, "text": True, "errors": "replace"}
@@ -103,7 +86,6 @@ def _run_held(command, *, relay=None, **options):
                 except subprocess.TimeoutExpired:
                     pass
                 finally:
-                    # Nothing for a program that has ended.
                     program.kill()
                 raise
     finally:
@@ -111,9 +93,7 @@ def _run_held(command, *, relay=None, **options):
 
 
 def _flush_console():
-    """Wait, LAST_LINES_SECONDS at most, for the launcher's lines to be
-    written before an exec, which drops those its console (diagnostics) still
-    holds."""
+    """Wait for the console's lines to be written: an exec would drop them."""
     diagnostics.flush_console(diagnostics.LAST_LINES_SECONDS)
 
 
@@ -121,23 +101,17 @@ def _base_url(port):
     return f"http://127.0.0.1:{port}"
 
 
-# The --host values under which a server listens at _base_url's address: the
-# default, its name, and every IPv4 address.
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
-    """A redirect is the error it reports, not followed: the server never
-    redirects, and a request that followed one would take the server's key
-    to wherever it pointed."""
+    """Following a redirect would send the server's key wherever it points."""
 
     def redirect_request(self, request, response, code, message, headers, url):
         return None
 
 
-# The server is on this Mac's loopback: requests to it connect directly, so
-# no proxy, the environment's or the system's, receives the server's key, nor
-# any address a redirect names.
+# Direct connections: no proxy may receive the server's key.
 _DIRECT = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), _RefuseRedirects()
 )
@@ -156,20 +130,13 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
                 "Splash authentication failed; set SPLASH_API_KEY to the server's key"
             ) from None
         return None
-    except (
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-        urllib.error.URLError,
-        http.client.HTTPException,
-    ):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 
 def _offline_pip():
-    """Allow installed packages and local wheel directories only. --no-index
-    alone still follows find-links URLs and additional requirements from
-    the environment or pip configuration files."""
+    """Allow installed packages and local wheel directories only: --no-index
+    alone still follows find-links URLs from the environment or pip's files."""
     links = []
     for value in os.environ.get("PIP_FIND_LINKS", "").split():
         if value.startswith("file:///"):
@@ -184,7 +151,6 @@ def _offline_pip():
             del os.environ[key]
     os.environ["PIP_CONFIG_FILE"] = os.devnull
     os.environ["PIP_NO_INDEX"] = "1"
-    # The checkout pins every dependency and checks them with pip check.
     # Do not follow direct URLs in a wheel's dependency metadata.
     os.environ["PIP_NO_DEPS"] = "1"
     if links:
@@ -200,9 +166,6 @@ def _ensure_runtime():
             except BlockingIOError:
                 diagnostics.print_line("Another Splash build is running; waiting...")
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            # Each its own make, so that a failure of the environment's alone,
-            # not a Mac without Xcode's Metal tools, says how --offline
-            # installs what it lacks.
             for command in (
                 ["make", "platform-check"],
                 ["make", "install-environment"],
@@ -214,15 +177,13 @@ def _ensure_runtime():
                     if command[1] == "install-environment" and os.environ.get(
                         "PIP_NO_INDEX"
                     ):
-                        # pip said which package it found no index for.
                         raise LauncherError(
                             "source build failed: under --offline the "
                             "environment installs no package it lacks; start "
                             "it once without --offline"
                         )
                     raise LauncherError("source build failed")
-    # The engine refuses an unsupported Mac only once the model is prepared;
-    # its own check refuses it before tens of GB are downloaded.
+    # Refuse an unsupported Mac before tens of GB are downloaded.
     try:
         model_artifacts.run_engine(["device-check"], "device check")
     except model_artifacts.ModelError as error:
@@ -249,10 +210,7 @@ def _ensure_installed(selection):
             command[-1:-1] = [flag, value]
     if selection.language_only:
         command.insert(-1, "--language-only")
-    # Its messages go on to the terminal; its failure, an error event
-    # (install/models.py main), is what the launcher records. The installer
-    # prints that failure on stderr itself, so only one it ended without is
-    # the launcher's to say.
+    # The installer prints its failure itself; the launcher only records it.
     failure = None
 
     def relay(line):
@@ -275,10 +233,7 @@ def _ensure_installed(selection):
 
 
 def _prepare_local_model(args, locks, *, installed=None):
-    # Preparation needs Splash's dependencies, which the launcher's Python
-    # need not have. The helper prints only the public interface's result,
-    # or its refusal as a serve record failure; progress goes to the
-    # terminal on stderr.
+    # The helper's stdout is the prepared directory, or its refusal as JSON.
     command = [
         str(paths.PYTHON),
         "-P",
@@ -319,7 +274,7 @@ def _prepare_local_model(args, locks, *, installed=None):
         result.seek(0)
         output = result.read().strip()
     if failed:
-        # Its refusal; a helper that crashed printed none.
+        # A helper that crashed printed no refusal.
         try:
             refusal = json.loads(output)
             message, kind = refusal["message"], refusal["kind"]
@@ -332,9 +287,8 @@ def _prepare_local_model(args, locks, *, installed=None):
     if not prepared.is_absolute():
         raise LauncherError("local model preparation returned no absolute directory")
     if installed is not None:
-        # The helper sent a shared lock on model.json while the installation
-        # lock still protected the selection. The socket owns it until we
-        # receive it. Keep it across exec, like the serving and port locks.
+        # The socket owns the helper's shared lock on model.json until received;
+        # keep it across exec, like the serving and port locks.
         sender.close()
         _, descriptors, _, _ = socket.recv_fds(receiver, 1, 1)
         if not descriptors:
@@ -346,20 +300,16 @@ def _prepare_local_model(args, locks, *, installed=None):
 
 
 def _printable(value):
-    """Whether `value` is a string a line can show as it is."""
     return isinstance(value, str) and value != "" and value.isprintable()
 
 
 def _serve_lock_owner(lock):
-    """The process holding a port's lock, by the names a refusal words
-    (_words): its PID, model and port, as serve wrote them in the lock, with
-    its --host where the lock names one and the phase its serve record says
-    where the record is that PID's; none for a lock without the first
-    three."""
+    """The PID, model, port, host and phase of the process holding a port's
+    lock, as far as the lock and its serve record name them."""
     try:
         lock.seek(0)
         owner = json.load(lock)
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, ValueError):
         return {}
     if not isinstance(owner, dict):
         return {}
@@ -386,17 +336,14 @@ def _serve_lock_owner(lock):
 
 
 def _words(owner):
-    """A lock's owner (_serve_lock_owner) in a refusal's words, after
-    "serving"; nothing for a lock that names none."""
+    """The words that follow "serving" in a refusal."""
     if not owner:
         return ""
     return f" ({', '.join(f'{name} {value}' for name, value in owner.items())})"
 
 
 def _port_holder(port):
-    """The process holding `port`'s lock, as _serve_lock_owner names it, or
-    None while none holds it: the lock taken shared without waiting, which
-    only a holder refuses, as the app probes it."""
+    """The owner of port's lock, or None while no process holds it."""
     try:
         lock = _serve_lock(port).open()
     except OSError:
@@ -410,15 +357,8 @@ def _port_holder(port):
 
 
 def _check_port(host, port):
-    """Raise OSError if another process owns host:port. The probe binds with
-    SO_REUSEADDR, as the HTTP listener does, so closed connections in
-    TIME_WAIT do not block a restart; a live listener at the address still
-    refuses the bind. The option also lets the bind succeed beside another
-    process's listener at a wider or narrower address of the port (0.0.0.0
-    or a dual-stack :: beside 127.0.0.1, or the reverse), and the two would
-    then split the address's connections, so a listener that accepts one
-    there owns the port too. A UNIX socket's path is claimed and bound as the
-    HTTP listener claims and binds it, and given up again."""
+    """Raise OSError if another process owns host:port. SO_REUSEADDR lets a bind
+    succeed beside a wider or narrower listener, so one that accepts owns it too."""
     if (path := unix_socket.path(host)) is not None:
         with (
             contextlib.closing(unix_socket.Claim(path)) as claim,
@@ -430,8 +370,6 @@ def _check_port(host, port):
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind((host, port))
         address = probe.getsockname()[0]
-    # A wildcard address is tried on loopback, where the launcher's clients
-    # connect.
     if address == "0.0.0.0":
         address = "127.0.0.1"
     with socket.socket() as client:
@@ -441,17 +379,20 @@ def _check_port(host, port):
 
 
 def _installed_base(model, **options):
-    """Find the installed Hub selection for an offline component override."""
-    link = model_artifacts.selection_link(paths.MODELS, model, **options)
-    if model_artifacts.installation_kind(link) == model_artifacts.ASSEMBLY:
-        return link
-    if link.parent != paths.MODELS / ".selections" or link.is_symlink():
-        return None
-
-    # Options put the model's original spelling in the selection hash. On
-    # a miss, try that spelling with every other option kept exactly as given.
     from . import assembly
 
+    def selected(spelling):
+        return model_artifacts.Selection.of(paths.MODELS, spelling, **options)
+
+    assembly.relink(paths.MODELS)
+    base = selected(model)
+    link = base.link
+    if model_artifacts.installation_kind(link) == model_artifacts.ASSEMBLY:
+        return base
+    if link.parent != base.models_root / ".selections" or link.is_symlink():
+        return None
+
+    # Options put the model's original spelling in the selection hash.
     found = None
     for other in link.parent.glob("*"):
         if not model_artifacts.is_hex_digest(other.name, 64) or not other.is_symlink():
@@ -459,28 +400,23 @@ def _installed_base(model, **options):
         record = assembly.recorded(other)
         if not record or not assembly.matches_hub_model(record, model):
             continue
-        if other != model_artifacts.selection_link(
-            paths.MODELS, record["model"], **options
-        ):
+        base = selected(record["model"])
+        if other != base.link:
             continue
         if found is not None:
             raise LauncherError(
                 f"multiple installations match {model}, use the exact model ID",
                 serve_record.MODEL,
             )
-        found = other
+        found = base
     return found
 
 
 def _prepare_start(args, locks):
-    """The model directory to serve, once the port is free and the model
-    prepared."""
-    # Fail before downloads/builds if another service owns the selected port.
     # The HTTP server also binds before loading weights, closing the race.
     try:
         _check_port(args.host, args.port)
     except OSError as error:
-        # A UNIX socket has no port: --host names all of where it listens.
         address = (
             args.host
             if unix_socket.path(args.host) is not None
@@ -508,8 +444,7 @@ def _prepare_start(args, locks):
         "TRUE",
     }
     if offline and (local_draft or args.lora):
-        # Reuse the installed target even if the Hub cache's branch moved,
-        # or its default draft is no longer available for download. A full
+        # Reuse the installed target even if the Hub cache's branch moved. A full
         # installation may also serve text only, never the reverse.
         for text_only in [True, False] if args.language_only else [False]:
             base = _installed_base(
@@ -519,9 +454,16 @@ def _prepare_start(args, locks):
                 draft_model=None if local_draft else args.draft_model,
                 draft_revision=args.draft_revision,
             )
-            if base is not None:
+            if base is None:
+                continue
+            if cached.present(
+                base.link, language_only=args.language_only, local_draft=local_draft
+            ):
                 _ensure_runtime()
-                return _prepare_local_model(args, locks, installed=base)
+            else:
+                # Set up again, as a GGUF model in a renamed data directory.
+                _ensure_installed(base)
+            return _prepare_local_model(args, locks, installed=base.link)
     _ensure_installed(selection)
     if args.lora:
         return _prepare_local_model(args, locks, installed=selection.link)
@@ -529,12 +471,8 @@ def _prepare_start(args, locks):
 
 
 def _server(args, model_dir, record):
-    """The server's command line and environment."""
-    # The server package of this installation, from any working directory:
-    # -P keeps the directory, which may hold a package of the same name, off
-    # sys.path, and PYTHONPATH names the root. The server holds the assembly
-    # the selection link names when it starts, and serves from it until it
-    # exits, however an installation advances the link meanwhile.
+    # -P keeps the working directory, which may hold a package named server,
+    # off sys.path; PYTHONPATH names this installation's root.
     command = [
         str(paths.PYTHON),
         "-u",
@@ -567,17 +505,14 @@ def _serve_lock(port):
 
 
 def _serve_record(port):
-    """Beside the port's lock, which cannot be replaced atomically without
-    breaking its flock: the app follows a start there. It is the lock
-    holder's to write."""
+    """The port's serve record, written only by the holder of the port's lock:
+    a file beside it, as replacing the lock file would break its flock."""
     return RUNTIME_DIR / f"serve-{port}.json"
 
 
 def _record_refusal(port, failure):
-    """Record a start refused before it held the port's lock, under that lock.
-    A lock this process cannot take leaves the record as it is: one another
-    process holds, whose record it is, or one that cannot be created. The
-    refusal printed is the answer."""
+    """Record a start refused before it held the port's lock, under that lock;
+    one it cannot take leaves the record to its holder."""
     with contextlib.ExitStack() as held:
         try:
             RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
@@ -589,31 +524,19 @@ def _record_refusal(port, failure):
 
 
 def serve(args):
-    # Started in the background from a non-interactive shell, the launcher
-    # inherits SIGINT as ignored; take both stop signals from the start, as
-    # the installer takes them.
+    # A non-interactive shell starts background jobs with SIGINT ignored.
     model_artifacts.take_stop_signals()
     if args.offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
         if not paths.PACKAGED:
             _offline_pip()
     if sys.dont_write_bytecode:
-        # A child inherits the environment, not -B: every Python program
-        # serve starts writes no bytecode either (the server's PDF workers,
-        # started with no environment, have -B of their own), so a runtime
-        # inside a signed app gains no bytecode beside what it ships, which
-        # would break its signature.
+        # A child does not inherit -B, and bytecode would break a signed app's signature.
         os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if paths.PACKAGED:
-        # The bundled Python, unlike a checkout's .venv, reads the user's
-        # site-packages ahead of its own, where a package of another version
-        # would stand in for the one install/requirements.txt pins. The
-        # commands run the launcher with -s (the app with -I), which a child
-        # does not inherit. Set here rather than exported by them, the
-        # variable reaches the installer and the server but not the agents
-        # the launcher starts, nor their Python tools.
+        # The bundled Python would read the user's site-packages ahead of its own. Not
+        # exported, so that the agents the launcher starts do not see it.
         os.environ["PYTHONNOUSERSITE"] = "1"
-    # Keep both locks across exec until the foreground server exits.
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     record = _serve_record(args.port)
     with (
@@ -624,16 +547,12 @@ def serve(args):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # The port names the lock whatever --host listens on, a UNIX
-            # socket too: a second server takes another.
             raise LauncherError(
                 f"Splash is already serving{_words(_serve_lock_owner(lock))}; "
                 "stop it with Ctrl+C first, or serve on another --port"
             ) from None
         lock.seek(0)
         lock.truncate()
-        # With where it listens, which an agent command that finds no server
-        # at 127.0.0.1:PORT names (coding_client).
         json.dump(
             {
                 "pid": os.getpid(),
@@ -644,14 +563,9 @@ def serve(args):
             lock,
         )
         lock.flush()
-        # The record is the lock holder's: from here on a start that fails
-        # says why in it, as the server, which keeps this pid, does too. A
-        # start that cannot record it began fails here, before any model work
-        # (serve_record).
         serve_record.starting(record)
         try:
-            # Servers share the installation; upgrades require exclusive
-            # access.
+            # Servers share the installation; upgrades require exclusive access.
             try:
                 fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -663,8 +577,7 @@ def serve(args):
             os.set_inheritable(installation.fileno(), True)
             os.set_inheritable(lock.fileno(), True)
             _flush_console()
-            # The exec resets the handlers; the server unblocks the signals
-            # once its own are in place, past its imports.
+            # The server unblocks the signals once its handlers are in place.
             signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
             os.execve(command[0], command, environment)
         except LauncherError as error:
@@ -678,8 +591,7 @@ def serve(args):
 
 
 def _renders_later_system(port):
-    """Whether every chat template of the server renders a later system
-    message in place; a server that does not say renders none."""
+    """Whether every chat template renders a later system message in place."""
     status = _request_json("/status", port=port)
     template = status.get("chat_template") if isinstance(status, dict) else None
     outcome = template.get("later_system") if isinstance(template, dict) else None
@@ -700,20 +612,15 @@ def coding_client(args):
         elif holder.get("phase") == "ready" and (
             "host" not in holder or holder["host"] in _LOOPBACK_HOSTS
         ):
-            # Its record says ready, and it listens where the agent commands
-            # ask, or may: a lock that names no address, as 1.6.1's do not,
-            # says nothing of where. So only that it did not answer is known:
-            # a server that stops closes its listener first and holds the
-            # port, its record still ready, until its engine has stopped.
+            # A stopping server closes its listener first and holds the port, its
+            # record still ready, until its engine has stopped.
             message = (
                 f"Splash is serving{_words(holder)} but does not answer at "
                 f"{_base_url(args.port)}: it may be stopping"
                 + ("." if "host" in holder else ", or listen on another address.")
             )
         else:
-            # The server holding the port listens elsewhere, on another
-            # address or a UNIX socket, or is not ready yet; a second one
-            # would be refused the port.
+            # It listens on another address or a UNIX socket, or is not ready yet.
             message = (
                 f"No ready Splash server at {_base_url(args.port)}, but Splash "
                 f"is serving{_words(holder)}. Agent commands connect over TCP "
@@ -735,10 +642,8 @@ def coding_client(args):
         or models[0]["context_length"] <= 0
     ):
         raise LauncherError("Could not identify the local Splash server")
-    # The first entry is the name responses report.
     model, context = models[0].get("id"), models[0]["context_length"]
-    # Only opencode needs its major version: the launch defaults changed
-    # between its first and second major releases. A failed probe adds nothing.
+    # opencode's launch defaults differ between its first two major versions.
     client_version = (
         clients.probe_major_version(path) if args.command == "opencode" else None
     )
@@ -792,11 +697,9 @@ def _version():
 
 
 def _local_path(value):
-    # Absolute, its parent resolved, as the local helper takes it and as a
-    # refusal names it. The file's own name stays: resolving a GGUF's link
-    # in a Hub snapshot would replace its .gguf name with a cache blob's
-    # digest.
-    path = Path(os.path.abspath(Path(value).expanduser()))
+    # Keep the file's own name: resolving a Hub snapshot's link would replace
+    # its .gguf name with a blob's digest.
+    path = Path(os.path.abspath(os.path.expanduser(value)))
     return str(path.parent.resolve() / path.name)
 
 
@@ -843,8 +746,6 @@ def parse_args(argv=None):
         ),
         allow_abbrev=False,
     )
-    # The launcher's own options join the shared options' groups: the model
-    # options first, --port among the network options.
     groups = serve_options.option_groups(server)
     model = groups["model"]
     model.add_argument(
@@ -918,14 +819,12 @@ def parse_args(argv=None):
             f"server port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
         )
     if is_client:
-        # Only --port belongs to Splash; preserve the agent's other arguments,
-        # including --help, and stop interpreting options at its separator.
+        # Only --port belongs to Splash; the agent takes the rest, --help included.
         args, client_args = parser.parse_known_args(argv)
         if client_args[:1] == ["--"]:
             client_args = client_args[1:]
     else:
         args = parser.parse_args(argv)
-    # An explicit --port wins; SPLASH_PORT is read only without one.
     args.explicit_port = args.port is not None
     if not args.explicit_port:
         try:
@@ -960,8 +859,6 @@ def parse_args(argv=None):
 
 
 def _add_port(parser, help_text=None):
-    """The --port option, which serve, the agent commands and a refused serve
-    command line (_serve_port) read alike."""
     parser.add_argument("--port", type=_parse_port, help=help_text)
 
 
@@ -971,11 +868,9 @@ def _environment_port():
 
 def _serve_port(argv):
     """The port a serve command line names, read alone, so that a refusal of
-    its other arguments still reaches the record there; None for another
-    command, or a port that does not parse."""
+    its other arguments is still recorded there; None if it names none."""
     if argv[:1] != ["serve"]:
         return None
-    # As serve's parser: no abbreviations.
     probe = argparse.ArgumentParser(
         add_help=False, allow_abbrev=False, exit_on_error=False
     )
@@ -1008,8 +903,7 @@ def main(argv=None):
         diagnostics.print_line(f"error: {error}", error=True)
         return 1
     except model_artifacts.Stopped as stop:
-        # The status a shell gives a program the signal ends: 130 for
-        # SIGINT, 143 for SIGTERM.
+        # The status a shell gives a program the signal ends.
         return 128 + stop.number
     except KeyboardInterrupt:
         return 128 + signal.SIGINT

@@ -30,6 +30,8 @@ QwenAttentionWeights readQwenAttention(WeightFile &file, const BlockTargetFormat
   attention.queryNorm = format.norm(file, target.attentionHeadDimension, "query-norm");
   attention.keyNorm = format.norm(file, target.attentionHeadDimension, "key-norm");
   attention.outputProjection = format.projection(file, target.hiddenSize, target.attentionWidth, "attention-output");
+  if (target.attentionSinks)
+    attention.sinks = file.section(uint64_t{target.attentionQueryHeads} * kFloat32Bytes, "attention-sinks");
   return attention;
 }
 
@@ -60,12 +62,19 @@ QwenMixerWeights readQwenMixer(WeightFile &file, const BlockTargetFormat &format
   return gdn;
 }
 
+QwenDenseFfnWeights readDenseFfn(WeightFile &file, const BlockTargetFormat &format,
+                                 const QwenTargetDimensions &target) {
+  return {format.projection(file, target.intermediateSize, target.hiddenSize, "mlp-gate"),
+          format.projection(file, target.intermediateSize, target.hiddenSize, "mlp-up"),
+          format.projection(file, target.hiddenSize, target.intermediateSize, "mlp-down")};
+}
+
 MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &files,
                           const QwenTargetDimensions &target) {
   return std::visit(
       [&](const auto &source) {
         const auto &loader = source.get();
-        MoeExperts result{.experts = target.experts};
+        MoeExperts result;
         if (!loader.streamsExperts()) {
           result.resident = residentExpertSlots(backend, target.experts);
           return result;
@@ -82,11 +91,11 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
   if (!experts.store) {
-    ffn.gate.routed = readQuantizedSegment(file, "experts-gate", experts.experts);
-    ffn.up.routed = readQuantizedSegment(file, "experts-up", experts.experts);
-    ffn.down.routed = readQuantizedSegment(file, "experts-down", experts.experts);
+    ffn.gate.routed = readQuantizedSegment(file, "experts-gate", target.experts);
+    ffn.up.routed = readQuantizedSegment(file, "experts-up", target.experts);
+    ffn.down.routed = readQuantizedSegment(file, "experts-down", target.experts);
     ffn.slotTable = experts.resident;
-    ffn.slots = experts.experts;
+    ffn.slots = target.experts;
     const bool trellis = ffn.gate.routed.isTrellis();
     if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
       throw WeightStoreError("mixed trellis and GGUF routed experts");
@@ -103,8 +112,7 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   if (target.expertSelectionBias)
     ffn.selectionBias = file.section(
         checkedMultiply<WeightStoreError>(target.experts, kFloat32Bytes, "selection bias bytes"), "selection-bias");
-  // The store keeps the block's router, scalar gate and selection bias, which
-  // predict its routes: it binds once they are read.
+  // Bound once the tensors that predict the block's routes are read.
   if (experts.store) experts.store->bind(block, ffn);
   if (target.sharedExpertSlices) {
     const bool trellis = ffn.gate.routed.isTrellis();

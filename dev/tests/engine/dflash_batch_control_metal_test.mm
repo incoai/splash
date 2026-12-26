@@ -55,14 +55,13 @@ using splash::test::require;
 using splash::test::requireExtent;
 using splash::test::tiled;
 
-// A lane's block in runWidth: its anchor and its draft's proposals.
+// A lane's anchor and its draft's proposals.
 constexpr uint32_t kBlock = kProposals + 1;
 const std::vector<uint32_t> kAllRows(kLanes, kBlock);
 // The stop token runWidth places, in the last place the kernel compares.
 constexpr uint32_t kStopToken = 248044;
 constexpr StopTokens kFourStops{248046, 150001, 150003, kStopToken};
 
-// Each lane's rows of `blocks` as a chain.
 MetalBuffer chainRows(MetalBackend &backend, std::span<const splash::ops::LaneRows> blocks, uint32_t rows) {
   MetalBuffer buffer = shared(backend, uint64_t{rows} * sizeof(splash::ops::TreeRow), "accept-tree");
   auto *tree = contents<splash::ops::TreeRow>(buffer);
@@ -79,12 +78,8 @@ MetalBuffer laneRows(MetalBackend &backend, std::span<const splash::ops::LaneRow
   return buffer;
 }
 
-// Lane stopLane's target selects `stopToken` at row stopRow, also its draft
-// below its accepted rows; acceptance cuts the lane's tokens after it when it
-// is one of `stops`. Each lane's rows are a chain from row lane x kBlock, of
-// rowsReference[lane] rows, the rows past them to the next lane's of no lane,
-// which it walks: its retained tokens are its first rows' selections, its
-// retained rows their mask, and its accepted count the proposals among them.
+// Lane stopLane's target selects `stopToken` at row stopRow; acceptance cuts the lane's tokens after it when it is one
+// of `stops`.
 void runWidth(MetalBackend &backend, uint32_t width,
               const std::vector<uint32_t> &acceptedReference,
               const std::vector<uint32_t> &remainingReference,
@@ -143,8 +138,7 @@ void runWidth(MetalBackend &backend, uint32_t width,
     uint32_t expectedRetained = std::min(walked + 1, remainingReference[lane]);
     if (lane == stopLane && stopRow < expectedRetained && stops.contains(stopToken))
       expectedRetained = stopRow + 1;
-    // Where the cap or a stop token cuts the walk, every retained token is an
-    // accepted proposal.
+    // Where the cap or a stop token cuts the walk, every retained token is an accepted proposal.
     require(acceptedCounts[lane] == std::min(walked, expectedRetained),
             "accepted proposal count mismatch");
     require(retainedCounts[lane] == expectedRetained,
@@ -157,14 +151,7 @@ void runWidth(MetalBackend &backend, uint32_t width,
   }
 }
 
-// The row copies of production, bitwise against a CPU copy: the capture of
-// 13 target hidden rows (width 2048) from source row 5 into the third slot of
-// four of the captured rows from row 2, the gather of the last 3 of 11
-// prefill rows into the head's input, and an image's embedding rows 1-2
-// (width 5120) over a chunk's placeholder rows from row 2. Every value
-// outside the destination region keeps its poison, and regions past a row are
-// refused. Each buffer holds its region at its extent, the end of its last
-// row's values, and is refused one value short.
+// Production's row copies, bitwise against a CPU copy; every value outside the destination region keeps its poison.
 void testRowCopy(MetalBackend &backend) {
   constexpr uint16_t kPoison = 0xA5A5;
   const auto check = [&](uint32_t sourceRows, RowRegion from,
@@ -210,8 +197,7 @@ void testRowCopy(MetalBackend &backend) {
   rejects([&] { copy({0, kWidth, 0}, {0, kWidth / 2, 0}, 1, kWidth); }, "invalid row copy",
           "a row copy past the end of its destination row was accepted");
   require(invalid.empty(), "an invalid row copy encoded a dispatch");
-  // The capture's regions: source rows 5-17 of 2048 values, destination rows
-  // 2-14 of 8192 from column 4096.
+  // Source rows 5-17 of 2048 values into rows 2-14 of 8192 from column 4096.
   constexpr RowRegion from{5, kWidth, 0}, to{2, 4 * kWidth, 2 * kWidth};
   constexpr uint32_t copied = 13;
   const MetalBuffer source = shared(backend, uint64_t{18} * kWidth * 2, "row-copy-source"),
@@ -226,27 +212,19 @@ void testRowCopy(MetalBackend &backend) {
                 });
 }
 
-// Lanes of chains packed one after another as packedLanes takes them: the
-// rows, accepted proposals and remaining tokens of each of eight lanes, which
-// the lanes past them repeat (test::tiled), and the step's lane cap.
+// The rows, accepted proposals and remaining tokens of eight lanes, which later lanes repeat (test::tiled), and the
+// step's lane cap.
 struct PackedChains {
   std::array<uint32_t, 8> rows, accepted, remaining;
   uint32_t cap;
 };
 
-// A full batch of lanes of different row counts, packed one after another,
-// and two rows of no lane after them, accept their chains as each lane does
-// alone in a block from row 0: the same retained and accepted counts and
-// retained rows. Lane l's target selects its first accepted[l] proposals and
-// then other tokens; it walks its rows, which check one proposal fewer, and
-// retains at most remaining[l] tokens.
+// Lanes packed one after another accept what each does alone in a block from row 0.
 void packedLanes(MetalBackend &backend, const PackedChains &chains) {
   using splash::ops::LaneRows;
   const std::vector<LaneRows> packed = splash::test::packedRows(tiled(chains.rows, kLanes));
   const std::vector<uint32_t> accepted = tiled(chains.accepted, kLanes), remaining = tiled(chains.remaining, kLanes);
   const splash::ops::Sampling sampling(248320);
-  // A run of `lanes` lanes' buffers: verify input, target tokens, retained
-  // and accepted counts, and retained rows.
   struct Run final {
     std::array<MetalBuffer, 5> buffers;
   };
@@ -269,8 +247,6 @@ void packedLanes(MetalBackend &backend, const PackedChains &chains) {
                            {lanes, rows, chains.cap}, limits, kFourStops);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   };
-  // Lane l's anchor, proposals and target tokens, written from `row` of
-  // `run`'s rows.
   const auto fill = [&](const Run &run, uint32_t lane, uint32_t row) {
     for (uint32_t index = 0; index < packed[lane].rows; ++index) {
       contents<uint32_t>(run.buffers[0])[row + index] = index ? 1000 + lane * 100 + index - 1 : 500 + lane;
@@ -299,19 +275,8 @@ void packedLanes(MetalBackend &backend, const PackedChains &chains) {
   }
 }
 
-// Acceptance down random trees against a reference walk. A lane's rows each
-// follow a random earlier row and take tokens of a small alphabet (siblings
-// apart), and each row's selection is one of its children's tokens most of the
-// time, else another token or now and then a stop token; the lane holds a
-// random number of its tree's rows, the rest of no lane, and retains at most
-// a random number. The walk follows from the anchor the child among the
-// lane's rows whose token is the row's selection; it retains at most the
-// limit and none after a stop token,
-// writes their selections from the lane's first row and their mask, its
-// deepest retained row's ancestors, and counts the rows it reached past the
-// anchor as accepted, those it retained where it cut the path. Trees of a
-// draft's block of rows, and of a verify block's, whose walks reach rows
-// past the eighth.
+// Acceptance down random trees against a reference walk; a lane holds the first rows of its tree, and the rest are of
+// no lane.
 void treeAcceptance(MetalBackend &backend, uint32_t rows) {
   using splash::ops::LaneRows;
   using splash::ops::TreeRow;
@@ -319,8 +284,7 @@ void treeAcceptance(MetalBackend &backend, uint32_t rows) {
   require(rows <= kMostRows, "a tree of more rows than a verify block");
   std::mt19937 random(0x74726565);
   const auto below = [&](uint32_t bound) { return static_cast<uint32_t>(random() % bound); };
-  // Siblings take distinct tokens of six, or in a tree of more rows of as
-  // many as a row's most children, so that every row finds one.
+  // Siblings take distinct tokens, so that every row finds one.
   const uint32_t alphabet = std::max(6U, rows - 1);
   const splash::ops::Sampling sampling(248320);
   std::array<LaneRows, kLanes> blocks{};
@@ -417,7 +381,6 @@ void treeAcceptance(MetalBackend &backend, uint32_t rows) {
   std::cout << "tree acceptance of " << rows << " rows: " << deep << " walks retained more than two rows, "
             << pastEight << " a row past the eighth\n";
   require(deep >= 100, "too few walks retained more than two rows");
-  // 72 of the 1,200 walks of 16-row trees retain a row past the eighth.
   require(rows <= 8 || pastEight >= 50, "too few walks of a verify block's rows retained a row past the eighth");
 }
 
@@ -436,27 +399,19 @@ int main(int argc, char **argv) {
       runWidth(backend, width, upperAccepted, fullRemaining);
     }
 
-    // Output limits and stop tokens shorten the committed prefix without
-    // changing the physical eight-row graph: a lane whose limit or stop token
-    // cuts its seven accepted proposals counts those it retains.
+    // A lane whose limit or stop token cuts its seven accepted proposals counts those it retains.
     const std::vector<uint32_t> allAccepted(kLanes, 7);
     const std::vector<uint32_t> shortRemaining = tiled(std::array<uint32_t, 8>{1, 2, 3, 8, 4, 5, 6, 7}, kLanes);
     runWidth(backend, kLanes, allAccepted, shortRemaining, 3, 3);
-    // SPLASH_NO_TOKEN, which pads a list of two stop tokens, is no stop token
-    // where acceptance retains it: a row with no selectable logit selects it,
-    // and a draft that proposed it there is accepted, so the lane keeps its
-    // later tokens and the runtime fails it on the sentinel.
+    // SPLASH_NO_TOKEN pads the stop list and is no stop token: the runtime fails a lane that retained it, so acceptance
+    // keeps it.
     runWidth(backend, kLanes, allAccepted, fullRemaining, 1, 2, kAllRows, SPLASH_NO_TOKEN,
              StopTokens{248044, 248046});
-    // A lane walks only its rows, where the rows past them to the next lane's
-    // are of no lane, below its budget or above it.
+    // A lane walks only its rows, below its budget or above it.
     const std::vector<uint32_t> fewRows = tiled(std::array<uint32_t, 8>{2, 3, 5, 1, 4, 8, 6, 7}, kLanes);
     runWidth(backend, kLanes, allAccepted, fullRemaining, kLanes, 0, fewRows);
     runWidth(backend, kLanes, lowerAccepted, shortRemaining, kLanes, 0, fewRows);
     testRowCopy(backend);
-    // Lanes of 5, 6, 1 and 6 rows from rows 0, 5, 11 and 12 at the narrow
-    // cap, and of 16, 5, 9 and 12 from rows 0, 16, 21 and 30 at a verify
-    // block's.
     packedLanes(backend, {{5, 6, 1, 6, 3, 8, 2, 4}, {3, 7, 0, 5, 2, 6, 1, 3}, {5, 8, 1, 4, 3, 8, 2, 4}, kRows});
     packedLanes(backend, {{16, 5, 9, 12, 3, 7, 1, 8},
                           {14, 3, 0, 9, 2, 6, 0, 7},

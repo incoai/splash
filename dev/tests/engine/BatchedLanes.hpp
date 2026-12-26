@@ -1,9 +1,7 @@
 #pragma once
 
-// Requests decoded together in a batch's lanes, and the state each commits:
-// the checks that a lane's tokens and state are its own whichever lanes share
-// its steps, which the model oracle runs on real models and the runtime
-// tests on synthetic weights.
+// The checks that a lane's tokens and state are its own whichever lanes share its steps, on real models (the model
+// oracle) and synthetic weights.
 
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
@@ -42,11 +40,8 @@ inline const uint16_t *bfloatContents(const metal::MetalBuffer &buffer, const st
   return static_cast<const uint16_t *>(buffer.contents());
 }
 
-// The state a decode step leaves a lane: its lengths, its GDN cell, which
-// holds the state before the step's rows, and the rows it retained, which wait
-// on its tape for the next step to fold in, and its draft rings' rows of the
-// positions they hold, each layer's keys then values; and whether its target
-// has GDN layers, whose rows wait so.
+// What a decode step leaves a lane: lengths, the GDN cell before the step's rows, the rows it retained, which wait on
+// its tape, and its draft rings' rows.
 struct CommittedState final {
   model::QwenLogicalLengths lengths;
   uint32_t pendingPath = 0;
@@ -56,10 +51,7 @@ struct CommittedState final {
   bool gdn = false, draft = false;
 };
 
-// The rows lane `lane`'s latest decode step accepted, which wait on its
-// current cell's tape for its next step to fold them in
-// (QwenLaneMetadata::pendingPath): every GDN layer's rows of that path in its
-// order, field by field (metal/abi/GDN.h), layer by layer.
+// The rows the lane's latest step accepted, which wait on its tape for the next step to fold them in, layer by layer.
 inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states, uint32_t lane) {
   const model::GdnStateLayout &layout = states.layout().target;
   const uint32_t convolution = layout.convolutionChannels, kv = layout.tapeKvWidth(), heads = layout.recurrentGroups;
@@ -112,13 +104,8 @@ inline CommittedState committedState(const model::QwenStateStorage &states, uint
   return state;
 }
 
-// Two commits of the same rows by the same target arithmetic leave the same
-// bytes: the cells, the retained counts and the retained rows must match, so
-// that the next step of either lane folds the same state, and so must the
-// draft rings. The GDN kernel tests independently check the fold of each
-// retained count against FP64. A target without GDN layers retains no rows:
-// its cells hold nothing, or an auxiliary state its commit writes after every
-// retained row (Inkling 2's convolutions').
+// The cells, retained counts and rows and the draft rings must match, so that the next step of either lane folds the
+// same state. A target without GDN layers retains no rows.
 inline void requireSameCommittedState(const CommittedState &left, const CommittedState &right,
                                       const std::string &label) {
   require(left.lengths == right.lengths && left.pendingPath && left.pendingPath == right.pendingPath,
@@ -145,11 +132,8 @@ struct DecodedLanes final {
   std::vector<CommittedState> committed;
 };
 
-// Requests 700 + r of `prompts`, request r in lane lanes[r], its state lane
-// the same, each on the pages its prompt and a verify block a cycle take, from
-// page 40 on in request order: each prompt prefilled alone, then `cycles`
-// cycles decoded together, every lane verifying its draft's whole block; the
-// requests end after.
+// Requests 700 + r, each in lane lanes[r] on pages of its own from 40 on, prefilled alone and then decoded together for
+// `cycles` cycles, every row verified.
 inline DecodedLanes decodeLanes(model::Runtime &executor, const model::QwenStateStorage &states,
                                 std::span<const std::vector<uint32_t>> prompts, std::span<const uint32_t> lanes,
                                 uint32_t cycles, const BatchItem &item, const std::string &label) {
@@ -203,14 +187,8 @@ inline DecodedLanes decodeLanes(model::Runtime &executor, const model::QwenState
   return decoded;
 }
 
-// A batch of distinct requests packs its lanes' rows lane by lane: each
-// request must decode the same tokens and commit the same state, bit for bit,
-// in whichever lane and state lane it sits, two cycles on, as every row
-// computes alike wherever it is packed and a step's rows take the same tiles
-// in any order (an expert's tile kind follows the routes the whole step makes
-// to it). Request r's prompt is 160 + r tokens of `seed` from its own offset,
-// so that no two lanes share a position, and it sits in lane r or, reversed,
-// in lane width - 1 - r, at each checked width of two lanes or more.
+// Each request decodes the same tokens and commits the same state, bit for bit, in whichever lane it sits. No two
+// prompts share a position.
 inline void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::QwenStateStorage &states,
                                               std::span<const uint32_t> seed, const BatchItem &item) {
   constexpr uint32_t kCycles = 2;

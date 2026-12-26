@@ -24,11 +24,14 @@ function markdownLinks(parser) {
       } else if (token.type === 'link_close') {
         if (!dropped.pop()) kept.push(token);
       } else if (token.type === 'image') {
-        const text = Object.assign(new state.Token('text', '', 0), {content: state.md.renderer.renderInlineAsText(token.children, {}, {})});
+        const address = web(token.attrGet('src')) ? token.attrGet('src') : '';
+        // Without a text of its own an image shows its address.
+        const content = state.md.renderer.renderInlineAsText(token.children, {}, {}) || address;
+        const text = Object.assign(new state.Token('text', '', 0), {content});
         // An image in a link is that link's text.
-        if (web(token.attrGet('src')) && !dropped.includes(false)) {
+        if (address && !dropped.includes(false)) {
           const open = new state.Token('link_open', 'a', 1);
-          open.attrs = [['href', token.attrGet('src')]];
+          open.attrs = [['href', address]];
           kept.push(open, text, new state.Token('link_close', 'a', -1));
         } else {
           kept.push(text);

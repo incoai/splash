@@ -1,8 +1,5 @@
 #pragma once
 
-// Norm weights as a model stores them, bf16 or F32 as a GGUF does, and the
-// fp64 RMS norm the kernels that read them are checked against. Shared by the
-// Metal tests of those kernels.
 
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
@@ -16,8 +13,7 @@
 
 namespace splash::test {
 
-// `size` weights holding value(0), value(1), ... in that order, stored as
-// F32 when `float32` and rounded to bf16 otherwise, of a norm of `epsilon`.
+// F32 as a GGUF stores them, bf16 otherwise.
 template <class Value>
 ops::NormWeights makeNormWeights(metal::MetalBackend &backend, uint32_t size, bool float32,
                                  Value value, double epsilon = SPLASH_RMS_EPSILON) {
@@ -33,15 +29,13 @@ ops::NormWeights makeNormWeights(metal::MetalBackend &backend, uint32_t size, bo
   return norm;
 }
 
-// The weight the kernels read at `index`.
 inline double normWeight(const ops::NormWeights &norm, uint32_t index) {
   return norm.float32
       ? static_cast<const float *>(norm.buffer.contents())[index]
       : bf16ToFloat(static_cast<const uint16_t *>(norm.buffer.contents())[index]);
 }
 
-// The fp64 RMS norm of a row with the norm's epsilon, scaled by the weights:
-// a bf16 row, or an fp32 row of a residual stream held in fp32.
+// The fp64 RMS norm of a row, a bf16 one or an fp32 one of a residual stream.
 inline double rowValue(uint16_t value) { return bf16ToFloat(value); }
 inline double rowValue(float value) { return value; }
 template <class T>
@@ -58,9 +52,8 @@ inline std::vector<double> rmsNorm(const T *row, const ops::NormWeights &norm, u
   return normalized;
 }
 
-// Whether `got` is `exact` rounded once to bf16, up to the fp32 arithmetic's
-// noise (well below 2^-8 of half an ulp). A norm whose weights were rounded
-// to bf16 anywhere on the way misses this for about a quarter of its values.
+// Up to the fp32 arithmetic's noise. A norm whose weights were rounded to bf16 on the way misses this for about a
+// quarter of its values.
 inline bool roundedOnceToBf16(uint16_t got, double exact) {
   return std::fabs(bf16ToFloat(got) - exact) <=
       0.5 * ulpBf16(float(exact)) * (1 + 1.0 / 256);

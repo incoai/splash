@@ -1,14 +1,5 @@
-"""The Muse Glimmer reference forward against the model's definition.
-
-A small Muse Glimmer is written here in the checkpoint's own terms and run in
-float64 one row, one head and one key at a time, straight from the model's
-definition: norm weights offset by 1, a scalar on the normed q, half-split
-rotation. The GGUF the test writes of it holds those values as the model's
-converter stores them (``1 + w``, the synthesized q and k norm weights, each
-head's q and k rows moved to adjacent pairs), so that the reference's reading
-of each of the file's conventions is tested too. None of the reference's own
-arithmetic is used on this side.
-"""
+"""The Muse Glimmer reference forward against a float64 forward from the model's
+definition, over a GGUF written as its converter writes it."""
 
 import contextlib
 import io
@@ -34,17 +25,14 @@ FIXTURES = (
 F32 = gguf.GGMLQuantizationType.F32
 F16 = gguf.GGMLQuantizationType.F16
 
-# The synthetic model. No release has its geometry, its full layers are not
-# every fourth, and its window is shorter than the prompt, so nothing the
+# A geometry no release has, its window shorter than the prompt, so that nothing the
 # reference takes from the header can be a constant in it.
 LAYERS, HIDDEN, INTERMEDIATE, VOCABULARY = 5, 24, 40, 37
 HEADS, KV_HEADS, HEAD_DIM = 4, 2, 8
 SLIDING = (True, False, True, True, False)
 WINDOW = 5
-# The header's floats as it stores them, in fp32, and the checkpoint's scale
-# of q, which the q norm's weights hold. The epsilon is large enough to count
-# in every norm that takes it, whatever the norm reads, and the head's
-# multiplier takes logits past the cap.
+# The epsilon is large enough to count in every norm, and the head's multiplier takes
+# logits past the cap.
 THETA = 60.0
 QK_SCALE = 1.75
 NORM_EPS = float(np.float32(0.02))
@@ -56,12 +44,8 @@ POST_NORM_EPS = 1e-8
 # the small ones put what those two norms read at their epsilon.
 OUTPUT_SCALES = ((1e-4, 1.0), (1.0, 1e-4), (1.0, 1.0), (1e-4, 1e-4), (1.0, 1.0))
 TOKENS = np.array([3, 17, 0, 36, 5, 5, 22, 9, 30, 1, 14, 28, 7, 7, 19, 2, 33, 11, 5])
-# fp32 rounding through the five layers leaves the logits and the residual
-# rows within about 1e-6 of the float64 forward, relative to its largest
-# value, where a convention gotten wrong (the window a key wider or narrower,
-# half-split rotation of the stored rows, the gate's rows moved as q's are,
-# another epsilon in either kind of norm, the q scale, the multiplier or the
-# cap left out) moves the logits by 0.1 to 1.1 of it: the bound sits between.
+# Rounding moves the logits by about 1e-6 of the largest, a convention gotten wrong by
+# 0.1 to 1.1.
 TOLERANCE = 1e-5
 
 
@@ -151,14 +135,8 @@ class SyntheticModel:
     def write(
         self, path: Path, q_norm=QK_SCALE, k_norm=1.0, quantizer=False, scale=()
     ) -> Path:
-        """The GGUF the model's converter writes of the checkpoint: a layer's
-        norms as 1 + w, the q and k norm weights it synthesizes (the q scale
-        and 1), q and k rows in adjacent pairs, each projection [in, out].
-        With quantizer, as its quantizer rewrites it: without the rotated
-        dimensions' key and every tensor of four dimensions, its trailing
-        ones 1. With scale, each output projection's values divided by its
-        first value beside a .scale of its values, as an NVFP4 GGUF keeps its
-        tensor scales (one value), and an .input_scale."""
+        """The GGUF its converter writes; `quantizer` drops a key and pads tensors to
+        four dimensions, `scale` keeps an NVFP4 GGUF's tensor scales."""
         tensors = []
 
         def add(name, values, kind):
@@ -257,9 +235,8 @@ def attention64(w, sliding, normed):
 
 
 def forward64(model: SyntheticModel, tokens):
-    """The model's logits after each prefix of tokens, [tokens, vocabulary],
-    and its residual rows after each layer's attention and after its FFN,
-    [layers, 2, tokens, hidden]."""
+    """The model's logits after each prefix, and its residual rows after each layer's
+    attention and FFN, [layers, 2, tokens, hidden]."""
     x = [norm64(model.embed[token], NORM_EPS) for token in tokens]
     residuals = np.empty((LAYERS, 2, len(tokens), HIDDEN))
     for index, w in enumerate(model.layers):
@@ -283,10 +260,7 @@ def forward64(model: SyntheticModel, tokens):
     return np.array(logits), residuals
 
 
-# The published model's 64 inverse frequencies as its reference
-# implementation computes them in fp32, 1 / 500000^(2j / 128) (the power
-# correctly rounded, then its reciprocal), worked out with exact arithmetic:
-# the bits the engine's own test pins (model_configuration_test.mm).
+# 1 / 500000^(2j / 128) in fp32, as model_configuration_test.mm pins them.
 PUBLISHED_FREQUENCY_BITS = """
     3f800000 3f508ac1 3f29e1c6 3f0a6384 3ee177bc 3eb7ab7d 3e959ee3 3e73c461
     3e4693b0 3e21c3a0 3e03c6a0 3dd6b19c 3daee4ad 3d8e7898 3d681e67 3d3d1684
@@ -535,9 +509,7 @@ class ForwardTest(unittest.TestCase):
         )
 
 
-# A checkpoint of the model, the release's BF16 or its Model Optimizer NVFP4,
-# of a geometry whose rows are whole NVFP4 groups of 16, beside a GGUF of the
-# same values in its converter's layout.
+# Of a geometry whose rows are whole NVFP4 groups of 16.
 CHECKPOINT_LAYERS, CHECKPOINT_HIDDEN, CHECKPOINT_INTERMEDIATE = 3, 32, 48
 CHECKPOINT_VOCABULARY = 40
 CHECKPOINT_SLIDING = (True, False, True)
@@ -561,18 +533,15 @@ def bfloat16(values):
     return bits, (bits.astype(np.uint32) << 16).view(np.float32)
 
 
-# The forms a checkpoint stores its projections, head and token table in:
-# its release's BF16, its Model Optimizer one's NVFP4, its packed INT4 one's
-# fractional_q4, and an MLX conversion's 4-bit affine (by mlx-vlm's names),
-# here in groups of 16, which the small widths divide.
+# Its release's BF16, NVFP4 and packed INT4, and an MLX conversion's 4-bit affine, by
+# mlx-vlm's names.
 FORMS = ("bf16", "nvfp4", "int4", "mlx")
 GROUP = 16
 
 
 class SyntheticCheckpoint:
-    """Seeded tensors of a checkpoint, name: (shape, dtype, bytes), each
-    module's and norm's fp32 values by transformers' names, and its
-    config.json."""
+    """Seeded tensors of a checkpoint, each module's fp32 values by transformers' names,
+    and its config.json."""
 
     def __init__(self, form, seed=11):
         self.rng = np.random.default_rng(seed)
@@ -792,9 +761,7 @@ class SyntheticCheckpoint:
         return directory
 
     def write_gguf(self, path: Path) -> Path:
-        """A GGUF of these values in its converter's layout, every tensor F32:
-        a layer's norms the fp32 1 + w (Meta's GGUF rounds it to bf16), q and
-        k rows in adjacent pairs, the q and k norms' weights it synthesizes."""
+        """A GGUF of these values in its converter's layout, every tensor F32."""
         values, prefix, tensors, one = (
             self.values,
             "model.language_model.",
@@ -841,10 +808,6 @@ class SyntheticCheckpoint:
 
 
 class CheckpointTest(unittest.TestCase):
-    """The reference reading a checkpoint, its release's or its Model
-    Optimizer one's, against a GGUF of the same values in its converter's
-    layout."""
-
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1017,11 +980,8 @@ class CheckpointTest(unittest.TestCase):
             )
 
 
-# The synthetic DFlash2 draft of that model. No release has its geometry
-# either: three taps, target layers that are not evenly spread (a sliding
-# layer, a full one and the last), a mask token that is not the vocabulary's
-# last, and a rotation base and an epsilon of its own, so that it takes none
-# of them from the target.
+# A geometry of its own, so that the draft takes nothing from the target by chance:
+# uneven target layers, its own mask token, base and epsilon.
 DRAFT_LAYERS, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_HEAD_DIM = 2, 4, 2, 6
 DRAFT_INTERMEDIATE, DRAFT_GROUP, DRAFT_TAPS, DRAFT_RANK, DRAFT_TOP = 32, 4, 3, 5, 16
 DRAFT_TARGET_LAYERS = (0, 3, 4)
@@ -1033,10 +993,8 @@ DRAFT_WINDOW = 32
 # cycle drafts.
 DRAFT_ANCHORS = (2, 7, 11)
 DRAFT_ROWS = 8
-# fp32 rounding through the target's five layers and the draft's two leaves
-# the lattice's scores within about 2e-6 of the float64 forward, relative to
-# their largest value, where a convention gotten wrong moves the logits by 0.3
-# to 5 of it (DraftTest): the bound sits between.
+# Rounding moves the scores by about 2e-6 of the largest, a convention gotten wrong by
+# 0.3 to 5.
 DRAFT_TOLERANCE = 1e-5
 
 
@@ -1157,10 +1115,8 @@ def draft_rope64(x, position):
 def draft64(
     model: SyntheticModel, draft: SyntheticDraft, tokens, target_rows, anchor, rows
 ):
-    """The draft's lattice after the tokens before tokens[anchor], straight
-    from its definition, one row, one head, one key and one channel at a time:
-    each proposal position's logits over the vocabulary and its row through
-    the selector's projection."""
+    """The draft's lattice after the tokens before tokens[anchor]: each position's
+    logits and its row through the selector's projection."""
     w = draft.tensors
 
     def norm(x, name):
@@ -1262,14 +1218,6 @@ def draft64(
 
 
 class DraftTest(unittest.TestCase):
-    """The draft's lattice against its definition. Measured on this draft,
-    relative to the largest logit: the block's own token rows normed as the
-    target norms its own move the logits by 0.83, pairs rotated adjacently
-    0.98, the taps' kernels in the other order 1.25, target rows of the layer
-    before each 0.59, of the same layers after their attention 0.34, the
-    target's epsilon in the draft's norms 0.27 and the target's multiplier
-    5.3."""
-
     @classmethod
     def setUpClass(cls):
         cls.directory = TemporaryDirectory()
@@ -1482,9 +1430,7 @@ class DraftTest(unittest.TestCase):
                 )
 
 
-# A PEFT LoRA adapter of the synthetic model: every projection of a sliding
-# layer and of a full one, and the head, by their checkpoint names and the
-# synthetic model's.
+# Every projection of a sliding layer and of a full one, and the head.
 ADAPTER_RANK, ADAPTER_ALPHA = 3, 6.0
 ADAPTER_LAYERS = (0, 1)
 ADAPTER_MODULES = {
@@ -1501,10 +1447,6 @@ ADAPTER_DTYPES = {"F32": "<f4", "F16": "<f2"}
 
 
 class AdapterTest(unittest.TestCase):
-    """The reference with a PEFT LoRA adapter merged, against the float64
-    forward of the model whose weights are W + scale B A, the adapter's rows
-    the checkpoint's."""
-
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1526,9 +1468,8 @@ class AdapterTest(unittest.TestCase):
     def write(
         self, name, modules, dtype="F32", wrapper="base_model.model.", text="", **config
     ):
-        """The adapter's directory: modules, name: (A, B), a layer's past the
-        text model's prefix and all under PEFT's wrapper, and its config with
-        the given keys."""
+        """The adapter's directory: modules, name: (A, B), under PEFT's wrapper, and its
+        config."""
         directory = self.directory / name
         directory.mkdir()
         tensors = {}

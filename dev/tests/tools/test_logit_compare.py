@@ -99,9 +99,8 @@ class LogitCompareTest(unittest.TestCase):
                 logit_compare.compare(reference, short)
 
     def test_records_match_by_prefix_in_any_order(self):
-        # The candidate holds the same prefixes reversed, the second with its
-        # two most likely tokens swapped; a constant added to a row changes
-        # nothing.
+        # The second prefix's two most likely tokens are swapped; a constant added to a
+        # row changes nothing.
         rows = [list(row) for row in self.ROWS]
         swapped = [rows[2], [3.0, 0.5, 0.0, 0.0], [r + 7.0 for r in rows[0]]]
         with TemporaryDirectory() as directory:
