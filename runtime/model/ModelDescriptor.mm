@@ -1504,7 +1504,10 @@ SoloSpecLayout describeSoloSpec(const std::filesystem::path &directory, const Qw
   if (![modules isKindOfClass:[NSArray class]] || [modules count] != 2 ||
       !([modules containsObject:@"o_proj"] && [modules containsObject:@"out_proj"]))
     throw std::invalid_argument("a SoloSpec adapter's target_modules must be o_proj and out_proj");
-  NSDictionary *head = readObject(directory / "litetree" / "config.json", "SoloSpec head config");
+  const auto config = directory / "litetree" / "config.json";
+  if (!std::filesystem::is_regular_file(config))
+    throw std::invalid_argument("the SoloSpec folder is missing litetree/config.json");
+  NSDictionary *head = readObject(config, "SoloSpec head config");
   requireNumbers(head, "SoloSpec head config", "head config",
                  {{"K", 20}, {"d_embed", 5120}, {"d_h", 5120}, {"depth", 31}, {"hid", 512}, {"m_h", 32},
                   {"r", 512}});
@@ -1544,7 +1547,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
                                     "choose a different base model.");
       if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
-      if (std::filesystem::exists(root / "lora" / "litetree" / "config.json"))
+      // Even a broken LiteTree link marks a draft-only adapter, never a target LoRA.
+      if (std::filesystem::exists(std::filesystem::symlink_status(root / "lora" / "litetree")))
         result.soloSpec = describeSoloSpec(root / "lora", std::visit([](const auto &layout) {
           return static_cast<const QwenTargetDimensions &>(layout);
         }, result.target));
