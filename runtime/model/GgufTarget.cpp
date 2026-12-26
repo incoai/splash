@@ -15,9 +15,7 @@ std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &
   if (error) throw GgufError("cannot list target directory: " + directory.string());
   if (found.empty()) throw GgufError("target directory holds no GGUF: " + directory.string());
   if (found.size() == 1) return found;
-  // A split GGUF is the parts of one name, NAME-0000K-of-0000N.gguf, K = 1..N,
-  // as the installer holds it (upstream.split_order); any other second file is
-  // an error. Of one name, name order is split order.
+  // A split GGUF is NAME-0000K-of-0000N.gguf, K = 1..N, so name order is split order.
   std::sort(found.begin(), found.end());
   const std::regex part(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
   const std::string notSplit =
@@ -69,7 +67,6 @@ std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const
   if (!plan || !plan->streamedRows) return std::nullopt;
   const gguf::StreamedRows &rows = *plan->streamedRows;
   const WeightSource &source = file().source(rows.file);
-  // The file the metadata was parsed from, unwritten since.
   source.checkUnchanged();
   const SparseRowTable table{rows.tensor, rows.rows, rows.rowBytes, rows.offset};
   return StreamedTable{

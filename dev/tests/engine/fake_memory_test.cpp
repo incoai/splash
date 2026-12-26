@@ -238,9 +238,7 @@ void testTheStorageAllocatesThroughMemory() {
           "growth past the limit was not refused or held something");
 }
 
-// The test model allocates lane buffers, state buffers, floors and staging through FakeMemory, reuses pooled
-// buffers first, and a refusal holds nothing; a floor takes idle hot extents before it allocates, which its
-// shortfall still counts, as a start may take them.
+// A floor takes idle hot extents before it allocates, and its shortfall still counts them.
 void testTheModelAllocatesThroughMemory() {
   FakeMemory memory(sixteen());
   metal::MetalBackend backend("");

@@ -1,29 +1,4 @@
-// GDN verify decode kernels against a direct CPU reference: the four-tap
-// convolution with SiLU, the q/k RMS norms, the gates, the eight-row
-// delta-rule recurrence over the fp32 state, the gated RMSNorm of the
-// recurrent rows and the convolution carry, for both compiled geometries,
-// each checked lane count and a two-layer state cell (so the layer offsets are
-// exercised). Every lane takes a verify block at any count, past the 32 lanes
-// whose steps hold one (model::ExecutionLimits::stepRows): a lane's rows are
-// its own whatever the step's. A step folds the rows of the lane's previous
-// step it retained into the state before its own: a first step retained none,
-// and a second one each count of the first's rows. A lane's cell holds the
-// tape of the step that writes it after its state, the step reaching both
-// cells' states and tapes through its lane table. The step's tape is checked
-// against the reference, and the recurrent state at fp32 accuracy from the
-// kernel's own k/v and gates on the tape; the hidden rows from the recurrent
-// rows read from that state with the reference q and rounded to bf16. The
-// decode gate's hidden rows are also checked bit for bit against the prefill
-// gate's from the same recurrent rows. Changing multi-step batches are
-// compared bit for bit with independent lanes, with rejected tape rows
-// poisoned. The decode over a bf16 state is checked against the fp32 decode. A
-// fold of a step's first rows alone stores the state the lane's next step
-// holds when it retained those or more, bit for bit. Lanes whose blocks of a
-// step's rows hold fewer rows than a lane's eight, at any first row, the
-// step's other rows of no lane, leave what each block run alone leaves, and
-// the rows of no lane as they were. Cells packed back to back keep every byte
-// a step does not write, and no step or fold reads a tape row off its pending
-// path.
+// GDN decode kernels against a direct CPU reference, for every compiled geometry and a two-layer state cell.
 #include "ChainRows.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -70,14 +45,10 @@ using namespace splash::test;
 constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
 constexpr uint32_t kMaxLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kHeadDim = 128;
-// The convolution's taps; a state carries the inputs of all but the current
-// token's.
 constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1;
 constexpr uint32_t kLayers = 2;
-// The scales of the normalized q and k rows.
 constexpr double kQueryScale = 0.0078125, kKeyScale = 0.08838834765;
-// Every family's shape (Qwen3.8-Flash-Next's gate is sigmoid(z), the others'
-// silu(z)).
+// Every family's shape.
 const std::vector<GdnShape> kShapes = splash::test::familyGdnShapes();
 
 double roundBfloat(double value) {
@@ -114,12 +85,10 @@ private:
 };
 
 double sigmoid(double value) { return 1.0 / (1.0 + std::exp(-value)); }
-// The output gate of a GDN of `shape`: sigmoid(z), or silu(z) = z sigmoid(z).
 double outputGate(const GdnShape &shape, double z) { return shape.sigmoidGate ? sigmoid(z) : z * sigmoid(z); }
 
-// The production state cell layout: every layer's conv rows, then every
-// layer's recurrent state, both padded to 16 KiB; a lane's cell holds every
-// layer's decode tape after them (model::GdnStateLayout::runningCellBytes).
+// The production layout (model::GdnStateLayout::runningCellBytes): every layer's convolution rows, then every layer's
+// recurrent state, then its tape.
 struct Cell final {
   splash::model::GdnStateLayout layout;
   uint64_t convLayerBytes = 0;
@@ -144,14 +113,11 @@ struct Cell final {
   }
 };
 
-// A lane's cell as a step reaches it: its state, and its tape, which the
-// step that writes the cell leaves its rows on.
 struct LaneCell final {
   MetalBuffer state, tape;
 };
 
-// A step's lane table of the cells `before` and `after` it of each of its
-// lanes (GdnDecodeBuffers::states): their states, then their tapes.
+// GdnDecodeBuffers::states.
 LaneTable cellTable(std::span<const LaneCell> before, std::span<const LaneCell> after) {
   std::array<std::vector<MetalBuffer>, 4> sets;
   for (const LaneCell &cell : before) {
@@ -165,18 +131,14 @@ LaneTable cellTable(std::span<const LaneCell> before, std::span<const LaneCell> 
   return laneTable({sets[0], sets[1], sets[2], sets[3]});
 }
 
-// A lane's block of a decode step's rows, which the step's proposer writes on
-// the device (SplashLaneRows), and the path of its previous step's rows it
-// accepted, which wait on its current cell's tape.
+// A lane's block of a step's rows (SplashLaneRows), and the rows of its previous step it accepted.
 struct GdnDecodeBlock final {
   uint32_t firstRow = 0;
   uint32_t rows = 0;
   uint32_t pendingPath = 0;
 };
 
-// Blocks as a step takes them (GdnDecodeBuffers): their pending paths, and
-// their rows in a buffer of lane rows on the device, the step's rows ending at
-// the last block's and each lane's cap the kernels' eight or sixteen.
+// Each lane's cap is the kernels' eight or sixteen rows.
 struct StepBlocks final {
   std::array<uint32_t, kMaxLanes> paths{};
   MetalBuffer laneRows;
@@ -207,22 +169,17 @@ struct StepBlocks final {
   }
 };
 
-// The mixer norm is bf16, or F32 as a GGUF stores it. Lane l's block is rows
-// [16 l, 16 l + 16) of the step, and its cells current[l] and next[l]: a step
-// reads the rows the lane retained from the current cell's tape and leaves
-// its own on the next cell's, and advance() swaps the cells for the lane's
-// next step. Each cell is an allocation of its own, its tape zero.
+// Lane l's block is rows [16 l, 16 l + 16) of the step. A step folds the pending rows of the current cell's tape and
+// leaves its own on the next cell's; advance() swaps the two.
 struct Fixture final {
   const GdnShape &shape;
   Cell cell;
   uint32_t lanes;
-  // One layer's tape.
   uint64_t packedStride, tapeBytes, kvWidth;
   Random random;
   MetalBuffer packed, convWeights, decayWeights, timeBias, hidden;
-  // The step's rows' places in their blocks' trees: each block a chain.
   MetalBuffer tree;
-  // Its blocks as its steps take them (decodeBuffers).
+  // Kept for the buffers a step takes (decodeBuffers).
   mutable std::optional<StepBlocks> steps;
   NormWeights mixerNorm;
   std::array<LaneCell, kMaxLanes> current, next;
@@ -283,7 +240,6 @@ struct Fixture final {
     clear();
   }
 
-  // Each block of `blocks` (the fixture's own unless given) a chain.
   void chains() { chains(blocks); }
   void chains(std::span<const GdnDecodeBlock> of) {
     auto *rows = static_cast<TreeRow *>(tree.contents());
@@ -296,7 +252,6 @@ struct Fixture final {
     for (uint64_t index = 0; index < buffer.sizeBytes() / 2; ++index)
       values[index] = floatToBf16(random.unit() * scale);
   }
-  // New packed rows for the next step.
   void fillPacked() { fill(packed, 1.0F); }
 
   void clear() {
@@ -304,30 +259,24 @@ struct Fixture final {
       std::memset(next[lane].state.contents(), 0, cell.bytes);
     std::memset(hidden.contents(), 0, hidden.sizeBytes());
   }
-  // Every byte of each lane's two tapes `byte`.
   void fillTapes(uint8_t byte) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
       for (const LaneCell *laneCell : {&current[lane], &next[lane]})
         std::memset(laneCell->tape.contents(), byte, laneCell->tape.sizeBytes());
   }
 
-  // Every lane's next step: the cells trade places, and the step folds in the
-  // first `pending[lane]` rows of this one, a chain's.
+  // The next step folds the first `pending[lane]` rows of this one.
   void advance(std::span<const uint32_t> pending) {
     std::swap(current, next);
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
       blocks[lane].pendingPath = chainPath(pending[lane]);
   }
 
-  // A step of its lanes' blocks, whose rows this writes to its lane rows on
-  // the device.
   GdnDecodeBuffers decodeBuffers(uint32_t layer) const {
     steps->write(std::span(blocks).first(lanes));
     return steps->into({packedLayer[layer], convWeights, cells(lanes), {}, {}, 0, 0, decayWeights, timeBias,
                         mixerNorm, hidden, tree});
   }
-  // The cells of its first `count` lanes, and of lane `lane` alone, as a step
-  // reaches them (GdnDecodeBuffers::states).
   LaneTable cells(uint32_t count) const {
     return cellTable(std::span(current).first(count), std::span(next).first(count));
   }
@@ -335,14 +284,12 @@ struct Fixture final {
     return cellTable(std::span(current).subspan(lane, 1), std::span(next).subspan(lane, 1));
   }
 
-  // Row `token` of lane `lane` in layer `layer` of the packed projection.
   const uint16_t *packedRow(uint32_t layer, uint32_t lane,
                             uint32_t token) const {
     return static_cast<const uint16_t *>(packed.contents()) +
            (uint64_t{layer} * kMaxLanes + lane) * packedStride +
            uint64_t{token} * shape.packedWidth;
   }
-  // Layer `layer` of a cell's tape.
   const uint8_t *tapeLayer(const MetalBuffer &tape, uint32_t layer) const {
     return static_cast<const uint8_t *>(tape.contents()) + layer * tapeBytes;
   }
@@ -386,7 +333,6 @@ struct Fixture final {
   }
 };
 
-// Whether lane `lane`'s two cells hold the same tapes in `a` and `b`.
 bool sameTapes(const Fixture &a, const Fixture &b, uint32_t lane) {
   for (const bool next : {false, true}) {
     const MetalBuffer &tape = (next ? a.next : a.current)[lane].tape, &other = (next ? b.next : b.current)[lane].tape;
@@ -395,16 +341,13 @@ bool sameTapes(const Fixture &a, const Fixture &b, uint32_t lane) {
   return true;
 }
 
-// What one lane's step reads in one layer: the convolution inputs before its
-// rows, the carried rows of the state its retained rows leave, and its packed
-// rows.
+// The convolution inputs before a step's rows, then its packed rows.
 struct StepInputs final {
   std::vector<uint16_t> history; // [kCarried][conv]
   std::vector<uint16_t> packed;  // [kRows][packed width]
 };
 
-// A step that retained no rows of the one before: the current cell's carried
-// rows and the packed rows.
+// A step that retained no rows of the one before.
 StepInputs firstStep(const Fixture &fixture, uint32_t layer, uint32_t lane) {
   const uint64_t carried = uint64_t{kCarried} * fixture.shape.convolutionDimension;
   const uint16_t *history = fixture.cell.conv(fixture.cellBytes(fixture.current[lane].state), layer);
@@ -412,8 +355,7 @@ StepInputs firstStep(const Fixture &fixture, uint32_t layer, uint32_t lane) {
   return {{history, history + carried}, {packed, packed + fixture.packedStride}};
 }
 
-// The step after `previous`, of which the lane retained `retained` rows: the
-// last carried rows of those inputs, and the packed rows.
+// The step after `previous`, of which the lane retained `retained` rows.
 StepInputs laterStep(const Fixture &fixture, const StepInputs &previous, uint32_t retained, uint32_t layer,
                      uint32_t lane) {
   const uint32_t conv = fixture.shape.convolutionDimension;
@@ -431,8 +373,7 @@ StepInputs laterStep(const Fixture &fixture, const StepInputs &previous, uint32_
   return step;
 }
 
-// The causal convolution of one channel at one token over its taps, the
-// inputs before the step then its rows, rounded to bf16 and gated by SiLU.
+// Rounded to bf16 before the SiLU, as the kernel does.
 double convolutionSilu(const Fixture &fixture, const StepInputs &step,
                        uint32_t token, uint32_t channel) {
   const uint16_t *weights =
@@ -451,9 +392,7 @@ double convolutionSilu(const Fixture &fixture, const StepInputs &step,
   return roundBfloat(value * sigmoid(value));
 }
 
-// The q or k row of one key head at one token, from the head's first
-// channel: the convolution RMS-normalised over the head, rounded, then scaled
-// (the kernel rounds again).
+// The kernel rounds before the scale and after it.
 std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &step,
                                    uint32_t token, uint32_t first, double scale) {
   std::vector<double> conv(kHeadDim);
@@ -469,8 +408,6 @@ std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &ste
   return conv;
 }
 
-// The step's tape: its rows' convolution inputs as packed, each key head's k
-// and each value head's v rows.
 void checkTapeRows(const Fixture &fixture, const StepInputs &step, uint32_t layer, uint32_t lane,
                    const std::string &where) {
   const GdnShape &shape = fixture.shape;
@@ -517,8 +454,7 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
                                    bf16ToFloat(timeBias[head]));
       const double softplus =
           std::max(x, 0.0) + std::log1p(std::exp(-std::fabs(x)));
-      // The kernel rounds softplus to bf16 with fast transcendentals, so a
-      // value near a rounding boundary may land one bf16 step away.
+      // The kernel rounds softplus from fast transcendentals, so one near a boundary may land a bf16 step away.
       bool matched = false;
       const uint16_t rounded = floatToBf16(static_cast<float>(softplus));
       for (int step = -1; step <= 1 && !matched; ++step) {
@@ -533,11 +469,8 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
   }
 }
 
-// The delta rule over `tokens` rows of one value head from `state`, driven by
-// the k/v rows and gates the kernel left on `tape`. Returns the
-// final state; the recurrent output rows, read with the reference q of
-// `step`, go to `rows` when requested, and the sums of their terms'
-// magnitudes, which bound their fp32 error, to `magnitudes`.
+// The delta rule over the k/v rows and gates the kernel left on `tape`. `rows` takes the output rows read with the
+// reference q, `magnitudes` their terms' sums, which bound their fp32 error.
 std::vector<double> recurrence(const Fixture &fixture, const float *state, const MetalBuffer &tape, uint32_t layer,
                                uint32_t head, uint32_t tokens, const StepInputs *step,
                                std::vector<double> *rows, std::vector<double> *magnitudes = nullptr) {
@@ -584,8 +517,7 @@ std::vector<double> recurrence(const Fixture &fixture, const float *state, const
   return result;
 }
 
-// What a head's state may be off by once rows are folded into it, over its root
-// mean square. The worst head after some hundred steps came to 1.3 of 2^-24.
+// Of a head's state over its root mean square, once rows are folded into it.
 constexpr double kFoldError = 4.0 * 0x1p-24;
 
 void checkState(const Fixture &fixture, uint32_t layer, uint32_t lane,
@@ -613,10 +545,7 @@ void checkCarry(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
           where + ": convolution carry mismatch");
 }
 
-// One lane's step in one layer, from its inputs: its tape, the carry of the
-// state its retained rows leave and, in the last layer (every layer writes the
-// same hidden scratch, as the model graph does), its hidden rows from that
-// state as the kernel wrote it.
+// Hidden rows only in the last layer: every layer writes the same scratch.
 void checkStep(const Fixture &fixture, const StepInputs &step, uint32_t layer, uint32_t lane,
                const std::string &where) {
   const GdnShape &shape = fixture.shape;
@@ -625,16 +554,8 @@ void checkStep(const Fixture &fixture, const StepInputs &step, uint32_t layer, u
   checkCarry(fixture, step, layer, lane, where);
   if (layer + 1 != kLayers)
     return;
-  // The gated RMSNorm of the recurrent rows, here the reference's rounded to
-  // bf16 as the kernel rounds its own. Where a row cancels, the kernel's fp32
-  // row can round to the neighbouring bf16 value, which moves its normalized
-  // value by up to a bf16 step on top of the two units of the output's own
-  // rounding, hence three units. The reference's q is within two bf16 units
-  // of the kernel's, which moves a row by up to 2^-7 of its terms'
-  // magnitudes: that, times the output's derivative, is allowed on top, and
-  // dominates where a row cancels. Almost every output is the reference's own
-  // double rounding; norm weights rounded to bf16 would move a large fraction
-  // of them.
+  // Three units: two of the output's own rounding, one of a recurrent row next to a boundary. The reference's q, within
+  // two units of the kernel's, moves a row by up to 2^-7 of its terms' magnitudes, which dominates where it cancels.
   const uint32_t zOffset = shape.convolutionDimension;
   const float *committed = fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), layer);
   uint64_t inexact = 0;
@@ -671,8 +592,7 @@ void checkStep(const Fixture &fixture, const StepInputs &step, uint32_t layer, u
           where + ": hidden differs from the reference in more than 1% of values");
 }
 
-// A first step of each layer of a lane, with no pending rows: the next cell
-// holds the current cell's state.
+// Without pending rows the next cell holds the current cell's state.
 void checkFirstStep(const Fixture &fixture, uint32_t layer, uint32_t lane) {
   const std::string where = "decode layer " + std::to_string(layer) + " lane " + std::to_string(lane);
   require(!std::memcmp(fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), layer),
@@ -694,10 +614,6 @@ void requireUntouched(const Fixture &fixture, uint32_t lane,
   }
 }
 
-// Every layer's step of the fixture's lanes, whose kernel reaches the cells
-// through a table it writes after its parameters (ops::laneTable): each
-// lane's current state, its next, its current cell's tape and its next
-// cell's, for exactly the step's lanes.
 void encodeDecode(const Fixture &fixture, CommandGraph &graph, const std::string &where) {
   for (uint32_t layer = 0; layer < kLayers; ++layer) {
     require(GDN::addDecode(graph, fixture.decodeBuffers(layer), fixture.shape, layer, fixture.cell.strides(),
@@ -736,14 +652,11 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
       firstSteps[layer].push_back(firstStep(fixture, layer, lane));
     }
   }
-  // The norm weights only reach the hidden rows; the pass of the first norm
-  // type the shape's families store covers the second step.
+  // The norm weights reach the hidden rows alone, so one norm type covers the second step.
   if (float32 != familyNorms(shape).front())
     return;
 
-  // The second step folds the rows of the first its lane retained into the
-  // state before its own, from the first step's tape: lane l retained
-  // 1 + (base + l - 1) % 8 rows, so every lane retains each count once.
+  // Lane l retained 1 + (base + l - 1) % 8 rows, so that every lane retains each count once.
   std::array<uint32_t, kMaxLanes> retained{};
   fixture.advance(retained);
   fixture.fillPacked();
@@ -759,9 +672,7 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       const std::string stepWhere =
           where + " second step after " + std::to_string(retained[lane]) + " retained, lane " + std::to_string(lane);
-      // Every head at the shortest, a middle and the longest replay; a
-      // spread of heads for the other counts keeps the double-precision
-      // replay short under shader validation.
+      // Every head at three counts and a spread for the others, which keeps the replay short under shader validation.
       std::vector<uint32_t> heads{0, shape.valueHeads / 2, shape.valueHeads - 1};
       if (retained[lane] == 1 || retained[lane] == 4 || retained[lane] == kRows) {
         heads.clear();
@@ -782,8 +693,7 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
   }
 }
 
-// The out-projection table a fused decode writes into its scratch and the one
-// the projection's own preparation writes from the decoded hidden rows.
+// The out-projection's table as a fused decode writes it, and as the projection's own preparation does.
 struct PreparedTables final {
   LinearInput layout;
   uint32_t width, lanes;
@@ -800,18 +710,15 @@ struct PreparedTables final {
         referenceSums(sharedBuffer(backend, sumsSize)) {}
 
   LinearScratch scratch() const { return {table, sums, {}, {}}; }
-  // The preparation takes the lanes' rows in blocks of a table tile's rows.
+  // In blocks of a table tile's rows.
   void addReference(CommandGraph &graph, const MetalBuffer &hidden) const {
     addReferencePreparation(graph, layout, hidden, referenceTable, referenceSums, width,
                             lanes * kRows / GGUF_TABLE16_ROWS);
   }
-  // The decode's table and sums as the preparation of `hidden` writes them,
-  // before a decode that leaves rows of no lane, whose hidden rows stay as
-  // they were, writes its own.
+  // For a decode that leaves the rows of no lane as they were.
   void addInitial(CommandGraph &graph, const MetalBuffer &hidden) const {
     addReferencePreparation(graph, layout, hidden, table, sums, width, lanes * kRows / GGUF_TABLE16_ROWS);
   }
-  // The decode reported the table it wrote, and wrote the reference's bytes.
   void requireWritten(const PreparedInput &reported, const MetalBuffer &hidden,
                       const std::string &what) const {
     require(reported.layout == layout && reported.source.sameView(hidden),
@@ -829,11 +736,8 @@ std::string caseName(const char *test, const GdnShape &shape, uint32_t lanes, Li
          (layout == LinearInput::Plain ? " plain" : " Table16");
 }
 
-// A lane's result depends on its retained prefix, not its position in a
-// batch or whether other lanes ran while it was idle. Compare ten changing
-// batches against one-lane submissions, including repeated partial/full
-// acceptance and both cells' tapes. Each storage lane keeps its own cells
-// while the batch shrinks, reorders and later rejoins it.
+// A lane's result depends on its retained prefix alone: ten batches that shrink, reorder and rejoin lanes against
+// one-lane submissions.
 void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool float32,
                          GdnHeadOrder order, LinearInput layout) {
   Fixture batched(backend, shape, kMaxLanes, float32);
@@ -844,8 +748,7 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
                            (float32 ? " f32 norm" : " bf16 norm") +
                            (order == GdnHeadOrder::Tiled ? " tiled" : " grouped");
   constexpr std::array widths{4U, 2U, 3U, 1U, 4U};
-  // No rows are pending initially. Later, poison only the rejected suffix
-  // of each step's tape; reading beyond its retained prefix must fail.
+  // Later only the rejected suffix of each tape is poisoned: a read beyond the retained prefix must fail.
   batched.fillTapes(0xFF);
   for (uint32_t cycle = 0; cycle < 10; ++cycle) {
     const uint32_t lanes = widths[cycle % widths.size()];
@@ -935,8 +838,7 @@ void fusedPreparation(MetalBackend &backend, const GdnShape &shape, uint32_t lan
   Fixture fixture(backend, shape, lanes, float32);
   const PreparedTables tables(backend, layout, shape.valueHeads * shape.headDimension, lanes);
   CommandGraph reference;
-  // Without scratch the table cannot be written: GDN refuses it before it
-  // encodes anything.
+  // Without scratch the table cannot be written.
   rejects(
       [&] {
         GDN::addDecode(reference, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(),
@@ -949,7 +851,6 @@ void fusedPreparation(MetalBackend &backend, const GdnShape &shape, uint32_t lan
           what + " plain kernel claimed a table");
   tables.addReference(reference, fixture.hidden);
   (void)backend.submitCommandAsync(reference.dispatches()).wait();
-  // The active lanes' bf16 hidden rows.
   std::vector<uint8_t> expected(uint64_t{lanes} * kRows * tables.width * 2);
   std::memcpy(expected.data(), fixture.hidden.contents(), expected.size());
   fixture.clear();
@@ -970,10 +871,7 @@ void fusedPreparation(MetalBackend &backend, const GdnShape &shape, uint32_t lan
   for (uint32_t lane = 0; lane < lanes; ++lane) checkFirstStep(fixture, 0, lane);
 }
 
-// The tiled head order only moves each value head's output block: the tiled
-// output, and the table prepared from it in the same dispatch, are the
-// grouped output with head h at (h % heads per key) * key heads + h / heads
-// per key, byte for byte.
+// The tiled order moves value head h's block to (h % heads per key) * key heads + h / heads per key, and nothing else.
 void tiledHeadOrder(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, LinearInput layout,
                     bool float32) {
   Fixture fixture(backend, shape, lanes, float32);
@@ -1016,12 +914,7 @@ void tiledHeadOrder(MetalBackend &backend, const GdnShape &shape, uint32_t lanes
           what + " output is not the grouped output in tiled head order");
 }
 
-// Each buffer the decode of `lanes` lanes reaches, at its extent and one
-// element short. The decode in the last layer reads each lane's rows of the
-// packed projection up to its last row's alpha, writes its hidden rows and
-// the out-projection's table, and reaches each lane's states to the end of
-// that layer's state and both its cells' tapes to the end of that layer's
-// tape.
+// Each buffer a decode reaches is refused one element short.
 void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput layout, bool float32,
                    uint32_t lanes) {
   constexpr uint32_t layer = kLayers - 1;
@@ -1069,19 +962,14 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
                     changed.linearScratch.*member = buffer;
                     encodeDecode(graph, changed, production);
                   });
-  // Each running lane's current and next states, to the end of the last
-  // layer's state: its recurrent state in the production layout (Cell), and
-  // its convolution rows in a layout that puts them after every recurrent
-  // state (layer 0's rows, the recurrent states, layer 1's rows). The
-  // fixture's cells hold either layout.
+  // In the production layout the recurrent state ends a cell; in the other one the convolution rows do.
   const uint64_t carried = uint64_t{fixture.cell.layout.convolutionHistory} * shape.convolutionDimension * 2,
                  recurrent = uint64_t{width} * shape.headDimension * 4;
   const GdnStateStrides convolutionLast{carried + kLayers * recurrent, recurrent, carried,
                                         GdnStateFormat::Float32};
   // A bf16 state's cells reach half as far into each layer's state.
   const GdnStateStrides narrow = Cell(shape, GdnStateFormat::BFloat16).strides();
-  // A lane's cell with `buffer` as its state or tape (`part`), the cell
-  // before the step or after it (`next`).
+  // `part` of the cell before the step or after it (`next`).
   const auto requireCells = [&](MetalBuffer LaneCell::*part, const char *what, uint64_t bytes, uint64_t element,
                                 bool next, GdnStateStrides strides) {
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -1106,16 +994,8 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
 
 }
 
-// The decode gate (gdn_decode_gate, decode/gdn.metal) reproduces the prefill
-// gate (gdn_gate_phase, common/gdn_primitives.h) bit for bit from the same
-// recurrent rows. Both recurrences produce those rows exactly here: a_scale 0
-// makes every decay one, convolution weights only on the query channels'
-// current input make the keys and values zero, and at token t every key
-// head's query input is one on columns 7 t and 127, which the RMS norm and
-// its scale turn into 1/16 on both. Every recurrent row is then a state
-// column over 16, which is exact for a state of bf16 values that is zero in
-// column 127. The prefill's rows, both decays and the decode's unchanged
-// state confirm that before the hidden rows of every lane are compared.
+// gdn_decode_gate must give gdn_gate_phase's bits from the same recurrent rows, which both recurrences produce exactly
+// here: decays of one, zero keys and values, and queries that pick a state column over 16.
 void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float32, GdnHeadOrder order) {
   const std::string what = std::string("gate parity vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : "") + (order == GdnHeadOrder::Tiled ? " tiled" : "");
@@ -1157,12 +1037,13 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
 
   const auto buffer = [&](uint64_t bytes) { return sharedBuffer(backend, bytes); };
   const uint64_t valueRows = uint64_t{kRows} * valueWidth * 2;
+  static_assert(kRows <= SPLASH_GDN_BLOCK_ROWS, "a block holds the rows");
   GdnPrefillBuffers prefill{{},
                             fixture.convWeights,
                             {},
                             buffer(uint64_t{kCarried} * shape.convolutionDimension * 2),
-                            buffer(uint64_t{kRows} * 2 * keyWidth * 2),
-                            buffer(valueRows),
+                            buffer(uint64_t{SPLASH_GDN_BLOCK_ROWS} * 2 * keyWidth * 2),
+                            buffer(uint64_t{SPLASH_GDN_BLOCK_ROWS} * valueWidth * 2),
                             fixture.decayWeights,
                             fixture.timeBias,
                             buffer(uint64_t{kRows} * shape.valueHeads * 4),
@@ -1204,15 +1085,8 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
   }
 }
 
-// Lanes 0, 1 and 2 take blocks of 7, 5 and 2 rows at rows 0, 8 and 13 of a
-// step's 16 rows, the last two in one table tile, rows 7 and 15 of no lane,
-// and their next steps fold 5, 3 and 2. Over two steps of every layer from
-// the same inputs, the packed step leaves each lane's state cells, tape and
-// hidden rows as its block run alone does (a one-lane step of exactly its
-// rows from row 0, in buffers of its own), byte for byte, and the
-// out-projection table the reference preparation of those hidden rows; a
-// lane's tape rows past its block's rows, poisoned, and the hidden rows of no
-// lane stay as they were.
+// Lanes of 7, 5 and 2 rows at rows 0, 8 and 13, two in one table tile, rows 7 and 15 of no lane: two steps leave each
+// lane what its block leaves alone, and the rows of no lane and past a block as they were.
 void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, GdnHeadOrder order, LinearInput layout,
                   GdnStateFormat format) {
   constexpr uint32_t kBlocks = 3, kStepRows = 16;
@@ -1227,7 +1101,7 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
   Fixture packed(backend, shape, kBlocks, float32), alone(backend, shape, kBlocks, float32);
   for (Fixture *fixture : {&packed, &alone}) {
     if (format == GdnStateFormat::BFloat16) {
-      // The fixture's fp32 states rounded to bf16, in the cells' bf16 layout.
+      // The fixture's fp32 states rounded to bf16.
       const uint64_t elements = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension;
       for (const LaneCell &laneCell : fixture->current) {
         auto *bytes = static_cast<uint8_t *>(laneCell.state.contents());
@@ -1257,7 +1131,6 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
         fixture->fillPacked();
         fixture->clear();
       }
-    // Each lane's rows of the packed step are its rows of `alone`.
     for (uint32_t layer = 0; layer < kLayers; ++layer)
       for (uint32_t lane = 0; lane < kBlocks; ++lane)
         std::memcpy(static_cast<uint8_t *>(packed.packedLayer[layer].contents()) + kFirst[lane] * packedRowBytes,
@@ -1302,7 +1175,6 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
       require(!std::memcmp(packed.hiddenRow(0, kFirst[lane], 0), alone.hiddenRow(lane, 0, 0),
                            kBlockRows[lane] * hiddenRowBytes),
               label + ": hidden rows differ from the block's alone");
-      // Each field of the step's tape past the block's rows.
       for (uint32_t layer = 0; layer < kLayers; ++layer)
         for (const auto &[offset, rowBytes] : packed.tapeFields()) {
           const uint8_t *first = packed.tapeLayer(packed.next[lane].tape, layer) + offset + kBlockRows[lane] * rowBytes;
@@ -1313,8 +1185,6 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
     }
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
       require(sameTapes(packed, alone, lane), where + ": tapes differ from the blocks' alone");
-    // The hidden rows of no lane, those of the step's (7 and 15) and those
-    // past it, stay as they were.
     for (uint32_t row = 0; row < kMaxLanes * kRows; ++row) {
       bool laid = false;
       for (uint32_t lane = 0; lane < kBlocks; ++lane)
@@ -1326,13 +1196,11 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
   }
 }
 
-// A tree of a block's rows (metal/abi/VerifyTree.h): each row's parent
-// before it, the anchor's none.
+// Each row's parent before it (metal/abi/VerifyTree.h).
 struct BlockTree final {
   std::vector<uint32_t> parent;
 
   [[nodiscard]] uint32_t rows() const { return static_cast<uint32_t>(parent.size()); }
-  // The rows from the anchor down to `row`.
   [[nodiscard]] std::vector<uint32_t> path(uint32_t row) const {
     std::vector<uint32_t> rows{row};
     while (rows.front()) rows.insert(rows.begin(), parent[rows.front()]);
@@ -1348,7 +1216,7 @@ struct BlockTree final {
             .parent = static_cast<uint16_t>(row ? parent[row] : SPLASH_TREE_ROOT),
             .depth = static_cast<uint16_t>(path(row).size() - 1)};
   }
-  // The rows below `rows` that are no such row's parent.
+  // The rows below `below` that are no such row's parent.
   [[nodiscard]] std::vector<uint32_t> leaves(uint32_t below) const {
     std::vector<uint32_t> result;
     for (uint32_t row = 0; row < below; ++row)
@@ -1358,8 +1226,7 @@ struct BlockTree final {
   }
 };
 
-// A tree of `rows` rows whose row r hangs off one of the `reach` rows before
-// it, drawn from `random`.
+// Row r hangs off one of the `reach` rows before it.
 BlockTree randomTree(Random &random, uint32_t rows, uint32_t reach) {
   BlockTree tree{{0}};
   for (uint32_t row = 1; row < rows; ++row) {
@@ -1370,8 +1237,6 @@ BlockTree randomTree(Random &random, uint32_t rows, uint32_t reach) {
   return tree;
 }
 
-// A step of every layer of `fixture`'s lanes, of blocks `blocks`, over cells
-// of `cell`'s strides.
 void decodeStep(MetalBackend &backend, const Fixture &fixture, const Cell &cell,
                 std::span<const GdnDecodeBlock> blocks) {
   CommandGraph graph;
@@ -1385,7 +1250,6 @@ void decodeStep(MetalBackend &backend, const Fixture &fixture, const Cell &cell,
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
-// Every field of tape row `row` of one layer of a cell's tape.
 std::vector<uint8_t> tapeRow(const Fixture &fixture, const MetalBuffer &tape, uint32_t layer, uint32_t row) {
   const GdnShape &shape = fixture.shape;
   std::vector<uint8_t> bytes;
@@ -1400,8 +1264,7 @@ std::vector<uint8_t> tapeRow(const Fixture &fixture, const MetalBuffer &tape, ui
   return bytes;
 }
 
-// The fixture's fp32 cells' recurrent states rounded to bf16, in place, in
-// the layout of `narrow`'s cells (raggedBlocks).
+// The fp32 cells' recurrent states rounded to bf16 in place, in `narrow`'s layout.
 void narrowCells(Fixture &fixture, const Cell &narrow) {
   const uint64_t elements =
       uint64_t{fixture.shape.valueHeads} * fixture.shape.headDimension * fixture.shape.headDimension;
@@ -1416,18 +1279,8 @@ void narrowCells(Fixture &fixture, const Cell &narrow) {
   }
 }
 
-// The lanes take blocks of 16, 5, 9, 12, 5, 6, 5 and 6 rows in turn, packed
-// from row 0 (a step's 64 at eight lanes), each block a random tree whose rows
-// 1 and 2 are the anchor's children, so that a path past row 2 skips a row;
-// the next step's blocks of 6, 5, 7, 5, 12, 9, 5 and 15 rows in turn fold each
-// lane's path to its deepest leaf of the first step's tree, which reaches past
-// row 2 (row 4 hangs off row 1 or later). Over both steps of every layer, each
-// lane's state cells, tape and hidden rows are its blocks' run alone (one-lane
-// steps of its trees from row 0, in buffers of their own), byte for byte, and
-// the hidden rows past the last block's stay zero. Every tree row
-// of no block's row holds 0xFF, whose ancestors read as a chain's, so a lane
-// that took its tree rows at another row than its first (lanes 2 and 3 of
-// the first step, at lane x 16) runs another lane's tree or a chain.
+// Random trees of each lane's own size, packed: two steps leave each lane what its blocks leave alone. The tree rows
+// of no block hold 0xFF, which reads as a chain, so a lane that took its tree at another row would differ.
 void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format) {
   constexpr std::array<std::array<uint32_t, 8>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
   const std::string what = std::string("ragged trees vh") + std::to_string(shape.valueHeads) +
@@ -1445,7 +1298,6 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   const auto view = [&](const MetalBuffer &buffer, uint64_t offset, uint64_t bytes) {
     return backend.view(buffer, offset, bytes);
   };
-  // Each lane's accepted path of its first step's tree.
   std::array<uint32_t, kMaxLanes> accepted{};
   for (uint32_t step = 0; step < 2; ++step) {
     const std::string where = what + " step " + std::to_string(step);
@@ -1472,7 +1324,6 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
         static_cast<TreeRow *>(packed.tree.contents())[first[lane] + row] = trees[lane].node(row);
         static_cast<TreeRow *>(alone.tree.contents())[lane * kRows + row] = trees[lane].node(row);
       }
-      // Each lane's rows of the packed step are its rows of `alone`.
       for (uint32_t layer = 0; layer < kLayers; ++layer)
         std::memcpy(static_cast<uint8_t *>(packed.packedLayer[layer].contents()) + first[lane] * packedRowBytes,
                     alone.packedRow(layer, lane, 0), blockRows[lane] * packedRowBytes);
@@ -1524,13 +1375,8 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   std::cout << what << ": lanes of 16, 5, 9 and 12 rows of trees, then of 12, 9, 5 and 16, each as alone\n";
 }
 
-// A hidden row, every value head's, against another kernel's or step's of the
-// same token, which sum the same terms in another order: within three units
-// (over 64 lanes' trees one value in tens of millions ran three off, the rest
-// of its head within two), or where a recurrent value cancels, the fp32 error
-// of its sum relative to its head's largest value: a 512th of it (one value of
-// a row ran 3.4 units off in 10^6, the rest of its head exact). Returns the
-// values that differ.
+// Two kernels that sum the same terms in another order differ by at most three units or, where a value cancels, a 512th
+// of its head's largest value. Returns the values that differ.
 uint64_t requireCloseRow(const uint16_t *got, const uint16_t *expected, const GdnShape &shape, const std::string &what) {
   uint64_t inexact = 0;
   for (uint32_t head = 0; head < shape.valueHeads; ++head, got += kHeadDim, expected += kHeadDim) {
@@ -1544,18 +1390,8 @@ uint64_t requireCloseRow(const uint16_t *got, const uint16_t *expected, const Gd
   return inexact;
 }
 
-// The rows of a tree block each compute what the chain of their path
-// computes: four lanes of random trees of `blockRows` rows (the last holding
-// only its first rows, the rest of no lane) from the same states, each a step
-// of every layer, on the kernels of eight rows or of sixteen.
-// Each row's tape row is the last tape row of its path run as a chain (a
-// lane of its own from the same state, its packed rows the path's), bit for
-// bit, and its hidden row that chain's last within their sums' rounding: a
-// short chain advances the state row by row, the tree reads the state before
-// the block through its query carried up the path (gdn_decode_transform). A
-// row of no lane's hidden row stays as it was. The next step, folding each lane's
-// deepest path, leaves the cells, tape and hidden rows that folding the
-// chain of that path leaves, bit for bit.
+// Each row of a tree computes what the chain of its path does: the tape bit for bit, the hidden row within its sums'
+// rounding, and the next step's fold of the deepest path bit for bit.
 void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
               uint32_t blockRows) {
   const std::string what = std::string("tree rows vh") + std::to_string(shape.valueHeads) +
@@ -1566,8 +1402,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   Random random(0x7EE5 + shape.valueHeads + float32 + 2 * narrow + blockRows);
   Fixture tree(backend, shape, kMaxLanes, float32);
   if (narrow) narrowCells(tree, cell);
-  // Narrow and wide trees in turn, and chains whose last row is their second
-  // last's sibling; the last lane holds only its first rows.
+  // Narrow and wide trees in turn, and chains whose last two rows are siblings; the last lane holds fewer rows.
   std::vector<BlockTree> trees;
   for (const uint32_t reach : tiled(std::array{3u, blockRows, 1u, 4u, 2u, blockRows, 3u, 4u}, kMaxLanes)) {
     trees.push_back(randomTree(random, blockRows, reach));
@@ -1586,7 +1421,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
   uint64_t compared = 0, inexact = 0;
-  // A chain lane of `chain` runs the path of `leaf` of tree lane `lane`.
+  // Chain lane `laneOfChain` runs the path of `leaf` of tree lane `lane`.
   const auto runPath = [&](Fixture &chain, uint32_t lane, uint32_t laneOfChain, uint32_t leaf) {
     const std::vector<uint32_t> path = trees[lane].path(leaf);
     chain.blocks[laneOfChain].rows = static_cast<uint32_t>(path.size());
@@ -1609,8 +1444,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
       compared += hiddenRowBytes / 2;
     }
   };
-  // Each lane's deepest leaf first, one chain lane a tree lane, then the
-  // other leaves and the anchor alone, a block of one row, some at a time.
+  // Each lane's deepest leaf first, then the other leaves and the anchor alone, some at a time.
   std::array<uint32_t, kMaxLanes> deepest{};
   std::vector<std::pair<uint32_t, uint32_t>> others;
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
@@ -1637,7 +1471,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
     for (uint32_t index = 0; index < count; ++index)
       comparePath(leaves, others[first + index].first, index, others[first + index].second);
   }
-  // The rows past the last lane's, of no lane, stay as they were.
+  // The rows of no lane stay as they were.
   for (uint32_t row = held.back(); row < blockRows; ++row) {
     const uint16_t *hidden = tree.hiddenRow(kMaxLanes - 1, row, 0);
     require(std::all_of(hidden, hidden + hiddenRowBytes / 2, [](uint16_t value) { return value == 0; }),
@@ -1645,8 +1479,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   }
   require(inexact * 50 <= compared, what + ": more than 2% of tree rows' hidden values differ from their paths'");
 
-  // The next step folds each tree lane's deepest path, the chain lane the
-  // same rows of its own step, both over chains of the same new rows.
+  // The next step folds each deepest path, over chains of the same new rows.
   std::array<uint32_t, kMaxLanes> treePaths{}, chainPaths{};
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
     treePaths[lane] = trees[lane].ancestors(deepest[lane]);
@@ -1677,14 +1510,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   std::cout << what << ": " << inexact << " of " << compared << " hidden values off their paths' by rounding\n";
 }
 
-// A step of eight rows a lane after one of sixteen: the 8-row kernels fold a
-// lane's pending path of at most eight rows by its rows, which may lie past
-// row 7 of the block before (GDN::addDecode takes them for it). Each lane's
-// 16-row tree accepts the path of its last row past row 7 whose path holds
-// at most eight rows, and a lane of the same state runs that path as a
-// chain; the step of eight new rows a lane after each, folding the tree's
-// path or the chain's rows, on the 8-row kernels, leaves the same cells, tape
-// and hidden rows, bit for bit.
+// The 8-row kernels fold a pending path of at most eight rows by its rows, which may lie past row 7 of a 16-row block.
 void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
   constexpr uint32_t kNarrowRows = SPLASH_GDN_NARROW_ROWS;
   const std::string what = std::string("8-row fold of a 16-row path vh") + std::to_string(shape.valueHeads) + " " +
@@ -1720,8 +1546,6 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   }
   chain.chains();
   decodeStep(backend, chain, cell, chain.blocks);
-  // The next step of eight new rows a lane, which folds the tree's paths and
-  // the chains' rows, on the 8-row kernels.
   for (Fixture *fixture : {&tree, &chain}) {
     std::swap(fixture->current, fixture->next);
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
@@ -1762,14 +1586,8 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   std::cout << '\n';
 }
 
-// A 16-row chain is two 8-row steps of the same rows with an fp32 state, on
-// the 8-row kernels against the 16-row ones: the first step's rows are the
-// chain's first eight bit for bit; the step after it, which folds them in and
-// convolves the next eight over their tape, gives its last eight, their tape
-// rows bit for bit and their hidden rows within their sums' rounding, read
-// from the state after eight rows where the chain reads the one before them;
-// and a step after either, folding what each left pending, leaves the same
-// cells, tape and rows bit for bit.
+// A 16-row chain is two 8-row steps of the same rows: states and tapes bit for bit, the last eight hidden rows, read
+// from another state, within their sums' rounding.
 void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   const std::string what = std::string("chain halves vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : " bf16 norm");
@@ -1785,8 +1603,7 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
   decodeStep(backend, whole, cell, whole.blocks);
-  // Each lane's first eight rows, then its next eight as the next step's
-  // first.
+  // Each lane's first eight rows, then its next eight as the next step's first.
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) halves.blocks[lane].rows = kHalf;
   decodeStep(backend, halves, cell, halves.blocks);
   std::vector<uint8_t> firstHidden(static_cast<const uint8_t *>(halves.hidden.contents()),
@@ -1824,7 +1641,6 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
                                           static_cast<const uint8_t *>(halves.hidden.contents()) +
                                               halves.hidden.sizeBytes());
   requireRows(halves, secondHidden, kHalf, "second");
-  // A step after each, of the same new rows.
   pending.fill(kRows);
   whole.advance(pending);
   pending.fill(kHalf);
@@ -1849,13 +1665,8 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
             << uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2 << " hidden values of the second off by rounding\n";
 }
 
-// Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what
-// threadgroups of eight leave, bit for bit: three steps of every layer over
-// `lanes` lanes whose blocks are 1 to `cap` rows, a random tree on even lanes
-// and a chain on odd ones, each step after the first folding the path to a
-// random row of the lane's block before it (past eight rows of a 16-row
-// block's on the 16-row kernels). The state cells, the tape, the hidden rows
-// and, on Table16, the out-projection's table and sums.
+// Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what those of eight leave, bit for bit, over three
+// steps of random trees on even lanes and chains on odd ones.
 void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
                        LinearInput layout, uint32_t lanes, uint32_t cap) {
   const std::string what = caseName("sixteen simdgroups", shape, lanes, layout) +
@@ -1951,16 +1762,13 @@ void rejectsInvalid(MetalBackend &backend) {
                          LinearInput::Plain, simdgroups);
         },
         "invalid GDN decode geometry", "a GDN decode of neither 8 nor 16 simdgroups was accepted");
-  // Sixteen simdgroups where a step's threadgroups, a value head of a lane
-  // each, are no more than the cores: the 35B's 32 heads of one lane on 32
-  // cores, not of two lanes, nor on 20 cores; never where the device takes 8.
+  // Sixteen where a step's threadgroups, a value head of a lane each, are no more than the cores.
   const GdnShape vh32{16, 32, 128, 8192, 12544};
   require(GDN::decodeSimdgroups(vh32, 1, 32, 16) == 16 && GDN::decodeSimdgroups(vh32, 2, 32, 16) == 8 &&
               GDN::decodeSimdgroups(vh32, 1, 20, 16) == 8 && GDN::decodeSimdgroups(vh32, 2, 80, 16) == 16 &&
               GDN::decodeSimdgroups(vh32, 1, 32, 8) == 8,
           "the GDN decode simdgroups law missed a step's share of the cores");
-  // A lane cap of no rows or past a verify block's, and fewer of the step's
-  // rows than its lanes.
+  // A lane cap of no rows or past a verify block's, and fewer rows than lanes.
   for (const auto &[cap, rows] : {std::pair{0U, kRows}, std::pair{kRows + 1, kRows}, std::pair{kRows, 0U}})
     rejects(
         [&] {
@@ -1970,7 +1778,7 @@ void rejectsInvalid(MetalBackend &backend) {
           encode(buffers);
         },
         "invalid GDN decode geometry", "a GDN decode took a lane cap out of range or fewer rows than lanes");
-  // A pending path of a row past a step's, or without its anchor's row.
+  // A pending path past a step's rows, or without its anchor.
   for (const uint32_t path : {chainPath(kRows + 1), 0b110U})
     rejects([&] { withPaths(std::array{path}); }, "invalid GDN decode tape",
             "a GDN decode took a pending path of no step's rows");
@@ -1991,8 +1799,7 @@ void rejectsInvalid(MetalBackend &backend) {
         encode(buffers);
       },
       "norm weight buffer holds", "bf16 norm weights were read as F32");
-  // The cells of other lanes than the step's, and a table of sets of other
-  // lanes.
+  // Cells of other lanes than the step's, and a table of sets of other lanes.
   rejects(
       [&] {
         auto buffers = fixture.decodeBuffers(0);
@@ -2002,9 +1809,7 @@ void rejectsInvalid(MetalBackend &backend) {
       "lane table holds 8 buffers, needs 4", "a GDN decode took the cells of other lanes than its step's");
   rejects([&] { (void)cellTable(std::span(fixture.current).first(2), std::span(fixture.next).first(1)); },
           "a lane table's sets hold the same lanes", "a lane table of sets of other lanes was built");
-  // A fold takes one to all of a step's rows of every layer, from a tape
-  // that holds their layers, into a cached cell as large as the state's,
-  // whose layers each hold a layer's codes.
+  // A fold takes one to all of a step's rows of every layer, into a cell whose layers each hold a layer's codes.
   const MetalBuffer retainedRows = sharedBuffer(backend, 4);
   const GdnFoldBuffers fold{fixture.next[0].state, fixture.next[0].tape, retainedRows, fixture.current[0].state};
   const uint64_t codes = fixture.cell.layout.cachedRecurrentLayerBytes();
@@ -2029,28 +1834,17 @@ void rejectsInvalid(MetalBackend &backend) {
   require(graph.empty(), "invalid GDN request partially encoded a graph");
 }
 
-// A fold of the first rows of a step's retained path alone (GDN::addFold)
-// stores the state the lane's next step holds when the lane retained those
-// rows as a cached state stores it, bit for bit, in every layer: the
-// convolution rows, and the codes the codec makes of the recurrent state as
-// the lane's cell holds it (StateCodecReference.hpp), over either state
-// format, for each count of a chain's rows and of a tree's path that skips
-// rows, as a capture on a branch takes it. The step folds rows of the one
-// before it, so a fold from the state it started from, or from the earlier
-// step's tape, stores another state. A lane whose path holds fewer rows
-// leaves the fold's cell as it was.
+// GDN::addFold of a path's first rows stores the state the lane's next step holds after it retained those rows, for a
+// chain and for a path that skips rows; a path of fewer rows leaves the cell as it was.
 void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
   const std::string what =
       "fold vh" + std::to_string(shape.valueHeads) + " " + std::string(formatName(format));
-  // Over the first norm type the shape's families store: the fold reads the
-  // tape the step wrote, whichever norms gave its rows.
+  // The fold reads the tape alone, whichever norms gave its rows.
   Fixture fixture(backend, shape, 1, familyNorms(shape).front());
   const Cell cell(shape, format);
   const uint64_t carried = uint64_t{kCarried} * shape.convolutionDimension * 2;
   const uint64_t recurrent =
       uint64_t{shape.valueHeads} * kHeadDim * kHeadDim * elementBytes(format);
-  // The state before the steps: random convolution rows and recurrent
-  // states in the cell's format.
   Random random(0xF01D + shape.valueHeads);
   auto *start = static_cast<uint8_t *>(fixture.current[0].state.contents());
   for (uint32_t layer = 0; layer < kLayers; ++layer) {
@@ -2075,8 +1869,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
                            LinearInput::Plain);
     }
   };
-  // The step before it leaves its rows on the next cell's tape; the step,
-  // over new rows, folds three of them and leaves its own on the other's.
+  // The step folds three rows of the one before, so that a fold from the wrong state or tape differs.
   CommandGraph before;
   addStep(before, fixture.current[0], fixture.next[0], 0);
   (void)backend.submitCommandAsync(before.dispatches()).wait();
@@ -2089,18 +1882,15 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
 
   const uint64_t cached = cell.layout.cachedCellBytes();
   const MetalBuffer retainedRows = sharedBuffer(backend, 4), fold = sharedBuffer(backend, cached);
-  // A cached state in the running format (--cached-states exact): a lane's cell.
+  // A cached state in the running format (--cached-states exact).
   const MetalBuffer exactFold = sharedBuffer(backend, cell.bytes);
-  // The next step's cells: the state the step wrote, copied, beside the
-  // step's tape, and a cell of its own, where it leaves its rows, so that
-  // the earlier step's rows stay for the step to run again.
+  // The state the step wrote is copied beside its tape, so that the step can run again.
   const LaneCell current{sharedBuffer(backend, cell.bytes), fixture.next[0].tape};
   const LaneCell next{sharedBuffer(backend, cell.bytes), sharedBuffer(backend, cell.layout.tapeBytes())};
   const auto bytes = [](const MetalBuffer &buffer, uint64_t offset) {
     return static_cast<const uint8_t *>(buffer.contents()) + offset;
   };
-  // The fold of the first `rows` rows of the path `retained` against the
-  // lane's next step after it retained `first`, those rows.
+  // The fold of `rows` rows of the path `retained` against the next step after it retained `first`, those rows.
   const auto check = [&](uint32_t rows, uint32_t retained, uint32_t first, const std::string &where) {
     std::memset(fold.contents(), 0xA5, cached);
     std::memset(exactFold.contents(), 0xA5, cell.bytes);
@@ -2126,7 +1916,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
       const uint64_t rowsAt = layer * cell.convLayerBytes;
       require(!std::memcmp(bytes(fold, rowsAt), bytes(next.state, rowsAt), carried),
               where + ": the fold's convolution rows are not the next step's");
-      // The next step's recurrent state, widened where the cell holds bf16.
+      // Widened where the cell holds bf16.
       const uint8_t *stateAt = bytes(next.state, cell.convBytes + layer * cell.recurrentLayerBytes);
       std::vector<float> values(uint64_t{valueRows} * kHeadDim);
       for (uint64_t index = 0; index < values.size(); ++index)
@@ -2148,10 +1938,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
     for (const uint32_t count : {rows - 1, rows, kRows})
       check(rows, chainPath(count), chainPath(rows),
             what + " of " + std::to_string(rows) + " rows, " + std::to_string(count) + " retained");
-  // The step again over the same rows as a tree whose deepest path skips a
-  // branch at every third row: a fold of its path's first rows, for a path
-  // of fewer, as many and more, folds the path's rows of the tape, not the
-  // step's first.
+  // A tree whose deepest path skips a branch at every third row: the fold must take the path's rows, not the first.
   static_assert(kRows == 16, "the tree's rows");
   const BlockTree branched{{0, 0, 0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14}};
   for (uint32_t row = 0; row < kRows; ++row) static_cast<TreeRow *>(fixture.tree.contents())[row] = branched.node(row);
@@ -2171,18 +1958,8 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
             << ": each count of a chain's rows and of a branched path's folds to the codes of the next step's state\n";
 }
 
-// Lane cells packed back to back in one buffer, as no two allocations are,
-// each of the state format's own layout, its tape right after its state, a
-// lane's current cell first, with a guard page after the last: a step of every
-// layer writes each layer's carried convolution rows and recurrent state in
-// its next cell and its block's rows of each field of each layer's tape there,
-// the bytes cells in allocations of their own take, and keeps every other
-// byte, poisoned 0xFF, which is not finite as fp32 nor as bf16. Two steps of
-// random trees of 3 to 16 rows, the first folding nothing and the second each
-// lane's path to the deepest leaf of the first's tree, whose other rows on the
-// tape are poisoned too: no step, nor a fold of the path's rows alone, reads a
-// tape row off the path pending on it, nor past the rows the step that left
-// them wrote.
+// Cells back to back in one buffer with a guard page: a step writes its own ranges and keeps every other byte, and no
+// step or fold reads a tape row off its pending path. Unwritten bytes are 0xFF, not finite in either format.
 void packedCellsKeepTheirBytes(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
   const std::string what =
       "packed cells vh" + std::to_string(shape.valueHeads) + " " + std::string(formatName(format));
@@ -2207,7 +1984,7 @@ void packedCellsKeepTheirBytes(MetalBackend &backend, const GdnShape &shape, Gdn
   const auto offset = [&](const LaneCell &laneCell) {
     return static_cast<uint64_t>(static_cast<const uint8_t *>(laneCell.state.contents()) - base);
   };
-  // The ranges of a next cell a step of `rows` block rows writes, ascending.
+  // The ranges of a next cell that a step of `rows` rows writes, ascending.
   const auto writes = [&](uint32_t rows) {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     for (uint32_t layer = 0; layer < kLayers; ++layer)
@@ -2258,8 +2035,7 @@ void packedCellsKeepTheirBytes(MetalBackend &backend, const GdnShape &shape, Gdn
     require(!std::memcmp(packed.hidden.contents(), apart.hidden.contents(), packed.hidden.sizeBytes()),
             where + ": hidden rows differ from cells of their own");
     if (step) break;
-    // Each lane's path to its deepest leaf; the rows of the tape off it
-    // poisoned.
+    // Each lane's path to its deepest leaf; the tape's rows off it are poisoned.
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
       const std::vector<uint32_t> leaves = trees[lane].leaves(trees[lane].rows());
       accepted[lane] = trees[lane].ancestors(*std::max_element(leaves.begin(), leaves.end(), [&](uint32_t a, uint32_t b) {
@@ -2276,7 +2052,6 @@ void packedCellsKeepTheirBytes(MetalBackend &backend, const GdnShape &shape, Gdn
       std::swap(fixture->current, fixture->next);
       fixture->fillPacked();
     }
-    // A fold of each lane's path alone.
     std::array<std::vector<uint8_t>, 2> folded;
     for (const auto &[fixture, bytes] : {std::pair{&packed, &folded[0]}, std::pair{&apart, &folded[1]}}) {
       CommandGraph graph;
@@ -2303,11 +2078,7 @@ void packedCellsKeepTheirBytes(MetalBackend &backend, const GdnShape &shape, Gdn
 
 } // namespace
 
-// A bf16 state's decode computes as the fp32 state's does. From recurrent
-// states of the same bf16 values, a first step and a second that folds each
-// count of the first's rows leave the fp32 decode's tape, hidden rows and
-// out-projection table byte for byte and its convolution rows, and store its
-// recurrent state rounded to nearest even.
+// From states of the same bf16 values a bf16 decode gives the fp32 decode's rows, and its state rounded to even.
 void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, bool float32,
                  LinearInput layout) {
   const std::string where = caseName("bf16 state", shape, lanes, layout) + (float32 ? " f32 norm" : "");
@@ -2316,7 +2087,6 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   const uint64_t elements = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension;
   std::optional<PreparedTables> tables;
   if (layout != LinearInput::Plain) tables.emplace(backend, layout, shape.valueHeads * shape.headDimension, lanes);
-  // The bf16 cells, each tape zero.
   std::array<LaneCell, kMaxLanes> current, next;
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
     for (LaneCell *cell : {&current[lane], &next[lane]}) {
@@ -2331,8 +2101,7 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
     return reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(cell.state.contents()) + narrow.convBytes +
                                         layer * narrow.recurrentLayerBytes);
   };
-  // The bf16 cells take the fp32 cells' convolution rows and recurrent states
-  // rounded, which the fp32 cells then hold as well.
+  // Both hold the fp32 cells' states rounded to bf16.
   const auto roundStates = [&] {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
       std::memcpy(current[lane].state.contents(), fixture.current[lane].state.contents(), narrow.convBytes);
@@ -2402,7 +2171,7 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   };
   roundStates();
   step("first step");
-  // As in runDecode, lane l retains 1 + (base + l - 1) % 8 rows of the first.
+  // As in runDecode.
   std::array<uint32_t, kMaxLanes> retained{};
   fixture.advance(retained);
   std::swap(current, next);
@@ -2426,9 +2195,7 @@ int main(int argc, char **argv) {
       for (const uint32_t lanes : {1U, kMaxLanes})
         for (const bool float32 : familyNorms(shape))
           bufferExtents(backend, shape, LinearInput::Table16, float32, lanes);
-    // Table16 feeds the register tile after norms that are F32 (a GGUF's, in
-    // tiled head order) or bf16 (an MLX target's, grouped), each norm type
-    // the shape's families store.
+    // Table16 feeds the register tile, with each norm type and head order the shape's families store.
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : checkedLanes(kMaxLanes)) {
         for (const bool float32 : familyNorms(shape))

@@ -4,8 +4,8 @@ An assembly is models/.resolved/<SHA-256 of its record>: links to its source
 snapshots' files (hub.py) and to metadata derived from a GGUF
 (models/.metadata/<key>), and model.json, the record naming its sources and
 the identity of every linked file. It never changes once published.
-Selection links point to assemblies; one that no selection links and no
-server holds is collected.
+Selection links name assemblies, each by a path from its own folder; one that
+no selection links and no server holds is collected.
 
 The paths an assembly links, and what reads each:
   config.json            the target configuration: the MLX config.json, or
@@ -51,6 +51,8 @@ from pathlib import Path
 
 from . import families, gguf, hub, models
 
+# What the name of a component selection begins with (component_link).
+COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
@@ -64,16 +66,14 @@ RECORD_KEYS = {
     "sources",
     "files",
 }
-# A text-only assembly of a family that serves images may record why the
-# Hub's listing of its commit gave no tower Splash serves (vision_unavailable),
-# so that later starts do not ask again until the commit moves
-# (upstream._lacks_tower). One also records whether --weights auto loads any
-# of its weights in another format than the default (quantizable_weights; null
-# where the engine could not say), by which the app offers that option, and
-# what its chat template makes of the reasoning efforts (reasoning, as
-# /v1/models reports it; null where its tokenizer does not load), by which
-# the app offers Thinking's choices; an assembly made before 1.7.4 does not.
-OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
+# A record may also hold why it has no tower, families.TOWER_SOURCES as it was looked for,
+# whether --weights auto loads any weight otherwise and its template's efforts.
+OPTIONAL_RECORD_KEYS = {
+    "vision_unavailable",
+    "tower_sources",
+    "quantizable_weights",
+    "reasoning",
+}
 FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "digest"}
 # An earlier release also recorded each file's change time, which its
 # records are read without (current_file_record).
@@ -81,24 +81,17 @@ FORMER_FILE_KEYS = {"ctime_ns"}
 
 
 def build(models_root: Path, record, files, current=None) -> Path:
-    """The assembly of record, whose files map each assembly path to its
-    source file: current, the assembly a selection link names, where it
-    verifies and records the same, as one an earlier release built of the
-    same files does (_read), so that the same files keep their directory and
-    model.json, which the persistent cache's namespace digests; else an
-    existing one if it verifies, else built again."""
+    """The assembly of record and files (assembly path -> source): current where it
+    records the same, so that the persistent cache's namespace holds, else built."""
     if current is not None:
-        kept = current.resolve()
+        kept = selected(current)
         with suppress(models.ModelError, OSError):
             if verify(kept) == record:
                 return kept
     encoded = models.json_bytes(record)
 
     def write(stage):
-        for name, path in files.items():
-            link = stage / name
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(path.absolute())
+        link_files(files, stage)
         _write_durably(stage / "model.json", encoded)
 
     destination = models_root / ".resolved" / hashlib.sha256(encoded).hexdigest()
@@ -106,11 +99,17 @@ def build(models_root: Path, record, files, current=None) -> Path:
     return destination
 
 
+def link_files(files, folder):
+    """Link each of files (assembly path -> source) at its path in folder."""
+    for name, path in files.items():
+        link = folder / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(path.absolute())
+
+
 def _reuse_or_write(destination, write, check):
-    """Reuse the entry at destination if check passes; else write it with
-    write(stage) into a staging folder beside it, published by one rename and
-    checked again. Call it under the installation lock, which serializes the
-    writers of every entry."""
+    """Reuse the entry at destination if check passes, else write it in a staging folder
+    and rename; under the installation lock."""
     if destination.exists():
         try:
             check(destination)
@@ -139,15 +138,8 @@ def _write_durably(path, data):
 
 
 def file_record(path: Path, recorded=None):
-    """What model.json records of a linked file: its path, size and
-    modification time, which verify compares on every start, as the engine
-    does of a weight file it holds (WeightSource::checkUnchanged), and its
-    content digest, which verify(full=True) recomputes (_digest_of); not its
-    change time, which also moves when only its attributes change (an
-    extended attribute, a permission, another link). recorded, the record an
-    earlier assembly keeps of the file, gives the digest without reading the
-    file while it keeps the path, size and modification time recorded, as
-    verify trusts them to."""
+    """What model.json records of a linked file; recorded gives the digest while path,
+    size and modification time hold. Not the change time: attributes move it too."""
     stat = path.stat()
     record = {
         "path": str(path.absolute()),
@@ -160,13 +152,10 @@ def file_record(path: Path, recorded=None):
 
 
 def _digest(path):
-    """A Hub cache file's name in blobs/: the digest the Hub publishes for it,
-    the Git blob SHA-1 of a small file (40 hex digits) or the SHA-256 of an
-    LFS file (64). Any other file's SHA-256."""
+    """A Hub cache file's blob name, the digest the Hub publishes for it; any other
+    file's SHA-256."""
     blob = path.resolve()
-    if blob.parent.name == "blobs" and (
-        models.is_hex_digest(blob.name, 40) or models.is_hex_digest(blob.name, 64)
-    ):
+    if blob.parent.name == "blobs" and models.is_hex_digest(blob.name, 40, 64):
         return blob.name
     return models.sha256(path)
 
@@ -180,11 +169,8 @@ def _digest_of(path, digest):
 
 
 def verify(assembly: Path, *, full=False):
-    """The record of the assembly at assembly (an entry of .resolved, or a
-    selection link to one) if it verifies: model.json has the shape build
-    records, and each assembly path still links the file it records, with
-    the recorded size and modification time (with full, the recorded
-    content). Needs no Hub access."""
+    """The record of an assembly, or of what a selection link names, if its links hold
+    the files recorded; with full, by their content."""
     record = _read(assembly)
     if record is None:
         raise models.ModelError("invalid resolved model record")
@@ -193,12 +179,13 @@ def verify(assembly: Path, *, full=False):
 
 
 def verify_files(assembly, files, *, full=False, previous=None):
-    """Check the links a start uses. A derived assembly may accept retimed
-    sources after hashing them, or reuse its last verification of exactly
-    the same file and digest. Return the records checked for publication."""
+    """Check the links a start uses, hashing a retimed source once, and return the
+    records checked for publication."""
     verified = {}
     for name, entry in files.items():
         path = assembly / name
+        if path.is_symlink() and not path.exists():
+            raise models.ModelError(f"{name} is gone from {Path(entry['path']).parent}")
         stat = path.stat()
         current = entry | {"mtime_ns": stat.st_mtime_ns}
         if (
@@ -216,9 +203,8 @@ def verify_files(assembly, files, *, full=False, previous=None):
 
 
 def _read(assembly):
-    """The record in the assembly at assembly, each file's as this release
-    records it (current_file_record); None unless it has the shape build
-    writes."""
+    """The record in the assembly, each file's as this release records it; None unless
+    it has the shape build writes."""
     record = models.read_json(assembly / "model.json")
     if not _well_formed(record):
         return None
@@ -242,6 +228,12 @@ def _well_formed(record):
         set(record) - OPTIONAL_RECORD_KEYS
         == RECORD_KEYS | ({"metadata"} if gguf_target else set())
         and isinstance(record.get("vision_unavailable", ""), str)
+        and type(record.get("tower_sources", 1)) is int
+        and (
+            "tower_sources" not in record
+            or "vision_unavailable" in record
+            or record.get("vision_format") != "none"
+        )
         and isinstance(record.get("quantizable_weights"), bool | None)
         and isinstance(record.get("reasoning"), dict | None)
         and (
@@ -273,10 +265,7 @@ def _well_formed(record):
             and set(entry) - FORMER_FILE_KEYS == FILE_RECORD_KEYS
             and isinstance(entry["path"], str)
             and all(type(entry[key]) is int for key in ("bytes", "mtime_ns"))
-            and (
-                models.is_hex_digest(entry["digest"], 40)
-                or models.is_hex_digest(entry["digest"], 64)
-            )
+            and models.is_hex_digest(entry["digest"], 40, 64)
             for name, entry in files.items()
         )
     )
@@ -293,10 +282,8 @@ def _source_files(record):
 
 
 def _snapshots(record):
-    """(repository ID, commit) of each Hub source an assembly links files
-    from -> the snapshot its files lie in. Each is found from a linked file's
-    path, not the cache location: HF_HUB_CACHE may name another folder now
-    than when the assembly was built."""
+    """(repository ID, commit) of each Hub source -> the snapshot its files lie in, by
+    their paths: HF_HUB_CACHE may name another folder now."""
     sources = {
         (hub.folder_name(source["repo"]), source["revision"]): (
             source["repo"],
@@ -315,18 +302,13 @@ def _snapshots(record):
 
 
 def pins(record):
-    """The Hub snapshot of each source an assembly links files from
-    (_snapshots), with its repository ID: the snapshots its installation
-    pins."""
+    """The Hub snapshots an assembly links files from, each with its repository ID."""
     return sorted((path, repo) for (repo, _), path in _snapshots(record).items())
 
 
 def source(record, role):
-    """An assembly's source, "target", "draft" or "tokenizer" (the release
-    whose tokenizer serves a target that holds only a tiktoken one,
-    upstream.borrowed_tokenizer), read without the Hub from
-    what the assembly links: its local directory, or the snapshot its files
-    lie in (_snapshots), however the Hub cache is configured now."""
+    """An assembly's source, "target", "draft" or "tokenizer", read without the Hub from
+    what the assembly links."""
     named = record["sources"][role]
     repo, revision = named["repo"], named["revision"]
     if revision is None:
@@ -337,14 +319,62 @@ def source(record, role):
     return hub.Repository.cached(repo, revision, path)
 
 
+def selected(link: Path) -> Path:
+    """The assembly a selection link names, by its digest alone: the folders the
+    link names before it may be the models root's as it was called then."""
+    return link.parent.parent / ".resolved" / link.resolve().name
+
+
+def relink(models_root: Path):
+    """Link again, by a path from its own folder, each selection linked by the root's
+    path, as up to 1.9.1, which a rename breaks."""
+    links = models.selection_links(models_root)
+    # A root that cannot be written, or a link removed meanwhile, stays as it is.
+    with suppress(OSError):
+        if any(link.readlink().is_absolute() for link in links):
+            with models.installation_lock(models_root):
+                for link in links:
+                    if link.readlink().is_absolute() and selected(link).is_dir():
+                        models.link_selection(link, selected(link))
+
+
+def component_link(models_root: Path, base: Path) -> Path:
+    """The selection of what a start made of base's assembly with a LoRA adapter or
+    a local draft (local.py); its name tells whether that assembly is still linked."""
+    return models_root / ".selections" / (COMPONENTS + selected(base).name)
+
+
+def unlink_selection(link: Path):
+    """Drop a selection, whose assembly no server holds, and its pins, which are
+    looked up first: the link's name on disk names their owner (hub.pin_owner)."""
+    record = recorded(link)
+    snapshots = pins(record) if record else ()
+    refs = [ref for path, _ in snapshots for ref in hub.pins_of(path, link)]
+    link.unlink()
+    for ref in refs:
+        with models.freeing():
+            hub.unpin(ref)
+
+
 def recorded(link: Path):
-    """The record of the assembly a selection link names, whether or not the
-    assembly still verifies; None without a record of the shape build
-    writes."""
+    """The record of the assembly a selection link names, verified or not; None without
+    one of the shape build writes."""
     try:
         return _read(link)
     except models.ModelError:
         return None
+
+
+def reused(record, *, language_only=False, local_draft=False):
+    """The files a start takes of an installation beside its own LoRA adapter or local
+    draft, by assembly path."""
+    return {
+        name: entry
+        for name, entry in record["files"].items()
+        if not (language_only and name.startswith("vision/"))
+        and not (local_draft and name.startswith("draft/"))
+        and not name.startswith("lora/")
+    }
 
 
 def matches_hub_model(record, model):
@@ -357,17 +387,15 @@ def matches_hub_model(record, model):
 
 
 def family(path: Path):
-    """The family the assembly path names was installed as, its record's
-    (families.FAMILIES); None without a record of the shape build writes, or
-    for a family this release does not serve."""
+    """The family path's record names; None without a record, or for a family this
+    release does not serve."""
     record = recorded(path)
     return record and families.named(record["family"])
 
 
 def vocabulary(path: Path) -> int:
-    """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
+    """The vocabulary path serves: its draft's, which the engine refuses unless it is
+    its target's."""
     size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
     if type(size) is not int or size <= 0:
         raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
@@ -384,15 +412,13 @@ def _metadata_inputs(files):
 
 
 def _metadata_key(sources):
-    """The .metadata entry derived from these source file records. The same
-    content at another path or time is the same source; the adapter
-    (gguf.py) and the tokenizers library that writes tokenizer.json are part
-    of the derivation."""
+    """The .metadata entry of these source records: their content, gguf.ADAPTER and the
+    tokenizers library that writes tokenizer.json."""
     from importlib.metadata import version
 
     identity = {
         "sources": [{"bytes": s["bytes"], "digest": s["digest"]} for s in sources],
-        "adapter": models.sha256(Path(gguf.__file__)),
+        "adapter": gguf.ADAPTER,
         "tokenizers": version("tokenizers"),
     }
     return hashlib.sha256(models.json_bytes(identity)).hexdigest()
@@ -407,10 +433,8 @@ def metadata_key(file_records):
 
 
 def derived_metadata(models_root: Path, files, records):
-    """The key and the files, by assembly path, of the metadata derived from
-    the GGUF files among files (assembly path -> source file): derived once,
-    and again when its entry is damaged. records maps each source file to
-    its record (file_record). Call it under the installation lock."""
+    """The key and files, by assembly path, of the metadata derived from the GGUF files,
+    once unless its entry is damaged; under the installation lock."""
     names = _metadata_inputs(files)
     inputs = [files[name] for name in names]
     sources = [records[path] for path in inputs]
@@ -464,14 +488,8 @@ def hold_locked(assembly: Path):
 
 
 def hold(path: Path):
-    """The assembly path names, an assembly or a selection link to one, and
-    what holds it: its model.json opened under a shared lock, which keeps
-    the assembly from collect_garbage while open in this process or one that
-    inherited it. path is read under the installation lock of the models
-    root the assembly was built in, where collection runs, so the assembly
-    is never neither linked nor held; the lock needs write access to that
-    root. A ModelError refuses a path that names no assembly or cannot be
-    held."""
+    """The assembly path names, and its model.json open under a shared lock, which keeps
+    it from collect_garbage; a ModelError where it cannot be held."""
     resolved = path.resolve().parent
     if resolved.name != ".resolved":
         raise models.ModelError(f"{path} is not a model directory Splash prepared")
@@ -504,30 +522,20 @@ def is_held(assembly: Path) -> bool:
 
 
 def collect_garbage(models_root: Path, *, removed=()) -> int:
-    """Remove what no installation uses, and return the bytes this frees in
-    the Hub cache: assemblies that no selection links and no server holds,
-    with the pins in their own name (upstream.publish) and the files of
-    their Hub snapshots no remaining assembly links (hub.release); metadata
-    entries the remaining assemblies do not link; and staging an
-    interrupted installation left. Each is a directory (_directories):
-    anything else there, such as the .DS_Store Finder leaves, is not an
-    installation's. A remaining assembly whose record cannot be read links
-    files no one can tell, so then no Hub cache file goes; nor does one an
-    installation of another models root links, pinned or not, nor any while
-    one of those cannot be read (_linked_elsewhere). Call it under the
-    installation lock, where all of these are written. The assemblies in
-    removed, which a removal unlinked, go as a deletion asks; any other
-    goes as the update that replaced it leaves it, whichever collection
-    finds it: a snapshot another tool may share stays whole (hub.release).
-    It only frees space: a failure is a warning (models.freeing), and the
-    rest goes on."""
+    """Remove what no installation uses or server holds, under the installation lock, and
+    return the bytes freed in the Hub cache; removed: assemblies whose files go outright."""
     resolved, derived = models_root / ".resolved", models_root / ".metadata"
     links = models.selection_links(models_root)
-    linked = {link.resolve() for link in links}
-    # The Hub snapshot files the assemblies collected link: those in removed,
-    # and the others'; the assemblies that remain, whose pins in their own
-    # name are this root's as its links' are; the files these link, and
-    # whether their records name them all; the metadata entries they link.
+    # By their whole path: the name alone may be a repository's.
+    components = {component_link(models_root, link) for link in links}
+    for link in (models_root / ".selections").glob(COMPONENTS + "*"):
+        if link not in components and not is_held(selected(link)):
+            with models.freeing():
+                unlink_selection(link)
+    links = models.selection_links(models_root)
+    linked = {selected(link) for link in links}
+    # The files the collected assemblies link, in removed or not, then the assemblies
+    # that remain, with the files they link and the names in those files' paths.
     deleted, replaced, remaining = set(), set(), []
     kept, known, used = set(), True, set()
     for assembly in _directories(resolved.glob("*")):
@@ -549,11 +557,7 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
             paths, whole = set(), False
         known = known and whole
         kept |= paths
-        used |= {
-            path.relative_to(derived).parts[0]
-            for path in paths
-            if path.is_relative_to(derived)
-        }
+        used.update(part for path in paths for part in path.parts)
     for entry in _directories(derived.glob("*")):
         if entry.name not in used:
             with models.freeing():
@@ -561,19 +565,16 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     for stage in _directories(models_root.glob(f"*/{models.LINK_STAGING}*")):
         with models.freeing():
             shutil.rmtree(stage)
+    # A record that cannot be read may link any file: then none goes.
     if not known or not (deleted or replaced):
         return 0
-    # Another models root may link the same files without a pin, as one an
-    # earlier release installed or one of local files the Hub cache holds:
-    # what the others link stays, and where one cannot be read, all of it.
+    # Another models root may link the same files without a pin.
     elsewhere = _linked_elsewhere(models_root)
     if elsewhere is None:
         return 0
     kept |= elsewhere
     owners = {owner for path in (*links, *remaining) for owner in hub.pin_owners(path)}
-    # A failure to tell the files kept apart frees none of them. What a
-    # removal asks for goes first, so that the files the others link are
-    # told apart from another tool's by what is left (hub._holds_others).
+    # What a removal asks for goes first (hub._holds_others).
     with models.freeing():
         freed = hub.release(deleted, kept, owners)
         return freed + hub.release(replaced, kept, owners, keep_shared=True)
@@ -581,12 +582,8 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
 
 
 def _linked_elsewhere(models_root: Path):
-    """The files the installations of the other models roots this account
-    knows link (hub.known_models_roots), by their records' paths: every
-    assembly's, whether a selection links it, a server holds it or its
-    root's next collection removes it; None where a root or a record of one
-    cannot be read, or the roots cannot be told, as they may link any
-    file. An assembly that goes while it is read links nothing."""
+    """The files that assemblies of this account's other models roots link; None where a
+    root or a record cannot be read, as it may link any file."""
     roots = hub.known_models_roots()
     if roots is None:
         return None
@@ -619,12 +616,8 @@ def _linked_elsewhere(models_root: Path):
 
 
 def _linked_paths(assembly: Path):
-    """The files the record of the assembly at assembly says it links, by
-    their paths as recorded, and whether those are all of them: not where it
-    holds no files, or an entry that names no path, whose other entries'
-    paths are returned all the same. The record is read as it stands,
-    whatever else it holds, so that one this release would build again still
-    says what it links; a ModelError where it cannot be read."""
+    """The paths the record of assembly says it links, whatever else it holds, and
+    whether those are all of them."""
     files = models.read_json(assembly / "model.json").get("files")
     if not isinstance(files, dict):
         return set(), False
@@ -639,10 +632,8 @@ def _linked_paths(assembly: Path):
 
 
 def _hub_entries(record):
-    """The files an assembly links from its Hub sources' snapshots
-    (_snapshots), as its record names them: the snapshots' entries, not the
-    blobs they name. A local source's files are never among them, nor a path
-    that climbs out of its snapshot, as a record is only a file on disk."""
+    """The snapshot entries, not blobs, that record names; never a path that climbs out
+    of its snapshot."""
     snapshots = set(_snapshots(record).values())
     return {
         Path(entry["path"])

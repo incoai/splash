@@ -35,9 +35,7 @@ class OutputBudgetTests(HarnessTestCase):
         )
 
     def test_output_budget_is_a_ceiling_within_the_context_window(self):
-        # Clients such as Claude Code ask for the same limit on every turn:
-        # whichever field names the limit, a request generates up to what its
-        # prompt leaves of the window.
+        # Clients such as Claude Code ask for the same limit on every turn.
         runtime = FakeRuntime()
         harness = self.harness(runtime, max_context=10)
         for path, body in (
@@ -129,9 +127,7 @@ class OutputBudgetTests(HarnessTestCase):
                 self.assertEqual(stop_reason, expected)
 
     def test_anthropic_reports_the_context_window_when_the_engine_bounds_it(self):
-        # The engine ended the response short of max_tokens, at what the SSD
-        # cache or memory holds of the context: within the window, max_tokens
-        # 7 was not lowered.
+        # By what the SSD cache or memory holds, not by lowering max_tokens.
         harness = self.harness(
             FakeRuntime(*(Plan([[4]], reason="bounded") for _ in range(2))),
             max_context=10,

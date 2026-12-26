@@ -1,7 +1,5 @@
-"""A repository's new commit that changed a few tensors of a cached weight
-file: Repository.download takes the file from the earlier commit's copy and
-fetches only what changed (delta.update), and fetches it whole wherever that
-cannot be done, as before (#1052)."""
+"""Repository.download takes a changed weight file from an earlier commit's copy,
+fetching only what changed (delta.update)."""
 
 import contextlib
 import fcntl
@@ -50,9 +48,7 @@ CHANGED = TENSORS | {"blk.5.ffn.weight": tensor(50)}
 
 
 class UpdateTest(unittest.TestCase):
-    """REPO's commit EARLIER cached, and its commit COMMIT listed by the Hub,
-    whose ranges read_range serves, recorded, and whose files a whole
-    download (snapshot_download) writes."""
+    """REPO's commit EARLIER is cached, and its commit COMMIT is listed by the Hub."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -112,7 +108,14 @@ class UpdateTest(unittest.TestCase):
         return self.remote[name][start : start + length]
 
     def snapshot_download(
-        self, repo_id, *, revision, allow_patterns, max_workers, tqdm_class=None
+        self,
+        repo_id,
+        *,
+        revision,
+        cache_dir,
+        allow_patterns,
+        max_workers,
+        tqdm_class=None,
     ):
         """Each file linked from its blob, which is written first, whole,
         unless the Hub cache has it."""
