@@ -485,6 +485,33 @@ report. Its cache checks reuse each context's cached prefix, so they need that
 memory free: when other programs leave too little, the engine evicts cached
 prefixes and the checks fail, naming what each lookup found.
 
+## Comparing greedy Chat replies
+
+Save each probe as a JSON request for Chat Completions. With one local
+server running alone, send the probes in order, without appending turns:
+
+```sh
+python3 dev/benchmarks/greedy.py --repeat 3 request.json > build/greedy.json
+```
+
+Supply several files for an ordered sequence. The client uses port 8000
+(`--port` to change it) and `SPLASH_API_KEY`. It sets temperature zero and
+turns off streaming. Each request gets a private cache salt for the first
+three rounds, then all requests share one new salt for three more. Check
+`usage.prompt_tokens_details` for actual reuse. Each case compares against
+its first private reply, ignoring generated call IDs. The first difference
+is a zero-based character in the decoded field. Chat exposes neither raw
+output token IDs nor the target's top logits. Keep reports private because
+they include tool arguments and differing characters.
+
+Repeat with the same request files, build, target and draft revisions,
+changing only `--verify-rows auto` to `all`, then only the KV format.
+Compare the request digest, server identity, speculation counts and reply
+digests across runs. A stable wrong answer alone says nothing about cache
+reuse. A difference isolated to shared salts warrants checking cached
+boundaries, while variation with private salts merits checking verification
+shapes and [sampling](api.md) before attributing it to the model.
+
 ## Speed against other engines
 
 `dev/benchmarks/speed.py` times any server that streams an OpenAI-compatible
