@@ -365,6 +365,24 @@ void testDecodeLanesRotate() {
   }
 }
 
+void testMaskAfterEachToken() {
+  DenseSim sim;
+  sim.lane(1, 0, 1);
+  awaitFirstMask(sim, 1);
+  for (uint32_t token = 0; token < 3; ++token) {
+    require(sim.scheduler.phase(1) == Phase::WaitingMask, "decoded before the next mask arrived");
+    sim.scheduler.maskReady(1);
+    const auto plan = sim.plan();
+    require(plan.decodeStage == DecodeStage::ApplyInitialMask, "lost a one-row selection mask");
+    sim.scheduler.commit(plan, sim.in());
+    const bool last = token == 2;
+    const auto stage = last ? DecodeStage::Regular : DecodeStage::ApplyInitialMask;
+    const std::array selected{StepResult{1, 0, last, stage, 1}};
+    sim.scheduler.complete(plan, selected, {}, sim.now);
+  }
+  require(sim.scheduler.phase(1) == Phase::Completed, "final mask left the lane waiting");
+}
+
 void testMaskStagesNeverMix() {
   DenseSim sim;
   endInMaskWaits(sim);
@@ -3068,10 +3086,34 @@ void testAFirstPassDoesNotEndStarvation() {
   }
 }
 
+void testResidentPrefillChunk() {
+  test::TimedWork work(test::kDense27B);
+  const auto chunks = [&](uint32_t commandRows, uint32_t residentRows) {
+    Scheduler sched({}, {.commandRows = commandRows, .residentRows = residentRows}, work);
+    sched.submit({.id = 1, .priority = RequestPriority::Normal, .prefillTokens = 10000});
+    sched.resourcesReady(1, 0);
+    std::vector<uint32_t> result;
+    while (sched.phase(1) == Phase::Prefill) {
+      const auto plan = sched.next({});
+      require(plan && plan->kind == WorkKind::Prefill && plan->items.size() == 1, "expected single-lane prefill");
+      const uint32_t rows = plan->items[0].tokenCount;
+      result.push_back(rows);
+      sched.commit(*plan, {});
+      const StepResult step{1, rows, false, DecodeStage::Regular};
+      sched.complete(*plan, {&step, 1}, {.wallMilliseconds = 1.0}, double(result.size()));
+    }
+    return result;
+  };
+  require(chunks(4096, 4096) == std::vector<uint32_t>{4096, 4096, 1808}, "resident chunk or tail");
+  require(chunks(2048, 4096) == chunks(4096, 2048), "resident chunk exceeded command capacity");
+}
+
 constexpr test::TestCase kTests[] = {
+    {"testResidentPrefillChunk", testResidentPrefillChunk},
     {"testRealDecodeWidths", testRealDecodeWidths},
     {"testRejectedCommitCountsNothing", testRejectedCommitCountsNothing},
     {"testDecodeLanesRotate", testDecodeLanesRotate},
+    {"testMaskAfterEachToken", testMaskAfterEachToken},
     {"testMaskStagesNeverMix", testMaskStagesNeverMix},
     {"testDecodeRepaysItsShareOfContendedPrefill", testDecodeRepaysItsShareOfContendedPrefill},
     {"testExcludedLanesAreNotPlanned", testExcludedLanesAreNotPlanned},

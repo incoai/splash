@@ -8,6 +8,7 @@
 #include "engine/Json.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
+#include "engine/ResidentCache.hpp"
 #include "model/ModelDescriptor.hpp"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -132,13 +133,17 @@ void printUsage(std::string_view executable) {
       " [--decode-gap MS] [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
+      " [--cache-point-spacing TOKENS] [--cache-first oldest|newest] [--prefill-checkpoints TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
-      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
+      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N] [--output-keep-list FILE]"
+      " [--mtp-keep-list FILE] [--ane-delta on|off] [--row-bits 4] [--head-screen on|off]"
+      " [--sparse-kv-format fp8|bf16|int8|int4[,PREDICTOR]] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
+  writeStderrLine("       " + command + " model-check mistral none|safetensors PARAMS SHARDS");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
   writeStderrLine("       " + command + " device-check");
@@ -191,6 +196,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   if (const std::filesystem::path caches = splashCaches();
       config.resources.cacheRoot.empty() && !caches.empty())
     config.resources.cacheRoot = caches / "prefix-cache";
+  config.nativeLoop.engine.cachePointSpacingTokens = arguments.cachePointSpacingTokens;
+  config.nativeLoop.engine.cacheNewestPointFirst = arguments.cacheNewestPointFirst;
+  config.nativeLoop.engine.prefillCheckpointTokens =
+      arguments.prefillCheckpointTokens.value_or(engine::kPrefillCheckpointTokens);
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling = arguments.scheduling;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
@@ -198,9 +207,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
 }
 
 // Writes the newest restore points to disk, then closes the cache; one whose engine fails meanwhile ends uncleanly.
-void closePersistentCache(engine::FdTransport &transport,
-                          engine::ServingRuntime &runtime) {
-  engine::NativeRuntime &loop = runtime.nativeLoop();
+void closePersistentCache(engine::FdTransport &transport, engine::NativeRuntime &loop,
+                          const std::function<bool()> &close) {
   const bool flushed = transport.runFlush(loop, supervision::kFlush);
   if (!loop.engineHealthy()) {
     writeStderrLine("error: the engine failed while it saved its newest restore points (" +
@@ -209,7 +217,7 @@ void closePersistentCache(engine::FdTransport &transport,
   }
   if (!flushed)
     logLine("Persistent cache: stopping before every newest restore point reached the disk.");
-  if (!runtime.resources().closePersistentCache())
+  if (!close())
     writeStderrLine("error: the persistent cache did not reach the disk; the next start takes it "
                     "back on probation.");
 }
@@ -241,6 +249,158 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
+// Single-sequence targets own their KV extent and state. They share the
+// native scheduler, framing, command control and memory admission with
+// targets whose external draft and paged state need a full resource plan.
+int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
+  using namespace engine;
+  auto &resources = config.resources;
+  auto &core = config.nativeLoop.engine;
+  const auto context = core.maxContext;
+  const auto lanes = resources.lanes;
+  core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
+  core.imagePatchPixels = ResidentModel::imagePatchPixels;
+  metal::MetalBackend backend(resources.metallibPath.string(), resources.idleReleaseSeconds);
+  const auto &device = backend.capabilities();
+  const auto physical = device.physicalMemoryBytes;
+  const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
+                                                         resources.maximumMemoryBytes, physical);
+  MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
+                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory,
+                          model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes);
+  governor.setPressure(resources.memoryPressure());
+  auto admit = governor.allocationAdmission();
+  std::unique_ptr<ResidentModel> target;
+  const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
+  auto layout = ResidentModel::weightLayout(resources.modelRoot / "target");
+  layout.q8Trunk |= quantizeTrunk;
+  layout.int8Activations = resources.int8Activations.value_or(ops::Int8Activations::On) == ops::Int8Activations::On &&
+                           device.gpuClass() >= GpuClass::Apple10;
+  layout.kv = resources.sparseKv;
+  const auto draftPath = resources.modelRoot / "draft";
+  const std::optional<std::filesystem::path> draftDir =
+      std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
+  const bool externalDraft = draftDir.has_value();
+  ResidentModel::ExpertStreaming expertStreaming{};
+  // First, as it reads what the pack's experts take from its headers.
+  const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes(resources.modelRoot / "target", externalDraft);
+  const uint64_t residentBytes =
+      ResidentModel::requiredBytes(context, lanes, layout, 0, externalDraft, core.maxImagePatches);
+  const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
+  const uint64_t charged = governor.snapshot().chargedBytes;
+  const uint64_t budget = limit > charged ? limit - charged : 0;
+  // Experts of the grid formats run from the store alone: with all of them in
+  // memory it is as large as they are and reads none once it is full.
+  const ResidentModel::ExpertStreaming everyExpert =
+      ResidentModel::expertsNeedStore()
+          ? ResidentModel::ExpertStreaming{.memoryBytes = allExperts, .floorBytes = allExperts}
+          : ResidentModel::ExpertStreaming{};
+  switch (resources.expertMemory.mode) {
+    case StreamedSetting::Mode::Off:
+      expertStreaming = everyExpert;
+      break;
+    case StreamedSetting::Mode::Size:
+    case StreamedSetting::Mode::Loaded:
+      if (resources.expertMemory.bytes < minExperts)
+        throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
+                         " MiB for " + std::string(ResidentModel::family));
+      if (resources.expertMemory.bytes < allExperts)
+        expertStreaming = {.memoryBytes = resources.expertMemory.bytes,
+                           .floorBytes = resources.expertMemory.bytes,
+                           .fileCache = resources.expertFileCache};
+      else expertStreaming = everyExpert;
+      break;
+    case StreamedSetting::Mode::Auto:
+      if (residentBytes > budget) {
+        const uint64_t nonExpert =
+            ResidentModel::nonExpertBytes(context, lanes, layout, externalDraft, core.maxImagePatches, true);
+        if (budget < nonExpert + minExperts)
+          throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
+                           " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
+        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts),
+                           .floorBytes = 0,
+                           .fileCache = resources.expertFileCache};
+      } else {
+        expertStreaming = everyExpert;
+      }
+      break;
+  }
+  // One pool reads the streamed experts and the SSD cache.
+  const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+  expertStreaming.readers = readers;
+  if (resources.expertsPerToken) expertStreaming.perToken = resources.expertsPerToken;
+  const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
+  {
+    MemoryGovernor::Scope start(governor, claim);
+    const uint64_t startupExpertBytes =
+        expertStreaming.memoryBytes
+            ? (expertStreaming.floorBytes
+                   ? expertStreaming.floorBytes
+                   : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * kExpertFloorShare),
+                                minExperts, expertStreaming.memoryBytes))
+            : 0;
+    const auto bytes =
+        ResidentModel::requiredBytes(context, lanes, layout, startupExpertBytes, externalDraft, core.maxImagePatches);
+    const auto result = admit(bytes, [&] {
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
+                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit,
+                                               resources.outputKeepList, resources.mtpKeepList, resources.aneDelta,
+                                               resources.rowBits, resources.headScreen, layout.int8Activations,
+                                               layout.kv);
+    });
+    if (!result)
+      throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
+                       metal::allocationFailureName(result.failure));
+  }
+  governor.ledger().close(claim);
+  for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
+  ResidentCache resident(resources, *target, readers);
+  core.vocabularySize = ResidentModel::vocabulary;
+  core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
+  connectToGovernor(core, governor);
+  protocol::ProtocolLimits limits;
+  limits.imagePatchPixels = core.imagePatchPixels;
+  limits.imageRowSeparators = ResidentModel::imageRowSeparators;
+  limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
+  NativeRuntime loop(config.nativeLoop, resident.cache(), *target, transport.outputSink(), limits);
+  MemoryControl control(governor, backend, loop);
+  loop.serveStatus([&] {
+    const bool healthy = backend.healthy();
+    return runtimeStatusJson({.engine = loop.statusSnapshot(),
+                              .resourceWait = loop.resourceWaitSnapshot(),
+                              .weights = loop.weightsSnapshot(),
+                              .metrics = loop.metricsSnapshot(),
+                              .telemetry = target->telemetry(),
+                              .metalMemory = backend.memoryStats(),
+                              .metalHealthy = healthy,
+                              .metalFailureReason = healthy ? std::string{} : backend.unhealthyReason(),
+                              .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
+                              .memoryGovernor = governor.snapshot(),
+                              .thermalState = queryThermalState(),
+                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
+                              .streamedExperts = target->expertStoreStats()});
+  });
+  target->preparePipelines();
+  governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());
+  backend.beginServing();
+  transport.setControlHandler([&] {
+    const bool again = control.run(resources.memoryPressure());
+    const auto weights = loop.weightsSnapshot();
+    return (weights.released && !weights.restoring && resident.drainReleased()) || again;
+  });
+  loop.announceReady({.maxConcurrentRequests = lanes,.maxContextTokens = context, .vision = core.maxImagePatches != 0,
+                      .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1,
+                      .repliesFile = resident.repliesFile()});
+  resident.beginServing();
+  const auto exit = transport.run(loop);
+  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
+  if (!backend.healthy()) _exit(static_cast<int>(exit));
+  if (resident.cache().persistent() && loop.engineHealthy())
+    closePersistentCache(transport, loop, [&] { return resident.closePersistentCache(); });
+  backend.stop();
+  return static_cast<int>(exit);
+}
+
 // The transport opens before the command line is read, so that every failure before Ready reaches the server.
 int serveNative(int argc, char **argv) {
   if (const std::filesystem::path caches = splashCaches(); !caches.empty())
@@ -264,6 +424,7 @@ int serveNative(int argc, char **argv) {
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
         config.nativeLoop.holdingRequests = [&](bool held) { idleSleep.hold(held); };
+      if (arguments.residentTarget) return serveResident(std::move(config), transport);
       try {
         runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                 [&transport] { return transport.maxTickMilliseconds(); });
@@ -332,7 +493,8 @@ int serveNative(int argc, char **argv) {
   }
   // Not only after CleanEof: a protocol or I/O failure leaves the engine healthy.
   if (runtime->resources().cache().persistent() && runtime->nativeLoop().engineHealthy())
-    closePersistentCache(transport, *runtime);
+    closePersistentCache(transport, runtime->nativeLoop(),
+                         [&] { return runtime->resources().closePersistentCache(); });
   return static_cast<int>(exit);
 }
 

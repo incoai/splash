@@ -46,6 +46,8 @@ struct CommandLimits final {
   // The most query-key pairs of one attention layer, which the GPU's wait limit binds and only fewer rows lower.
   // Planning keeps to it; the runtime does not refuse more.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // A resident model can process a larger ungrouped chunk within its command's existing allocation.
+  uint32_t residentRows = SPLASH_PREFILL_TOKEN_BUDGET;
   bool operator==(const CommandLimits &) const = default;
 };
 

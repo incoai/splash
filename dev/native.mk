@@ -100,6 +100,10 @@ $(METAL_TEST_ENV) $T/q8-paged-kv-metal $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/q8-page-storage $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/q8-flash-attention $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/q8-chunked-prefill $T/production-and-test.metallib
+$(METAL_TEST_ENV) $T/delta-product $(LIB)
+$(METAL_TEST_ENV) $T/hybrid-text $(LIB)
+$(METAL_TEST_ENV) $T/nano-formats $(LIB)
+$(METAL_TEST_ENV) $T/sparse-select $(LIB)
 $(METAL_TEST_ENV) $T/gdn-metal $(LIB)
 $(METAL_TEST_ENV) $T/state-codec-metal $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/dflash-batch-control $(LIB)
@@ -131,7 +135,7 @@ METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TES
 # Benchmarks, tools and the tests of a real model, which no suite runs.
 TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
-	message-gate-benchmark weight-digests write-test-clip
+	message-gate-benchmark weight-digests write-test-clip ane-projection ane-delta resident-disk nano-q8
 
 # What the lists build, by the configuration it records.
 TEST_CONFIG_TARGETS := $(sort $(addprefix $T/,$(CPU_TESTS) $(TOOLS)) $(filter-out %.metallib,$(METAL_TEST_INPUTS)))
@@ -273,6 +277,14 @@ $T/q8-paged-kv-metal: dev/tests/engine/q8_paged_kv_metal_test.mm $T/production-a
 $T/q8-page-storage: dev/tests/engine/q8_page_storage_test.mm
 $T/q8-flash-attention: dev/tests/engine/q8_flash_attention_metal_test.mm $T/production-and-test.metallib
 $T/q8-chunked-prefill: dev/tests/engine/q8_chunked_prefill_metal_test.mm $T/production-and-test.metallib
+$T/delta-product: dev/tests/engine/delta_product_metal_test.mm $(LIB)
+$T/hybrid-text: dev/tests/engine/hybrid_text_metal_test.mm $(LIB)
+$T/nano-formats: dev/tests/engine/nano_formats_metal_test.mm $(LIB)
+$T/sparse-select: dev/tests/engine/sparse_select_metal_test.mm $(LIB)
+$T/ane-projection: dev/tests/engine/ane_projection_test.mm $(LIB)
+$T/ane-delta: dev/tests/engine/ane_delta_metal_test.mm $(LIB)
+$T/resident-disk: dev/tests/engine/resident_disk_metal_test.mm $(LIB)
+$T/nano-q8: dev/benchmarks/nano_q8.mm $(LIB)
 $T/gdn-metal: dev/tests/engine/gdn_metal_test.mm $(LIB)
 $T/state-codec-metal: dev/tests/engine/state_codec_metal_test.mm $T/production-and-test.metallib
 $T/dflash-batch-control: dev/tests/engine/dflash_batch_control_metal_test.mm $(LIB)
@@ -309,6 +321,7 @@ $T/gguf-moe-benchmark: dev/benchmarks/gguf_moe_benchmark.mm $(LIB)
 $T/message-gate-benchmark: dev/benchmarks/message_gate_benchmark.mm $(LIB)
 $T/vision-tower-benchmark: dev/benchmarks/vision_tower_benchmark.mm $(LIB)
 $T/dense-linear-benchmark: dev/benchmarks/dense_linear_benchmark.mm $(LIB)
+$T/nano-q8: dev/benchmarks/nano_q8.mm $(LIB)
 $T/backend-benchmark: dev/benchmarks/backend_benchmark.mm $(LIB) $(BUILD_ID_HEADER)
 $T/weight-digests: dev/tools/weight_digests.mm
 $T/write-test-clip: dev/tools/write_test_clip.mm
@@ -371,6 +384,30 @@ test-real: test-vision-real $T/model-runtime-oracle
 	$T/model-runtime-oracle $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) $(ORACLE_ARGS)
 	$T/model-runtime-oracle $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) --siblings-only \
 		$(ORACLE_ARGS)
+
+# The resident target's restore points on the SSD, on a synthetic pack of its
+# real geometry (dev/tests/nano_pack.py): about 100 MB of the disk and 7 GB
+# of memory, so no part of check.
+RESIDENT_DISK_PACK := $(BUILD)/nano-pack
+.PHONY: test-resident-disk
+test-resident-disk: $T/resident-disk $(LIB)
+	$(PYTHON) -m dev.tests.nano_pack $(RESIDENT_DISK_PACK)
+	$T/resident-disk $(LIB) $(RESIDENT_DISK_PACK)
+
+# Runs the GPU and the Neural Engine: not part of `make test`.
+.PHONY: test-ane-projection
+test-ane-projection: $T/ane-projection $(LIB)
+	$T/ane-projection $(LIB)
+
+# The split in the engine, on resident-disk's synthetic pack (7 GB of memory).
+.PHONY: test-ane-delta
+test-ane-delta: $T/ane-delta $(LIB)
+	$(PYTHON) -m dev.tests.nano_pack $(RESIDENT_DISK_PACK)
+	$T/ane-delta $(LIB) $(RESIDENT_DISK_PACK)
+
+.PHONY: benchmark-nano-q8
+benchmark-nano-q8: $T/nano-q8 $(LIB)
+	$T/nano-q8 $(LIB) $(NANO_Q8_ARGS)
 
 .PHONY: benchmark-backend \
 	benchmark-decode-profile benchmark-attention-sweep benchmark-graph-encode \

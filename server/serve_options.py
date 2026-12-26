@@ -27,6 +27,14 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # In tokens; both must equal the engine's own values.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
+# The spacing --cache-point-spacing takes, by default its least
+# (WriteBehind::kMinimumTokens), and the rows of a prefill chunk
+# (ExecutionLimits::prefillTokenBudget), which --prefill-checkpoints counts in.
+DEFAULT_CACHE_POINT_SPACING = 2048
+PREFILL_CHUNK_TOKENS = 2048
+# The routed experts NemoChonk takes a token, by default and at most
+# (NemoChonk::expertsPerToken).
+MODEL_EXPERTS_PER_TOKEN = 10
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # Both must equal the engine's own values.
@@ -106,6 +114,46 @@ def parse_cache_history_spacing(value):
     return tokens
 
 
+def parse_cache_point_spacing(value):
+    """A token count with an optional _CONTEXT_UNITS suffix, from
+    DEFAULT_CACHE_POINT_SPACING up to MAX_CONTEXT_TOKENS."""
+    tokens = _token_count(value.strip().upper())
+    if not DEFAULT_CACHE_POINT_SPACING <= tokens <= MAX_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(
+            f"must be a token count from 2K up to {MAX_CONTEXT_TOKENS}, such as 4K"
+        )
+    return tokens
+
+
+def parse_prefill_checkpoints(value):
+    """0 for none, or whole prefill chunks of PREFILL_CHUNK_TOKENS as a token
+    count with an optional _CONTEXT_UNITS suffix."""
+    if value.strip() == "0":
+        return 0
+    tokens = _token_count(value.strip().upper())
+    if not 0 < tokens <= MAX_CONTEXT_TOKENS or tokens % PREFILL_CHUNK_TOKENS:
+        raise argparse.ArgumentTypeError("use 0 for none, or a multiple of 2K tokens")
+    return tokens
+
+
+def parse_output_keep_list(value):
+    if not value:
+        raise argparse.ArgumentTypeError("needs a file")
+    return os.path.abspath(value)
+
+
+def parse_experts_per_token(value):
+    try:
+        experts = int(value)
+    except ValueError:
+        experts = 0
+    if not 1 <= experts <= MODEL_EXPERTS_PER_TOKEN:
+        raise argparse.ArgumentTypeError(
+            f"must be a number of experts from 1 to {MODEL_EXPERTS_PER_TOKEN}"
+        )
+    return experts
+
+
 def _token_count(text):
     """0 for text that is no token count; `text` must be uppercase."""
     number, multiplier = text, 1
@@ -156,6 +204,18 @@ def parse_expert_memory(value):
 
 def parse_sparse_kv_memory(value):
     return _size(value, "use auto, or a size such as 1200M", {"AUTO": None})
+
+
+SPARSE_KV_FORMATS = ("fp8", "bf16", "int8", "int4")
+
+
+def parse_sparse_kv_format(value):
+    formats = value.split(",")
+    if len(formats) > 2 or not set(formats) <= set(SPARSE_KV_FORMATS):
+        raise argparse.ArgumentTypeError(
+            f"must be one of {', '.join(SPARSE_KV_FORMATS)}, or two as TARGET,PREDICTOR"
+        )
+    return formats[0] if len(set(formats)) == 1 else value
 
 
 def parse_cache_dir(value):
@@ -629,6 +689,104 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--experts-per-token",
+        "requests",
+        dict(
+            type=parse_experts_per_token,
+            default=MODEL_EXPERTS_PER_TOKEN,
+            metavar="N",
+            help="routed experts a NemoChonk token takes, the best of the "
+            f"model's own {MODEL_EXPERTS_PER_TOKEN}, in the target and its "
+            "predictor: fewer run faster and change the answers, and keep a "
+            f"persistent cache of their own (default: {MODEL_EXPERTS_PER_TOKEN})",
+        ),
+        engine=EngineArgument("--experts-per-token"),
+        needs="served_experts",
+    ),
+    ServeOption(
+        "--output-keep-list",
+        "requests",
+        dict(
+            type=parse_output_keep_list,
+            default=None,
+            metavar="FILE",
+            help="NemoChonk Nano: the tokens a reply may write "
+            "(dev/tools/nano_keep_list.py); its Q4_K or Q5_K output head holds "
+            "those rows alone and no other token is ever sampled; a prompt "
+            "may still hold any token (default: every token)",
+        ),
+        engine=EngineArgument("--output-keep-list"),
+    ),
+    ServeOption(
+        "--mtp-keep-list",
+        "requests",
+        dict(
+            type=parse_output_keep_list,
+            default=None,
+            metavar="FILE",
+            help="NemoChonk Nano: the tokens the predictor's draft head "
+            "starts from, the most frequent first "
+            "(dev/tools/nano_draft_list.py), instead of the first 32768 rows "
+            "of the output head; recent tokens of a conversation are drafted "
+            "as before, and answers do not change (default: the first rows)",
+        ),
+        engine=EngineArgument("--mtp-keep-list"),
+    ),
+    ServeOption(
+        "--ane-delta",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="NemoChonk Nano: the delta layers' input projections of a "
+            "prompt run on the Neural Engine beside the GPU's routed experts; "
+            "experimental (default: off)",
+        ),
+        engine=EngineArgument("--ane-delta", text=_spelled("on")),
+    ),
+    ServeOption(
+        "--row-bits",
+        "requests",
+        dict(
+            type=int,
+            choices=(4,),
+            default=None,
+            metavar="BITS",
+            help="NemoChonk Nano: the bits a weight the Q5_K rows of the output "
+            "head and of the delta layers' Q and V inputs are loaded with, their "
+            "scales fitted anew: a decode pass reads less and the predictions "
+            "move a little; 4 (default: as the file stores them)",
+        ),
+        engine=EngineArgument("--row-bits"),
+    ),
+    ServeOption(
+        "--head-screen",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="NemoChonk Nano with --output-keep-list: a token comes from a "
+            "two-bit screen of the output head's rows and the exact logits of "
+            "its best 64, so a sampled token is one of those 64; a reply under "
+            "a grammar or a penalty reads every row (default: off)",
+        ),
+        engine=EngineArgument("--head-screen", text=_spelled("on")),
+    ),
+    ServeOption(
+        "--sparse-kv-format",
+        "memory",
+        dict(
+            type=parse_sparse_kv_format,
+            default="fp8",
+            metavar="FORMAT",
+            help="NemoChonk Nano: what the sparse attention layers and the "
+            "predictor keep their keys and values as, fp8, bf16, int8 or int4, "
+            "or two of them as TARGET,PREDICTOR; bf16 takes about twice the "
+            "memory of fp8 and int8, int4 about two thirds (default: fp8)",
+        ),
+        engine=EngineArgument("--sparse-kv-format"),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
@@ -760,6 +918,42 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
+        "--cache-point-spacing",
+        "cache",
+        dict(
+            type=parse_cache_point_spacing,
+            default=DEFAULT_CACHE_POINT_SPACING,
+            metavar="TOKENS",
+            help="how far a conversation goes on before --persistent-cache "
+            "writes its newest point, from 2K: a crash loses at most this much "
+            "of it, and a larger spacing writes fewer states (default: 2K)",
+        ),
+        engine=EngineArgument("--cache-point-spacing"),
+    ),
+    ServeOption(
+        "--cache-first",
+        "cache",
+        dict(
+            choices=("oldest", "newest"),
+            default="oldest",
+            help="which of the points due --persistent-cache writes first "
+            "(default: oldest)",
+        ),
+        engine=EngineArgument("--cache-first"),
+    ),
+    ServeOption(
+        "--prefill-checkpoints",
+        "cache",
+        dict(
+            type=parse_prefill_checkpoints,
+            default=None,
+            metavar="TOKENS",
+            help="how far apart reading a long prompt leaves states to resume "
+            "from, a multiple of 2K, or 0 for none (default: 4K)",
+        ),
+        engine=EngineArgument("--prefill-checkpoints"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(
@@ -816,8 +1010,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, else the value that leaves the "
-            "logits unchanged)",
+            "temperature, top_p, top_k and min_p, else the value that leaves "
+            "the logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),
@@ -1164,6 +1358,11 @@ def check_serve_arguments(parser, args):
                 )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if (
+        args.cache_point_spacing != DEFAULT_CACHE_POINT_SPACING
+        or args.cache_first != "oldest"
+    ) and not args.persistent_cache:
+        parser.error("--cache-point-spacing and --cache-first need --persistent-cache")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
@@ -1174,6 +1373,27 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+
+
+# What the resident target serves with where the command line sets nothing:
+# its SSD cache is asked for with a size.
+RESIDENT_DEFAULTS = {"--max-cache-disk": 0}
+# The resident target loads the published weights and names its KV's format
+# itself (--sparse-kv-format).
+# None means the option has no effect on this layout.
+RESIDENT_OPTIONS: dict[str, int | str | None] = {
+    "--kv-format": None,
+    "--verify-rows": "all",
+    "--loop-adapter": None,
+    "--chat-template-file": None,
+    "--sparse-kv-memory": None,
+    "--ple-memory": None,
+    "--ple-file-cache": None,
+    "--state-format": None,
+    "--cached-states": None,
+    "--disable-ane": True,
+    "--recalibrate-ane": None,
+}
 
 
 def serve_argv(args):

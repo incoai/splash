@@ -159,6 +159,14 @@ OPTIONS = {
     "--cached-states": values(
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
     ),
+    "--ane-delta": ([(["--ane-delta"], True)], []),
+    "--row-bits": values("--row-bits", {"4": 4}, ("", "3", "5", "8", "four")),
+    "--head-screen": ([(["--head-screen"], True)], []),
+    "--sparse-kv-format": values(
+        "--sparse-kv-format",
+        {"int8": "int8", "bf16,int4": "bf16,int4", "int4,int4": "int4"},
+        ("", "nvfp4", "INT8", "int8,", "int8,int4,fp8"),
+    ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
@@ -204,6 +212,21 @@ OPTIONS = {
         "--expert-file-cache",
         {"off": "off", "on": "on"},
         ("", "auto", "ON", "true"),
+    ),
+    "--experts-per-token": values(
+        "--experts-per-token",
+        {"1": 1, "10": 10, "6": 6},
+        ("", "0", "11", "-1", "six"),
+    ),
+    "--output-keep-list": values(
+        "--output-keep-list",
+        {"/tmp/keep.txt": "/tmp/keep.txt"},
+        ("",),
+    ),
+    "--mtp-keep-list": values(
+        "--mtp-keep-list",
+        {"/tmp/draft.txt": "/tmp/draft.txt"},
+        ("",),
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
@@ -259,6 +282,35 @@ OPTIONS = {
             ["--cache-history-spacing=0"],
             ["--cache-history-spacing=2M"],
             ["--cache-history-spacing=auto"],
+        ],
+    ),
+    "--cache-point-spacing": (
+        [
+            (["--cache-point-spacing=2K"], 2048),
+            (["--cache-point-spacing=8k", "--persistent-cache"], 8192),
+        ],
+        [
+            ["--cache-point-spacing=8K"],
+            ["--cache-point-spacing=1K", "--persistent-cache"],
+            ["--cache-point-spacing=auto", "--persistent-cache"],
+        ],
+    ),
+    "--cache-first": (
+        [
+            (["--cache-first=oldest"], "oldest"),
+            (["--cache-first=newest", "--persistent-cache"], "newest"),
+        ],
+        [["--cache-first=newest"], ["--cache-first=deepest", "--persistent-cache"]],
+    ),
+    "--prefill-checkpoints": (
+        [
+            (["--prefill-checkpoints=0"], 0),
+            (["--prefill-checkpoints=16K"], 16384),
+        ],
+        [
+            ["--prefill-checkpoints=3000"],
+            ["--prefill-checkpoints=-2048"],
+            ["--prefill-checkpoints=auto"],
         ],
     ),
     "--persistent-cache": (
@@ -385,6 +437,80 @@ def native_command_lines():
 
 
 class ServeOptionsTests(unittest.TestCase):
+    def test_resident_options_match_the_layout(self):
+        args = api.parse_args(
+            [
+                *SERVER_ARGS,
+                "--max-context",
+                "1048576",
+                "--max-concurrent-requests",
+                "2",
+                "--gpu-share",
+                "65",
+                "--weights",
+                "auto",
+                "--expert-memory",
+                "28G",
+                "--experts-per-token",
+                "6",
+                "--sparse-kv-format",
+                "int8,int4",
+            ]
+        )
+        api._resident_options(args)
+        command = api._native_command(args, args.model_root)
+        self.assertEqual(command[3:6], ["1048576", "auto", "0"])
+        self.assertNotIn("--activations", command)
+        for mode in ("auto", "bf16"):
+            args = api.parse_args([*SERVER_ARGS, "--activations", mode])
+            api._resident_options(args)
+            native = api._native_command(args, args.model_root)
+            self.assertEqual(native[native.index("--activations") + 1], mode)
+        for flag, value in (
+            ("--max-concurrent-requests", "2"),
+            ("--sparse-kv-format", "int8,int4"),
+            ("--expert-memory", str(28 << 30)),
+            ("--experts-per-token", "6"),
+            ("--gpu-share", "65"),
+            ("--weights", "auto"),
+        ):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        for flag, value in (
+            ("--kv-format", "bf16"),
+            ("--kv-format", "nvfp4"),
+            ("--state-format", "bf16"),
+        ):
+            with self.subTest(flag=flag):
+                args = api.parse_args([*SERVER_ARGS, flag, value])
+                with self.assertRaisesRegex(api.OptionError, flag):
+                    api._resident_options(args)
+
+    def test_a_resident_target_takes_an_ssd_cache_of_a_size(self):
+        args = api.parse_args(
+            [
+                *SERVER_ARGS,
+                "--max-cache-disk",
+                "10G",
+                "--max-cache-disk-writes",
+                "200G",
+                "--cache-history-spacing",
+                "16K",
+                "--persistent-cache",
+                "--cache-dir",
+                "/srv/cache",
+            ]
+        )
+        api._resident_options(args)
+        command = api._native_command(args, args.model_root)
+        self.assertEqual(command[5], str(10 << 30))
+        for flag, value in (
+            ("--max-cache-disk-writes", str(200 << 30)),
+            ("--cache-history-spacing", "16384"),
+            ("--persistent-cache", "on"),
+            ("--cache-dir", "/srv/cache"),
+        ):
+            self.assertEqual(command[command.index(flag) + 1], value)
+
     def setUp(self):
         # The parsers' defaults ignore the caller's Splash settings.
         self.enterContext(mock.patch.dict(os.environ))

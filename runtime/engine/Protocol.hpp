@@ -112,6 +112,7 @@ struct ProtocolLimits {
   uint32_t maxSimulationTokens = 32;
   uint32_t maxMaskWords = 1U << 20;
   uint32_t maxImageSpans = 1024; // must equal server/protocol.py's MAX_IMAGE_SPANS
+  bool imageRowSeparators = false;
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch
   // The pool the served tower gives a span of two frames; 0 refuses such spans.
   uint32_t videoPool = 0;

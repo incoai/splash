@@ -660,8 +660,10 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     const Request::StateBoundary boundary = boundaries[index];
     const uint32_t tokens = boundary.tokens;
     if (keepsCheckpoint(active, boundary) && !states.empty() && boundaries[index - 1].disposable) {
-      // These two keep the checkpoint before them; refused, they take its buffers after the command.
-      if (Reservation taken = reserveState(active, boundary, supersedes, Refusal::SettledOnce); taken.buffers) {
+      // These two keep the checkpoint before them; refused, they take its buffers after the command. A model with a
+      // cap on its states frees an older one first: at its cap every such state would otherwise cost the checkpoint.
+      const Refusal refusal = model_.capsStates() ? Refusal::Settled : Refusal::SettledOnce;
+      if (Reservation taken = reserveState(active, boundary, supersedes, refusal); taken.buffers) {
         states.push_back({tokens, std::move(taken.buffers)});
         captures.push_back({tokens});
       } else {
@@ -673,7 +675,16 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     // The recovery point until a completed command retires it: a refused state ends its command, then takes them.
     const bool predecessorPinned = boundary.disposable && states.empty() && checkpointPinned(active);
     const bool fromLane = predecessorPinned || checkpointReclaimable(active);
-    Reservation taken = reserveState(active, boundary, supersedes, fromLane ? Refusal::SettledOnce : Refusal::Settled);
+    // At a state cap the replay point frees another state before it takes the lane's checkpoint, pinned meanwhile so
+    // that the reclaim leaves it.
+    const bool takesLane = fromLane && !(model_.capsStates() && isReplayPoint(active, boundary));
+    Reservation taken;
+    {
+      std::optional<CompositeStateLease> kept;
+      if (fromLane && !takesLane)
+        kept = cache_.pinState(active.latestCheckpoint.kvBlock);
+      taken = reserveState(active, boundary, supersedes, takesLane ? Refusal::SettledOnce : Refusal::Settled);
+    }
     if (!taken.buffers) {
       if (fromLane)
         captures.push_back({tokens, false, true});

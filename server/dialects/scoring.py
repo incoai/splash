@@ -34,8 +34,10 @@ import math
 import string
 from array import array
 from dataclasses import dataclass
+from functools import partial
 
 from .. import request_fields
+from ..chat_format import TEKKEN
 from ..chat_templates import render_chat_template, template_options
 from ..errors import (
     APIError,
@@ -189,7 +191,41 @@ def encode_prompt(
         answer += chat_format.text_frames[0]
     rendered += answer.removeprefix(chat_format.prompt_opens)
     head, tail = prompt_tokenizer.split(tokenizable(rendered))
-    tail_ids = prompt_tokenizer.tokens(tail)
+    ids, slots = _verified_slots(
+        tokenizer, prompt_tokenizer.tokens, head, tail, labels, admit, checkpoint
+    )
+    return ids, slots, unquoted(tokenizable(rendered))
+
+
+def encode_tekken_prompt(tokenizer, messages, labels, *, deadline, admit, checkpoint):
+    """encode_prompt for a Mistral model, whose own encoder renders messages
+    to tokens (Tekken.render_unthinking): what a message spells is text
+    there, and the generation prompt is control tokens alone, after which a
+    label encodes on its own."""
+    rendered = tokenizer.render_unthinking(messages, deadline)
+    end = len(rendered.tokens) - rendered.generation_prompt_tokens
+    ids, slots = _verified_slots(
+        tokenizer,
+        partial(tokenizer.encode, add_special_tokens=False),
+        list(rendered.tokens[:end]),
+        tokenizer.decode(list(rendered.tokens[end:])),
+        labels,
+        admit,
+        checkpoint,
+    )
+    return ids, slots, rendered.text
+
+
+def _verified_slots(tokenizer, encode, head, tail, labels, admit, checkpoint):
+    """The tokens of a prompt, `head` and those `encode` gives its end
+    `tail`, and of its answer slots.
+
+    As SemIf's semif_phase1.direct.encode_prompt: each slot label must be
+    one exact round-trip token, and appending it to the rendered prompt must
+    extend the token ids by exactly that token. `admit` receives the prompt
+    token count before that pass and `checkpoint` runs once per slot inside
+    it; either may raise to abandon preparation."""
+    tail_ids = encode(tail)
     ids = array("I", head + tail_ids)
     if not ids:
         raise ScoringUnsupported("the tokenizer produced an empty prompt")
@@ -205,11 +241,11 @@ def encode_prompt(
     # A label can change only the tokens past the last message boundary, which encode on their own.
     for label, token in zip(labels, slots):
         checkpoint()
-        if prompt_tokenizer.tokens(tail + label) != tail_ids + [token]:
+        if encode(tail + label) != tail_ids + [token]:
             raise ScoringUnsupported(
                 f"answer boundary changes tokenization for slot {label!r}"
             )
-    return ids, slots, unquoted(tokenizable(rendered))
+    return ids, slots
 
 
 def judgment_response(model, row, job, result, prompt_sha256):
@@ -502,7 +538,7 @@ def _preparation_checkpoint(deadline, disconnected):
 
 
 def _encode_score_prompt(
-    app, messages, labels, checkpoint, what, admit=lambda prompt_tokens: None
+    app, messages, labels, deadline, checkpoint, what, admit=lambda prompt_tokens: None
 ):
     """Encodes a prompt within the context; a render failure is the request's error, as its input drives the template."""
 
@@ -513,6 +549,15 @@ def _encode_score_prompt(
         admit(prompt_tokens)
 
     try:
+        if app.chat_format == TEKKEN:
+            return encode_tekken_prompt(
+                app.tokenizer,
+                messages,
+                labels,
+                deadline=deadline,
+                admit=fits,
+                checkpoint=checkpoint,
+            )
         return encode_prompt(
             app.prompt_tokenizer,
             app.chat_templates.select(None).source,
@@ -559,7 +604,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
     labels = LETTERS[: len(body["options"])]
     with app.preparation(deadline):
         tokens, slots, prompt = _encode_score_prompt(
-            app, judgment_messages(body), labels, checkpoint, "judgment"
+            app, judgment_messages(body), labels, deadline, checkpoint, "judgment"
         )
         job = app.score_job(tokens, slots, deadline, priority, cache_salt)
     return job, digest(prompt)
@@ -623,7 +668,7 @@ def prepare_systemone(app, body, *, deadline, disconnected):
 
             messages = systemone_messages(state, spec, labels)
             tokens, slot_ids, _ = _encode_score_prompt(
-                app, messages, labels, checkpoint, "question", admit
+                app, messages, labels, deadline, checkpoint, "question", admit
             )
             total_tokens += len(tokens)
             job = app.score_job(tokens, slot_ids, deadline, priority, cache_salt)

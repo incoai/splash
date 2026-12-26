@@ -26,6 +26,17 @@ struct NativeArguments final {
   // Zero for auto.
   uint32_t maxContext = 0;
   SchedulerConfig scheduling;
+  // The model root holds a single-sequence target (model::NemoChonk::isResidentRoot), which resources.model
+  // does not describe.
+  bool residentTarget = false;
+  // --cache-point-spacing TOKENS and --cache-first oldest|newest: how far
+  // apart a persistent cache copies a conversation's newest points, from
+  // WriteBehind::kMinimumTokens, and which of those due goes first.
+  uint32_t cachePointSpacingTokens = WriteBehind::kMinimumTokens;
+  bool cacheNewestPointFirst = false;
+  // --prefill-checkpoints TOKENS: how far apart a prompt read from its start
+  // leaves states, whole prefill chunks, 0 for none; 4K without.
+  std::optional<uint32_t> prefillCheckpointTokens;
   uint32_t gpuSharePercent = 100;
   bool preventIdleSleep = true;
 };

@@ -827,10 +827,11 @@ enum Sampling {
 
     /// What `setting`'s empty field shows: the value `family` gives it, or that the model's default applies.
     static func placeholder(_ setting: Setting, _ family: ModelFamily) -> String {
-        guard main.contains(where: { $0.name == setting.name }) else { return setting.neutral }
-        guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
-        if setting.name == "top_k", value <= 0 { return "Off" }
-        return Int(exactly: value).map(String.init) ?? String(value)
+        if let value = family.sampling?[setting.name] {
+            if setting.name == "top_k", value <= 0 { return "Off" }
+            return Int(exactly: value).map(String.init) ?? String(value)
+        }
+        return main.contains(where: { $0.name == setting.name }) ? "Model’s Default" : setting.neutral
     }
 }
 

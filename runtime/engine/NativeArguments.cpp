@@ -1,5 +1,6 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
+#include "model/NemoChonk.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -81,18 +82,16 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
   return result;
 }
 
-std::filesystem::path requireModelRoot(std::string_view argument) {
+void requireModelRoot(std::string_view argument, NativeArguments &result) {
   std::error_code error;
-  const std::filesystem::path root =
-      std::filesystem::canonical(std::filesystem::path(argument), error);
+  auto &root = result.resources.modelRoot;
+  root = std::filesystem::canonical(argument, error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
-  return root;
+  result.residentTarget = model::NemoChonk::isResidentRoot(root);
+  if (!std::filesystem::is_directory(root / "target", error) ||
+      (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error)))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
@@ -159,6 +158,44 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           resources.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
         throw UsageError("--cache-history-spacing requires a token count of at least " +
                          std::to_string(Cache::kSparseHistoryFloorTokens));
+    } else if (option == "--cache-point-spacing") {
+      if (!parsePositive(value, result.cachePointSpacingTokens) ||
+          result.cachePointSpacingTokens < WriteBehind::kMinimumTokens)
+        throw UsageError("--cache-point-spacing requires a token count of at least " +
+                         std::to_string(WriteBehind::kMinimumTokens));
+    } else if (option == "--cache-first") {
+      result.cacheNewestPointFirst = !isFirst("oldest", "newest");
+    } else if (option == "--prefill-checkpoints") {
+      uint32_t tokens = 0;
+      if (value != "0" && (!parsePositive(value, tokens) || tokens % model::ExecutionLimits::prefillTokenBudget))
+        throw UsageError("--prefill-checkpoints requires 0 or a multiple of " +
+                         std::to_string(model::ExecutionLimits::prefillTokenBudget) + " tokens");
+      result.prefillCheckpointTokens = tokens;
+    } else if (option == "--experts-per-token") {
+      if (!parsePositive(value, resources.expertsPerToken) ||
+          resources.expertsPerToken > model::NemoChonk::expertsPerToken)
+        throw UsageError("--experts-per-token requires an integer in [1, " +
+                         std::to_string(model::NemoChonk::expertsPerToken) + "]");
+    } else if (option == "--output-keep-list") {
+      resources.outputKeepList = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--mtp-keep-list") {
+      resources.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--ane-delta") {
+      resources.aneDelta = isFirst("on", "off");
+    } else if (option == "--row-bits") {
+      // ponytail: Q4_K is the one narrower row format with kernels; more values with more kernels.
+      if (value != "4") throw UsageError("--row-bits takes 4");
+      resources.rowBits = 4;
+    } else if (option == "--head-screen") {
+      resources.headScreen = isFirst("on", "off");
+    } else if (option == "--sparse-kv-format") {
+      // One format for both, or the target's and the predictor's.
+      const size_t comma = value.find(',');
+      const auto target = ops::parseSparseKv(value.substr(0, comma));
+      const auto predictor = comma == value.npos ? target : ops::parseSparseKv(value.substr(comma + 1));
+      if (!target || !predictor)
+        throw UsageError("--sparse-kv-format takes fp8, bf16, int8 or int4, or two of them as TARGET,PREDICTOR");
+      resources.sparseKv = {*target, *predictor};
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -224,15 +261,43 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (resources.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !resources.cacheDisk.automatic &&
       !resources.cacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if ((result.cachePointSpacingTokens != WriteBehind::kMinimumTokens || result.cacheNewestPointFirst) &&
+      !resources.persistentCache)
+    throw UsageError("--cache-point-spacing and --cache-first require --persistent-cache on");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
-  resources.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+  requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
-  try {
-    resources.model = model::servedFor(std::move(inspected), result.maxContext);
-  } catch (const std::invalid_argument &error) {
-    throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+  if (result.residentTarget) {
+    if (loopAdapter)
+      throw UsageError("this target runs without a loop adapter");
+    if (resources.lanes > model::NemoChonk::maximumLanes)
+      throw UsageError("--max-concurrent-requests requires an integer in [1, " +
+                       std::to_string(model::NemoChonk::maximumLanes) + "] for this target");
+    if (result.maxContext > model::NemoChonk::maximumContext)
+      throw UsageError("MAX_CONTEXT exceeds the target's native context");
+    if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
+  } else if (resources.expertsPerToken) {
+    throw UsageError("--experts-per-token requires a NemoChonk target");
+  } else if (!resources.outputKeepList.empty()) {
+    throw UsageError("--output-keep-list requires a NemoChonk target");
+  } else if (!resources.mtpKeepList.empty()) {
+    throw UsageError("--mtp-keep-list requires a NemoChonk target");
+  } else if (resources.aneDelta) {
+    throw UsageError("--ane-delta requires a NemoChonk target");
+  } else if (resources.rowBits) {
+    throw UsageError("--row-bits requires a NemoChonk target");
+  } else if (resources.headScreen) {
+    throw UsageError("--head-screen requires a NemoChonk target");
+  } else if (resources.sparseKv != model::NemoKv{}) {
+    throw UsageError("--sparse-kv-format requires a NemoChonk target");
+  } else {
+    model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+    try {
+      resources.model = model::servedFor(std::move(inspected), result.maxContext);
+    } catch (const std::invalid_argument &error) {
+      throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+    }
   }
   // A relaunch may not exceed the context its first engine served.
   if (relaunchContext) {

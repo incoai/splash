@@ -403,13 +403,13 @@ bool Scheduler::groups(const Lane &lane) const {
 }
 
 uint32_t Scheduler::groupRows(const Lane &lane) const {
-  return groups(lane) ? limits_.commandRows : kChunk;
+  return groups(lane) ? limits_.commandRows : limits_.residentRows;
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
-                             lane.shape.rowCap}),
-                   lane.remaining());
+  const uint32_t rows = groups(lane) ? uncontendedRows(lane.remaining(), limits_.commandRows)
+                                     : std::min(lane.remaining(), limits_.residentRows);
+  return tilesDown(std::min({rows, limits_.commandRows, lane.shape.rowCap}), lane.remaining());
 }
 
 bool Scheduler::contended(RequestPriority priority) const {
@@ -790,7 +790,8 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
         request.overtaken = 0.0;
     } else {
       request.decodeStage = result.nextDecodeStage;
-      request.phase = result.finished ? Phase::Completed : Phase::Decode;
+      request.phase = result.finished ? Phase::Completed
+                      : waitsForMask(result.nextDecodeStage) ? Phase::WaitingMask : Phase::Decode;
     }
   }
   const RequestPriority priority = get(plan.items.front().requestId).spec.priority;

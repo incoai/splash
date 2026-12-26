@@ -117,6 +117,13 @@ void testServerCommandLines(const char *path) {
       {"disk", [](NativeArguments &read) { read.resources.cacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.resources.cacheDiskWritesPerDay = 200 * kGiB; }},
       {"history_spacing", [](NativeArguments &read) { read.resources.cacheHistorySpacingTokens = 16384; }},
+      {"points",
+       [](NativeArguments &read) {
+         read.resources.persistentCache = read.cacheNewestPointFirst = true;
+         read.cachePointSpacingTokens = 8192;
+         read.prefillCheckpointTokens = 4096;
+       }},
+      {"points_default", [](NativeArguments &) {}},
       {"persistent_auto", [](NativeArguments &read) { read.resources.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
@@ -228,6 +235,9 @@ void testServerCommandLines(const char *path) {
            read.scheduling.decodeShare == meant.scheduling.decodeShare &&
            read.scheduling.decodeGapMilliseconds == meant.scheduling.decodeGapMilliseconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
+           read.cachePointSpacingTokens == meant.cachePointSpacingTokens &&
+           read.cacheNewestPointFirst == meant.cacheNewestPointFirst &&
+           read.prefillCheckpointTokens == meant.prefillCheckpointTokens &&
            a.modelRoot == b.modelRoot && a.model.ropeScaling == b.model.ropeScaling &&
            a.relaunchContext == b.relaunchContext && a.maximumMemoryBytes == b.maximumMemoryBytes &&
            a.cacheDisk.automatic == b.cacheDisk.automatic && a.cacheDisk.bytes == b.cacheDisk.bytes &&
@@ -386,6 +396,13 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *value : {"auto", "ON", "true", ""})
     refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
+  for (const char *experts : {"0", "11", "six", ""})
+    refuses({"auto", "auto", "--experts-per-token", experts}, "--experts-per-token requires an integer in [1, 10]");
+  refuses({"auto", "auto", "--experts-per-token", "6"}, "--experts-per-token requires a NemoChonk target");
+  for (const char *formats : {"nvfp4", "INT8", "int8,", ",int8", "int8,int4,fp8", ""})
+    refuses({"auto", "auto", "--sparse-kv-format", formats},
+            "--sparse-kv-format takes fp8, bf16, int8 or int4, or two of them as TARGET,PREDICTOR");
+  refuses({"auto", "auto", "--sparse-kv-format", "fp8,int4"}, "--sparse-kv-format requires a NemoChonk target");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");
@@ -394,6 +411,14 @@ void testRefusals() {
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
+  refuses({"auto", "auto", "--persistent-cache", "on", "--cache-point-spacing", "2047"},
+          "--cache-point-spacing requires a token count of at least 2048");
+  refuses({"auto", "auto", "--persistent-cache", "on", "--cache-first", "deepest"},
+          "--cache-first requires oldest or newest");
+  refuses({"auto", "auto", "--cache-first", "newest"},
+          "--cache-point-spacing and --cache-first require --persistent-cache on");
+  refuses({"auto", "auto", "--prefill-checkpoints", "3000"},
+          "--prefill-checkpoints requires 0 or a multiple of 2048 tokens");
   refuses({"auto", "auto", "--persistent-cache", "yes"}, "--persistent-cache requires on or off");
   refuses({"auto", "auto", "0", "--persistent-cache", "on"},
           "--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
@@ -488,6 +513,21 @@ void testARelaunchKeepsItsFirstEnginesMaxContext() {
           "a relaunch of a --max-context within the native window lost it, or was served with YaRN");
 }
 
+// A resident target takes the SSD cache's options as every other does.
+void testAResidentTargetTakesTheSsdCache() {
+  const test::TemporaryDirectory root("splash-native-arguments");
+  std::filesystem::create_directory(root.path() / "target");
+  test::writeFile(root.path() / "config.json", R"({"model_type":"nemochonk"})");
+  const NativeArguments read =
+      parseCommand({"serve-native", root.path().string(), "131072", "auto", "5368709120", "--persistent-cache", "on",
+                    "--cache-dir", "/srv/cache", "--cache-history-spacing", "16384", "--experts-per-token", "6"});
+  require(read.resources.expertsPerToken == 6,
+          "a resident target's experts a token did not reach the arguments as given");
+  require(read.residentTarget && read.resources.persistentCache && read.resources.cacheRoot == "/srv/cache" &&
+              read.resources.cacheDisk.bytes == 5368709120 && read.resources.cacheHistorySpacingTokens == 16384,
+          "a resident target's SSD cache did not reach the arguments as given");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     std::cerr << "usage: " << argv[0] << " native_command_golden.txt MODEL_CONFIGS\n";
@@ -501,6 +541,7 @@ int main(int argc, char **argv) {
     testVerifyRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
+    testAResidentTargetTakesTheSsdCache();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";

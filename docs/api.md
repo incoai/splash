@@ -333,14 +333,15 @@ Chat, text completions, Responses and Messages sample with `temperature`
 (in [0, 2]), `top_p` (in (0, 1]), `top_k` (a positive integer, 0 or
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
-`top_p` and `top_k` are the ones the served model's family publishes in its
-`generation_config.json`, with thinking or without: 1.0, 0.95 and 20 for the
-Qwen families and Flint
-(Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
+`top_p`, `top_k` and `min_p` are the ones the served model's family publishes
+in its `generation_config.json` or model card, with thinking or without: 1.0,
+0.95, 20 and 0 for the Qwen families and Flint
+(Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95, 20 and 0
 for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), for Inkling-2-Mini
-`temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
-0, so that it samples over every token, and 1.0, 0.95 and 64 for
-Muse-Glimmer-1.5-30B (its file's, and its GGUF's `general.sampling` keys). The
+`temperature` 1.0, the only value its file sets, with `top_p` 1.0, `top_k` 0
+and `min_p` 0, so that it samples over every token, 1.0, 0.95, 64 and 0 for
+Muse-Glimmer-1.5-30B (its file's, and its GGUF's `general.sampling` keys), and
+1.0, 1.0, 0 and 0.005 for NemoChonk-Nano-95B-A7B (its model card's). The
 publishers set no penalties: a
 model card's other sets, such as Qwen's for thinking off (`temperature` 0.7,
 `top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that

@@ -828,6 +828,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
     }
     // Its pixels come later, as the engine asks for them.
     span.pixelsOmitted = true;
+    span.rowSeparators = limits.imageRowSeparators;
   }
   const bool spanFrames = request.flags & kSpanFramesFlag;
   const uint64_t wordBytes =

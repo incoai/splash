@@ -293,6 +293,7 @@ GGML = {
     "Q5_K": 13,
     "Q6_K": 14,
     "IQ2_XXS": 16,
+    "IQ2_XS": 17,
     "IQ3_XXS": 18,
     "IQ1_S": 19,
     "IQ4_NL": 20,
@@ -591,7 +592,10 @@ def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
     fake = FakeHub(test, cache)
     fake.publish(MODEL, commit, lambda p: mlx_target(p, target))
     for family in families.FAMILIES:
-        fake.publish(family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family))
+        if family.draft_repo is not None:
+            fake.publish(
+                family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family)
+            )
     return fake
 
 

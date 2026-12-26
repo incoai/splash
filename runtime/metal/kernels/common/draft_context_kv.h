@@ -3,8 +3,8 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-// One KV head of the context row at `source` into the ring slot of `position`, its keys normalized and rotated.
-template <uint KVHeads, class Epsilon>
+// One KV head of the context row at `source` into the ring slot of `position`, its keys normalized and optionally rotated.
+template <uint KVHeads, class Epsilon, bool UseRope = true>
 inline void draft_context_kv_phase(
     device const bfloat *source, device const bfloat *k_norm,
     device const float *rope_cos, device const float *rope_sin,
@@ -28,13 +28,18 @@ inline void draft_context_kv_phase(
         bfloat(element * inverse * float(k_norm[thread_index]));
     value[ulong(thread_index) * Window] = source[KWidth + thread_index];
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (thread_index < HeadDim / 2) {
-    float first = float(normalized[thread_index]);
-    float second = float(normalized[thread_index + HeadDim / 2]);
-    float cosine = rope_cos[thread_index];
-    float sine = rope_sin[thread_index];
-    key[thread_index] = bfloat(first * cosine - second * sine);
-    key[thread_index + HeadDim / 2] = bfloat(second * cosine + first * sine);
+  if constexpr (UseRope) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index < HeadDim / 2) {
+      float first = float(normalized[thread_index]);
+      float second = float(normalized[thread_index + HeadDim / 2]);
+      float cosine = rope_cos[thread_index];
+      float sine = rope_sin[thread_index];
+      key[thread_index] = bfloat(first * cosine - second * sine);
+      key[thread_index + HeadDim / 2] = bfloat(second * cosine + first * sine);
+    }
+  } else {
+    if (thread_index < HeadDim)
+      key[thread_index] = normalized[thread_index];
   }
 }

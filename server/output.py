@@ -2,6 +2,7 @@
 
 import bisect
 import functools
+import json
 import math
 import re
 import threading
@@ -247,8 +248,10 @@ class OutputReader:
         self.reasoning_bounds = [0] if thinking else []
         # Its last whitespace after a call, sent with more of its text and dropped before its close.
         self.reasoning_space = []
-        # Whether the newlines after its close are still to be dropped.
+        # Whether the newlines after its close are still to be dropped (think_newlines).
         self.separator = False
+        # The text of the open call of the "object" kind after its opening, in the pieces it came in.
+        self.object_text = []
         # The tags that text may meet in the reasoning, in the answer and, where the answer
         # is messages, between and in those that are no calls.
         call_open = (syntax.call_open,) if offers else ()
@@ -387,7 +390,8 @@ class OutputReader:
         self.call_streams = False
         self.argument_fragments = []
         self.structured = False
-        self.state = "name"
+        self.object_text = []
+        self.state = "object" if self.syntax.arguments == "object" else "name"
 
     def _not_a_call(self, events):
         """Read an opening that began no call as text, and what follows it again."""
@@ -531,7 +535,7 @@ class OutputReader:
     def _finish_call(self, events):
         """Close the open call. One that was held is returned if it names a function and
         its arguments are a JSON object; otherwise it is text."""
-        if self.syntax.arguments != "json":
+        if self.syntax.arguments == "tags":
             self._emit_argument("}", events)
         arguments = "".join(self.argument_fragments)
         readable = _arguments_object(arguments)
@@ -608,7 +612,7 @@ class OutputReader:
         # The reasoning's close, or a stray one, which is dropped.
         if self.reasoning:
             self._note_reasoning_bound()
-            self.separator = True
+            self.separator = self.format.think_newlines
         self.reasoning = self.in_call_message = False
         self.pending = rest[len(tag) :]
         return True
@@ -665,6 +669,78 @@ class OutputReader:
         one step, or returns False where the text that decides it is yet to come."""
         while self.pending and getattr(self, f"_read_{self.state}")(events):
             pass
+
+    def _object_call(self):
+        """The function the open call of the "object" kind names, None where
+        it names none, and its arguments, None where they are in doubt.
+
+        The model may leave out the name's close, or spell it, before a whole
+        object, and the arguments of a call that has none; both are read for
+        a declared tool alone, whose name shows the text is a call. Line
+        breaks and tabs a string holds unescaped can only be its own. Nothing
+        else is mended: a quote, a backslash or a brace that is missing, or
+        text after the object, leaves open where a string ends, and a guess
+        could run a command the model did not write."""
+        text = "".join(self.object_text)
+        close = self.syntax.name_close
+        header, written, body = text.partition(close)
+        if not written:
+            spelled = close[0] + SPELLED_TAG_MARK + close[1:]
+            header, _, body = text.partition("{" if "{" in text else spelled)
+            body = "{" * ("{" in text) + body
+            header = header.strip(NAME_SPACE).removesuffix(spelled)
+        name = _call_name(header)
+        declared = name and self.policy.declared_name(name)
+        if not written and not declared:
+            words = text.split(None, 1)
+            return self.policy.declared_name(words[0]) if words else None, None
+        arguments = body.strip() or "{}"
+        if close in arguments:
+            arguments = None
+        elif not _arguments_object(arguments):
+            try:
+                value = json.loads(arguments, strict=False)
+                arguments = json.dumps(value, ensure_ascii=False)
+            except (ValueError, RecursionError):
+                arguments = None
+            if arguments is not None and not _arguments_object(arguments):
+                arguments = None
+        return declared or name, arguments
+
+    def _end_object(self, events):
+        """End a call of the "object" kind. One whose arguments are in doubt
+        is returned without them where its tool requires some, so that the
+        client refuses it and the model writes it again, and is the text the
+        model wrote for any other tool, which could run without them."""
+        name, arguments = self._object_call()
+        if name is not None and arguments is None:
+            self.rejections.append("invalid_arguments")
+            schema = self.policy.schemas.get(name)
+            if isinstance(schema, dict) and schema.get("required"):
+                arguments = "{}"
+        if name is None or arguments is None:
+            self._not_a_call(events)
+            return
+        self.function_name = name
+        # Some Mistral clients keep only the first 9 alphanumeric characters.
+        # Separate the index from the request with a letter they retain.
+        self.call_id = f"{len(self.calls)}x{self.request_id}"
+        self.argument_fragments = [arguments]
+        self._finish_call(events)
+
+    def _read_object(self, events):
+        # Nothing closes a bare object's call: it ends where the next call
+        # opens or the output ends, and is read whole there.
+        call_open = self.syntax.call_open
+        end = self.pending.find(call_open)
+        if end < 0:
+            ready, self.pending = hold_partial(self.pending, call_open)
+            self.object_text.append(ready)
+            return False
+        self.object_text.append(self.pending[:end])
+        self.pending = self.pending[end:]
+        self._end_object(events)
+        return True
 
     def _read_opening(self, events):
         think_open = self.format.think_open
@@ -852,17 +928,28 @@ class OutputReader:
     @property
     def in_call(self):
         """Whether the output so far ends inside a call, past its opening."""
+        if self.state == "object":
+            # Its object may be whole, with nothing after it yet.
+            whole = "".join(self.object_text).rstrip().endswith("}")
+            return not whole or self._object_call()[1] is None
         return self.state not in ("opening", "text", "closing")
 
     def _end_in_call(self, events):
         """Take one step to the close of the call that the output ended in."""
-        if self.state == "name":
+        if self.state == "object":
+            self.object_text.append(self.pending)
+            self.pending = ""
+            self._end_object(events)
+        elif self.state == "name":
             name, self.pending = self.pending, ""
             self._begin_call(name, events)
         elif self.state == "header" or (
-            self.state == "body_open" and not self.written_name
+            self.state == "body_open"
+            and (not self.written_name or self.syntax.arguments == "object")
         ):
             self._not_a_call(events)
+        elif self.state == "object":
+            self._finish_call(events)
         elif self.state in ("opened", "invoke"):
             self._open_arguments(events)
         elif self.state == "value":
@@ -894,6 +981,10 @@ class OutputReader:
             self._not_a_call(events)
         self._read(events)
         while self.in_call and not cut:
+            self._end_in_call(events)
+            self._read(events)
+        if self.state == "object" and not self.in_call:
+            # A whole object with nothing after it.
             self._end_in_call(events)
             self._read(events)
         if self.in_call:

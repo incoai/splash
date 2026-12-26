@@ -591,6 +591,8 @@ public:
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  bool statesCapped = false;
+  bool capsStates() const noexcept override { return statesCapped; }
   bool lendPrefill = false;
   struct Borrowed final : StateReservation {};
   uint64_t borrower = 0;

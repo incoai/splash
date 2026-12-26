@@ -2,7 +2,7 @@
 calls. Imports only the standard library, as the installer and the launcher read it."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 # The tags of Qwen's and Flint's templates, each one token of their tokenizers.
@@ -47,7 +47,9 @@ class ToolCallSyntax:
     tags_are_tokens: bool
     call_tag: str = TOOL_CALL_OPEN
     call_close: str = TOOL_CALL_CLOSE
+    # "object" writes just the argument object, without an envelope or closing tag.
     arguments: str = "tags"
+    name_close_id: int | None = None
     # The keys of a "json" call's object: its function's name's and its arguments'.
     json_name_key: str | None = None
     json_arguments_key: str | None = None
@@ -220,6 +222,9 @@ class ChatFormat:
     think_header_ids: tuple[int, ...] = ()
     # Whether the model may reason again after text; otherwise think_open after text is text.
     reasoning_returns: bool = False
+    # Whether newlines after think_close are the template's layout, which
+    # sets the answer apart, and no part of the answer.
+    think_newlines: bool = True
     # What opens each block of the answer's text, the answer's own first; none where the
     # answer is the text outside other blocks.
     text_frames: tuple[str, ...] = ()
@@ -426,6 +431,39 @@ INKLING2 = ChatFormat(
     # The template writes an image as <|content_image|> and this placeholder.
     image_pad="<|unused_200054|>",
 )
+TEKKEN = ChatFormat(
+    stop_tokens=("</s>",),
+    think_open="[THINK]",
+    think_close="[/THINK]",
+    think_end_id=35,
+    think_start_ids=(),
+    think_newlines=False,
+    call_open_id=9,
+    call_syntax=ToolCallSyntax(
+        name_open="",
+        name_close="[ARGS]",
+        name_close_id=32,
+        key_open="",
+        key_close="",
+        value_open="",
+        value_close="",
+        arguments_close="",
+        tags_are_tokens=True,
+        arguments="object",
+        call_tag="[TOOL_CALLS]",
+        call_close="",
+    ),
+    reasoning_switch=True,
+    calls_in_reasoning=False,
+    message_boundary="[/INST]",
+    turn_openings=("[INST]",),
+    image_pad="[IMG]",
+)
+# For the output of a turn with reasoning on: as in mistral-common and in the
+# model's template, the prompt ends at the last message and the model opens
+# its reasoning itself. TEKKEN is the format of a turn with reasoning off.
+TEKKEN_THINKING = replace(TEKKEN, think_start_ids=(34,))
+
 # Muse Glimmer's. Each message is <|start|>assistant to=RECIPIENT<|message|> and its text: self is
 # reasoning, user the answer, commentary the text beside calls, and any other recipient a tool.
 MUSE_GLIMMER = ChatFormat(

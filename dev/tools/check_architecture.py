@@ -51,6 +51,8 @@ HUGGING_FACE_TOKEN = re.compile(
 ENGINE_ASSEMBLY = (
     "runtime/engine/Bootstrap.hpp",
     "runtime/engine/Bootstrap.mm",
+    "runtime/engine/ResidentCache.hpp",
+    "runtime/engine/ResidentCache.cpp",
     "runtime/engine/RuntimeResources.hpp",
     "runtime/engine/RuntimeResources.mm",
     "runtime/engine/StreamedMemoryPlan.hpp",

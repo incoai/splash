@@ -28,7 +28,11 @@ public:
   // A shorter point is recomputed faster than its state is written.
   static constexpr uint32_t kMinimumTokens = 2048;
 
-  explicit WriteBehind(Cache &cache);
+  // `spacingTokens` is the stride a persistent tier's points fall due by, at
+  // least kMinimumTokens: a wider one writes fewer states and loses up to as
+  // much to a crash. Of the points due, `newestFirst` copies the one
+  // published last first instead of the oldest.
+  explicit WriteBehind(Cache &cache, uint32_t spacingTokens = kMinimumTokens, bool newestFirst = false);
   WriteBehind(const WriteBehind &) = delete;
   WriteBehind &operator=(const WriteBehind &) = delete;
 
@@ -49,13 +53,15 @@ private:
     std::vector<uint64_t> chain;
     bool head = false;
   };
-  // A persistent tier's point falls due kMinimumTokens past the deepest point a restart would take back.
+  // A persistent tier's point falls due spacingTokens_ past the deepest point a restart would take back.
   [[nodiscard]] bool fallsDue(Point &point) const;
   // Counts a settled point; false while it is still in progress.
   bool settle(PersistStatus status);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
 
   Cache &cache_;
+  uint32_t spacingTokens_;
+  bool newestFirst_;
   std::deque<Point> waiting_;
   // Maps the cache's recency order to the engine's clock.
   RecencyTimeline uses_;
