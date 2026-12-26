@@ -182,6 +182,26 @@ class PairedServingTests(unittest.TestCase):
                     self.assertTrue(saved["qualification"]["failures"])
                     self.assertEqual(saved["cases"][0]["rounds"], rounds)
 
+    def test_gain_equal_to_noise_bound_passes_without_a_positive_gain(self):
+        import tempfile
+        from argparse import Namespace
+        from pathlib import Path
+
+        rounds = [
+            {"seconds_per_token": value, "responses": [{"message_sha256": "same"}]}
+            for value in (100, 95.5, 95.5, 103)
+        ]
+        comparison = serving_regression.summarize(rounds)
+        self.assertEqual(-comparison["regression"], comparison["bound"])
+        report = {
+            "complete": True,
+            "cases": [{"rounds": rounds, "comparison": comparison}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            args = Namespace(output=Path(directory))
+            self.assertEqual(serving_regression.finish_report(args, report), 0)
+            self.assertFalse(report["qualification"]["positive_primary_gain"])
+
     def test_nonregression_is_not_a_gain_and_incomplete_reports_fail(self):
         import tempfile
         from argparse import Namespace

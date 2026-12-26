@@ -810,8 +810,7 @@ def finish_report(args, report):
                 failures.append(f"case {index}: {name} failed or is inconclusive")
         improved.append(
             comparison.get("pass") is True
-            and comparison.get("regression", 0)
-            <= -comparison.get("bound", float("inf"))
+            and comparison.get("regression", 0) < -comparison.get("bound", float("inf"))
         )
     report["qualification"] = {
         "pass": not failures,
