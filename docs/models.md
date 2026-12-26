@@ -1331,13 +1331,17 @@ that holds them measures it.
 A lane holds up to eight rows unless the step's rows give one lane more of the
 lanes' chances, sixteen then, at what the 16-row lane cap's GDN kernels and
 attention tiles add to a step of eight rows a lane, which the start also
-measures. Such a target verifies every row of its step that its lanes' trees
-fill: a dense target's projections read their weights once for a step's rows, or
-for each tile or row group of a wide step's, so a row costs it little, and a MoE
-target's step, whose rows each route their own experts, which a rejected row
-reads for nothing (a Qwen3.8-Flash-Next cycle of one lane routes about 43
-experts a layer with all eight rows and 17 with two), is priced by the same
-costs of its steps' rows.
+measures. A dense target verifies every row of its step that its lanes' trees
+fill, as its projections read their weights once for a step's rows, or for each
+tile or row group of a wide step's. A MoE target's rows each route their own
+experts, which a rejected row reads for nothing (a Qwen3.8-Flash-Next cycle of
+one lane routes about 43 experts a layer with all eight rows and 17 with two).
+Its step is filled to its kernel class's last row, eight rows at least, and
+after the draft the device leaves out the rows whose estimate is under a floor:
+what a row adds to such a step's cycles, fitted while serving from the table's
+slope on, times the tokens per ms of the lane count's latest cycles
+(`model::StepCosts::floored`, `VerifyRowsParams`). Every 32nd cycle of a lane
+count has no floor, which keeps the fit's rows spread.
 
 ### Rows over streamed experts
 

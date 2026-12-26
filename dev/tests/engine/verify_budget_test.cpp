@@ -798,6 +798,56 @@ void cycleWithinItsTime() {
   }
 }
 
+// A rising class's step runs to its class's last row, as far as the lanes' rows and the cycle's time go, and leaves out
+// the rows estimated under the floor: a row's cost, fitted from the cycles, times the latest tokens per ms. Every 32nd
+// cycle has no floor, and a stall counts as a cycle of twice the mean at most.
+void floorsRisingSteps() {
+  const auto cost = [](uint32_t, const StepCosts::Point &p) { return 20.0 + 0.5 * p.last; };
+  StepCosts costs = measuredTable(kClasses, 64, true, cost);
+  const std::vector<std::vector<float>> faint{{0.3F}};
+  const std::vector<uint32_t> full{StepCosts::kWideCap};
+  const StepCosts::Choice plain = costs.choose(faint), first = costs.floored(faint, full);
+  require(plain.step.rows == 2 && plain.floor == 0.0F, "a lane of one chance did not choose two rows");
+  require(first.step.rows == 8 && first.step.laneCap == StepCosts::kNarrowCap && first.milliseconds == 24.0 &&
+              std::fabs(first.floor - 0.5 * plain.expected / plain.milliseconds) < 1e-6,
+          "a first cycle did not fill a draft's block at the table's floor: " + std::to_string(first.step.rows) +
+              " rows at " + std::to_string(first.floor));
+  require(costs.floored(faint, std::vector<uint32_t>{5}).step.rows == 5,
+          "a step was filled past the rows its lane holds");
+  require(costs.floored(faint, full, {}, 23.0).step.rows == 2 &&
+              costs.floored(faint, full, {}, 23.0).floor == 0.0F,
+          "a step was filled past its cycle's time");
+  double rate = 0.0;
+  for (uint32_t cycle = 0; cycle < 3 * splash::model::CostLine::kExploreCycles; ++cycle) {
+    const bool explores = cycle % splash::model::CostLine::kExploreCycles == splash::model::CostLine::kExploreCycles - 1;
+    require((costs.floored(faint, full).floor == 0.0F) == explores,
+            "cycle " + std::to_string(cycle) + (explores ? " did not explore" : " had no floor"));
+    const uint32_t rows = 3 + cycle % 6;
+    costs.observeRows({1, 8, StepCosts::kNarrowCap}, rows, 3, 24.0 + 1.5 * rows);
+  }
+  rate = 3.0 / (24.0 + 1.5 * 5.5);
+  const float fitted = costs.floored(faint, full).floor;
+  require(std::fabs(fitted / (1.5 * rate) - 1.0) < 0.06,
+          "cycles of 1.5 ms a row gave a floor of " + std::to_string(fitted) + ", not " + std::to_string(1.5 * rate));
+  StepCosts twice = costs;
+  costs.observeRows({1, 8, StepCosts::kNarrowCap}, 3, 3, 100000.0);
+  twice.observeRows({1, 8, StepCosts::kNarrowCap}, 3, 3, 1000.0);
+  require(costs.floored(faint, full).floor == twice.floored(faint, full).floor,
+          "a stall counted at its length");
+  const StepCosts flat = measuredTable(kClasses, 64, false, cost);
+  require(flat.floored(faint, full).floor == 0.0F &&
+              flat.floored(faint, full).step.rows == flat.choose(faint).step.rows,
+          "a flat class's step took a floor");
+  const StepCosts unmeasured(kLanes, kClasses, 64, true);
+  require(unmeasured.floored(faint, full).floor == 0.0F, "an unmeasured lane count took a floor");
+  rejects([&] { static_cast<void>(costs.floored(faint, {})); }, "a step's lanes hold no rows of their own",
+          "a step of lanes without rows was chosen");
+  for (const auto &[rows, tokens, ms] : std::initializer_list<std::tuple<uint32_t, uint32_t, double>>{
+           {0, 1, 30.0}, {9, 1, 30.0}, {4, 0, 30.0}, {4, 5, 30.0}, {4, 2, 0.0}})
+    rejects([&] { costs.observeRows({1, 8, StepCosts::kNarrowCap}, rows, tokens, ms); }, "invalid step rows sample",
+            "an impossible cycle was a sample");
+}
+
 // Before its lane count is measured, a cycle takes eight rows a lane at the narrow cap, no more than the chances fill
 // nor the table's rows; lanes without a chance past their anchors take those alone.
 void unmeasuredAndBounds() {
@@ -1366,6 +1416,7 @@ int main() {
     recallsTheTable();
     contextPerPass();
     cycleWithinItsTime();
+    floorsRisingSteps();
     costLineFitsTheSamples();
     costLineChoosesItsSteps();
     stepsOfNoCost();

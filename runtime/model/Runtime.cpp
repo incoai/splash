@@ -2622,7 +2622,7 @@ struct Runtime::Impl {
       return {.step = StepCosts::forced(static_cast<uint32_t>(curves.size()), forcedStep->rows, forcedStep->laneCap),
               .floor = forcedStep->floor};
     if (stepCosts)
-      return stepCosts->choose(curves, contexts, cycleBoundMilliseconds);
+      return stepCosts->floored(curves, holds, contexts, cycleBoundMilliseconds);
     if (!costLine)
       return {.step = StepCosts::block(holds)};
     StepCosts::Choice choice = costLine->choose(curves, holds, constrained);
@@ -3056,15 +3056,18 @@ struct Runtime::Impl {
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
       stepChoices.back().sampleMilliseconds = sample;
 #endif
-    } else if (stepCosts && planned && commits && laid == step.rows) {
+    } else if (stepCosts && planned && commits) {
+      const double sample = sampled();
+      stepCosts->observeRows(step, laid, retained, sample);
       std::array<uint32_t, kLaneCount> laneRows{};
       std::array<uint64_t, kLaneCount> contexts{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         laneRows[lane] = lanes[lane].rows.rows;
         contexts[lane] = items[lane].logicalPosition;
       }
-      stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
-                                std::span(contexts).first(items.size()), sampled());
+      if (laid == step.rows)
+        stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
+                                  std::span(contexts).first(items.size()), sample);
     }
     return results;
   }

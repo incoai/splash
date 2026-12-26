@@ -80,6 +80,16 @@ public:
   [[nodiscard]] Choice choose(std::span<const std::vector<float>> chances,
                               std::span<const uint64_t> contexts = {},
                               double cycleBoundMilliseconds = std::numeric_limits<double>::infinity()) const;
+  // choose's step, which a rising class fills to its last row as far as `holds` and the bound go, with the floor below
+  // which the device leaves out a lane's rows past its anchor (VerifyRowsParams): a row's cost in such steps (rowCost)
+  // times the lane count's latest tokens per ms. The draw of a row never decides on itself, so a sampled lane stays
+  // exact. No floor every CostLine::kExploreCycles-th cycle, which keeps the fit's rows spread.
+  // Qwen3.8-Flash-Next Q8_0, one sampled lane on an 80-core M3 Ultra: 3.0% less time a token (95%: 1.6% to 4.4%).
+  [[nodiscard]] Choice floored(std::span<const std::vector<float>> chances, std::span<const uint32_t> holds,
+                               std::span<const uint64_t> contexts = {},
+                               double cycleBoundMilliseconds = std::numeric_limits<double>::infinity()) const;
+  // A cycle of `step` whose lanes verified `rows` rows and retained `tokens` tokens, from its plan to its results.
+  void observeRows(const ops::StepRows &step, uint32_t rows, uint32_t tokens, double milliseconds);
   // Teaches k and the lane count's residual from a cycle's wall `milliseconds`, plan to results.
   void observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
                       std::span<const uint64_t> contexts, double milliseconds);
@@ -120,6 +130,19 @@ private:
   double passesTimesExcess_ = 0.0;
   double passesSquared_ = 0.0;
   double perPass_ = 0.0;
+
+  // A lane count's latest cycles: for each eight rows of a step, the decayed sums of 1, R, RR, t and Rt over the rows R
+  // its lanes verified; and the tokens and times of all.
+  struct Rows final {
+    std::vector<DecayedSums<5>> steps;
+    DecayedSums<2> rate;
+    uint64_t cycles = 0;
+  };
+  // The slope of `cycles`, which shrinks toward `table`, the table's slope inside the class.
+  [[nodiscard]] static double rowCost(const DecayedSums<5> &cycles, double table);
+  std::vector<uint32_t> classes_;
+  bool rising_ = false;
+  std::vector<Rows> rows_;
 };
 
 // The cycles of a target whose experts stream: a + b R ms for R rows, fitted a lane count, cycles under a token mask
