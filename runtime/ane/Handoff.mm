@@ -106,10 +106,16 @@ struct Handoff::State final {
   uint64_t lastJob = 0;
   bool retired = false;
   std::string reason;
+  // Pre-built fallback reasons so retiring after a fault never heap-allocates.
+  std::string startFailureReason = "an evaluation could not start";
+  std::string notifyFailureReason = "an evaluation could not watch its ready event";
 };
 
 Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound)) {}
+    : Handoff(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound) {}
+
+Handoff::Handoff(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
+    : state_(std::make_shared<State>(std::move(events), bound)) {}
 
 Handoff::~Handoff() {
   try {
@@ -140,19 +146,31 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
     state_->jobs.emplace(id, Job{});
     state_->outstanding.insert(id);
   }
+  bool started = false;
   std::string failure;
   try {
     start(event, ready, done, [state = state_, id](bool success) { State::reported(state, id, success); });
+    started = true;
     event.notify(ready, [state = state_, id] { State::reached(state, id); });
     return;
   } catch (const std::exception &error) {
-    failure = std::string("an evaluation could not start: ") + error.what();
+    try {
+      failure = std::string(started ? "an evaluation could not watch its ready event: "
+                                    : "an evaluation could not start: ") +
+                error.what();
+    } catch (...) {
+    }
   } catch (...) {
-    failure = "an evaluation could not start";
   }
   std::lock_guard lock(state_->mutex);
-  state_->outstanding.erase(id);
-  state_->fail(state_->jobs.at(id).phase, std::move(failure));
+  if (!started) state_->outstanding.erase(id);
+  std::string why = failure.empty()
+                        ? std::move(started ? state_->notifyFailureReason : state_->startFailureReason)
+                        : std::move(failure);
+  if (const auto found = state_->jobs.find(id); found != state_->jobs.end())
+    state_->fail(found->second.phase, std::move(why));
+  else
+    state_->retire(std::move(why));
 }
 
 std::optional<Handoff::Ran> Handoff::finish() {
