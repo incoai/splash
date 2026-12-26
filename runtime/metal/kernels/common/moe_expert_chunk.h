@@ -5,13 +5,8 @@
 
 using namespace metal;
 
-// The expert passes and the expert load reach a slot's planes the same way
-// (metal/abi/MoE.h): through the table of the chunks' GPU addresses, the
-// regions of projection z (0 gate, 1 up, 2 down) in the chunk that holds the
-// slot, and the slot's place in that chunk. The floor chunk, chunk 0, holds
-// the first floor_slots slots, and each elastic chunk after it chunk_slots
-// slots. w1 is the meta region for formats without a second plane. A slot is
-// the same for every thread of a threadgroup, so the branch is uniform.
+// A slot's planes (metal/abi/MoE.h): chunk 0 holds the first floor_slots slots, each later chunk chunk_slots.
+// w1 is the meta region for formats without a second plane.
 struct MoeExpertChunk {
   device uchar *w0;
   device uchar *w1;

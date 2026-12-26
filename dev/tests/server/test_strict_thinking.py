@@ -126,9 +126,7 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
         self.assertEqual(self.flags(runtime), [False] * 7)
 
     def test_output_under_a_grammar_is_the_grammars_to_end(self):
-        # A grammar lets no stop token end thinking (tool_schema), in every
-        # mode: a required or named call, one call at most, a strict tool and
-        # a response format.
+        # A grammar lets no stop token end thinking (tool_schema).
         strict_tool = {
             "type": "function",
             "function": {"name": "weather", "parameters": PARAMETERS, "strict": True},
@@ -194,9 +192,8 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
     def test_status_and_the_done_line_count_it(self):
         records = []
         runtime = fixtures.FakeRuntime(
-            # A turn with tools the output limit ends after its thinking,
-            # one it ends inside it, and the same without tools; one the
-            # model ends inside its thinking.
+            # Ended by the limit after its thinking and inside it, with tools and
+            # without, and by the model inside it.
             fixtures.Plan([[1, 26, 27]], reason="length"),
             fixtures.Plan([[1]], reason="length"),
             fixtures.Plan([[1]], reason="length"),
@@ -209,14 +206,19 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
             strict_thinking="auto",
         )
         tools = fixtures.chat_body(max_tokens=32, tools=[CHAT_TOOL])
-        self.send(
-            harness,
-            [
-                ("/v1/chat/completions", tools),
-                ("/v1/chat/completions", tools),
-                ("/v1/chat/completions", fixtures.chat_body(max_tokens=32)),
-                ("/v1/chat/completions", fixtures.chat_body(max_tokens=32)),
-            ],
+        with mock.patch.object(api, "print_status") as said:
+            self.send(
+                harness,
+                [
+                    ("/v1/chat/completions", tools),
+                    ("/v1/chat/completions", tools),
+                    ("/v1/chat/completions", fixtures.chat_body(max_tokens=32)),
+                    ("/v1/chat/completions", fixtures.chat_body(max_tokens=32)),
+                ],
+            )
+        self.assertEqual(
+            [call.args[0].split(" · ")[::2] for call in said.call_args_list],
+            [["Thinking", "open at the output limit"]] * 2,
         )
         status = json.loads(harness.request("GET", "/status")[2])
         self.assertEqual(
@@ -225,11 +227,7 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
         )
         ends = [record for record in records if record["outcome"] != "started"]
         self.assertEqual(
-            [
-                (record.get("strict_thinking"), record.get("thinking_open_at_length"))
-                for record in ends
-            ],
-            [(True, None), (True, True), (None, True), (None, None)],
+            [record.get("strict_thinking") for record in ends], [True, True, None, None]
         )
         with (
             mock.patch.object(diagnostics, "print_status") as printed,
@@ -245,17 +243,15 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
             ],
             [
                 ["strict thinking"],
-                ["strict thinking", "thinking open at length"],
-                ["thinking open at length"],
+                ["strict thinking"],
+                [],
                 [],
             ],
         )
 
 
 class ModelOpenedReasoningTests(unittest.TestCase):
-    """Flint and Inkling 2, whose models open their own reasoning, which no
-    prompt switches (prompt_switches_reasoning): the option acts on neither,
-    and auto serves them as before, tools or not."""
+    """Flint and Inkling 2: the option acts on neither."""
 
     def test_a_model_that_opens_its_own_reasoning_is_never_held(self):
         flint, inkling = flint_tokenizer(), inkling2_tokenizer()

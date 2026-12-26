@@ -24,15 +24,15 @@ def ready_for(table):
 class ConstraintCacheTests(unittest.TestCase):
     def factory(self, budget=12, validate=None):
         class Matcher:
-            @staticmethod
-            def validate_grammar(grammar, tokenizer):
-                return None if validate is None else validate(grammar)
-
             def __init__(self, tokenizer, grammar, log_level):
                 self.grammar = grammar
+                self.error = None if validate is None else validate(grammar)
 
             def is_error(self):
-                return False
+                return self.error is not None
+
+            def get_error(self):
+                return self.error
 
             def deep_copy(self):
                 return self.grammar
@@ -199,7 +199,7 @@ class ConstraintCacheTests(unittest.TestCase):
         # More grammar symbols than the compiler can index make it panic, or
         # refuse the grammar's size.
         array = {"type": "array", "maxItems": tool_schema.MAX_GRAMMAR_BOUND}
-        oversized = {"properties": {f"p{i}": array for i in range(1000)}}
+        oversized = {"properties": {f"p{i}": array for i in range(4000)}}
         for schema, reason in (
             (unsatisfiable, "minItems (5) is greater than maxItems (2)"),
             (oversized, "too large to compile|too big"),
@@ -212,6 +212,7 @@ class ConstraintCacheTests(unittest.TestCase):
                     tool_schema.json_grammar(schema, False, chat_format=QWEN)
                 )
             self.assertEqual(caught.exception.status, 400)
+            self.assertIn("tool or output schema", caught.exception.message)
             self.assertRegex(
                 caught.exception.message, reason.replace("(", r"\(").replace(")", r"\)")
             )
@@ -247,18 +248,16 @@ class ConstraintCacheTests(unittest.TestCase):
         class Matcher:
             builds = []
 
-            @staticmethod
-            def validate_grammar(grammar, tokenizer):
-                testcase.assertIs(tokenizer, TABLE)
-                return "invalid" if grammar == "bad" else None
-
             def __init__(self, tokenizer, grammar, log_level=0):
                 testcase.assertEqual((tokenizer, log_level), (TABLE, 0))
                 self.grammar = grammar
                 self.builds.append(grammar)
 
             def is_error(self):
-                return False
+                return self.grammar == "bad"
+
+            def get_error(self):
+                return "invalid"
 
             def deep_copy(self):
                 return SimpleNamespace(grammar=self.grammar, copy=True)
@@ -283,7 +282,7 @@ class ConstraintCacheTests(unittest.TestCase):
                 factory.create("bad")
 
         self.assertIsNot(first[0], second[0])
-        self.assertEqual(Matcher.builds, ["one", "two", "three", "one"])
+        self.assertEqual(Matcher.builds, ["one", "two", "three", "one", "bad"])
         self.assertEqual(
             factory.stats(),
             {
@@ -299,10 +298,6 @@ class ConstraintCacheTests(unittest.TestCase):
     def test_constraint_factory_shares_concurrent_cold_grammar_build(self):
         class Matcher:
             builds = 0
-
-            @staticmethod
-            def validate_grammar(_grammar, _tokenizer):
-                return None
 
             def __init__(self, _tokenizer, grammar, log_level=0):
                 self.grammar = grammar
@@ -331,10 +326,6 @@ class ConstraintCacheTests(unittest.TestCase):
 
     def test_constraint_factory_checks_prefixes_when_it_compiles(self):
         class Matcher:
-            @staticmethod
-            def validate_grammar(_grammar, _tokenizer):
-                return None
-
             def __init__(self, _tokenizer, grammar, log_level=0):
                 self.grammar = grammar
 

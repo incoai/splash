@@ -8,30 +8,19 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// The prefill scan in blocks on the neural accelerators (Apple10, Apple11).
-// matmul2d takes no fp32 there at their rate, so every fp32 operand enters as
-// two half parts: the value rounded to half's 11 bits, then what that left,
-// rounded again, which loses at most one unit of fp32's last place. The
-// accelerator adds a product's sums to fp32 as exactly as a chain of fmas
-// does (0.23 against 0.26 to 0.30 of 2^-24 of the summed magnitudes over 16
-// to 128 terms, an M5 Pro and an M6 alike).
-// Includers set `#pragma clang fp reassociate(off)`, which the parts need.
+// The prefill scan in blocks on the neural accelerators. matmul2d is slow with fp32 operands there, so each enters as
+// the sum of two halves. Includers must set `#pragma clang fp reassociate(off)`, or the split is lost.
 
-// A lane's place (x, y) in the layouts of matmul2d(16, 32, 16) on these
-// families is MatmulLaneQuads::at's: its left operand's element 4r + i is row
-// y + 8r, input x + i; its destination's element 8h + 4r + i row y + 8r,
-// column x + 16h + i. So a lane's sums of one product are its elements of the
-// next one's left operand, and neither the state nor its updates ever move
-// between lanes.
+// Lane (x, y) of matmul2d(16, 32, 16) holds element 4r + i of the left operand at row y + 8r, input x + i, and element
+// 8h + 4r + i of the destination at row y + 8r, column x + 16h + i, so no value ever moves between lanes.
 
-// The two parts of a value that a scale has brought into half's range.
+// Scale the value into half's range first.
 struct GdnHalfParts {
   half4 high, low;
   GdnHalfParts(float4 value) : high(half4(value)), low(half4(value - float4(high))) {}
 };
 
-// The powers of two that bring magnitudes of at most `most`, a row's each, to
-// the top of half's range, below 2^15, and their inverses; a zero's are finite.
+// Powers of two that bring magnitudes of at most `most` just below 2^15, and their inverses; finite for zero too.
 inline float2 gdn_half_scale(float2 most, thread float2 &inverse) {
   constexpr uint Top = 14;
   const uint2 exponent = clamp(as_type<uint2>(most) >> 23, uint2(Top + 1), uint2(254));
@@ -42,16 +31,6 @@ inline float2 gdn_half_scale(float2 most, thread float2 &inverse) {
 inline float gdn_largest(float4 value) {
   const float4 a = abs(value);
   return max(max(a.x, a.y), max(a.z, a.w));
-}
-
-// Over the four lanes that share rows y and y + 8.
-inline float2 gdn_row_largest(float2 value) {
-  value = max(value, simd_shuffle_xor(value, 1));
-  return max(value, simd_shuffle_xor(value, 8));
-}
-inline float2 gdn_row_sum(float2 value) {
-  value += simd_shuffle_xor(value, 1);
-  return value + simd_shuffle_xor(value, 8);
 }
 
 // Four consecutive elements of an operand or a destination.
@@ -69,76 +48,118 @@ constant constexpr auto kGdnOuterFirst =
     matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
 constant constexpr auto kGdnUpdate =
     matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+constant constexpr auto kGdnUpdateFirst =
+    matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply);
+constant constexpr auto kGdnProducts =
+    matmul2d_descriptor(16, 16, 128, false, true, false, matmul2d_descriptor::mode::multiply);
 
-// A value head's block solved (gdn_solve_columns), in half parts.
-inline void gdn_solve_block(threadgroup const float4 (&products)[2][kGdnBlockRows][kGdnBlockRows / 4],
-                            device const float *decay, device const bfloat *beta, uint stride, uint live,
-                            device GDNBlockSolution &solution, ushort lane) {
-  float updates[kGdnBlockRows], outputs[kGdnBlockRows];
-  gdn_solve_columns(products, decay, beta, stride, live, solution, lane, updates, outputs);
+// The Path of gdn_solve.h for this scan.
+struct GdnAccelerators {
+  using Solution = GDNBlockSolution;
+
+  static void products(threadgroup bfloat *keys, threadgroup GdnBlockProducts &products, ushort simd_group,
+                       ushort lane) {
+    if (simd_group > 1) return;
+    const auto rows = [&](uint part) {
+      return tensor(keys + part * kGdnBlockRows * 128, extents<int, 128, 16>(), array<int, 2>{1, 128});
+    };
+    auto left = rows(0), right = rows(simd_group);
+    matmul2d<kGdnProducts, execution_simdgroup> op;
+    auto sums = op.template get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+    op.run(left, right, sums);
+    const ushort2 at = MatmulLaneQuads::at(lane);
 #pragma clang loop unroll(full)
-  for (uint row = 0; row < 2 * kGdnBlockRows; ++row) {
-    const float value = row < kGdnBlockRows ? updates[row] : outputs[row - kGdnBlockRows];
-    float2 inverse;
-    const float scaled = value * gdn_half_scale(float2(simd_max(abs(value))), inverse).x;
-    if (lane == 0) solution.inverse[row] = inverse.x;
-    const half high = half(scaled);
-    solution.parts[0][row][lane] = high;
-    solution.parts[1][row][lane] = half(scaled - float(high));
+    for (ushort e = 0; e < 8; ++e)
+      reinterpret_cast<threadgroup float *>(products[simd_group][at.x + e % 4])[at.y + 8 * (e / 4)] = sums[e];
   }
-}
 
-// One simdgroup carries SPLASH_GDN_BLOCK_SCAN_STATE_ROWS rows of a value
-// head's 128 x 128 state through the chunk, a block at a time, alone: it
-// meets no other at a barrier. The state lives in the destinations of the
-// update's products, which add to it in place, scaled by a power of two a
-// row that keeps it in half's range: the scale follows a bound on the state's
-// growth, |k| being at most one, so no pass looks for its largest value. Small
-// parts' products run first, so that the sums round at full size once a pair.
-// `blocks` and `solutions` are the head's first block's, `block_stride` and
-// `solution_stride` a block apart; the last block is at `last_block`, which a
-// partial one's padding needs.
-template <uint ValueHeads, class State>
-inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfloat *last_block,
-                            device GDNBlockSolution *solutions, uint solution_stride, device const bfloat *values,
-                            device const State *state_in, device State *state_out, device bfloat *output, uint tokens,
-                            uint value_head, uint first_row, ushort lane) {
+  // One scale per column, a token's coefficients.
+  static void store(GdnTiles updates, GdnTiles outputs, device Solution &solution, sgmatrix::Lane at) {
+    const auto put = [&](ushort part, GdnTiles tiles) {
+      const auto place = [&](ushort n, float2 above, float2 below) {
+        float2 most = max(abs(above), abs(below)), inverse;
+        most = max(most, simd_shuffle_xor(most, 2));
+        most = max(most, simd_shuffle_xor(most, 4));
+        most = max(most, simd_shuffle_xor(most, 16));
+        const float2 scale = gdn_half_scale(most, inverse);
+        const ushort column = kGdnBlockRows * part + kGdnTileRows * n + at.fn;
+        const auto parts = [&](ushort row, float2 value) {
+          value *= scale;
+          const half2 high = half2(value);
+          *reinterpret_cast<device half2 *>(&solution.parts[0][row][column]) = high;
+          *reinterpret_cast<device half2 *>(&solution.parts[1][row][column]) = half2(value - float2(high));
+        };
+        parts(at.fm, above);
+        parts(kGdnTileRows + at.fm, below);
+        if (at.fm == 0) *reinterpret_cast<device float2 *>(solution.inverse + column) = inverse;
+      };
+      place(0, tiles.tile00, 0.0f);
+      place(1, tiles.tile01, tiles.tile11);
+    };
+    put(0, updates);
+    put(1, outputs);
+  }
+};
+
+// What two simdgroups that share a group of state rows pass each other. By turns, as one may still read a block's
+// values while the other writes the next one's.
+template <uint Parts> struct GdnScanExchange {
+  float4 passed[2][Parts][32][5];
+};
+template <> struct GdnScanExchange<1> {};
+
+// One simdgroup carries its rows of a value head's 128 x 128 state through the chunk; the state stays in the products'
+// destinations, scaled per row by a power of two. With two Parts each simdgroup takes half of the key columns.
+template <uint KeyHeads, uint ValueHeads, uint Parts, class State>
+inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights, device bfloat *block,
+                            device GDNBlockSolution *solutions, device const State *state_in, device State *state_out,
+                            device bfloat *output, threadgroup GdnScanExchange<Parts> &exchange, uint value_head,
+                            uint first_row, ushort simd_group, ushort lane) {
   constexpr uint HeadDim = 128, ValueWidth = ValueHeads * HeadDim, Block = kGdnBlockRows;
+  static_assert(Parts == 1 || Parts == 2, "a simdgroup carries its rows' key columns or half of them");
+  const ushort part = Parts == 1 ? 0 : simd_group;
+  const uint first_column = HeadDim / 2 * part;
+  // The groups of eight state rows whose values it convolves and whose outputs it stores.
+  constexpr ushort Own = 2 / Parts;
   static_assert(SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 16, "a simdgroup's state rows are matmul2d(16, 32, 16)'s rows");
   static_assert(Block == 16, "a block's rows are the inputs of matmul2d(16, 32, 16)");
   const ushort2 at = MatmulLaneQuads::at(lane);
+  const uint value_row = value_head * HeadDim + first_row + at.y, channel = 2 * KeyHeads * HeadDim + value_row;
   matmul2d<kGdnOuter, execution_simdgroup> outer;
   matmul2d<kGdnOuterFirst, execution_simdgroup> outer_first;
   matmul2d<kGdnUpdate, execution_simdgroup> update;
-  // The keys then the queries of key columns 16h on, the keys of columns 32g on, and a solution's rows.
+  matmul2d<kGdnUpdateFirst, execution_simdgroup> update_first;
+  // steps: the keys, then the queries, of key columns 16h on; columns: the keys of columns 32g on.
   const auto steps = [&](device bfloat *block, ushort h) {
-    return tensor(block + 16 * h, extents<int, 16, 2 * Block>(), array<int, 2>{1, int(HeadDim)});
+    return tensor(block + first_column + 16 * h, extents<int, 16, 2 * Block>(), array<int, 2>{1, int(HeadDim)});
   };
   const auto columns = [&](device bfloat *block, ushort g) {
-    return tensor(block + 32 * g, extents<int, 32, Block>(), array<int, 2>{1, int(HeadDim)});
+    return tensor(block + first_column + 32 * g, extents<int, 32, Block>(), array<int, 2>{1, int(HeadDim)});
   };
   const auto solution_rows = [&](device half *part) {
-    return tensor(part, extents<int, Block, 2 * Block>(), array<int, 2>{1, int(Block)});
+    return tensor(part, extents<int, 2 * Block, Block>(), array<int, 2>{1, 2 * int(Block)});
   };
   auto high = outer.template get_left_input_cooperative_tensor<half, bfloat, float>();
   auto low = outer.template get_left_input_cooperative_tensor<half, bfloat, float>();
-  auto residual_high = outer.template get_left_input_cooperative_tensor<half, half, float>();
-  auto residual_low = outer.template get_left_input_cooperative_tensor<half, half, float>();
+  auto residual_high = update.template get_left_input_cooperative_tensor<half, half, float>();
+  auto residual_low = update.template get_left_input_cooperative_tensor<half, half, float>();
   auto update_high = update.template get_left_input_cooperative_tensor<half, bfloat, float>();
   auto update_low = update.template get_left_input_cooperative_tensor<half, bfloat, float>();
-  using Columns = decltype(columns(blocks, 0));
-  // A cooperative tensor is no array element: the state's columns 32g on are tensor g of four.
+  using Columns = decltype(columns(block, 0));
+  // A cooperative tensor cannot be an array element, so the state's columns 32g on are tensor g of four.
 #define GDN_STATE update.template get_destination_cooperative_tensor<decltype(update_high), Columns, float>()
   auto s0 = GDN_STATE, s1 = GDN_STATE, s2 = GDN_STATE, s3 = GDN_STATE;
 #undef GDN_STATE
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     fn(ushort(0), s0);
     fn(ushort(1), s1);
-    fn(ushort(2), s2);
-    fn(ushort(3), s3);
+    if constexpr (Parts == 1) {
+      fn(ushort(2), s2);
+      fn(ushort(3), s3);
+    }
   };
   const auto cell = [&](ushort r, ushort h) {
-    return (ulong(value_head) * HeadDim + first_row + at.y + 8 * r) * HeadDim + 16 * h + at.x;
+    return ulong(value_row + 8 * r) * HeadDim + first_column + 16 * h + at.x;
   };
   float2 bound = 0.0f, inverse;
   each([&](ushort g, thread auto &s) __attribute__((always_inline)) {
@@ -152,7 +173,7 @@ inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfl
         gdn_put(s, 8 * h + 4 * r, value);
       }
   });
-  bound = gdn_row_largest(bound);
+  bound = matmul_row_max(bound);
   {
     const float2 scale = gdn_half_scale(bound, inverse);
     each([&](ushort, thread auto &s) __attribute__((always_inline)) {
@@ -160,10 +181,14 @@ inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfl
       for (ushort e = 0; e < 16; ++e) s[e] *= scale[(e >> 2) & 1];
     });
   }
-  const uint last = tokens - 1;
+  float4 weights[Own];
+#pragma clang loop unroll(full)
+  for (ushort r = 0; r < Own; ++r)
+    weights[r] = float4(*reinterpret_cast<device const bfloat4 *>(
+        conv_weights + (channel + 8 * (part + r)) * SPLASH_GDN_CONVOLUTION_TAPS));
   float carry = 0.0f;
-  for (uint first = 0; first < tokens; first += Block, blocks += block_stride, solutions += solution_stride) {
-    device bfloat *block = first + Block >= tokens ? last_block : blocks;
+  for (uint first = 0; first < rows.tokens;
+       first += Block, block += KeyHeads * (SPLASH_GDN_KEY_BLOCK_BYTES / 2), solutions += ValueHeads) {
     // [M | O] = S [K Q]'
     auto sums = outer.template get_destination_cooperative_tensor<decltype(high), decltype(steps(block, 0)), float>();
     each([&](ushort g, thread auto &s) __attribute__((always_inline)) {
@@ -181,34 +206,44 @@ inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfl
         outer.run(high, right, sums);
       }
     });
-    // R = V - A M, then [U | O1] = R [C | Y]'. A row's residuals share a
-    // scale, so each is exact to 2^-39 of the row's largest in the block. A
-    // value the block's later tokens write over under the same key leaves more,
-    // some 2^-24 of itself until the next block, as the coefficients round: the
-    // scan by rows reads what its rounding left and writes that over too. Where
-    // a head falls silent so after values of 46, the loudest in 19 million
-    // value rows of the 27B's and the 35B's, the gate's norm hands on an error
-    // of 5e-4; after some 350 it is 2^-8, what rounding the outputs to bf16 may
-    // err by. A value that is not finite spoils its state row's outputs from
-    // the block's first token on, as even a coefficient of zero times it is a
-    // NaN.
+    // R = V - A M, then [U | O1] = R [C | Y]. A row's residuals share a scale, which loses only the last bits of small
+    // ones beside a large one. A value that is not finite spoils its row's outputs from the block's first token on.
     const float4 decay = *reinterpret_cast<device const float4 *>(solutions->decay + at.x);
     float4 outputs[2], updates[2];
     float2 unit;
     {
       float4 residual[2];
+      const auto values = [&](ushort r) {
+        return gdn_conv_tokens<4>(rows, weights[r], channel + 8 * (part + r), first + at.x);
+      };
+      if constexpr (Parts == 1) {
 #pragma clang loop unroll(full)
-      for (ushort r = 0; r < 2; ++r) {
-        float4 value;
+        for (ushort r = 0; r < 2; ++r) {
+          const float4 value = values(r);
+          residual[r] = fma(-decay * inverse[r], gdn_four(sums, 4 * r), value);
+          outputs[r] = gdn_four(sums, 8 + 4 * r) * inverse[r];
+        }
+      } else {
+        const float4 value = values(0);
+        float4 memory[2];
+        const uint turn = first / Block % 2;
+        threadgroup float4 *own = exchange.passed[turn][part][lane];
+        threadgroup const float4 *other = exchange.passed[turn][1 - part][lane];
 #pragma clang loop unroll(full)
-        for (ushort i = 0; i < 4; ++i)
-          value[i] = float(values[ulong(min(first + at.x + i, last)) * ValueWidth + value_head * HeadDim + first_row +
-                                  at.y + 8 * r]);
-        residual[r] = fma(-decay * inverse[r], gdn_four(sums, 4 * r), value);
-        outputs[r] = gdn_four(sums, 8 + 4 * r) * inverse[r];
+        for (ushort r = 0; r < 2; ++r) {
+          own[r] = memory[r] = gdn_four(sums, 4 * r) * inverse[r];
+          own[2 + r] = outputs[r] = gdn_four(sums, 8 + 4 * r) * inverse[r];
+        }
+        own[4] = value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (ushort r = 0; r < 2; ++r) {
+          residual[r] = fma(-decay, memory[r] + other[r], r == part ? value : other[4]);
+          outputs[r] += other[2 + r];
+        }
       }
       const float2 scale =
-          gdn_half_scale(gdn_row_largest(float2(gdn_largest(residual[0]), gdn_largest(residual[1]))), unit);
+          gdn_half_scale(matmul_row_max(float2(gdn_largest(residual[0]), gdn_largest(residual[1]))), unit);
 #pragma clang loop unroll(full)
       for (ushort r = 0; r < 2; ++r) {
         const GdnHalfParts parts(residual[r] * scale[r]);
@@ -219,11 +254,11 @@ inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfl
     {
       auto rows_high = solution_rows(solutions->parts[0][0]), rows_low = solution_rows(solutions->parts[1][0]);
       auto solved =
-          outer.template get_destination_cooperative_tensor<decltype(residual_high), decltype(rows_high), float>();
-      outer_first.run(residual_low, rows_low, solved);
-      outer.run(residual_low, rows_high, solved);
-      outer.run(residual_high, rows_low, solved);
-      outer.run(residual_high, rows_high, solved);
+          update.template get_destination_cooperative_tensor<decltype(residual_high), decltype(rows_high), float>();
+      update_first.run(residual_low, rows_low, solved);
+      update.run(residual_low, rows_high, solved);
+      update.run(residual_high, rows_low, solved);
+      update.run(residual_high, rows_high, solved);
       const float4 update_unit = *reinterpret_cast<device const float4 *>(solutions->inverse + at.x),
                    output_unit = *reinterpret_cast<device const float4 *>(solutions->inverse + Block + at.x);
       // One unit at a time: their product may underflow where the sums' does not.
@@ -233,21 +268,18 @@ inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfl
         outputs[r] = fma(decay, outputs[r], gdn_four(solved, 8 + 4 * r) * output_unit * unit[r]);
 #pragma clang loop unroll(full)
         for (ushort i = 0; i < 4; ++i)
-          if (first + at.x + i < tokens)
-            output[ulong(first + at.x + i) * ValueWidth + value_head * HeadDim + first_row + at.y + 8 * r] =
-                bfloat(outputs[r][i]);
+          if (ushort(r - part) < Own && first + at.x + i < rows.tokens)
+            output[ulong(first + at.x + i) * ValueWidth + value_row + 8 * r] = bfloat(outputs[r][i]);
       }
     }
     // S = A S + U K
     const GdnBlockDecay block_decay = gdn_block_decay(*solutions, carry);
     const float decayed = block_decay.decay;
     carry = block_decay.carry;
-    const float2 grown = gdn_row_sum(float2(dot(abs(updates[0]), 1.0f), dot(abs(updates[1]), 1.0f)));
-    // Half holds twice what the scale lets the bound reach, which covers the
-    // hundredth a key's norm may pass one by and every rounding.
+    const float2 grown = matmul_row_sum(float2(dot(abs(updates[0]), 1.0f), dot(abs(updates[1]), 1.0f)));
+    // Half holds twice what the scale lets the bound reach, which covers rounding and keys slightly longer than one.
     bound = bound * decayed + grown;
-    // The two scales' product overflows only where a decay of zero leaves a row
-    // nothing.
+    // The product overflows only where a decay of zero leaves the row nothing.
     float2 next_inverse;
     const float2 next_scale = gdn_half_scale(bound, next_inverse),
                  keep = decayed * min(inverse * next_scale, float2(MAXFLOAT));

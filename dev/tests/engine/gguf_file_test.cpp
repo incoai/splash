@@ -25,8 +25,7 @@ gguf::Bytes model(const std::vector<uint64_t> &dims, uint64_t displacement = 0, 
   return gguf::file({}, {{"weight", dims, type, gguf::Bytes(kQ4KBlockBytes), displacement}});
 }
 
-// A file whose only key, "unused", is an array: its element type and count,
-// then the encoded elements.
+// An array under a key no reader uses: its element type and count, then the encoded elements.
 gguf::Bytes array(const gguf::Bytes &value) { return gguf::file({{"unused", gguf::kArray, value}}, {}); }
 
 // An array that declares count uint64 elements and holds none.
@@ -37,25 +36,19 @@ gguf::Bytes emptyUint64Array(uint64_t count) {
   return array(value);
 }
 
-// An F32 tensor of `count` values whose every byte is `fill`, which tells its
-// bytes from another tensor's.
+// Every byte `fill`, which tells its bytes from another tensor's.
 gguf::Tensor filled(std::string name, uint64_t count, uint8_t fill) {
   return {std::move(name), {count}, kF32, gguf::Bytes(count * sizeof(float), fill)};
 }
 
-// A part of a split GGUF: the keys, the split keys written into
-// every part, and the part's tensors.
 gguf::Bytes part(std::vector<gguf::Key> keys, uint16_t number, uint16_t count, int32_t tensors,
                  const std::vector<gguf::Tensor> &held) {
   for (gguf::Key &key : gguf::splitKeys(number, count, tensors)) keys.push_back(std::move(key));
   return gguf::file(keys, held);
 }
 
-// A GGUF split in two as GGUF's split files store it, tensors in both
-// parts, the metadata in the first: each tensor is read from its part, at
-// its offset in that part's data, which starts after that part's header.
-// Parts out of split order, a tensor in both parts and a split.tensors.count
-// the parts do not hold are refused.
+// Tensors in both parts, the metadata in the first. Parts out of split order, a tensor in both parts and a
+// split.tensors.count the parts do not hold are refused.
 void checkSplit(const std::filesystem::path &directory) {
   const std::vector<gguf::Tensor> first{filled("a", 8, 0xa1), filled("b", 16, 0xb2)},
       second{filled("c", 8, 0xc3), filled("d", 24, 0xd4)};
@@ -72,8 +65,7 @@ void checkSplit(const std::filesystem::path &directory) {
     require(file.tensors().size() == 4 && file.tensors().back().file == 1 &&
                 file.metadata().architecture() == "fixture" && file.metadata().unsignedValue("split.count") == 2,
             "a split GGUF's tensors and its first part's metadata changed");
-    // The parts' headers differ in size, so a tensor read at the other
-    // part's data offset reads other bytes.
+    // So that a tensor read at the other part's data offset reads other bytes.
     require(file.source(0).dataOffset() != file.source(1).dataOffset(), "the split parts' data offsets are the same");
     require(file.require("c").offset == 0 && file.require("d").offset == second[0].data.size(),
             "a split part's tensor offsets are not in its own data");
@@ -98,9 +90,7 @@ void checkSplit(const std::filesystem::path &directory) {
                         "accepted a split.tensors.count the parts do not hold");
 }
 
-// A split GGUF whose first part holds the metadata alone and ends at its
-// header, unpadded (its data section is empty), and whose tensors are in the
-// parts after it.
+// The first part holds the metadata alone and ends at its header, unpadded.
 void checkMetadataPart(const std::filesystem::path &directory) {
   const std::vector<gguf::Tensor> tensors{filled("a", 8, 0xa1), filled("b", 16, 0xb2)};
   const std::vector<std::filesystem::path> paths{directory / "metadata-00001-of-00002.gguf",
@@ -131,7 +121,6 @@ int main() {
   try {
     const splash::test::TemporaryDirectory directory("splash-gguf-file");
     const auto path = directory.path() / "test.gguf";
-    // Parsing data must fail with the expected error.
     const auto rejects = [&](const char *name, const gguf::Bytes &data, std::string_view expected) {
       splash::test::writeFile(path, data);
       splash::test::rejects([&] {
@@ -169,11 +158,8 @@ int main() {
     rejects("duplicate name", gguf::file({}, {block, block}), "duplicate GGUF tensor: weight");
     rejects("alignment under 8", gguf::file({gguf::uint32Key("general.alignment", 4)}, {block}),
             "invalid GGUF alignment");
-    // The first part of a split GGUF read alone, whose split.count names the
-    // others.
     rejects("lone split part", gguf::file({gguf::uint32Key("split.count", 3)}, {block}),
             "the GGUF's split.count does not match its 1 file");
-    // Whatever the types of the two values, and for an array too.
     rejects("duplicate key",
             gguf::file({gguf::uint32Key("fixture.block_count", 2), gguf::stringKey("fixture.block_count", "2")}, {}),
             "duplicate GGUF metadata key: fixture.block_count");

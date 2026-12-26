@@ -1,13 +1,5 @@
-"""Muse Glimmer 1.5's vision config, derived from its projector's header.
-
-The header is meta-models/Muse-Glimmer-1.5-30B-GGUF's
-mmproj-Muse-Glimmer-1.5-30B-INT4.gguf (revision 916bf4e) as the Hub's page of
-the file shows it: its 20 keys and its 810 tensors' names, shapes and types,
-without their data. What the derivation gives is held to the release's own
-config.json (meta-models/Muse-Glimmer-1.5-30B at revision 4bc2b40) and to the
-image_processor of its processor_config.json at that revision, as read from
-the Hub on 2026-12-18 (PROCESSOR).
-"""
+"""Muse Glimmer 1.5's vision config, derived from its publisher's projector's header
+(revision 916bf4e) and held to the release's config.json (revision 4bc2b40)."""
 
 import json
 import tempfile

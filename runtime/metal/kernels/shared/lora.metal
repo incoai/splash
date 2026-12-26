@@ -1,7 +1,4 @@
-// Finish the plain projection in FP32 before rounding its output. Each
-// simdgroup covers one tile of one segment. Segments without an update
-// still take the same epilogue. The last tile may be partial in either
-// dimension. Only t is padded to whole tiles of rows.
+// Adds the LoRA update to the plain projection in FP32 before rounding; each simdgroup covers one tile of a segment.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Lora.h"
 #include "metal/abi/MoE.h"
@@ -15,7 +12,6 @@ kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloa
                       device const bfloat *b2 [[buffer(4)]], device const bfloat *aux [[buffer(5)]],
                       device Out *y [[buffer(6)]], constant LoraTileParams &p [[buffer(7)]],
                       uint2 tile [[threadgroup_position_in_grid]]) {
-  // The threadgroup's segment s, its tile within it and the segment's first column.
   uint s = 0, local = tile.x, column = p.column;
   for (; s < 2; ++s) {
     const uint tiles = (p.cols[s] + GGUF_STAGED_COLUMNS - 1) / GGUF_STAGED_COLUMNS;
@@ -57,16 +53,13 @@ template <class Out>
 using LoraTileKernel = void(device const float *, device const bfloat *, device const bfloat *, device const bfloat *,
                             device const bfloat *, device const bfloat *, device Out *, constant LoraTileParams &,
                             uint2);
-// lora_tile_<epilogue>: of a plain projection into bf16 (a) or fp32 (a_f32, the vocabulary head's logits), of a
-// residual projection (r) and of an up projection of the gate's SiLU (g).
+// a: plain bf16, a_f32: plain fp32, r: residual, g: up projection times the gate's SiLU.
 template [[host_name("lora_tile_a")]] kernel LoraTileKernel<bfloat> lora_tile<EpNone, bfloat>;
 template [[host_name("lora_tile_a_f32")]] kernel LoraTileKernel<float> lora_tile<EpNone, float>;
 template [[host_name("lora_tile_r")]] kernel LoraTileKernel<bfloat> lora_tile<EpResidual, bfloat>;
 template [[host_name("lora_tile_g")]] kernel LoraTileKernel<bfloat> lora_tile<EpUpWithGate, bfloat>;
 
-// The single shared expert occupies the last route of each input row.
-// Its grouped position follows the resident experts and varies by batch.
-// MoE shapes guarantee a multiple of 256 hidden values.
+// The shared expert's row is the last route of each input row; its grouped position varies by batch.
 kernel void lora_shared_output(device const uint4 *rows [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
                                device uint4 *grouped [[buffer(2)]], constant MoeCombineParams &p [[buffer(3)]],
                                uint2 pos [[thread_position_in_grid]]) {

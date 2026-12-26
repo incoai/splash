@@ -1,8 +1,6 @@
 #pragma once
 
-// A small Neural Engine program the ane::Program tests compile: one function
-// that adds two surfaces of 64 rows of 64 fp16 values into a third, and its
-// evaluations, which the CPU starts and waits for.
+// A small Neural Engine program: one function that adds two surfaces of 64 rows of 64 fp16 values into a third.
 
 #include "AwakeClock.hpp"
 #include "ane/Program.hpp"
@@ -35,8 +33,7 @@ public:
   explicit AneSum(metal::MetalBackend &backend)
       : a_(surface(backend)), b_(surface(backend)), y_(surface(backend)), event_(backend.newSharedEvent()) {}
 
-  // The program, whose one function is named `function`: each name makes a
-  // program of its own.
+  // Each function name makes a program of its own.
   [[nodiscard]] std::string mil(std::string_view function) const {
     const std::string tensor = "tensor<fp16, [1, 1, 64, 64]>";
     return "program(1.3)\n{\n    func " + std::string(function) + "<ios18>(" + a_.bufferType(kRows, kWidth) +
@@ -49,7 +46,6 @@ public:
            y_.strides(kRows) + "));\n    } -> (y);\n}\n";
   }
 
-  // The function's evaluation over the surfaces, its inputs bound by name.
   [[nodiscard]] ane::Program::Binding bind(const ane::Program &program, std::string_view function) const {
     const uint32_t procedure = program.procedure(function);
     std::vector<ane::Surface> inputs;
@@ -59,7 +55,7 @@ public:
     }
     return program.bind(procedure, inputs, y_);
   }
-  // The input surfaces alone, one fewer than the function reads.
+  // One fewer than the function reads.
   [[nodiscard]] std::vector<ane::Surface> oneInput() const { return {a_}; }
   [[nodiscard]] const ane::Surface &output() const noexcept { return y_; }
 
@@ -73,7 +69,7 @@ public:
         at(y_, row, column) = _Float16(1000.0f);
       }
   }
-  // Whether the output holds the inputs' sums, to fp16's rounding.
+  // To fp16's rounding.
   [[nodiscard]] bool summed() const {
     for (uint32_t row = 0; row < kRows; ++row)
       for (uint32_t column = 0; column < kWidth; ++column) {
@@ -90,8 +86,7 @@ public:
     return result;
   }
 
-  // Enqueues one evaluation of `binding` that starts at once, and returns the
-  // value it raises the event to when done.
+  // Starts at once; returns the value it raises the event to when done.
   uint64_t enqueue(ane::Program &program, const ane::Program::Binding &binding,
                    std::function<void(bool)> done) {
     const uint64_t wait = ++value_, signal = ++value_;
@@ -99,8 +94,7 @@ public:
     program.enqueue(binding, event_, wait, signal, std::move(done));
     return signal;
   }
-  // What `done` reports of one evaluation of `binding` that starts at once,
-  // or none if it reports nothing within `timeout`.
+  // What `done` reports, or none within `timeout`.
   std::optional<bool> evaluate(ane::Program &program, const ane::Program::Binding &binding,
                                std::chrono::milliseconds timeout) {
     struct Report final {
@@ -118,7 +112,6 @@ public:
     report->changed.wait_until(lock, AwakeClock::now() + timeout, [&] { return report->result.has_value(); });
     return report->result;
   }
-  // The value the event has reached.
   [[nodiscard]] uint64_t reached() const {
     return [(__bridge id<MTLSharedEvent>)event_.nativeHandle() signaledValue];
   }
@@ -136,7 +129,6 @@ private:
   uint64_t value_ = 0;
 };
 
-// The one directory a program's files went to in an empty cache directory.
 inline std::filesystem::path programDirectory(const std::filesystem::path &cache) {
   std::vector<std::filesystem::path> entries;
   for (const auto &entry : std::filesystem::directory_iterator(cache))
