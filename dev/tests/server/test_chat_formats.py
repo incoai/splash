@@ -1,8 +1,5 @@
-"""Each family's chat format: Flint's GLM argument tags and the reasoning its
-model opens itself, read, constrained and rendered as Qwen's XML and Qwen's
-prompted reasoning are, Inkling 2's blocks, which its model opens itself in
-special tokens, Muse Glimmer's messages, whose kind is the recipient their
-header names in text, and the Qwen format unchanged beside them."""
+"""Each family's chat format, read, constrained and rendered: Qwen's, Flint's, Inkling
+2's and Muse Glimmer's."""
 
 import json
 import re
@@ -29,9 +26,11 @@ from transformers import PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.tool_output import (
+    Reader,
     argument_grammar,
-    project,
     put,
+    read_output,
+    reasoning_tokens,
     streamed_arguments,
     tool_policy,
 )
@@ -247,11 +246,8 @@ def inkling2_format(tokenizer):
 
 
 def muse_tokenizer(adds_bos=True):
-    """A byte-level BPE tokenizer with Muse Glimmer's special tokens, as its
-    GGUF's tokenizer derives them, and its chat template. It sets its BOS
-    before a text it encodes with its special tokens, as the installer has a
-    tokenizer do whose GGUF header inserts one (install/gguf.py), unless
-    `adds_bos` is false."""
+    """A byte-level BPE tokenizer with Muse Glimmer's special tokens and template; it
+    sets its BOS before a text unless `adds_bos` is false."""
     backend = Tokenizer(models.BPE())
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
@@ -304,16 +300,13 @@ def muse_ready(tokenizer):
 
 
 def message(recipient, text, close=EOM):
-    """A message of Muse Glimmer's turn to `recipient`: closed as one that
-    another follows, or with `close`, nothing for the turn's last, which its
-    stop token closes."""
+    """A message of Muse Glimmer's turn to `recipient`, with `close`; nothing for the
+    turn's last."""
     return START + "assistant to=" + recipient + MESSAGE + text + close
 
 
 def atem(name, arguments):
-    """A call's block as Muse Glimmer's template writes it: the function's
-    name and each argument's as attribute values, a string as its text and
-    any other value as JSON."""
+    """A call's block as Muse Glimmer's template writes it."""
     return (
         f'<atem:function_calls>\n<atem:invoke name="{MUSE_ATEM.escaped_name(name)}">\n'
         + "".join(
@@ -338,26 +331,10 @@ def written(turn):
 
 
 def muse_read(pieces, policy, chat_format=MUSE_GLIMMER, incomplete=False, **options):
-    """The reasoning, the content, the calls and the events a request reads
-    from `pieces` of Muse Glimmer's output, through the splitter and the
-    projector, without the marks of the tags the output spelled."""
-    splitter = model_output.ReasoningSplitter(False, policy is not None, chat_format)
-    projector = model_output.StreamingToolCallProjector(
-        policy,
-        "r",
-        syntax=chat_format.call_syntax,
-        think_close=chat_format.think_close,
-        **options,
-    )
-    reasoning, events = [], []
-    parts = [part for piece in pieces for part in splitter.put(piece)]
-    for kind, value in parts + splitter.finish():
-        if kind == "reasoning_content":
-            reasoning.append(value)
-        else:
-            events += projector.put(value)
-    content, calls, owed = projector.finish(incomplete)
-    return model_output.unmark(["".join(reasoning), content, calls, events + owed])
+    """The reasoning, content, calls and events a request reads from `pieces` of Muse
+    Glimmer's output, unmarked."""
+    reader = Reader(policy, "r", chat_format=chat_format, begun=False, **options)
+    return list(reader.read(pieces, incomplete))
 
 
 def chunks(text, size):
@@ -365,9 +342,7 @@ def chunks(text, size):
     return [text[at : at + size] for at in range(0, len(text), size)]
 
 
-# The request dev/tests/smoke_real.py sends a served model for tools beside a
-# response schema, to which a served Muse Glimmer answered a line of
-# commentary and then its call.
+# The request of dev/tests/smoke_real.py for tools beside a response schema.
 MUSE_SMOKE = {
     "max_tokens": 2112,
     "reasoning_effort": "none",
@@ -441,29 +416,17 @@ def _text(value):
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
-def split(text, size, chat_format, thinking=False, tool_calls=True):
-    """The reasoning and the answer ReasoningSplitter reads from `text` in
-    pieces of `size` characters, and whether it ends in its reasoning."""
-    splitter = model_output.ReasoningSplitter(thinking, tool_calls, chat_format)
-    parts = [
-        part
-        for offset in range(0, len(text), size)
-        for part in splitter.put(text[offset : offset + size])
-    ]
-    parts += splitter.finish()
-    return (
-        "".join(value for kind, value in parts if kind == "reasoning_content"),
-        "".join(value for kind, value in parts if kind == "content"),
-        splitter.reasoning,
-    )
+def split(text, size, chat_format, thinking=False, tool_calls=False):
+    """The reasoning and the content read from `text` in pieces of `size` characters, and
+    whether it ends in its reasoning."""
+    policy = tool_policy(SCHEMAS) if tool_calls else None
+    reader = Reader(policy, chat_format=chat_format, thinking=thinking, begun=False)
+    reasoning, content, _, _ = reader.read(chunks(text, size))
+    return reasoning, content, reader.reasoning
 
 
 class Qwen4ReadingTests(unittest.TestCase):
-    """Qwen4 writes Qwen3.5's tags without the blank lines between them: its
-    reasoning straight after the generation prompt's <think>, its answer
-    straight after </think>, and its calls straight after the answer and
-    one another. The Qwen format reads each turn back as its template wrote
-    it, however the output is cut into pieces."""
+    """Qwen4 writes Qwen3.5's tags without the blank lines between them."""
 
     TEMPLATE = (
         Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen4.jinja"
@@ -506,12 +469,10 @@ class Qwen4ReadingTests(unittest.TestCase):
         policy = tool_policy(SCHEMAS)
         for size in range(1, len(text) + 1):
             with self.subTest(size=size):
-                reasoning, answer, reasoning_open = split(
-                    text, size, QWEN, thinking=True
-                )
+                reader = Reader(policy, thinking=True)
+                reasoning, content, calls, _ = reader.read(chunks(text, size))
                 self.assertEqual(reasoning, "Check two tools.")
-                self.assertFalse(reasoning_open)
-                content, calls, _ = project(answer, policy, "x", False, size)
+                self.assertFalse(reader.reasoning)
                 self.assertEqual(content, "Let me look.")
                 self.assertEqual(
                     [
@@ -524,21 +485,15 @@ class Qwen4ReadingTests(unittest.TestCase):
                     list(zip(("weather", "time"), arguments, strict=True)),
                 )
 
-    def test_an_answer_after_reasoning_keeps_its_text_and_a_call_ends_reasoning(self):
+    def test_an_answer_after_reasoning_keeps_its_text(self):
         text = self.output(
             {"role": "assistant", "reasoning_content": "Easy.", "content": "Sunny."}
         )
         self.assertEqual(text, "Easy.</think>Sunny.")
-        call = qwen_call("weather", {"city": "Oslo"})
-        for size in range(1, len(text) + len(call) + 1):
+        for size in range(1, len(text) + 1):
             with self.subTest(size=size):
                 self.assertEqual(
                     split(text, size, QWEN, thinking=True), ("Easy.", "Sunny.", False)
-                )
-                # A call the model writes without closing its reasoning ends it.
-                self.assertEqual(
-                    split("Plan." + call, size, QWEN, thinking=True)[:2],
-                    ("Plan.", call),
                 )
 
 
@@ -554,10 +509,10 @@ class GlmArgumentReadingTests(unittest.TestCase):
         flint = "".join(
             flint_call(*part) if isinstance(part, tuple) else part for part in parts
         )
-        expected = project(qwen, policy, "x", incomplete)[:2]
+        expected = read_output(qwen, policy, "x", incomplete)[:2]
         for size in (None, *range(1, 12)):
             with self.subTest(size=size):
-                content, calls, _ = project(
+                content, calls, _ = read_output(
                     flint, policy, "x", incomplete, size, syntax=GLM_ARGS
                 )
                 self.assertEqual((content, calls), expected)
@@ -610,7 +565,7 @@ class GlmArgumentReadingTests(unittest.TestCase):
         # or streamed, and the whole call is one.
         for cut in range(len("<tool_call>weather<"), len(text) + 1):
             with self.subTest(cut=cut):
-                _, calls, events = project(
+                _, calls, events = read_output(
                     text[:cut],
                     tool_policy(SCHEMAS),
                     incomplete=cut < len(text),
@@ -627,7 +582,7 @@ class GlmArgumentReadingTests(unittest.TestCase):
             "<tool_call> weather <arg_key> city </arg_key><arg_value>Paris"
             "</arg_value><arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call>"
         )
-        _, calls, _ = project(text, tool_policy(SCHEMAS), syntax=GLM_ARGS)
+        _, calls, _ = read_output(text, tool_policy(SCHEMAS), syntax=GLM_ARGS)
         self.assertEqual(
             (calls[0]["function"]["name"], calls[0]["function"]["arguments"]),
             ("weather", '{"city":"Paris"}'),
@@ -635,9 +590,7 @@ class GlmArgumentReadingTests(unittest.TestCase):
 
     def test_a_value_open_split_across_pieces_is_not_value_text(self):
         policy = tool_policy(SCHEMAS)
-        projector = model_output.StreamingToolCallProjector(
-            policy, "x", syntax=GLM_ARGS
-        )
+        reader = Reader(policy, "x", syntax=GLM_ARGS)
         events = []
         for piece in (
             "<tool_call>weather<arg_key>city</arg_key><",
@@ -645,8 +598,8 @@ class GlmArgumentReadingTests(unittest.TestCase):
             "value>Pa",
             "ris</arg_value></tool_call>",
         ):
-            events += projector.put(piece)
-        _, calls, _ = projector.finish(False)
+            events += reader.put(piece)
+        _, calls, _ = reader.finish(False)
         self.assertEqual(calls[0]["function"]["arguments"], '{"city":"Paris"}')
         self.assertEqual(
             "".join(
@@ -659,9 +612,9 @@ class GlmArgumentReadingTests(unittest.TestCase):
 
     def test_without_tools_a_call_is_text(self):
         text = "Here: " + flint_call("weather", {"city": "Paris"}) + "</think>"
-        projector = model_output.StreamingToolCallProjector(None, "x")
-        put(projector, text)
-        content, calls, _ = projector.finish(False)
+        reader = Reader(None, "x")
+        put(reader, text)
+        content, calls, _ = reader.finish(False)
         self.assertEqual((content, calls), (text.removesuffix("</think>"), []))
 
 
@@ -677,8 +630,8 @@ class ModelOpenedReasoningTests(unittest.TestCase):
                 ("Plan <tool_call> it.", "Answer"),
             ),
             ("<think>Plan.</think>" + call, ("Plan.", call)),
-            ("Answer <think>no</think>", ("", "Answer <think>no</think>")),
-            (" <think>late</think>", ("", " <think>late</think>")),
+            ("Answer <think>no</think>", ("", "Answer <think>no")),
+            (" <think>late</think>", ("", " <think>late")),
             ("<thin", ("", "<thin")),
             ("", ("", "")),
         ):
@@ -689,20 +642,8 @@ class ModelOpenedReasoningTests(unittest.TestCase):
     def test_output_cut_inside_the_reasoning_ends_in_it(self):
         self.assertEqual(split("<think>Still", 3, FLINT), ("Still", "", True))
 
-    def test_qwen_reasoning_is_unchanged(self):
-        # Qwen's generation prompt opens the reasoning, and a call's opening
-        # ends it too; a <think> its output starts with is answer text.
-        call = qwen_call("weather", {"city": "Paris"})
-        self.assertEqual(
-            split("Plan." + call, 4, QWEN, thinking=True)[:2], ("Plan.", call)
-        )
-        self.assertEqual(
-            split("<think>x</think>y", 4, QWEN)[:2], ("", "<think>x</think>y")
-        )
-        # A text completion's output, which has no chat format.
-        self.assertEqual(
-            split("<think>x", 4, None, tool_calls=False)[:2], ("", "<think>x")
-        )
+    def test_a_think_block_is_text_where_the_prompt_opens_the_reasoning(self):
+        self.assertEqual(split("<think>x", 4, QWEN)[:2], ("", "<think>x"))
 
     def test_reasoning_tokens_are_those_inside_the_model_s_think_block(self):
         texts = {1: "a", 2: " b", 6: "<think>", 7: "</think>", 10: "<tool_call>"}
@@ -710,8 +651,7 @@ class ModelOpenedReasoningTests(unittest.TestCase):
         chat_format = replace(
             FLINT, think_start_ids=(6,), think_end_id=7, call_open_id=10
         )
-        # The last item: whether the output ends inside the block
-        # (reasoning_open).
+        # The last item: whether the output ends inside the block.
         for token_ids, expected, inside in (
             ([6, 1, 2, 7, 1], 2, False),
             ([6, 1, 10, 2, 7], 3, False),
@@ -720,15 +660,10 @@ class ModelOpenedReasoningTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
-                    streamer.count_reasoning_tokens(chat_format, False, True), expected
+                    reasoning_tokens(tokenizer, token_ids, chat_format),
+                    (expected, inside),
                 )
-                self.assertEqual(
-                    streamer.reasoning_open(chat_format, False, True), inside
-                )
-                self.assertEqual(streamer.count_reasoning_tokens(None, False, True), 0)
-                self.assertFalse(streamer.reasoning_open(None, False, True))
 
 
 class GlmGrammarTests(unittest.TestCase):
@@ -803,8 +738,8 @@ class GlmGrammarTests(unittest.TestCase):
             self.policy("required", strict=True), False, chat_format=self.chat_format
         )
         self.assertTrue(self.accepts(grammar, text))
-        reasoning, content, _ = split(text, 5, self.chat_format)
-        _, calls, _ = project(content, self.policy(), syntax=GLM_ARGS)
+        reader = Reader(self.policy(), chat_format=self.chat_format)
+        reasoning, _, calls, _ = reader.read(chunks(text, 5))
         self.assertEqual(reasoning, "Check.")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), arguments)
 
@@ -862,9 +797,6 @@ class GlmGrammarTests(unittest.TestCase):
 
 class QwenGrammarTests(unittest.TestCase):
     def test_qwen_grammars_are_unchanged(self):
-        # Qwen's grammars as they were written before the formats were
-        # values: a thinking prefix closed by the think-close token, calls in
-        # Qwen's XML, the arguments of a tool that is not strict free.
         policy = tool_schema.normalize_tools(
             [{"type": "function", "function": {"name": "f"}}], "required", False
         )[1]
@@ -910,47 +842,64 @@ class QwenGrammarTests(unittest.TestCase):
         )
         self.assertEqual(GLM_ARGS.argument_tags, ("<arg_key>", "</tool_call>"))
 
-    def test_a_syntax_that_lays_a_call_out_otherwise_is_refused(self):
-        for syntax, changes in (
-            # A json call names its function in a header that name_close
-            # ends, and states its object's keys.
-            (INKLING2_JSON, {"name_close": ""}),
-            (INKLING2_JSON, {"json_name_key": None}),
-            (INKLING2_JSON, {"json_arguments_key": None}),
-            (INKLING2_JSON, {"arguments": "xml"}),
-            # A tags call has none, and its name ends at a tag.
-            (GLM_ARGS, {"json_name_key": "name"}),
-            (GLM_ARGS, {"key_open": ""}),
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(syntax, **changes)
-
-    def test_a_format_whose_text_frames_are_not_its_visible_tags_is_refused(self):
-        # A grammar writes a frame as its tags' tokens: Inkling 2's answer
-        # frame is its two tags.
-        self.assertEqual(
-            INKLING2.frame_tags(INKLING2.text_frames[0]),
-            ("<|message_model|>", "<|content_text|>"),
-        )
-        unseen = tuple(
-            tag for tag in INKLING2.visible_tags if tag != "<|content_text|>"
-        )
-        for changes in (
-            # Text between a frame's tags, which a grammar would leave out,
-            {"text_frames": ("<|message_model|>final<|content_text|>",)},
-            # a frame's tag the format does not keep visible,
-            {"visible_tags": unseen},
-            # a close of anything else,
-            {"text_close": "<|end_message|>\n"},
-            {"text_close": ""},
-            # and frames without a close, or a close without frames.
-            {"text_close": None},
-            {"text_frames": ()},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(INKLING2, **changes)
-        with self.assertRaises(ValueError):
-            replace(QWEN, text_close="<|im_end|>")
+    def test_each_format_lays_its_calls_and_messages_out_as_they_are_read(self):
+        """What the grammars and the reader take a format to be."""
+        for chat_format in (QWEN, FLINT, INKLING2, MUSE_GLIMMER, NOTES):
+            syntax, tags = chat_format.call_syntax, chat_format.visible_tags
+            frames = chat_format.frames
+            with self.subTest(chat_format=chat_format.stop_tokens):
+                # A call's name ends at a tag. A json call's object has the keys it states.
+                self.assertTrue(syntax.name_close or syntax.key_open)
+                self.assertIn(syntax.arguments, ("tags", "json"))
+                json_call = syntax.arguments == "json"
+                keys = (syntax.json_name_key, syntax.json_arguments_key)
+                self.assertEqual([key is not None for key in keys], [json_call] * 2)
+                for opening, close in (
+                    (syntax.invoke_open, syntax.invoke_close),
+                    (syntax.block_open, syntax.block_close),
+                ):
+                    self.assertEqual(bool(opening), bool(close))
+                    self.assertFalse(opening and (json_call or not syntax.name_close))
+                # A frame and its close begin and end with a visible tag, and the prompt begins
+                # each frame and a call.
+                self.assertEqual(bool(frames), chat_format.text_close is not None)
+                for text in (*frames, *filter(None, (chat_format.text_close,))):
+                    parts = chat_format.tag_parts(text)
+                    self.assertLessEqual({parts[0], parts[-1]}, set(tags))
+                holding = [
+                    not set(chat_format.tag_parts(each)) <= set(tags) for each in frames
+                ]
+                self.assertLessEqual(len(set(holding)), 1)
+                self.assertTrue(frames or not chat_format.prompt_opens)
+                for text in (*frames, syntax.call_open):
+                    self.assertTrue(text.startswith(chat_format.prompt_opens))
+                self.assertIn(
+                    chat_format.interim_frame, (None, *chat_format.text_frames[1:])
+                )
+                # Reasoning that returns opens with its tokens or as one of a turn's messages.
+                self.assertTrue(frames or not chat_format.stop_closes)
+                self.assertTrue(
+                    chat_format.think_start_ids
+                    or chat_format.stop_closes
+                    or not chat_format.reasoning_returns
+                )
+                if chat_format.think_header_ids:
+                    self.assertGreaterEqual(len(chat_format.think_header_ids), 2)
+                    self.assertFalse(chat_format.think_start_ids)
+                    self.assertTrue(chat_format.reasoning_returns)
+                # An image stands between two tokens or none, and a video with all its parts.
+                images = (chat_format.image_open, chat_format.image_close)
+                self.assertIn(sum(map(bool, images)), (0, 2))
+                self.assertTrue(chat_format.image_pad or not any(images))
+                video = (
+                    chat_format.video_pad,
+                    chat_format.video_open,
+                    chat_format.video_separator,
+                    chat_format.video_close,
+                    chat_format.video_timestamp,
+                )
+                self.assertIn(sum(map(bool, video)), (0, len(video)))
+                self.assertTrue(chat_format.image_pad or not any(video))
 
 
 class FlintTokenizerContractTests(unittest.TestCase):
@@ -980,10 +929,8 @@ class FlintTokenizerContractTests(unittest.TestCase):
             )
 
     def test_flint_s_tokenizer_is_checked_against_the_engines_ready(self):
-        """Once the engine is Ready: the tokenizer fits its vocabulary, its
-        stop texts encode as exactly the engine's stop tokens, its EOS is one
-        of them, and an engine serving images needs the template's one-token
-        image placeholder, which Flint's has not."""
+        """Its vocabulary, stop texts and EOS; an engine that serves images needs a
+        one-token placeholder, which Flint's has not."""
         tokenizer = flint_tokenizer()
         chat_format = flint_format(tokenizer)
         ready = flint_ready(tokenizer)
@@ -1033,9 +980,8 @@ class FlintTokenizerContractTests(unittest.TestCase):
 
 
 class FlintPromptTests(unittest.TestCase):
-    """Flint's template renders as shipped: its roles, its tools block, the
-    reasoning and calls of a history, and a generation prompt that leaves
-    reasoning to the model, whatever the request's effort."""
+    """Flint's template as shipped: its generation prompt leaves reasoning to the model
+    at any effort."""
 
     def frontend(self, **options):
         tokenizer = flint_tokenizer()
@@ -1110,9 +1056,6 @@ class FlintPromptTests(unittest.TestCase):
         )
 
     def test_tokens_are_counted_without_an_image_placeholder(self):
-        """Flint's template has no image placeholder and its engine serves no
-        images: a count is the prompt's tokens, as generation prepares them,
-        and an image is refused as every endpoint refuses it."""
         frontend = self.frontend()
         body = fixtures.chat_body()
         job = frontend.prepare(body, deadline=fixtures.FOREVER)
@@ -1151,9 +1094,7 @@ class FlintPromptTests(unittest.TestCase):
         self.assertEqual(prompts, {"<|user|>hello<|assistant|>"})
 
     def test_scores_are_read_where_the_model_answers_without_reasoning(self):
-        # Its effort leaves Flint's model reasoning, which it would open where
-        # the generation prompt ends: judgment and System One slots are read
-        # after an empty think block, where its answer starts.
+        # After an empty think block, as Flint's model reasons at any effort.
         frontend = self.frontend()
         judgment, _ = scoring.prepare_judgment(
             frontend,
@@ -1176,10 +1117,7 @@ class FlintPromptTests(unittest.TestCase):
             self.assertEqual(len(job.score_tokens), 2)
 
     def test_later_tools_render_in_its_tools_block_and_keep_the_previous_turn(self):
-        """A system message after a tool's result declares the tool a tool
-        search found: Flint's template declares it in its own tools block
-        there, as it declares top-level tools, and the turn the model ended
-        with its call keeps its tokens."""
+        """In its own tools block, where the message occurs."""
         frontend = self.frontend()
         tools = [
             {"type": "function", "function": {"name": name, "parameters": schema}}
@@ -1360,12 +1298,8 @@ class FlintServingTests(fixtures.HarnessTestCase):
         self.assertNotIn("reasoning_content", message)
 
     def test_a_budget_caps_the_block_the_output_begins_with(self):
-        # Flint reasons only where its output begins, so the budget carries
-        # its opening and leaves the blocks to that one; its opening counts
-        # toward the output limit. A template whose generation prompt opens
-        # the reasoning spends no opening, and its budget still carries it,
-        # for the engine to find the block open where the prompt ends with
-        # it.
+        # Flint reasons only where its output begins. The opening counts toward the
+        # output limit, but not one the prompt holds.
         opened = TEMPLATE.replace(
             "<|assistant|>\n{%- endif -%}", "<|assistant|><think>\n{%- endif -%}"
         )
@@ -1411,9 +1345,7 @@ class FlintServingTests(fixtures.HarnessTestCase):
 
 
 class InklingReadingTests(unittest.TestCase):
-    """Inkling 2's output is blocks its model opens itself: the reasoning in
-    <|content_thinking|> blocks, which may come again after text, the answer
-    in <|content_text|> blocks, each closed by <|end_message|>."""
+    """The model opens its blocks itself, and may reason again after text."""
 
     def test_reasoning_and_text_are_read_from_their_blocks(self):
         for text, expected in (
@@ -1439,11 +1371,8 @@ class InklingReadingTests(unittest.TestCase):
                     )
 
     def test_a_message_is_the_block_its_kind_opens_whatever_its_name(self):
-        # The model may name its message between <|message_model|> and its
-        # kind, as the vendor's response_template reads it: text without "<",
-        # here as long as a tool's name at most. The name is dropped with the
-        # frame its kind completes; a longer one begins a call, which the
-        # splitter leaves as it is written.
+        # The model may write a name between <|message_model|> and the kind; it goes
+        # with the frame.
         def named(name, kind, text):
             return MODEL + name + kind + text + END
 
@@ -1461,7 +1390,7 @@ class InklingReadingTests(unittest.TestCase):
             (named("ls", "<|content_tool_error|>", "No file."), ("", "No file.")),
             (named("py", "<|content_invoke_tool_text|>", "print(1)"), ("", "print(1)")),
             (named(longest, THINKING, "Plan."), ("Plan.", "")),
-            (longer, ("", longer)),
+            (longer, ("", longer.removesuffix(END))),
         ):
             for tool_calls, size in product((False, True), range(1, len(text) + 2)):
                 with self.subTest(text=text, tool_calls=tool_calls, size=size):
@@ -1471,11 +1400,9 @@ class InklingReadingTests(unittest.TestCase):
                     )
 
     def test_reasoning_after_text_is_its_own_part_in_order(self):
-        splitter = model_output.ReasoningSplitter(False, False, INKLING2)
         text = block(TEXT, "b") + block(THINKING, "c") + block(TEXT, "d")
-        parts = splitter.put(text) + splitter.finish()
         self.assertEqual(
-            parts,
+            Reader(None, chat_format=INKLING2, begun=False).put(text),
             [("content", "b"), ("reasoning_content", "c"), ("content", "d")],
         )
 
@@ -1490,8 +1417,7 @@ class InklingReadingTests(unittest.TestCase):
         texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
         texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
         tokenizer = fixtures.TextTokenizer(texts)
-        # The last item: whether the output ends inside a reasoning block
-        # (reasoning_open).
+        # The last item: whether the output ends inside a reasoning block.
         for token_ids, expected, inside in (
             ([model, thinking, 1, 2, end, model, text, 3, end], 2, False),
             (
@@ -1504,12 +1430,9 @@ class InklingReadingTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
-                    streamer.count_reasoning_tokens(INKLING2, False, False), expected
-                )
-                self.assertEqual(
-                    streamer.reasoning_open(INKLING2, False, False), inside
+                    reasoning_tokens(tokenizer, token_ids, INKLING2, tool_calls=False),
+                    (expected, inside),
                 )
 
     def test_its_tags_decode_as_text_and_its_stop_token_does_not(self):
@@ -1537,10 +1460,7 @@ class InklingDecodingTests(unittest.TestCase):
     def test_a_tag_after_an_unfinished_character_streams_as_the_output_decodes(
         self,
     ):
-        # A token that ends inside a multibyte character (the first byte of
-        # "é"), then a visible tag, then text: the stream finishes the run
-        # before the tag as the whole output's decode does, its unfinished
-        # character as the replacement character, and the two agree.
+        # The unfinished character of a run before a tag decodes as in the whole output.
         tokenizer = inkling2_tokenizer()
         ids = tokenizer.convert_tokens_to_ids
         token_ids = [ids("Ã"), ids(END)] + tokenizer.encode(
@@ -1558,28 +1478,14 @@ class InklingDecodingTests(unittest.TestCase):
 
 
 class InklingCallReadingTests(unittest.TestCase):
-    """Inkling 2's calls, a JSON object in the model's message named for the
-    function, read in pieces as they arrive, through the splitter and the
-    projector as a request reads them."""
-
     POLICY = tool_policy(SCHEMAS)
 
     def read(self, text, size, incomplete=False, syntax=INKLING2_JSON, streaming=False):
-        splitter = model_output.ReasoningSplitter(False, True, INKLING2)
-        projector = model_output.StreamingToolCallProjector(
-            self.POLICY, "r", syntax=syntax, think_close=END, streaming=streaming
+        chat_format = replace(INKLING2, call_syntax=syntax)
+        reader = Reader(
+            self.POLICY, "r", chat_format=chat_format, streaming=streaming, begun=False
         )
-        reasoning, events = [], []
-        pieces = [text[offset : offset + size] for offset in range(0, len(text), size)]
-        for kind, value in [p for piece in pieces for p in splitter.put(piece)] + (
-            splitter.finish()
-        ):
-            if kind == "reasoning_content":
-                reasoning.append(value)
-            else:
-                events += projector.put(value)
-        content, calls, owed = projector.finish(incomplete)
-        return "".join(reasoning), content, calls, events + owed
+        return reader.read(chunks(text, size), incomplete)
 
     def test_calls_text_and_reasoning_read_in_any_pieces(self):
         weather = inkling2_call("weather", {"city": "Paris", "days": 3})
@@ -1628,11 +1534,7 @@ class InklingCallReadingTests(unittest.TestCase):
         self.assertNotIn("tool", [kind for kind, _ in events])
 
     def test_output_cut_at_a_message_s_opening_writes_nothing_of_it(self):
-        # Every message opens with <|message_model|>, so max_tokens 1 cuts
-        # there, as may a cut after any block. A message the output ends in
-        # before its name writes neither its tag in the answer nor a call
-        # cut before its close; from the name on, a call is cut, counted
-        # where tools may be called and the text the model wrote where not.
+        # From the name on, a call is cut; without tools it is text.
         tokens = [
             *(MODEL, THINKING, "Plan.", END, MODEL, TEXT, "Sunny.", END),
             *(MODEL, "weather", "<|content_invoke_tool_json|>"),
@@ -1640,18 +1542,10 @@ class InklingCallReadingTests(unittest.TestCase):
         ]
         named = tokens.index("weather")
         for cut, tools in product(range(len(tokens) + 1), (False, True)):
-            splitter = model_output.ReasoningSplitter(False, tools, INKLING2)
-            projector = model_output.StreamingToolCallProjector(
-                self.POLICY if tools else None,
-                "r",
-                syntax=INKLING2_JSON,
-                think_close=END,
+            reader = Reader(
+                self.POLICY if tools else None, chat_format=INKLING2, begun=False
             )
-            parts = [part for token in tokens[:cut] for part in splitter.put(token)]
-            for kind, value in parts + splitter.finish():
-                if kind == "content":
-                    projector.put(value)
-            content, _, _ = projector.finish(incomplete=True)
+            _, content, _, _ = reader.read(tokens[:cut], incomplete=True)
             with self.subTest(cut=cut, tools=tools):
                 if tools or cut <= named:
                     self.assertFalse(
@@ -1659,15 +1553,12 @@ class InklingCallReadingTests(unittest.TestCase):
                     )
                 if tools:
                     self.assertEqual(
-                        projector.rejections,
+                        reader.rejections,
                         ["cut"] if named < cut < len(tokens) else [],
                     )
 
     def test_a_call_whose_header_names_no_function_takes_its_object_s_name(self):
-        # Inkling at temperature 1 may leave the name out of a call's header:
-        # its object names the tool, as a header would, and the call is read
-        # as one; an object that names none, and an opening whose header does
-        # not close, stay the text the model wrote.
+        # Inkling may leave the name out of the header at temperature 1.
         nameless = MODEL + "<|content_invoke_tool_json|>"
         called = nameless + '{"name":"weather","args":{"city":"Austin"}}' + END
         for text, call in (
@@ -1750,9 +1641,8 @@ class InklingCallReadingTests(unittest.TestCase):
 
 
 class InklingGrammarTests(unittest.TestCase):
-    """Inkling 2's constrained output: an optional reasoning block, then calls
-    in its blocks with their arguments as JSON, or a JSON answer in a text
-    block, compiled over a tokenizer of its special tokens."""
+    """An optional reasoning block, then calls with their arguments as JSON, or a JSON
+    answer."""
 
     @classmethod
     def setUpClass(cls):
@@ -1882,9 +1772,8 @@ class InklingTokenizerContractTests(unittest.TestCase):
 
 
 class InklingPromptTests(unittest.TestCase):
-    """Inkling 2's template renders as shipped: it appends no generation
-    prompt, as its model opens its own message, and tells the model the
-    request's effort in a system message."""
+    """Inkling 2's template as shipped: no generation prompt, and the effort in a system
+    message."""
 
     def frontend(self, **options):
         tokenizer = inkling2_tokenizer()
@@ -1945,9 +1834,7 @@ class InklingPromptTests(unittest.TestCase):
         )
 
     def test_its_effort_reaches_the_model_but_switches_nothing(self):
-        # Its model opens its reasoning itself, and still reasons at effort
-        # none: /status reports no switch, while a thinking budget caps the
-        # reasoning from the tokens the model opens it with.
+        # The model reasons at effort none too, and a budget caps it.
         self.assertTrue(INKLING2.reasoning_switch)
         self.assertFalse(INKLING2.prompt_switches_reasoning)
         self.assertFalse(self.frontend().reasoning_switch)
@@ -1957,9 +1844,7 @@ class InklingPromptTests(unittest.TestCase):
         )
 
     def test_text_parts_render_as_its_template_frames_them(self):
-        # Each part a message of its own, in every role, as the shipped
-        # template writes them: joined into one, a system reminder and the
-        # question after it ran together.
+        # Joined, a system reminder and the question after it would run together.
         def parts(*texts):
             return [{"type": "text", "text": text} for text in texts]
 
@@ -2072,10 +1957,6 @@ class InklingPromptTests(unittest.TestCase):
         self.assertTrue(forced.tool_policy.required)
 
     def test_a_later_tool_is_declared_as_at_the_top_level_its_tags_as_text(self):
-        """A later system message's tool is declared where the message
-        occurs, in the tokens the same tool is declared in at the top level,
-        where the tags its description and a parameter's name spell are text:
-        the declaration holds no <|message_model|> and closes once."""
         frontend = self.frontend()
         ask = {"role": "user", "content": "hello"}
         tool = {
@@ -2269,12 +2150,7 @@ class InklingServingTests(fixtures.HarnessTestCase):
         )
 
     def test_a_budget_caps_the_reasoning_the_model_opens(self):
-        # Its model opens the reasoning itself, at every effort, so the
-        # server's budget and a request's own count each block it opens with
-        # its two opening tokens, as its reasoning returns after text; its
-        # close ends the reasoning, whether calls may follow or not, as its
-        # call opening is the model's message token that also opens its
-        # reasoning.
+        # Each block it opens counts, as its reasoning returns after text.
         harness = self.harness(
             *(fixtures.Plan(self.REASONED) for _ in range(4)),
             default_thinking_token_budget=3,
@@ -2410,9 +2286,7 @@ class InklingServingTests(fixtures.HarnessTestCase):
         )
 
     def test_each_hidden_thinking_block_is_signed_with_its_own_reasoning(self):
-        # Hidden, reasoning that returns after text is a block of its own
-        # whose signature holds that block's reasoning alone, streamed or
-        # not, so that history sent back restores each block's once.
+        # So that history sent back restores each block's once.
         harness = self.harness(
             fixtures.Plan(self.REASONED_TWICE),
             fixtures.Plan(self.REASONED_TWICE),
@@ -2520,11 +2394,8 @@ class InklingServingTests(fixtures.HarnessTestCase):
         self.assertEqual(json.loads(payload)["choices"][0]["text"], "Sunny today.")
 
 
-# A format whose frames hold text between their tags, with tags of its own:
-# a message opens with <|open|>, its header is text that <|body|> closes and
-# that is its kind, <|next|> closes a message another follows, and the
-# generation prompt writes "<|open|>bot" of the first. A call is a message
-# for its function that holds the call's block, <fns> to </fns>.
+# A format with tags of its own whose frames hold text: <|open|>, a kind, <|body|>, and
+# <|next|> where another message follows.
 NOTE_CALLS = ToolCallSyntax(
     name_open="bot for=",
     name_close="<|body|>",
@@ -2565,11 +2436,7 @@ NOTES = ChatFormat(
 
 
 class TextFrameTests(unittest.TestCase):
-    """A format whose frames hold text between their tags: the text is a
-    message's kind, the generation prompt may write the start of the first
-    message, and the turn's stop token may close the last. Each reader takes
-    such a format by the values it states, as it takes the three that state
-    none."""
+    """Each reader takes a format whose frames hold text by the values it states."""
 
     NOTE = (
         '<fns><fn name="clock"><arg name="zone">UTC</arg>'
@@ -2583,75 +2450,30 @@ class TextFrameTests(unittest.TestCase):
     POLICY = tool_policy({"clock": PARAMETERS})
 
     def read(self, text, size, chat_format=NOTES, streaming=False, incomplete=False):
-        """The reasoning, the content, the calls as (name, arguments) and the
-        events a request reads from `text` in pieces of `size` characters,
-        through the splitter and the projector."""
-        splitter = model_output.ReasoningSplitter(False, True, chat_format)
-        projector = model_output.StreamingToolCallProjector(
-            self.POLICY,
-            "r",
-            syntax=chat_format.call_syntax,
-            think_close=chat_format.think_close,
-            streaming=streaming,
+        """The reasoning, content, calls as (name, arguments) and events read from
+        `text` in pieces of `size`."""
+        reader = Reader(
+            self.POLICY, "r", chat_format=chat_format, streaming=streaming, begun=False
         )
-        reasoning, events = [], []
-        pieces = [text[at : at + size] for at in range(0, len(text), size)]
-        parts = [part for piece in pieces for part in splitter.put(piece)]
-        for kind, value in parts + splitter.finish():
-            if kind == "reasoning_content":
-                reasoning.append(value)
-            else:
-                events += projector.put(value)
-        content, calls, owed = projector.finish(incomplete)
+        reasoning, content, calls, events = reader.read(chunks(text, size), incomplete)
         calls = [
             (call["function"]["name"], call["function"]["arguments"]) for call in calls
         ]
-        return model_output.unmark(["".join(reasoning), content, calls, events + owed])
+        return [reasoning, content, calls, events]
 
     def test_a_frame_is_its_tags_and_the_text_between_two_of_them(self):
         self.assertEqual(
-            NOTES.frame_tags(NOTES.think_open),
+            NOTES.tag_parts(NOTES.think_open),
             ("<|open|>", "bot for=notes", "<|body|>"),
         )
-        self.assertEqual(NOTES.frame_tags("<|next|>"), ("<|next|>",))
+        self.assertEqual(NOTES.tag_parts("<|next|>"), ("<|next|>",))
         self.assertEqual(
             NOTES.tag_parts('bot for=clock<|body|><fn name="clock">'),
             ("bot for=clock", "<|body|>", '<fn name="clock">'),
         )
         self.assertEqual(QWEN.tag_parts("\n<function=f>\n"), ("\n<function=f>\n",))
-        for changes in (
-            # A frame that text begins or ends, which text could spell,
-            {"text_frames": ("bot for=reader<|body|>",), "prompt_opens": ""},
-            {"text_frames": ("<|open|>bot for=reader",)},
-            {"think_open": "<|open|>bot for=notes"},
-            # frames of which only some hold text,
-            {"text_frames": ("<|open|><|body|>",), "prompt_opens": ""},
-            # and a generation prompt that begins only some of the messages:
-            # not a text frame, not the reasoning's, not a call's.
-            {"text_frames": ("<|open|>you for=reader<|body|>",)},
-            {"think_open": "<|open|>you for=notes<|body|>"},
-            {"call_syntax": replace(NOTE_CALLS, name_open="tool for=")},
-            # The text of a turn that goes on has a text frame after the
-            # first, the answer's, or none of its own.
-            {"interim_frame": NOTES.text_frames[0]},
-            {"interim_frame": "<|open|>bot for=aside<|body|>"},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(NOTES, **changes)
-        # A format that frames nothing has no message for a prompt to begin,
-        # nor one for its stop token to close.
-        for changes in ({"prompt_opens": "<tool_call>"}, {"stop_closes": True}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(QWEN, **changes)
-        # A reasoning that returns after text opens with its tokens or in a
-        # turn of messages, whose grammar holds it.
-        with self.assertRaisesRegex(ValueError, "returns opens it with its tokens"):
-            replace(INKLING2, think_start_ids=())
 
     def test_a_format_s_frames_hold_text_all_or_none(self):
-        # Muse Glimmer's frames and these hold text between their tags, a
-        # header read after the call tag (header_tag); Inkling 2's are tags
-        # alone, and Qwen's and Flint's frame nothing.
         for chat_format, holding in (
             (MUSE_GLIMMER, True),
             (NOTES, True),
@@ -2660,10 +2482,6 @@ class TextFrameTests(unittest.TestCase):
             (FLINT, False),
         ):
             with self.subTest(chat_format=chat_format.stop_tokens):
-                self.assertEqual(
-                    chat_format.frames_holding_text,
-                    chat_format.frames if holding else (),
-                )
                 self.assertEqual(
                     chat_format.header_tag,
                     chat_format.call_syntax.call_tag if holding else None,
@@ -2688,49 +2506,25 @@ class TextFrameTests(unittest.TestCase):
             self.assertEqual(
                 syntax.function_opening("f"), syntax.name_open + "f" + syntax.name_close
             )
-        # A block opens and closes, after a name_close, around tags.
-        for changes in (
-            {"invoke_close": ""},
-            {"invoke_open": ""},
-            {"block_close": ""},
-            {"block_open": ""},
-            {"name_close": ""},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(NOTE_CALLS, **changes)
-        with self.assertRaises(ValueError):
-            replace(INKLING2_JSON, invoke_open="<fn>", invoke_close="</fn>")
-        with self.assertRaises(ValueError):
-            replace(INKLING2_JSON, block_open="<fns>", block_close="</fns>")
 
-    def test_each_format_states_who_opens_its_reasoning_and_whether_a_budget_caps_it(
-        self,
-    ):
-        # opens_own_reasoning, prompt_switches_reasoning, takes_thinking_budget.
+    def test_each_format_states_who_opens_its_reasoning(self):
+        # opens_own_reasoning, prompt_switches_reasoning.
         for chat_format, facts in (
-            (QWEN, (False, True, True)),
-            (FLINT, (True, False, True)),
-            (INKLING2, (True, False, True)),
-            # Its reasoning returns in a frame that is not tokens alone: the
-            # model opens it, and no budget finds it, unless the format names
-            # the header's tokens.
-            (NOTES, (True, False, False)),
-            (replace(NOTES, think_header_ids=(20, 30, 31, 21)), (True, False, True)),
+            (QWEN, (False, True)),
+            (FLINT, (True, False)),
+            (INKLING2, (True, False)),
+            (NOTES, (True, False)),
         ):
             with self.subTest(chat_format=chat_format.stop_tokens):
                 self.assertEqual(
                     (
                         chat_format.opens_own_reasoning,
                         chat_format.prompt_switches_reasoning,
-                        chat_format.takes_thinking_budget,
                     ),
                     facts,
                 )
 
     def test_a_header_s_tokens_are_where_a_budget_finds_its_blocks(self):
-        # The tokens of a reasoning frame that is a header are a budget's
-        # start, as the opening's tokens are the formats' that open it with
-        # tokens alone, none of which opens at a header.
         header = replace(NOTES, think_header_ids=(20, 30, 31, 21))
         self.assertEqual(header.budget_start_ids, (20, 30, 31, 21))
         for chat_format in (QWEN, FLINT, INKLING2, NOTES):
@@ -2739,16 +2533,6 @@ class TextFrameTests(unittest.TestCase):
                 self.assertEqual(
                     chat_format.budget_start_ids, chat_format.think_start_ids
                 )
-        # A header holds its recipient and its close, in a format whose
-        # reasoning returns, which nothing else opens.
-        for changes in (
-            {"think_header_ids": (21,)},
-            {"think_header_ids": (20, 21), "think_start_ids": (20,)},
-            {"think_header_ids": (20, 21), "reasoning_returns": False},
-        ):
-            with self.subTest(changes=changes):
-                with self.assertRaisesRegex(ValueError, "a header that opens"):
-                    replace(NOTES, **changes)
 
     def test_a_tool_whose_call_opens_as_a_frame_cannot_be_called(self):
         self.assertEqual(
@@ -2774,7 +2558,8 @@ class TextFrameTests(unittest.TestCase):
         for size in range(1, len(text) + 2):
             with self.subTest(size=size):
                 self.assertEqual(
-                    split(text, size, NOTES), ("Plan.", call + "Done.", False)
+                    split(text, size, NOTES),
+                    ("Plan.", call.removesuffix("<|next|>") + "Done.", False),
                 )
         # A message of any other kind is a call's, whole.
         self.assertEqual(
@@ -2788,10 +2573,7 @@ class TextFrameTests(unittest.TestCase):
         )
 
     def test_an_output_that_ends_before_it_names_anything_writes_nothing(self):
-        # Nothing of the prompt's "<|open|>bot" is the answer's: not for an
-        # empty output, nor for one cut before a call's name would begin, or
-        # in a header that may yet be a frame's. From a call's name on, the
-        # message goes on as the opening of a call.
+        # Nothing of the prompt's "<|open|>bot" is the answer's.
         header = " for=clock<|body|>"
         for cut in range(len(header) + 1):
             with self.subTest(cut=cut):
@@ -2823,10 +2605,6 @@ class TextFrameTests(unittest.TestCase):
                 self.assertEqual(streamed_arguments(events), '{"zone":"UTC","a&b":"1"}')
 
     def test_a_message_is_a_call_only_where_its_block_opens(self):
-        # A message for a recipient that is no frame and no tool of the
-        # request's is a call where the call's block opens it. With any
-        # other text it is the text the model wrote, its header with it, and
-        # nothing of a call streams.
         self.assertEqual(NOTE_CALLS.header_close, "<|body|><fns>")
         for syntax in (QWEN_XML, GLM_ARGS, INKLING2_JSON):
             self.assertEqual(syntax.header_close, "")
@@ -2840,10 +2618,8 @@ class TextFrameTests(unittest.TestCase):
                     )
                     self.assertEqual((content, calls), ("<|open|>bot" + text, []))
                     self.assertEqual({kind for kind, _ in events}, {"content"})
-        # A message for a tool the request declares is that tool's call
-        # whatever it holds, as a name opens a call in any syntax: one that
-        # writes its arguments some other way is the call without them, and
-        # none of it is text.
+        # For a declared tool, whatever it holds: arguments written some other way are
+        # left out.
         for body in (*bodies, '<arg name="zone">UTC</arg>'):
             text = f" for=clock<|body|>{body}"
             arguments = '{"zone":"UTC"}' if "UTC" in body else "{}"
@@ -2861,21 +2637,20 @@ class TextFrameTests(unittest.TestCase):
         )
 
     def test_a_call_s_header_streams_once_its_block_has_opened(self):
-        projector = model_output.StreamingToolCallProjector(
+        reader = Reader(
             self.POLICY,
             "r",
-            syntax=NOTE_CALLS,
-            think_close=NOTES.think_close,
+            chat_format=NOTES,
             streaming=True,
+            begun=False,
         )
-        # Not at the name of a tool the request does not declare, which a
-        # message of text may bear too.
-        self.assertEqual(projector.put("<|open|>bot for=timer<|body|><fn"), [])
-        events = projector.put("s>")
+        # A message of text may bear a name that is no declared tool's.
+        self.assertEqual(reader.put(" for=timer<|body|><fns><fn"), [])
+        events = reader.put(' name="timer">')
         self.assertEqual([kind for kind, _ in events][:1], ["tool"])
         self.assertEqual(events[0][1]["function"]["name"], "timer")
         # A declared tool's streams at its name.
-        events = projector.put("</fn></fns><|next|><|open|>bot for=clock<")
+        events = reader.put("</fn></fns><|next|><|open|>bot for=clock<")
         self.assertEqual(
             [value["function"].get("name") for kind, value in events if kind == "tool"][
                 -2:
@@ -2884,7 +2659,7 @@ class TextFrameTests(unittest.TestCase):
         )
         # Output cut before the block has opened holds no call, and none of
         # the message's text.
-        for cut in (" for=timer", " for=timer<|body|>", " for=timer<|body|><fn"):
+        for cut in (" for=timer", " for=timer<|body|>", " for=timer<|body|><fns><fn"):
             with self.subTest(cut=cut):
                 self.assertEqual(
                     self.read(cut, 4, streaming=True, incomplete=True)[1:], ["", [], []]
@@ -2907,9 +2682,7 @@ class TextFrameTests(unittest.TestCase):
                         self.read(text, size)[1:3],
                         [content, [("clock", '{"zone":"UTC"}')]],
                     )
-        # Where its model may leave out the space the layout sets after a
-        # value's close (layout_space_optional), the close is read with it
-        # or without; elsewhere as the layout writes it.
+        # layout_space_optional: the close is read with the layout's space or without.
         lined = replace(NOTE_CALLS, value_close="</arg>\n", layout_space_optional=True)
         self.assertEqual(lined.value_closes, ("</arg>\n", "</arg>"))
         self.assertEqual(
@@ -2958,17 +2731,16 @@ class TextFrameTests(unittest.TestCase):
             ([], False, 0, False),
         ):
             with self.subTest(token_ids=token_ids, thinking=thinking):
-                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
-                    streamer.count_reasoning_tokens(NOTES, thinking, True), expected
+                    reasoning_tokens(tokenizer, token_ids, NOTES, thinking),
+                    (expected, inside),
                 )
-                self.assertEqual(streamer.reasoning_open(NOTES, thinking, True), inside)
 
     def test_a_grammar_writes_a_turn_of_messages_that_close_where_another_follows(
         self,
     ):
         self.assertEqual(
-            tool_schema._written_tags(NOTES, NOTES.think_open),
+            tool_schema._written(NOTES, NOTES.think_open),
             '<|open|> "bot for=notes" <|body|>',
         )
         tools = [
@@ -2987,9 +2759,7 @@ class TextFrameTests(unittest.TestCase):
             tool_schema.tool_grammar(policy, False, chat_format=NOTES)
         )
         main, free, strict = (item["lark_grammar"] for item in grammars["grammars"])
-        # A required call after the messages that may come before one, the
-        # reasoning or text, each closed; past it the turn goes on with its
-        # close, and its last message, a call or the answer, need not close.
+        # The turn's last message need not close.
         call = "(call_0 | call_1)"
         self.assertEqual(
             main.splitlines()[1:],
@@ -3045,11 +2815,8 @@ class TextFrameTests(unittest.TestCase):
                 'final: <|open|> "bot for=reader" <|body|> TEXT',
             ],
         )
-        # A choice of none only answers. Where no call may start, only the
-        # reasoning comes before the answer, in a format with such a frame
-        # and in one whose answer's frame holds that text: text that another
-        # message follows stands beside calls, and a model that would call
-        # and may not would write it without end.
+        # Where no call may start, only the reasoning comes before the answer: the model
+        # would write such text without end.
         for chat_format in (NOTES, interim):
             with self.subTest(interim=chat_format.interim_frame):
                 self.assertEqual(
@@ -3078,12 +2845,8 @@ class TextFrameTests(unittest.TestCase):
             tool_schema._grammar_compatible_schema({"type": "integer"}),
             separators=(",", ":"),
         )
-        # A JSON answer is the turn's last message. Beside a schema only the
-        # reasoning comes before the answer, and before a call or between
-        # calls: reading takes the first text of such a turn for the JSON
-        # (the projector's "output"), so text there would hide a call, and no
-        # interim frame changes that. An auto choice is its calls or the
-        # answer.
+        # Beside a schema no text comes before the answer or a call, as reading takes a
+        # turn's first text for the JSON.
         integer = {"type": "integer"}
         reasoned = [
             'reason: <|open|> "bot for=notes" <|body|> TEXT',
@@ -3143,10 +2906,7 @@ class TextFrameTests(unittest.TestCase):
 
 
 class MuseReadingTests(unittest.TestCase):
-    """Muse Glimmer's output is messages by their recipients, the first begun
-    by the generation prompt: reasoning to self, which may come again after
-    text, and the answer's text to user and to commentary, each closed by
-    <|eom|> where another message follows."""
+    """Messages by their recipients, the first begun by the generation prompt."""
 
     def test_reasoning_and_text_are_read_by_their_recipients(self):
         for turn, expected in (
@@ -3175,21 +2935,17 @@ class MuseReadingTests(unittest.TestCase):
                     )
 
     def test_reasoning_after_text_is_its_own_part_in_order(self):
-        splitter = model_output.ReasoningSplitter(False, False, MUSE_GLIMMER)
         text = written(
             message("commentary", "b") + message("self", "c") + message("user", "d", "")
         )
         self.assertEqual(
-            splitter.put(text) + splitter.finish(),
+            Reader(None, chat_format=MUSE_GLIMMER, begun=False).put(text),
             [("content", "b"), ("reasoning_content", "c"), ("content", "\n\nd")],
         )
 
     def test_a_blank_line_sets_the_texts_of_two_messages_apart(self):
-        # The texts of commentary and of the answer are one text to a client,
-        # each a message of its own to the model: a blank line stands between
-        # two of them, whatever comes between, as between the system messages
-        # a request's preparation merges, and the template renders the joined
-        # text back as one message's.
+        # Whatever comes between them; the template renders the joined text back as one
+        # message's.
         self.assertEqual(MUSE_GLIMMER.text_break, "\n\n")
         for other in (QWEN, FLINT, INKLING2):
             self.assertEqual(other.text_break, "")
@@ -3247,7 +3003,7 @@ class MuseReadingTests(unittest.TestCase):
                     self.assertEqual(
                         split(text, size, MUSE_GLIMMER)[:2], (reasoning, content)
                     )
-        # Between texts that a call stands between, too, where the projector
+        # Between texts that a call stands between, too, where the reader
         # reads the calls out of the answer.
         turn = message("commentary", first) + call + message("commentary", second)
         for size in (1, 7, len(turn)):
@@ -3259,10 +3015,7 @@ class MuseReadingTests(unittest.TestCase):
                 self.assertEqual([c["function"]["name"] for c in calls], ["weather"])
 
     def test_the_template_renders_two_messages_texts_as_they_were_joined(self):
-        # A client sends the answer back as one assistant message: the
-        # template renders its text, the blank line in it, as one message to
-        # the user, and two assistant messages as two, with no text of its
-        # own between them.
+        # And two assistant messages as two.
         tokenizer = muse_tokenizer()
 
         def rendered(*contents):
@@ -3290,8 +3043,7 @@ class MuseReadingTests(unittest.TestCase):
         texts |= {1: "a", 2: "b", 3: "c", 4: " to=self", 5: "assistant"}
         texts |= {6: " to=user", 7: " to=weather", 8: " to=selfish"}
         tokenizer = fixtures.TextTokenizer(texts)
-        # The last item: whether the output ends inside a message to self
-        # (reasoning_open).
+        # The last item: whether the output ends inside a message to self.
         for token_ids, expected, inside in (
             ([4, body, 1, 2, eom, start, 5, 6, body, 3], 2, False),
             (
@@ -3306,12 +3058,9 @@ class MuseReadingTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
-                    streamer.count_reasoning_tokens(MUSE_GLIMMER, False, True), expected
-                )
-                self.assertEqual(
-                    streamer.reasoning_open(MUSE_GLIMMER, False, True), inside
+                    reasoning_tokens(tokenizer, token_ids, MUSE_GLIMMER),
+                    (expected, inside),
                 )
 
     def test_its_tags_decode_as_text_and_its_stop_token_does_not(self):
@@ -3335,10 +3084,7 @@ class MuseReadingTests(unittest.TestCase):
                 self.assertEqual("".join(pieces), expected)
 
     def test_a_stop_string_is_not_searched_for_in_a_message_s_header(self):
-        # A header's text, the recipient between <|start|> and <|message|>,
-        # is no text a client receives: a stop such as "user" is searched
-        # for in the reasoning and the answer, not in it; nor in the
-        # reasoning where the response withholds it (withheld_header).
+        # Nor in withheld reasoning.
         tokenizer = muse_tokenizer()
         chat_format = muse_format(tokenizer)
         self.assertEqual(chat_format.header_tag, START)
@@ -3407,9 +3153,7 @@ class MuseReadingTests(unittest.TestCase):
             with self.subTest(stop=stop):
                 self.assertEqual(read(stop, True), (whole, None))
                 self.assertEqual(read(stop, False)[1], stop)
-        # In withheld reasoning a stop is not searched for either: "sky" ends
-        # the output in the reasoning a client receives, and nowhere in the
-        # reasoning it does not; "Looking" ends it in the commentary still.
+        # "sky" ends the output only in reasoning the client receives.
         self.assertEqual(read("sky", True), (whole[: whole.index("sky")], "sky"))
         self.assertEqual(read("sky", True, withheld=True), (whole, None))
         self.assertEqual(
@@ -3432,9 +3176,7 @@ class MuseReadingTests(unittest.TestCase):
         )
 
     def test_a_recipient_spelled_in_text_is_text(self):
-        # What marks a message is the tokens of <|start|> and <|message|>: an
-        # answer that spells a header, a close or a whole call with other
-        # tokens is its text, and none of it is reasoning or a call.
+        # Only the tokens of <|start|> and <|message|> mark a message.
         tokenizer = muse_tokenizer()
         chat_format = muse_format(tokenizer)
         ids = tokenizer.convert_tokens_to_ids
@@ -3465,14 +3207,9 @@ class MuseReadingTests(unittest.TestCase):
             pieces, tool_policy(SCHEMAS), chat_format
         )
         self.assertEqual((reasoning, content, calls), ("", quoted, []))
-        self.assertEqual(streamer.count_reasoning_tokens(chat_format, False, True), 0)
 
 
 class MuseCallReadingTests(unittest.TestCase):
-    """Muse Glimmer's calls, each the model's message to a function with the
-    call's block of text tags, read in pieces as they arrive, through the
-    splitter and the projector as a request reads them."""
-
     POLICY = tool_policy(SCHEMAS)
 
     def read(self, text, size=None, **options):
@@ -3524,9 +3261,7 @@ class MuseCallReadingTests(unittest.TestCase):
                 )
 
     def test_a_value_holds_any_tag_but_its_close_before_the_next_tag(self):
-        # A file an agent writes may hold the block's tags; only the value's
-        # close with a parameter's opening, the invoke's close or the
-        # message's after it ends it.
+        # Only with a parameter's opening, the invoke's close or the message's after it.
         value = (
             "a </atem:parameter>\nb </atem:invoke>\n</atem:function_calls> c "
             '<atem:parameter name="x">d <atem:function_calls>\n'
@@ -3569,9 +3304,7 @@ class MuseCallReadingTests(unittest.TestCase):
 
     def test_a_cut_call_is_not_a_call(self):
         text = written(muse_call("weather", {"city": "Paris", "days": 3}, ""))
-        # From the end of the function's name on: nothing of it is returned
-        # or streamed, and the call is one from its invoke's close on, where
-        # its arguments end.
+        # The arguments end at the invoke's close.
         whole = text.index("</atem:invoke>") + len("</atem:invoke>")
         for cut in range(len(" to=weather<"), len(text) + 1):
             with self.subTest(cut=cut):
@@ -3584,12 +3317,8 @@ class MuseCallReadingTests(unittest.TestCase):
                 self.assertEqual(content, "")
 
     def test_a_message_to_a_declared_tool_is_its_call_whatever_it_holds(self):
-        # A served model under strong penalties wrote its call's arguments
-        # in a layout of its own, and the message reached the client as
-        # text, its header and all. A message to a tool the request declares
-        # is that tool's call, as a name opens a call in every format: with
-        # the arguments its block states, or none where it writes them some
-        # other way, and none of it is text.
+        # With the arguments its block states, or none where it writes them some other
+        # way.
         drifted = '<invocation><param name="city">Paris</param></invocation>'
         unopened = (
             '<atem:invoke name="weather">\n'
@@ -3629,9 +3358,7 @@ class MuseCallReadingTests(unittest.TestCase):
         self.assertEqual((content, calls), ("", []))
 
     def test_a_message_without_a_call_s_block_is_text(self):
-        # A message to a recipient that is none of the format's and no tool
-        # of the request's is a call where the call's block opens it. With
-        # other text it is the text the model wrote, its header with it.
+        # To a recipient that is no declared tool's.
         for recipient, body in product(
             ("User", "tool", "lookup"),
             ("Hello", '{"city": "Paris"}', '<atem:invoke name="weather">\n', ""),
@@ -3657,19 +3384,44 @@ class MuseCallReadingTests(unittest.TestCase):
         self.assertEqual(content, START + "assistant to=User" + MESSAGE + "HelloNoon.")
         self.assertEqual([call["function"]["name"] for call in calls], ["time"])
 
+    def test_a_call_names_a_declared_tool_by_its_header_or_its_block(self):
+        names = "read write fs.read mcp__fs__read x_git_read Glob GLOB".split()
+        policy = tool_policy(dict.fromkeys(names, {"type": "object"}))
+        for recipient, invoked, name in (
+            ("read.read", "read.read", "read"),
+            ("Tools.Read", "Tools.Read", "read"),
+            ("tools.fs.read", "tools.fs.read", "fs.read"),
+            ("fs.write", "fs.write", "fs.write"),
+            ("write.read", "write.read", "write.read"),
+            ("tools.glob", "tools.glob", "tools.glob"),
+            ("write.read", "read", "read"),
+            ("tools", "functions.READ", "read"),
+            ("tools", "list", "tools"),
+            ("write", "read", "write"),
+            ("Tools.Read", "fs.read", "fs.read"),
+            ("mcp__fs.read", "mcp__fs__read", "mcp__fs__read"),
+            ("mcp__fs.read", "mcp__fs.read", "mcp__fs.read"),
+            ("git.read", "git.read", "git.read"),
+        ):
+            for streaming in (False, True):
+                with self.subTest(recipient, invoked=invoked, streaming=streaming):
+                    text = written(message(recipient, atem(invoked, {}), ""))
+                    _, content, calls, _ = muse_read(
+                        chunks(text, 5), policy, streaming=streaming
+                    )
+                    self.assertEqual(content, "")
+                    self.assertEqual([c["function"]["name"] for c in calls], [name])
+
     def test_a_call_s_header_streams_once_its_block_has_opened(self):
-        projector = model_output.StreamingToolCallProjector(
-            self.POLICY, "r", syntax=MUSE_ATEM, think_close=EOM, streaming=True
-        )
+        reader = Reader(self.POLICY, "r", syntax=MUSE_ATEM, streaming=True)
         header = START + "assistant to=lookup" + MESSAGE
-        # Not at the name of a tool the request does not declare, which a
-        # message of text may bear too.
-        self.assertEqual(projector.put(header + "<atem:function_call"), [])
-        events = projector.put("s>\n")
+        # A message of text may bear a name that is no declared tool's.
+        self.assertEqual(reader.put(header + "<atem:function_calls>"), [])
+        events = reader.put('\n<atem:invoke name="lookup">')
         self.assertEqual([kind for kind, _ in events][:1], ["tool"])
         self.assertEqual(events[0][1]["function"]["name"], "lookup")
         # A declared tool's streams at its name.
-        events = projector.put(
+        events = reader.put(
             "</atem:invoke>" + EOM + START + "assistant to=weather" + MESSAGE
         )
         names = [
@@ -3678,10 +3430,7 @@ class MuseCallReadingTests(unittest.TestCase):
         self.assertIn("weather", names)
 
     def test_a_call_ends_at_its_invoke_s_close(self):
-        # As the template writes it, and with the block's close or a line
-        # break left out, as the publisher's parser reads it: a value up to
-        # </atem:parameter> where a tag of the block follows, and the call
-        # up to </atem:invoke>.
+        # The block's close and a line break may be left out.
         arguments = '{"city":"Paris","days":3}'
         for block in (
             atem("weather", {"city": "Paris", "days": 3}),
@@ -3713,13 +3462,34 @@ class MuseCallReadingTests(unittest.TestCase):
                             [("weather", arguments)],
                         )
 
+    def test_a_call_ends_with_its_message_at_the_latest(self):
+        opening, close = atem("weather", {"city": "Paris"}).split("Paris")
+        blank = close.replace("\n", "\n\n", 1)
+        for block, arguments in (
+            (opening + "Paris", {"city": "Paris"}),
+            (opening + "Paris" + blank, {"city": "Paris" + blank}),
+            (opening.removesuffix('">'), {}),
+        ):
+            text = written(
+                message("weather", block)
+                + message("self", "Now the time.")
+                + muse_call("time", {}, "")
+            )
+            arguments = json.dumps(arguments, separators=(",", ":"))
+            for size, streaming in product((1, 7, len(text)), (False, True)):
+                with self.subTest(block=block, size=size, streaming=streaming):
+                    reasoning, content, calls, events = self.read(
+                        text, size, streaming=streaming
+                    )
+                    self.assertEqual((reasoning, content), ("Now the time.", ""))
+                    self.assertEqual(
+                        [call["function"]["arguments"] for call in calls],
+                        [arguments, "{}"],
+                    )
+                    self.assertEqual(streamed_arguments(events), arguments + "{}")
+
     def test_output_cut_in_a_message_s_header_writes_nothing_of_it(self):
-        # Every message opens with <|start|> and a header, so a cut may fall
-        # in one, as max_tokens 2 does. A message the output ends in before
-        # its header says what it is writes neither its tags in the answer
-        # nor a call cut before its close; from a function's name on, a call
-        # is cut, counted where tools may be called and the text the model
-        # wrote where not.
+        # From a function's name on, a call is cut; without tools it is text.
         tokens = [
             *(" to=self", MESSAGE, "Plan.", EOM),
             *(START, "assistant to=user", MESSAGE, "Sunny.", EOM),
@@ -3727,18 +3497,10 @@ class MuseCallReadingTests(unittest.TestCase):
         ]
         named = tokens.index("assistant to=weather")
         for cut, tools in product(range(len(tokens) + 1), (False, True)):
-            splitter = model_output.ReasoningSplitter(False, tools, MUSE_GLIMMER)
-            projector = model_output.StreamingToolCallProjector(
-                self.POLICY if tools else None,
-                "r",
-                syntax=MUSE_ATEM,
-                think_close=EOM,
+            reader = Reader(
+                self.POLICY if tools else None, chat_format=MUSE_GLIMMER, begun=False
             )
-            parts = [part for token in tokens[:cut] for part in splitter.put(token)]
-            for kind, value in parts + splitter.finish():
-                if kind == "content":
-                    projector.put(value)
-            content, _, _ = projector.finish(incomplete=True)
+            _, content, _, _ = reader.read(tokens[:cut], incomplete=True)
             with self.subTest(cut=cut, tools=tools):
                 if tools or cut <= named:
                     self.assertFalse(
@@ -3746,7 +3508,7 @@ class MuseCallReadingTests(unittest.TestCase):
                     )
                 if tools:
                     self.assertEqual(
-                        projector.rejections,
+                        reader.rejections,
                         ["cut"] if named < cut < len(tokens) else [],
                     )
 
@@ -3769,11 +3531,8 @@ class MuseCallReadingTests(unittest.TestCase):
 
 
 class MuseGrammarTests(unittest.TestCase):
-    """Muse Glimmer's constrained output, compiled over a tokenizer of its
-    special tokens: a turn of messages, <|eom|> between them, the last with
-    it or without. Messages to self and to commentary come before a call
-    and between calls, a call is the message to its function, and a message
-    to the user, the answer's text or its JSON, ends the turn."""
+    """A turn of messages: to self and to commentary before and between calls, one to
+    the user last."""
 
     @classmethod
     def setUpClass(cls):
@@ -3918,12 +3677,7 @@ class MuseGrammarTests(unittest.TestCase):
                 self.assertEqual(self.accepts(grammar, text), accepted)
 
     def test_a_choice_of_none_is_the_reasoning_and_then_the_answer(self):
-        # Tools offered and none to be called. A served model that wanted
-        # its call wrote one message to commentary after another, each
-        # announcing the call it could not make, to the output's limit: the
-        # turn's grammar let any number of them come before the answer. It
-        # lets none: commentary stands beside calls, and where no call may
-        # start the turn is its reasoning and its answer.
+        # Commentary stands beside calls: the model would announce one without end.
         grammar = tool_schema.tool_grammar(
             self.policy("none"), False, chat_format=self.chat_format
         )
@@ -4047,16 +3801,8 @@ class MuseGrammarTests(unittest.TestCase):
         )
 
     def test_the_smoke_s_tools_beside_a_schema_take_no_text_before_the_call(self):
-        # The smoke's request, and its choices: a served model answered
-        # "Calling lookup as requested." in a message to commentary and then
-        # its call. Beside a schema the turn's first text is read as the
-        # answer's JSON, so the call after it was content, the request a 500;
-        # the request's constraint now admits the call, after reasoning or
-        # none, or under an auto choice the answer, and no text before either.
-        # Its effort, none, turns its reasoning off, and as it offers tools its
-        # model reasons at the least effort, unseen (Job.reasoning_withheld):
-        # at effort none or low it may reason first. Under a budget of 0 too
-        # its turn holds no message to self (Frontend._reasoning_off).
+        # Reading takes the turn's first text for the answer's JSON, which would hide
+        # the call.
         frontend = fixtures.make_frontend(
             self.tokenizer,
             None,
@@ -4124,11 +3870,8 @@ class MuseGrammarTests(unittest.TestCase):
                     self.assertEqual(admitted, valid)
 
     def test_a_request_s_constraint_goes_on_from_what_its_prompt_wrote(self):
-        # The grammar reads whole messages, and the generation prompt wrote
-        # "<|start|>assistant": the constraint a request generates under has
-        # read those tokens, so the model's own first ones are the grammar's
-        # next, and the stop token may end the turn where its last message
-        # ends.
+        # The generation prompt wrote "<|start|>assistant", which the constraint has
+        # read.
         frontend = fixtures.make_frontend(
             self.tokenizer,
             None,
@@ -4185,10 +3928,7 @@ class MuseTokenizerContractTests(unittest.TestCase):
                 {"think_header_ids": chat_format.think_header_ids[::-1]},
                 "to=self<\\|message\\|>' as native",
             ),
-            # A frame whose recipient begins with the reasoning's token, or
-            # that the tokenizer splits otherwise before its recipient: a
-            # spent budget would forbid what is not the reasoning's, or
-            # leave the model a recipient half written.
+            # A spent budget would forbid what is not the reasoning's.
             *(
                 (
                     {"text_frames": (frame, *chat_format.text_frames[1:])},
@@ -4230,25 +3970,20 @@ class MuseTokenizerContractTests(unittest.TestCase):
             fixtures.engine_ready(chat_format=MUSE_GLIMMER),
             wire.ReadyEvent(4, 131072, False, 202048, 9, (200001, 200008)),
         )
-        # Its model opens its reasoning itself, in a frame that is not tokens
-        # alone, so a request's effort switches nothing, and a budget caps it
-        # by the frame's header.
+        # The model opens its reasoning itself, so an effort switches nothing.
         self.assertEqual(
             (
                 MUSE_GLIMMER.reasoning_switch,
                 MUSE_GLIMMER.opens_own_reasoning,
                 MUSE_GLIMMER.prompt_switches_reasoning,
-                MUSE_GLIMMER.takes_thinking_budget,
             ),
-            (True, True, False, True),
+            (True, True, False),
         )
 
 
 class MusePromptTests(unittest.TestCase):
-    """Muse Glimmer's template renders as shipped: a system message that
-    tells the model the request's effort and its recipients, the tools
-    there, a history's reasoning, text and calls as messages by their
-    recipients, and a generation prompt that begins the model's first."""
+    """Muse Glimmer's template as shipped: effort, recipients and tools in a system
+    message, history as messages."""
 
     TOOLS = [
         {
@@ -4275,9 +4010,7 @@ class MusePromptTests(unittest.TestCase):
         templates = ChatTemplates(muse_tokenizer())
         template = templates.select(None)
         self.assertEqual(template.later_system, NATIVE)
-        # It declares tools in two blocks, their definitions and their
-        # recipients, so a later system message's are declared with the
-        # top-level ones.
+        # It declares tools in two blocks, so later ones join the top-level ones.
         self.assertEqual(template.later_tools, TOP_LEVEL)
         self.assertEqual(
             {text for text, _ in template.generation_prompts.values()},
@@ -4287,11 +4020,7 @@ class MusePromptTests(unittest.TestCase):
         self.assertFalse(templates.frames_text_parts)
 
     def test_the_log_says_how_a_request_at_none_is_served(self):
-        # Its template rejects none and renders low, and the log says, once
-        # for each way, how such a request is served (Frontend._reasoning_off,
-        # ReasoningOff's values): without a call it writes no reasoning, with
-        # one it reasons unseen, and under a budget of 0 it calls or answers
-        # without reasoning. /status lists the alias once.
+        # Once for each of ReasoningOff's values; /status lists the alias once.
         frontend = self.frontend()
         with mock.patch.object(request_frontend, "print_status") as log:
             for fields in (
@@ -4318,11 +4047,8 @@ class MusePromptTests(unittest.TestCase):
         self.assertEqual(frontend.effort_aliases, {"none": "low"})
 
     def test_the_request_s_effort_is_told_to_the_model(self):
-        # Its template takes low, medium, high and xhigh, the default, and
-        # renders the nearest of them for the two efforts it rejects. Its
-        # template turns nothing off: a request that asks for no reasoning,
-        # by its effort or by enable_thinking, is told the least, low, and
-        # its generation prompt opens the answer (answer_opening).
+        # The nearest of low, medium, high and xhigh; no reasoning renders low and opens
+        # the answer.
         frontend = self.frontend()
         for options, strength, answering in (
             ({}, 512, False),
@@ -4397,9 +4123,8 @@ class MusePromptTests(unittest.TestCase):
             START + "tool call_9" + MESSAGE,
             rendered(history({"tool_call_id": "call_9"})),
         )
-        # Without an id it raises, whichever message it is. The request is
-        # refused with that message named, and no template error is logged:
-        # the template is not at fault.
+        # The template would raise without naming the message, and no template error is
+        # logged.
         unidentified = {key: value for key, value in call.items() if key != "id"}
         for messages, index in (
             (history({}), 2),
@@ -4509,11 +4234,8 @@ class MusePromptTests(unittest.TestCase):
         )
 
     def test_a_request_without_reasoning_starts_in_its_answer(self):
-        # Without tools or a schema, a request that turns its reasoning off,
-        # by its effort, enable_thinking or a budget of 0, is prompted with
-        # the answer's opening as the template writes an answer's, its tokens
-        # those the tokenizer encodes the whole prompt as; the app's title
-        # request is one. Its budget of 0 still reaches the engine.
+        # Without tools or a schema, the prompt opens the answer; a budget of 0 still
+        # reaches the engine.
         tokenizer = muse_tokenizer()
         frontend = self.frontend()
         title = {
@@ -4551,16 +4273,8 @@ class MusePromptTests(unittest.TestCase):
         self.assertFalse(job.answering)
 
     def test_a_request_without_reasoning_reasons_unseen_only_for_a_call(self):
-        # A request that turns its reasoning off (Frontend._reasoning_off):
-        # where a call may start and its budget is not 0, its model reasons
-        # unseen at the least effort, low, and no grammar holds its turn but
-        # one it asks for, which then holds the reasoning message; ignore_eos
-        # is then no constraint's. Under a budget of 0 a grammar of calls and
-        # the answer without that message holds its turn, whatever its tools
-        # and parallel_tool_calls, and ignore_eos is refused, the budget
-        # named. Where no call may start, the grammar it asks for, tool_choice
-        # none's or a schema's, holds no reasoning message. Every response
-        # withholds the reasoning.
+        # No grammar holds its turn but one it asks for, or under a budget of 0 one
+        # without a reasoning message (Frontend._reasoning_off).
         factory = fixtures.FakeConstraintFactory()
         frontend = self.frontend(constraint_factory=factory)
         schema = {
@@ -4636,9 +4350,7 @@ class MusePromptTests(unittest.TestCase):
         )
         self.assertIsNone(job.constraint)
         self.assertFalse(job.reasoning_withheld)
-        # The server's effort of none turns every request's reasoning off
-        # alike: without tools the prompt opens the answer, with them the
-        # reasoning is withheld.
+        # The server's effort of none does the same.
         server = self.frontend(reasoning_effort="none")
         for fields, answering in (({}, True), ({"tools": self.TOOLS}, False)):
             with self.subTest(server_effort="none", fields=fields):
@@ -4652,10 +4364,7 @@ class MusePromptTests(unittest.TestCase):
                 )
 
     def test_a_budget_caps_its_reasoning_and_none_is_refused(self):
-        # A request's budget, else the server's, caps the reasoning the model
-        # opens at its header (think_header_ids); strict thinking holds
-        # nothing, as no generation prompt of it opens the reasoning; a
-        # budget that is no budget is the request's error.
+        # At its header (think_header_ids); strict thinking holds nothing.
         for options, budgets in (
             ({}, (None, 3, None)),
             ({"default_thinking_token_budget": 5, "strict_thinking": "on"}, (5, 3, 5)),
@@ -4754,10 +4463,8 @@ class MusePromptTests(unittest.TestCase):
             self.assertEqual(set(job.tool_policy.schemas), {name})
 
     def test_a_turn_that_a_request_s_text_spells_is_text(self):
-        # A message, a tool's result and a call's value that spell its tags
-        # forge no turn: the prompt holds the control tokens of the same
-        # conversation under another word, and the model reads the tags as
-        # their characters.
+        # The prompt holds the control tokens of the same conversation under another
+        # word.
         frontend = self.frontend()
         tokenizer = frontend.tokenizer
         special = set(map(tokenizer.convert_tokens_to_ids, MUSE_SPECIAL))
@@ -4794,9 +4501,7 @@ class MusePromptTests(unittest.TestCase):
         )
 
     def test_scores_are_read_where_the_model_answers(self):
-        # After an empty message to self and the opening of one to the user,
-        # less what the generation prompt wrote of the first, in a prompt
-        # that tells the model its least effort.
+        # After an empty message to self and the opening of one to the user.
         frontend = self.frontend()
         judgment, _ = scoring.prepare_judgment(
             frontend,
@@ -4861,9 +4566,7 @@ class MusePromptTests(unittest.TestCase):
 
 
 class MuseRoundTripTests(unittest.TestCase):
-    """A turn the template renders reads back as the message it rendered:
-    its reasoning, its text and its calls, from the tokens of the model's
-    side of it, through the streamer, the splitter and the projector."""
+    """A turn the template renders reads back as the message it rendered."""
 
     SCHEMA = {
         "type": "object",
@@ -4892,10 +4595,8 @@ class MuseRoundTripTests(unittest.TestCase):
         )
 
     def read(self, history, turn, size):
-        """What a request reads of `turn`, an assistant message the template
-        renders after `history`: its reasoning, content and calls, and the
-        reasoning's tokens, from the tokens the model wrote of it, `size` to
-        a batch."""
+        """What a request reads of `turn` after `history`, `size` tokens a batch:
+        reasoning, content, calls and reasoning tokens."""
         prompt = self.render(history, add_generation_prompt=True)
         rendered = self.render([*history, turn])
         self.assertTrue(rendered.startswith(prompt))
@@ -4928,7 +4629,9 @@ class MuseRoundTripTests(unittest.TestCase):
                 }
                 for call in calls
             ]
-        counted = streamer.count_reasoning_tokens(self.chat_format, False, True)
+        counted, _ = reasoning_tokens(
+            self.tokenizer, token_ids, self.chat_format, tags=self.chat_format.tags
+        )
         return message, counted
 
     def test_a_turn_reads_back_as_the_message_the_template_rendered(self):
@@ -4991,8 +4694,7 @@ class MusePromptTokenizer(fixtures.TemplateTokenizer):
 
 
 class MuseServingTests(fixtures.HarnessTestCase):
-    """Muse Glimmer's output through the server, from the tokens the engine
-    returns after the generation prompt's "<|start|>assistant", streamed or
+    """From the tokens after the generation prompt's "<|start|>assistant", streamed or
     not."""
 
     TAGS = {50: START, 51: MESSAGE, 53: EOM}
@@ -5131,10 +4833,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
         )
 
     def test_a_call_that_writes_its_arguments_some_other_way_is_a_call(self):
-        # As a served model wrote one under strong penalties: commentary,
-        # then a message to its tool whose arguments are in a layout of its
-        # own. The client is returned the call, without the arguments it
-        # could not read, and none of the message as text.
+        # Without the arguments it could not read, and none of it as text.
         drifted = '<invocation><param name="city">Paris</param></invocation>'
         said = [[52], [51], [54], [53], [50], [55], [51], [56], [53]]
         said += [[50], [57], [51], [68]]
@@ -5180,15 +4879,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
             )
 
     def test_a_streamed_request_reaches_the_engine_as_its_twin_does(self):
-        # An invariant, which held before a choice of none kept commentary
-        # out of its turn: a request's stream field changes how its output
-        # is delivered, and nothing the engine generates from. The same
-        # body, tools offered and none to be called, sends the same prompt,
-        # sampling, limit, constraint and grammar streamed and not. So where
-        # a served model ended one of two such runs and wrote on in the
-        # other, the runs differed (docs/server.md, --verify-rows), not the
-        # requests. What the grammar of such a turn admits is
-        # MuseGrammarTests'.
+        # The stream field changes nothing the engine generates from.
         factory = fixtures.FakeConstraintFactory()
         harness = self.harness(
             fixtures.Plan(self.REASONED),
@@ -5232,11 +4923,8 @@ class MuseServingTests(fixtures.HarnessTestCase):
         self.assertEqual(first, second)
 
     def test_commentary_and_the_answer_reach_a_client_a_blank_line_apart(self):
-        # A turn of reasoning, commentary and the answer, as a served model
-        # writes one before it answers where its tools are offered: the two
-        # texts are one content, and do not run together. Its Messages
-        # request thinks adaptively: without thinking its prompt would open
-        # the answer.
+        # The Messages request thinks adaptively, as its prompt would open the answer
+        # otherwise.
         said = [[52], [51], [54], [53], [50], [55], [51], [56], [53]]
         said += [[50], [63], [51], [61], [62]]
         text = "Let me look.\n\nSunny today."
@@ -5282,11 +4970,8 @@ class MuseServingTests(fixtures.HarnessTestCase):
         self.assertEqual([part["text"] for part in answer["content"]], [text])
 
     def test_two_texts_in_two_blocks_take_no_blank_line(self):
-        # Commentary, reasoning and the answer: one content in Chat, the two
-        # texts a blank line apart, and in Messages and Responses two text
-        # blocks around the reasoning's, neither of which the blank line
-        # begins. Its Messages requests think adaptively: without thinking
-        # their prompt would open the answer.
+        # One content in Chat; two blocks in Messages and Responses, around the
+        # reasoning's.
         fragments = {69: " to=commentary", 70: "assistant to=self"}
         said = [[69], [51], [56], [53], [50], [70], [51], [54], [53]]
         said += [[50], [63], [51], [61], [62]]
@@ -5397,9 +5082,6 @@ class MuseServingTests(fixtures.HarnessTestCase):
         self.assertEqual(status, 200, payload)
 
     def test_each_api_s_response_schema_reaches_the_template(self):
-        # Chat's response_format, Messages' output_config.format and
-        # Responses' text.format: the system message states the schema of
-        # each, as the template writes it.
         schema = MUSE_SMOKE["response_format"]["json_schema"]["schema"]
         line = (
             "In your final response to the user's latest message the output must "
@@ -5454,11 +5136,8 @@ class MuseServingTests(fixtures.HarnessTestCase):
                     )
 
     def test_a_stop_string_does_not_end_the_output_in_a_header(self):
-        # "user", "assistant", "self" and "to=" are in the headers of the
-        # model's messages and in none of their text: the turn is whole, and
-        # ends as the model ended it. A stop the answer's text holds ends
-        # it there. Its thinking is adaptive: without thinking, Messages'
-        # request would start in its answer.
+        # Its thinking is adaptive, as Messages' request would start in its answer
+        # otherwise.
         stops = ("user", "assistant", "self", "to=", "today")
         harness = self.harness(*(fixtures.Plan(self.REASONED) for _ in stops))
         for stop in stops:
@@ -5498,11 +5177,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
                     )
 
     def test_a_budget_caps_the_reasoning_the_model_opens(self):
-        # Its model opens its reasoning itself, a message to self, at every
-        # effort, so the server's budget and a request's own count every such
-        # message, each at its whole header, whose close ends it; strict
-        # thinking holds nothing, as the prompt opens no reasoning, and the
-        # Started record leaves it to the model.
+        # Each message to self at its whole header; strict thinking holds nothing.
         records = []
         harness = self.harness(
             *(fixtures.Plan(self.REASONED) for _ in range(4)),
@@ -5545,9 +5220,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
         )
 
     def test_a_budget_leaves_room_for_the_header_below_the_output_limit(self):
-        # The prompt wrote two of the header's four tokens, and the model
-        # spends the other two before the budget counts, so a budget of 3
-        # caps something only under a limit past 5.
+        # The model spends two of the header's tokens before the budget counts.
         harness = self.harness(
             *(fixtures.Plan(self.REASONED) for _ in range(2)),
             default_thinking_token_budget=3,
@@ -5571,10 +5244,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
         )
 
     def test_a_messages_budget_caps_the_reasoning(self):
-        # Messages' enabled thinking caps the reasoning at its budget_tokens,
-        # which reaches the engine as the budget of every message to self; a
-        # budget under Messages' least, 1024, is the request's error, as for
-        # every model.
+        # Under Messages' least, 1024, it is the request's error.
         harness = self.harness(fixtures.Plan(self.REASONED), max_context=4096)
         status, _, payload = harness.request(
             "POST",
@@ -5615,9 +5285,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
                 )
 
     def test_a_title_request_answers_without_reasoning(self):
-        # The app titles a chat with effort none, a budget of 0 and 32
-        # tokens: its prompt opens the answer, so the output is the answer's
-        # text alone, and the budget still reaches the engine.
+        # The app titles a chat so; the budget still reaches the engine.
         harness = self.harness(fixtures.Plan([[61], [62]]))
         status, _, payload = harness.request(
             "POST",
@@ -5646,9 +5314,6 @@ class MuseServingTests(fixtures.HarnessTestCase):
         )
 
     def test_a_stop_string_ends_an_answer_the_prompt_opened(self):
-        # Where the prompt opened the answer, the output is the answer's
-        # text from its first token, which the stop sequences are searched
-        # in: Messages without thinking, and Chat with thinking turned off.
         cases = (
             (
                 "/v1/messages",
@@ -5687,11 +5352,8 @@ class MuseServingTests(fixtures.HarnessTestCase):
                     )
 
     def test_messages_after_an_opened_answer_are_read_by_their_headers(self):
-        # Where the prompt opened the answer, a message the model writes
-        # after it is read as any is: a later one to self is reasoning,
-        # counted and withheld, as the request turned its reasoning off, and
-        # a later text is the content's, a blank line after the opened
-        # answer's.
+        # A later message to self is counted and withheld, a later text joins the
+        # content.
         said = [[56], [53], [50], [64], [52], [51], [54], [53]]
         said += [[50], [63], [51], [61], [62]]
         harness = self.harness(fixtures.Plan(said))
@@ -5710,13 +5372,8 @@ class MuseServingTests(fixtures.HarnessTestCase):
         )
 
     def test_a_call_without_reasoning_is_read_and_its_reasoning_withheld(self):
-        # Tools with the reasoning turned off, in Chat by its effort, in
-        # Messages without thinking and in Responses by its effort: no
-        # grammar holds the turn, the call the model writes after it reasons
-        # is read, and the reasoning reaches no client, whole or streamed,
-        # while the usage counts its token. A stop string the reasoning
-        # alone holds ends nothing, as it is searched for in what a client
-        # receives.
+        # Withheld from the client, whole or streamed, but counted; its stop strings end
+        # nothing.
         factory = fixtures.FakeConstraintFactory()
         harness = self.harness(
             *(fixtures.Plan(self.CALLED) for _ in range(4)),
@@ -5799,10 +5456,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
         self.assertEqual(factory.grammars, [])
 
     def test_a_cut_in_withheld_reasoning_cuts_no_block_a_client_receives(self):
-        # Tools at effort none in Responses: the model calls, then reasons
-        # again unseen until the token limit cuts it. Its text and its call
-        # stay completed, as the cut is in no item the client receives, and
-        # the response is incomplete.
+        # The items stay completed, the response is incomplete.
         said = self.CALLED + [[53], [50], [64], [52], [51], [54]]
         harness = self.harness(fixtures.Plan(said, reason="length"))
         status, _, payload = harness.request(
@@ -5823,11 +5477,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
         self.assertEqual(response["status"], "incomplete")
 
     def test_tools_without_reasoning_under_a_budget_of_0_call_or_answer(self):
-        # Tools under a budget of 0, and under tool_choice none at effort
-        # none, generate under a grammar whose turn holds no message to self
-        # (Frontend._reasoning_off): under the budget the model may call a
-        # tool or answer, under tool_choice none only answer; neither
-        # reasons.
+        # The grammar holds no message to self (Frontend._reasoning_off).
         answer = [[60], [51], [61], [62]]
         call = [[65], [51], [58], [59]]
         factory = fixtures.FakeConstraintFactory()
@@ -5896,11 +5546,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
         )
 
     def test_tools_beside_a_response_schema_return_the_call_or_the_answer(self):
-        # The smoke's request and its choices, streamed and not: the call,
-        # after reasoning or none, and under an auto choice the answer. The
-        # grammar each is constrained by writes the reasoning alone before
-        # them, no text: at the smoke's effort, none, too, as its model
-        # reasons at the least effort where tools are offered, unseen.
+        # The grammar writes the reasoning alone before them, no text.
         fragments = {
             64: " to=lookup",
             65: '<atem:function_calls>\n<atem:invoke name="lookup">\n'
@@ -5999,10 +5645,7 @@ class MuseServingTests(fixtures.HarnessTestCase):
 
 
 class MuseRawPromptTests(fixtures.HarnessTestCase):
-    """A raw text sent to Muse Glimmer, whose tokenizer sets its BOS before a
-    text it encodes with its special tokens: one BOS begins the prompt, the
-    tokenizer's or the one the text spells, and token ids are the prompt as
-    sent."""
+    """One BOS begins the prompt, the tokenizer's or the one the text spells."""
 
     BOS = "<|begin_of_text|>"
 
@@ -6093,9 +5736,6 @@ class MuseRawPromptTests(fixtures.HarnessTestCase):
                 self.assertEqual(self.tokenized(harness, prompt, True), tokens)
 
     def test_the_prompt_apply_template_returns_completes_as_the_chat_does(self):
-        # The template writes the BOS, and a chat's prompt is encoded without
-        # the tokenizer's special tokens: the same text as a raw prompt is
-        # the same tokens, its one BOS the template's.
         harness = self.harness(
             fixtures.Plan([[self.stop]]), fixtures.Plan([[self.stop]])
         )

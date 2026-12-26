@@ -9,10 +9,7 @@
 #include <memory>
 #include <string>
 
-// The memory governor and the control pass read nothing from the backend but
-// its memory statistics, so this stand-in lets a test set them without a GPU.
-// It defines the backend's members: one translation unit of a test that links
-// no Metal backend includes it.
+// Defines the backend's memory statistics for a test without a GPU: include it in one translation unit alone.
 namespace splash::metal {
 
 struct MetalBackend::Impl {};
@@ -30,16 +27,13 @@ MetalMemoryStats MetalBackend::refreshMemoryStats() const noexcept {
 
 namespace splash::test {
 
-// The engines a test builds without a governor get one each
-// (test::ampleGovernor): a limit and a host far beyond any test's memory,
-// sampled once, which every class of claim fits.
+// A limit and a host far beyond any test's memory, for engines built without a governor.
 inline engine::MemoryGovernor *newAmpleGovernor() {
   static metal::MetalBackend backend("");
   static std::deque<engine::MemoryGovernor> governors;
   constexpr uint64_t ample = 1ULL << 50;
   engine::MemoryGovernor &governor = governors.emplace_back(
       backend, ample, 1, 0, [] { return std::optional<engine::HostMemory>({ample, ample}); }, 0);
-  static_cast<void>(governor.evaluate());
   return &governor;
 }
 inline const bool kAmpleGovernorSet = (ampleGovernor = &newAmpleGovernor, true);

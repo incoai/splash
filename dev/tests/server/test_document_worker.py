@@ -1,21 +1,21 @@
 import json
 import math
 import os
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from contextlib import nullcontext
-from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
 from dev.tests.server.test_video_worker import NO_SPACE, FillingDisk, no_space
 from dev.tests.server_fixtures import (
     empty_page_cache,
-    full_render_limits,
     pdf_bytes,
     render_pdf,
 )
@@ -114,12 +114,15 @@ def run(arguments, payload=b"", sandboxed=True):
         return process.returncode, output.read()
 
 
+def command(seconds):
+    """The worker's arguments for a request whose budget is untouched."""
+    limits = seconds, documents.MAX_REQUEST_DOCUMENT_BYTES, documents.MAX_PAGES
+    return ["-m", "server.document_worker", *map(str, limits)]
+
+
 def worker(payload, sandboxed=True):
     """The worker's exit status and output for `payload`."""
-    limits = json.dumps(asdict(full_render_limits()))
-    return run(
-        ["-m", "server.document_worker", limits, "30"], payload, sandboxed=sandboxed
-    )
+    return run(command(30), payload, sandboxed=sandboxed)
 
 
 def parameters(command):
@@ -158,7 +161,9 @@ class DocumentWorkerTests(unittest.TestCase):
         children = []
         with self.sleeping_worker(children):
             with self.assertRaises(APIError) as caught:
-                document_worker.render(pdf_bytes(), asdict(full_render_limits()), 0.1)
+                document_worker.render(
+                    pdf_bytes(), documents.DocumentBudget(time.monotonic() + 0.1)
+                )
         self.assertEqual(caught.exception.status, 504)
         self.assertEqual(caught.exception.code, "request_timeout")
         self.assert_released(children)
@@ -170,9 +175,7 @@ class DocumentWorkerTests(unittest.TestCase):
             mock.patch.object(document_worker, "MAX_SECONDS", 0.1),
         ):
             with self.assertRaises(APIError) as caught:
-                document_worker.render(
-                    pdf_bytes(), asdict(full_render_limits()), math.inf
-                )
+                document_worker.render(pdf_bytes(), documents.DocumentBudget(math.inf))
         self.assertEqual(caught.exception.status, 400)
         self.assertEqual(
             caught.exception.message, "PDF processing exceeded the time limit"
@@ -221,6 +224,15 @@ class DocumentWorkerTests(unittest.TestCase):
         self.assertFalse(document_worker._workers)
         self.assertFalse(documents._cache)
 
+    def test_a_worker_whose_server_is_gone_ends_by_the_clock(self):
+        # Its PDF never comes: it waits and takes no CPU time.
+        source, written = os.pipe()
+        self.addCleanup(os.close, source)
+        self.addCleanup(os.close, written)
+        process = document_worker._start(command(0.1), source, subprocess.DEVNULL)
+        self.addCleanup(document_worker._stop, process)
+        self.assertEqual(process.wait(timeout=20), -signal.SIGALRM)
+
     def test_spawn_failure_is_transient_and_leaves_no_worker(self):
         with mock.patch.object(
             document_worker.subprocess, "Popen", side_effect=OSError
@@ -233,13 +245,8 @@ class DocumentWorkerTests(unittest.TestCase):
         self.assertFalse(documents._cache)
 
     def test_a_disk_that_cannot_hold_its_files_refuses_the_pdf_for_now(self):
-        # The PDF the worker reads and the file it writes its pages to: a
-        # disk that cannot hold either refuses the PDF with the 503 of one
-        # the server cannot take now, as a worker that cannot start does,
-        # before any worker starts. The PDF is written unbuffered, the rest
-        # of it again where the disk filled (FillingDisk), which a buffered
-        # file, or a write that left the rest unwritten, would not; each
-        # file is closed.
+        # FillingDisk takes part of a write: the rest must be written again, not left to
+        # a buffer.
         payload = pdf_bytes()
         sources, made = [], []
 
@@ -264,7 +271,7 @@ class DocumentWorkerTests(unittest.TestCase):
                     mock.patch.object(document_worker.subprocess, "Popen") as spawn,
                     self.assertRaises(APIError) as caught,
                 ):
-                    document_worker.render(payload, asdict(full_render_limits()), 60.0)
+                    document_worker.render(payload, documents.DocumentBudget(math.inf))
                 error = caught.exception
                 self.assertEqual(
                     (error.status, error.message, error.code),
@@ -387,9 +394,8 @@ class SandboxTests(unittest.TestCase):
             )
 
     def test_each_start_follows_an_upgrade_of_the_interpreter(self):
-        # An upgrade under a running server repoints a link on the way to the
-        # interpreter (Homebrew's opt, uv's minor version), and the kernel
-        # checks the next worker by the new real paths.
+        # An upgrade repoints a link on the way to the interpreter, and the kernel
+        # checks real paths.
         with tempfile.TemporaryDirectory() as folder:
             base = Path(os.path.realpath(folder))
             old, new = base / "3.13.1", base / "3.13.2"
@@ -430,10 +436,8 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(refused, (document_worker.SANDBOX_FAILED, b""))
 
     def test_a_framework_interpreter_starts_its_app(self):
-        # Homebrew's and python.org's interpreter is a launcher that resolves
-        # its folder and starts the framework's Python.app, as CI's does;
-        # Homebrew's prefix is a link (/opt/homebrew/opt), and the kernel
-        # checks what starts by its real path.
+        # Homebrew's and python.org's interpreter is a launcher that starts the
+        # framework's Python.app.
         with tempfile.TemporaryDirectory() as folder:
             real = Path(os.path.realpath(folder), "Cellar", "Versions", "3.13")
             app = real / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"

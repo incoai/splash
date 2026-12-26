@@ -1,157 +1,12 @@
 #!/usr/bin/env python3
 """fp32 reference forward of Muse Glimmer, read from a GGUF or a checkpoint.
 
-This is the executable specification Splash's Muse Glimmer target is graded
-against. It reads a GGUF of the ``muse-glimmer`` architecture with gguf-py,
-which also dequantizes its tensors, and runs the forward pass of the
-checkpoint's reference implementation entirely in numpy fp32, one layer and
-one projection at a time, so that it never holds more than one projection's
-weights:
-
-- the token table's rows, RMS-normed without a weight and not scaled. Every
-  RMSNorm is ``x * rsqrt(mean(x^2) + eps) * w`` with the weight the GGUF
-  holds: for a layer's four norms its converter stored ``1 + w`` of the
-  checkpoint's weight, for the final norm the weight itself;
-- per layer, ``x += post_attention_norm(attention(attn_norm(x)))``, then
-  ``x += post_ffw_norm(ffn(ffn_norm(x)))``. The two norms that end a sublayer
-  have an epsilon of their own, 1e-8, which is the architecture's: the header
-  holds only ``layer_norm_rms_epsilon``, every other norm's;
-- attention of 32 query heads over 2 KV heads of 128 (query head h reads KV
-  head h // 16), no biases. Each head's q and k are RMS-normed and weighted by
-  ``attn_q_norm`` and ``attn_k_norm`` (3.87, the checkpoint's
-  qk_scale_factor, and 1 in a release), then rotated on the sliding layers
-  (``sliding_window_pattern``) by ``rope.freq_base`` at absolute positions,
-  and on no others: a full layer has no positional encoding. Scores are
-  q.k / sqrt(128). A sliding layer's row attends the 2048
-  (``sliding_window``) keys ending at it, its own included; a full layer's,
-  every key up to it. The context, times sigmoid(``attn_gate``) of the layer's
-  normed input, one gate a channel of the concatenated heads, goes through
-  ``attn_output``;
-- the FFN, ``down(silu(gate(x)) * up(x))``;
-- the final norm, the untied output head, times ``logit_scale`` as the header
-  stores it, then ``c * tanh(logits / c)`` with c ``final_logit_softcapping``.
-
-The rotation turns the adjacent pairs (2j, 2j + 1) of a head, the order this
-GGUF stores the rows of ``attn_q`` and ``attn_k`` in: its converter moved them
-there from the checkpoint's half-split pairs (j, j + 64), row 2j being the
-checkpoint's j and row 2j + 1 its 64 + j. Splash's target restores the
-checkpoint's order when it plans the GGUF's image and rotates half-split
-pairs, so the two read the file independently.
-
-The geometry comes from the GGUF's ``muse-glimmer.*`` keys, so a small
-synthetic Muse Glimmer GGUF runs as the real one does; a header or a tensor
-the forward pass does not implement is refused by name. A projection beside
-a ``.scale`` (an NVFP4 GGUF's) takes its value as its tensor scale, one value
-(a scale of more is refused by name); its ``.input_scale``, its activations'
-of NVFP4's W4A4, is not read.
-
-MODEL may instead be a safetensors checkpoint's directory: its release's
-(meta-models/Muse-Glimmer-1.5-30B, BF16), its Model Optimizer one's (-NVFP4),
-its packed INT4 one's (-INT4, fractional_q4) or an MLX conversion of it,
-read without the GGUF's conversion. Its geometry is its config.json's
-text_config; its tensors are transformers' (model.language_model.*, lm_head)
-or mlx-vlm's (language_model.model.*, language_model.lm_head), the vision
-tower's left unread. A BF16 tensor is widened; an NVFP4 one (U8 codes, two a
-byte, the low nibble first; F8_E4M3 scales of each 16; an F32 weight_scale_2
-g) is dequantized exactly to fp32, each value ``e2m1(code) * e4m3(scale)``
-(exact in fp32) times g, rounded once. Its input_scale, the activations'
-scale of the FFN's W4A4, is not read: the model is served W4A16, as Splash
-serves it. A fractional_q4 one (U8 codes, two a byte, the low nibble first;
-an F16 scale s and fractional zero point o of each group, 256 in its
-release) is its trained
-weights, ``((code + o) * s)`` in fp32 rounded to bf16, as its
-packed_quant_config.json dequantizes it. An MLX affine one (U32 codes, a
-little-endian bit string of its bits each; BF16 or F16 scales and biases of
-each group, its bits and group its config's quantization states, a module's
-own entry first) is ``scale * code + bias`` in fp32, rounded once. A layer's four norms are stored
-as w and taken as ``1 + w`` in fp32, the final norm as w; the q and k norms,
-which a checkpoint does not hold, are its qk_scale_factor and 1; q and k rows
-are read as stored, each head half-split, and rotated so: pair (j, j + 64).
-
-With --lora DIR the forward pass is that of the model with a PEFT LoRA adapter
-merged: DIR holds adapter_config.json and adapter_model.safetensors, and each
-module the adapter names (a layer's self_attn.q_proj, k_proj, v_proj,
-gate_proj and o_proj, its mlp.gate_proj, up_proj and down_proj, and lm_head,
-after PEFT's base_model.model. and the text model's prefix) is read as
-``W + scale * B @ A``, scale its ``lora_alpha / r`` (over sqrt(r) with
-use_rslora), in fp32. An adapter's rows are the checkpoint's: the update of
-q_proj and k_proj is moved to adjacent pairs where the model is a GGUF. The
-head's update lies under the multiplier and the cap, as its weight does.
-Splash applies the same update as it runs, without merging it. --lora runs
-the target alone: its draft keeps the head without the update.
-
     python dev/tools/muse_glimmer_reference.py MODEL.gguf|CHECKPOINT_DIR TOKENS OUT_DIR
 
-TOKENS is a .npy array or a text file of whitespace-separated token ids, as
-the model's tokenizer and chat template give them. OUT_DIR receives:
-
-- tokens.npy (uint32), and logits.npy, fp32 [tokens, vocabulary]: the logits
-  after each prefix of the tokens, the last after all of them;
-- residual_norms.npy, fp32 [layers, 2, tokens]: the L2 norm of each row of
-  the residual stream after each layer's attention (0) and after its FFN (1);
-- residuals.npy, fp32 [layers named, 2, tokens, hidden]: those rows of the
-  layers --residual-layers names. A layer's rows after its FFN are the rows
-  it writes, which a DFlash2 draft's target_layer_ids capture;
-- sequences.txt, records.txt and logits.f32: the logits after --records
-  prefixes spread over the tokens, the longest included, as a logits dump
-  that ``dev/benchmarks/logit_compare.py`` compares with another engine's
-  (``backend-benchmark --logits-from`` scores the same prefixes);
-- reference.json: the GGUF or the checkpoint, its adapter if any, its layout
-  and what was dumped.
-
-With --draft DIR the model's DFlash2 draft runs too, in fp32, as its
-reference implementation computes it. DIR holds the draft as its repository
-releases it, config.json and BF16 or packed INT4 weights. --draft-anchors
-names the positions of the tokens whose blocks it drafts, each after the
-tokens before it:
-
-- the draft reads, a row a token before the anchor, the rows the target's
-  layers of its ``target_layer_ids`` write (a layer's rows after its FFN, as
-  above), side by side in their order, through ``fc`` and ``hidden_norm``.
-  Each draft layer's keys and values of those tokens are its own ``k_proj``
-  and ``v_proj`` of that one row, the keys RMS-normed a head with ``k_norm``
-  and rotated at the token's position;
-- a block is --draft-rows rows (8, the rows a Splash cycle drafts): the
-  token table's rows as stored, not normed, of the anchor and then of
-  ``mask_token_id``, at the anchor's position and the ones after it;
-- a layer adds to the block's rows its attention of their
-  ``input_layernorm`` and then its SwiGLU of their
-  ``post_attention_layernorm``. Each of the two runs inside a grouped
-  convolution over the block's rows (``attention_conv``, ``mlp_conv``): its
-  ``kernel_projection`` of a normed row gives, for the sublayer's input and
-  for its output, a coefficient a tap and group of ``conv_group_size``
-  channels, which adds to ``base_kernel``; tap t weighs the row t rows
-  before, and a block's first rows have none before them;
-- its attention: q and k RMS-normed a head with ``q_norm`` and ``k_norm``,
-  rotated by halves (the pair (i, i + head_dim / 2), the checkpoint's own
-  order) by ``rope_theta``, scores q.k / sqrt(head_dim), query head h
-  reading KV head h // (heads / kv_heads). A block's row attends every token
-  before the anchor and every row of its block, those after it too
-  (``is_causal`` false);
-- the block's rows after the anchor's, through ``norm``, are its proposal
-  positions: the target's ``output`` head gives their logits, with no
-  multiplier and no cap, and the selector scores, for each of a position's
-  ``selector_top_k`` most likely tokens c after each candidate p of the
-  position before (the anchor before the first),
-  unary[c] + (A[p] * P h) . B[c], A and B the predecessor and successor
-  codebooks' rows and P h ``hidden_projection`` of the position's row.
-
-OUT_DIR then receives draft.json: the block's rows and, per anchor, its
-position, its token and, as ``teacher-logits --draft yes`` lays out the
-lattice of Splash's draft, the candidates (most likely first), their unary
-scores and the edges [position][predecessor][candidate], and the proposals,
-the chain that takes the best-scored candidate after each one it took. With
---draft-context FILE the target's forward does not run: the draft reads
-FILE's rows, fp32 [tokens, layers x hidden] as ``teacher-logits --captures
-yes`` writes them, in place of the reference's own, so that Splash's draft
-and this one read the same rows, and OUT_DIR receives draft.json alone. The
-draft's projections are read as stored; Splash rounds them to af4g64 when it
-loads them. A draft this does not compute (causal blocks, a tensor that is
-not BF16, a block whose rows reach past its sliding window) is refused by
-name.
-
-needs gguf-py, which the development requirements pin; its outputs are
-reference data, not fixtures.
+TOKENS is a .npy array or a text file of whitespace-separated ids. OUT_DIR
+receives tokens.npy, logits.npy [tokens, vocabulary], residual_norms.npy and
+residuals.npy [layers, after attention or FFN, tokens(, hidden)], a logits dump
+for dev/benchmarks/logit_compare.py, reference.json and, with --draft, draft.json.
 """
 
 import argparse
@@ -179,17 +34,13 @@ from dev.tools.reference_common import (  # noqa: E402
 )
 
 ARCHITECTURE = "muse-glimmer"
-# The epsilon of the two norms that end a layer's sublayers (the checkpoint's
-# post_norm_eps). It is the architecture's: no key of the header holds it.
+# The epsilon of the two norms that end a layer's sublayers; no header key holds it.
 POST_NORM_EPSILON = 1e-8
-# Query rows per attention block, which bounds its scores to heads x
-# ATTENTION_ROWS x keys values.
+# Query rows per attention block, which bounds its scores' memory.
 ATTENTION_ROWS = 256
 # Output head rows dequantized at once.
 HEAD_ROWS = 16384
-# The model's tensors and each layer's, as their GGUF names spell them
-# (NAME.weight and blk.N.NAME.weight). The forward pass reads every one, and
-# a GGUF that holds any other is not the model it computes.
+# GGUF names, stored as NAME.weight and blk.N.NAME.weight; any other is refused.
 MODEL_TENSORS = ("token_embd", "output_norm", "output")
 LAYER_TENSORS = (
     "attn_norm",
@@ -211,8 +62,6 @@ LAYER_TENSORS = (
 
 @dataclass(frozen=True)
 class MuseGlimmerLayout:
-    """The model's geometry, as the GGUF's muse-glimmer.* keys give it."""
-
     layers: int
     hidden: int
     vocabulary: int
@@ -224,16 +73,14 @@ class MuseGlimmerLayout:
     window: int
     sliding: tuple[bool, ...]
     rope_theta: float
-    # The epsilon of every norm but the two that end a layer's sublayers.
+    # Every norm's but the two that end a layer's sublayers.
     norm_eps: float
-    # The output head's multiplier and the cap of its logits.
     logit_scale: float
     logit_softcap: float
 
 
 class MuseGlimmerModel:
-    """A Muse Glimmer GGUF's layout and its tensors, each dequantized to fp32
-    as it is read."""
+    """A GGUF's layout and tensors, each dequantized to fp32 as it is read."""
 
     # Each head's q and k rows are its RoPE pairs adjacent (2j, 2j + 1).
     half_split = False
@@ -263,12 +110,9 @@ class MuseGlimmerModel:
 
         layers, head_dim = key("block_count"), key("attention.key_length")
         theta = key("rope.freq_base")
-        # What the forward pass implements, which every Muse Glimmer release
-        # has.
         if key("attention.value_length") != head_dim:
             raise ValueError("Muse Glimmer's keys and values have one head dimension")
-        # The rotated dimensions, the whole head where a header does not
-        # state them (its quantizer's GGUFs drop the key).
+        # Some quantizers' GGUFs drop the key.
         if key("rope.dimension_count", head_dim) != head_dim:
             raise ValueError("Muse Glimmer rotates the whole head")
         if key("rope.freq_base_swa", theta) != theta:
@@ -286,9 +130,7 @@ class MuseGlimmerModel:
         for name in read:
             if name not in self.tensors:
                 raise ValueError(f"{self.path} lacks {name}")
-        # A projection's tensor scale (an NVFP4 GGUF's .scale, which its
-        # values take) and its activations' (.input_scale, of NVFP4's W4A4,
-        # which a W4A16 pass does not read).
+        # An NVFP4 GGUF's tensor scales; .input_scale, the activations', is not read.
         scales = {
             f"{name.removesuffix('.weight')}.{suffix}"
             for name in read
@@ -316,19 +158,14 @@ class MuseGlimmerModel:
         )
 
     def tensor(self, name: str, rows=None) -> np.ndarray:
-        """A tensor's fp32 values, row-major in the reverse of the GGUF's
-        dimensions, or those of the given indices of its outermost one: the
-        token table's rows, or a slice of the output head's."""
+        """fp32 values, or those of the given indices of the outermost dimension."""
         tensor = self.tensors[name]
-        # A tensor its quantizer stores of four dimensions, its trailing
-        # ones 1 (leading here), as the GGUF's own shape.
+        # Some quantizers store four dimensions, the leading ones here 1.
         data = tensor.data
         while data.ndim > 1 and data.shape[0] == 1:
             data = data[0]
         data = data if rows is None else data[rows]
         values = np.asarray(gguf.dequantize(data, tensor.tensor_type), dtype=np.float32)
-        # Times its tensor scale, where it has one (an NVFP4 GGUF's): one
-        # value, as a per-channel scale is none this reads.
         scale = self.tensors.get(name.removesuffix(".weight") + ".scale")
         if scale is not None:
             if (scale_values := np.asarray(scale.data, np.float32)).size != 1:
@@ -350,9 +187,7 @@ class MuseGlimmerModel:
         }
 
 
-# A checkpoint's modules under a layer's GGUF names, the norms a layer's four
-# of w (the token table's, the final norm's and the head's,
-# MuseGlimmerCheckpoint.names, by its names).
+# A checkpoint's modules by GGUF name; its layers' norms hold w, the GGUF's 1 + w.
 CHECKPOINT_LAYER_TENSORS = {
     "attn_norm": "input_layernorm",
     "attn_q": "self_attn.q_proj",
@@ -367,7 +202,6 @@ CHECKPOINT_LAYER_TENSORS = {
     "ffn_down": "mlp.down_proj",
     "post_ffw_norm": "post_feedforward_layernorm",
 }
-# The vision tower's tensors, which the forward pass of text does not read.
 VISION_PREFIXES = (
     "model.vision_tower.",
     "model.vision_adapter.",
@@ -376,8 +210,7 @@ VISION_PREFIXES = (
     "vision_adapter.",
     "vision_projection.",
 )
-# E2M1's values by code (sign in bit 3) and E4M3's by byte (bias 7, subnormal
-# below exponent 1; 0x7F and 0xFF are NaN).
+# Values by code (sign in bit 3) and by byte (bias 7, subnormal below exponent 1).
 E2M1 = np.array(
     [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32
 )
@@ -405,8 +238,6 @@ SAFETENSORS_TYPES = {
     "U32": "<u4",
     "F8_E4M3": "u1",
 }
-# The tensors beside a module's codes, by how it is stored: NVFP4's (its
-# input_scale unread), fractional_q4's and MLX affine's.
 QUANTIZED_TENSORS = {
     "nvfp4": (".weight", ".weight_scale", ".weight_scale_2"),
     "fractional_q4": (".weight_packed", ".weight_scale", ".weight_offset"),
@@ -432,8 +263,7 @@ def nibbles(packed: np.ndarray) -> np.ndarray:
 
 
 def bit_codes(words: np.ndarray, bits: int) -> np.ndarray:
-    """Each row's codes of `bits` bits, a little-endian bit string of its U32
-    words, as MLX packs them."""
+    """Each row's codes, a little-endian bit string of U32 words (MLX)."""
     data = np.ascontiguousarray(words).view(np.uint8)
     if bits == 8:
         return data
@@ -445,8 +275,7 @@ def bit_codes(words: np.ndarray, bits: int) -> np.ndarray:
 
 
 def map_safetensors(directory: Path, *, skip_vision=False) -> tuple[dict, dict]:
-    """Each tensor of a directory's safetensors files: its values as stored,
-    a view of its file's one mapping, and its safetensors dtype."""
+    """Each tensor's values, a view of its file's mapping, and its dtype."""
     arrays, dtypes = {}, {}
     for shard in sorted(directory.glob("*.safetensors")):
         with shard.open("rb") as file:
@@ -469,8 +298,7 @@ def map_safetensors(directory: Path, *, skip_vision=False) -> tuple[dict, dict]:
 
 
 def fractional_q4(arrays, dtypes, name, rows=None, group=None):
-    """Meta's trained BF16 values from the source codes and fractional
-    offsets, without the engine's conversion to Q4_K."""
+    """The trained BF16 values: ((code + offset) * scale) rounded to bf16."""
     packed, scale, offset = (
         name + suffix for suffix in QUANTIZED_TENSORS["fractional_q4"]
     )
@@ -500,9 +328,7 @@ def fractional_q4(arrays, dtypes, name, rows=None, group=None):
 
 
 class MuseGlimmerCheckpoint:
-    """A Muse Glimmer safetensors checkpoint's layout and its tensors, read
-    under the GGUF's names (MuseGlimmerModel's), each widened or dequantized
-    to fp32 as it is read (see the module's description)."""
+    """A safetensors checkpoint read under the GGUF's names, as fp32."""
 
     # Each head's q and k rows are half-split, pair (j, j + head_dim / 2).
     half_split = True
@@ -510,12 +336,9 @@ class MuseGlimmerCheckpoint:
     def __init__(self, path: Path):
         self.path = path
         self.config = json.loads((path / "config.json").read_text())
-        # An MLX conversion's quantization, which its config also states as
-        # a quantization_config of no method.
+        # An MLX conversion also states it as a quantization_config of no method.
         self.mlx = self.config.get("quantization")
         self.arrays, self.dtypes = map_safetensors(path, skip_vision=True)
-        # Its names: mlx-vlm's, where its token table is theirs, else
-        # transformers'.
         mlx_names = "language_model.model.embed_tokens.weight" in self.arrays
         self.prefix = "language_model.model." if mlx_names else "model.language_model."
         nested_head = mlx_names and self.stored("lm_head") != "affine"
@@ -527,8 +350,7 @@ class MuseGlimmerCheckpoint:
         self.layout = self.read_layout()
 
     def stored(self, module: str) -> str | None:
-        """How a module is stored: quantized (QUANTIZED_TENSORS' kinds), or
-        None for an unquantized weight."""
+        """A kind of QUANTIZED_TENSORS, or None for an unquantized weight."""
         if module + ".weight_packed" in self.arrays:
             return "fractional_q4"
         return {"U8": "nvfp4", "U32": "affine"}.get(self.dtypes.get(module + ".weight"))
@@ -580,7 +402,7 @@ class MuseGlimmerCheckpoint:
             if missing := [name for name in names if name not in self.arrays]:
                 raise ValueError(f"{self.path} lacks {missing[0]}")
             read |= set(names)
-            # An NVFP4 module's input_scale, which is not read (W4A16).
+            # Not read: the model is served W4A16.
             if kind == "nvfp4" and module + ".input_scale" in self.arrays:
                 read.add(module + ".input_scale")
         if unread := self.arrays.keys() - read:
@@ -609,7 +431,6 @@ class MuseGlimmerCheckpoint:
         )
 
     def weight_suffix(self, name: str) -> str:
-        """The suffix of the tensor that holds a GGUF name's module's rows."""
         return (
             ".weight_packed"
             if self.stored(self.names[name]) == "fractional_q4"
@@ -617,7 +438,6 @@ class MuseGlimmerCheckpoint:
         )
 
     def module(self, name: str, rows=None) -> np.ndarray:
-        """A module's or a norm's fp32 values, or those of the given rows."""
         kind = self.stored(name)
         pick = (lambda array: array) if rows is None else (lambda array: array[rows])
         if kind == "fractional_q4":
@@ -662,8 +482,6 @@ class MuseGlimmerCheckpoint:
         return (values * np.repeat(scales, 16, axis=-1)) * g
 
     def tensor(self, name: str, rows=None) -> np.ndarray:
-        """A GGUF name's tensor (MuseGlimmerModel.tensor): the token table's
-        rows, a slice of the output head's, the final norm."""
         return self.module(self.names[name.removesuffix(".weight")], rows)
 
     def weight(self, layer: int, name: str) -> np.ndarray:
@@ -692,11 +510,9 @@ class MuseGlimmerCheckpoint:
         }
 
 
-# What a PEFT LoRA adapter's tensor names hold before a module's own: PEFT's
-# wrapper, then the text model's prefix, with or without a vision tower.
+# PEFT's wrapper, then the text model's prefix, with or without a vision tower.
 LORA_PREFIXES = ("base_model.model.", "model.language_model.", "model.")
-# The keys of adapter_config.json that change what a module computes, and the
-# values a plain adapter gives them.
+# Keys that change what a module computes, with a plain adapter's values.
 LORA_PLAIN = {
     "use_dora": False,
     "fan_in_fan_out": False,
@@ -707,9 +523,7 @@ LORA_PLAIN = {
 
 
 class AdaptedModel:
-    """A model with a PEFT LoRA adapter merged into the weights it reads (see
-    the module's description): each module the adapter holds, by its
-    checkpoint name, as fp32 A [r, in] and B [out, r]."""
+    """A model with a PEFT LoRA adapter merged: W + scale * B @ A."""
 
     def __init__(self, model, path: Path):
         self.model, self.path = model, path
@@ -757,8 +571,7 @@ class AdaptedModel:
         }
 
     def update(self, module: str, shape, rows=None):
-        """scale B A of a module of the given shape, or of the given rows of
-        it; None of a module the adapter does not hold."""
+        """scale * B @ A, or the given rows of it; None without an adapter."""
         if module not in self.modules:
             return None
         a, b = self.modules[module]
@@ -798,20 +611,13 @@ class AdaptedModel:
 
 
 def open_model(path: Path, lora: Path | None = None):
-    """A GGUF's model, or a checkpoint's of a directory, with the PEFT LoRA
-    adapter of the directory lora merged where one is given."""
     model = MuseGlimmerCheckpoint(path) if path.is_dir() else MuseGlimmerModel(path)
     return AdaptedModel(model, lora) if lora else model
 
 
 def rotary_angles(positions: np.ndarray, head_dim: int, theta: float) -> np.ndarray:
-    """The angles, fp32 [positions, head_dim / 2], the rotation turns each
-    position's dimension pair (2j, 2j + 1) by, as the checkpoint's reference
-    implementation computes them, in fp32: the inverse frequencies
-    1 / theta^(2j / head_dim) (the power correctly rounded, then its
-    reciprocal), and their products with the positions. Near the end of the
-    1,048,576-token window an angle's fp32 ulp is 2^-4 rad, so these are the
-    angles the model was run with, which float64 ones are not."""
+    """Angles, [positions, head_dim / 2], in fp32 as the checkpoint's reference
+    implementation computes them; float64 ones differ at long positions."""
     exponents = np.arange(0, head_dim, 2, dtype=np.float32) / np.float32(head_dim)
     powers = (theta ** exponents.astype(np.float64)).astype(np.float32)
     frequencies = np.float32(1.0) / powers
@@ -819,8 +625,7 @@ def rotary_angles(positions: np.ndarray, head_dim: int, theta: float) -> np.ndar
 
 
 def rotary_table(count: int, head_dim: int, theta: float):
-    """cos and sin, [count, 1, head_dim / 2], of positions 0 to count - 1's
-    rotary_angles."""
+    """cos and sin, [count, 1, head_dim / 2], of positions 0 to count - 1."""
     angles = rotary_angles(np.arange(count), head_dim, theta)[:, None, :]
     angles = angles.astype(np.float64)
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
@@ -829,8 +634,7 @@ def rotary_table(count: int, head_dim: int, theta: float):
 def rotate(
     x: np.ndarray, cos: np.ndarray, sin: np.ndarray, half_split=False
 ) -> np.ndarray:
-    """Each head's pairs turned by the table's angles: adjacent, the order the
-    GGUF stores q and k in, or half-split, a checkpoint's."""
+    """Rotates each head's pairs: adjacent (GGUF) or half-split (checkpoint)."""
     half = x.shape[-1] // 2
     pairs = (
         (slice(0, half), slice(half, None))
@@ -845,7 +649,6 @@ def rotate(
 
 
 def attention(model: MuseGlimmerModel, layer: int, x: np.ndarray, table) -> np.ndarray:
-    """Layer's attention output for the normed rows x."""
     layout = model.layout
     count, group, dim = x.shape[0], layout.heads // layout.kv_heads, layout.head_dim
     queries = (x @ model.weight(layer, "attn_q").T).reshape(count, layout.heads, dim)
@@ -880,14 +683,12 @@ def attention(model: MuseGlimmerModel, layer: int, x: np.ndarray, table) -> np.n
 
 
 def ffn(model: MuseGlimmerModel, layer: int, x: np.ndarray) -> np.ndarray:
-    """Layer's SwiGLU output for the normed rows x."""
     gate = x @ model.weight(layer, "ffn_gate").T
     up = x @ model.weight(layer, "ffn_up").T
     return (gate * sigmoid(gate) * up) @ model.weight(layer, "ffn_down").T
 
 
 def head(model: MuseGlimmerModel, x: np.ndarray) -> np.ndarray:
-    """Softcapped logits for the final rows x."""
     layout = model.layout
     normed = rms_norm(x, model.tensor("output_norm.weight"), layout.norm_eps)
     logits = np.empty((x.shape[0], layout.vocabulary), np.float32)
@@ -916,8 +717,6 @@ class DraftCheckpoint:
             and quant.get("format") in (None, "packed")
         ):
             raise ValueError("unsupported draft quantization")
-        # What the forward pass implements, which every Muse Glimmer draft
-        # has.
         if self.config.get("is_causal"):
             raise ValueError("a draft whose block rows attend causally is not computed")
         if self.config["num_attention_heads"] % self.config["num_key_value_heads"]:
@@ -926,8 +725,6 @@ class DraftCheckpoint:
             raise ValueError("a draft's convolution groups divide its hidden size")
 
     def tensor(self, name: str, rows=None) -> np.ndarray:
-        """A tensor's fp32 values, or those of the given rows of it: the
-        selector's codebooks hold a row a token."""
         if self.packed and (name == "fc.weight" or name.endswith("_proj.weight")):
             if name in self.arrays:
                 raise ValueError(f"unexpected {name} in a packed draft")
@@ -945,15 +742,13 @@ class DraftCheckpoint:
 
 
 def product(x: np.ndarray, weight: np.ndarray) -> np.ndarray:
-    """x [..., inputs] through an [outputs, inputs] weight, as one matrix
-    product."""
+    """x [..., inputs] through an [outputs, inputs] weight."""
     flat = x.reshape(-1, x.shape[-1]) @ weight.T
     return flat.reshape(*x.shape[:-1], weight.shape[0])
 
 
 def rotate_halves(x: np.ndarray, positions, theta: float) -> np.ndarray:
-    """Each head of x [rows, heads, head_dim], the order a checkpoint holds q
-    and k in, turned at its row's position by rotary_angles."""
+    """Each half-split head of x [rows, heads, head_dim], rotated."""
     angles = rotary_angles(np.asarray(positions), x.shape[-1], theta)[:, None, :]
     angles = angles.astype(np.float64)
     cos, sin = np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
@@ -961,9 +756,8 @@ def rotate_halves(x: np.ndarray, positions, theta: float) -> np.ndarray:
 
 
 def draft_convolution(x, coefficients, base, group: int) -> np.ndarray:
-    """A draft's grouped convolution over each block's rows: x [blocks, rows,
-    hidden], a row's coefficients [taps, groups] and base [taps, hidden]. Tap
-    t weighs the row t rows before, none before a block's first."""
+    """x [blocks, rows, hidden], a row's coefficients [taps, groups] and base
+    [taps, hidden]; tap t weighs the row t rows before."""
     kernel = base[None, None] + np.repeat(coefficients, group, axis=-1)
     out = kernel[:, :, 0] * x
     for tap in range(1, base.shape[0]):
@@ -979,9 +773,8 @@ def draft_proposal_rows(
     anchors,
     rows: int,
 ) -> np.ndarray:
-    """The draft's rows of each anchor's proposal positions, through its final
-    norm, [anchors, rows - 1, hidden]: target_rows hold, a row a token, the
-    rows of the target layers the draft reads, [tokens, layers x hidden]."""
+    """The draft's proposal rows after its final norm, [anchors, rows - 1, hidden];
+    target_rows are [tokens, layers x hidden]."""
     config, flash = draft.config, draft.flash
     hidden, heads = config["hidden_size"], config["num_attention_heads"]
     kv_heads, dim = config["num_key_value_heads"], config["head_dim"]
@@ -1003,8 +796,7 @@ def draft_proposal_rows(
         draft.tensor("hidden_norm.weight"),
         eps,
     )
-    # The token table's rows as stored: the target norms its own, the draft's
-    # are not normed.
+    # As stored: only the target norms the token table's rows.
     ids = np.array(
         [[tokens[a]] + [flash["mask_token_id"]] * (rows - 1) for a in anchors]
     )
@@ -1096,9 +888,8 @@ def draft_lattices(
     tokens: np.ndarray,
     anchors,
 ) -> list[dict]:
-    """Each anchor's lattice over its proposal positions (see the module's
-    description of draft.json) from their rows, [anchors, positions,
-    hidden]."""
+    """Each anchor's candidates, unary scores, edges
+    [position][predecessor][candidate] and proposals."""
     count, positions, hidden = proposal_rows.shape
     candidates = draft.flash["selector_top_k"]
     flat = proposal_rows.reshape(count * positions, hidden)
@@ -1167,8 +958,6 @@ def write_draft(
     rows: int,
     out: Path,
 ) -> None:
-    """draft.json of the draft in directory after target_rows (see
-    draft_proposal_rows)."""
     draft = DraftCheckpoint(directory)
     proposal_rows = draft_proposal_rows(
         model, draft, tokens, target_rows, anchors, rows
@@ -1186,17 +975,12 @@ def write_draft(
 
 @dataclass
 class Forward:
-    """What one forward pass over a token sequence dumps (see the module's
-    description of OUT_DIR)."""
-
     logits: np.ndarray
     residual_norms: np.ndarray
     residuals: np.ndarray
 
 
 def forward(model: MuseGlimmerModel, tokens: np.ndarray, residual_layers=()) -> Forward:
-    """The forward pass over tokens, keeping the residual rows of
-    residual_layers."""
     layout, count = model.layout, len(tokens)
     residual_layers = list(residual_layers)
     if not count or tokens.min() < 0 or tokens.max() >= layout.vocabulary:
@@ -1249,8 +1033,7 @@ def write_reference(
 ) -> None:
     started = time.monotonic()
     if lora is not None and draft is not None:
-        # A draft proposes with the head as the checkpoint holds it, without
-        # an adapter's update, which a merged model no longer has.
+        # A draft proposes with the checkpoint's own head, which a merged model lacks.
         raise ValueError("--lora runs the target alone, without --draft")
     model = open_model(path, lora)
     residual_layers = list(residual_layers)

@@ -92,10 +92,8 @@ int main(int argc, char **argv) {
             allocate(uint64_t{most} * p.outputs * (p.epilogue == DenseEpilogue::Residual ? 4 : 2));
         for (const uint32_t patches : kPatches) {
           const uint32_t rows = p.merger ? patches / 4 : patches;
-          // The rule's pick, by the pipeline its dispatch names.
-          CommandGraph probe;
-          dense.add(probe, {weight, bias}, p.outputs, p.inputs, input, output, rows, p.epilogue);
-          const std::string picked = probe.dispatches().front().pipelineName;
+          // The rule's pick.
+          const std::string picked = dense.kernel(rows, p.outputs, p.inputs, p.epilogue);
           const auto time = [&](const Tile &tile) {
             CommandGraph graph;
             for (uint32_t copy = 0; copy < kRepeats; ++copy)

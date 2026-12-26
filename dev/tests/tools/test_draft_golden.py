@@ -14,9 +14,8 @@ from dev.tools import draft_golden
 
 
 class TargetTokensTests(unittest.TestCase):
-    """draft_golden.target_tokens takes the tokens a draft's candidates may name
-    as the engine does: the draft config's valid_vocab_size where it states it,
-    else the target's (Inkling-2-Mini's release leaves it to its target)."""
+    """The draft config's valid_vocab_size where it states it, else the target's, as the
+    engine takes them."""
 
     def root(self, config: dict) -> Path:
         directory = Path(tempfile.mkdtemp())
@@ -68,9 +67,8 @@ def write_safetensors(path: Path, tensors: dict) -> None:
 
 
 class MainTests(unittest.TestCase):
-    """draft_golden's whole run over a golden prompt of 12 tokens, through a
-    teacher-logits that writes a given lattice: the candidates are held to the
-    target's vocabulary, whatever the prompt's length."""
+    """Over a golden prompt of 12 tokens, through a teacher-logits that writes a given
+    lattice."""
 
     VOCABULARY = 60
     CAP = 30.0

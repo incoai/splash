@@ -18,17 +18,12 @@ from dev.tools import release_weights
 WEIGHT_DIGESTS = Path("engine-tests/weight-digests")
 
 
-def loads_in_memory(build: Path) -> bool:
-    """Whether a build directory (a checkout's build/) has weight-digests."""
-    return (Path(build) / WEIGHT_DIGESTS).is_file()
-
-
 def digests(build: Path, model_root: Path, options=()) -> dict:
     """The SHA-256 of each image, by component, that the build directory's
     engine loads from model_root, its weight-digests given options."""
-    tool = Path(build) / WEIGHT_DIGESTS
+    tool = build / WEIGHT_DIGESTS
     result = subprocess.run(
-        [str(tool), str(Path(build) / "splash.metallib"), str(model_root), *options],
+        [str(tool), str(build / "splash.metallib"), str(model_root), *options],
         capture_output=True,
         text=True,
     )
