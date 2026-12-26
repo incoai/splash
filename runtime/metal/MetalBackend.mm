@@ -1848,6 +1848,10 @@ struct MetalBackend::Impl {
                                 if (ended.status == MTLCommandBufferStatusError)
                                     signaled.signal(value);
                             }];
+                            // Signals with no work between them end one buffer.
+                            if (const auto next = std::next(step); next != events.end() && next->before == encoded &&
+                                                                   next->kind == EventStep::Kind::Signal)
+                                continue;
                             leading.push_back(command);
                             commitEncoded(command);
                             command = [queue commandBuffer];

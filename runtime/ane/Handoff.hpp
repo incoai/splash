@@ -12,11 +12,11 @@
 
 namespace splash::ane {
 
-// Hands a Metal command's jobs to the Neural Engine over a shared event a lane, whose jobs overlap the other lane's.
-// A failure or a job past `bound` retires the handoff for good and raises both events past their waits. Engine thread.
+// Hands a Metal command's jobs to the Neural Engine over a shared event a lane, whose jobs overlap the other lanes'.
+// A failure or a job past `bound` retires the handoff for good and raises every event past its waits. Engine thread.
 class Handoff final {
 public:
-  static constexpr uint32_t kLanes = 2;
+  static constexpr uint32_t kLanes = 4;
   // True once the job ran; only the first call counts.
   using Report = std::function<void(bool success)>;
   // Starts work that waits for `event` to reach `wait` and raises it to `signal`; throws if it cannot start.

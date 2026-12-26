@@ -101,7 +101,8 @@ bool AneSplit::finish(const metal::CommandTiming &timing) {
     const bool pipelined = committedEvaluations_ > committedLayers_;
     losing = breaker_.judge(committedRows_, committedLayers_, pipelined, milliseconds);
     command = {timing.bufferSeconds, std::chrono::duration<double>(ran->longest).count(),
-               breaker_.alone(committedRows_, committedLayers_, true).value_or(0.0) / 1000.0 / committedEvaluations_};
+               breaker_.alone(committedRows_, committedLayers_, true).value_or(0.0) / 1000.0 /
+                   (double(committedEvaluations_) / programs_.size())};
     std::ranges::sort(command.buffers);
   }
   const double median = 1000.0 * ane_ffn::median(command);

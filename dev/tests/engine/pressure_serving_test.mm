@@ -55,11 +55,7 @@ struct Served final {
     config.resources = test::moeConfig(gMetallib, root);
     uint64_t whole = 0;
     static_cast<void>(test::capturedStderr([&] {
-      const auto resources = RuntimeResources::create(config.resources, 0);
-      const model::ModelMemoryPlan &plan = resources->memoryPlan().model().footprint.runtime;
-      // Of the plan that joins no experts, which a start short of memory takes before it streams them.
-      whole = resources->memoryPlan().breakdown().minimumRequiredBytes -
-              (plan.joinsExperts ? plan.joinedExpertBytes : 0);
+      whole = test::leastBytes(RuntimeResources::create(config.resources, 0)->memoryPlan());
     }));
     config.resources.maximumMemoryBytes = whole - 1;
     config.resources.hostMemory = [host = host] {

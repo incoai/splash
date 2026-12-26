@@ -2011,9 +2011,10 @@ std::optional<Engine::LaneEnd> Engine::imagesRefusal(const Request &active, uint
   images.restoredTokens = restoredTokens;
   const uint64_t vision = model_.imageStartBytes(images);
   const uint64_t fits = config_.residentTokensBeside(vision);
-  // No more than a chunk, as the images' memory frees after their last rows; streamed weights would be read again.
+  // No more than a lone command's, as the images' memory frees after their last rows; streamed weights would be read
+  // again.
   const model::CommandLimits limits = model_.commandLimits();
-  const uint32_t rows = limits.streamsWeights ? limits.commandRows : model::ExecutionLimits::prefillTokenBudget;
+  const uint32_t rows = limits.streamsWeights ? limits.commandRows : limits.overlapRows;
   const uint64_t end = std::ranges::max(active.request.images, {}, &ImageSpan::end).end();
   const uint64_t beside = std::min<uint64_t>(active.exactTokens.size(), end + rows);
   if (beside < fits)

@@ -517,7 +517,7 @@ struct Runtime::Impl {
   uint32_t mostStepRows = 0;
   // How often lookup chains are accepted, taught by every unconstrained request under --verify-rows auto.
   LookupAcceptance lookupAcceptance;
-  ops::AneFfn *aneFfn;
+  ops::AneSplit *aneSplit;
   // The readers of spilled K/V; null when the target's K/V does not spill.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -666,7 +666,7 @@ struct Runtime::Impl {
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
                                        StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
                                        value.shardedSelection, value.operators.hyperStreamElement(),
-                                       value.joinsExperts)),
+                                       value.joinsExperts, value.overlapsChunks)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -682,8 +682,8 @@ struct Runtime::Impl {
                    withoutLora(targetModel->vocabularyProjection()).leadingBits(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
-        aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
-        limits(limitsWith(aneFfn)) {
+        aneSplit(value.aneSplit), blockCache(value.blockCache), historyStream(value.historyStream),
+        limits(limitsWith(aneSplit)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -1244,8 +1244,9 @@ struct Runtime::Impl {
       throw std::invalid_argument(std::string(*broken));
   }
 
-  [[nodiscard]] CommandLimits limitsWith(const ops::AneFfn *split) const noexcept {
-    CommandLimits result = splash::model::commandLimits(geometry, split ? split->minimumRows() : 0);
+  [[nodiscard]] CommandLimits limitsWith(const ops::AneSplit *split) const noexcept {
+    CommandLimits result = split ? splash::model::commandLimits(geometry, split->minimumRows(), split->mostRows())
+                                 : splash::model::commandLimits(geometry, 0);
     if (const ExpertStore *store = model.expertStore()) result.expertLoads = store->commandLoads();
     return result;
   }
@@ -1723,13 +1724,13 @@ struct Runtime::Impl {
   // Splits a prefill command's items into chunks, each from the first chunk with room on, and writes the chunks'
   // tokens and positions into their arena slots.
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                           bool begins) {
+                                           bool begins, ops::AneSplit *split) {
     std::vector<PrefillChunk> chunks(1);
-    // A chunk may end only after whole attention tiles of a lane that runs past it. Under the ANE split the first
+    // A chunk may end only after whole attention tiles of a lane that runs past it. Under the FFN's ANE split the first
     // chunk instead ends at the split's first step, wherever that cuts a lane.
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    uint32_t room = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    uint32_t room = split ? split->firstStepRows(rows) : kPrefillRows;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const ModelBatchItem &item = items[lane];
       Request &entry = prefillLane(item);
@@ -1746,7 +1747,7 @@ struct Runtime::Impl {
           room = kPrefillRows;
         }
         const uint32_t left = item.tokenCount - offset;
-        const uint32_t partRows = aneFfn ? std::min(room, left) : chunkPartRows(room, left);
+        const uint32_t partRows = split && split->ffn() ? std::min(room, left) : chunkPartRows(room, left);
         room = partRows < left ? 0 : room - partRows;
         if (!partRows) continue;
         PrefillChunk &chunk = chunks.back();
@@ -1828,13 +1829,11 @@ struct Runtime::Impl {
 
   // Creates the pipelines of a prompt's first chunk without running it, its FFN on the GPU as prepareLongestPrefill's.
   void prepareFirstPrefill(const ModelBatchItem &item) {
-    ops::AneFfn *const split = std::exchange(aneFfn, nullptr);
     Request *entry = nullptr;
     CommandGraph graph, encodes;
     SpilledKvReads reads;
     static_cast<void>(encodePrefillGraph(graph, encodes, std::span(&item, 1), std::span(&entry, 1), reads,
-                                         {0, geometry.target.layers}));
-    aneFfn = split;
+                                         {0, geometry.target.layers}, nullptr));
     backend.preparePipelines(graph.dispatches());
   }
 
@@ -2044,13 +2043,19 @@ struct Runtime::Impl {
     return InitialSelection{&entry, lane, entry.scoreTokens.empty()};
   }
 
+  // The split a command takes: its steps wait for each other alone, not for spilled history's reads or another pass.
+  [[nodiscard]] ops::AneSplit *splitOf(QwenPrefillLayers layers, const SpilledKvReads &reads) const noexcept {
+    return !layers.first && layers.end == geometry.target.layers && !reads.active() ? aneSplit : nullptr;
+  }
+
   // Encodes a prefill command, or the pass of it that runs `layers`. No part writes the lane's current cell, or the
   // convolution or auxiliary state it reads; with one scratch cell, at most one lane's rows may run past a chunk.
   std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, CommandGraph &encodes,
                                                 std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                                SpilledKvReads &reads, QwenPrefillLayers layers) {
+                                                SpilledKvReads &reads, QwenPrefillLayers layers,
+                                                ops::AneSplit *split) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
+    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins, split);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's (chunk, sequence) parts in order.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
@@ -2141,7 +2146,7 @@ struct Runtime::Impl {
       model.sequences = sequences[c];
     }
     const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, split);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     std::vector<PrefillOutput> outputs(lanes);
@@ -3392,14 +3397,15 @@ Runtime::prefillAsync(const BatchPlan &plan,
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
-  if (impl_->aneFfn) {
+  if (impl_->aneSplit) {
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    impl_->aneFfn->begin(rows);
+    impl_->aneSplit->begin(rows);
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
-  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs =
+      impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers, impl_->splitOf(layers, *reads));
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A captured state starts from the lane's window as it is now. Copy it before the first pass runs: the command
   // overwrites the window, and a rerun would find it overwritten.
@@ -3414,11 +3420,12 @@ Runtime::prefillAsync(const BatchPlan &plan,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // The GPU runs a chunk whose Neural Engine work failed again, alone. That is safe only because nothing of the
     // chunk is committed above: the rerun must find state, lengths and image rows as the first run did.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    if (impl->aneSplit && !impl->aneSplit->finish(timing)) {
       reads->end();
       CommandGraph again, encodes;
       // The rerun may split the rows differently, so its row and capture spans replace the first run's.
-      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
+      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers,
+                                         impl->splitOf(layers, *reads));
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;
@@ -3572,7 +3579,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     return results;
   };
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)), completion] {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
+    return impl->aneSplit ? impl->aneSplit->commit(*graph, completion)
                         : impl->backend.submitCommandAsync(graph->command(), completion);
   };
   std::array<PrefillLane, kLaneCount> lanes{};
@@ -3862,7 +3869,10 @@ Runtime::snapshotToDisk(uint64_t requestId, std::function<void()> completion) {
 
 CommandLimits Runtime::commandLimits() const noexcept {
   CommandLimits limits = impl_->limits;
-  if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows)) limits.minimumUnitRows = 1;
+  if (impl_->aneSplit && !impl_->aneSplit->splits(limits.minimumUnitRows)) {
+    limits.minimumUnitRows = 1;
+    limits.overlapRows = kPrefillRows;
+  }
   // --verify-rows all promises a request alone the same rows each time, whatever the store holds and the SSD takes.
   if (!impl_->verifyBudget)
     limits.tableLayer = 0;
@@ -4467,14 +4477,55 @@ ModelMemoryActual Runtime::actualRuntimeMemory() const {
           impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
 }
 
-void Runtime::setAneFfn(ops::AneFfn *split) {
-  impl_->aneFfn = split;
+void Runtime::setAneSplit(ops::AneSplit *split) {
+  impl_->aneSplit = split;
   impl_->limits = impl_->limitsWith(split);
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
   const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
   use(buffers.ffn(), buffers.hidden);
+}
+
+void Runtime::withPrefillMixer(const PrefillMixerUse &use) {
+  const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
+  const MetalBuffer &gdn = buffers.gdnPacked, &attention = buffers.fullPacked;
+  use(buffers.normalized, gdn && gdn.sizeBytes() > attention.sizeBytes() ? gdn : attention, buffers.linearScratch);
+}
+
+double Runtime::timePrefill(uint32_t rows, uint32_t layers, ops::AneSplit *split) {
+  if (!rows || rows > impl_->geometry.target.commandRows || !layers || layers > impl_->geometry.target.layers)
+    throw std::invalid_argument("invalid timed prefill");
+  std::vector<uint32_t> prompt(rows);
+  for (uint32_t row = 0; row < rows; ++row) prompt[row] = row % impl_->geometry.target.vocabularySize;
+  ModelRequest request;
+  request.id = kWarmupId;
+  request.prompt = prompt;
+  request.maxNewTokens = 1;
+  beginColdRequest(request, 0);
+  try {
+    WarmupPages pages;
+    for (uint32_t block = 0; block < kv::pagesOf(rows); ++block)
+      pages.add(block % ExecutionLimits::warmupKvPages, impl_->kvPages.layout().blockPages());
+    requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
+    ModelBatchItem item = warmupItem(kWarmupId, 0, rows, pages);
+    item.inputTokens = request.prompt;
+    if (split && !split->begin(rows)) throw std::runtime_error("the Neural Engine split stopped: " + split->reason());
+    Impl::Request *entry = nullptr;
+    CommandGraph graph, encodes;
+    SpilledKvReads reads;
+    static_cast<void>(impl_->encodePrefillGraph(graph, encodes, std::span(&item, 1), std::span(&entry, 1), reads,
+                                                {0, layers}, split));
+    const CommandTiming timing = split ? split->commit(graph, {}).wait()
+                                       : impl_->backend.submitCommandAsync(graph.command()).wait();
+    if (split && !split->finish(timing))
+      throw std::runtime_error("the Neural Engine split failed: " + split->reason());
+    end(kWarmupId);
+    return 1000.0 * timing.gpuSeconds;
+  } catch (...) {
+    end(kWarmupId);
+    throw;
+  }
 }
 
 ModelTelemetry Runtime::telemetry() const noexcept {
@@ -4511,6 +4562,30 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
       model.target);
 }
 
+std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
+  std::vector<const ops::Projection *> inputs;
+  if (!std::visit([](const auto &layout) { return layout.ffnKind == QwenFfnKind::SparseMoe && layout.overlapsMixers; },
+                  model.descriptor.target))
+    return inputs;
+  std::visit(
+      [&](const auto &weights) {
+        const auto add = [&](const auto &layer) {
+          if constexpr (requires { std::visit([](const auto &mixer) { return &mixer.inputProjection; }, layer.mixer); })
+            inputs.push_back(std::visit([](const auto &mixer) { return &mixer.inputProjection; }, layer.mixer));
+        };
+        // A looped target applies some layers more than once.
+        if constexpr (requires { weights.layout.loop(); }) {
+          const LayerLoop loop = weights.layout.loop();
+          for (uint32_t application = 0; application < loop.applications(); ++application)
+            add(weights.layers[loop.weightLayer(application)]);
+        } else {
+          for (const auto &layer : weights.layers) add(layer);
+        }
+      },
+      model.target);
+  return inputs;
+}
+
 void withPrefillArena(
     MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,
     const std::function<void(const ops::PrefillFfnBuffers &, const std::array<MetalBuffer, 2> &)> &use) {
@@ -4527,7 +4602,7 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
                              const ops::ExecutionPlans &operators, const auto &geometryOf) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
-  const RuntimeGeometry geometry = geometryOf(sharded, false);
+  const RuntimeGeometry geometry = geometryOf(sharded, false, false);
   const bool joins = operators.calibration().matmulLanes == ops::MatmulLanes::Quads;
   const uint64_t tables = decodePageTableBytes(geometry, 1);
   return {states.laneBytes(),
@@ -4537,14 +4612,18 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           tables,
           decodePageTableBytes(geometry, geometry.target.kvLayout.blockPages()) - tables,
           geometry.target.shardedSelection,
-          plannedDecodeBytes(geometryOf(true, false), operators) -
-              plannedDecodeBytes(geometryOf(false, false), operators),
+          plannedDecodeBytes(geometryOf(true, false, false), operators) -
+              plannedDecodeBytes(geometryOf(false, false, false), operators),
           std::numeric_limits<uint32_t>::max(),
           false,
-          joins ? plannedPrefillBytes(geometryOf(sharded, true), operators) -
+          joins ? plannedPrefillBytes(geometryOf(sharded, true, false), operators) -
                       plannedPrefillBytes(geometry, operators)
                 : 0,
-          geometry.targetScratch.transient > 0 ? 8u : 32u};
+          geometry.targetScratch.transient > 0 ? 8u : 32u,
+          false,
+          geometry.target.ffnKind == QwenFfnKind::SparseMoe
+              ? plannedPrefillBytes(geometryOf(sharded, false, true), operators) - plannedPrefillBytes(geometry, operators)
+              : 0};
 }
 
 } // namespace
@@ -4554,9 +4633,9 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
                                      bool shardedSelection) {
-  const auto geometry = [&](bool sharded, bool joinsExperts) {
+  const auto geometry = [&](bool sharded, bool joinsExperts, bool overlapsChunks) {
     return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded, operators.hyperStreamElement(),
-                                 joinsExperts);
+                                 joinsExperts, overlapsChunks);
   };
   return memoryPlanOf(model.descriptor, stateFormat, shardedSelection, operators, geometry);
 }
@@ -4565,9 +4644,9 @@ ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const Qw
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
                                      bool shardedSelection) {
-  const auto geometry = [&](bool sharded, bool joinsExperts) {
+  const auto geometry = [&](bool sharded, bool joinsExperts, bool overlapsChunks) {
     return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded,
-                                 operators.hyperStreamElement(), joinsExperts);
+                                 operators.hyperStreamElement(), joinsExperts, overlapsChunks);
   };
   return memoryPlanOf(descriptor, stateFormat, shardedSelection, operators, geometry);
 }

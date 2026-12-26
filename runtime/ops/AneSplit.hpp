@@ -14,6 +14,9 @@
 
 namespace splash::ops {
 
+class AneFfn;
+class AneMixers;
+
 // A prefill command's work shared with the Neural Engine. Any failure of its part stops the split for the life of the
 // process, and the caller reruns the command on the GPU alone; a loss to the GPU alone pauses it.
 class AneSplit {
@@ -25,6 +28,12 @@ public:
   AneSplit &operator=(const AneSplit &) = delete;
   virtual ~AneSplit();
 
+  // The split as the kind it is, or null.
+  [[nodiscard]] virtual AneFfn *ffn() noexcept { return nullptr; }
+  [[nodiscard]] virtual AneMixers *mixers() noexcept { return nullptr; }
+
+  // The largest share of its work that it gives the Neural Engine.
+  [[nodiscard]] virtual double largestShare() const noexcept = 0;
   // The least and the most rows of a command it takes.
   [[nodiscard]] virtual uint32_t minimumRows() const noexcept = 0;
   [[nodiscard]] virtual uint32_t mostRows() const noexcept = 0;
@@ -62,7 +71,8 @@ protected:
   // `work` names in the log what the split shares and `alone` what the GPU then runs alone.
   AneSplit(metal::MetalBackend &backend, std::string_view work, std::string_view alone);
 
-  // Starts once the lane's event reaches `ready`, and raises it to `done`; `rows` are its function's.
+  // Starts once the lane's event reaches `ready`, and raises it to `done`. `rows` are its function's, or the part of
+  // them that its share of their work makes: a layer's jobs add up to the rows the GPU alone would take.
   struct Job final {
     ane::Program *program;
     ane::Program::Binding binding;

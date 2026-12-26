@@ -171,16 +171,18 @@ void QwenTarget::requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, 
     throw std::invalid_argument("invalid Qwen prefill");
 }
 
-ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
-                                 ops::AneFfn *aneFfn) const {
+ops::AneSplit *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
+                                   ops::AneSplit *aneSplit) const {
   uint32_t rows = 0;
   for (const QwenTargetPrefillChunk &chunk : chunks) rows += chunk.rows;
-  if (!aneFfn || !aneFfn->splits(rows)) return nullptr;
-  const uint32_t first = aneFfn->firstStepRows(rows);
+  if (!aneSplit || !aneSplit->splits(rows)) return nullptr;
+  // One chunk alone gives the Neural Engine nothing to run beside.
+  if (aneSplit->mixers()) return chunks.size() == ops::AneMixers::kChunks ? aneSplit : nullptr;
+  const uint32_t first = aneSplit->firstStepRows(rows);
   if (layers.first || layers.end != geometry_.layers || chunks.front().rows != first ||
       chunks.size() != (first < rows ? 2u : 1u))
     throw std::invalid_argument("a Qwen prefill the Neural Engine splits runs whole, in its steps' chunks");
-  return aneFfn;
+  return aneSplit;
 }
 
 QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
@@ -306,16 +308,31 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
                       1, width);
 }
 
+ops::LinearInput QwenTarget::mixerInput(const PrefillStep &step, const ops::Projection &projection) const {
+  return step.handsInput ? ops::LinearInput::Plain : linear(step).plan(projection, step.rows).input();
+}
+
+void QwenTarget::addMixerProjection(PrefillStep &step, const ops::Projection &projection, ops::PreparedInput normalized,
+                                    const metal::MetalBuffer &projected) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  if (step.aneMixers && step.aneMixers->handed(step.chunk)) {
+    step.aneMixers->take(step.graph, step.chunk, projected);
+    return;
+  }
+  const ops::Linear &linear = this->linear(step);
+  linear.add(step.graph,
+             {.input = b.normalized, .output = projected, .scratch = b.linearScratch,
+              .prepared = std::move(normalized)},
+             projection, linear.plan(projection, step.rows));
+}
+
 // A decode step scans each lane's rows along its tree into its tape, a prompt sequence's in order.
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                                  BlockOutput output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  addMixerProjection(step, mixer.inputProjection, std::move(normalized), b.gdnPacked);
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
@@ -372,10 +389,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  addMixerProjection(step, mixer.inputProjection, std::move(normalized), b.fullPacked);
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
@@ -548,8 +562,8 @@ public:
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
-    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
+                                             QwenPrefillLayers layers, ops::AneSplit *aneSplit) override {
+    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneSplit);
     for (PrefillStep &step : steps) planAttention(step);
     return addPrefillLayers(std::span(steps), *this, layers);
   }
@@ -572,7 +586,7 @@ private:
         [&](const auto &mixer) {
           return ops::Normalization::addRms(step.graph, b.hidden[index & 1], layer.inputNorm, b.normalized,
                                             geometry_.hiddenSize, step.rows, b.linearScratch,
-                                            linear(step).plan(mixer.inputProjection, step.rows).input());
+                                            mixerInput(step, mixer.inputProjection));
         },
         layer.mixer);
   }

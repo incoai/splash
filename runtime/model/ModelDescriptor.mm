@@ -1369,7 +1369,7 @@ std::vector<FamilyFacts> familyFacts() {
                      .recurrentState = layout.gdnStateLayout().layers > 0,
                      .pleTable = layout.pleNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
-                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
+                     .aneSplit = layout.ffnKind == QwenFfnKind::Dense || layout.overlapsMixers,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",

@@ -1406,7 +1406,7 @@ uint64_t requireCapturedWindow(const std::vector<uint8_t> &captured, const std::
 // States captured inside a command are those captured where a command ends there, and restore alike; the capture
 // changes nothing the command leaves.
 void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::PageStorage &pages,
-                                         model::QwenStateStorage &states, const ops::AneFfn *aneFfn,
+                                         model::QwenStateStorage &states, const ops::AneSplit *aneFfn,
                                          std::span<const uint32_t> chat) {
   constexpr uint32_t split = 480, firstCaptured = 1024, secondCaptured = 2080, end = 2112, longer = 2144;
   require(pages.pageCount() > 120, "the KV pool cannot hold the captured-state fixture");
@@ -7228,19 +7228,19 @@ int main(int argc, char **argv) {
         (checksBytes - stateLayout.laneBytes() + pageBytes - 1) / pageBytes * kv::kPageTokens);
     // A dense target's FFN splits as a start splits it (engine::startAneFfn, finishAneFfn), within a plan that holds
     // what the checks allocate.
-    const engine::AneFfnSetting aneFfnSetting = engine::AneFfnSetting::fromGiven(givenAneFfnShare, std::nullopt);
+    const engine::AneSplitSetting aneFfnSetting = engine::AneSplitSetting::fromGiven(givenAneFfnShare, std::nullopt);
     if (aneFfnFault) {
       require(aneFfnSetting.given.has_value(), "--ane-ffn-fault takes a share given by --ane-ffn-share");
       ane::ProgramInstrumentation::arm({.failingEvaluation = aneFfnFault});
     }
     const engine::AneFfnModel aneFfnModel =
         engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, {});
-    engine::AneFfnStart aneFfnStart =
+    engine::AneSplitStart aneFfnStart =
         engine::startAneFfn(aneFfnModel, aneFfnSetting, {.tokens = checksContext}, planMemory, {});
     std::cout << "ane_ffn_outcome=" << aneFfnStart.outcome.reason << '\n';
-    require(aneFfnStart.outcome.kind != engine::AneFfnOutcome::Kind::Unavailable,
+    require(aneFfnStart.outcome.kind != engine::AneSplitOutcome::Kind::Unavailable,
             "the Neural Engine split is unavailable: " + aneFfnStart.outcome.reason);
-    require(!aneFfnSetting.given || aneFfnStart.outcome.kind != engine::AneFfnOutcome::Kind::Refused,
+    require(!aneFfnSetting.given || aneFfnStart.outcome.kind != engine::AneSplitOutcome::Kind::Refused,
             "the plan cannot hold the checks' context of " + std::to_string(checksContext) +
                 " tokens beside the given share");
     // The plan holds the split the start runs: a given share's, or the largest where it is set up after a prefill.
@@ -7248,24 +7248,21 @@ int main(int argc, char **argv) {
       const EngineMemoryPlanResult result = planMemory(aneFfnBytes);
       return result.plan ? result.plan->maximumContextTokens() : 0u;
     };
-    const auto mostShare = [](const ops::AneFfn &split) {
-      return std::max(split.share(ops::AneFfn::Steps::One), split.share(ops::AneFfn::Steps::Two));
-    };
-    const bool pending = aneFfnStart.outcome.kind == engine::AneFfnOutcome::Kind::Pending;
+    const bool pending = aneFfnStart.outcome.kind == engine::AneSplitOutcome::Kind::Pending;
     const uint32_t automaticContext =
         pending ? contextOf(aneFfnModel.plannedBytes(aneFfnStart.maxAneUnits))
         : aneFfnStart.split
             ? contextOf(aneFfnModel.plannedBytes(
-                  static_cast<uint32_t>(std::lround(mostShare(*aneFfnStart.split) * aneFfnModel.units))))
+                  static_cast<uint32_t>(std::lround(aneFfnStart.split->largestShare() * aneFfnModel.units))))
             : contextOf(0);
     std::cout << "ane_ffn_context=" << aneFfnStart.outcome.context
               << " no_ane_context=" << aneFfnStart.outcome.contextWithout << " checks_context=" << checksContext
               << '\n';
-    require((aneFfnStart.outcome.kind == engine::AneFfnOutcome::Kind::Refused ||
+    require((aneFfnStart.outcome.kind == engine::AneSplitOutcome::Kind::Refused ||
              aneFfnStart.outcome.context == automaticContext) &&
                 aneFfnStart.outcome.contextWithout == contextOf(0),
             "the automatic context is not the plan's with the split the start runs");
-    std::unique_ptr<ops::AneFfn> aneFfn = std::move(aneFfnStart.split);
+    std::unique_ptr<ops::AneSplit> aneFfn = std::move(aneFfnStart.split);
     require(!aneFfn || aneFfn->allocatedBytes() <= aneFfnStart.plan->breakdown().aneFfnBytes,
             "the Neural Engine split allocated more than its plan");
     AllocationFault allocationFault;
@@ -7333,21 +7330,21 @@ int main(int argc, char **argv) {
       const double prefillMilliseconds = 1000.0 * (runtime->telemetry().totalPrefillGpuSeconds - before);
       engine::AneFfnTiming timing;
       timing.buffers = [&](const engine::AneFfnTiming::Use &use) { runtime->withPrefillFfn(use); };
-      engine::AneFfnFinished finished = engine::finishAneFfn(
+      engine::AneSplitFinished finished = engine::finishAneFfn(
           engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, timing),
           aneFfnStart, prefillMilliseconds, {});
       std::cout << "ane_ffn_finished=" << finished.outcome.reason << '\n';
-      require(finished.outcome.kind != engine::AneFfnOutcome::Kind::Unavailable,
+      require(finished.outcome.kind != engine::AneSplitOutcome::Kind::Unavailable,
               "the Neural Engine split is unavailable: " + finished.outcome.reason);
       require(finished.outcome.context == aneFfnStart.outcome.context,
               "setting the split up changed the context the start's plan holds");
       aneFfn = std::move(finished.split);
       require(!aneFfn || aneFfn->allocatedBytes() <= aneFfnStart.plan->breakdown().aneFfnBytes,
               "the Neural Engine split allocated more than its plan");
-      runtime->setAneFfn(aneFfn.get());
+      runtime->setAneSplit(aneFfn.get());
       clearWarmupRunway(pages, lanes);
     }
-    std::cout << "ane_ffn_share=" << (aneFfn ? mostShare(*aneFfn) : 0.0)
+    std::cout << "ane_ffn_share=" << (aneFfn ? aneFfn->largestShare() : 0.0)
               << " ane_ffn_minimum_rows=" << (aneFfn ? aneFfn->minimumRows() : 0) << '\n';
     model::Runtime &executor = *runtime;
     // The scheduler plans no unit below the split's least chunk (model::CommandLimits::minimumUnitRows).

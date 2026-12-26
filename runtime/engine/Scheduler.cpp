@@ -403,7 +403,9 @@ bool Scheduler::groups(const Lane &lane) const {
 }
 
 uint32_t Scheduler::groupRows(const Lane &lane) const {
-  return groups(lane) ? limits_.commandRows : kChunk;
+  if (groups(lane)) return limits_.commandRows;
+  // Beside decoding lanes a command stays a chunk, as overlapped chunks end together.
+  return contended(lane.request->spec.priority) ? kChunk : limits_.overlapRows;
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
@@ -516,7 +518,9 @@ double Scheduler::predicted(std::span<const model::PrefillLane> lanes) const {
 }
 
 std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
-  const uint32_t least = tilesUp(limits_.minimumUnitRows), floor = std::max(kFloorRows, least);
+  // A split that takes no command of a chunk takes none cut here.
+  const uint32_t least = tilesUp(limits_.minimumUnitRows <= kChunk ? limits_.minimumUnitRows : 1u);
+  const uint32_t floor = std::max(kFloorRows, least);
   // One cost line prices every unit from the floor on, so its time rises with its rows.
   const auto larger = std::views::iota(floor / kTileRows + 1, kChunk / kTileRows + 1);
   const auto past = std::ranges::partition_point(larger, [&](uint32_t tiles) {
@@ -655,8 +659,9 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     result.readsLeft = readsLeft;
   }
   result.plan.kind = WorkKind::Prefill;
-  // A lead reads no spilled history.
-  if (lanes.size() == 1 && !leader.shape.indexPages && !leader.shape.gainsIndexPages)
+  // A lead reads no spilled history, and chunks that overlap take none.
+  const bool overlaps = limits_.overlapRows > kChunk && split(rowsOf(lanes));
+  if (lanes.size() == 1 && !overlaps && !leader.shape.indexPages && !leader.shape.gainsIndexPages)
     result.plan.lead = leadBesideReads(leader, rows, passes, reads);
   for (size_t index = 0; index < lanes.size(); ++index)
     result.plan.items.push_back({members[index].request->spec.id, lanes[index].rows, lanes[index].position});

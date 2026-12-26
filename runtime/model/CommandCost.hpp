@@ -38,6 +38,9 @@ struct CommandLimits final {
   uint32_t tableLayer = 0;       // the layer that reads a streamed table's rows, where a prompt may lead; else 0
   // The fewest rows the command's faster path takes; commands below it are priced apart.
   uint32_t minimumUnitRows = 1;
+  // The most rows of a command outside groups while no lane of its priority or a higher one decodes: two chunks where
+  // they overlap, else one.
+  uint32_t overlapRows = SPLASH_PREFILL_TOKEN_BUDGET;
   uint32_t lanes = SPLASH_DEFAULT_LANES;  // the most requests the runtime runs at once
   // Lanes whose history may hold pages of only an index while the command runs; 0 for K/V that does not spill.
   uint32_t indexPageLanes = 0;

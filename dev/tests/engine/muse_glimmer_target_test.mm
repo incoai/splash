@@ -189,7 +189,7 @@ public:
           model::VerifyRows verifyRows = model::VerifyRows::Auto) {
     model::RuntimeContext context = this->context();
     context.verifyRows = verifyRows;
-    context.aneFfn = split;
+    context.aneSplit = split;
     model::Runtime executor(context);
     model::RuntimeInstrumentation::captureTargetLogits(executor, true);
     EngineRequest request;

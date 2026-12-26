@@ -620,7 +620,7 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<model::QwenStateStorage> stateStorage,
     std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+    AneSplitStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
     model::VerifyRows verifyRows)
@@ -633,31 +633,42 @@ RuntimeResources::RuntimeResources(
       kvPages_(std::move(kvPages)),
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
-      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
+      cache_(std::move(cache)), aneSplit_(std::move(aneFfn.split)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       releasableMemory_(model_.images.get(), model_.expertStore(),
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
+                        ReleasableMemory::Split{[this] { return aneSplit_ && aneSplit_->release(); },
                                                 [this] {
-                                                  if (aneFfn_) aneFfn_->restore();
+                                                  if (aneSplit_) aneSplit_->restore();
                                                 }}),
-      aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
+      aneSplitOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
   memoryGovernor_->setUnheld([this] { return model_.unheldVisionBytes(); });
-  if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
+  if (aneFfn.outcome.kind == AneSplitOutcome::Kind::Pending) aneSplitPending_ = std::move(aneFfn);
 }
 
-void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime) {
-  if (!aneFfnPending_) throw std::logic_error("the Neural Engine split was not left to set up");
-  AneFfnTiming timing;
-  timing.cancelled = cancelled_;
-  timing.buffers = [&runtime](const AneFfnTiming::Use &use) { runtime.withPrefillFfn(use); };
-  AneFfnFinished finished =
-      engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, std::move(timing)),
-                           *aneFfnPending_, prefillMilliseconds, cancelled_);
-  aneFfnPending_.reset();
-  aneFfn_ = std::move(finished.split);
-  aneFfnOutcome_ = std::move(finished.outcome);
-  runtime.setAneFfn(aneFfn_.get());
+void RuntimeResources::finishAneSplit(double prefillMilliseconds, model::RuntimeModel &runtime) {
+  if (!aneSplitPending_) throw std::logic_error("the Neural Engine split was not left to set up");
+  const auto finish = [&] {
+    AneMixersModel mixers = aneMixersModel(*backend_, model_, operators_, buildId_, cancelled_, &runtime);
+    if (mixers.layers) {
+      // A timed command writes K/V, whose extents the start's audit may have released since its warmups.
+      mixers.time = [this, time = std::move(mixers.time)](uint32_t rows, uint32_t layers, ops::AneMixers *split) {
+        const KvPool::RunwayHold runway(*kvPool_, kvPool_->runwayPages());
+        return time(rows, layers, split);
+      };
+      return engine::finishAneMixers(mixers, *aneSplitPending_, prefillMilliseconds, cancelled_);
+    }
+    AneFfnTiming timing;
+    timing.cancelled = cancelled_;
+    timing.buffers = [&runtime](const AneFfnTiming::Use &use) { runtime.withPrefillFfn(use); };
+    return engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, std::move(timing)),
+                                *aneSplitPending_, prefillMilliseconds, cancelled_);
+  };
+  AneSplitFinished finished = finish();
+  aneSplitPending_.reset();
+  aneSplit_ = std::move(finished.split);
+  aneSplitOutcome_ = std::move(finished.outcome);
+  runtime.setAneSplit(aneSplit_.get());
 }
 
 ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
@@ -832,6 +843,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   const auto streamedPlan = [&](StreamedMemoryInputs in, uint64_t stagingBytes, uint64_t aneFfnBytes) {
     in.fixedBytes += stagingBytes + aneFfnBytes;
+    if (aneFfnBytes) in.fixedBytes += runtimeWith(in.lanes, false).overlapBytes;
     in.tierWritable = stagingBytes && kvFileOpen;
     in.activeLimitBytes = activeLimitBytes;
     return planStreamedMemory(in);
@@ -850,6 +862,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     footprint.runtime = runtimeWith(in.lanes, streamed.plan && streamed.plan->spill.enabled);
     footprint.stateStagingBytes = stagingBytes;
     footprint.aneFfnBytes = aneFfnBytes;
+    if (aneFfnBytes && footprint.runtime.overlapBytes) footprint.runtime.overlapChunks();
     footprint.cachedStatesBytes = stores.cachedStatesBytes;
     footprint.restoreStateBytes = stateBytes;
     // A lane's command writes a group where experts stream. The profile takes --max-context, not a relaunch's.
@@ -1076,7 +1089,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         requestedContextTokens ? RequestedContext{.tokens = requestedContextTokens}
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
-    AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+    const AneMixersModel mixersModel =
+        aneMixersModel(*backend, loaded, operators, config.buildId, config.cancelled);
+    AneSplitStart aneFfn =
+        mixersModel.layers ? startAneMixers(mixersModel, config.aneFfn, splitContext, planMemory)
+                           : startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
@@ -1314,11 +1331,11 @@ bool RuntimeResources::closePersistentCache() {
 model::RuntimeContext RuntimeResources::modelContext() {
   const std::string key =
       model::stepCostsKey(model_, *kvPages_, *stateStorage_, operators_, *backend_, cacheIdentity_.buildId);
-  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), blockCache_.get(),
+  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneSplit_.get(), blockCache_.get(),
           historyStream_.get(), verifyRows_, ane::recall(key).value_or(""),
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
-          memoryPlan_.model().footprint.runtime.joinsExperts,
+          memoryPlan_.model().footprint.runtime.joinsExperts, memoryPlan_.model().footprint.runtime.overlapsChunks,
           memoryGovernor_->unheldAdmission()};
 }
 
@@ -1356,18 +1373,19 @@ std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() c
   return std::nullopt;
 }
 
-AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
-  if (!aneFfn_)
-    return {.reason = aneFfnOutcome_.reason};
-  const bool stopped = aneFfn_->retired();
-  const ops::AneFfn::Served &served = aneFfn_->served();
-  return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
-          stopped ? aneFfn_->reason() : aneFfnOutcome_.reason,
-          aneFfnShare(),
-          aneFfn_->minimumRows(),
+AneSplitSnapshot RuntimeResources::aneSplitSnapshot() const {
+  if (!aneSplit_)
+    return {.reason = aneSplitOutcome_.reason};
+  const bool stopped = aneSplit_->retired();
+  const ops::AneSplit::Served &served = aneSplit_->served();
+  return {stopped ? AneSplitSnapshot::State::Stopped : AneSplitSnapshot::State::Split,
+          stopped ? aneSplit_->reason() : aneSplitOutcome_.reason,
+          aneSplitShare(),
+          aneSplit_->minimumRows(),
           served.commands,
           served.evaluations,
-          served.milliseconds};
+          served.milliseconds,
+          aneSplit_->mixers() ? "mixers" : "ffn"};
 }
 
 ActualMemoryReport RuntimeResources::actualMemoryReport(
@@ -1394,7 +1412,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     report.spilledKvTableBytes += staging.tableBytes;
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
-  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  report.aneFfnBytes = aneSplit_ ? aneSplit_->allocatedBytes() : 0;
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // An optional warmup may end with a rolled-back allocation and no command after it, so refresh the counts.
   metal::MetalMemoryStats memory = backend_->refreshMemoryStats();
@@ -1476,6 +1494,49 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   };
   model.remember = [key](uint32_t maxAneUnits, const ops::ane_ffn::Calibration &calibration) {
     return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
+  };
+  model.healthy = [&backend] { return backend.healthy(); };
+  return model;
+}
+
+AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
+                              const ops::ExecutionPlans &operators, std::string_view buildId,
+                              std::function<bool()> cancelled, model::RuntimeModel *runtime) {
+  const std::vector<const ops::Projection *> layers = model::aneMixerInputs(loaded);
+  AneMixersModel model;
+  model.layers = static_cast<uint32_t>(layers.size());
+  if (layers.empty()) return model;
+  if (const char *reason = ops::AneMixers::unsupported(layers)) {
+    model.unsupported = reason;
+    return model;
+  }
+  if (loaded.expertStore()) {
+    model.unsupported = "its experts stream from the SSD, whose reads the layers wait for";
+    return model;
+  }
+  model.unavailable = [] { return ane::unavailable(); };
+  model.plannedBytes = ops::AneMixers::plannedBytes(layers);
+  model.prepare = [&backend, &operators, layers, cancelled = std::move(cancelled), runtime] {
+    AneMixersPrepared prepared{
+        std::make_unique<ops::AneMixers>(backend, layers, ops::AneMixers::kMinimumRows, cancelled)};
+    runtime->withPrefillMixer([&](const metal::MetalBuffer &normalized, const metal::MetalBuffer &projected,
+                                  const ops::LinearScratch &scratch) {
+      prepared.error = prepared.split->verify(operators.linear(), normalized, projected, scratch);
+    });
+    return prepared;
+  };
+  model.time = [runtime](uint32_t rows, uint32_t timed, ops::AneMixers *split) {
+    return runtime->timePrefill(rows, timed, split);
+  };
+  const std::string key = ops::AneMixers::calibrationKey(layers) + " device " + backend.capabilities().deviceName +
+                          " macos " + [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String +
+                          " build " + std::string(buildId);
+  model.recall = [key]() -> std::optional<ops::ane_ffn::Calibration> {
+    const std::optional<std::string> line = ane::recall(key);
+    return line ? ops::ane_ffn::Calibration::parse(*line) : std::nullopt;
+  };
+  model.remember = [key](const ops::ane_ffn::Calibration &calibration) {
+    return ane::remember(key, calibration.text());
   };
   model.healthy = [&backend] { return backend.healthy(); };
   return model;

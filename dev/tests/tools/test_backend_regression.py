@@ -832,7 +832,7 @@ class BackendRegressionTests(unittest.TestCase):
                 self.run_main(root, "--ane-ffn-share", "0.44")
 
     def test_an_ane_ffn_share_outside_zero_to_one_is_refused(self):
-        for value in ("1", "1.5", "-0.1", "nan", "inf", "half"):
+        for value in ("1.01", "1.5", "-0.1", "nan", "inf", "half"):
             with (
                 self.subTest(value=value),
                 contextlib.redirect_stderr(io.StringIO()) as errors,
@@ -844,6 +844,7 @@ class BackendRegressionTests(unittest.TestCase):
             self.assertIn("argument --ane-ffn-share", errors.getvalue())
         self.assertEqual(regression.ane_ffn_share("0"), 0.0)
         self.assertEqual(regression.ane_ffn_share("0.999"), 0.999)
+        self.assertEqual(regression.ane_ffn_share("1"), 1.0)
 
     def test_the_candidate_must_hold_the_baselines_context(self):
         def serves(tokens, budget, without=CONTEXT):

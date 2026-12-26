@@ -124,7 +124,8 @@ struct FamilyFacts final {
   bool recurrentState = false;
   bool pleTable = false;
   bool sparseKv = false;
-  bool denseFfn = false;
+  // Whether the Neural Engine may take a part of its prefill.
+  bool aneSplit = false;
   uint32_t contextTokens = 0;
   uint32_t maximumContextTokens = 0;
   std::string_view activations = "auto";

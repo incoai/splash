@@ -131,8 +131,9 @@ std::unique_ptr<Qwen4ExpTarget::LeadParts> Qwen4ExpTarget::leadParts(const Prefi
                                                                      const kv::PageStorage &kv,
                                                                      QwenPrefillLayers layers) const {
   const QwenTargetPrefillSequence &whole = step.sequences.front();
-  // A state captured where the lead ends would need a run of its own.
-  if (!layers.lead || !weights_.streamedTable || !step.ownScratch || step.sequences.size() != 1 ||
+  // A state captured where the lead ends would need a run of its own. Led layers leave their branches pending, which
+  // chunks that take turns share.
+  if (!layers.lead || !weights_.streamedTable || !step.ownScratch || step.aneMixers || step.sequences.size() != 1 ||
       std::ranges::any_of(whole.stateCaptures, [&](const auto &capture) { return capture.row == layers.lead.rows; }))
     return nullptr;
   auto parts = std::make_unique<LeadParts>();
@@ -198,8 +199,8 @@ std::unique_ptr<Qwen4ExpTarget::LeadParts> Qwen4ExpTarget::leadParts(const Prefi
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
-  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+                                                           QwenPrefillLayers layers, ops::AneSplit *aneSplit) {
+  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneSplit);
   const std::vector<uint32_t> offsets = indexOffsets(kv, geometry_.kvLayout.attentionLayers);
   // Inputs are written once, for the chunks' first layer.
   const bool begins = !layers.first;
@@ -380,7 +381,7 @@ void Qwen4ExpTarget::addPrefillMixerInput(PrefillStep &step, uint32_t index) con
   step.mixerInput = std::visit(
       [&](const auto &mixer) {
         return addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
-                      linear(step).plan(mixer.inputProjection, step.rows).input());
+                      mixerInput(step, mixer.inputProjection));
       },
       layer.mixer);
   // The mix just written is what the draft reads as the previous layer's output.

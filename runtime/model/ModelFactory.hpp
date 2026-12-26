@@ -22,7 +22,7 @@
 #include <vector>
 
 namespace splash::ops {
-class AneFfn;
+class AneSplit;
 } // namespace splash::ops
 
 namespace splash::model {
@@ -120,8 +120,8 @@ struct RuntimeContext final {
   kv::PageStorage &kvPages;
   QwenStateStorage &stateStorage;
   const ops::ExecutionPlans &operators;
-  // The prefill FFN's Neural Engine split, if any.
-  ops::AneFfn *aneFfn = nullptr;
+  // The prefill's Neural Engine split, if any.
+  ops::AneSplit *aneSplit = nullptr;
   // Both or neither: what a spill-capable target's spilled K/V is read through.
   KvBlockCache *blockCache = nullptr;
   KvHistoryStream *historyStream = nullptr;
@@ -134,6 +134,8 @@ struct RuntimeContext final {
   bool shardedSelection = true;
   // Whether a group's chunks run their experts in pairs.
   bool joinsExperts = false;
+  // Whether two chunks may take turns beside the Neural Engine's work.
+  bool overlapsChunks = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
 };
@@ -163,6 +165,9 @@ loadModel(metal::MetalBackend &backend,
 
 // The FFN layers of a target whose every layer's FFN is dense, else none.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+// The input projection of each layer's mixer, in the order the layers run, of a MoE target whose layers may take
+// turns; else none.
+[[nodiscard]] std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.
 void withPrefillArena(
     metal::MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,

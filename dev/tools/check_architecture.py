@@ -114,9 +114,10 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
         ("runtime/engine/NativeRuntime.cpp", "metal/MetalBackend.hpp"),
         ("runtime/engine/WeightResidency.hpp", "metal/Allocation.hpp"),
         # Operator and device facts the engine reads past the interface.
-        ("runtime/engine/AneFfnStartup.cpp", "ane/Program.hpp"),
-        ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfn.hpp"),
-        ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfnCalibration.hpp"),
+        ("runtime/engine/AneSplitStartup.cpp", "ane/Program.hpp"),
+        ("runtime/engine/AneSplitStartup.hpp", "ops/AneFfn.hpp"),
+        ("runtime/engine/AneSplitStartup.hpp", "ops/AneFfnCalibration.hpp"),
+        ("runtime/engine/AneSplitStartup.hpp", "ops/AneMixers.hpp"),
         ("runtime/engine/KvPageTier.hpp", "ops/KvSlotFormat.hpp"),
         ("runtime/engine/KvPageTier.hpp", "ops/PageStorage.hpp"),
         ("runtime/engine/MemoryPlan.hpp", "metal/DeviceCapabilities.hpp"),

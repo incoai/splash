@@ -112,7 +112,13 @@ struct Handoff::State final {
 };
 
 Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : Handoff(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound) {}
+    : Handoff(
+          [&] {
+            std::array<metal::SharedEvent, kLanes> events;
+            for (metal::SharedEvent &event : events) event = backend.newSharedEvent();
+            return events;
+          }(),
+          bound) {}
 
 Handoff::Handoff(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
     : state_(std::make_shared<State>(std::move(events), bound)) {}

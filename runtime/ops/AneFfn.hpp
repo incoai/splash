@@ -7,6 +7,7 @@
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -63,6 +64,7 @@ public:
          Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks = std::nullopt,
          End end = End::Residual);
   ~AneFfn() override { settle(); }
+  [[nodiscard]] AneFfn *ffn() noexcept override { return this; }
 
   // Why the split does not take `layers`, or null when it does.
   [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers);
@@ -83,6 +85,7 @@ public:
 
   // The fraction of intermediate channels the ANE takes; 0 for a kind the split takes none of.
   [[nodiscard]] double share(Steps steps) const noexcept;
+  [[nodiscard]] double largestShare() const noexcept override { return std::max(share(Steps::One), share(Steps::Two)); }
   [[nodiscard]] uint32_t minimumRows() const noexcept override;
   [[nodiscard]] uint32_t mostRows() const noexcept override { return kMaximumRows; }
   [[nodiscard]] const Rows &rows() const noexcept { return rows_; }

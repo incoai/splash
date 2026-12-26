@@ -1892,6 +1892,12 @@ void eventSteps(const std::string &metallibPath) {
     event.signal(2);
     (void)ticket.wait();
     require(*value == 11, "the work after a wait did not run once the event reached it");
+    // Two agents start on the same work: their signals end one command buffer, before the one of the work after them.
+    const SharedEvent other = backend.newSharedEvent();
+    const std::vector<EventStep> pair{{1, event, 3, EventStep::Kind::Signal}, {1, other, 1, EventStep::Kind::Signal}};
+    const CommandTiming timing = backend.submitCommandAsync(Command{dispatches, pair}).wait();
+    require(native.signaledValue == 3 && ((__bridge id<MTLSharedEvent>)other.nativeHandle()).signaledValue == 1 && *value == 22 && timing.bufferSeconds.size() == 2,
+            "two signals after the same work took " + std::to_string(timing.bufferSeconds.size()) + " command buffers");
     std::cout << "PASS event steps\n";
 }
 

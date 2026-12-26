@@ -98,8 +98,8 @@ MEMORY_PLAN = (
 # any warning's mark.
 SPLIT_LINE = re.compile(
     r"^(?:\d\d:\d\d:\d\d )?(?:Warning · )?"
-    r"((?:Neural Engine FFN split (?:at|off|unavailable)|The GPU runs the prefill "
-    r"FFN alone).*)"
+    r"((?:Neural Engine (?:FFN|mixers) split (?:at|for|off|unavailable)|"
+    r"The GPU runs the prefill(?: FFN|'s mixers) alone).*)"
 )
 
 
@@ -108,10 +108,11 @@ class RegressionError(RuntimeError):
 
 
 def ane_ffn_share(value: str) -> float:
-    """An --ane-ffn-share argument: a share in [0, 1)."""
+    """An --ane-ffn-share argument: a share of the prefill's FFNs, below 1, or 1
+    for a MoE target's mixers."""
     share = float(value)
-    if not 0 <= share < 1:
-        raise argparse.ArgumentTypeError(f"{value} is not a share in [0, 1)")
+    if not 0 <= share <= 1:
+        raise argparse.ArgumentTypeError(f"{value} is not a share from 0 to 1")
     return share
 
 

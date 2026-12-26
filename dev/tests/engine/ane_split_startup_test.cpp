@@ -1,11 +1,11 @@
-// What a start and its finish make of the Neural Engine split (engine/AneFfnStartup.cpp) on a model the test plays.
+// What a start and its finish make of the Neural Engine split (engine/AneSplitStartup.cpp) on a model the test plays.
 
 #include "Supervision.hpp"
 #include "TestChecks.hpp"
 #include "TestModel.hpp"
 #include "TestStderr.hpp"
 #include "ane/Program.hpp"
-#include "engine/AneFfnStartup.hpp"
+#include "engine/AneSplitStartup.hpp"
 #include "engine/Bootstrap.hpp"
 #include "metal/MetalBackend.hpp"
 
@@ -26,7 +26,7 @@ namespace {
 
 using namespace splash;
 using namespace splash::engine;
-using Kind = AneFfnOutcome::Kind;
+using Kind = AneSplitOutcome::Kind;
 using splash::ops::AneFfn;
 using splash::ops::ane_ffn::Calibration;
 using splash::ops::ane_ffn::ChunkTimings;
@@ -229,7 +229,7 @@ Fake refitted() {
 
 // A full chunk's prefill on the GPU alone: each layer the FFN as the recalled calibration, or else time(), has it, and
 // the mixer.
-double prefillMilliseconds(Fake &fake, const AneFfnStart &start) {
+double prefillMilliseconds(Fake &fake, const AneSplitStart &start) {
   if (start.calibration && start.calibration->aneUnits)
     return (start.calibration->gpu[1].milliseconds + fake.mixer) * fake.layers;
   try {
@@ -240,10 +240,10 @@ double prefillMilliseconds(Fake &fake, const AneFfnStart &start) {
 }
 
 struct Started {
-  AneFfnStart start;
+  AneSplitStart start;
   std::string log;
 };
-Started start(Fake &fake, AneFfnSetting setting = {}, RequestedContext context = {},
+Started start(Fake &fake, AneSplitSetting setting = {}, RequestedContext context = {},
               std::function<bool()> cancelled = {}) {
   Started result;
   result.log = test::capturedStderr(
@@ -252,7 +252,7 @@ Started start(Fake &fake, AneFfnSetting setting = {}, RequestedContext context =
 }
 
 struct Finished {
-  AneFfnFinished finished;
+  AneSplitFinished finished;
   std::string log;
 };
 Finished finish(Fake &fake, const Started &started, double prefill, std::function<bool()> cancelled = {}) {
@@ -267,14 +267,14 @@ struct Ran {
   Started started;
   std::optional<Finished> finished;
   std::string log;
-  [[nodiscard]] const AneFfnOutcome &outcome() const {
+  [[nodiscard]] const AneSplitOutcome &outcome() const {
     return finished ? finished->finished.outcome : started.start.outcome;
   }
   [[nodiscard]] bool split() const {
     return finished ? finished->finished.split != nullptr : started.start.split != nullptr;
   }
 };
-Ran run(Fake &fake, AneFfnSetting setting = {}, RequestedContext context = {},
+Ran run(Fake &fake, AneSplitSetting setting = {}, RequestedContext context = {},
         std::function<bool()> cancelled = {}) {
   Ran result;
   result.started = start(fake, setting, context, cancelled);
@@ -298,7 +298,7 @@ bool nothingStarted(const Fake &fake, const Started &started) {
 }
 // Whether the start only recalled and adopted the plan of `maxAneUnits`.
 bool pending(const Fake &fake, const Started &started, uint32_t maxAneUnits) {
-  const AneFfnStart &start = started.start;
+  const AneSplitStart &start = started.start;
   return start.outcome.kind == Kind::Pending && !fake.timings && !fake.prepared && !fake.remembered &&
          fake.recalled == maxAneUnits && started.log.empty() && !start.split && start.maxAneUnits == maxAneUnits &&
          start.plan && start.plan->breakdown().aneFfnBytes == fake.bytes(maxAneUnits) &&
@@ -342,7 +342,7 @@ void testUnsupported() {
   fake.units = 2;
   started = start(fake);
   require(started.start.outcome.kind == Kind::Unsupported && nothingStarted(fake, started) &&
-              start(fake, {.given = AneFfnSetting::Given{0.5}}).start.outcome.kind == Kind::Split,
+              start(fake, {.given = AneSplitSetting::Given{0.5}}).start.outcome.kind == Kind::Split,
           "a model of too few units to calibrate was left to set up, or refused a given share");
   fake = {};
   fake.unavailable = "AppleNeuralEngine lacks _ANEClient";
@@ -373,7 +373,7 @@ void testRefusedContext() {
           "a context the GPU alone does not hold was warned of");
   // A given share is refused on its own units.
   const uint32_t given = contextWith(fake.bytes(7));
-  started = start(fake, {.given = AneFfnSetting::Given{0.2}}, {given + 1});
+  started = start(fake, {.given = AneSplitSetting::Given{0.2}}, {given + 1});
   require(started.start.outcome.kind == Kind::Refused && started.start.outcome.context == given &&
               has(started.log, ", and the given share leaves at most "),
           "a given share was not refused on its own units: " + started.log);
@@ -391,7 +391,7 @@ void testRefusedAutomatic() {
                                 "--disable-ane silences this line."),
           "a split that leaves less than half of the context was not refused: " + started.log);
   // A given share only has to leave some.
-  const AneFfnSetting given{.given = AneFfnSetting::Given{0.05}};
+  const AneSplitSetting given{.given = AneSplitSetting::Given{0.05}};
   require(start(fake, given).start.outcome.kind == Kind::Split, "a given share that leaves some context was refused");
   fake = {};
   fake.unitBytes = 16 * kGiB;
@@ -416,7 +416,7 @@ void testRefusalIsArithmetic() {
               aneFfnRefused(fake.model(), {}, least, beside(kGiB)) &&
               !aneFfnRefused(fake.model(), {}, lessBeside, beside(kGiB)),
           "the refusal of a context did not follow what the least split leaves");
-  const AneFfnSetting given{.given = AneFfnSetting::Given{0.2}};
+  const AneSplitSetting given{.given = AneSplitSetting::Given{0.2}};
   const uint32_t givenLeaves = contextWith(fake.bytes(7));
   require(!aneFfnRefused(fake.model(), given, givenLeaves, planMemory) &&
               aneFfnRefused(fake.model(), given, givenLeaves + 1, planMemory),
@@ -483,7 +483,7 @@ void testFinishingAStartNotPendingThrows() {
   struct Case {
     std::string name;
     Fake fake;
-    AneFfnSetting setting;
+    AneSplitSetting setting;
     RequestedContext context;
   };
   std::vector<Case> cases(5);
@@ -494,7 +494,7 @@ void testFinishingAStartNotPendingThrows() {
   cases[2].name = "a refused context";
   cases[2].context = {contextWith(0) - 1};
   cases[3].name = "a given split";
-  cases[3].setting = {.given = AneFfnSetting::Given{0.2}};
+  cases[3].setting = {.given = AneSplitSetting::Given{0.2}};
   cases[4].name = "a record of two refusals";
   cases[4].fake.stored = Calibration{.refusals = Calibration::kRefusals};
   for (Case &test : cases) {
@@ -512,7 +512,7 @@ void testFinishingAStartNotPendingThrows() {
 void testAutomaticContext() {
   Fake fake;
   const Ran ran = run(fake);
-  const AneFfnOutcome &outcome = ran.outcome();
+  const AneSplitOutcome &outcome = ran.outcome();
   const uint32_t most = fake.largestUnits();
   require(outcome.kind == Kind::Split && fake.timings == 1 && fake.prepared == std::pair(8u, true) &&
               fake.preparations == std::vector<Preparation>{{8, 0, 512, 0, true}} && fake.remembered &&
@@ -520,7 +520,7 @@ void testAutomaticContext() {
               !fake.remembered->twoStepUnits && fake.remembered->gpu[1].milliseconds == 20.0 &&
               fake.recalled == most && fake.rememberedMost == most,
           "the split of 8 units was not prepared and remembered: " + text(fake.preparations));
-  const AneFfnStart &start = ran.started.start;
+  const AneSplitStart &start = ran.started.start;
   require(start.plan && start.plan->breakdown().aneFfnBytes == fake.bytes(most) &&
               start.plan->maximumContextTokens() == contextWith(fake.bytes(most)) &&
               outcome.context == contextWith(fake.bytes(most)) && outcome.context < contextWith(0) &&
@@ -551,7 +551,7 @@ void testDeterministicContext() {
   require(most && most < contextWith(Fake{}.bytes(1)), "the largest split holds no less context");
   struct Case {
     Fake fake;
-    AneFfnSetting setting;
+    AneSplitSetting setting;
   };
   std::vector<Case> cases(9);
   cases[1].fake.stored = nine;
@@ -559,7 +559,7 @@ void testDeterministicContext() {
   cases[3].fake.prepare = slowChunks;
   cases[4].fake.time = []() -> Timings { throw std::runtime_error("calibration timings are not usable"); };
   cases[5].fake.prepare = fails;
-  cases[6].setting = {.given = AneFfnSetting::Given{0.2}};
+  cases[6].setting = {.given = AneSplitSetting::Given{0.2}};
   cases[7].fake.stored = nine;
   cases[7].fake.prepare = fails;
   cases[8].fake.stored = Calibration{.refusals = Calibration::kRefusals};
@@ -577,8 +577,8 @@ void testDeterministicContext() {
     Case &test = cases[index];
     const auto &[kind, context] = expected[index];
     const Ran ran = run(test.fake, test.setting);
-    const AneFfnOutcome &outcome = ran.outcome();
-    const AneFfnStart &start = ran.started.start;
+    const AneSplitOutcome &outcome = ran.outcome();
+    const AneSplitStart &start = ran.started.start;
     const bool named = has(ran.log, "; context " + grouped(context) + " tokens (" + grouped(contextWith(0)) +
                                         " with --disable-ane)");
     require(outcome.kind == kind && outcome.context == context && outcome.contextWithout == contextWith(0) &&
@@ -1335,7 +1335,7 @@ void testRemembered() {
 // A given share is set up by the start, untimed, and neither recalled nor remembered.
 void testGivenShare() {
   Fake fake;
-  Started started = start(fake, {.given = AneFfnSetting::Given{0.2}});
+  Started started = start(fake, {.given = AneSplitSetting::Given{0.2}});
   require(started.start.outcome.kind == Kind::Split && !fake.timings && fake.prepared == std::pair(7u, false) &&
               fake.preparations == std::vector<Preparation>{{7, 7, 512, 1024, false}} && !fake.recalled &&
               !fake.remembered && started.start.plan && started.start.plan->breakdown().aneFfnBytes == fake.bytes(7) &&
@@ -1346,16 +1346,16 @@ void testGivenShare() {
   // Two steps from 1,024 rows whatever the given least rows.
   for (const uint32_t rows : {512u, 832u, 1023u}) {
     fake.preparations.clear();
-    started = start(fake, {.given = AneFfnSetting::Given{0.2, rows}});
+    started = start(fake, {.given = AneSplitSetting::Given{0.2, rows}});
     require(started.start.outcome.kind == Kind::Split &&
                 fake.preparations == std::vector<Preparation>{{7, 7, rows, 1024, false}} &&
                 has(started.log, "at the given share 0.21 for chunks of " + std::to_string(rows) +
                                      " rows or more and 0.21 in two steps from 1024 rows,"),
             "the given least chunk did not run as given: " + text(fake.preparations) + started.log);
   }
-  for (const AneFfnSetting::Given given :
-       {AneFfnSetting::Given{0.0}, AneFfnSetting::Given{1.0}, AneFfnSetting::Given{0.2, AneFfn::kMinimumRows - 1},
-        AneFfnSetting::Given{0.2, AneFfn::kTwoStepRows}})
+  for (const AneSplitSetting::Given given :
+       {AneSplitSetting::Given{0.0}, AneSplitSetting::Given{1.0}, AneSplitSetting::Given{0.2, AneFfn::kMinimumRows - 1},
+        AneSplitSetting::Given{0.2, AneFfn::kTwoStepRows}})
     rejects([&] { static_cast<void>(start(fake, {.given = given})); }, "ANE FFN",
             "a given split of share " + std::to_string(given.share) + " from " + std::to_string(given.minimumRows) +
                 " rows ran");
@@ -1364,7 +1364,7 @@ void testGivenShare() {
   fake.layers = 65;
   for (const uint32_t rows : {512u, 1024u, AneFfn::kMaximumRows}) {
     fake.preparations.clear();
-    started = start(fake, {.given = AneFfnSetting::Given{0.2, rows}});
+    started = start(fake, {.given = AneSplitSetting::Given{0.2, rows}});
     require(started.start.outcome.kind == Kind::Split &&
                 fake.preparations == std::vector<Preparation>{{7, 0, rows, 0, false}} &&
                 has(started.log, "at the given share 0.21 for chunks of " + std::to_string(rows) + " rows or more, ") &&
@@ -1372,17 +1372,17 @@ void testGivenShare() {
             "a given split of a model two steps do not fit took them: " + text(fake.preparations) + started.log);
   }
   for (const uint32_t rows : {AneFfn::kMinimumRows - 1, AneFfn::kMaximumRows + 1})
-    rejects([&] { static_cast<void>(start(fake, {.given = AneFfnSetting::Given{0.2, rows}})); },
+    rejects([&] { static_cast<void>(start(fake, {.given = AneSplitSetting::Given{0.2, rows}})); },
             "ANE FFN split has no function of " + std::to_string(rows) + " rows",
             "a given split of a model two steps do not fit ran from " + std::to_string(rows) + " rows");
   // None calibrates, 0 runs the GPU alone, and least rows need a share.
-  const AneFfnSetting calibrated = AneFfnSetting::fromGiven(std::nullopt, std::nullopt),
-                      off = AneFfnSetting::fromGiven(0.0, 832), given = AneFfnSetting::fromGiven(0.3, 832);
+  const AneSplitSetting calibrated = AneSplitSetting::fromGiven(std::nullopt, std::nullopt),
+                      off = AneSplitSetting::fromGiven(0.0, 832), given = AneSplitSetting::fromGiven(0.3, 832);
   require(calibrated.enabled && !calibrated.given && !off.enabled && given.enabled && given.given &&
               given.given->share == 0.3 && given.given->minimumRows == 832 &&
-              AneFfnSetting::fromGiven(0.3, std::nullopt).given->minimumRows == AneFfn::kMinimumRows,
+              AneSplitSetting::fromGiven(0.3, std::nullopt).given->minimumRows == AneFfn::kMinimumRows,
           "a dev tool's options did not give their setting");
-  rejects([] { static_cast<void>(AneFfnSetting::fromGiven(std::nullopt, 832)); }, "without a share",
+  rejects([] { static_cast<void>(AneSplitSetting::fromGiven(std::nullopt, 832)); }, "without a share",
           "least rows without a share were taken");
 }
 
@@ -1561,7 +1561,7 @@ void testAGivenSharePastTheLimitTakesTheUnitsWithin() {
     Fake fake;
     fake.unitBytes = 16 * kMiB;
     if (limited) limitCompiler(fake);
-    const Started started = start(fake, {.given = AneFfnSetting::Given{0.99}});
+    const Started started = start(fake, {.given = AneSplitSetting::Given{0.99}});
     const std::vector<Preparation> expected =
         limited ? std::vector<Preparation>{{33, 33, 512, 1024, false}, {32, 32, 512, 1024, false}}
                 : std::vector<Preparation>{{33, 33, 512, 1024, false}};
@@ -1617,6 +1617,181 @@ void testSharesWithinTheLimitAreUnchanged() {
                                           " within, " + std::to_string(past) + " past");
 }
 
+// A target whose mixers' split the test plays: `alone` and `with` give a command's milliseconds by its rows.
+struct FakeMixers {
+  uint32_t layers = 40;
+  std::string unsupported;
+  std::optional<std::string> unavailable;
+  uint64_t bytes = 128 * kMiB;
+  std::function<double(uint32_t)> alone = [](uint32_t rows) { return rows / 32.0; };
+  std::function<double(uint32_t)> with = [](uint32_t rows) { return rows / 40.0; };
+  std::function<AneMixersPrepared()> prepare = [] { return AneMixersPrepared{nullptr, 0.0012}; };
+  std::optional<Calibration> stored;
+  bool keeps = true, healthy = true;
+  uint32_t prepared = 0;
+  // The commands timed, in order: their rows, and whether with the split.
+  std::vector<std::pair<uint32_t, bool>> timed;
+
+  AneMixersModel model() {
+    AneMixersModel result;
+    result.layers = layers;
+    result.unsupported = unsupported;
+    result.unavailable = [this] { return unavailable; };
+    result.plannedBytes = bytes;
+    result.prepare = [this] {
+      ++prepared;
+      return prepare();
+    };
+    // The split a fake prepares is null, so a command with it is told apart by the order finishAneMixers times them in.
+    result.time = [this](uint32_t rows, uint32_t, ops::AneMixers *) {
+      const bool split = splitNext();
+      timed.push_back({rows, split});
+      return split ? with(rows) : alone(rows);
+    };
+    result.recall = [this] { return stored; };
+    result.remember = [this](const Calibration &calibration) {
+      if (keeps) stored = calibration;
+      return keeps;
+    };
+    result.healthy = [this] { return healthy; };
+    return result;
+  }
+  // With the split untimed, then alone, with, with, alone; then each half alone and with.
+  [[nodiscard]] bool splitNext() const {
+    constexpr std::array<bool, 5> full{true, false, true, true, false};
+    return timed.size() < full.size() ? full[timed.size()] : (timed.size() - full.size()) % 2;
+  }
+};
+struct MixersRun {
+  AneSplitStart start;
+  AneSplitFinished finished;
+  std::string log;
+};
+MixersRun run(FakeMixers &fake, double prefill = 40 * 16.0, AneSplitSetting setting = {}, RequestedContext context = {},
+              const std::function<EngineMemoryPlanResult(uint64_t)> &plan = planMemory) {
+  MixersRun result;
+  fake.timed.clear();
+  fake.prepared = 0;
+  result.log = test::capturedStderr([&] {
+    result.start = startAneMixers(fake.model(), setting, context, plan);
+    if (result.start.outcome.kind == Kind::Pending)
+      result.finished = finishAneMixers(fake.model(), result.start, prefill, {});
+    else
+      result.finished.outcome = result.start.outcome;
+  });
+  return result;
+}
+
+// The least rows are the last half that still saves 5%; the record serves the next start without a timing.
+void testMixersCalibrate() {
+  FakeMixers fake;
+  // 20% faster to 1,024 rows, no faster below.
+  fake.with = [](uint32_t rows) { return rows / (rows >= 1024 ? 40.0 : 32.0); };
+  const MixersRun first = run(fake);
+  require(first.finished.outcome.kind == Kind::Split, "a split that gains does not serve: " + first.log);
+  require(first.finished.outcome.reason.starts_with("for commands of 1024 rows or more: 20.5 ms per 4096-row layer "
+                                                    "against 25.6 on the GPU alone, 0.12% from the GPU's projections"),
+          "the start says " + first.finished.outcome.reason);
+  require(fake.stored && fake.stored->minimumRows == 1024 && fake.stored->gpu[0].rows == 512 &&
+              fake.stored->gpu[1].rows == 4096 && near(fake.stored->gpu[1].milliseconds, 25.6) &&
+              near(fake.stored->mixer, 16.0),
+          "another calibration was kept");
+  require(first.start.plan && first.start.outcome.context == contextWith(fake.bytes), "the plan lacks the split");
+  const MixersRun second = run(fake);
+  require(second.finished.outcome.kind == Kind::Split && fake.timed.empty() && fake.prepared == 1,
+          "a remembered calibration was timed again");
+  // A full chunk's layer 25% quicker than when it was taken: the Mac was busier then.
+  const MixersRun quieter = run(fake, 40 * 12.0);
+  require(quieter.finished.outcome.kind == Kind::Split && !fake.timed.empty() &&
+              quieter.log.find("was taken on a busier Mac (16.0 ms a full chunk's layer, 12.0 now)") !=
+                  std::string::npos,
+          "a busier Mac's calibration served: " + quieter.log);
+  static_cast<void>(run(fake, 40 * 12.0, {.recalibrate = true}));
+  require(!fake.timed.empty(), "--recalibrate-ane took the calibration this Mac kept");
+}
+
+// A share given, as each round of a benchmark gives it, serves from the rows given beside it: untimed, whatever this Mac
+// kept, and keeping nothing.
+void testMixersGiven() {
+  FakeMixers fake;
+  fake.stored = ops::ane_ffn::Calibration{.refusals = ops::ane_ffn::Calibration::kRefusals};
+  const MixersRun given = run(fake, 640.0, AneSplitSetting::fromGiven(1.0, 1024));
+  require(given.finished.outcome.kind == Kind::Split && fake.timed.empty() && fake.prepared == 1 &&
+              fake.stored->refusals == ops::ane_ffn::Calibration::kRefusals &&
+              given.finished.outcome.reason == "for commands of 1024 rows or more, as given: 0.12% from the GPU's projections",
+          "a given split: " + given.log);
+  require(run(fake, 640.0, AneSplitSetting::fromGiven(0.0, {})).start.outcome.kind == Kind::Off,
+          "a given share of 0 set up a split");
+}
+
+// Two starts in a row without a gain, or refused, leave the GPU alone with its whole context; a gain clears the first.
+void testMixersWithoutAGain() {
+  FakeMixers fake;
+  fake.with = [](uint32_t rows) { return rows / 33.0; };
+  const MixersRun first = run(fake);
+  require(first.finished.outcome.kind == Kind::NoGain && !first.finished.split && fake.stored &&
+              fake.stored->refusals == 1 && first.log.find("the next start calibrates again") != std::string::npos,
+          "a first start without a gain: " + first.log);
+  fake.with = [](uint32_t rows) { return rows / 40.0; };
+  require(run(fake).finished.outcome.kind == Kind::Split && fake.stored->refusals == 0, "a gain kept the miss before it");
+  fake.stored.reset();
+  fake.with = [](uint32_t rows) { return rows / 33.0; };
+  static_cast<void>(run(fake));
+  fake.prepare = []() -> AneMixersPrepared { throw ane::Refused("it does not compile"); };
+  const MixersRun second = run(fake);
+  require(second.finished.outcome.kind == Kind::Unavailable && fake.stored->refusals == 2 &&
+              second.log.find(kLeft) != std::string::npos,
+          "a second miss: " + second.log);
+  const MixersRun third = run(fake);
+  require(third.start.outcome.kind == Kind::Unavailable && !third.start.plan && !fake.prepared &&
+              third.start.outcome.context == contextWith(0),
+          "a third start set the split up again: " + third.log);
+}
+
+// A failure that is no refusal leaves the GPU alone and counts nothing.
+void testMixersThatFail() {
+  FakeMixers fake;
+  fake.prepare = []() -> AneMixersPrepared { throw std::runtime_error("the service did not answer"); };
+  const MixersRun failed = run(fake);
+  require(failed.finished.outcome.kind == Kind::Unavailable && !fake.stored, "a failure was counted: " + failed.log);
+}
+
+// The split comes out of the K/V, not out of the context asked for or the requests that run at once.
+void testMixersBesideTheContext() {
+  FakeMixers fake;
+  fake.bytes = kGiB;
+  const uint32_t all = contextWith(0);
+  const MixersRun asked = run(fake, 640.0, {}, {.tokens = all});
+  require(asked.start.outcome.kind == Kind::Refused && !asked.start.plan &&
+              asked.start.outcome.reason == "the plan with it does not hold the context asked for",
+          "a split took the context asked for: " + asked.log);
+  const uint32_t left = contextWith(fake.bytes);
+  require(asked.start.outcome.context == left &&
+              asked.log.find("pass --max-context " + std::to_string(left) + " or less to run it") != std::string::npos,
+          "the start advises another context than the split leaves: " + asked.log);
+  require(run(fake, 640.0, {}, {.tokens = contextWith(fake.bytes)}).finished.outcome.kind == Kind::Split,
+          "a split beside the context asked for was refused");
+  fake.bytes = 64 * kGiB;
+  require(run(fake).start.outcome.kind == Kind::Refused, "a split no plan holds was set up");
+}
+
+// What takes no split says why, and a target without one says nothing.
+void testMixersNotTaken() {
+  FakeMixers fake;
+  fake.unsupported = "its experts stream";
+  const MixersRun unsupported = run(fake);
+  require(unsupported.start.outcome.kind == Kind::Unsupported &&
+              unsupported.log.find("The GPU runs the prefill's mixers alone: its experts stream.") != std::string::npos,
+          "an unsupported target: " + unsupported.log);
+  fake.unsupported.clear();
+  const MixersRun off = run(fake, 640.0, {.enabled = false});
+  require(off.start.outcome.kind == Kind::Off && !off.start.plan, "--disable-ane set a split up: " + off.log);
+  fake.unavailable = "no interface";
+  require(run(fake).start.outcome.kind == Kind::Unsupported, "a Mac without the interface set a split up");
+  fake.layers = 0;
+  require(run(fake).log.empty(), "a target without mixers to split logs one");
+}
+
 } // namespace
 
 int main() {
@@ -1655,10 +1830,16 @@ int main() {
     testARefitPastTheLimitTakesTheUnitsWithin();
     testAGivenSharePastTheLimitTakesTheUnitsWithin();
     testSharesWithinTheLimitAreUnchanged();
-    std::cout << "ane ffn startup tests passed\n";
+    testMixersCalibrate();
+    testMixersGiven();
+    testMixersWithoutAGain();
+    testMixersThatFail();
+    testMixersBesideTheContext();
+    testMixersNotTaken();
+    std::cout << "ane split startup tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {
-    std::cerr << "ane ffn startup tests failed: " << error.what() << '\n';
+    std::cerr << "ane split startup tests failed: " << error.what() << '\n';
     return EXIT_FAILURE;
   }
 }

@@ -17,7 +17,14 @@ import sys
 from pathlib import Path
 
 # The kernels only prefill or the towers run.
-OTHER_PATHS = ("*prefill*", "vision_*", "dense_*", "norm_layer", "ane_ffn_*")
+OTHER_PATHS = (
+    "*prefill*",
+    "vision_*",
+    "dense_*",
+    "norm_layer",
+    "ane_ffn_*",
+    "ane_mixer_*",
+)
 # A function's header in the disassembly: its module's offset, then its name.
 HEADER = re.compile(r"^0x[0-9a-f]+ -- (.+):$", re.MULTILINE)
 # A symbol a module defines: a function, or an internal or private variable.

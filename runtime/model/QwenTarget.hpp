@@ -6,6 +6,8 @@
 #include "SpilledKvReads.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
+#include "ops/AneFfn.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/GDN.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
@@ -25,10 +27,6 @@
 #include <type_traits>
 #include <variant>
 #include <vector>
-
-namespace splash::ops {
-class AneFfn;
-} // namespace splash::ops
 
 namespace splash::kv {
 class PageStorage;
@@ -96,6 +94,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   // The most rows of a prompt command, and of a run of a layer's expert passes: past a chunk's, for each two chunks.
   uint32_t commandRows = ExecutionLimits::prefillTokenBudget, expertRows = ExecutionLimits::prefillTokenBudget;
+  // Whether two chunks may run their layers in turns, each resuming where the Neural Engine projected its input.
+  bool overlapsChunks = false;
   [[nodiscard]] bool joinsExperts() const noexcept { return expertRows > ExecutionLimits::prefillTokenBudget; }
   // Whether a history may reach sharded block selection, for which a decode step's scratch holds the passes.
   bool shardedSelection = true;
@@ -422,7 +422,7 @@ public:
                                                                    std::span<const QwenTargetPrefillChunk> chunks,
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                                    QwenPrefillLayers layers,
-                                                                   ops::AneFfn *aneFfn = nullptr) = 0;
+                                                                   ops::AneSplit *aneSplit = nullptr) = 0;
   // For warmup: adds what only a capture inside a sequence's rows runs, after the first row of a sequence.
   virtual void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
                                 metal::MetalBuffer captured) const;
@@ -500,6 +500,11 @@ protected:
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
+    // Where two chunks take turns: the split that projects their mixers' inputs, and this one's place.
+    ops::AneMixers *aneMixers = nullptr;
+    uint32_t chunk = 0;
+    // Whether the mixer input written next goes to the Neural Engine, which reads plain rows.
+    bool handsInput = false;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The layer's rows that something reads, ascending; empty for all. State writes run on every row, output on these.
@@ -528,16 +533,19 @@ protected:
   [[nodiscard]] std::vector<Step> prefillSteps(metal::CommandGraph &graph,
                                                std::span<const QwenTargetPrefillChunk> chunks,
                                                const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                               QwenPrefillLayers layers, ops::AneFfn *aneFfn) const {
-    ops::AneFfn *split = splitOf(chunks, layers, aneFfn);
+                                               QwenPrefillLayers layers, ops::AneSplit *aneSplit) const {
+    ops::AneSplit *const split = splitOf(chunks, layers, aneSplit);
     requirePrefill(chunks, kv, layers);
     std::vector<Step> steps;
     steps.reserve(chunks.size());
     for (const QwenTargetPrefillChunk &chunk : chunks)
-      steps.push_back(Step{prefillStep(graph, chunk, kv, spilled, split)});
+      steps.push_back(Step{prefillStep(graph, chunk, kv, spilled, split ? split->ffn() : nullptr)});
     for (Step &step : steps) {
       step.alone = steps.size() == 1;
-      step.ownScratch = step.alone || geometry_.joinsExperts();
+      step.aneMixers = split ? split->mixers() : nullptr;
+      step.chunk = static_cast<uint32_t>(&step - steps.data());
+      // Chunks that take turns end each with nothing pending in the branches they share.
+      step.ownScratch = step.alone || step.aneMixers || geometry_.joinsExperts();
     }
     return steps;
   }
@@ -551,6 +559,8 @@ protected:
       step.attentionLayer = geometry_.attentionLayersBefore(range.first);
       step.gdnLayer = range.first - step.attentionLayer;
     }
+    if (ops::AneMixers *const mixers = steps.size() == ops::AneMixers::kChunks ? steps.front().aneMixers : nullptr)
+      return addOverlappedLayers(steps, layers, range, *mixers);
     // A full chunk's rows and the next's lie one after another in every tensor the expert passes bind.
     std::vector<Step> joined;
     std::vector<size_t> ends;
@@ -608,6 +618,38 @@ protected:
     }
     return outputs;
   }
+  // Two chunks run a layer in turns, the first ahead, as the second scans and attends from the state and the K/V it
+  // leaves there. A turn ends with the next mixer's input, which the Neural Engine projects during the other's turn;
+  // the first layer's stays on the GPU, which would only wait for it. A turn leaves nothing in the scratch the chunks
+  // share: it takes its layer's input and, after the last layer, its output too.
+  template <class Step, class Layers>
+  [[nodiscard]] std::vector<metal::MetalBuffer> addOverlappedLayers(std::span<Step> steps, const Layers &layers,
+                                                                    QwenPrefillLayers range,
+                                                                    ops::AneMixers &mixers) const {
+    std::vector<metal::MetalBuffer> outputs;
+    for (uint32_t index = range.first; index < range.end; ++index)
+      for (Step &step : steps) {
+        if (index == range.first) {
+          step.handsInput = false;
+          layers.addPrefillMixerInput(step, index);
+        }
+        layers.addPrefillLayer(step, index);
+        if (const ops::BlockMoeWeights *ffn = layers.moe(index)) {
+          ops::MoE::addRouting(step.graph, step.ffn, *ffn, *step.moe);
+          layers.addPrefillExperts(step, index);
+        }
+        layers.addPrefillLayerEnd(step, index);
+        if (index + 1 < range.end) {
+          step.handsInput = true;
+          layers.addPrefillMixerInput(step, index + 1);
+          mixers.hand(step.graph, index + 1, step.chunk, step.buffers.normalized, step.rows);
+        } else if (range.end == geometry_.layers) {
+          requireLayerPartition(step.gdnLayer, step.attentionLayer);
+          outputs.push_back(layers.addPrefillEnd(step));
+        }
+      }
+    return outputs;
+  }
   // Throws unless the shared attention compiles the geometry's heads, KV layout, output gate and RoPE.
   void requireSharedAttention() const;
   // Throws unless the family's drafts read what the target captures and embeds for them.
@@ -628,6 +670,11 @@ protected:
 
   // A family whose mixers' inputs the Neural Engine may project writes them here, ahead of their layer.
   void addPrefillMixerInput(PrefillStep &, uint32_t) const {}
+  // The layout in which the step reads the next mixer's input rows.
+  [[nodiscard]] ops::LinearInput mixerInput(const PrefillStep &step, const ops::Projection &projection) const;
+  // A mixer's input projection of the normalized rows, from the Neural Engine where the step handed them over.
+  void addMixerProjection(PrefillStep &step, const ops::Projection &projection, ops::PreparedInput normalized,
+                          const metal::MetalBuffer &projected) const;
   // `normalized` must have the input projection's layout; `blocks` holds one list per sequence.
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;
@@ -690,8 +737,8 @@ private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
                       QwenPrefillLayers layers) const;
   // Null where the split does not take the command of `chunks`.
-  [[nodiscard]] ops::AneFfn *splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
-                                     ops::AneFfn *aneFfn) const;
+  [[nodiscard]] ops::AneSplit *splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
+                                       ops::AneSplit *aneSplit) const;
   [[nodiscard]] PrefillStep prefillStep(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
                                         const kv::PageStorage &kv, SpilledKvReads &spilled,
                                         ops::AneFfn *aneFfn) const;

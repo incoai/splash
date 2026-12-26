@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ops/Vision.hpp"
-#include "engine/AneFfnStartup.hpp"
+#include "engine/AneSplitStartup.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/Cache.hpp"
 #include "engine/CacheDirectory.hpp"
@@ -138,7 +138,7 @@ struct RuntimeResourcesConfig {
   // Whether 16-bit projections load as Q8_0. It changes the weights' manifest, and so the persistent cache's directory.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
   // A benchmark reuses the first round's split, so that rounds repeat one another.
-  AneFfnSetting aneFfn;
+  AneSplitSetting aneFfn;
   // The context the server's first engine served, which a relaunched engine should serve again; zero for a first start.
   uint32_t relaunchContext = 0;
   // Reads the current pressure level; Normal without it.
@@ -232,17 +232,21 @@ public:
   [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept {
     return cacheIdentity_;
   }
-  // The Neural Engine's larger share of the prefill FFN, and the fewest rows a command needs to use it; 0 for none.
-  [[nodiscard]] double aneFfnShare() const noexcept {
-    using Steps = ops::AneFfn::Steps;
-    return aneFfn_ ? std::max(aneFfn_->share(Steps::One), aneFfn_->share(Steps::Two)) : 0.0;
+  // The Neural Engine's largest share of what its split shares, and the fewest rows a command needs to use it; 0 for
+  // none.
+  [[nodiscard]] double aneSplitShare() const noexcept { return aneSplit_ ? aneSplit_->largestShare() : 0.0; }
+  [[nodiscard]] uint32_t aneSplitMinimumRows() const noexcept { return aneSplit_ ? aneSplit_->minimumRows() : 0; }
+  // How the split multiplies its share, as the start's log says it; empty without one.
+  [[nodiscard]] std::string_view aneSplitArithmetic() const noexcept {
+    if (!aneSplit_) return "";
+    return aneSplit_->mixers() ? "; the Neural Engine projects the prefill's mixer inputs in fp16"
+                               : "; the Neural Engine FFN split multiplies its share in int8";
   }
-  [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept { return aneFfn_ ? aneFfn_->minimumRows() : 0; }
-  [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
-  // True until a full chunk ran on the GPU alone, whose GPU time finishAneFfn takes; the split then serves.
-  [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
-  void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
-  [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
+  [[nodiscard]] const AneSplitOutcome &aneSplitOutcome() const noexcept { return aneSplitOutcome_; }
+  // True until a full chunk ran on the GPU alone, whose GPU time finishAneSplit takes; the split then serves.
+  [[nodiscard]] bool aneSplitPending() const noexcept { return aneSplitPending_.has_value(); }
+  void finishAneSplit(double prefillMilliseconds, model::RuntimeModel &runtime);
+  [[nodiscard]] AneSplitSnapshot aneSplitSnapshot() const;
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
@@ -272,7 +276,7 @@ private:
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+                   AneSplitStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
                    model::VerifyRows verifyRows);
@@ -298,12 +302,12 @@ private:
   std::unique_ptr<DiskSpace> diskSpace_;
   std::unique_ptr<KvPool> kvPool_;
   std::unique_ptr<engine::Cache> cache_;
-  std::unique_ptr<ops::AneFfn> aneFfn_;
+  std::unique_ptr<ops::AneSplit> aneSplit_;
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
   ReleasableMemory releasableMemory_;
-  AneFfnOutcome aneFfnOutcome_;
-  std::optional<AneFfnStart> aneFfnPending_;
+  AneSplitOutcome aneSplitOutcome_;
+  std::optional<AneSplitStart> aneSplitPending_;
   kv::Format kvFormat_;
   std::string buildId_;
   std::function<bool()> cancelled_;
@@ -327,5 +331,9 @@ struct AneFfnTiming final {
 [[nodiscard]] AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                                       const ops::ExecutionPlans &operators, kv::Format format,
                                       std::string_view buildId, AneFfnTiming timing);
+// The same of the mixers' split, timed on `runtime`, which only finishAneMixers needs.
+[[nodiscard]] AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
+                                            const ops::ExecutionPlans &operators, std::string_view buildId,
+                                            std::function<bool()> cancelled, model::RuntimeModel *runtime = nullptr);
 
 } // namespace splash::engine
