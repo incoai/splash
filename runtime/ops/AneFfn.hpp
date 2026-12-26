@@ -1,10 +1,9 @@
 #pragma once
 
-#include "ane/Handoff.hpp"
 #include "ane/Program.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
-#include "ops/AneFfnCalibration.hpp"
+#include "ops/AneSplit.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
@@ -23,9 +22,8 @@ namespace ane_ffn {
 class Measurement;
 } // namespace ane_ffn
 
-// A prefill command's dense FFN split by intermediate channel between the GPU and the Neural Engine. Any failure of
-// the ANE's work stops the split for the life of the process, and the caller reruns the command on the GPU alone.
-class AneFfn final {
+// A prefill command's dense FFN split by intermediate channel between the GPU and the Neural Engine.
+class AneFfn final : public AneSplit {
 public:
   // The program has a function every kProgramStep rows; a step runs on the smallest that holds it.
   static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
@@ -44,8 +42,6 @@ public:
   enum class Steps : uint8_t { One, Two };
   // A post norm is nonlinear in the whole output, so it runs once join() has added the ANE's part.
   enum class End : uint8_t { Residual, PostNorm };
-  // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
-  static constexpr uint32_t kMostInFlight = 127;
   // A command's last layer runs on the GPU alone.
   [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
     return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
@@ -66,8 +62,7 @@ public:
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
          Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks = std::nullopt,
          End end = End::Residual);
-  AneFfn(const AneFfn &) = delete;
-  AneFfn &operator=(const AneFfn &) = delete;
+  ~AneFfn() override { settle(); }
 
   // Why the split does not take `layers`, or null when it does.
   [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers);
@@ -88,37 +83,21 @@ public:
 
   // The fraction of intermediate channels the ANE takes; 0 for a kind the split takes none of.
   [[nodiscard]] double share(Steps steps) const noexcept;
-  [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
-  [[nodiscard]] uint32_t minimumRows() const noexcept;
+  [[nodiscard]] uint32_t minimumRows() const noexcept override;
+  [[nodiscard]] uint32_t mostRows() const noexcept override { return kMaximumRows; }
   [[nodiscard]] const Rows &rows() const noexcept { return rows_; }
   // Throws std::invalid_argument for rows its shares and functions do not hold.
   void setRows(Rows rows);
-  // Until this is called, losing to the GPU alone neither pauses nor stops the split.
-  void setBreaker(ane_ffn::Breaker breaker, AwakeClock::duration pause = ane_ffn::Pause::kLength) noexcept {
-    breaker_ = std::move(breaker);
-    pause_ = ane_ffn::Pause(pause);
-  }
-
-  // Over the commands finish() found split; the milliseconds are the Neural Engine's.
-  struct Served final {
-    uint64_t commands = 0, evaluations = 0;
-    double milliseconds = 0.0;
-  };
-  [[nodiscard]] const Served &served() const noexcept { return served_; }
 
   // Checks every function against the GPU alone, overwriting `ffn` and `hidden`, and returns the largest error.
   // Throws ane::Refused, which stops the split, if that passes its bound or the ANE's work fails.
   [[nodiscard]] double verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
                               const std::array<metal::MetalBuffer, 2> &hidden);
 
-  // False while the split pauses and once it stopped.
-  [[nodiscard]] bool splits(uint32_t rows) const;
   [[nodiscard]] Steps steps(uint32_t rows) const noexcept;
-  [[nodiscard]] uint32_t firstStepRows(uint32_t rows) const;
-  [[nodiscard]] bool retired() const { return handoff_.retired(); }
-  [[nodiscard]] std::string reason() const { return handoff_.reason(); }
+  [[nodiscard]] uint32_t firstStepRows(uint32_t rows) const override;
 
-  // False once the split stopped.
+  bool begin(uint32_t rows) override { return begin(steps(rows)); }
   bool begin(Steps steps);
   // Each step adds its layers in order from layer 0, the steps of a layer in turn, and joins each before its next.
   // output = residual + FFN, or with `postNorm` residual += postNorm(FFN) in place.
@@ -126,15 +105,6 @@ public:
            metal::MetalBuffer output, uint32_t rows, const PostNorm *postNorm = nullptr);
   // Joins a step of the command, if not joined: waits for its ANE evaluation and adds its part to the output.
   void join(metal::CommandGraph &graph, uint32_t step = 0);
-  // Submits the command, then starts its evaluations; a submission that throws stops the split.
-  [[nodiscard]] metal::CommandTicket commit(const metal::CommandGraph &graph, metal::CommandCompletion completion);
-  // After the command committed last completed: false if its ANE work failed, so that its outputs are unusable.
-  [[nodiscard]] bool finish(const metal::CommandTiming &timing = {});
-
-  // Between commands: unloads the program, not the split's memory. True once unloaded; a failure stops the split.
-  [[nodiscard]] bool release();
-  // Loads the program release() unloaded; one that does not load stops the split.
-  void restore() noexcept;
 
 private:
   friend class ane_ffn::Measurement;
@@ -186,11 +156,6 @@ private:
     uint32_t rows = 0;
     std::array<std::vector<ane::Program::Binding>, 2> bindings;
   };
-  // Starts once the event reaches `ready`, and raises it to `done`.
-  struct Job final {
-    uint32_t evaluation, set, step;
-    uint64_t ready, done;
-  };
   // `done` is none for the GPU's part alone; `residual` is the post norm's, where there is one.
   struct Join final {
     metal::MetalBuffer output;
@@ -229,12 +194,8 @@ private:
   void addPack(metal::CommandGraph &graph, const metal::MetalBuffer &normalized, uint32_t rows, uint32_t step) const;
   void addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const;
   [[nodiscard]] metal::MetalBuffer rowScales(const Share &share, uint32_t layer, Matrix matrix) const;
-  void queue(const Job &job);
-  // finish() without its log line and judgment; none if the command failed, which stops the split.
-  [[nodiscard]] std::optional<ane::Handoff::Ran> completed();
-  void warnStopped();
+  void requireJoined() const override;
 
-  metal::MetalBackend &backend_;
   const Linear linear_;
   End end_;
   // Of the most units of the shares.
@@ -243,27 +204,12 @@ private:
   Rows rows_;
   std::vector<std::array<Planes, 3>> planes_;
   Memory memory_;
-  std::unique_ptr<ane::Program> program_;
   // None for a kind the split takes none of.
   std::array<std::optional<Share>, 2> shares_;
   Steps steps_ = Steps::One;
   // Of the command being encoded; `pending_` holds each step's add until join() encodes it.
-  std::vector<Job> jobs_;
-  uint32_t layersAdded_ = 0, layersStaged_ = 0;
+  uint32_t layersStaged_ = 0;
   std::array<std::optional<Join>, ane::Handoff::kLanes> pending_;
-  // Of the command committed last; the rows are its evaluations' function rows over a layer.
-  uint32_t committedLayers_ = 0, committedEvaluations_ = 0, committedRows_ = 0;
-  ane_ffn::Breaker breaker_;
-  ane_ffn::Pause pause_;
-  Served served_;
-  // A command committed jobs that finish() has not judged.
-  bool unfinished_ = false;
-  // From a release() that unloaded the program until restore().
-  bool released_ = false;
-  bool warned_ = false;
-  uint64_t allocatedBytes_ = 0;
-  // Destroyed first: it waits for the evaluations the ANE has not reported.
-  ane::Handoff handoff_;
 };
 
 } // namespace splash::ops

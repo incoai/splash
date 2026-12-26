@@ -3395,7 +3395,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   if (impl_->aneFfn) {
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
+    impl_->aneFfn->begin(rows);
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
