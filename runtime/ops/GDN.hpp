@@ -183,8 +183,9 @@ public:
   // SPLASH_GDN_DECODE_SIMDGROUPS.
   [[nodiscard]] static uint32_t decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
                                                  uint32_t ownCoreSimdgroups) noexcept;
-  // Writes the state after the retained path's first `rows` rows, bit for bit what the lane's next step would hold. A
-  // path of fewer rows leaves the fold as it was; without `codes` the fold keeps the state's own format.
+  // Writes the state after the retained path's first `rows` rows, bit for bit what the lane's next step would hold.
+  // Zero selects the whole path. An empty or too-short path leaves the fold untouched; without `codes` the fold
+  // keeps the state's own format.
   static void addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,
                       uint32_t layers, uint32_t rows, GdnStateStrides state, uint64_t codesLayerBytes,
                       bool codes = true);

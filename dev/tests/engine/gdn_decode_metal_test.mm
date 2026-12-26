@@ -1809,13 +1809,12 @@ void rejectsInvalid(MetalBackend &backend) {
       "lane table holds 8 buffers, needs 4", "a GDN decode took the cells of other lanes than its step's");
   rejects([&] { (void)cellTable(std::span(fixture.current).first(2), std::span(fixture.next).first(1)); },
           "a lane table's sets hold the same lanes", "a lane table of sets of other lanes was built");
-  // A fold takes one to all of a step's rows of every layer, into a cell whose layers each hold a layer's codes.
+  // A fold cannot exceed a step's rows or write past a layer's codes.
   const MetalBuffer retainedRows = sharedBuffer(backend, 4);
   const GdnFoldBuffers fold{fixture.next[0].state, fixture.next[0].tape, retainedRows, fixture.current[0].state};
   const uint64_t codes = fixture.cell.layout.cachedRecurrentLayerBytes();
-  for (const uint32_t rows : {0U, kRows + 1})
-    rejects([&] { GDN::addFold(graph, fold, shape, kLayers, rows, fixture.cell.strides(), codes); },
-            "invalid GDN fold geometry", "a fold of no rows or more than a step's was accepted");
+  rejects([&] { GDN::addFold(graph, fold, shape, kLayers, kRows + 1, fixture.cell.strides(), codes); },
+          "invalid GDN fold geometry", "a fold of more than a step's rows was accepted");
   rejects(
       [&] {
         const uint64_t layer = state_codec_layer_bytes(shape.valueHeads * kHeadDim, kHeadDim);
@@ -1904,7 +1903,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
                  cell.strides(), cell.recurrentLayerBytes, false);
     addStep(graph, current, next, first);
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
-    if (std::popcount(retained) < static_cast<int>(rows)) {
+    if (!retained || std::popcount(retained) < static_cast<int>(rows)) {
       require(std::all_of(bytes(fold, 0), bytes(fold, cached), [](uint8_t byte) { return byte == 0xA5; }) &&
                   std::all_of(bytes(exactFold, 0), bytes(exactFold, cell.bytes),
                               [](uint8_t byte) { return byte == 0xA5; }),
@@ -1938,6 +1937,8 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
     for (const uint32_t count : {rows - 1, rows, kRows})
       check(rows, chainPath(count), chainPath(rows),
             what + " of " + std::to_string(rows) + " rows, " + std::to_string(count) + " retained");
+  for (uint32_t count = 0; count <= kRows; ++count)
+    check(0, chainPath(count), chainPath(count), what + " dynamic chain, " + std::to_string(count) + " retained");
   // A tree whose deepest path skips a branch at every third row: the fold must take the path's rows, not the first.
   static_assert(kRows == 16, "the tree's rows");
   const BlockTree branched{{0, 0, 0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14}};
@@ -1948,6 +1949,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   const std::vector<uint32_t> deepest = branched.path(kRows - 1);
   for (uint32_t rows = 1; rows <= deepest.size(); ++rows) {
     const uint32_t first = branched.ancestors(deepest[rows - 1]);
+    check(0, first, first, what + " dynamic branched path, " + std::to_string(rows) + " retained");
     for (const uint32_t retained : {rows > 1 ? branched.ancestors(deepest[rows - 2]) : 0U, first,
                                     branched.ancestors(deepest.back())})
       check(rows, retained, first,
