@@ -56,6 +56,11 @@ std::string_view moduleName(Module module) {
   return kModuleCount > index ? kModuleNames[index] : "lm_head";
 }
 
+std::string label(uint32_t layer, Module module) {
+  return module == Module::LmHead ? std::string("lm_head")
+                                  : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
+}
+
 // A dense view of a shared expert's segment, to attach its update to.
 ops::Projection sharedProjection(const ops::QuantizedSegment &segment) {
   return ops::Projection(segment.outputSize, segment.inputSize, ops::BlockWeights{{segment}});
@@ -181,8 +186,8 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module)}];
     const SourceTensor *&slot = isA ? tensors.a : tensors.b;
     if (slot)
-      throw WeightStoreError("LoRA adapter holds duplicate " + std::string(isA ? "A" : "B") + " tensor for layer " +
-                             std::to_string(layer) + " " + std::string(moduleName(module)));
+      throw WeightStoreError("LoRA adapter holds duplicate " + std::string(isA ? "A" : "B") + " tensor for " +
+                             label(layer, module));
     // Both tensors must match the same PEFT name, hence the same rank and alpha patterns.
     if (!tensors.name.empty() && tensors.name != peftName)
       throw WeightStoreError("LoRA adapter A and B name different modules: " + tensors.name + " and " + peftName);
@@ -197,9 +202,8 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
                            ", each of a decoder layer but lm_head): " + strayNames(strays));
   for (const auto &[key, tensors] : modules)
     if (!tensors.a || !tensors.b)
-      throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": layer " +
-                             std::to_string(key.first) + " " +
-                             std::string(moduleName(static_cast<Module>(key.second))));
+      throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": " +
+                             label(key.first, static_cast<Module>(key.second)));
   if (modules.empty()) throw WeightStoreError("LoRA adapter holds no modules");
   return modules;
 }
@@ -271,11 +275,6 @@ struct UpdatePlan final {
     return paddedRank(largest);
   }
 };
-
-std::string label(uint32_t layer, Module module) {
-  return module == Module::LmHead ? std::string("lm_head")
-                                  : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
-}
 
 // The projections are in the order of their first module, which fixes the buffer's layout and so
 // the fingerprint.
