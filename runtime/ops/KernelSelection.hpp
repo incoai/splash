@@ -2,6 +2,7 @@
 
 // Internal to ops: other code plans through Linear and ExecutionPlans.
 
+#include "ops/GDN.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -96,5 +97,8 @@ inline constexpr uint32_t kInt8PassRoutesPerExpert = 6, kInt8GateUpRoutesPerExpe
 [[nodiscard]] MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations,
                                   StepKind step, const MoeShape &shape, uint32_t routerFormat,
                                   uint32_t rows) noexcept;
+// Narrow (_r8) and wide (_r16) simdgroups per threadgroup for GDN decode over `lanes` lanes.
+[[nodiscard]] GdnDecodeSimdgroups selectGdnDecodeSimdgroups(const KernelCalibration &calibration,
+                                                            const GdnShape &shape, uint32_t lanes) noexcept;
 
 } // namespace splash::ops

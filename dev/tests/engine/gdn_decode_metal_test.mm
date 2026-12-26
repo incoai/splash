@@ -9,6 +9,7 @@
 #include "metal/abi/GDN.h"
 #include "model/StateLayout.hpp"
 #include "ops/GDN.hpp"
+#include "ops/KernelSelection.hpp"
 #include "ops/LaneRows.hpp"
 
 #include "LinearInputReference.hpp"
@@ -1665,7 +1666,7 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
             << uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2 << " hidden values of the second off by rounding\n";
 }
 
-// Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what those of eight leave, bit for bit, over three
+// Threadgroups of sixteen simdgroups (selectGdnDecodeSimdgroups) leave what those of eight leave, bit for bit, over three
 // steps of random trees on even lanes and chains on odd ones.
 void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
                        LinearInput layout, uint32_t lanes, uint32_t cap) {
@@ -1755,18 +1756,52 @@ void rejectsInvalid(MetalBackend &backend) {
                        fixture.cell.strides(), GdnHeadOrder::Grouped, LinearInput::Plain);
       },
       "invalid GDN shape", "an inconsistent GDN shape was accepted");
-  for (const uint32_t simdgroups : {0U, 4U, 12U, 32U})
+  for (const GdnDecodeSimdgroups simdgroups :
+       {GdnDecodeSimdgroups(0U), GdnDecodeSimdgroups(4U), GdnDecodeSimdgroups(12U), GdnDecodeSimdgroups(32U),
+        GdnDecodeSimdgroups(8U, 12U), GdnDecodeSimdgroups(4U, 16U)})
     rejects(
         [&] {
           GDN::addDecode(graph, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(), GdnHeadOrder::Grouped,
                          LinearInput::Plain, simdgroups);
         },
         "invalid GDN decode geometry", "a GDN decode of neither 8 nor 16 simdgroups was accepted");
-  // Sixteen where a step's threadgroups, a value head of a lane each, are no more than the cores.
+  // Split {8, 16} routes narrow (<= 8 rows) to 8 simdgroups without _sg16/_r16, and wide (> 8 rows from
+  // either laneCap or pendingPaths popcount) to 16 simdgroups with _sg16 and _r16.
+  {
+    const auto checkDispatch = [&](uint32_t cap, uint32_t path, bool expectWide, const char *label) {
+      CommandGraph splitGraph;
+      GdnDecodeBuffers buffers = fixture.decodeBuffers(0);
+      const std::array<uint32_t, 1> paths{path};
+      buffers.laneCap = cap;
+      buffers.pendingPaths = paths;
+      (void)GDN::addDecode(splitGraph, buffers, shape, 0, fixture.cell.strides(), GdnHeadOrder::Grouped,
+                           LinearInput::Plain, GdnDecodeSimdgroups(8U, 16U));
+      const auto &d = splitGraph.dispatches().front();
+      const bool hasSg16 = d.pipelineName.find("_sg16") != std::string::npos;
+      const bool hasR16 = d.pipelineName.find("_r16") != std::string::npos;
+      require(hasSg16 == expectWide && hasR16 == expectWide &&
+                  d.threadsPerThreadgroup.x == (expectWide ? 16U : 8U) * 32U,
+              std::string("split GdnDecodeSimdgroups{8, 16} ") + label + " dispatched " + d.pipelineName +
+                  " with " + std::to_string(d.threadsPerThreadgroup.x) + " threads");
+    };
+    checkDispatch(8U, 0x0FFU, false, "narrow cap=8 path=8");
+    checkDispatch(16U, 0x0FFU, true, "wide cap=16 path=8");
+    checkDispatch(8U, 0x1FFU, true, "wide cap=8 path=9");
+  }
+  // Sixteen where a step's threadgroups fit in one wave, and for wide (_r16) kernels up to two waves on Apple10/11.
   const GdnShape vh32{16, 32, 128, 8192, 12544};
-  require(GDN::decodeSimdgroups(vh32, 1, 32, 16) == 16 && GDN::decodeSimdgroups(vh32, 2, 32, 16) == 8 &&
-              GDN::decodeSimdgroups(vh32, 1, 20, 16) == 8 && GDN::decodeSimdgroups(vh32, 2, 80, 16) == 16 &&
-              GDN::decodeSimdgroups(vh32, 1, 32, 8) == 8,
+  const auto cal = [](uint32_t family, uint32_t cores) {
+    splash::DeviceCapabilities cap;
+    cap.appleGpuFamily = family;
+    cap.gpuCoreCount = cores;
+    return KernelCalibration::of(cap);
+  };
+  require(selectGdnDecodeSimdgroups(cal(10, 32), vh32, 1) == GdnDecodeSimdgroups(16, 16) &&
+              selectGdnDecodeSimdgroups(cal(10, 32), vh32, 2) == GdnDecodeSimdgroups(8, 16) &&
+              selectGdnDecodeSimdgroups(cal(10, 20), vh32, 1) == GdnDecodeSimdgroups(8, 16) &&
+              selectGdnDecodeSimdgroups(cal(10, 20), vh32, 2) == GdnDecodeSimdgroups(8, 8) &&
+              selectGdnDecodeSimdgroups(cal(10, 80), vh32, 2) == GdnDecodeSimdgroups(16, 16) &&
+              selectGdnDecodeSimdgroups(cal(9, 32), vh32, 1) == GdnDecodeSimdgroups(8, 8),
           "the GDN decode simdgroups law missed a step's share of the cores");
   // A lane cap of no rows or past a verify block's, and fewer rows than lanes.
   for (const auto &[cap, rows] : {std::pair{0U, kRows}, std::pair{kRows + 1, kRows}, std::pair{kRows, 0U}})

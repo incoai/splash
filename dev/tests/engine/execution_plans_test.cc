@@ -65,9 +65,10 @@ AttentionWorkspace workspaceOf(AttentionWorkspace stride, uint32_t lanes) {
   return {stride.partialsBytes * lanes, stride.statisticsBytes * lanes};
 }
 
-DeviceCapabilities device(uint32_t family = 10) {
+DeviceCapabilities device(uint32_t family = 10, uint32_t cores = 0) {
   DeviceCapabilities value;
   value.appleGpuFamily = family;
+  value.gpuCoreCount = cores;
   return value;
 }
 template <typename Workspace, size_t N>
@@ -692,6 +693,70 @@ void quadsKernelsRefuseOtherLanes() {
           "a row of quads does not plan INT8 queries");
 }
 
+// Two-wave wide GDN decode (_r16, 25.25 KiB TG SRAM = 1 TG/core) takes 16 simdgroups on Apple10/11
+// when cores < valueHeads * lanes <= 2 * cores, while narrow _r8 (<= 8 rows) and deeper multi-wave grids keep 8.
+void gdnTwoWaveWideSimdgroups() {
+  const GdnShape vh32{16, 32, 128, 8192, 12544};
+  const GdnShape vh48{16, 48, 128, 10240, 16640};
+  const GdnShape vh64{16, 64, 128, 12288, 20736};
+
+  for (const uint32_t family : {10U, 11U}) {
+    // 40-core M5 Max class: vh=32 B=1 (32 <= 40) -> {16, 16}; vh=48 B=1 (48 in (40, 80]) -> {8, 16};
+    // vh=32 B=2 (64 in (40, 80]) -> {8, 16}; vh=64 B=1 (64 in (40, 80]) -> {8, 16};
+    // vh=48 B=2 (96 > 80) -> {8, 8}; vh=32 B=3 (96 > 80) -> {8, 8}.
+    const ExecutionPlans cores40(device(family, 40), Int8Activations::On);
+    require(cores40.gdnDecodeSimdgroups(vh32, 1) == GdnDecodeSimdgroups(16, 16),
+            "single-wave GDN decode did not keep 16 simdgroups for both narrow and wide");
+    require(cores40.gdnDecodeSimdgroups(vh48, 1) == GdnDecodeSimdgroups(8, 16),
+            "two-wave vh=48 B=1 did not select 8 narrow / 16 wide simdgroups");
+    require(cores40.gdnDecodeSimdgroups(vh32, 2) == GdnDecodeSimdgroups(8, 16),
+            "two-wave vh=32 B=2 did not select 8 narrow / 16 wide simdgroups");
+    require(cores40.gdnDecodeSimdgroups(vh64, 1) == GdnDecodeSimdgroups(8, 16),
+            "two-wave vh=64 B=1 did not select 8 narrow / 16 wide simdgroups");
+    require(cores40.gdnDecodeSimdgroups(vh48, 2) == GdnDecodeSimdgroups(8, 8),
+            "three-wave vh=48 B=2 did not fall back to 8 simdgroups");
+    require(cores40.gdnDecodeSimdgroups(vh32, 3) == GdnDecodeSimdgroups(8, 8),
+            "three-wave vh=32 B=3 did not fall back to 8 simdgroups");
+
+    // Exact boundary: threadgroups == 2 * cores (64 on 32 cores) takes {8, 16};
+    // threadgroups > 2 * cores (64 on 31 cores, and 96 on 32 cores) takes {8, 8}.
+    const ExecutionPlans cores32(device(family, 32), Int8Activations::On);
+    const ExecutionPlans cores31(device(family, 31), Int8Activations::On);
+    require(cores32.gdnDecodeSimdgroups(vh32, 1) == GdnDecodeSimdgroups(16, 16) &&
+                cores32.gdnDecodeSimdgroups(vh32, 2) == GdnDecodeSimdgroups(8, 16) &&
+                cores32.gdnDecodeSimdgroups(vh64, 1) == GdnDecodeSimdgroups(8, 16) &&
+                cores31.gdnDecodeSimdgroups(vh32, 2) == GdnDecodeSimdgroups(8, 8) &&
+                cores31.gdnDecodeSimdgroups(vh64, 1) == GdnDecodeSimdgroups(8, 8) &&
+                cores32.gdnDecodeSimdgroups(vh32, 3) == GdnDecodeSimdgroups(8, 8),
+            "32/31-core two-wave boundary did not match");
+    // 20-core Apple10/11: vh=48 B=1 (48 > 40) -> {8, 8}; vh=32 B=1 (32 in (20, 40]) -> {8, 16}.
+    const ExecutionPlans cores20(device(family, 20), Int8Activations::On);
+    require(cores20.gdnDecodeSimdgroups(vh32, 1) == GdnDecodeSimdgroups(8, 16) &&
+                cores20.gdnDecodeSimdgroups(vh48, 1) == GdnDecodeSimdgroups(8, 8),
+            "20-core two-wave boundary did not match");
+  }
+
+  // Apple9 stays at 8 simdgroups across single-, two-, and multi-wave grids.
+  const ExecutionPlans apple9(device(9, 40), Int8Activations::On);
+  require(apple9.gdnDecodeSimdgroups(vh32, 1) == GdnDecodeSimdgroups(8, 8) &&
+              apple9.gdnDecodeSimdgroups(vh48, 1) == GdnDecodeSimdgroups(8, 8) &&
+              apple9.gdnDecodeSimdgroups(vh32, 2) == GdnDecodeSimdgroups(8, 8) &&
+              apple9.gdnDecodeSimdgroups(vh48, 2) == GdnDecodeSimdgroups(8, 8),
+          "Apple9 did not stay at 8 simdgroups");
+
+  // GDN::decodeMostRows takes max(laneCap, popcount(pendingPaths)) and drives narrow vs wide selection.
+  const std::array<uint32_t, 2> narrowPaths{0x0FFU, 0x001U};
+  const std::array<uint32_t, 2> widePaths{0x1FFU, 0x001U};
+  require(GDN::decodeMostRows(8, narrowPaths) == 8 && GDN::decodeMostRows(8, widePaths) == 9 &&
+              GDN::decodeMostRows(16, narrowPaths) == 16,
+          "GDN::decodeMostRows did not combine laneCap and pendingPaths popcount");
+  const GdnDecodeSimdgroups split{8, 16};
+  require(split.valid() && split.forMostRows(8) == 8 && split.forMostRows(9) == 16 && split.forMostRows(16) == 16,
+          "GdnDecodeSimdgroups did not route narrow vs wide rows");
+  require(!GdnDecodeSimdgroups(4, 16).valid() && !GdnDecodeSimdgroups(8, 12).valid(),
+          "invalid GdnDecodeSimdgroups passed validation");
+}
+
 } // namespace
 
 int main() {
@@ -709,6 +774,7 @@ int main() {
     invalidLookupsAndContextEdges();
     relativeStepsStoreOnPagesOfTheirOwn();
     quadsKernelsRefuseOtherLanes();
+    gdnTwoWaveWideSimdgroups();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
                  "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";
     return 0;

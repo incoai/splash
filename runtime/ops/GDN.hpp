@@ -163,6 +163,26 @@ struct GdnOutputCodes final {
   uint32_t firstRow = 0;
 };
 
+// Simdgroups per threadgroup for narrow (_r8, <= SPLASH_GDN_NARROW_ROWS) and wide (_r16) GDN decode kernels.
+struct GdnDecodeSimdgroups final {
+  uint32_t narrow = SPLASH_GDN_DECODE_SIMDGROUPS;
+  uint32_t wide = SPLASH_GDN_DECODE_SIMDGROUPS;
+
+  constexpr GdnDecodeSimdgroups() noexcept = default;
+  constexpr GdnDecodeSimdgroups(uint32_t both) noexcept : narrow(both), wide(both) {}
+  constexpr GdnDecodeSimdgroups(uint32_t narrowSimdgroups, uint32_t wideSimdgroups) noexcept
+      : narrow(narrowSimdgroups), wide(wideSimdgroups) {}
+
+  [[nodiscard]] constexpr bool valid() const noexcept {
+    const auto supported = [](uint32_t sg) noexcept { return sg == SPLASH_GDN_DECODE_SIMDGROUPS || sg == 16; };
+    return supported(narrow) && supported(wide);
+  }
+  [[nodiscard]] constexpr uint32_t forMostRows(uint32_t mostRows) const noexcept {
+    return mostRows > SPLASH_GDN_NARROW_ROWS ? wide : narrow;
+  }
+  bool operator==(const GdnDecodeSimdgroups &) const noexcept = default;
+};
+
 class GDN final {
 public:
   // Captures must ascend. Each ends a run of the scan, where a bf16 state or a scan in blocks rounds as a prefill that
@@ -172,17 +192,16 @@ public:
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true,
                          GdnPrefillPlan plan = {}, const GdnOutputCodes &output = {});
+  // Most rows any lane's block or pending path holds in a decode step; picks narrow (_r8) vs wide (_r16).
+  [[nodiscard]] static uint32_t decodeMostRows(uint32_t laneCap, std::span<const uint32_t> pendingPaths);
   // Also writes the out-projection's `input` table into buffers.linearScratch when it is not Plain, and throws when
   // that cannot hold it. `simdgroups`, SPLASH_GDN_DECODE_SIMDGROUPS or 16, does not change the result.
   static PreparedInput addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                                  GdnShape shape, uint32_t layer,
                                  GdnStateStrides state,
                                  GdnHeadOrder order,
-                                 LinearInput input, uint32_t simdgroups = SPLASH_GDN_DECODE_SIMDGROUPS);
-  // `ownCoreSimdgroups` where each of the step's threadgroups gets a GPU core of its own, else
-  // SPLASH_GDN_DECODE_SIMDGROUPS.
-  [[nodiscard]] static uint32_t decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
-                                                 uint32_t ownCoreSimdgroups) noexcept;
+                                 LinearInput input,
+                                 GdnDecodeSimdgroups simdgroups = GdnDecodeSimdgroups{});
   // Writes the state after the retained path's first `rows` rows, bit for bit what the lane's next step would hold. A
   // path of fewer rows leaves the fold as it was; without `codes` the fold keeps the state's own format.
   static void addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,

@@ -251,15 +251,27 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   graph.alternate(gate);
 }
 
+uint32_t GDN::decodeMostRows(uint32_t laneCap, std::span<const uint32_t> pendingPaths) {
+  if (!laneCap || laneCap > SPLASH_TARGET_VERIFY_ROWS)
+    throw std::invalid_argument("invalid GDN decode geometry");
+  uint32_t most = laneCap;
+  for (const uint32_t path : pendingPaths) {
+    // A pending path starts with a step's anchor.
+    if ((path && !(path & 1)) || path >> SPLASH_TARGET_VERIFY_ROWS)
+      throw std::invalid_argument("invalid GDN decode tape");
+    most = std::max(most, static_cast<uint32_t>(std::popcount(path)));
+  }
+  return most;
+}
+
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
                              GdnStateStrides state, GdnHeadOrder order, LinearInput input,
-                             uint32_t simdgroups) {
+                             GdnDecodeSimdgroups simdgroups) {
   const uint32_t lanes = static_cast<uint32_t>(buffers.pendingPaths.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
-      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes ||
-      (simdgroups != SPLASH_GDN_DECODE_SIMDGROUPS && simdgroups != 16))
+      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes || !simdgroups.valid())
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   GDNDecodeBatchParams params{headFlags(shape, order),
@@ -275,15 +287,9 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   requireBytes(buffers.tree, uint64_t{rows} * sizeof(SplashTreeRow), "GDN tree rows");
   requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "GDN lane rows");
   // The kernel must hold every row of a lane's block and of its pending path.
-  uint32_t most = buffers.laneCap;
-  for (uint32_t lane = 0; lane < lanes; ++lane) {
-    const uint32_t path = buffers.pendingPaths[lane];
-    // A pending path starts with a step's anchor.
-    if ((path && !(path & 1)) || path >> SPLASH_TARGET_VERIFY_ROWS)
-      throw std::invalid_argument("invalid GDN decode tape");
-    most = std::max(most, static_cast<uint32_t>(std::popcount(path)));
-    params.pending_path[lane] = path;
-  }
+  const uint32_t most = decodeMostRows(buffers.laneCap, buffers.pendingPaths);
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    params.pending_path[lane] = buffers.pendingPaths[lane];
   // The cells must reach the end of the layer's state, and the tapes the end of its tape.
   const uint64_t cellBytes = stateBytes(shape, state, layer);
   const uint64_t tapeBytes = (uint64_t{layer} + 1) * gdnTapeLayerBytes(shape);
@@ -299,19 +305,16 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
   }
+  const uint32_t selectedSimdgroups = simdgroups.forMostRows(most);
   const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
-  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) + (simdgroups == 16 ? "_sg16" : ""),
+  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) +
+                            (selectedSimdgroups == 16 ? "_sg16" : ""),
                         state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
-            std::move(bindings), params, {shape.valueHeads, lanes, 1}, {32 * simdgroups, 1, 1});
+            std::move(bindings), params, {shape.valueHeads, lanes, 1}, {32 * selectedSimdgroups, 1, 1});
   graph.addresses(buffers.states, true);
   if (!prepare) return {};
   return {buffers.hidden, input};
-}
-
-uint32_t GDN::decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
-                               uint32_t ownCoreSimdgroups) noexcept {
-  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : SPLASH_GDN_DECODE_SIMDGROUPS;
 }
 
 void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,
