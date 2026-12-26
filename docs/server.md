@@ -200,8 +200,8 @@ Zsh after `compinit`, or `install/completions/splash.fish` for fish.
 Completion suggests commands, the models in `install/suggested-models.tsv`
 (the list the desktop app offers too) and installed models, a GGUF's
 `OWNER/REPO:VARIANT` included, without network access. It also completes local
-paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
-`--chat-template-file`.
+paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora`,
+`--chat-template-file`, `--cache-dir` and `--loop-adapter`.
 
 ## Server configuration
 
