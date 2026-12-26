@@ -431,23 +431,36 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Met
 }
 
 void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table, uint32_t rows) const {
-  if (!table.isQ8()) {
+  if (!table.isQ8() && !table.isRows()) {
     embed(graph, tokens, table.values, rows);
     return;
   }
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid embedding rows");
   requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
+  if (table.isRows()) {
+    requireBytes(table.values, uint64_t{262144} * table.trunkRowBytes(), "token table rows");
+    graph.add(std::string("wide_embed_") + table.trunkFormat, {tokens, table.values, streams},
+              {WIDE_WIDTH / 256, rows, 1});
+    return;
+  }
   requireBytes(table.values, uint64_t{262144} * WIDE_WIDTH, "Q8 token table codes");
   requireBytes(table.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 token table scales");
   graph.add(table.fp16Scales ? "wide_embed_q8_f16" : "wide_embed_q8", {tokens, table.values, table.scales, streams},
             {WIDE_WIDTH / 256, rows, 1});
 }
 
-void HybridText::embedRowsQ8(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table,
-                             const MetalBuffer &out, uint32_t rows) const {
+void HybridText::embedRows(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table,
+                           const MetalBuffer &out, uint32_t rows) const {
   if (!rows) throw std::invalid_argument("invalid embedding rows");
-  if (!table.isQ8()) throw std::invalid_argument("expected Q8 embedding table");
+  if (!table.isQ8() && !table.isRows()) throw std::invalid_argument("expected a quantized embedding table");
   requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
+  if (table.isRows()) {
+    requireBytes(table.values, uint64_t{262144} * table.trunkRowBytes(), "token table rows");
+    requireBytes(out, uint64_t{rows} * WIDE_WIDTH * 2, "BF16 embedding rows");
+    graph.add(std::string("embed_rows_") + table.trunkFormat, {tokens, table.values, out},
+              {WIDE_WIDTH / 256, rows, 1});
+    return;
+  }
   requireBytes(table.values, uint64_t{262144} * WIDE_WIDTH, "Q8 token table codes");
   requireBytes(table.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 token table scales");
   requireBytes(out, uint64_t{rows} * WIDE_WIDTH * 2, "BF16 embedding rows");
@@ -1016,6 +1029,10 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
     requireBytes(embedding.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 prediction embeddings scales");
     graph.add(embedding.fp16Scales ? "prediction_pair_q8_f16" : "prediction_pair_q8",
               {ids, embedding.values, embedding.scales, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  } else if (embedding.isRows()) {
+    requireBytes(embedding.values, uint64_t{262144} * embedding.trunkRowBytes(), "prediction embedding rows");
+    graph.add(std::string("prediction_pair_") + embedding.trunkFormat,
+              {ids, embedding.values, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
   } else {
     requireBytes(embedding.values, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
     graph.add("prediction_pair", {ids, embedding.values, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});

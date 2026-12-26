@@ -421,6 +421,31 @@ void trunkProjections(MetalBackend &backend, Fmt f) {
       for (size_t i = 0; i < values.size(); ++i)
         require(widenBfloat16(data<uint16_t>(unpacked)[i]) == widenBfloat16(roundBfloat16(values[i])),
                 std::string("text_unpack_") + m.trunkFormat + " differs from GGML's values");
+      // As a token table: its rows are the unpacked ones, to the bit, where they are embedded and where the
+      // predictor pairs them with a hidden row.
+      constexpr uint32_t kTokens = 5, kPairs = kTokens * 2 * kIn;
+      const auto tokens = sharedBuffer(backend, kTokens * 4), rowsOut = sharedBuffer(backend, kTokens * kIn * 2);
+      const auto streams = sharedBuffer(backend, uint64_t{kTokens} * 3 * kIn * 4);
+      const auto pair = sharedBuffer(backend, kPairs * 2), pairWant = sharedBuffer(backend, kPairs * 2);
+      const uint32_t picked[kTokens] = {0, 319, 7, 7, 200};
+      std::memcpy(tokens.contents(), picked, sizeof(picked));
+      const std::string name(m.trunkFormat);
+      CommandGraph embed;
+      embed.add("wide_embed_" + name, {tokens, m.values, streams}, {kIn / 256, kTokens, 1});
+      embed.add("embed_rows_" + name, {tokens, m.values, rowsOut}, {kIn / 256, kTokens, 1});
+      embed.add("prediction_pair_" + name, {tokens, m.values, x, x, x, pair}, {2, kTokens, 1});
+      embed.add("prediction_pair", {tokens, unpacked, x, x, x, pairWant}, {2, kTokens, 1});
+      static_cast<void>(backend.submitCommandAsync(embed.dispatches()).wait());
+      for (uint32_t r = 0; r < kTokens; ++r)
+        for (uint32_t c = 0; c < kIn; ++c) {
+          const uint16_t want = data<uint16_t>(unpacked)[size_t{picked[r]} * kIn + c];
+          bool equal = data<uint16_t>(rowsOut)[size_t{r} * kIn + c] == want;
+          for (uint32_t j = 0; j < 3; ++j)
+            equal &= data<float>(streams)[(size_t{r} * 3 + j) * kIn + c] == widenBfloat16(want);
+          require(equal, name + " token table: an embedded row differs from its values");
+        }
+      require(!std::memcmp(pair.contents(), pairWant.contents(), kPairs * 2),
+              name + " token table: the predictor's pair differs from the BF16 table's");
     }
     std::vector<double> exact(size_t{kMostRows} * outputs), staged(exact.size());
     for (uint32_t r = 0; r < kMostRows; ++r)

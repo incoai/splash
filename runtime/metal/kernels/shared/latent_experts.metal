@@ -893,6 +893,17 @@ template <class F> inline void trunk_group(device const uchar *row, uint j, thre
   }
 }
 
+// Weight c of a row.
+template <class F> inline float trunk_weight(device const uchar *row, uint c) {
+  device const uint4 *b = reinterpret_cast<device const uint4 *>(row + (c >> 8) * F::Bytes);
+  const uint j = (c >> 5) & 7u;
+  const QuantCoef k = quant_k4_coef(b[0], ushort(j));
+  uint4 lo, hi;
+  F::codes(b, j, lo, hi);
+  const uint word = (c & 16u ? hi : lo)[(c >> 2) & 3u];
+  return fma(float((word >> (8u * (c & 3u))) & 0xFFu), k.s.x, k.m.x);
+}
+
 // `Cols` output columns a simdgroup over `Rows` inputs, each weight group and
 // each input loaded once. A group's weights are scaled eight at a time beside
 // the rows that use them: 32 of them held as floats over every row spill.
@@ -2018,6 +2029,28 @@ kernel void embed_rows_q8_f16(device const uint *tokens [[buffer(0)]], device co
                               uint2 tid [[thread_position_in_grid]]) {
   embed_rows_q8_impl(tokens, codes, scales, out, tid);
 }
+
+// The same from a table of native Q4_K or Q5_K rows.
+template <class F> inline float embed_k_value(device const uint *tokens, device const uchar *table, uint2 tid) {
+  return float(bfloat(trunk_weight<F>(table + ulong(tokens[tid.y]) * (WIDE_WIDTH / 256u * F::Bytes), tid.x)));
+}
+template <class F>
+kernel void wide_embed_k(device const uint *tokens [[buffer(0)]], device const uchar *table [[buffer(1)]],
+                         device float *streams [[buffer(2)]], uint2 tid [[thread_position_in_grid]]) {
+  const float value = embed_k_value<F>(tokens, table, tid);
+  for (uint j = 0; j < 3; ++j) streams[(tid.y * 3 + j) * WIDE_WIDTH + tid.x] = value;
+}
+template <class F>
+kernel void embed_rows_k(device const uint *tokens [[buffer(0)]], device const uchar *table [[buffer(1)]],
+                         device bfloat *out [[buffer(2)]], uint2 tid [[thread_position_in_grid]]) {
+  out[ulong(tid.y) * WIDE_WIDTH + tid.x] = bfloat(embed_k_value<F>(tokens, table, tid));
+}
+#define EMBED_K(F, Name)                                                                                        \
+  template [[host_name("wide_embed_" Name)]] kernel decltype(wide_embed_k<F>) wide_embed_k<F>;                  \
+  template [[host_name("embed_rows_" Name)]] kernel decltype(embed_rows_k<F>) embed_rows_k<F>;
+EMBED_K(TrunkQ4K, "q4k")
+EMBED_K(TrunkQ5K, "q5k")
+#undef EMBED_K
 
 inline float text_reduce(float sum, threadgroup float *partial, uint lane, uint sg) {
   const float local = simd_sum(sum);
@@ -3395,11 +3428,11 @@ kernel void prediction_pair(device const uint *tokens [[buffer(0)]], device cons
     pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(float(x[c]) * scale * float(norm[c]));
 }
 
-template<typename ScaleT>
-inline void prediction_pair_q8_impl(device const uint *tokens, device const char *codes, device const ScaleT *scales,
-                                    device const bfloat *hidden, device const bfloat *norm_e,
-                                    device const bfloat *norm_h, device bfloat *pair, threadgroup float *partial,
-                                    uint2 group, uint tid, uint lane, uint sg) {
+// `embedded(row, c)` is value c of token `row`'s embedding.
+template <class Embedded>
+inline void prediction_pair_impl(device const uint *tokens, device const bfloat *hidden, device const bfloat *norm_e,
+                                 device const bfloat *norm_h, device bfloat *pair, threadgroup float *partial,
+                                 uint2 group, uint tid, uint lane, uint sg, Embedded embedded) {
   device const bfloat *norm = group.x ? norm_h : norm_e;
   float vals[WIDE_WIDTH / 256];
   float square = 0;
@@ -3412,11 +3445,8 @@ inline void prediction_pair_q8_impl(device const uint *tokens, device const char
     }
   } else {
     const ulong row = ulong(tokens[group.y]);
-    device const char *c_row = codes + row * WIDE_WIDTH;
-    device const ScaleT *s_row = scales + row * (WIDE_WIDTH / 32u);
     for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
-      const uint c = i * 256u + tid;
-      const float v = float(bfloat(float(c_row[c]) * float(s_row[c >> 5])));
+      const float v = float(bfloat(embedded(row, i * 256u + tid)));
       vals[i] = v;
       square += v * v;
     }
@@ -3427,6 +3457,30 @@ inline void prediction_pair_q8_impl(device const uint *tokens, device const char
     pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(vals[i] * scale * float(norm[c]));
   }
 }
+
+template<typename ScaleT>
+inline void prediction_pair_q8_impl(device const uint *tokens, device const char *codes, device const ScaleT *scales,
+                                    device const bfloat *hidden, device const bfloat *norm_e,
+                                    device const bfloat *norm_h, device bfloat *pair, threadgroup float *partial,
+                                    uint2 group, uint tid, uint lane, uint sg) {
+  prediction_pair_impl(tokens, hidden, norm_e, norm_h, pair, partial, group, tid, lane, sg, [&](ulong row, uint c) {
+    return float(codes[row * WIDE_WIDTH + c]) * float(scales[row * (WIDE_WIDTH / 32u) + (c >> 5)]);
+  });
+}
+
+template <class F>
+kernel void prediction_pair_k(device const uint *tokens [[buffer(0)]], device const uchar *table [[buffer(1)]],
+                              device const bfloat *hidden [[buffer(2)]], device const bfloat *norm_e [[buffer(3)]],
+                              device const bfloat *norm_h [[buffer(4)]], device bfloat *pair [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  prediction_pair_impl(tokens, hidden, norm_e, norm_h, pair, partial, group, tid, lane, sg, [&](ulong row, uint c) {
+    return trunk_weight<F>(table + row * (WIDE_WIDTH / 256u * F::Bytes), c);
+  });
+}
+template [[host_name("prediction_pair_q4k")]] kernel decltype(prediction_pair_k<TrunkQ4K>) prediction_pair_k<TrunkQ4K>;
+template [[host_name("prediction_pair_q5k")]] kernel decltype(prediction_pair_k<TrunkQ5K>) prediction_pair_k<TrunkQ5K>;
 
 kernel void prediction_pair_q8(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
                                device const bfloat *scales [[buffer(2)]], device const bfloat *hidden [[buffer(3)]],

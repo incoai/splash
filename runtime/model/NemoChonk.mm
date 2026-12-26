@@ -1341,6 +1341,7 @@ private:
   TextMatrix embeddingMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
     const GgufTensor &t =
         requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
+    if (keepsRows(t.type)) return packRows(file, name + ".rows", {{t, out, 0u}}, out, in);
     countTrunk(t.type == ggml::kBF16 ? ggml::kBF16 : ggml::kQ8_0, out, in);
     if (t.type == ggml::kQ8_0) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, true);
     if (quantizeTrunk_ || t.type != ggml::kBF16) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, false);
@@ -3375,8 +3376,8 @@ struct NemoChonk::Impl final {
                            dflashDecode.ropeSin,
                            {.target_rows = 0, .draft_rows = SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
                            numLanes * SPLASH_TARGET_VERIFY_ROWS);
-      if (weights.embedding.isQ8()) {
-        text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], dflash->blockRows(1u));
+      if (weights.embedding.isQ8() || weights.embedding.isRows()) {
+        text.embedRows(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], dflash->blockRows(1u));
       } else {
         ops::Embedding::add(graph, dflashInputTokens,
                             ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding.values, GGUF_FMT_BF16}),
@@ -4006,8 +4007,8 @@ struct NemoChonk::Impl final {
                            dflashDecode.ropeSin,
                            {.target_rows = 0, .draft_rows = P * SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
                            numLanes * SPLASH_TARGET_VERIFY_ROWS);
-      if (weights.embedding.isQ8()) {
-        text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], P * qRows);
+      if (weights.embedding.isQ8() || weights.embedding.isRows()) {
+        text.embedRows(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], P * qRows);
       } else {
         ops::Embedding::add(graph, dflashInputTokens,
                             ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding.values, GGUF_FMT_BF16}),

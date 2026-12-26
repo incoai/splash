@@ -44,6 +44,7 @@ struct TextMatrix final {
   metal::MetalBuffer tokenRows{}, rowTokens{}, kept{};
   uint32_t vocabulary = 0;
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
+  [[nodiscard]] bool isRows() const noexcept { return trunkFormat != nullptr; }
   [[nodiscard]] uint64_t trunkRowBytes() const noexcept {
     return uint64_t{inputs / 256u} * (trunkFormat[1] == '4' ? 144u : 176u);
   }
@@ -174,8 +175,9 @@ public:
              uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
              uint32_t rows) const;
-  void embedRowsQ8(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
-                   const metal::MetalBuffer &out, uint32_t rows) const;
+  // BF16 rows of a table in Q8_0 or in native GGUF rows.
+  void embedRows(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
+                 const metal::MetalBuffer &out, uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
   void readPair(metal::CommandGraph &graph, const WideReader &readerA, const metal::MetalBuffer &outA,
                 const WideReader &readerB, const metal::MetalBuffer &outB, uint32_t rows) const;
