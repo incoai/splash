@@ -1,7 +1,12 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/attention_qkv_prepare.h"
 
-// Stages a layer's queries and stores its keys and values in their pages: a threadgroup per (head, row, sequence).
+// The q/k norms and RoPE of a layer's packed projection rows, which stage
+// its queries and store its keys and values in their pages, over the rows of
+// a dispatch's sequences (SplashAttentionParams): a threadgroup per
+// (head_group, row, sequence) of SPLASH_ATTENTION_QKV_HEADS_PER_GROUP
+// simdgroups (one simdgroup per head, barrier-free), each sequence's rows from
+// the command's layout (`layout`, a SplashLaneRows a sequence).
 
 // W: the q/k norm weights' stored type. The arguments after CacheElement are ValuesTokenMajor, RmsEpsilon and
 // GatesAfterQueries.
@@ -17,16 +22,12 @@
       constant SplashAttentionParams &params [[buffer(7)]],                                                  \
       constant ulong *page_tables [[buffer(8)]],                                                             \
       uint3 group [[threadgroup_position_in_grid]],                                                          \
-      uint thread_index [[thread_index_in_threadgroup]],                                                     \
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
-    threadgroup float reductions[HeadDim / 32];                                                              \
-    threadgroup bfloat normalized[HeadDim];                                                                  \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, __VA_ARGS__>(       \
         qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                    \
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        group, lane, simd_group);                                                                            \
   }
 
 #define ATTENTION_QKV_NOPE(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ...)                         \
@@ -39,16 +40,12 @@
       constant SplashAttentionParams &params [[buffer(5)]],                                                  \
       constant ulong *page_tables [[buffer(6)]],                                                             \
       uint3 group [[threadgroup_position_in_grid]],                                                          \
-      uint thread_index [[thread_index_in_threadgroup]],                                                     \
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
-    threadgroup float reductions[HeadDim / 32];                                                              \
-    threadgroup bfloat normalized[HeadDim];                                                                  \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, W, CacheElement, __VA_ARGS__>(                 \
         qkv, q_norm, k_norm, nullptr, nullptr, queries,                                                      \
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        group, lane, simd_group);                                                                            \
   }
 #define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ...)                      \
   ATTENTION_QKV(attention_q8_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, int8_t,               \

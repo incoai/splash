@@ -1274,8 +1274,11 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   const std::string kernel = std::string(int8 ? "attention_q8_qkv" : "attention_bf16_qkv") +
                              std::string(kFamily.suffix) + (rotated ? "" : "_nope") + std::string(kFamily.norms) +
                              (float32 ? "_f32" : "");
+  const uint32_t expectedHeadGroups =
+      (kQueryHeads + kKvHeads + SPLASH_ATTENTION_QKV_HEADS_PER_GROUP - 1) / SPLASH_ATTENTION_QKV_HEADS_PER_GROUP;
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
-              graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
+              graph.dispatches()[0].threadgroups.x == expectedHeadGroups &&
+              graph.dispatches()[0].threadsPerThreadgroup.x == SPLASH_ATTENTION_QKV_HEADS_PER_GROUP * 32 &&
               graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
               graph.dispatches()[0].addresses.buffers->size() == lanes,
           "the projection runs another kernel or binds tables it does not read");
@@ -1542,6 +1545,119 @@ void checkLanes(metal::MetalBackend &backend, kv::Format format, bool int8Querie
   if (format == kv::Format::Int8) checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Decode, 16);
 }
 
+void checkSimdStoreParity(metal::MetalBackend &backend) {
+  // Directly compare splash_store_kv_slot_simd against splash_store_kv_slot on edge rows:
+  // all-zero, signed-zero, tiny, rounding midpoints, large/clipped, and non-finite (NaN/Inf).
+  constexpr uint32_t rows = 6;
+  const auto formats = kKvHeads == 2
+                           ? std::vector<kv::Format>{kv::Format::Int8, kv::Format::BFloat16, kv::Format::Q4}
+                           : std::vector<kv::Format>{kv::Format::Int8, kv::Format::BFloat16};
+  const auto checkOne = [&](kv::Layout layout, const std::string &suffix) {
+    const uint32_t heads = layout.kvHeads, dim = layout.headDimension;
+    const std::array sequences{ops::PagedAttention::chunkParams(0, rows, 1)};
+    const uint32_t stride = sequences[0].chunk_stride;
+    std::vector<uint16_t> keys(uint64_t{heads} * stride * dim, 0);
+    std::vector<uint16_t> values(uint64_t{heads} * dim * stride, 0);
+    std::mt19937 rng(911 + heads * 17 + dim);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    for (uint32_t h = 0; h < heads; ++h)
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t d = 0; d < dim; ++d) {
+          float kvVal = dist(rng), vvVal = dist(rng);
+          if (r == 0) {
+            kvVal = 0.0f;
+            vvVal = -0.0f;
+          } else if (r == 1) {
+            kvVal = (d & 1) ? 1.0e-7f : -1.0e-7f;
+            vvVal = (d & 1) ? 0.5f / 127.0f : 1.0f;
+          } else if (r == 2) {
+            kvVal = (d == 0) ? 127.0f : (static_cast<float>(int(d % 31) - 15) + 0.5f);
+            vvVal = (d == 0) ? -127.0f : (static_cast<float>(int(d % 29) - 14) + 0.5f);
+          } else if (r == 3) {
+            kvVal = (d == 3) ? std::numeric_limits<float>::quiet_NaN() : kvVal * 50.0f;
+            vvVal = (d == 5) ? std::numeric_limits<float>::infinity() : vvVal * 50.0f;
+          } else if (r == 4) {
+            kvVal = -1e4f + static_cast<float>(d);
+            vvVal = 1e4f - static_cast<float>(d);
+          }
+          keys[(uint64_t{h} * stride + r) * dim + d] = floatToBf16(kvVal);
+          values[(uint64_t{h} * dim + d) * stride + r] = floatToBf16(vvVal);
+        }
+    const metal::MetalBuffer kBuf = zeroed(backend, keys.size() * sizeof(uint16_t));
+    const metal::MetalBuffer vBuf = zeroed(backend, values.size() * sizeof(uint16_t));
+    const metal::MetalBuffer layoutBuf = zeroed(backend, sizeof(ops::LaneRows));
+    std::memcpy(kBuf.contents(), keys.data(), keys.size() * sizeof(uint16_t));
+    std::memcpy(vBuf.contents(), values.data(), values.size() * sizeof(uint16_t));
+    const ops::LaneRows laneRow{0, rows};
+    std::memcpy(layoutBuf.contents(), &laneRow, sizeof(laneRow));
+    const auto poolGeometry = HostKvExtents::aligned(layout, 1);
+    HostKvExtents refPool(backend, layout, poolGeometry.extentPages, poolGeometry.extents);
+    HostKvExtents simdPool(backend, layout, poolGeometry.extentPages, poolGeometry.extents);
+    const metal::MetalBuffer refTable = zeroed(backend, sizeof(SplashKvPage));
+    const metal::MetalBuffer simdTable = zeroed(backend, sizeof(SplashKvPage));
+    const std::array<uint32_t, 1> pageZero{0};
+    refPool.writeTable(pageZero, refTable);
+    simdPool.writeTable(pageZero, simdTable);
+    const ops::AttentionRows rowDesc{layoutBuf, rows};
+    const std::array<metal::MetalBuffer, 1> refTables{refTable};
+    const std::array<metal::MetalBuffer, 1> simdTables{simdTable};
+    metal::CommandGraph refGraph;
+    test::addStagedStore(refGraph, refPool.layer(0), kBuf, vBuf, ops::laneTable({refTables}), sequences, rowDesc,
+                         layout);
+    static_cast<void>(backend.submitCommandAsync(refGraph.dispatches()).wait());
+
+    kv::AttentionParams params{.sequences = 1,
+                               .first_sequence = 0,
+                               .rows = rows,
+                               .trees = 0,
+                               .last_rows = 0,
+                               .kv = simdPool.layer(0),
+                               .sequence = {},
+                               .tile_sequence = {}};
+    params.sequence[0] = {.committed_tokens = 0,
+                          .row_bound = rows,
+                          .layout_row = 0,
+                          .stage_row = 0,
+                          .chunk_stride = stride,
+                          .page_table_entries = 1,
+                          .split_count = 0,
+                          .first_tile = 0,
+                          .first_slot = 0,
+                          .block_stride = 0,
+                          .block_list = 0};
+    metal::CommandGraph simdGraph;
+    simdGraph.add("test_staged_kv_store_simd_" + std::string(kv::formatFacts(layout.format)->kernelPrefix) + suffix,
+                  {layoutBuf, kBuf, vBuf}, params, {heads, rows, 1}, {32, 1, 1});
+    simdGraph.addresses(ops::laneTable({simdTables}));
+    static_cast<void>(backend.submitCommandAsync(simdGraph.dispatches()).wait());
+
+    const uint32_t dataBytes = layout.dataBytesPerTokenHead() * layout.kvHeads * kv::kPageTokens;
+    const uint32_t scaleBytes = layout.scaleBytesPerTokenHead() * layout.kvHeads * kv::kPageTokens;
+    bool wroteAny = false;
+    for (uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUES, SPLASH_KV_VALUE_SCALES}) {
+      const uint32_t bytes = splash_kv_page_bytes(dataBytes, scaleBytes, tensor);
+      if (!bytes) continue;
+      const uint8_t *refBytes = refPool.slab<uint8_t>(0, tensor, 0);
+      const uint8_t *simdBytes = simdPool.slab<uint8_t>(0, tensor, 0);
+      for (uint32_t i = 0; i < bytes; ++i) wroteAny |= (refBytes[i] != 0);
+      require(std::memcmp(refBytes, simdBytes, bytes) == 0,
+              "splash_store_kv_slot_simd byte mismatch vs splash_store_kv_slot on " + suffix);
+    }
+    require(wroteAny, "splash_store_kv_slot_simd parity check wrote no bytes on " + suffix);
+  };
+  const std::string familySuffix = kKvHeads == 2 ? "_kv2_d128" : "_kv4_d128";
+  for (const kv::Format fmt : formats) checkOne(kGeometry.layout(fmt), familySuffix);
+  if (kKvHeads == 2) {
+    checkOne(kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .format = kv::Format::Int8,
+                        .valuesTokenMajor = true},
+             "_kv2_vt");
+    checkOne(kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .format = kv::Format::Nvfp4,
+                        .valuesTokenMajor = true},
+             "_kv2_vt");
+  }
+  std::cout << "SIMD KV store edge-case parity: byte-exact vs splash_store_kv_slot PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1550,6 +1666,7 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     checkPlans(backend);
     checkRopeTables(backend);
+    checkSimdStoreParity(backend);
     if (kKvHeads == 2) {
       constexpr auto q4 = kv::Format::Q4;
       checkQ4Edges(backend);
