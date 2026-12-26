@@ -796,7 +796,12 @@ bool Engine::isReplayPoint(const Request &active, Request::StateBoundary boundar
 }
 
 bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary boundary) noexcept {
-  return isReplayPoint(active, boundary) || (!boundary.disposable && boundary.tokens == headBoundary(active));
+  // At the first boundary the lane's checkpoint is the one it restored. A sibling can miss the new
+  // junction by one KV page and still need that checkpoint. Leave it disposable like the one before a head.
+  const bool firstAfterRestore = active.latestCheckpoint && !active.stateBoundaries.empty() &&
+                                 boundary.tokens == active.stateBoundaries.front().tokens;
+  return isReplayPoint(active, boundary) ||
+         (!boundary.disposable && (boundary.tokens == headBoundary(active) || firstAfterRestore));
 }
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
@@ -1337,7 +1342,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       ++failures;
       return false;
     }
-    // The replay point and the head's state take the checkpoint's buffers only when refused their own.
+    // A state that keeps the checkpoint takes its buffers only when refused its own.
     if (fromLane) {
       // A write in flight keeps its source's buffers.
       const uint64_t held = active.latestCheckpoint.kvBlock;
