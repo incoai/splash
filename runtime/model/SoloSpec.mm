@@ -215,24 +215,32 @@ void SoloSpecScorer::projectEmbeddingRows(std::span<const uint32_t> ids, std::sp
   const uint32_t dE = config_.dEmbed, R = config_.rank;
   if (rows.size() != ids.size() * uint64_t{dE})
     throw std::invalid_argument("SoloSpec embedding rows do not match their ids");
-  std::vector<uint32_t> fresh;
-  for (const uint32_t id : ids)
-    if (!projected_.contains(id)) fresh.push_back(id);
-  if (fresh.empty()) return;
-  // Deduplicate in order.
+  // Scoring needs the root and every candidate together. If the misses
+  // overflow the 8192-row cache, include hits before evicting anything.
+  constexpr size_t capacity = 8192;
   std::vector<uint32_t> unique;
-  unique.reserve(fresh.size());
-  std::unordered_map<uint32_t, uint32_t> sourceRow;
-  for (uint32_t index = 0; index < ids.size(); ++index) {
-    if (projected_.contains(ids[index]) || sourceRow.contains(ids[index])) continue;
-    sourceRow.emplace(ids[index], index);
-    unique.push_back(ids[index]);
-  }
+  std::unordered_map<uint32_t, size_t> sourceRow;
+  const auto collect = [&](bool skipCached) {
+    unique.clear();
+    sourceRow.clear();
+    for (size_t index = 0; index < ids.size(); ++index) {
+      const uint32_t id = ids[index];
+      if (skipCached && projected_.contains(id)) continue;
+      if (sourceRow.emplace(id, index).second) unique.push_back(id);
+      if (unique.size() > capacity)
+        throw std::invalid_argument("SoloSpec embedding group exceeds projection cache capacity");
+    }
+  };
+  collect(true);
   if (unique.empty()) return;
+  if (projected_.size() + unique.size() > capacity) {
+    collect(false);
+    projected_.clear();
+  }
   const uint32_t count = static_cast<uint32_t>(unique.size());
   std::vector<float> normalized(uint64_t{count} * dE);
   for (uint32_t row = 0; row < count; ++row) {
-    const uint32_t source = sourceRow.at(unique[row]);
+    const size_t source = sourceRow.at(unique[row]);
     const float *input = rows.data() + uint64_t{source} * dE;
     float square = 0.0F;
     for (uint32_t j = 0; j < dE; ++j) square += input[j] * input[j];
@@ -263,7 +271,6 @@ void SoloSpecScorer::projectEmbeddingRows(std::span<const uint32_t> ids, std::sp
     const float inv = 1.0F / std::sqrt(variance + 1e-5F);
     value.parent.resize(R);
     for (uint32_t j = 0; j < R; ++j) value.parent[j] = (parent[j] - mean) * inv;
-    if (projected_.size() >= 8192) projected_.clear();
     projected_.emplace(unique[row], std::move(value));
   }
 }
