@@ -105,11 +105,13 @@ struct NemoKv final {
   bool operator==(const NemoKv &) const = default;
 };
 
-// The slot a new page takes of those whose `pages` were the `starts`-th to begin: a free one (~0), else the one behind
-// the window whose page was chosen least for its age, or the oldest where none is behind it. The window ends at
-// `commandStart`: nothing has chosen from the pages a command itself starts.
+// The slot a new page takes of those whose `pages` were the `starts`-th to begin: a free one (~0), else the oldest of a
+// page no running request reads (`read` by page), else the one behind the window whose page was `chosen` least for its
+// age, or the oldest where none is behind it or nothing counts choices. The window ends at `commandStart`: nothing has
+// chosen from the pages a command itself starts.
 [[nodiscard]] uint32_t nemoFineSlot(std::span<const uint32_t> pages, std::span<const uint64_t> starts,
-                                    const uint32_t *chosen, uint64_t windowPages, uint64_t commandStart) noexcept;
+                                    std::span<const uint8_t> read, const uint32_t *chosen, uint64_t windowPages,
+                                    uint64_t commandStart) noexcept;
 
 struct NemoLayout final {
   bool q8Trunk = false;
@@ -231,6 +233,8 @@ public:
   [[nodiscard]] metal::CommandTicket encodeImage(uint32_t lane, metal::CommandCompletion completion = {});
   void finishImage(uint32_t lane);
   void dropImages(uint32_t lane = 0);
+  // The lane's request ended or gave the lane up: its images go, and its pages are the first to lose their fine bits.
+  void leaveLane(uint32_t lane);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;
   enum class Phase { Prefill, Decode };

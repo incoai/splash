@@ -2139,18 +2139,19 @@ bool NemoChonk::readsExperts(uint64_t expertMemoryBytes) noexcept {
   return expertMemoryBytes > 0 && expertMemoryBytes < totalExpertMemoryBytes();
 }
 
-uint32_t nemoFineSlot(std::span<const uint32_t> pages, std::span<const uint64_t> starts, const uint32_t *chosen,
-                      uint64_t windowPages, uint64_t commandStart) noexcept {
-  uint32_t least = UINT32_MAX, oldest = 0;
+uint32_t nemoFineSlot(std::span<const uint32_t> pages, std::span<const uint64_t> starts, std::span<const uint8_t> read,
+                      const uint32_t *chosen, uint64_t windowPages, uint64_t commandStart) noexcept {
+  uint32_t unread = UINT32_MAX, least = UINT32_MAX, oldest = 0;
   double leastScore = 0;
   for (uint32_t slot = 0; slot < pages.size(); ++slot) {
     if (pages[slot] == UINT32_MAX) return slot;
     if (starts[slot] < starts[oldest]) oldest = slot;
-    if (starts[slot] + windowPages >= commandStart) continue;
+    if (!read[pages[slot]] && (unread == UINT32_MAX || starts[slot] < starts[unread])) unread = slot;
+    if (!chosen || starts[slot] + windowPages >= commandStart) continue;
     const double score = double(chosen[pages[slot]]) / double(commandStart - starts[slot]);
     if (least == UINT32_MAX || score < leastScore) least = slot, leastScore = score;
   }
-  return least == UINT32_MAX ? oldest : least;
+  return unread != UINT32_MAX ? unread : least != UINT32_MAX ? least : oldest;
 }
 
 // The slots of a window: its tokens, those kept behind it, what one command appends and each lane's partial pages.
@@ -2251,6 +2252,8 @@ struct NemoChonk::Impl final {
   };
   struct Lane {
     uint32_t used = 0, pending = 0;
+    // From the lane's first command to the end of its request.
+    bool running = false;
     bool predict = false;
     uint32_t batchRowOffset = 0, batchRows = 0;
     uint32_t verifyOffset = 0, verifyCount = 0;
@@ -2345,12 +2348,13 @@ struct NemoChonk::Impl final {
     return backend.submitCommandAsync(graph.command(), std::move(completion));
   }
   std::vector<ops::SparseHistory> history;
-  // The window's slots, taken in turn: the page each refines, and each page's slot plus one.
+  // The window's slots: the page each refines, and each page's slot plus one.
   std::vector<uint32_t> finePages, fineSlots;
-  uint32_t nextFine = 0;
-  // With kept pages: how often each page's keys were chosen, and the count of pages begun when each slot was taken.
-  MetalBuffer chosenKeys;
+  // The count of pages begun when each slot was taken, and which pages the running requests read.
   std::vector<uint64_t> fineStarts;
+  std::vector<uint8_t> readPages;
+  // With kept pages: how often each page's keys were chosen.
+  MetalBuffer chosenKeys;
   uint64_t pagesBegun = 0;
   bool kvHistoryReleased = false;
   MetalBuffer prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden;
@@ -2950,6 +2954,7 @@ struct NemoChonk::Impl final {
       fineStarts.assign(slots, 0u);
       finePages.assign(slots, UINT32_MAX);
       fineSlots.assign(poolPages, 0u);
+      readPages.assign(poolPages, uint8_t{0});
       const uint64_t bytes = uint64_t{slots} * kv::kPageTokens * (SPARSE_MQA_WIDTH / 2);
       for (auto &layer : history) {
         if (layer.kv != ops::SparseKv::Int4) continue;
@@ -3081,11 +3086,22 @@ struct NemoChonk::Impl final {
     kvHistoryReleased = true;
   }
 
-  // Without kept pages the slots are taken in turn.
-  uint32_t takeSlot(uint64_t commandStart) {
-    if (!chosenKeys) return std::exchange(nextFine, (nextFine + 1) % static_cast<uint32_t>(finePages.size()));
-    return nemoFineSlot(finePages, fineStarts, static_cast<const uint32_t *>(chosenKeys.contents()),
-                        kvFormats.window / kv::kPageTokens, commandStart);
+  // Marks the pages of the running requests, those of the batch up to what the command appends.
+  void markReadPages(std::span<const LaneSubmit> batch) {
+    std::ranges::fill(readPages, uint8_t{0});
+    for (const auto &item : batch) lanes[item.lane].running = false;
+    for (const Lane &lane : lanes) {
+      if (!lane.running) continue;
+      const auto *table = static_cast<const uint32_t *>(lane.pages.contents());
+      for (uint32_t i = 0; i * kv::kPageTokens < lane.used; ++i)
+        readPages[table[i] & ((1u << SPARSE_PAGE_BITS) - 1u)] = 1;
+    }
+    for (const auto &item : batch) {
+      Lane &lane = lanes[item.lane];
+      lane.running = true;
+      const uint32_t end = lane.used + static_cast<uint32_t>(item.tokens.size()) + item.proposals;
+      for (uint32_t i = 0; i * kv::kPageTokens < end; ++i) readPages[item.pages[i]] = 1;
+    }
   }
 
   // Gives slots to the pages each lane of the batch starts; the pages that held them are INT4 alone from then on.
@@ -3093,13 +3109,16 @@ struct NemoChonk::Impl final {
   void refinePages(std::span<const LaneSubmit> batch) {
     if (finePages.empty()) return;
     const uint64_t commandStart = pagesBegun;
+    const auto *chosen = chosenKeys ? static_cast<const uint32_t *>(chosenKeys.contents()) : nullptr;
+    markReadPages(batch);
     for (const auto &item : batch) {
       const uint32_t begin = lanes[item.lane].used;
       const uint32_t end = begin + static_cast<uint32_t>(item.tokens.size()) + item.proposals;
       for (uint32_t i = (begin + kv::kPageTokens - 1) / kv::kPageTokens; i * kv::kPageTokens < end; ++i) {
         const uint32_t page = item.pages[i];
         if (fineSlots[page]) finePages[fineSlots[page] - 1] = UINT32_MAX;
-        const uint32_t slot = takeSlot(commandStart);
+        const uint32_t slot = nemoFineSlot(finePages, fineStarts, readPages, chosen,
+                                           kvFormats.window / kv::kPageTokens, commandStart);
         if (finePages[slot] != UINT32_MAX) fineSlots[finePages[slot]] = 0;
         finePages[slot] = page;
         fineSlots[page] = slot + 1;
@@ -3148,6 +3167,7 @@ struct NemoChonk::Impl final {
       s.slot = 0;
     }
     lane.used = lane.pending = 0;
+    lane.running = false;
     lane.batchRowOffset = lane.batchRows = lane.verifyOffset = lane.verifyCount = lane.predSlot = 0;
     lane.lastStartPos = lane.pendingContextStart = lane.pendingContextRows = 0;
     lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = lane.prevReadoutOnGpu = false;
@@ -4551,6 +4571,11 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
   dropImages(lane);
   impl_->resetLane(lane);
   impl_->laneAt(lane).predict = predict && impl_->hasPredictor;
+}
+
+void NemoChonk::leaveLane(uint32_t lane) {
+  dropImages(lane);
+  impl_->laneAt(lane).running = false;
 }
 
 void NemoChonk::dropImages(uint32_t lane) {

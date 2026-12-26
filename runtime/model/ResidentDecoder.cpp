@@ -734,7 +734,7 @@ void ResidentDecoder::suspend(uint64_t id) {
   if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
     throw std::logic_error("unknown resident sequence");
   const uint32_t lane = *it->second->lane;
-  model_.dropImages(lane);
+  model_.leaveLane(lane);
   laneOwner_[lane].reset();
   it->second->lane.reset();
 }
@@ -766,7 +766,7 @@ void ResidentDecoder::end(uint64_t id) {
   if (auto it = sequences_.find(id); it != sequences_.end()) {
     if (it->second->lane) {
       const uint32_t lane = *it->second->lane;
-      model_.dropImages(lane);
+      model_.leaveLane(lane);
       laneOwner_[lane].reset();
     }
     sequences_.erase(it);

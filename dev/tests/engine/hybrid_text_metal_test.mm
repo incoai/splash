@@ -244,13 +244,18 @@ void fineSlots() {
   const std::array<uint64_t, 4> starts{0, 10, 20, 30};
   std::array<uint32_t, 8> chosen{};
   chosen[5] = 80, chosen[3] = 30, chosen[7] = 30, chosen[4] = 0;
-  require(nemoFineSlot(pages, starts, chosen.data(), 10, 40) == 1, "the page chosen least for its age keeps its slot");
-  require(nemoFineSlot(pages, starts, chosen.data(), 9, 40) == 3, "the window holds a page behind it");
+  std::array<uint8_t, 8> read;
+  read.fill(1);
+  require(nemoFineSlot(pages, starts, read, chosen.data(), 10, 40) == 1, "the page chosen least keeps its slot");
+  require(nemoFineSlot(pages, starts, read, chosen.data(), 9, 40) == 3, "the window holds a page behind it");
   chosen[3] = 90;
-  require(nemoFineSlot(pages, starts, chosen.data(), 10, 40) == 2, "a page chosen often lost its slot");
-  require(nemoFineSlot(pages, starts, chosen.data(), 40, 40) == 0, "with every page in the window the oldest goes");
-  const std::array<uint32_t, 4> free{5, 3, UINT32_MAX, 4};
-  require(nemoFineSlot(free, starts, chosen.data(), 10, 40) == 2, "a free slot was not taken");
+  require(nemoFineSlot(pages, starts, read, chosen.data(), 10, 40) == 2, "a page chosen often lost its slot");
+  require(nemoFineSlot(pages, starts, read, chosen.data(), 40, 40) == 0, "in the window alone the oldest goes");
+  require(nemoFineSlot(pages, starts, read, nullptr, 10, 40) == 0, "without choices the oldest goes");
+  read[7] = read[4] = 0;
+  require(nemoFineSlot(pages, starts, read, chosen.data(), 10, 40) == 2, "a page nothing reads kept its slot");
+  const std::array<uint32_t, 4> free{5, 3, 7, UINT32_MAX};
+  require(nemoFineSlot(free, starts, read, chosen.data(), 10, 40) == 3, "a free slot was not taken");
 }
 
 void sparseKvFormats(MetalBackend &backend) {
