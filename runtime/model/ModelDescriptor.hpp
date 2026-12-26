@@ -13,10 +13,14 @@
 #include "SafetensorsCheckpoint.hpp"
 #include "ops/Vision.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
+#include <regex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -54,10 +58,112 @@ struct LoraAdapterLayout final {
   float scale = 0.0f;
   double alpha = 0.0;
   bool rsLora = false;
+  bool useDora = false, loraBias = false;
+  enum class BaseBias { None, All, LoraOnly };
+  BaseBias baseBias = BaseBias::None;
+  std::vector<uint32_t> trainableTokens;
+  uint32_t firstAddedToken = 0;
+  std::vector<std::string> addedTokens;
   std::map<std::string, uint32_t> rankPattern;
   std::map<std::string, double> alphaPattern;
+  std::vector<std::string> rankPatternOrder, alphaPatternOrder;
+  std::vector<std::shared_ptr<const std::regex>> compiledRankPattern, compiledAlphaPattern;
+  template<class T> static std::optional<T> patternValue(
+      const std::map<std::string, T> &patterns, const std::vector<std::string> &order,
+      const std::vector<std::shared_ptr<const std::regex>> &compiled, std::string_view name) {
+    if (!order.empty()) {
+      for (size_t i = 0; i < order.size(); ++i)
+        if (std::regex_match(name.begin(), name.end(), *compiled[i])) return patterns.at(order[i]);
+    } else {
+      // Programmatically constructed layouts have no JSON order.
+      for (const auto &[key, value] : patterns)
+        if (std::regex_match(name.begin(), name.end(), std::regex("(.*\\.)?(" + key + ")$"))) return value;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<uint32_t> rankFor(std::string_view name) const {
+    return patternValue(rankPattern, rankPatternOrder, compiledRankPattern, name);
+  }
+  [[nodiscard]] std::optional<double> alphaFor(std::string_view name) const {
+    return patternValue(alphaPattern, alphaPatternOrder, compiledAlphaPattern, name);
+  }
+  enum class TargetModules { Unspecified, None, List, Regex, AllLinear };
+  TargetModules targetModulesKind = TargetModules::Unspecified;
+  std::vector<std::string> targetModules;
+  std::string targetModulesRegex;
+  std::shared_ptr<const std::regex> compiledTargetModules;
+  enum class ExcludeModules { None, List, Regex };
+  ExcludeModules excludeModulesKind = ExcludeModules::None;
+  std::vector<std::string> excludeModules;
+  std::string excludeModulesRegex;
+  std::shared_ptr<const std::regex> compiledExcludeModules;
+  std::vector<uint32_t> layersToTransform;
+  std::vector<std::string> layersPattern;
+  [[nodiscard]] bool excludesModule(std::string_view name) const {
+    if (!layersToTransform.empty()) {
+      bool selected = false;
+      size_t start = 0;
+      while (start < name.size()) {
+        const size_t dot = name.find('.', start);
+        if (dot == std::string_view::npos) break;
+        const auto component = name.substr(start, dot - start);
+        const size_t end = name.find('.', dot + 1);
+        if (end != std::string_view::npos &&
+            (layersPattern.empty() || std::find(layersPattern.begin(), layersPattern.end(), component) != layersPattern.end())) {
+          const auto index = name.substr(dot + 1, end - dot - 1);
+          uint32_t layer = 0;
+          const auto [ptr, ec] = std::from_chars(index.data(), index.data() + index.size(), layer);
+          if (!index.empty() && ec == std::errc{} && ptr == index.data() + index.size()) {
+            selected = std::find(layersToTransform.begin(), layersToTransform.end(), layer) != layersToTransform.end();
+            break;
+          }
+        }
+        start = dot + 1;
+      }
+      if (!selected) return true;
+    }
+    if (compiledExcludeModules && std::regex_match(name.begin(), name.end(), *compiledExcludeModules)) return true;
+    for (const auto &selector : excludeModules)
+      if (name == selector || (name.size() > selector.size() && name.ends_with(selector) &&
+                               name[name.size() - selector.size() - 1] == '.')) return true;
+    return false;
+  }
+  [[nodiscard]] bool selectsModule(std::string_view name, bool outputHead = false) const {
+    if (excludesModule(name)) return false;
+    if (targetModulesKind == TargetModules::Unspecified) return true;
+    if (targetModulesKind == TargetModules::AllLinear) return !outputHead;
+    if (targetModulesKind == TargetModules::Regex)
+      return std::regex_match(name.begin(), name.end(), *compiledTargetModules);
+    if (targetModulesKind != TargetModules::List) return false;
+    for (const auto &selector : targetModules)
+      if (name == selector || (name.size() > selector.size() && name.ends_with(selector) &&
+                               name[name.size() - selector.size() - 1] == '.')) return true;
+    return false;
+  }
+  std::vector<std::string> targetParameters;
+  std::vector<std::string> modulesToSave;
+  [[nodiscard]] bool savesHead() const {
+    if (!addedTokens.empty()) return true;
+    for (const auto &name : modulesToSave)
+      if (name == "lm_head" || name.ends_with(".lm_head")) return true;
+    return false;
+  }
+  std::vector<uint32_t> invocationTokens;
+  // The most rank a module may have.
   static constexpr uint32_t kMaximumRank = 256;
-  bool operator==(const LoraAdapterLayout &) const = default;
+  bool operator==(const LoraAdapterLayout &other) const {
+    if (baseBias != other.baseBias || trainableTokens != other.trainableTokens ||
+        firstAddedToken != other.firstAddedToken || addedTokens != other.addedTokens) return false;
+    return std::tie(rank, scale, alpha, rsLora, useDora, loraBias, rankPattern, alphaPattern,
+                    rankPatternOrder, alphaPatternOrder, targetModulesKind, targetModules, targetModulesRegex,
+                    excludeModulesKind, excludeModules, excludeModulesRegex, targetParameters, modulesToSave,
+                    invocationTokens, layersToTransform, layersPattern) ==
+           std::tie(other.rank, other.scale, other.alpha, other.rsLora, other.useDora, other.loraBias,
+                    other.rankPattern, other.alphaPattern, other.rankPatternOrder, other.alphaPatternOrder,
+                    other.targetModulesKind, other.targetModules, other.targetModulesRegex, other.excludeModulesKind,
+                    other.excludeModules, other.excludeModulesRegex, other.targetParameters, other.modulesToSave,
+                    other.invocationTokens, other.layersToTransform, other.layersPattern);
+  }
 };
 
 struct ModelDescriptor final {
@@ -75,6 +181,13 @@ struct ModelDescriptor final {
   OqhManifest oqh;
   // SHA-256 of the assembly's model.json, which names the digest of every source file.
   std::string sourceIdentity;
+  // The installed target source and tokenizer used to validate request adapters.
+  std::string targetRepository;
+  // Immutable commit recorded for the prepared target, if available.
+  std::string targetRevision;
+  std::filesystem::path tokenizerDirectory;
+  // The target's RoPE scaling (servedFor), which stretches the window
+  // capabilities states beyond the layout's native one.
   RopeScaling ropeScaling;
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<LoraAdapterLayout> lora;
@@ -111,8 +224,15 @@ struct ModelDescriptor final {
 inspectModelRoot(const std::filesystem::path &root);
 // Throws std::invalid_argument naming every adapter_config.json key Splash does not apply.
 [[nodiscard]] LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory);
-// `model` for a context of `contextTokens` (zero for auto), with YaRN past its native window.
-// Throws std::invalid_argument past the family's largest, or for a model already scaled.
+// Read the layout from the same config whose base provenance was validated.
+LoraAdapterLayout checkRequestAdapter(const ModelDescriptor &model, const std::filesystem::path &directory,
+                                      std::string_view targetBaseFingerprint = {}, bool deferBinding = false);
+// `model` served for a context of `contextTokens`, zero for auto: as it is
+// within its native window, and past it with YaRN by the context over the
+// native window (RopeScaling), whose window is that context
+// (QwenTargetDimensions::servedContextTokens). std::invalid_argument past
+// the family's YaRN window, or the native one of a family YaRN does not
+// serve, or for a model that is already scaled.
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
 // `model` with the loop in `adapter`. Throws for a target other than a Qwen4 or a loop Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);

@@ -95,12 +95,15 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
   const QuantizedSegment sharedGateSegment =
       shape.sharedGate ? floatSegment(backend, sharedGate, 1, H) : QuantizedSegment{};
   const std::vector<float> scales(3 * E, 1.0f);
-  BlockMoeWeights gguf{routerSegment, sharedGateSegment,
-                       {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
-                       {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
-                       {planes(downFormat, E * H, I), planes(sharedFormat, shape.sharedSlices * H, I)},
-                       upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
-                       splash::model::residentExpertSlots(backend, E), E};
+  BlockMoeWeights gguf{
+      .router = routerSegment,
+      .sharedScalarGate = sharedGateSegment,
+      .gate = {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
+      .up = {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
+      .down = {planes(downFormat, E * H, I), planes(sharedFormat, shape.sharedSlices * H, I)},
+      .expertScales = upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
+      .slotTable = splash::model::residentExpertSlots(backend, E),
+      .slots = E};
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
   const std::array<const BlockMoeWeights *, 1> blocks{&gguf};
   const uint32_t routerFormat = splash::ops::moeRouterFormat(blocks);

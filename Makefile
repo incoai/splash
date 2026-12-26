@@ -281,6 +281,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Scheduler.cpp \
 	runtime/engine/Cache.cpp \
 	runtime/engine/WriteBehind.cpp \
+	runtime/model/AdapterRegistry.cpp \
 	runtime/engine/Engine.cpp \
 	runtime/engine/EngineMemory.cpp \
 	runtime/engine/PassCommand.cpp \
@@ -295,6 +296,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/DiskSpace.cpp \
 	runtime/engine/StateCache.cpp \
 	runtime/model/DraftContextPlan.cpp \
+	runtime/Wire.cpp \
 	runtime/engine/Protocol.cpp \
 	runtime/engine/NativeRuntime.cpp \
 	runtime/engine/NativeArguments.cpp \
@@ -345,6 +347,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/DFlashDraft.cpp \
 	runtime/model/ModelFactory.cpp \
 	runtime/model/LoraAdapter.cpp \
+	runtime/model/RoutedLoraAdapter.cpp \
+	runtime/model/SavedLoraModules.cpp \
+	runtime/model/DecoderLoraModules.cpp \
 	runtime/model/ModelSizing.cpp \
 	runtime/model/SlotFile.cpp \
 	runtime/model/KvCopyRead.cpp \

@@ -1,6 +1,8 @@
 import json
+from dataclasses import replace
 from unittest import mock
 
+from dev.tests.server.test_prompt_tokenization import tokenizer as trained_tokenizer
 from dev.tests.server_fixtures import (
     FOREVER,
     FakeRuntime,
@@ -12,10 +14,72 @@ from dev.tests.server_fixtures import (
     serve_context,
 )
 from server import frontend
+from server.chat_format import QWEN
 from server.errors import APIError
 
 
 class ChatCountTokensTest(HarnessTestCase):
+    def test_pinned_counts_match_generation_with_an_added_word(self):
+        tokenizer = trained_tokenizer()
+        tokenizer.chat_template = FakeTokenizer.chat_template
+        tokenizer.add_special_tokens(
+            {
+                "eos_token": "<|endoftext|>",
+                "additional_special_tokens": [
+                    QWEN.think_close,
+                    QWEN.call_syntax.call_tag,
+                ],
+            }
+        )
+        chat_format = replace(
+            QWEN,
+            think_end_id=tokenizer.convert_tokens_to_ids(QWEN.think_close),
+            call_open_id=tokenizer.convert_tokens_to_ids(QWEN.call_syntax.call_tag),
+        )
+        runtime = FakeRuntime()
+        harness = self.harness(
+            runtime,
+            tokenizer=tokenizer,
+            chat_format=chat_format,
+            max_context=2048,
+            vision=False,
+        )
+        runtime.capabilities = replace(
+            runtime.capabilities,
+            vocabulary_size=512,
+            stop_token_ids=tuple(
+                tokenizer.convert_tokens_to_ids(t) for t in QWEN.stop_tokens
+            ),
+        )
+        pin = {
+            "version": "v1",
+            "first_added_token": len(tokenizer),
+            "added_tokens": ["adapterword"],
+        }
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            harness.server.startup_adapter = path == "/v1/messages"
+            runtime.adapter_replies.extend([pin, {}, pin, {}])
+            body = chat_body(
+                messages=[{"role": "user", "content": "adapterword"}], max_tokens=2
+            )
+            if not harness.server.startup_adapter:
+                body["lora_adapter"] = "example"
+            status, _, payload = harness.request_and_wait(
+                "POST", path + "/count_tokens", body
+            )
+            self.assertEqual(status, 200, payload)
+            count = json.loads(payload)["input_tokens"]
+            status, _, payload = harness.request_and_wait("POST", path, body)
+            self.assertEqual(status, 200, payload)
+            prompt = runtime.requests[-1].frame.prompt_tokens
+            self.assertIn(len(tokenizer), prompt)
+            self.assertEqual(count, len(prompt))
+            status, _, payload = harness.request(
+                "POST", path + "/count_tokens", dict(body, lora_adapter="base")
+            )
+            self.assertEqual(status, 200, payload)
+            self.assertGreater(json.loads(payload)["input_tokens"], count)
+
     def test_counts_the_generation_prompt_without_inference(self):
         class InputTokenizer(FakeTokenizer):
             def apply_chat_template(

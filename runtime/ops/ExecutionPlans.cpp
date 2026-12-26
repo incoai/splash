@@ -191,8 +191,15 @@ bool ExecutionPlans::indexerCodes(uint32_t rows, uint64_t blocks) const noexcept
   return calibration().matmulLanes == MatmulLanes::Quads && rows >= 128 && rows * blocks >= 1 << 20;
 }
 
-MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
-  const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
+MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step,
+                            bool routedAdapters) const {
+  const auto activations = routedAdapters ? Int8Activations::Off : linear_.int8Activations();
+  MoeConfig config = selectMoe(calibration(), activations, step, shape, routerFormat, rows);
+  if (routedAdapters) {
+    config.matrixTile = false;
+    config.downColumnTiles = 1;
+    config.chainedPasses = false;
+  }
   if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
   return MoE::plan(shape, rows, config);
 }
@@ -214,11 +221,12 @@ DraftAttentionWorkspace ExecutionPlans::draftAttentionWorkspacePerLane(
 }
 
 MoeWorkspace ExecutionPlans::moeWorkspace(MoeShape shape, uint32_t routerFormat, uint32_t maximumRows,
-                                          StepKind step) const {
-  // The call also validates maximumRows. Every row count is included, as a field need not grow with the rows.
-  MoeWorkspace bound = moe(shape, routerFormat, maximumRows, step).workspace();
+                                          StepKind step, bool routedAdapters) const {
+  // Validate the bound before iterating; every row is included even if a
+  // future grouped layout's largest field is not monotone in row count.
+  MoeWorkspace bound = moe(shape, routerFormat, maximumRows, step, routedAdapters).workspace();
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
-    const MoeWorkspace required = moe(shape, routerFormat, rows, step).workspace();
+    const MoeWorkspace required = moe(shape, routerFormat, rows, step, routedAdapters).workspace();
     for (const auto field : kMoeWorkspaceFields) bound.*field = std::max(bound.*field, required.*field);
   }
   return bound;

@@ -1,10 +1,12 @@
 """Prepare API requests for generation."""
 
+import copy
 import hashlib
 import json
 import secrets
 import threading
 from array import array
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -13,6 +15,7 @@ from itertools import count
 from pathlib import Path
 
 from jinja2 import TemplateError
+from tokenizers import AddedToken
 
 from . import images as image_input
 from . import protocol as wire
@@ -28,6 +31,12 @@ from .chat_templates import (
     TOOL_CALL_ID_NEEDED,
     render_chat_template,
     template_options,
+)
+from .constraints import (
+    ConstraintFactory,
+    TokenizerContractError,
+    check_capabilities,
+    validate_tokenizer,
 )
 from .diagnostics import print_status
 from .documents import render_files
@@ -195,6 +204,28 @@ class GenerationOptions:
     cache_salt: int
     # None for no cap.
     thinking_token_budget: int | None
+    adapter: str = ""
+
+
+class _AdapterFrontendMixin:
+    """Keep request-independent state and admission counters on the base."""
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def __setattr__(self, name, value):
+        if name in {
+            "_base",
+            "tokenizer",
+            "prompt_tokenizer",
+            "constraint_factory",
+            "turn_openings",
+            "call_opening",
+            "response_model",
+        }:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._base, name, value)
 
 
 class Frontend:
@@ -309,10 +340,83 @@ class Frontend:
         self.effort_lines = set()
         self.response_store = response_store
         self.thinking_codec = thinking_codec
-        # Calls the model wrote that were not returned as calls.
+        # The calls the model wrote that the server did not return as calls.
         self.rejected_calls = Counts(REJECTED_CALL_REASONS)
-        # Schema keywords that best-effort answers were generated without.
+        # The schema keywords best-effort answers were generated without.
         self.unenforced_keywords = Counts()
+        self._adapter_views = OrderedDict()
+        self._adapter_views_lock = threading.Lock()
+
+    def for_adapter_tokens(self, pin_result):
+        """A frontend bound to the pinned snapshot's vocabulary and reply cache."""
+        tokens = tuple(pin_result.get("added_tokens", ()))
+        start = pin_result.get("first_added_token", 0)
+        version = pin_result["version"]
+        key = (version, start, tokens)
+        with self._adapter_views_lock:
+            view = self._adapter_views.get(key)
+            if view is not None:
+                self._adapter_views.move_to_end(key)
+                return view
+
+            tokenizer = copy.deepcopy(self.tokenizer) if tokens else self.tokenizer
+            added = [
+                AddedToken(
+                    text,
+                    single_word=False,
+                    lstrip=False,
+                    rstrip=False,
+                    normalized=True,
+                    special=False,
+                )
+                for text in tokens
+            ]
+            if tokens and (
+                tokenizer.add_tokens(added, special_tokens=False) != len(tokens)
+                or any(
+                    tokenizer.convert_tokens_to_ids(text) != start + offset
+                    for offset, text in enumerate(tokens)
+                )
+            ):
+                raise TokenizerContractError(
+                    "adapter tokens do not append at the native token IDs"
+                )
+            ready = self.backend.runtime.capabilities
+            if tokens:
+                validate_tokenizer(tokenizer, self.chat_format, tokens)
+                check_capabilities(tokenizer, self.chat_format, ready)
+            prompt_tokenizer = PromptTokenizer(
+                tokenizer,
+                self.chat_format.message_boundary,
+                ready.max_context_tokens,
+                ready.max_concurrent_requests,
+                quote_literals=self.chat_format.quote_literals,
+                ordinary_tokens=tokens,
+                turn=(
+                    self.chat_format.turn_openings[1],
+                    self.chat_format.stop_tokens,
+                    self.chat_format.implied_closes,
+                    self.chat_format.call_syntax.call_tag,
+                    self.chat_format.call_syntax.value_open,
+                ),
+            )
+            namespace = hashlib.blake2b(
+                repr(key).encode("utf-8"), digest_size=16, person=b"Splash adapter"
+            ).digest()
+            prompt_tokenizer.turns.share(self.prompt_tokenizer.turns, namespace)
+            constraint_factory = self.constraint_factory
+            if tokens:
+                table = ConstraintFactory.table(
+                    tokenizer, self.chat_format, ready.vocabulary_size
+                )
+                constraint_factory = ConstraintFactory(table, ready)
+            view = _AdapterFrontend(
+                self, tokenizer, prompt_tokenizer, constraint_factory
+            )
+            self._adapter_views[key] = view
+            if len(self._adapter_views) > 4:
+                self._adapter_views.popitem(last=False)
+            return view
 
     def accepts_model(self, model):
         """Whether a request may name `model`; none or an empty one means the served model."""
@@ -661,8 +765,11 @@ class Frontend:
             remaining_request_time(deadline)
             return tokens
 
-    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt):
-        """A job that reads the logits of `slot_ids` at the prompt's end and generates nothing."""
+    def score_job(
+        self, prompt_tokens, slot_ids, deadline, priority, cache_salt, adapter=""
+    ):
+        """A job that reads the logits of `slot_ids` where the prompt ends and
+        generates nothing: what a scoring API submits."""
         return Job(
             request_id=next(self.ids),
             prompt_tokens=prompt_tokens,
@@ -674,6 +781,7 @@ class Frontend:
             score_tokens=tuple(slot_ids),
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
+            adapter=adapter,
         )
 
     def apply_template(self, body, *, deadline):
@@ -1342,6 +1450,7 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+            request_fields.lora_adapter(body),
         )
 
     def _thinking_token_budget(self, body):
@@ -1380,8 +1489,36 @@ class Frontend:
             deadline=deadline,
             priority=options.priority,
             cache_salt=options.cache_salt,
+            adapter=options.adapter,
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),
             **fields,
+        )
+
+
+class RequestModelFrontend(_AdapterFrontendMixin, Frontend):
+    """A request-local model identity over the selected tokenizer snapshot."""
+
+    def __init__(self, base, model):
+        self._base = base
+        self.response_model = model
+
+    def accepts_model(self, model):
+        return model == self.response_model or self._base.accepts_model(model)
+
+
+class _AdapterFrontend(_AdapterFrontendMixin, Frontend):
+    def __init__(self, base, tokenizer, prompt_tokenizer, constraint_factory):
+        self._base = base
+        self.tokenizer = tokenizer
+        self.prompt_tokenizer = prompt_tokenizer
+        self.constraint_factory = constraint_factory
+        self.call_opening = wire.call_opening(
+            prompt_tokenizer.turns.call_id,
+            prompt_tokenizer.tokens(base.chat_format.call_mark),
+        )
+        self.turn_openings = tuple(
+            tuple(tokenizer(text, add_special_tokens=False)["input_ids"])
+            for text in base.chat_format.turn_openings
         )

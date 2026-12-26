@@ -262,7 +262,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
       (simdgroups != SPLASH_GDN_DECODE_SIMDGROUPS && simdgroups != 16))
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
-  GDNDecodeBatchParams params{headFlags(shape, order),
+  GDNDecodeBatchParams params{headFlags(shape, order) | (buffers.laneTimeBias ? GDN_LANE_TIME_BIAS : 0u),
                               layer,
                               state.convolutionLayerBytes,
                               state.recurrentLayerBytes,
@@ -270,6 +270,8 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                               {}};
   const uint32_t rows = buffers.rows;
   requireBytes(buffers.packed, packedBytes(shape, rows), "GDN packed");
+  if (buffers.laneTimeBias)
+    requireBytes(buffers.timeBias, uint64_t{lanes} * shape.valueHeads * 2, "GDN lane time bias");
   requireMixerWeights(shape, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias);
   requireBytes(buffers.hidden, uint64_t{rows} * valueWidth(shape) * 2, "GDN hidden");
   requireBytes(buffers.tree, uint64_t{rows} * sizeof(SplashTreeRow), "GDN tree rows");

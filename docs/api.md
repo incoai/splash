@@ -9,7 +9,8 @@ served model ID or one of its [aliases](server.md#api-model-aliases), as `/v1/mo
 lists them; another name returns 404 `model_not_found`, which Messages, whose
 errors carry no code, answers as a `not_found_error`. Chat, text completion and
 Responses requests that omit it, or send it empty, get the served model;
-Messages requires it.
+Messages requires it. Registered [LoRA adapters](lora.md#adapter-management)
+also appear in `/v1/models`; select one by sending its name in `model`.
 
 ## Endpoints
 
@@ -23,6 +24,7 @@ Messages requires it.
 | `POST /v1/messages/count_tokens` | A Messages request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `POST /v1/chat/completions/count_tokens` | A Chat request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
+| `GET`, `POST /v1/adapters`; `POST /v1/adapters/unload` | List, register or unload local LoRA adapters ([LoRA guide](lora.md#adapter-management)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
 | `POST /v1/memory/release` | Gives the weights and the steps' scratch back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and the scratch and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
@@ -98,7 +100,8 @@ Completions, text completions, Responses and Messages share these fields:
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
 - `cache_salt`: a nonempty string. A request shares cached prompts, their
-  tokens, KV and states, only with requests of the same salt, and a request
+  tokens, KV and states, only with requests of the same salt and adapter
+  version, and a request
   without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed

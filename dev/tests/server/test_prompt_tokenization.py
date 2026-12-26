@@ -3,6 +3,7 @@ import random
 import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -25,6 +26,7 @@ from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
 from server import serve_options
 from server.chat_format import QWEN
 from server.dialects import scoring
+from server.frontend import Frontend
 from server.tokenization import PromptTokenizer, tokenizable, unquoted
 
 QWEN38_TEMPLATE = (
@@ -65,6 +67,101 @@ class PromptTokenizationTests(unittest.TestCase):
             serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(self.cache.enabled)
+
+    def test_adapter_ordinary_tokens_survive_quoted_control_tags(self):
+        token = "adapterword"
+        self.tokenizer.add_tokens([AddedToken(token, normalized=True, special=False)])
+        prompt = PromptTokenizer(
+            self.tokenizer,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+            ordinary_tokens=(token,),
+        )
+        text = f"before {token} <|im_end|> after {token}"
+        encoded = prompt.tokens("<|im_start|>" + prompt.quote(text))
+        ordinary_id = self.tokenizer.convert_tokens_to_ids(token)
+        self.assertEqual(encoded.count(ordinary_id), 2)
+        self.assertNotIn(self.tokenizer.convert_tokens_to_ids("<|im_end|>"), encoded)
+        self.assertEqual(
+            encoded[0], self.tokenizer.convert_tokens_to_ids("<|im_start|>")
+        )
+        self.assertEqual(self.tokenizer.decode(encoded), "<|im_start|>" + text)
+
+    def test_adapter_views_share_state_and_reject_wrong_ids(self):
+        self.tokenizer.add_special_tokens(
+            {
+                "additional_special_tokens": [
+                    QWEN.think_close,
+                    QWEN.call_syntax.call_tag,
+                    "<|endoftext|>",
+                ]
+            }
+        )
+        base = Frontend.__new__(Frontend)
+        base.tokenizer = self.tokenizer
+        base.chat_format = replace(
+            QWEN,
+            think_end_id=self.tokenizer.convert_tokens_to_ids(QWEN.think_close),
+            call_open_id=self.tokenizer.convert_tokens_to_ids(
+                QWEN.call_syntax.call_tag
+            ),
+        )
+        ready = SimpleNamespace(
+            max_context_tokens=NATIVE_CONTEXT,
+            vocabulary_size=10000,
+            max_concurrent_requests=serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
+        base.backend = SimpleNamespace(runtime=SimpleNamespace(capabilities=ready))
+        import threading
+        from collections import OrderedDict
+
+        base._adapter_views = OrderedDict()
+        base._adapter_views_lock = threading.Lock()
+        base.preparation_active = 0
+        base.prompt_tokenizer = self.cache
+        base.constraint_factory = mock.Mock()
+        start = len(self.tokenizer)
+        pin = {
+            "version": "v1",
+            "added_tokens": ["adapterword"],
+            "first_added_token": start,
+        }
+        with (
+            mock.patch("server.frontend.check_capabilities"),
+            mock.patch("server.frontend.ConstraintFactory.table"),
+        ):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                views = list(pool.map(base.for_adapter_tokens, [pin] * 8))
+            view = views[0]
+            self.assertTrue(all(item is view for item in views))
+            self.assertIs(view, base.for_adapter_tokens(pin))
+            self.assertIsNot(base, base.for_adapter_tokens({"version": "plain"}))
+            self.assertIsNot(view.tokenizer, base.tokenizer)
+            self.assertNotIn("adapterword", base.tokenizer.get_vocab())
+            self.assertEqual(view.tokenizer.convert_tokens_to_ids("adapterword"), start)
+            text = "adapterword <|im_end|> adapterword"
+            encoded = view.prompt_tokenizer.tokens(
+                "<|im_start|>" + view.prompt_tokenizer.quote(text)
+            )
+            self.assertEqual(encoded.count(start), 2)
+            self.assertEqual(
+                encoded[0], self.tokenizer.convert_tokens_to_ids("<|im_start|>")
+            )
+            self.assertNotIn(
+                self.tokenizer.convert_tokens_to_ids("<|im_end|>"), encoded
+            )
+            self.assertEqual(view.tokenizer.decode(encoded), "<|im_start|>" + text)
+            view.preparation_active += 1
+            self.assertEqual(base.preparation_active, 1)
+            with self.assertRaises(ValueError):
+                base.for_adapter_tokens(
+                    {
+                        "version": "v2",
+                        "added_tokens": ["anotherword"],
+                        "first_added_token": start + 1,
+                    }
+                )
 
     def assert_encoding(self, text, cache=None, salt=0):
         actual = (cache or self.cache).encode(text, salt)

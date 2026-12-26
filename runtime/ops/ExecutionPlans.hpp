@@ -83,7 +83,7 @@ public:
   // Whether a prompt sequence's rows select among that many blocks by INT8 codes (BlockIndexer::addSelect).
   [[nodiscard]] bool indexerCodes(uint32_t rows, uint64_t blocks) const noexcept;
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, bool routedAdapters = false) const;
 
   // One prompt sequence's partials, and a decode step's of up to `lanes` lanes.
   [[nodiscard]] AttentionWorkspace sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;
@@ -92,7 +92,7 @@ public:
       DraftAttentionShape shape) const;
   // Holds every plan of 1 to `maximumRows` rows, not just the largest.
   [[nodiscard]] MoeWorkspace moeWorkspace(MoeShape shape, uint32_t routerFormat, uint32_t maximumRows,
-                                          StepKind step) const;
+                                          StepKind step, bool routedAdapters = false) const;
 
 private:
   std::shared_ptr<Int8PathsTaken> taken_;

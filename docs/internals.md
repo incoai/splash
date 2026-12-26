@@ -2134,43 +2134,7 @@ intermediate's lie in the bf16 one's place.
 
 ### LoRA updates
 
-The [adapter loader](../runtime/model/LoraAdapter.cpp) packs the matrices of each
-[LoRA adapter](models.md#lora-adapters) in BF16. It distributes the module's
-scale between `A` and `B` and pads the rank to a multiple of 32. The GDN
-input packs `in_proj_b` and `in_proj_a` into one segment with their ranks
-combined. Muse Glimmer's attention input does the same for `q_proj` and
-its `self_attn.gate_proj`: their rows `[q | gate]` share one update, whether
-the image holds them as one segment or, for a GGUF that gives them two
-types, as two. For GGUF, the loader reorders the columns of the GDN output's
-`A` to match the model's value heads.
-
-A module with an all-zero `A` or `B` contributes nothing. The loader still
-validates and hashes it, but leaves its projection on the base path if
-there are no other updates. An entirely inactive adapter retains no
-adapter buffer.
-
-For an adapted linear projection, `LinearPlan::sums` keeps the base
-projection's tile and writes `W x` in FP32 without applying its epilogue.
-`lora::addUpdate` computes `t = A x` in BF16 scratch. A separate
-[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) reads
-`B` and `t` in BF16, accumulates their product in FP32 and adds it to
-`W x`. It then applies the residual or gated activation, if any, before
-rounding the result to BF16. The vocabulary head updates its FP32 logits
-in place, so it needs no extra buffer for the sums.
-
-If either projection of a dense gate/up pair has an update, the two run
-in sequence and reuse the same scratch. An update to any dense FFN
-projection keeps the dense FFNs on the GPU. Other adapters leave the
-[Neural Engine split](#neural-engine-prefill) available.
-
-For a [supported shared expert](models.md#lora-adapters), only layers
-with an update run an additional dense FFN. It uses the same projection
-code as a dense model and reuses the combine destination for its output.
-Before combining experts, `lora_shared_output` replaces the original
-shared rows at the positions assigned by routing. The standard combine
-then applies the scalar gate exactly once. This repeats the base shared
-expert computation on those layers but keeps adapter logic out of
-routing, streaming and the expert kernels.
+See [how the engine applies LoRA updates](lora.md#lora-updates).
 
 ## Sparse attention
 
@@ -2356,8 +2320,9 @@ them.
 
 For dense targets, Splash can split each layer's FFN by intermediate
 channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest
-prompt chunk that benefits from the split. If a [LoRA adapter](#lora-updates)
-changes any FFN projection, the GPU runs the entire FFN instead.
+prompt chunk that benefits from the split. A [LoRA update or saved
+replacement](#lora-updates) to a dense FFN projection keeps affected work's
+FFN on the GPU instead.
 
 When the split is active, the GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
@@ -5471,6 +5436,10 @@ counters include:
   past what the cache changed.
 
 ## Native protocol
+
+Use the server and engine from the same checkout. Wire version 22 adds the
+adapter name and lease to a request. A 1.9.2 server or engine cannot read
+this layout.
 
 The engine receives `ignore_eos` as bit 0 of the request frame's flags word and
 `return_progress` as bit 1; the word rejects undefined bits.

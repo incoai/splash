@@ -2,6 +2,7 @@
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
 #include "metal/MetalBackend.hpp"
+#include "AdapterReplies.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +14,6 @@
 #include <vector>
 
 namespace splash::engine {
-
 uint64_t systemUnixMicros() noexcept {
   const auto now = std::chrono::system_clock::now().time_since_epoch();
   return static_cast<uint64_t>(
@@ -24,13 +24,21 @@ NativeRuntime::NativeRuntime(NativeLoopConfig config, engine::Cache &cache,
                              model::Model &model, ByteSink output,
                              protocol::ProtocolLimits limits)
     : config_(std::move(config)), output_(std::move(output)), limits_(limits),
-      parser_(limits_), core_(config_.engine, cache, model, *this) {
+      parser_(limits_), core_(config_.engine, cache, model, *this),
+      adapters_(std::move(config_.prepareAdapter), std::move(config_.releaseAdapterWorkspace),
+                std::move(config_.startupAdapter), config_.unixMicros,
+                protocol::adapterAliasLimit(limits_.maxStatusJsonBytes)) {
   if (!output_ || !config_.engine.weights ||
       !config_.unixMicros || !config_.monotonicMilliseconds)
     throw std::invalid_argument("the native engine loop lacks a component it needs");
   if (auto issue = protocol::validateLimits(limits_))
     throw std::invalid_argument(issue->describe());
   core_.startIdleClock(config_.monotonicMilliseconds());
+}
+
+void NativeRuntime::setCompletionNotifier(std::function<void()> notifier) {
+  completionNotifier_ = std::move(notifier);
+  core_.setCompletionNotifier(completionNotifier_);
 }
 
 void NativeRuntime::serveStatus(StatusProvider provider) {
@@ -94,7 +102,10 @@ bool NativeRuntime::tick() {
   if (closeConnection_ || !engineHealthy_)
     return false;
   try {
-    return core_.tick(config_.monotonicMilliseconds());
+    adapters_.expire(config_.unixMicros());
+    const bool adapterWork = serviceAdapter();
+    if (!core_.commandInFlight()) adapters_.releaseUnusedWorkspace();
+    return (!adapters_.gpuBusy() && core_.tick(config_.monotonicMilliseconds())) || adapterWork;
   } catch (...) {
     executionFailed(std::current_exception());
   }
@@ -105,6 +116,7 @@ bool NativeRuntime::runControl(const std::function<bool()> &control) {
   if (closeConnection_ || !engineHealthy_)
     return false;
   try {
+    adapters_.expire(config_.unixMicros());
     return control ? control() : false;
   } catch (...) {
     executionFailed(std::current_exception());
@@ -124,7 +136,8 @@ bool NativeRuntime::flushRestorePoints() {
 }
 
 void NativeRuntime::releaseIdleWeights() {
-  static_cast<void>(core_.releaseIdleWeights(config_.monotonicMilliseconds()));
+  if (!adapters_.preparing())
+    static_cast<void>(core_.releaseIdleWeights(config_.monotonicMilliseconds()));
 }
 
 void NativeRuntime::executionFailed(std::exception_ptr failure) {
@@ -165,9 +178,15 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
 
 std::optional<double> NativeRuntime::millisecondsUntilNextWakeup() const {
   auto wakeup = core_.nextWakeupMilliseconds();
-  if (!wakeup)
-    return std::nullopt;
-  return std::max(0.0, *wakeup - config_.monotonicMilliseconds());
+  std::optional<double> delay;
+  if (wakeup)
+    delay = std::max(0.0, *wakeup - config_.monotonicMilliseconds());
+  if (const auto deadline = adapters_.nextDeadline()) {
+    const uint64_t now = config_.unixMicros();
+    const double remaining = *deadline > now ? double(*deadline - now) / 1000.0 : 0.0;
+    delay = delay ? std::min(*delay, remaining) : remaining;
+  }
+  return delay;
 }
 
 bool NativeRuntime::handle(protocol::ClientMessage &message) {
@@ -188,6 +207,8 @@ bool NativeRuntime::handle(protocol::ClientMessage &message) {
           return handleGpuShare(typed);
         } else if constexpr (std::is_same_v<T, protocol::ImagePixelsFrame>) {
           return handlePixels(typed);
+        } else if constexpr (std::is_same_v<T, protocol::AdapterCommandFrame>) {
+          return handleAdapterCommand(typed);
         } else {
           return handleStatus(typed);
         }
@@ -204,6 +225,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
   // The awake clock first, so that the deadline never follows the server's.
   const double nowMonotonic = config_.monotonicMilliseconds();
   const uint64_t nowUnix = config_.unixMicros();
+  adapters_.expire(nowUnix);
   const uint64_t remaining =
       request.absoluteDeadlineUnixMicros > nowUnix
           ? std::min(request.absoluteDeadlineUnixMicros - nowUnix,
@@ -233,6 +255,10 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    auto selected = adapters_.select(request.adapter, request.adapterLease);
+    engineRequest.adapter = std::move(selected.adapter);
+    engineRequest.adapterCacheKey = {selected.key[0], selected.key[1]};
+    engineRequest.adapterTokenizerSize = selected.tokenizerSize;
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =
@@ -247,6 +273,68 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
   if (telemetry_.size() == 1 && config_.holdingRequests)
     config_.holdingRequests(true);
   return true;
+}
+
+bool NativeRuntime::handleAdapterCommand(const protocol::AdapterCommandFrame &command) {
+  using Kind = protocol::AdapterCommandKind;
+  std::string json;
+  try {
+    adapters_.expire(config_.unixMicros());
+    const auto deadline = command.deadlineUnixMicros;
+    switch (command.operation) {
+    case Kind::List:
+      json = protocol::adapterListJson(adapters_.list());
+      break;
+    case Kind::Release:
+      adapters_.release(command.lease, deadline);
+      json = "{}";
+      break;
+    case Kind::Pin:
+      adapters_.pin(command.name, command.lease, command.expiryUnixMicros, deadline,
+                    [&](const auto &metadata) { json = adapterMetadata(metadata); });
+      break;
+    case Kind::Unload:
+      json = protocol::adapterVersionJson(command.name, adapters_.unload(command.name, deadline));
+      break;
+    case Kind::Abort:
+      adapters_.resolveTokenizer(command.lease, false, deadline);
+      json = "{}";
+      break;
+    case Kind::Commit:
+      adapters_.resolveTokenizer(command.lease, true, deadline);
+      registrationId_ = command.correlationId;
+      return true;
+    case Kind::Register:
+      adapters_.start(command.name, command.path, deadline, completionNotifier_, command.lease);
+      registrationId_ = command.correlationId;
+      return true;
+    }
+  } catch (const std::exception &error) {
+    json = protocol::adapterErrorJson(error.what(), limits_.maxStatusJsonBytes);
+  }
+  return send(protocol::StatusJsonEvent{command.correlationId, std::move(json)});
+}
+
+std::string NativeRuntime::adapterMetadata(const model::AdapterRegistry::Metadata &metadata) const {
+  return protocol::adapterPinJson(metadata.tokens, metadata.firstToken, metadata.version,
+                                  limits_.maxStatusJsonBytes);
+}
+
+bool NativeRuntime::serviceAdapter() {
+  if (!adapters_.preparing()) return false;
+  std::string json;
+  try {
+    const auto progress = adapters_.poll(!core_.commandInFlight(), [&](const auto &metadata) {
+      json = adapterMetadata(metadata);
+    });
+    if (!progress.needsValidation) {
+      if (progress.name.empty()) return progress.worked;
+      json = protocol::adapterVersionJson(progress.name, progress.version);
+    }
+  } catch (const std::exception &error) {
+    json = protocol::adapterErrorJson(error.what(), limits_.maxStatusJsonBytes);
+  }
+  return send(protocol::StatusJsonEvent{registrationId_, std::move(json)});
 }
 
 bool NativeRuntime::handleCancel(const protocol::CancelFrame &cancel) {
@@ -297,7 +385,8 @@ bool NativeRuntime::handleStatus(const protocol::StatusRequestFrame &status) {
 
 // Changes nothing while the engine holds a request or restores.
 bool NativeRuntime::handleRelease(const protocol::ReleaseRequestFrame &release) {
-  static_cast<void>(core_.releaseWeights());
+  if (!adapters_.preparing())
+    static_cast<void>(core_.releaseWeights());
   return handleStatus(protocol::StatusRequestFrame{release.correlationId});
 }
 

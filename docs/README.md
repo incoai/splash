@@ -9,6 +9,7 @@ These documents run from using Splash to working on it:
   tool calls, structured output, images and PDFs, status and errors.
 - [Models](models.md): the model formats Splash loads, drafts, vision, chat
   templates, local model files and Splash packages.
+- [LoRA adapters](lora.md): configuration, compatibility and live switching.
 - [Tour](tour.md): one request and one start through the code, step by step, and
   the words the code uses. Read it before the internals.
 - [Internals](internals.md): the code's boundaries, installation, weight

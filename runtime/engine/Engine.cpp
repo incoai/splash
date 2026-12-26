@@ -85,8 +85,10 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
 Engine::~Engine() { config_.governor->ledger().removeSource(victims_); }
 
 void Engine::submit(EngineRequest value) {
-  const auto outOfVocabulary = [&](std::span<const uint32_t> tokens) {
-    return std::ranges::any_of(tokens, [&](uint32_t token) { return token >= config_.vocabularySize; });
+  const uint32_t vocabulary = value.adapterTokenizerSize
+      ? std::min(value.adapterTokenizerSize, config_.vocabularySize) : config_.vocabularySize;
+  const auto outOfVocabulary = [vocabulary](std::span<const uint32_t> tokens) {
+    return std::ranges::any_of(tokens, [vocabulary](uint32_t token) { return token >= vocabulary; });
   };
   if (value.prompt.size() + value.maxNewTokens > config_.maxContext) {
     throw std::invalid_argument("request exceeds the context window");
@@ -113,6 +115,20 @@ void Engine::submit(EngineRequest value) {
                   })) {
     throw std::invalid_argument(
         "image has more patches than the server's pixel cap allows");
+  }
+  const auto &startup = config_.defaultAdapterInvocationTokens;
+  const auto invocation = model::adapterInvocationTokens(value.adapter, startup ? std::span<const uint32_t>(*startup)
+                                                                              : std::span<const uint32_t>{});
+  if (!invocation.empty()) {
+    const auto match = std::find_end(value.prompt.begin(), value.prompt.end(),
+                                    invocation.begin(), invocation.end());
+    if (match == value.prompt.end()) {
+      value.adapter.emplace();
+      value.adapterCacheKey = startup ? AdapterCacheKey{1, 0} : AdapterCacheKey{};
+    } else {
+      value.adapterActivation = static_cast<uint32_t>(match - value.prompt.begin());
+      value.adapterCacheKey.activation = uint64_t(*value.adapterActivation) + 1;
+    }
   }
   const uint64_t id = value.id;
   // A finalized request stays until the next sweepTerminal, but its id is free again.
@@ -801,7 +817,8 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
-  if (left.request.cacheSalt != right.request.cacheSalt)
+  if (left.request.cacheSalt != right.request.cacheSalt ||
+      left.request.adapterCacheKey != right.request.adapterCacheKey)
     return 0;
   const auto a = std::span<const uint32_t>(left.exactTokens).first(left.promptTokens);
   const auto b = std::span<const uint32_t>(right.exactTokens).first(right.promptTokens);
@@ -1584,7 +1601,9 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
                         .gainsIndexPages = gainsIndexPages(active.kvMode, scheduler_.promptProcessed(id)),
                         .rowCap = std::min(active.rowCap.value_or(active.fittingRows), active.fittingRows),
                         .spill = spills(active.kvMode) || cache_.holdsIndexPages(id),
-                        .ended = active.pendingEnd.has_value()});
+                        .ended = active.pendingEnd.has_value(),
+                        .routedAdapter = model_.routedPrefillAdapter(active.request.adapter),
+                        .adapterActivation = active.request.adapterActivation});
   for (const PrefillAdmission &candidate : candidates) {
     const Request &active = requests_.at(candidate.requestId);
     const KvMode mode = placement(active);
@@ -1592,7 +1611,9 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
                           cache_.restoresIndexPages(active.admissionProbe->restoredChain());
     shapes.push_back({.requestId = candidate.requestId,
                       .gainsIndexPages = gainsIndexPages(mode, candidate.cachedTokens),
-                      .spill = spills(mode) || restored});
+                      .spill = spills(mode) || restored,
+                      .routedAdapter = model_.routedPrefillAdapter(active.request.adapter),
+                      .adapterActivation = active.request.adapterActivation});
   }
   return shapes;
 }

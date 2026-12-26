@@ -282,8 +282,9 @@ Splash uses its usual DFlash2 draft. Its Metal kernels read the packed
 trellis weights alongside ordinary MLX layers. Routed experts can
 [stream from disk](server.md#streamed-experts) under the usual
 `--expert-memory` settings. The shared expert stays in memory. PLE table
-streaming is independent. Splash does not support LoRA on an oQh base,
-oQh v1 checkpoints, or oQh tensors whose input width is not a multiple of 64
+streaming is independent. See the [LoRA guide](lora.md#adapter-compatibility)
+for adapter limits on oQh bases. Splash does not support oQh v1 checkpoints
+or oQh tensors whose input width is not a multiple of 64
 of at least 128.
 
 An oQh projection rotates its input, and Splash rounds the rotated
@@ -2403,10 +2404,10 @@ every start.
 
 ## LoRA adapters
 
-`splash serve --lora DIR` applies one PEFT adapter to a Hub or local target.
-Pass a local directory containing `adapter_config.json` and
-`adapter_model.safetensors`. The [desktop app](package.md) can also fetch
-these files from Hugging Face. Use an adapter trained for the selected target.
+`splash serve --lora DIR` applies a local PEFT adapter to a Hub or local
+target. The [desktop app](package.md) can also fetch adapters from Hugging Face.
+Adapters can also be selected per request. See the [LoRA guide](lora.md#lora-adapters)
+for supported adapters, configuration and live switching.
 
 The app keeps a record of each downloaded adapter or draft by Hub commit.
 A complete download works offline. If a file goes missing or fails validation,
@@ -2415,93 +2416,6 @@ still points to the same commit for `main`, Splash repairs that commit,
 including `mask_embedding.safetensors` for drafts that supplied it. If the
 cached branch has moved, the new download can select another revision.
 A failed download leaves the current selection in place.
-
-```sh
-splash serve --model mlx-community/Qwen3.8-27B-4bit --offline \
-  --lora /models/my-adapter
-
-splash serve --model local/qwen-coder \
-  --model-dir /models/Qwen3.8-27B-4bit \
-  --lora /models/my-adapter
-```
-
-Splash leaves the base weights intact. For each adapted projection it
-computes `W x + scale × B (A x)`, keeping the adapter matrices in BF16.
-This preserves small corrections that could disappear if merged into
-quantized weights. The prepared model records the adapter's digest, so a
-retrained adapter gets separate SSD cache entries. Restart the server to
-switch adapters. Omit `--lora` to serve the original model.
-
-Each module has one `.lora_A.weight` and one `.lora_B.weight`, F32, F16 or
-BF16, of the shapes its projection and rank require. After the optional
-`base_model.model.` prefix, both tensors must name the same module. A
-decoder module follows `layers.N.`, `model.layers.N.` or
-`model.language_model.layers.N.`, where `N` is the layer number. The head's
-whole name is `lm_head`.
-
-In `adapter_config.json`, `rank_pattern` overrides `r` and `alpha_pattern`
-overrides `lora_alpha` independently for each module. Ranks are integers
-from 1 to 256. Alpha and the scale (`alpha / r`, or `alpha / sqrt(r)` for
-rsLoRA) must be positive and finite. Each pattern key matches the module
-name after the optional prefix or a suffix starting after a dot, such as
-`linear_attn.out_proj`. A key must contain one or more letters, digits,
-underscores or dots. As in PEFT, each dot in the key matches any one
-character. If two keys in the same pattern give one module different
-values, Splash refuses the adapter.
-
-Splash accepts the following modules. For example, the query projection
-on layer 3 is `layers.3.self_attn.q_proj`.
-
-| Component | Module prefix | Projection names |
-|---|---|---|
-| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj`; Muse Glimmer's `gate_proj` |
-| GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
-| Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
-| MoE shared expert | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
-| Vocabulary head | None | `lm_head` |
-
-Muse Glimmer keeps the attention's output gate in a module of its own,
-`self_attn.gate_proj`, beside the FFN's `mlp.gate_proj`. Splash tells the
-two apart by their prefix, so a name without one is refused. The Qwen
-families' `q_proj` holds that gate, and they take no `self_attn.gate_proj`.
-
-Shared expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with
-looping off. An adapted shared expert runs separately on the GPU, which
-can increase the time per token.
-
-Routed experts (`target_parameters`), other families' shared experts,
-Inkling 2's layers, vision towers and multi-token prediction heads take no
-updates. Splash checks the configuration before the tensors. It refuses
-the whole adapter for settings such as DoRA, a bias, `modules_to_save` or
-`fan_in_fan_out`, for an unrecognized tensor path, a missing or duplicate
-matrix or a mismatch with the target's projections. For selected
-layers (`layers_to_transform`, with or without `layers_pattern`), Splash
-applies the modules the checkpoint holds.
-
-Splash applies the saved A and B matrices to the original base weights.
-It accepts boolean `init_lora_weights` values and the `gaussian`, `eva`,
-`orthogonal`, `mica` and `nora` initializers. For PiSSA, OLoRA, CorDA or
-LoftQ, export a standard LoRA update for the original base model before
-loading it. Editing the configuration alone does not convert the weights.
-
-An adapter trained on the unquantized model works with supported GGUF and
-MLX quantizations of that model. For Qwen4-35B-A3B, choose a GGUF or MLX
-affine checkpoint when using LoRA. [oQh v2](#oqh-v2) checkpoints cannot
-load an adapter, even one that targets only `lm_head`. If the adapter uses
-its own chat template, [select that template](#custom-chat-templates) too.
-
-The DFlash2 draft uses the original weights, including the original
-vocabulary head. The adapted target checks every proposal. If the adapter
-changes which tokens the target prefers, it may accept fewer draft tokens.
-
-If the adapter changes any dense FFN gate, up or down projection, Splash
-runs the dense FFNs on the GPU. Adapters that leave these projections
-unchanged can still use [Neural Engine prefill](internals.md#neural-engine-prefill).
-
-Splash pads adapter ranks to multiples of 32. Active adapters stay in memory
-when `--idle-release` or `POST /v1/memory/release` releases the base weights.
-See [LoRA updates](internals.md#lora-updates) for the compute and memory
-requirements.
 
 ## Splash packages
 

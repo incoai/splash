@@ -5,6 +5,7 @@
 //   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
 #include "TestBuffers.hpp"
 #include "TestFiles.hpp"
@@ -17,12 +18,16 @@
 #include "metal/MetalBackend.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/DecoderLoraModules.hpp"
+#include "model/RoutedLoraAdapter.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/MuseGlimmer.hpp"
 #include "model/Qwen4Loop.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/MoE.hpp"
 
 #include <dispatch/dispatch.h>
@@ -31,16 +36,19 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <thread>
 #include <vector>
 
 using namespace splash;
@@ -122,7 +130,7 @@ std::string adapterConfig(uint32_t r, double alpha, bool rslora, const std::stri
     << layersPattern << ", \"layers_to_transform\": " << layers << ", \"loftq_config\": {}, \"lora_alpha\": "
     << alpha << ", \"lora_bias\": false, \"lora_dropout\": 0.05, \"megatron_config\": null, \"megatron_core\": "
        "\"megatron.core\", \"modules_to_save\": null, \"peft_type\": \"LORA\", \"qalora_group_size\": 16, \"r\": "
-    << r << ", \"rank_pattern\": " << rankPattern << ", \"revision\": null, \"target_modules\": [\"q_proj\"], \"target_parameters\": null, "
+    << r << ", \"rank_pattern\": " << rankPattern << ", \"revision\": null, \"target_modules\": [\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\",\"up_proj\",\"down_proj\",\"in_proj_qkv\",\"in_proj_z\",\"out_proj\",\"in_proj_b\",\"in_proj_a\",\"lm_head\"], \"target_parameters\": null, "
             "\"task_type\": \"CAUSAL_LM\", \"trainable_token_indices\": null, \"use_dora\": false, \"use_qalora\": false, "
             "\"use_rslora\": "
     << (rslora ? "true" : "false") << extra << "}";
@@ -608,6 +616,7 @@ std::vector<model::LoraLayerTargets> targets(Layer &l) {
 model::LoraTargetShapes layerShapes() {
   model::LoraTargetShapes s;
   s.layers.resize(3);
+  s.routed.resize(3);
   model::LoraTargetShapes::Layer &first = s.layers[0];
   first.query = {kQuery, kHidden};
   first.key = first.value = {kKv, kHidden};
@@ -964,7 +973,256 @@ void checkRows(MetalBackend &backend, const Linear &linear, const Layer &l, cons
 }
 
 // ---------------------------------------------------------------- sections
-// The formats every row count runs on.
+// Mixed ownership uses one physical Q8_0 projection, with independent whole-shape
+// controls so the base tile and its rounding are the same for every row.
+void owners(MetalBackend &backend) {
+  // The last lane must not alias lane 31 when all 64 are occupied.
+  {
+    constexpr uint32_t width = SPLASH_MAXIMUM_BATCH_WIDTH;
+    std::array<SplashLaneRows, width> lanes{};
+    for (uint32_t i = 0; i < width; ++i) lanes[i] = {i, 1};
+    const auto layout = upload(backend, lanes.data(), sizeof(lanes));
+    const auto indices = backend.allocateBuffer(2 * sizeof(uint32_t), metal::BufferStorage::Shared, "owner rows");
+    CommandGraph graph;
+    const auto count = lora::addVerifyOwnerRows(graph, layout, {width, width, 1},
+                                                (uint64_t{1} << (width - 1)) | 1, indices);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *rows = static_cast<const uint32_t *>(indices.contents());
+    if (count != 2 || rows[0] != 0 || rows[1] != width - 1) fail("owners: first and last lane selection");
+  }
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const test::TemporaryDirectory root("splash-lora-owners");
+  auto layer = makeLayer(backend, Q80, false);
+  const Updated base = withoutUpdates(*layer);
+  const Adapter a = randomAdapter(*layer, 16, 32, false, Dtype::BF16, 0.7);
+  const Adapter b = randomAdapter(*layer, 33, 66, false, Dtype::BF16, 0.7);
+  const Updated first = attach(backend, *layer, a, root.path() / "a", "owners A");
+  const Updated second = attach(backend, *layer, b, root.path() / "b", "owners B");
+  const auto t = targets(*layer);
+  const auto &head = layer->weights.logitsProjection;
+  const auto versionA = model::prepareLoraAdapter(backend, t, head, root.path() / "a", a.layout(), false, kGdnHeads);
+  const auto versionB = model::prepareLoraAdapter(backend, t, head, root.path() / "b", b.layout(), false, kGdnHeads);
+  const auto *updateA = versionA.find(0, model::LoraProjection::Gate);
+  const auto *updateB = versionB.find(0, model::LoraProjection::Gate);
+  if (!updateA || !updateB) throw std::runtime_error("missing prepared gate update");
+  constexpr uint32_t rows = 11;
+  const Projection &p = base.gate;
+  const std::vector<float> x = randomRows(rows, p.inputSize);
+  const std::vector<float> residual = randomRows(rows, p.outputSize);
+  const uint32_t storage = storageOf(linear, {&p, &first.gate, &second.gate}, rows);
+  ProjectionShape shape = p.shape();
+  shape.loraValues = std::max(first.gate.shape().loraValues, second.gate.shape().loraValues);
+  const Scratch scratch(backend, linear.scratchSize(shape, rows));
+  const Guarded input = inputRows(backend, x, p.inputSize, rows, storage);
+  const Guarded res = inputRows(backend, residual, p.outputSize, rows, storage);
+
+  for (const Kind kind : {Kind::Plain, Kind::Residual}) {
+    const Run controls[] = {run(backend, linear, kind, p, x, residual, rows),
+                            run(backend, linear, kind, first.gate, x, residual, rows),
+                            run(backend, linear, kind, second.gate, x, residual, rows)};
+    if (!controls[0].intact || !controls[1].intact || !controls[2].intact)
+      fail("owners: control guard band changed");
+    if (controls[0].y == controls[1].y || controls[0].y == controls[2].y || controls[1].y == controls[2].y)
+      fail("owners: control adapters are not distinct");
+
+    for (const bool indexed : {false, true}) {
+      CommandGraph graph;
+      std::array<uint32_t, rows> owner{};
+      std::array<LinearLoraRows, 4> groups;
+      if (indexed) {
+        // Packed verify lanes differ in length; one version owns disjoint
+        // ranges. Allocate only capacity, and let the device write the maps.
+        const std::array<SplashLaneRows, 5> lanes{{{0, 2}, {2, 1}, {3, 3}, {6, 2}, {8, 3}}};
+        const StepRows step{5, rows, 4};
+        const auto layout = upload(backend, lanes.data(), sizeof(lanes));
+        const auto group = [&](uint32_t mask, uint32_t capacity, const ProjectionLora *update) {
+          auto indices = backend.allocateBuffer(capacity * sizeof(uint32_t), metal::BufferStorage::Private,
+                                                "owner rows");
+          const uint32_t count = lora::addVerifyOwnerRows(graph, layout, step, mask, indices);
+          return LinearLoraRows{count, update, std::move(indices)};
+        };
+        groups = {{{0, updateA, {}}, group(0b01001, 8, nullptr),
+                   group(0b10010, 8, updateA), group(0b00100, 4, updateB)}};
+        owner = {0, 0, 1, 2, 2, 2, 0, 0, 1, 1, 1};
+      } else {
+        groups = {{{0, updateA, {}}, {3, nullptr, {}}, {4, updateA, {}}, {4, updateB, {}}}};
+        for (uint32_t r = 3; r < 7; ++r) owner[r] = 1;
+        for (uint32_t r = 7; r < rows; ++r) owner[r] = 2;
+      }
+      const uint32_t maxGroup = indexed ? 8 : 4;
+      const Guarded packed(backend, uint64_t{maxGroup} * p.inputSize * 2, 0xFF);
+      const Guarded output(backend, uint64_t{storage} * p.outputSize * 2, 0xFF);
+      LinearBuffers buffers{input.view, output.view, kind == Kind::Residual ? res.view : MetalBuffer{},
+                            {}, scratch.bindings(), {}, packed.view};
+      const LinearPlan plan = linear.plan(p, rows, kind == Kind::Residual ? LinearEpilogue::Residual : LinearEpilogue::None);
+      linear.add(graph, buffers, p, plan, nullptr, std::span<const LinearLoraRows>{groups});
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (!scratch.intact() || !input.intact() || !res.intact() || !packed.intact() || !output.intact())
+        fail("owners: mixed run changed a guard band");
+
+      // The same float kernel can multiply base rows or LoRA A. Identify
+      // the base projection by the weights it reads, not the pipeline name.
+      const auto &basePlane = p.blocks().segments.front().plane0;
+      const auto baseDispatches = [&](const CommandGraph &command) {
+        return std::count_if(command.dispatches().begin(), command.dispatches().end(), [&](const auto &dispatch) {
+          return std::any_of(dispatch.buffers.begin(), dispatch.buffers.end(),
+                             [&](const auto &binding) { return binding.buffer.sameView(basePlane); });
+        });
+      };
+      CommandGraph uniform;
+      linear.add(uniform, buffers, first.gate, plan);
+      const auto expected = baseDispatches(uniform);
+      if (!expected || baseDispatches(graph) != expected) fail("owners: base projection was skipped or repeated");
+      const auto *actual = static_cast<const uint16_t *>(output.view.contents());
+      bool mismatch = false;
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < p.outputSize; ++c) {
+          const size_t i = uint64_t{r} * p.outputSize + c;
+          const float got = bf16ToFloat(actual[i]), expected = controls[owner[r]].y[i];
+          if (!std::isfinite(got) || std::fabs(got - expected) > 2 * ulpBf16(expected)) {
+            fail(std::string("owners: ") + (indexed ? "indexed" : "contiguous") +
+                 (kind == Kind::Residual ? " residual" : " plain") + " row " + std::to_string(r) +
+                 " column " + std::to_string(c));
+            mismatch = true;
+            break;
+          }
+        }
+        if (mismatch) break;
+      }
+    }
+  }
+  {
+    const auto path = root.path() / "saved-decoder";
+    RawTensor weight{pefted("model.layers.0.linear_attn.out_proj") + ".modules_to_save.default.weight",
+                     "F16", {2, 4}, {}};
+    for (float v : {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f}) appendValue(weight.bytes, Dtype::F16, v);
+    RawTensor bias{pefted("model.layers.0.linear_attn.out_proj") + ".modules_to_save.default.bias",
+                   "BF16", {2}, {}};
+    appendValue(bias.bytes, Dtype::BF16, 0.5f);
+    appendValue(bias.bytes, Dtype::BF16, -1.f);
+    writeAdapter(path, {}, Dtype::BF16, "{}", {weight, bias});
+    model::SafetensorsCheckpoint checkpoint(path);
+    const model::DecoderLoraResolver resolver = [](std::string_view name) -> std::optional<model::DecoderLoraTarget> {
+      if (name == "model.layers.0.linear_attn.out_proj") return model::DecoderLoraTarget{0, 1, 7, 2, 4};
+      return {};
+    };
+    const std::vector<std::string> selectors{"out_proj"};
+    const auto plan = model::planDecoderLoraModules(checkpoint, selectors, resolver);
+    if (!plan.claimedTensorNames().contains(weight.name) || !plan.claimedTensorNames().contains(bias.name))
+      fail("saved decoder tensors were not claimed");
+    uint32_t allocations = 0;
+    uint64_t allocated = 0;
+    const model::LoraPackingDevice device{[&](uint64_t bytes, const char *label) {
+      ++allocations;
+      allocated += bytes;
+      return backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+    }, {}};
+    const auto prepared = plan.prepare(device, [](const model::DecoderLoraTarget &) {
+      return model::DecoderLoraInputOrder{2, 4, 1};
+    });
+    if (allocations != 1 || allocated != plan.bytes() || prepared.size() != 1 ||
+        prepared.front().replacement.slices.size() != 1) {
+      fail("saved decoder packing or accounting");
+    } else {
+      const auto &slice = prepared.front().replacement.slices.front();
+      const auto *weights = static_cast<const float *>(slice.weight.contents());
+      const auto *biases = static_cast<const float *>(slice.bias.contents());
+      const std::array<float, 8> expected{1, 3, 2, 4, 5, 7, 6, 8};
+      if (!slice.float32 || slice.column != 7 || !std::equal(expected.begin(), expected.end(), weights) ||
+          biases[0] != 0.5f || biases[1] != -1.f)
+        fail("saved decoder input head order or bias packing");
+      const auto key = model::sliceDecoderLoraReplacement(prepared.front().replacement, 8, 3);
+      const auto outside = model::sliceDecoderLoraReplacement(prepared.front().replacement, 0, 7);
+      if (key.slices.size() != 1 || !outside.slices.empty()) {
+        fail("saved decoder projection slice bounds");
+      } else {
+        const auto &part = key.slices.front();
+        const auto *row = static_cast<const float *>(part.weight.contents());
+        const auto *partBias = static_cast<const float *>(part.bias.contents());
+        if (part.column != 0 || part.rows != 1 || row[0] != 5 || row[1] != 7 ||
+            row[2] != 6 || row[3] != 8 || partBias[0] != -1)
+          fail("saved decoder projection slice values");
+      }
+    }
+    const model::DecoderLoraResolver wrong = [](std::string_view) -> std::optional<model::DecoderLoraTarget> {
+      return model::DecoderLoraTarget{0, 1, 7, 2, 5};
+    };
+    bool rejected = false;
+    try { (void)model::planDecoderLoraModules(checkpoint, selectors, wrong); }
+    catch (const model::WeightStoreError &) { rejected = true; }
+    if (!rejected) fail("saved decoder wrong shape was accepted");
+  }
+  // Saved full modules replace selected output columns, without changing the
+  // remaining columns or rows owned by the base. Exercise both storage types.
+  std::vector<float> w32(uint64_t{2} * p.inputSize, 0);
+  std::vector<uint16_t> wb16(uint64_t{2} * p.inputSize, 0);
+  w32[0] = 1; w32[1] = 2; w32[p.inputSize] = -1;
+  wb16[0] = floatToBf16(2); wb16[1] = floatToBf16(-1);
+  wb16[p.inputSize] = floatToBf16(1);
+  const std::array<float, 2> biases{0.5f, -0.25f};
+  ProjectionReplacement replacementA, replacementB;
+  replacementA.slices.push_back({3, 2, p.inputSize, upload(backend, w32.data(), w32.size() * sizeof(float)),
+                                 upload(backend, biases.data(), sizeof(biases)), true});
+  replacementB.slices.push_back({5, 2, p.inputSize, upload(backend, wb16.data(), wb16.size() * sizeof(uint16_t)),
+                                 {}, false});
+  for (const Kind kind : {Kind::Plain, Kind::Residual}) {
+    const Run control = run(backend, linear, kind, p, x, residual, rows);
+    for (const bool indexed : {false, true}) {
+      std::array<LinearLoraRows, 3> groups{};
+      std::array<uint32_t, rows> owner{};
+      if (indexed) {
+        const std::array<uint32_t, 4> baseRows{0, 3, 7, rows};
+        const std::array<uint32_t, 4> aRows{1, 4, 8, rows};
+        const std::array<uint32_t, 5> bRows{2, 5, 6, 9, 10};
+        groups = {{{4, nullptr, upload(backend, baseRows.data(), sizeof(baseRows))},
+                   {4, nullptr, upload(backend, aRows.data(), sizeof(aRows)), 0, nullptr, &replacementA},
+                   {5, nullptr, upload(backend, bRows.data(), sizeof(bRows)), 0, nullptr, &replacementB}}};
+        owner = {0, 1, 2, 0, 1, 2, 2, 0, 1, 2, 2};
+      } else {
+        groups = {{{3}, {4, nullptr, {}, 0, nullptr, &replacementA},
+                   {4, nullptr, {}, 0, nullptr, &replacementB}}};
+        for (uint32_t r = 3; r < 7; ++r) owner[r] = 1;
+        for (uint32_t r = 7; r < rows; ++r) owner[r] = 2;
+      }
+      const Guarded output(backend, uint64_t{storage} * p.outputSize * 2, 0xFF);
+      LinearBuffers buffers{input.view, output.view, kind == Kind::Residual ? res.view : MetalBuffer{},
+                            {}, scratch.bindings()};
+      CommandGraph graph;
+      linear.add(graph, buffers, p,
+                 linear.plan(p, rows, kind == Kind::Residual ? LinearEpilogue::Residual : LinearEpilogue::None),
+                 nullptr, groups);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *actual = static_cast<const uint16_t *>(output.view.contents());
+      const auto *inputs = static_cast<const uint16_t *>(input.view.contents());
+      const auto *residualRows = static_cast<const uint16_t *>(res.view.contents());
+      for (uint32_t r = 0; r < rows; ++r) {
+        const float x0 = bf16ToFloat(inputs[uint64_t{r} * p.inputSize]);
+        const float x1 = bf16ToFloat(inputs[uint64_t{r} * p.inputSize + 1]);
+        for (uint32_t c = 0; c < p.outputSize; ++c) {
+          const size_t at = uint64_t{r} * p.outputSize + c;
+          float expected = control.y[at];
+          if (owner[r] == 1 && c >= 3 && c < 5)
+            expected = (c == 3 ? x0 + 2 * x1 + biases[0] : -x0 + biases[1]) +
+                       (kind == Kind::Residual ? bf16ToFloat(residualRows[at]) : 0);
+          else if (owner[r] == 2 && c >= 5 && c < 7)
+            expected = (c == 5 ? 2 * x0 - x1 : x0) +
+                       (kind == Kind::Residual ? bf16ToFloat(residualRows[at]) : 0);
+          const float got = bf16ToFloat(actual[at]);
+          if (!std::isfinite(got) || std::fabs(got - expected) > 2 * ulpBf16(expected)) {
+            fail(std::string("replacement owner mismatch: ") + (indexed ? "indexed" : "contiguous") +
+                 " row " + std::to_string(r) + " column " + std::to_string(c));
+            break;
+          }
+        }
+      }
+      if (!output.intact() || !scratch.intact()) fail("replacement owner changed guard band");
+    }
+  }
+  section("mixed projection owners: contiguous and indexed rows");
+}
+
+// The formats every row count runs on: GGUF's K-quants, Q8_0 and an IQ codebook, MXFP4, NVFP4, BF16, and MLX's
+// affine 4- and 8-bit formats of groups of 64.
 std::vector<uint32_t> deepFormats() {
   std::vector<uint32_t> formats = {Q4K, Q6K, Q80, IQ2XXS, MXFP4, NVFP4, BF16};
   for (uint32_t f = 0; f < FMT_COUNT; ++f)
@@ -1121,8 +1379,10 @@ void zero(MetalBackend &backend) {
   section("B = 0: identical dispatches and outputs for every projection and the FFN");
 }
 
-// PEFT's layers_to_transform with layers_pattern: an adapter of layers 0 and 2 applies whole to those and leaves layer
-// 1 and the head without an update.
+// PEFT's layers_to_transform with layers_pattern ("layers", the part of a module's name before its layer's number):
+// an adapter of the layer's decoder layers 0 and 2, whose file holds their modules alone, as PEFT saves one. The
+// check of its configuration preserves those selectors; it applies whole, layers 0 and 2 against PEFT's formula,
+// layer 1 and the head without an update.
 void layers(MetalBackend &backend) {
   const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
   const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
@@ -1145,7 +1405,28 @@ void layers(MetalBackend &backend) {
                    adapterConfig(a.rank, a.alpha, a.rslora, "", a.rankPattern(), a.alphaPattern(), "[0, 2]",
                                  "\"layers\""));
       const model::LoraAdapterLayout layout = model::loraAdapterLayout(dir);
-      if (!(layout == a.layout())) fail(name + ": layers_to_transform and layers_pattern gave the adapter another layout");
+      // Compare two PEFT configs: a.layout() is a hand-built layout without
+      // the serialized target selectors or the ordered pattern keys.
+      const auto unrestricted = root.path() / "unrestricted";
+      fs::create_directories(unrestricted);
+      test::writeFile(unrestricted / "adapter_config.json",
+                      adapterConfig(a.rank, a.alpha, a.rslora, "", a.rankPattern(), a.alphaPattern()));
+      if (layout == model::loraAdapterLayout(unrestricted) ||
+          !layout.selectsModule("model.layers.0.self_attn.q_proj") ||
+          !layout.selectsModule("model.layers.2.self_attn.q_proj") ||
+          !layout.excludesModule("model.layers.1.mlp.experts.down_proj"))
+        fail(name + ": layers_to_transform and layers_pattern were not preserved");
+      const auto invalid = root.path() / (name + " excluded layer");
+      writeAdapter(invalid, {a.qkv}, a.dtype,
+                   adapterConfig(a.rank, a.alpha, a.rslora, "", a.rankPattern(), a.alphaPattern(), "[0, 2]",
+                                 "\"layers\""));
+      bool refused = false;
+      try {
+        static_cast<void>(model::loraAdapterBytes(invalid, model::loraAdapterLayout(invalid), layerShapes()));
+      } catch (const std::exception &e) {
+        refused = std::string(e.what()).find("not selected") != std::string::npos;
+      }
+      if (!refused) fail(name + ": a factor from excluded layer 1 was not rejected");
       const Updated base = withoutUpdates(*layer);
       const uint64_t planned = model::loraAdapterBytes(dir, layout, layerShapes());
       const std::vector<model::LoraLayerTargets> t = targets(*layer);
@@ -1575,6 +1856,64 @@ uint64_t attachMuse(MetalBackend &backend, Muse &m, const MuseAdapter &a, const 
   return planned;
 }
 
+// A head's input already includes Muse's output multiplier; its trained B
+// bias does not. Exercise both request preparation and startup attachment,
+// with a decoder bias alongside it to ensure that only the head is scaled.
+void museHeadBias(MetalBackend &backend) {
+  const test::TemporaryDirectory root("splash-lora-muse-head-bias");
+  auto m = makeMuse(backend, root.path(), false);
+  auto &weights = m->weights();
+  const uint32_t qRows = m->layers[0].q.N, vocab = m->layout.vocabularySize;
+  constexpr uint32_t rank = 16;
+  Module q{museModule(0, "self_attn.q_proj"), kHidden, qRows,
+           std::vector<float>(uint64_t{rank} * kHidden), std::vector<float>(uint64_t{qRows} * rank)};
+  Module head{"lm_head", kHidden, vocab, std::vector<float>(uint64_t{rank} * kHidden),
+              std::vector<float>(uint64_t{vocab} * rank)};
+  RawTensor qb{pefted(q.name) + ".lora_B.bias", "F32", {qRows}, {}};
+  RawTensor hb{pefted(head.name) + ".lora_B.bias", "F32", {vocab}, {}};
+  for (uint32_t i = 0; i < qRows; ++i) appendValue(qb.bytes, Dtype::F32, 4.0f);
+  for (uint32_t i = 0; i < vocab; ++i) appendValue(hb.bytes, Dtype::F32, 3.0f);
+  const auto dir = root.path() / "adapter";
+  std::string config = adapterConfig(rank, 32, false);
+  config.replace(config.find("\"lora_bias\": false"), std::strlen("\"lora_bias\": false"),
+                 "\"lora_bias\": true");
+  writeAdapter(dir, {q, head}, Dtype::F32, config, {qb, hb});
+  const auto layout = model::loraAdapterLayout(dir);
+  const auto targets = model::loraLayerTargetsFor(weights);
+  const float multiplier = model::loraHeadBiasScale(weights.layout);
+  const model::LoraPackingDevice device{
+      [&](uint64_t size, const char *label) { return backend.allocateBuffer(size, metal::BufferStorage::Shared, label); },
+      [&](metal::CommandGraph graph) { static_cast<void>(backend.submitCommandAsync(graph.command()).wait()); }};
+  const model::SafetensorsCheckpoint checkpoint(dir);
+  const auto prepared = model::prepareLoraAdapter(device, targets, weights.logitsProjection, checkpoint, layout,
+                                                   false, {}, {}, multiplier);
+  const auto *headUpdate = prepared.find(0, model::LoraProjection::Head);
+  const auto *queryUpdate = prepared.find(0, model::LoraProjection::AttentionInput);
+  test::require(headUpdate && queryUpdate, "Muse head bias adapter did not prepare both projections");
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const std::vector<float> x(kHidden, 0.0f);
+  const auto check = [&](Projection headProjection, Projection queryProjection, const char *which) {
+    headProjection.destination = queryProjection.destination = FloatOutput::Float32;
+    const Run h = run(backend, linear, Kind::Head, headProjection, x, {}, 1);
+    const Run qResult = run(backend, linear, Kind::Head, queryProjection, x, {}, 1);
+    test::require(h.intact && qResult.intact, "Muse head bias overwrote a guard");
+    for (float value : h.y)
+      test::require(std::abs(value - 6.0f * multiplier) < 1e-5f, which);
+    for (uint32_t i = 0; i < qResult.y.size(); ++i)
+      test::require(std::abs(qResult.y[i] - (i < qRows ? 8.0f : 0.0f)) < 1e-5f,
+                    "Muse head multiplier incorrectly scaled or misplaced decoder bias");
+  };
+  Projection dynamicHead = weights.logitsProjection;
+  Projection dynamicQuery = weights.layers[0].mixer.inputProjection;
+  dynamicHead.lora = *headUpdate;
+  dynamicQuery.lora = *queryUpdate;
+  check(dynamicHead, dynamicQuery, "request Muse head bias missed logit multiplier");
+  model::attachLoraAdapter(backend, weights, dir, layout);
+  check(weights.logitsProjection, weights.layers[0].mixer.inputProjection,
+        "startup Muse head bias missed logit multiplier");
+  section("Muse head and decoder LoRA biases");
+}
+
 void muse(MetalBackend &backend) {
   const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
   const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
@@ -1654,6 +1993,25 @@ void muse(MetalBackend &backend) {
                 << "% with and " << fixed(100 * std::sqrt(all.baseError / all.reference), 3)
                 << "% without the update\n";
       for (const std::string &p : paths) note(name + " " + p);
+      // A request with both gates must bind the attention gate and the FFN gate independently.
+      {
+        const MuseAdapter dual = randomMuseAdapter(*m, {0}, 16, 32, Dtype::F16, 0.7,
+            {"self_attn.q_proj", "self_attn.gate_proj", "mlp.gate_proj"});
+        const fs::path dir = at / "request-dual-gate";
+        writeAdapter(dir, dual.modules, dual.dtype, adapterConfig(dual.rank, dual.alpha, false, "", dual.rankPattern()));
+        const auto bindings = model::loraLayerTargetsFor(m->weights());
+        const auto request = model::prepareLoraAdapter(backend, bindings, m->weights().logitsProjection, dir,
+                                                        model::loraAdapterLayout(dir), false, {});
+        const auto *input = request.find(0, model::LoraProjection::AttentionInput);
+        const auto *gate = request.find(0, model::LoraProjection::Gate);
+        if (!input || !gate) throw std::runtime_error("Muse request lost an attention or FFN gate");
+        MuseProjections dynamic = base[0];
+        dynamic.attention.lora = *input;
+        dynamic.gate.lora = *gate;
+        std::map<std::string, Tally> tally;
+        std::vector<std::string> paths;
+        checkMuseRows(backend, decode, *m, dual, 0, dynamic, base[0], 3, 0, name + " dual-gate request", tally, paths);
+      }
       // An adapter of one module of the fused input moves that module's rows alone: q's, the gates' and k's.
       for (const char *only : {"self_attn.q_proj", "self_attn.gate_proj", "self_attn.k_proj"}) {
         auto one = makeMuse(backend, at / only, twoTypes);
@@ -1661,6 +2019,19 @@ void muse(MetalBackend &backend) {
         const MuseAdapter single = randomMuseAdapter(*one, {0}, 16, 32, Dtype::F16, 0.7, {only});
         static_cast<void>(attachMuse(backend, *one, single, at / only / "lora", name + " " + only));
         const MuseProjections updated = museProjections(*one, 0, true);
+        // Request preparation uses the same target bindings as startup, but retains its own version.
+        const auto bindings = model::loraLayerTargetsFor(one->weights());
+        const auto request = model::prepareLoraAdapter(backend, bindings, one->weights().logitsProjection,
+                                                        at / only / "lora", model::loraAdapterLayout(at / only / "lora"),
+                                                        false, {});
+        const auto *requestInput = request.find(0, model::LoraProjection::AttentionInput);
+        if (!requestInput) throw std::runtime_error("Muse request lost its attention input update");
+        MuseProjections requestProjection = plain;
+        requestProjection.attention.lora = *requestInput;
+        std::map<std::string, Tally> requestTally;
+        std::vector<std::string> requestPaths;
+        checkMuseRows(backend, decode, *one, single, 0, requestProjection, plain, 3, 0,
+                      name + " request " + only, requestTally, requestPaths, true);
         // The segments its slot's rows begin in hold its update, the slot's B from their rows on, and no other.
         const std::string_view module(only);
         const auto &s = updated.attention.lora.segments;
@@ -1694,11 +2065,118 @@ void refusals(MetalBackend &backend) {
   const test::TemporaryDirectory root("splash-lora-refusals");
   const model::LoraAdapterLayout layout{16, 2.0f};
   uint32_t case_ = 0;
+  {
+    auto layer = makeLayer(backend, Q80, false);
+    auto t = targets(*layer);
+    auto doraConfig = adapterConfig(16, 16, false);
+    doraConfig.replace(doraConfig.find("\"use_dora\": false"), std::strlen("\"use_dora\": false"), "\"use_dora\": true");
+    auto biasConfig = adapterConfig(16, 16, false);
+    biasConfig.replace(biasConfig.find("\"lora_bias\": false"), std::strlen("\"lora_bias\": false"), "\"lora_bias\": true");
+    Module q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 1, 0.5, Dtype::F32);
+    RawTensor magnitude{pefted(q.name) + ".lora_magnitude_vector", "F32", {kQuery}, {}};
+    for (uint32_t row = 0; row < kQuery; ++row) appendValue(magnitude.bytes, Dtype::F32, 1.0f);
+    const auto doraDir = root.path() / "identity-dora", biasDir = root.path() / "identity-bias";
+    writeAdapter(doraDir, {q}, Dtype::F32, doraConfig, {magnitude});
+    const auto dora = model::prepareLoraAdapter(backend, t, layer->weights.logitsProjection, doraDir,
+                                                model::loraAdapterLayout(doraDir), false, kGdnHeads);
+    const auto *doraUpdate = dora.find(0, model::LoraProjection::AttentionInput);
+    if (!doraUpdate) throw std::runtime_error("missing DoRA query update");
+    const auto &doraSlot = doraUpdate->segments[0];
+    RawTensor bias{pefted(q.name) + ".lora_B.bias", "F32", {kQuery}, {}};
+    const auto *ratios = static_cast<const float *>(doraSlot.magnitudeRatio.contents());
+    for (uint32_t row = 0; row < kQuery; ++row) appendValue(bias.bytes, Dtype::F32, ratios[row]);
+    writeAdapter(biasDir, {q}, Dtype::F32, biasConfig, {bias});
+    const auto additive = model::prepareLoraAdapter(backend, t, layer->weights.logitsProjection, biasDir,
+                                                    model::loraAdapterLayout(biasDir), false, kGdnHeads);
+    const auto *biasUpdate = additive.find(0, model::LoraProjection::AttentionInput);
+    if (!biasUpdate) throw std::runtime_error("missing bias query update");
+    const auto &biasSlot = biasUpdate->segments[0];
+    if (std::memcmp(doraUpdate->a.plane0.contents(), biasUpdate->a.plane0.contents(), doraUpdate->a.plane0.sizeBytes()) ||
+        std::memcmp(doraSlot.b.contents(), biasSlot.b.contents(), doraSlot.b.sizeBytes()) ||
+        std::memcmp(doraSlot.magnitudeRatio.contents(), biasSlot.bias.contents(), doraSlot.magnitudeRatio.sizeBytes()))
+      fail("bias and DoRA identity fixture has unequal packed payloads");
+    if (dora.fingerprint() == additive.fingerprint() || dora.cacheKey() == additive.cacheKey())
+      fail("equal packed bias and DoRA payloads share an identity");
+
+    // The physical b|a segment has 32 rows, while its packed slot is tiled to 64.
+    auto blocks = layer->gdnIn.blocks();
+    blocks.segments[2].outputSize = 2 * kGdnHeads.valueHeads;
+    Projection unpadded(kGdnQkv + kGdnZ + 2 * kGdnHeads.valueHeads, kHidden, std::move(blocks));
+    t[1].gdnInput = &unpadded;
+    std::vector<Module> parts;
+    std::vector<RawTensor> magnitudes;
+    for (const char *suffix : {"in_proj_b", "in_proj_a"}) {
+      parts.push_back(randomModule(std::string("model.layers.1.linear_attn.") + suffix, kHidden,
+                                   kGdnHeads.valueHeads, 16, 1, 0.5, Dtype::F32));
+      RawTensor vector{pefted(parts.back().name) + ".lora_magnitude_vector", "F32", {kGdnHeads.valueHeads}, {}};
+      for (uint32_t row = 0; row < kGdnHeads.valueHeads; ++row) appendValue(vector.bytes, Dtype::F32, 1.0f);
+      magnitudes.push_back(std::move(vector));
+    }
+    const auto paddedDir = root.path() / "padded-dora";
+    writeAdapter(paddedDir, parts, Dtype::F32, doraConfig, magnitudes);
+    const auto padded = model::prepareLoraAdapter(backend, t, layer->weights.logitsProjection, paddedDir,
+                                                  model::loraAdapterLayout(paddedDir), false, kGdnHeads);
+    const auto *gdn = padded.find(1, model::LoraProjection::GdnInput);
+    if (!gdn || gdn->segments[2].magnitudeRatio.sizeBytes() != kGdnBa * sizeof(float))
+      fail("DoRA did not retain the padded slot for the shorter physical segment");
+
+    // A zero adapted base row is invalid even when only physical rows are checked.
+    const auto &base = layer->attention.blocks();
+    std::memset(base.segments[0].plane0.contents(), 0, base.segments[0].plane0.sizeBytes());
+    std::fill(q.a.begin(), q.a.end(), 0.0f);
+    std::fill(q.b.begin(), q.b.end(), 0.0f);
+    const auto invalidDir = root.path() / "zero-norm-dora";
+    writeAdapter(invalidDir, {q}, Dtype::F32, doraConfig, {magnitude});
+    try {
+      static_cast<void>(model::prepareLoraAdapter(backend, t, layer->weights.logitsProjection, invalidDir,
+                                                  model::loraAdapterLayout(invalidDir), false, kGdnHeads));
+      fail("DoRA accepted a zero adapted weight norm");
+    } catch (const std::exception &e) {
+      if (std::string(e.what()).find("zero or non-finite adapted weight norm") == std::string::npos)
+        fail(std::string("zero DoRA norm rejected for the wrong reason: ") + e.what());
+    }
+  }
   for (const std::string prefix : {"layers.", "model.layers.", "model.language_model.layers."}) {
     const fs::path dir = root.path() / std::to_string(case_++);
     writeAdapter(dir, {randomModule(prefix + "0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32)},
                  Dtype::F32, adapterConfig(16, 32, false));
     if (!model::loraAdapterBytes(dir, layout, layerShapes())) fail("no weights for " + prefix);
+  }
+  {
+    const fs::path dir = root.path() / "selectors";
+    auto config = adapterConfig(16, 32, false);
+    const auto begin = config.find("\"target_modules\": [");
+    const auto end = config.find(']', begin);
+    config.replace(begin, end - begin + 1, "\"target_modules\": [\"q_proj\"]");
+    writeAdapter(dir, {randomModule("lm_head", kHidden, kVocabulary, 16, 2, 0.5, Dtype::F32)},
+                 Dtype::F32, config);
+    auto selected = model::loraAdapterLayout(dir);
+    rejects(dir, selected, layerShapes(), "target_modules", "an undeclared lm_head");
+    selected.targetModules = {"lm_head", "q_proj"};
+    if (!model::loraAdapterBytes(dir, selected, layerShapes())) fail("selected lm_head has no weights");
+    const model::SafetensorsCheckpoint checkpoint(dir);
+    const auto fingerprint = model::loraAdapterSourceFingerprint(checkpoint, selected);
+    selected.targetModules = {"head"};
+    rejects(dir, selected, layerShapes(), "target_modules", "a non-dotted suffix");
+    if (fingerprint == model::loraAdapterSourceFingerprint(checkpoint, selected))
+      fail("target_modules did not change adapter fingerprint");
+    selected.targetModulesKind = model::LoraAdapterLayout::TargetModules::AllLinear;
+    rejects(dir, selected, layerShapes(), "target_modules", "all-linear selecting the output head");
+    writeAdapter(dir, {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32)},
+                 Dtype::F32, adapterConfig(16, 32, false));
+    if (!model::loraAdapterBytes(dir, selected, layerShapes())) fail("all-linear omitted q_proj");
+    selected.targetModulesKind = model::LoraAdapterLayout::TargetModules::List;
+    selected.targetModules = {"self_attn.q_proj", "v_proj"};
+    if (!model::loraAdapterBytes(dir, selected, layerShapes())) fail("dotted suffix selector omitted q_proj");
+    config.replace(begin, std::string("\"target_modules\": [\"q_proj\"]").size(),
+                   R"lora("target_modules": "(?!.*lm_head).*self_attn\\.(?:q_proj|v_proj)")lora");
+    writeAdapter(dir, {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32)},
+                 Dtype::F32, config);
+    selected = model::loraAdapterLayout(dir);
+    if (!model::loraAdapterBytes(dir, selected, layerShapes())) fail("regex selector omitted q_proj");
+    writeAdapter(dir, {randomModule("lm_head", kHidden, kVocabulary, 16, 2, 0.5, Dtype::F32)},
+                 Dtype::F32, config);
+    rejects(dir, selected, layerShapes(), "target_modules", "regex selector admitting lm_head");
   }
   const auto named = [&](const std::string &module, uint32_t in, uint32_t out, const std::string &name,
                          const std::string &what) {
@@ -1732,25 +2210,29 @@ void refusals(MetalBackend &backend) {
       "lora_magnitude_vector", "DoRA's magnitude");
   raw({"base_model.model.model.embed_tokens.lora_embedding_A", "F32", {16, kVocabulary},
        std::vector<uint8_t>(16 * kVocabulary * 4)},
-      "lora_embedding_A", "an embedding's update");
+      "missing lora_embedding_B", "an incomplete embedding update");
   raw({"base_model.model.model.layers.0.self_attn.v_proj.lora_A.weight", "I8", {16, kHidden},
        std::vector<uint8_t>(16 * kHidden)},
       "v_proj", "an int8 A");
   raw({"base_model.model.model.layers.0.self_attn.k_proj.lora_A.weight", "F32", {8, kHidden},
        std::vector<uint8_t>(8 * kHidden * 4)},
       "k_proj", "an A of another rank");
-  {  // Tensors of no module: the refusal names each, a decoder layer's of one name once with its layers.
+  {  // PEFT bias=all must include every trained recurrent offset, exactly once.
+    auto shapes = layerShapes();
+    shapes.layers[0].gdnAlpha = {16, kHidden};
+    auto trained = layout;
+    trained.baseBias = model::LoraAdapterLayout::BaseBias::All;
     const fs::path dir = root.path() / std::to_string(case_++);
-    std::vector<Module> modules = {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32),
-                                   randomModule("model.layers.0.mlp.shared_expert_gate", kHidden, 32, 16, 2, 0.5, Dtype::F32)};
-    for (const uint32_t layer : {0u, 1u, 2u, 5u})
-      modules.push_back(randomModule("model.layers." + std::to_string(layer) + ".mlp.gate", kHidden, 64, 16, 2, 0.5,
-                                     Dtype::F32));
-    writeAdapter(dir, modules, Dtype::F32, adapterConfig(16, 32, false));
-    for (const std::string name : {"10 tensors that are no A or B of a module Splash applies",
-                                   "base_model.model.model.layers.N.mlp.gate.lora_A|B.weight (layers 0-2 5)",
-                                   "base_model.model.model.layers.N.mlp.shared_expert_gate.lora_A|B.weight (layers 0)"})
-      rejects(dir, layout, layerShapes(), name, "a router's and a shared expert gate's modules");
+    const auto q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32);
+    writeAdapter(dir, {q}, Dtype::F32, adapterConfig(16, 32, false));
+    rejects(dir, trained, shapes, "dt_bias", "an omitted trained recurrent bias");
+    for (auto &layer : shapes.layers) layer.gdnAlpha = {};
+    shapes.layers[0].gdnAlpha = {16, kHidden};
+    const auto plainBytes = model::loraAdapterBytes(dir, layout, shapes);
+    writeAdapter(dir, {q}, Dtype::F32, adapterConfig(16, 32, false),
+                 {{"base_model.model.model.layers.0.linear_attn.dt_bias", "F32", {16}, std::vector<uint8_t>(64)}});
+    test::require(model::loraAdapterBytes(dir, trained, shapes) == plainBytes + 64, "trained offset not admitted");
+    rejects(dir, layout, shapes, "dt_bias", "a bias saved without bias=all");
   }
   {  // An A without its B.
     const fs::path dir = root.path() / std::to_string(case_++);
@@ -1829,23 +2311,67 @@ void refusals(MetalBackend &backend) {
     refused("model.language_model.layers.0.gate_proj", width, "layers.N.gate_proj.lora_A|B.weight (layers 0)",
             "a gate_proj of neither path");
   }
+  {
+    Module nan = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32);
+    std::fill(nan.a.begin(), nan.a.end(), 0.f);
+    nan.b.back() = std::nanf("");
+    attached(nan, "not finite", "a NaN in a later B chunk with zero A", true);
+    std::fill(nan.b.begin(), nan.b.end(), 0.f);
+    nan.a.back() = std::nanf("");
+    attached(nan, "not finite", "a NaN in a later A chunk with zero B", true);
+  }
+  // The valid query is packed before the later FFN's nonfinite factor is read.
+  {
+    auto layer = makeLayer(backend, Q80, false);
+    const auto t = targets(*layer);
+    const auto initial = root.path() / std::to_string(case_++);
+    const auto invalid = root.path() / std::to_string(case_++);
+    Module query = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32);
+    std::fill(query.a.begin(), query.a.end(), 0.0f);
+    std::fill(query.b.begin(), query.b.end(), 0.0f);
+    query.a[0] = 1.0f;
+    query.b[0] = 4.0f;
+    writeAdapter(initial, {query}, Dtype::F32, adapterConfig(16, 32, false));
+    model::attachLoraAdapter(backend, t, initial, layout, layer->weights, false, kGdnHeads);
+    const Linear decode(backend.capabilities(), Int8Activations::Off, StepKind::Decode);
+    std::vector<float> input(kHidden);
+    input[0] = 1.0f;
+    const auto output = [&] { return run(backend, decode, Kind::Plain, layer->attention, input, {}, 1).y; };
+    const auto before = output();
+    const auto fingerprint = layer->weights.manifestFingerprintSha256;
+    const auto accounted = layer->weights.actualAllocatedBytes;
+    const auto allocated = backend.memoryStats().allocatedBytes;
+    Module down = randomModule("model.layers.0.mlp.down_proj", kFfn, kHidden, 16, 2, 0.5, Dtype::F32);
+    down.b[0] = std::nanf("");
+    query.b[0] = -4.0f;
+    writeAdapter(invalid, {query, down}, Dtype::F32, adapterConfig(16, 32, false));
+    try {
+      model::attachLoraAdapter(backend, t, invalid, layout, layer->weights, false, kGdnHeads);
+      fail("an adapter with a nonfinite later projection was accepted");
+    } catch (const std::exception &e) {
+      if (std::string(e.what()).find("not finite") == std::string::npos)
+        fail(std::string("the later projection was rejected for the wrong reason: ") + e.what());
+      if (before != output() || fingerprint != layer->weights.manifestFingerprintSha256 ||
+          accounted != layer->weights.actualAllocatedBytes || allocated != backend.memoryStats().allocatedBytes)
+        fail("rejected preparation changed the previously attached adapter or retained its allocation");
+    }
+  }
   // A GDN's b and a: of an attention layer, and of the rows of both.
   attached(randomModule("model.layers.0.linear_attn.in_proj_b", kHidden, kGdnHeads.valueHeads, 16, 2, 0.5, Dtype::F32),
            "in_proj_b", "a GDN's b of an attention layer");
   attached(randomModule("model.layers.1.linear_attn.in_proj_a", kHidden, 2 * kGdnHeads.valueHeads, 16, 2, 0.5,
                         Dtype::F32),
            "in_proj_a", "a GDN's a of the rows of b and a");
-  // rank_pattern: a module whose tensors are not of the rank its key gives, and two keys that match one module with
-  // different ranks (PEFT takes the first in the file's order, which the config's dictionary does not keep).
+  // rank_pattern: a module whose tensors are not of the rank its first matching key gives.
   {
     model::LoraAdapterLayout eight(16, 2.0f);
     eight.rankPattern = {{"v_proj", 8}};
     attached(randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32), "rank 8",
              "a module not of its rank_pattern's rank", false, R"({"v_proj": 8})", eight);
     model::LoraAdapterLayout both(16, 2.0f);
-    both.rankPattern = {{"v_proj", 16}, {"self_attn.v_proj", 8}};
-    attached(randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32), "both match",
-             "two rank_pattern keys of a module", false, R"({"v_proj": 16, "self_attn.v_proj": 8})", both);
+    both.rankPattern = {{"self_attn.v_proj", 8}, {"v_proj", 16}};
+    attached(randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32), "rank 8",
+             "first of two matching rank_pattern keys", false, R"({"self_attn.v_proj": 8, "v_proj": 16})", both);
   }
   // Both spellings map to the same projection, but only A matches the full-name pattern.
   for (const bool differentRank : {true, false}) {
@@ -1881,17 +2407,169 @@ void refusals(MetalBackend &backend) {
 
 // The memory plan of a start with an adapter of every module its layers take, against one without.
 void plan(const char *metallib) {
+  {
+    MetalBackend backend(metallib);
+    const test::TemporaryDirectory root("splash-routed-dora-geometry");
+    const Module expert{"model.language_model.layers.0.mlp.experts.1.gate_proj", 2, 2, {2, 3}, {4, 5}};
+    RawTensor magnitude{pefted(expert.name) + ".lora_magnitude_vector.weight", "F32", {2}, {}};
+    appendValue(magnitude.bytes, Dtype::F32, 1);
+    appendValue(magnitude.bytes, Dtype::F32, 2);
+    writeAdapter(root.path(), {expert}, Dtype::F32, "{}", {magnitude});
+    const model::SafetensorsCheckpoint checkpoint(root.path());
+    model::LoraAdapterLayout layout(1, 2.0f);
+    layout.useDora = true;
+    const std::array<model::RoutedLoraShape, 1> shapes{{{3, 2, 2}}};
+    const auto routed = model::planRoutedLora(checkpoint, layout, shapes, {});
+    BlockMoeWeights moe;
+    moe.slots = 3;
+    moe.gate.routed.inputSize = 2;
+    moe.gate.routed.outputSize = 6;
+    const std::array<model::LoraLayerTargets, 1> targets{{{.moe = &moe}}};
+    model::LoraPackingDevice device{
+        [&](uint64_t size, const char *label) {
+          return backend.allocateBuffer(size, metal::BufferStorage::Shared, label);
+        },
+        [&](metal::CommandGraph) { throw std::runtime_error("geometry submitted DoRA normalization"); },
+        nullptr, true};
+    const auto geometry = routed.pack(device, targets);
+    if (geometry[0].projectionMask != 1 || geometry[0].maxRank != 1)
+      fail("routed DoRA geometry lost its expert update");
+    device.geometryOnly = false;
+    bool rejected = false;
+    try { static_cast<void>(routed.pack(device, targets)); }
+    catch (const std::exception &) { rejected = true; }
+    if (!rejected) fail("resident routed DoRA accepted inaccessible base scales");
+  }
+  {
+    MetalBackend backend(metallib);
+    const test::TemporaryDirectory root("splash-dense-dora-geometry");
+    auto layer = makeLayer(backend, Q80, false);
+    auto layerTargets = targets(*layer);
+    const Module query = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 1, 0.5, Dtype::F32);
+    RawTensor magnitude{pefted(query.name) + ".lora_magnitude_vector", "F32", {kQuery}, {}};
+    for (uint32_t i = 0; i < kQuery; ++i) appendValue(magnitude.bytes, Dtype::F32, 1);
+    writeAdapter(root.path(), {query}, Dtype::F32, "{}", {magnitude});
+    const model::SafetensorsCheckpoint checkpoint(root.path());
+    model::LoraAdapterLayout layout(16, 1.0f);
+    layout.useDora = true;
+    uint32_t submissions = 0, allocations = 0;
+    model::LoraPackingDevice device{
+        [&](uint64_t size, const char *label) {
+          ++allocations;
+          return backend.allocateBuffer(size, metal::BufferStorage::Shared, label);
+        },
+        [&](metal::CommandGraph graph) {
+          ++submissions;
+          static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+        },
+        nullptr, true};
+    const auto geometry = model::prepareLoraAdapter(device, layerTargets, layer->weights.logitsProjection,
+                                                     checkpoint, layout, false, kGdnHeads, {});
+    if (submissions || allocations || !geometry.find(0, model::LoraProjection::AttentionInput) ||
+        geometry.find(0, model::LoraProjection::AttentionInput)->values() != GGUF_STAGED_STEP ||
+        geometry.bytes() != model::loraAdapterBytes(checkpoint, layout,
+            model::loraTargetShapes(layerTargets, layer->weights.logitsProjection, false, kGdnHeads)))
+      fail("dense DoRA geometry allocated, submitted work, or lost its update or byte accounting");
+    device.geometryOnly = false;
+    const auto resident = model::prepareLoraAdapter(device, layerTargets, layer->weights.logitsProjection,
+                                                     checkpoint, layout, false, kGdnHeads, {});
+    const auto *update = resident.find(0, model::LoraProjection::AttentionInput);
+    if (submissions != 1 || !update ||
+        !std::isfinite(static_cast<const float *>(update->segments[0].magnitudeRatio.contents())[0]))
+      fail("resident dense DoRA did not normalize its weights");
+  }
+  {
+    MetalBackend backend(metallib);
+    const test::TemporaryDirectory root("splash-saved-geometry");
+    auto layer = makeLayer(backend, Q80, false);
+    auto layerTargets = targets(*layer);
+    RawTensor head{"base_model.model.lm_head.modules_to_save.default.weight", "F32",
+                   {kVocabulary, kHidden}, std::vector<uint8_t>(uint64_t{kVocabulary} * kHidden * 4)};
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(head.bytes.data(), &nan, sizeof(nan));
+    RawTensor query{pefted("model.layers.0.self_attn.q_proj") + ".modules_to_save.default.weight", "BF16",
+                    {kQuery, kHidden}, std::vector<uint8_t>(uint64_t{kQuery} * kHidden * 2)};
+    RawTensor embedding{"base_model.model.model.embed_tokens.modules_to_save.default.weight", "BF16",
+                        {kVocabulary, kHidden}, std::vector<uint8_t>(uint64_t{kVocabulary} * kHidden * 2)};
+    writeAdapter(root.path(), {}, Dtype::F32, "{}", {head, query, embedding});
+    const model::SafetensorsCheckpoint checkpoint(root.path());
+    model::LoraAdapterLayout layout(16, 1.0f);
+    layout.modulesToSave = {"lm_head", "q_proj", "embed_tokens"};
+    uint32_t allocations = 0;
+    model::LoraPackingDevice device{
+        [&](uint64_t size, const char *label) {
+          ++allocations;
+          return backend.allocateBuffer(size, metal::BufferStorage::Shared, label);
+        }, {}, nullptr, true};
+    const auto geometry = model::prepareLoraAdapter(device, layerTargets, layer->weights.logitsProjection,
+                                                     checkpoint, layout, false, kGdnHeads, {});
+    if (allocations || !geometry.savedHead() ||
+        geometry.savedHead()->shape().outputSize != kVocabulary ||
+        !geometry.findReplacement(0, model::LoraProjection::AttentionInput) ||
+        geometry.bytes() != model::loraAdapterBytes(checkpoint, layout,
+            model::loraTargetShapes(layerTargets, layer->weights.logitsProjection, false, kGdnHeads)))
+      fail("saved module geometry allocated or lost projection geometry or byte accounting");
+    device.geometryOnly = false;
+    bool rejected = false;
+    try {
+      static_cast<void>(model::prepareLoraAdapter(device, layerTargets, layer->weights.logitsProjection,
+                                                   checkpoint, layout, false, kGdnHeads, {}));
+    } catch (const std::exception &error) {
+      rejected = std::string_view(error.what()).find("non-finite") != std::string_view::npos;
+    }
+    if (!rejected || allocations != 2) fail("resident saved module did not validate its non-finite weight");
+  }
+  {
+    MetalBackend backend(metallib);
+    const test::TemporaryDirectory root("splash-zero-geometry");
+    auto layer = makeLayer(backend, Q80, false);
+    auto layerTargets = targets(*layer);
+    for (int kind = 0; kind < 4; ++kind) {
+      Module query = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 1, 0.5, Dtype::F32);
+      if (kind == 0 || kind == 3) std::fill(query.b.begin(), query.b.end(), 0.f);
+      if (kind == 1) std::fill(query.a.begin(), query.a.end(), 0.f);
+      std::vector<RawTensor> raw;
+      model::LoraAdapterLayout layout(16, 1.0f);
+      if (kind == 3) {
+        layout.loraBias = true;
+        RawTensor bias{pefted(query.name) + ".lora_B.bias", "F32", {kQuery}, {}};
+        for (uint32_t i = 0; i < kQuery; ++i) appendValue(bias.bytes, Dtype::F32, i == 0 ? 1.f : 0.f);
+        raw.push_back(std::move(bias));
+      }
+      const auto path = root.path() / std::to_string(kind);
+      writeAdapter(path, {query}, Dtype::F32, "{}", raw);
+      const model::SafetensorsCheckpoint checkpoint(path);
+      uint32_t allocations = 0;
+      model::LoraPackingDevice device{
+          [&](uint64_t size, const char *label) {
+            ++allocations;
+            return backend.allocateBuffer(size, metal::BufferStorage::Shared, label);
+          }, {}, nullptr, true};
+      const auto geometry = model::prepareLoraAdapter(device, layerTargets, layer->weights.logitsProjection,
+                                                      checkpoint, layout, false, kGdnHeads, {});
+      if (allocations || bool(geometry.find(0, model::LoraProjection::AttentionInput)) != (kind >= 2))
+        fail("zero-factor geometry allocated or misclassified the query update");
+      device.geometryOnly = false;
+      const auto resident = model::prepareLoraAdapter(device, layerTargets, layer->weights.logitsProjection,
+                                                      checkpoint, layout, false, kGdnHeads, {});
+      if (bool(geometry.find(0, model::LoraProjection::AttentionInput)) !=
+          bool(resident.find(0, model::LoraProjection::AttentionInput)))
+        fail("zero-factor geometry disagrees with the resident query update");
+    }
+  }
   struct Start {
     engine::EngineMemoryBreakdown budget;
     engine::MemoryAuditResult audit;
     uint64_t planned = 0;
+    std::vector<float> scores;
   };
-  // `muse`: test::museGlimmerConfig's Muse Glimmer, with an adapter of every module of its layers, its gates'
-  // self_attn.gate_proj among them, and lm_head.
-  const auto start = [&](bool muse, bool lora) {
+  // Mode 0 is plain, 1 is LoRA, 2 and 3 exercise Qwen DoRA, 4 is a zero-B projection.
+  const auto start = [&](bool muse, int mode, bool moe = false) {
+    const bool lora = mode != 0;
     const test::TemporaryDirectory root(lora ? "splash-lora-plan" : "splash-plan");
     engine::RuntimeResourcesConfig config =
-        muse ? test::museGlimmerConfig(metallib, root.path())
+        moe ? test::moeConfig(metallib, root.path())
+             : muse ? test::museGlimmerConfig(metallib, root.path())
              : test::loadableConfig(metallib, root.path(), lora ? "lora-plan" : "plan");
     // The Neural Engine's split would plan Muse Glimmer's FFNs without the adapter and none of them with it, whose
     // FFN updates keep them on the GPU: off in both starts, as loadableConfig's is.
@@ -1907,7 +2585,7 @@ void plan(const char *metallib) {
         add(at + "mlp.up_proj", t.hiddenSize, t.intermediateSize, 48);
         add(at + "mlp.down_proj", t.intermediateSize, t.hiddenSize);
       };
-      if (muse) {
+      if (mode == 1 && muse) {
         const auto &t = std::get<model::MuseGlimmerLayout>(config.model.target);
         const uint32_t h = t.hiddenSize, kv = t.attentionKvHeads * t.attentionHeadDimension;
         for (uint32_t layer = 0; layer < t.layers; ++layer) {
@@ -1920,7 +2598,7 @@ void plan(const char *metallib) {
           ffn(at, t);
         }
         add("lm_head", h, t.vocabularySize);
-      } else {
+      } else if (mode == 1) {
         const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
         const uint32_t h = t.hiddenSize, q = t.attentionWidth * (t.attentionGate ? 2 : 1),
                        kv = t.attentionKvHeads * t.attentionHeadDimension,
@@ -1943,20 +2621,87 @@ void plan(const char *metallib) {
         }
         add("lm_head", h, t.vocabularySize);
       }
-      writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapterConfig(16, 32, false, "", R"({"up_proj": 48})"));
-      config.model.lora = model::LoraAdapterLayout{16, 2.0f};
-      config.model.lora->rankPattern = {{"up_proj", 48}};
-      result.planned = model::loraAdapterBytes(
-          root.path() / "lora", *config.model.lora,
-          std::visit([](const auto &layout) { return model::loraTargetShapes(layout); }, config.model.target));
+      auto adapter = adapterConfig(16, 32, false, "", R"({"up_proj": 48})");
+      adapter.replace(adapter.find("synthetic"), std::strlen("synthetic"), config.model.name);
+      std::vector<RawTensor> raw;
+      if (mode == 4 && moe) {
+        const auto &t = std::get<model::Qwen3_6MoeLayout>(config.model.target);
+        add("model.language_model.layers.0.mlp.experts.1.down_proj", t.expertIntermediateSize, t.hiddenSize);
+        std::fill(modules.back().b.begin(), modules.back().b.end(), 0.f);
+      } else if (mode == 4) {
+        const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
+        uint32_t layer = 0;
+        while (layer < t.layers && !t.isFullAttentionLayer(layer)) ++layer;
+        if (layer == t.layers) throw std::runtime_error("zero q_proj fixture needs a full attention layer");
+        add("model.layers." + std::to_string(layer) + ".self_attn.q_proj", t.hiddenSize,
+            t.attentionWidth * (t.attentionGate ? 2 : 1));
+        std::fill(modules.back().b.begin(), modules.back().b.end(), 0.f);
+      }
+      if (mode == 2 || mode == 3) {
+        const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
+        const uint32_t h = t.hiddenSize, q = t.attentionWidth * (t.attentionGate ? 2 : 1);
+        adapter.replace(adapter.find("\"use_dora\": false"), std::strlen("\"use_dora\": false"), "\"use_dora\": true");
+        if (mode == 2) {
+          uint32_t layer = 0;
+          while (layer < t.layers && !t.isFullAttentionLayer(layer)) ++layer;
+          if (layer == t.layers) throw std::runtime_error("DoRA plan fixture needs a full attention layer");
+          add("model.layers." + std::to_string(layer) + ".self_attn.q_proj", h, q);
+          RawTensor magnitude{pefted(modules.back().name) + ".lora_magnitude_vector", "F32", {q}, {}};
+          for (uint32_t i = 0; i < q; ++i) appendValue(magnitude.bytes, Dtype::F32, 1.0f);
+          raw.push_back(std::move(magnitude));
+        } else {
+          const std::string oldTargets = "\"target_modules\": [";
+          adapter.insert(adapter.find(oldTargets) + oldTargets.size(), "\"embed_tokens\",");
+          const std::string name = "base_model.model.model.embed_tokens";
+          raw.push_back({name + ".lora_embedding_A", "F32", {16, t.vocabularySize}, {}});
+          raw.push_back({name + ".lora_embedding_B", "F32", {h, 16}, {}});
+          raw.push_back({name + ".lora_magnitude_vector", "F32", {h}, {}});
+          for (uint32_t i = 0; i < 16 * t.vocabularySize; ++i) appendValue(raw[0].bytes, Dtype::F32, 0.01f);
+          for (uint32_t i = 0; i < h * 16; ++i) appendValue(raw[1].bytes, Dtype::F32, 0.01f);
+          for (uint32_t i = 0; i < h; ++i) appendValue(raw[2].bytes, Dtype::F32, 1.0f);
+        }
+      }
+      writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapter, raw);
+      config.model.lora = model::checkRequestAdapter(config.model, root.path() / "lora");
+      result.planned =
+          model::loraAdapterBytes(root.path() / "lora", *config.model.lora, std::visit([](const auto &target) { return model::loraTargetShapes(target); }, config.model.target));
     }
     engine::RuntimeBootstrapConfig bootstrap;
     bootstrap.resources = config;
+    std::vector<uint8_t> output;
     std::unique_ptr<engine::ServingRuntime> runtime;
     static_cast<void>(test::capturedStderr([&] {
-      runtime = engine::ServingRuntime::start(bootstrap, [](std::span<const uint8_t>) {}, [] { return 0.0; });
+      runtime = engine::ServingRuntime::start(bootstrap, [&](std::span<const uint8_t> bytes) {
+        output.insert(output.end(), bytes.begin(), bytes.end());
+      }, [] { return 0.0; });
       runtime->announceReady();
     }));
+    if (!muse && (mode == 0 || mode == 4)) {
+      protocol::RequestFrame request;
+      request.requestId = 1;
+      request.absoluteDeadlineUnixMicros = UINT64_MAX;
+      request.remainingDeadlineMicros = 600'000'000;
+      request.promptTokens.assign(32, 1);
+      request.scoreTokens = {2, 3};
+      auto &loop = runtime->nativeLoop();
+      test::require(loop.receive(protocol::peer::serialize(request)), "zero startup request was refused");
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+      while (result.scores.empty()) {
+        for (const auto &event : protocol::peer::decodeEvents(output)) {
+          if (const auto *error = std::get_if<protocol::ErrorEvent>(&event))
+            throw std::runtime_error("zero startup request failed: " + error->message);
+          if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId == 1) {
+            test::require(done->optionLogits.size() == 2, "zero startup score response lost its logits");
+            result.scores = done->optionLogits;
+          }
+        }
+        if (!result.scores.empty()) break;
+        test::require(std::chrono::steady_clock::now() < deadline, "zero startup request timed out");
+        static_cast<void>(loop.tick());
+        test::require(loop.engineHealthy(), loop.engineFailure());
+        std::this_thread::yield();
+      }
+    }
     engine::RuntimeResources &resources = runtime->resources();
     result.budget = resources.memoryPlan().breakdown();
     result.audit = engine::auditActualMemory(
@@ -1966,7 +2711,17 @@ void plan(const char *metallib) {
   for (const bool muse : {false, true}) {
     const std::string model = muse ? "Muse Glimmer " : "";
     try {
-      const Start without = start(muse, false), with = start(muse, true);
+      const Start without = start(muse, 0), with = start(muse, 1);
+      if (!muse) {
+        const Start denseDora = start(false, 2), embeddingDora = start(false, 3), zeroQuery = start(false, 4);
+        if (!denseDora.audit.valid || !embeddingDora.audit.valid || !denseDora.planned || !embeddingDora.planned)
+          fail("DoRA starts did not plan and account for their adapter weights");
+        if (!zeroQuery.audit.valid || without.scores.size() != 2 || zeroQuery.scores != without.scores)
+          fail("zero q_proj startup did not match base scores or its memory audit");
+        const Start baseMoe = start(false, 0, true), zeroExpert = start(false, 4, true);
+        if (!zeroExpert.audit.valid || baseMoe.scores.size() != 2 || zeroExpert.scores != baseMoe.scores)
+          fail("zero routed down_proj startup did not match base scores or its memory audit");
+      }
       note(model + "without an adapter: target weights " + std::to_string(without.budget.targetWeightsBytes) +
            ", prefill " + std::to_string(without.budget.sharedPrefillBytes) + ", decode " +
            std::to_string(without.budget.sharedDecodeBytes) + ", unclassified " +
@@ -2078,13 +2833,879 @@ void plan(const char *metallib) {
   section("the memory plan counts the adapter and its scratch; a misfit refuses the start before the weights load");
 }
 
+// Drive the production native loop and Metal runtime, not a stand-in model.
+// A nonzero embedding and norms make both head and internal FFN updates
+// observable with otherwise zero base projections.
+void live(const char *metallib) {
+  const test::TemporaryDirectory root("splash-lora-live");
+  auto config = test::loadableConfig(metallib, root.path(), "lora-live");
+  const auto &layout = std::get<model::Qwen3_8Layout>(config.model.target);
+  auto tensors = test::mlxTargetTensors(layout, [](const std::string &) { return std::pair{4u, 64u}; });
+  for (auto &tensor : tensors) {
+    if (tensor.name == "language_model.model.embed_tokens.biases" ||
+        tensor.name == "language_model.model.norm.weight" ||
+        tensor.name.ends_with(".post_attention_layernorm.weight")) {
+      uint64_t count = 1;
+      for (uint64_t dimension : tensor.shape) count *= dimension;
+      tensor.data.resize(count * 2);
+      for (uint64_t i = 0; i < count; ++i) {
+        tensor.data[2 * i] = 0;
+        tensor.data[2 * i + 1] = 0x3f; // BF16 0.5
+      }
+    }
+  }
+  test::writeSyntheticShard(root.path() / "target" / "model.safetensors", tensors);
+
+  auto configJson = adapterConfig(16, 16, false);
+  configJson.replace(configJson.find("\"synthetic\""), std::strlen("\"synthetic\""), "\"lora-live\"");
+  const auto targets = configJson.find("\"q_proj\"");
+  const auto project = [](std::string name, uint32_t in, uint32_t out, float coefficient) {
+    Module module{std::move(name), in, out, std::vector<float>(16ull * in), std::vector<float>(16ull * out)};
+    module.a[0] = 1;
+    module.b[0] = coefficient;
+    return module;
+  };
+  for (int version = 0; version < 2; ++version) {
+    Module head{"lm_head", layout.hiddenSize, layout.vocabularySize,
+                std::vector<float>(16ull * layout.hiddenSize),
+                std::vector<float>(16ull * layout.vocabularySize)};
+    head.a[0] = 1;
+    head.b[(version ? 3 : 2) * 16] = 1;
+    std::vector<Module> modules{std::move(head)};
+    std::string versionConfig = configJson;
+    if (version) {
+      const std::string_view setting = "\"modules_to_save\": null";
+      versionConfig.replace(versionConfig.find(setting), setting.size(), "\"modules_to_save\": [\"lm_head\"]");
+      RawTensor saved{"base_model.model.lm_head.weight", "BF16", {layout.vocabularySize, layout.hiddenSize},
+                      std::vector<uint8_t>(uint64_t{layout.vocabularySize} * layout.hiddenSize * 2)};
+      saved.bytes[uint64_t{3} * layout.hiddenSize * 2 + 1] = 0x3f;
+      saved.bytes[uint64_t{3} * layout.hiddenSize * 2] = 0x80; // BF16 1.0
+      writeAdapter(root.path() / "v2", {}, Dtype::F32, versionConfig, {std::move(saved)});
+    } else {
+      versionConfig.replace(targets, std::strlen("\"q_proj\""), "\"lm_head\", \"gate_proj\", \"up_proj\", \"down_proj\"");
+      const std::string layer = "model.language_model.layers.0.mlp.";
+      modules.push_back(project(layer + "gate_proj", layout.hiddenSize, layout.intermediateSize, 1));
+      modules.push_back(project(layer + "up_proj", layout.hiddenSize, layout.intermediateSize, 1));
+      modules.push_back(project(layer + "down_proj", layout.intermediateSize, layout.hiddenSize, 8));
+      writeAdapter(root.path() / "v1", modules, Dtype::F32, versionConfig);
+      versionConfig.insert(versionConfig.size() - 1, ",\"alora_invocation_tokens\":[4,5]");
+      writeAdapter(root.path() / "activated", modules, Dtype::F32, versionConfig);
+    }
+  }
+
+  {
+    std::string doraConfig = configJson;
+    doraConfig.replace(targets, std::strlen("\"q_proj\""), "\"lm_head\"");
+    doraConfig.replace(doraConfig.find("\"use_dora\": false"), std::strlen("\"use_dora\": false"), "\"use_dora\": true");
+    Module head{"lm_head", layout.hiddenSize, layout.vocabularySize, std::vector<float>(16ull * layout.hiddenSize),
+                std::vector<float>(16ull * layout.vocabularySize)};
+    head.a[0] = 1;
+    RawTensor magnitude{"base_model.model.lm_head.lora_magnitude_vector", "F32", {layout.vocabularySize}, {}};
+    for (uint32_t row = 0; row < layout.vocabularySize; ++row) {
+      head.b[16ull * row] = 1;
+      appendValue(magnitude.bytes, Dtype::F32, row == 2 ? 3.0f : 1.0f);
+    }
+    writeAdapter(root.path() / "dora", {std::move(head)}, Dtype::F32, doraConfig, {std::move(magnitude)});
+  }
+
+  engine::RuntimeBootstrapConfig bootstrap;
+  bootstrap.resources = config;
+  // The documented benchmark mode verifies every draft row, without
+  // measuring the adaptive verify budget.
+  bootstrap.resources.verifyRows = model::VerifyRows::All;
+  std::vector<uint8_t> output;
+  auto runtime = engine::ServingRuntime::start(
+      bootstrap, [&](std::span<const uint8_t> bytes) { output.insert(output.end(), bytes.begin(), bytes.end()); },
+      [] { return 0.0; });
+  runtime->announceReady();
+  auto &loop = runtime->nativeLoop();
+  const auto prefillBytes = [&] { return runtime->modelRuntime().actualRuntimeMemory().sharedPrefillActualAllocatedBytes; };
+  const uint64_t basePrefill = prefillBytes();
+  auto send = [&](const protocol::ClientMessage &message) {
+    test::require(loop.receive(protocol::peer::serialize(message)), "live adapter frame closed the native loop");
+  };
+  auto command = [&](uint64_t id, protocol::AdapterCommandKind operation, const std::string &path = {},
+                     uint64_t lease = 0, const std::string &name = "test") {
+    const auto expiry = operation == protocol::AdapterCommandKind::Pin ? engine::systemUnixMicros() + 600'000'000 : 0;
+    send(protocol::AdapterCommandFrame{id, operation, operation == protocol::AdapterCommandKind::Release ? "" : name,
+                                       path, lease, expiry, engine::systemUnixMicros() + 15'000'000});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    for (;;) {
+      for (const auto &event : protocol::peer::decodeEvents(output))
+        if (const auto *reply = std::get_if<protocol::StatusJsonEvent>(&event); reply && reply->correlationId == id) {
+          test::require(reply->json.find("\"error\"") == std::string::npos, "adapter command failed: " + reply->json);
+          return;
+        }
+      test::require(std::chrono::steady_clock::now() < deadline, "adapter command did not answer");
+      static_cast<void>(loop.tick());
+      test::require(loop.engineHealthy(), loop.engineFailure());
+      std::this_thread::yield();
+    }
+  };
+  auto submit = [&](uint64_t id, const std::string &adapter, uint64_t lease = 0, bool invoke = false) {
+    protocol::RequestFrame request;
+    request.requestId = id;
+    request.absoluteDeadlineUnixMicros = UINT64_MAX;
+    request.remainingDeadlineMicros = 600'000'000;
+    request.promptTokens.assign(256, 1);
+    if (invoke) {
+      request.promptTokens[253] = 4;
+      request.promptTokens[254] = 5;
+    }
+    request.scoreTokens = {2, 3};
+    request.adapter = adapter;
+    request.adapterLease = lease;
+    send(request);
+  };
+  auto finish = [&](uint64_t id) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    for (;;) {
+      for (const auto &event : protocol::peer::decodeEvents(output)) {
+        if (const auto *error = std::get_if<protocol::ErrorEvent>(&event))
+          throw std::runtime_error("live adapter request failed: " + error->message);
+        if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId == id) {
+          test::require(done->optionLogits.size() == 2, "score response lost its logits");
+          return done->optionLogits[0] - done->optionLogits[1];
+        }
+      }
+      test::require(std::chrono::steady_clock::now() < deadline, "live adapter request timed out");
+      static_cast<void>(loop.tick());
+      test::require(loop.engineHealthy(), "live adapter engine became unhealthy: " + loop.engineFailure());
+      std::this_thread::yield();
+    }
+  };
+
+  command(90, protocol::AdapterCommandKind::Register, (root.path() / "v1").string());
+  submit(80, "test");
+  const float workspaceResidentScore = finish(80);
+  {
+    auto &target = runtime->modelRuntime();
+    auto &backend = runtime->resources().backend();
+    uint64_t now = 1;
+    bool staged = false, cancelAfterPrepare = false;
+    model::AdapterRegistry registry(
+        [&](const auto &path, const auto &reuse, const model::AdapterOwner &owner) {
+          auto tracked = owner;
+          tracked.stage = [&](std::unique_ptr<model::AdapterOwner::Commit> commit) {
+            staged = true;
+            owner.stage(std::move(commit));
+          };
+          auto version = target.prepareRequestAdapter(path, metal::admittedWithin, reuse, true, tracked);
+          if (cancelAfterPrepare) throw std::runtime_error("cancelled after workspace preparation");
+          return version;
+        },
+        [&] { target.releaseAdapterWorkspace(); }, {}, [&] { return now; }, 4);
+    const auto accept = [](const model::AdapterRegistry::Metadata &) {};
+    const auto drive = [&](const model::AdapterRegistry::Accept &check) {
+      bool failed = false;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+      while (registry.preparing()) {
+        try {
+          static_cast<void>(registry.poll(true, check));
+        } catch (const std::exception &) {
+          failed = true;
+        }
+        test::require(std::chrono::steady_clock::now() < deadline, "workspace registration timed out");
+        std::this_thread::yield();
+      }
+      return failed;
+    };
+    registry.start("resident", root.path() / "v1", 10, {});
+    test::require(!drive(accept), "resident adapter registration failed");
+    const auto resident = registry.select("resident", 0).adapter;
+    const uint64_t committed = prefillBytes();
+    for (int failure = 0; failure != 3; ++failure) {
+      const uint64_t held = backend.memoryStats().allocatedBytes;
+      now = 1;
+      staged = false;
+      cancelAfterPrepare = failure == 2;
+      bool observedProvisional = false;
+      registry.start("resident", root.path() / "v2", 10, {});
+      const bool failed = drive([&](const model::AdapterRegistry::Metadata &) {
+        observedProvisional = staged && prefillBytes() == committed && backend.memoryStats().allocatedBytes > held;
+        if (failure == 0) throw std::runtime_error("metadata rejected");
+        if (failure == 1) now = 10;
+      });
+      test::require(failed && staged && (failure == 2 || observedProvisional),
+                    "replacement did not fail with provisional workspace");
+      test::require(registry.select("resident", 0).adapter == resident,
+                    "failed replacement changed the resident adapter");
+      test::require(prefillBytes() == committed && backend.memoryStats().allocatedBytes == held,
+                    "failed replacement retained provisional workspace");
+      submit(81 + failure, "test");
+      test::require(std::abs(finish(81 + failure) - workspaceResidentScore) < 0.01f,
+                    "failed replacement made the resident adapter unusable");
+    }
+    now = 1;
+    staged = false;
+    cancelAfterPrepare = false;
+    registry.start("resident", root.path() / "v2", 10, {});
+    test::require(!drive(accept) && staged && prefillBytes() > committed &&
+                      registry.select("resident", 0).adapter != resident,
+                  "successful replacement did not commit its workspace");
+    static_cast<void>(registry.unload("resident", 10));
+  }
+  command(91, protocol::AdapterCommandKind::Unload);
+  for (uint32_t pass = 0; pass < 8 && prefillBytes() != basePrefill; ++pass) static_cast<void>(loop.tick());
+  test::require(prefillBytes() == basePrefill, "workspace rollback test left adapter workspace");
+
+  command(101, protocol::AdapterCommandKind::Register, (root.path() / "v1").string());
+  constexpr uint64_t lease = 42;
+  command(108, protocol::AdapterCommandKind::Pin, {}, lease);
+  submit(1, "", lease);
+  command(102, protocol::AdapterCommandKind::Register, (root.path() / "v2").string());
+  const float oldPinned = finish(1);
+  submit(2, "test");
+  command(103, protocol::AdapterCommandKind::Unload);
+  const float newPinned = finish(2);
+  submit(9, "", lease);
+  const float leasedAfterUnload = finish(9);
+  command(109, protocol::AdapterCommandKind::Release, {}, lease);
+  test::require(std::abs(oldPinned - leasedAfterUnload) < 0.01f,
+                "a second score under the same lease did not keep the unloaded version");
+  submit(3, "base");
+  const float base = finish(3);
+  command(104, protocol::AdapterCommandKind::Register, (root.path() / "v1").string());
+  submit(4, "test");
+  const float oldAgain = finish(4);
+  command(105, protocol::AdapterCommandKind::Register, (root.path() / "v2").string());
+  submit(5, "test");
+  const float newAgain = finish(5);
+  test::require(std::isfinite(base) && std::isfinite(oldPinned) && std::isfinite(newPinned) &&
+                    oldPinned > base + 0.1f && newPinned < base - 0.1f,
+                "base or pinned adapter versions produced indistinguishable scores");
+  test::require(oldPinned + newPinned > 0.1f,
+                "the internal FFN update did not amplify the otherwise symmetric head scores");
+  test::require(std::abs(oldPinned - oldAgain) < 0.01f && std::abs(newPinned - newAgain) < 0.01f,
+                "adapter replacement or cached prompt changed a version's score");
+  std::map<uint64_t, uint32_t> matched, deduplicated;
+  for (const auto &event : protocol::peer::decodeEvents(output)) {
+    if (const auto *start = std::get_if<protocol::StartEvent>(&event))
+      matched[start->requestId] = start->matchedPromptTokens;
+    if (const auto *done = std::get_if<protocol::DoneEvent>(&event))
+      deduplicated[done->requestId] = done->deduplicatedTokens;
+  }
+  test::require(matched.at(2) == 0 && deduplicated.at(2) == 0 &&
+                    matched.at(3) == 0 && deduplicated.at(3) == 0,
+                "a different adapter version or base reused another version's prompt");
+  test::require(matched.at(4) > 0 || deduplicated.at(4) > 0,
+                "an identical adapter version did not reuse its cached prompt");
+
+  // All three requests enter before the loop ticks. Their fresh common
+  // prompt makes their prefill work alike, while their adapter identities
+  // keep the cached states separate. The two heads select different tokens;
+  // the zero base head selects token 0 by the greedy tie order.
+  const auto before = loop.statusSnapshot().scheduler.decodeBatchesByWidth;
+  auto generate = [&](uint64_t id, const std::string &adapter) {
+    protocol::RequestFrame request;
+    request.requestId = id;
+    request.absoluteDeadlineUnixMicros = UINT64_MAX;
+    request.remainingDeadlineMicros = 600'000'000;
+    request.logicalMaxOutputTokens = 8;
+    request.promptTokens.assign(32, 1);
+    request.cacheSalt = {0x51a7, 0};
+    request.adapter = adapter;
+    send(request);
+  };
+  command(106, protocol::AdapterCommandKind::Register, (root.path() / "v1").string());
+  command(107, protocol::AdapterCommandKind::Register, (root.path() / "v2").string(), 0, "saved");
+  generate(6, "test");
+  generate(7, "saved");
+  generate(8, "base");
+
+  std::map<uint64_t, std::vector<uint32_t>> generated;
+  std::map<uint64_t, uint32_t> lanes;
+  std::map<uint64_t, bool> complete;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  size_t scanned = 0;
+  while (complete.size() < 3) {
+    const auto events = protocol::peer::decodeEvents(output);
+    for (; scanned < events.size(); ++scanned) {
+      const auto &event = events[scanned];
+      if (const auto *error = std::get_if<protocol::ErrorEvent>(&event))
+        throw std::runtime_error("live adapter generation failed: " + error->message);
+      if (const auto *start = std::get_if<protocol::StartEvent>(&event);
+          start && start->requestId >= 6 && start->requestId <= 8)
+        lanes[start->requestId] = start->lane;
+      if (const auto *tokens = std::get_if<protocol::TokensEvent>(&event);
+          tokens && tokens->requestId >= 6 && tokens->requestId <= 8) {
+        auto &result = generated[tokens->requestId];
+        test::require(tokens->sequenceOffset == result.size(), "generation token sequence has a gap");
+        result.insert(result.end(), tokens->tokens.begin(), tokens->tokens.end());
+      }
+      if (const auto *done = std::get_if<protocol::DoneEvent>(&event);
+          done && done->requestId >= 6 && done->requestId <= 8)
+        complete[done->requestId] = true;
+    }
+    if (complete.size() == 3) break;
+    test::require(std::chrono::steady_clock::now() < deadline, "live adapter generation timed out");
+    static_cast<void>(loop.tick());
+    test::require(loop.engineHealthy(), "live adapter engine became unhealthy: " + loop.engineFailure());
+    std::this_thread::yield();
+  }
+  test::require(lanes.size() == 3 && lanes.at(6) != lanes.at(7) && lanes.at(6) != lanes.at(8) &&
+                    lanes.at(7) != lanes.at(8),
+                "generated requests did not occupy three distinct lanes");
+  const auto after = loop.statusSnapshot().scheduler.decodeBatchesByWidth;
+  test::require(after[2] > before[2], "the three generated requests did not share a decode batch");
+  for (const auto &[id, expected] : {std::pair<uint64_t, uint32_t>{6, 2}, {7, 3}, {8, 0}}) {
+    const auto &tokens = generated.at(id);
+    test::require(tokens.size() == 8 && std::all_of(tokens.begin(), tokens.end(),
+                                                   [&](uint32_t token) { return token == expected; }),
+                  "generated tokens did not follow their lane's adapter");
+  }
+  command(110, protocol::AdapterCommandKind::Register, (root.path() / "activated").string());
+  submit(10, "test");
+  test::require(finish(10) == base, "aLoRA changed a request without the invocation");
+  submit(11, "test", 0, true);
+  test::require(finish(11) > base + 0.1f, "aLoRA did not activate for the prompt's final score");
+  command(111, protocol::AdapterCommandKind::Register, (root.path() / "dora").string(), 0, "weighted");
+  submit(12, "weighted");
+  test::require(finish(12) > base + 0.1f, "DoRA registration did not apply the trained output magnitude");
+  section("native request adapters retain their version through replacement, unload and cache reuse");
+  const auto original = root.path() / "v1";
+  const auto copy = root.path() / "copy";
+  fs::copy(original, copy, fs::copy_options::recursive);
+  auto &targetRuntime = runtime->modelRuntime();
+  const model::AdapterOwner owner{.run = [](const auto &f, bool) { f(); },
+                                  .stage = [](auto commit) { commit->apply(); }, .gpu = {}, .notify = {}};
+  auto resident = targetRuntime.prepareRequestAdapter(original, metal::admittedWithin, {}, true, owner);
+  const model::AdapterReuse reuse = [&](std::string_view source) {
+    return source == resident->sourceFingerprint() ? resident : nullptr;
+  };
+  uint64_t refusedBytes = 0;
+  const metal::AllocationAdmission refuse = [&](uint64_t bytes, const auto &) {
+    refusedBytes = bytes;
+    return metal::AllocationFailure::EngineBudget;
+  };
+  test::require(targetRuntime.prepareRequestAdapter(copy, refuse, reuse, true, owner) == resident,
+                "a byte-identical adapter needed space for another copy");
+  try {
+    (void)targetRuntime.prepareRequestAdapter(root.path() / "activated", refuse, reuse, true, owner);
+    throw std::runtime_error("different invocation settings reused the resident adapter");
+  } catch (const metal::MetalAllocationError &error) {
+    test::require(error.failure() == metal::AllocationFailure::EngineBudget, "unexpected admission failure");
+    const std::string message = error.what();
+    test::require(refusedBytes && message.find(std::to_string(refusedBytes) + " bytes") != std::string::npos &&
+                      message.find("engine memory budget exceeded") != std::string::npos,
+                  "adapter registration omitted the refused size or cause");
+  }
+
+  test::require(prefillBytes() > basePrefill, "the test did not allocate adapter workspace");
+  command(112, protocol::AdapterCommandKind::Unload);
+  command(113, protocol::AdapterCommandKind::Unload, {}, 0, "saved");
+  command(114, protocol::AdapterCommandKind::Unload, {}, 0, "weighted");
+  for (uint32_t pass = 0; pass < 8 && prefillBytes() != basePrefill; ++pass) static_cast<void>(loop.tick());
+  test::require(prefillBytes() == basePrefill, "the last unload left dynamically allocated adapter workspace");
+
+  resident.reset();
+  runtime.reset();
+  fs::copy(root.path() / "activated", root.path() / "lora", fs::copy_options::recursive);
+  bootstrap.resources.model.lora = model::checkRequestAdapter(bootstrap.resources.model, root.path() / "lora");
+  std::vector<uint8_t> startupOutput;
+  auto startup = engine::ServingRuntime::start(
+      bootstrap, [&](std::span<const uint8_t> bytes) { startupOutput.insert(startupOutput.end(), bytes.begin(), bytes.end()); },
+      [] { return 0.0; });
+  startup->announceReady();
+  auto &startupLoop = startup->nativeLoop();
+  for (uint64_t id = 20; id != 23; ++id) {
+    protocol::RequestFrame request;
+    request.requestId = id;
+    request.absoluteDeadlineUnixMicros = UINT64_MAX;
+    request.remainingDeadlineMicros = 600'000'000;
+    request.promptTokens.assign(256, 1);
+    if (id != 20) {
+      request.promptTokens[253] = 4;
+      request.promptTokens[254] = 5;
+    }
+    request.scoreTokens = {2, 3};
+    if (id == 22) request.adapter = "base";
+    test::require(startupLoop.receive(protocol::peer::serialize(request)), "startup adapter request was refused");
+  }
+  std::map<uint64_t, float> startupScores;
+  const auto startupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  while (startupScores.size() != 3) {
+    for (const auto &event : protocol::peer::decodeEvents(startupOutput)) {
+      if (const auto *error = std::get_if<protocol::ErrorEvent>(&event))
+        throw std::runtime_error("startup adapter request failed: " + error->message);
+      if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId >= 20 && done->requestId <= 22) {
+        test::require(done->optionLogits.size() == 2, "startup adapter score lost its logits");
+        startupScores[done->requestId] = done->optionLogits[0] - done->optionLogits[1];
+      }
+    }
+    if (startupScores.size() == 3) break;
+    test::require(std::chrono::steady_clock::now() < startupDeadline, "startup adapter requests timed out");
+    static_cast<void>(startupLoop.tick());
+    test::require(startupLoop.engineHealthy(), startupLoop.engineFailure());
+    std::this_thread::yield();
+  }
+  test::require(std::abs(startupScores.at(20) - base) < 0.01f &&
+                    std::abs(startupScores.at(22) - base) < 0.01f &&
+                    startupScores.at(21) > base + 0.1f,
+                "startup aLoRA activation or explicit base selection changed the wrong rows");
+
+  // PEFT saves both matrices when resizing, even without modules_to_save.
+  // The first request must have head workspace before any live registration.
+  startup.reset();
+  const auto directory = root.path() / "lora";
+  fs::rename(directory, root.path() / "previous-startup");
+  bootstrap.resources.model.tokenizerDirectory = root.path() / "tokenizer";
+  fs::create_directories(root.path() / "tokenizer");
+  test::writeFile(root.path() / "tokenizer/tokenizer.json",
+                  R"({"model":{"vocab":{"a":0,"b":1,"c":2,"d":3}},"added_tokens":[]})");
+  const auto matrix = [&](const std::string &name, uint32_t row) {
+    RawTensor tensor{pefted(name) + ".weight", "BF16", {5, layout.hiddenSize},
+                     std::vector<uint8_t>(10ull * layout.hiddenSize)};
+    const size_t index = row * layout.hiddenSize * 2;
+    tensor.bytes[index] = 0x80;
+    tensor.bytes[index + 1] = 0x3f;
+    return tensor;
+  };
+  writeAdapter(directory, {}, Dtype::BF16, configJson, {matrix("lm_head", 2), matrix("model.embed_tokens", 4)});
+  test::writeFile(directory / "added_tokens.json", R"({"adapterword":4})");
+  bootstrap.resources.model.lora = model::checkRequestAdapter(bootstrap.resources.model, directory);
+  startupOutput.clear();
+  startup = engine::ServingRuntime::start(
+      bootstrap, [&](std::span<const uint8_t> bytes) { startupOutput.insert(startupOutput.end(), bytes.begin(), bytes.end()); },
+      [] { return 0.0; });
+  startup->announceReady();
+  auto &extendedLoop = startup->nativeLoop();
+  protocol::RequestFrame extended;
+  extended.requestId = 23;
+  extended.absoluteDeadlineUnixMicros = UINT64_MAX;
+  extended.remainingDeadlineMicros = 600'000'000;
+  extended.promptTokens = {4};
+  extended.scoreTokens = {2, 3};
+  test::require(extendedLoop.receive(protocol::peer::serialize(extended)), "extended startup request refused");
+  for (;;) {
+    static_cast<void>(extendedLoop.tick());
+    test::require(extendedLoop.engineHealthy(), extendedLoop.engineFailure());
+    for (const auto &event : protocol::peer::decodeEvents(startupOutput)) {
+      if (const auto *error = std::get_if<protocol::ErrorEvent>(&event)) throw std::runtime_error(error->message);
+      if (const auto *done = std::get_if<protocol::DoneEvent>(&event); done && done->requestId == 23) {
+        test::require(done->optionLogits.size() == 2 && done->optionLogits[0] > done->optionLogits[1],
+                      "new token did not use the implicitly saved embedding and head");
+        return;
+      }
+    }
+    test::require(std::chrono::steady_clock::now() < startupDeadline, "extended startup request timed out");
+    std::this_thread::yield();
+  }
+}
+
+// Inspect the importer's actual GPU-facing views without executing Metal.
+void routedImport(MetalBackend &backend) {
+  const test::TemporaryDirectory root("splash-routed-lora-import");
+  const std::string p1 = "model.language_model.layers.1.mlp.experts";
+  const std::string p2 = "model.language_model.layers.2.mlp.experts";
+  const auto raw = [](const std::string &stem, const char *side, std::vector<uint64_t> shape,
+                      std::initializer_list<float> data) {
+    RawTensor tensor{pefted(stem) + side, "F32", std::move(shape), {}};
+    for (float value : data) appendValue(tensor.bytes, Dtype::F32, value);
+    return tensor;
+  };
+  const std::string aSide = ".lora_A.weight", bSide = ".lora_B.weight";
+  const std::vector<RawTensor> packed{
+      raw(p1, aSide.c_str(), {3, 2}, {1, 2, 0, 0, 5, 6}),
+      raw(p1, bSide.c_str(), {2, 3}, {10, 20, 30, 40, 50, 60}),
+      raw(p2, aSide.c_str(), {3, 2}, {1, 2, 3, 4, 5, 6}),
+      raw(p2, bSide.c_str(), {4, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})};
+  const Module indexed{"model.language_model.layers.0.mlp.experts.1.gate_proj", 2, 2, {2, 3}, {4, 5}};
+  const Module zero{"model.language_model.layers.3.mlp.experts.2.down_proj", 2, 2, {2, 3}, {0, 0}};
+  const std::array<model::RoutedLoraShape, 5> shapes{{{3, 2, 2}, {3, 2, 2}, {3, 2, 2}, {3, 2, 2}, {}}};
+  const std::vector<std::string> targets{p1 + ".down_proj", p2 + ".gate_up_proj"};
+  const model::LoraAdapterLayout layout(1, 2.0f);
+  writeAdapter(root.path() / "good", {indexed, zero}, Dtype::F32, "{}", packed);
+  const model::SafetensorsCheckpoint checkpoint(root.path() / "good");
+  const auto plan = model::planRoutedLora(checkpoint, layout, shapes, targets);
+  test::require(plan.claimedTensorNames().size() == 8, "routed factors not all claimed");
+  const auto geometry = plan.geometry();
+  const auto layers = plan.pack(backend);
+  for (size_t i = 0; i < layers.size(); ++i)
+    test::require(!geometry[i].weights && !geometry[i].entries && geometry[i].maxRank == layers[i].maxRank &&
+                      geometry[i].projectionMask == layers[i].projectionMask,
+                  "routed preflight disagrees with the active projections after packing");
+  test::require(layers.size() == 5 && !layers[4].weights && layers[3].projectionMask == 0 &&
+                    layers[3].maxRank == 0, "routed zero projection or physical layer indexing changed");
+  const auto entries = [](const RoutedLoraLayer &layer) {
+    return static_cast<const RoutedLoraEntry *>(layer.entries.contents());
+  };
+  const auto value = [](const RoutedLoraLayer &layer, uint64_t offset, uint32_t i) {
+    return reinterpret_cast<const float *>(static_cast<const uint8_t *>(layer.weights.contents()) + offset)[i];
+  };
+  const Module precise{"model.language_model.layers.0.mlp.experts.1.gate_proj", 2, 2,
+                       {1.0f + 1.0f / 1024.0f, 1.0f}, {1024.0f, 0.0f}};
+  for (const Dtype dtype : {Dtype::F16, Dtype::F32}) {
+    const auto dir = root.path() / (dtype == Dtype::F16 ? "precise-f16" : "precise-f32");
+    writeAdapter(dir, {precise}, dtype, "{}");
+    const model::SafetensorsCheckpoint ckpt(dir);
+    const auto preciseLayers = model::planRoutedLora(ckpt, model::LoraAdapterLayout(1, 1.0f), shapes, {}).pack(backend);
+    const auto &entry = entries(preciseLayers[0])[1];
+    test::require(entry.floatFactors == 3 &&
+                      (value(preciseLayers[0], entry.aOffset, 0) - value(preciseLayers[0], entry.aOffset, 1)) *
+                          value(preciseLayers[0], entry.bOffset, 0) == 1.0f,
+                  "routed factor import lost the F16/F32 cancellation witness");
+  }
+  const Module tiny{"model.language_model.layers.0.mlp.experts.1.gate_proj", 2, 2,
+                    {1.0e-39f, 0.0f}, {1.0f, 0.0f}};
+  writeAdapter(root.path() / "tiny", {tiny}, Dtype::F32, "{}");
+  const model::SafetensorsCheckpoint tinyCheckpoint(root.path() / "tiny");
+  const auto tinyLayers = model::planRoutedLora(tinyCheckpoint, model::LoraAdapterLayout(1, 1.0f), shapes, {}).pack(backend);
+  test::require(entries(tinyLayers[0])[1].rank == 1 && value(tinyLayers[0], entries(tinyLayers[0])[1].aOffset, 0) != 0.0f,
+                "nonzero F32 routed factor was discarded by zero detection");
+
+  writeAdapter(root.path() / "bf16-fast", {indexed}, Dtype::BF16, "{}");
+  const model::SafetensorsCheckpoint bf16Checkpoint(root.path() / "bf16-fast");
+  const auto bf16Layers = model::planRoutedLora(bf16Checkpoint, model::LoraAdapterLayout(1, 1.0f), shapes, {}).pack(backend);
+  test::require(entries(bf16Layers[0])[1].floatFactors == 0, "BF16 factors lost their compact path");
+
+  const auto *indexedEntries = entries(layers[0]);
+  test::require(layers[0].projectionMask == 1 && !indexedEntries[0].rank && indexedEntries[1].rank == 1 &&
+                    !indexedEntries[2].rank && value(layers[0], indexedEntries[1].aOffset, 1) == 3 &&
+                    value(layers[0], indexedEntries[1].bOffset, 0) == 8,
+                "indexed routed factors selected or scaled the wrong expert");
+  const auto *flat = entries(layers[1]);
+  test::require(layers[1].projectionMask == 4 && layers[1].maxRank == 1 && !flat[7].rank &&
+                    flat[6].rank == 1 && flat[8].rank == 1,
+                "flat PEFT factors or zero expert were not selected correctly");
+  test::require(value(layers[1], flat[6].aOffset, 0) == 1 && value(layers[1], flat[8].aOffset, 0) == 5 &&
+                    value(layers[1], flat[6].bOffset, 0) == 20 && value(layers[1], flat[6].bOffset, 1) == 80 &&
+                    value(layers[1], flat[8].bOffset, 0) == 60 && value(layers[1], flat[8].bOffset, 1) == 120,
+                "flat PEFT B was not repacked by logical expert");
+  const auto *fused = entries(layers[2]);
+  test::require(layers[2].projectionMask == 3 && fused[2].rank == 1 && fused[5].rank == 1 &&
+                    fused[2].aOffset == fused[5].aOffset &&
+                    value(layers[2], fused[2].bOffset, 0) == 6 &&
+                    value(layers[2], fused[5].bOffset, 0) == 18,
+                "packed gate/up did not share A or split B rows");
+  auto alphaLayout = layout;
+  alphaLayout.alphaPattern[p1] = 3;
+  alphaLayout.alphaPattern[p1 + ".down_proj"] = 4;
+  const auto alphaLayers = model::planRoutedLora(checkpoint, alphaLayout, shapes, targets).pack(backend);
+  test::require(value(alphaLayers[1], entries(alphaLayers[1])[6].bOffset, 0) == 40,
+                "parent-wrapped target alpha pattern was not selected");
+  alphaLayout.alphaPattern.erase(p1 + ".down_proj");
+  const auto parentLayers = model::planRoutedLora(checkpoint, alphaLayout, shapes, targets).pack(backend);
+  test::require(value(parentLayers[1], entries(parentLayers[1])[6].bOffset, 0) == 30,
+                "parent alpha pattern fallback was not selected");
+  const std::vector<RawTensor> rankFactors{
+      raw(p1, aSide.c_str(), {3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+      raw(p1, bSide.c_str(), {3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})};
+  writeAdapter(root.path() / "rank", {}, Dtype::F32, "{}", rankFactors);
+  const model::SafetensorsCheckpoint rankCheckpoint(root.path() / "rank");
+  auto rankLayout = layout;
+  rankLayout.rankPattern[p1 + ".down_proj"] = 2;
+  const auto rankLayers = model::planRoutedLora(rankCheckpoint, rankLayout, shapes, {targets.data(), 1}).pack(backend);
+  test::require(entries(rankLayers[1])[6].rank == 2 &&
+                    value(rankLayers[1], entries(rankLayers[1])[6].bOffset, 1) == 2,
+                "parent-wrapped target rank pattern was not selected");
+  const std::vector<RawTensor> flatRankFactors{
+      raw(p1, aSide.c_str(), {6, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+      raw(p1, bSide.c_str(), {2, 6}, {11, 12, 21, 22, 31, 32, 41, 42, 51, 52, 61, 62})};
+  writeAdapter(root.path() / "flat-rank", {}, Dtype::F32, "{}", flatRankFactors);
+  const model::SafetensorsCheckpoint flatRankCheckpoint(root.path() / "flat-rank");
+  const auto flatRankLayers = model::planRoutedLora(flatRankCheckpoint, rankLayout, shapes, {targets.data(), 1}).pack(backend);
+  const auto *flatRank = entries(flatRankLayers[1]);
+  test::require(flatRank[6].rank == 2 && flatRank[7].rank == 2 && flatRank[8].rank == 2 &&
+                    value(flatRankLayers[1], flatRank[7].aOffset, 0) == 5 &&
+                    value(flatRankLayers[1], flatRank[7].aOffset, 2) == 7 &&
+                    value(flatRankLayers[1], flatRank[7].bOffset, 0) == 21 &&
+                    value(flatRankLayers[1], flatRank[7].bOffset, 1) == 22 &&
+                    value(flatRankLayers[1], flatRank[7].bOffset, 2) == 51 &&
+                    value(flatRankLayers[1], flatRank[8].bOffset, 1) == 32,
+                "flat rank-two factors mixed expert and rank coordinates");
+  const std::string indexedName = indexed.name;
+  const std::vector<RawTensor> withBias{raw(indexedName, ".lora_B.bias", {2}, {1, -2})};
+  writeAdapter(root.path() / "bias", {indexed}, Dtype::F32, "{}", withBias);
+  const model::SafetensorsCheckpoint biasCheckpoint(root.path() / "bias");
+  auto biasLayout = layout;
+  biasLayout.loraBias = true;
+  const auto biasLayers = model::planRoutedLora(biasCheckpoint, biasLayout, shapes, {}).pack(backend);
+  const auto &biasEntry = entries(biasLayers[0])[1];
+  const auto *biasValues = reinterpret_cast<const float *>(static_cast<const uint8_t *>(biasLayers[0].weights.contents()) + biasEntry.biasOffset);
+  test::require(biasEntry.rank == 1 && biasEntry.biasOffset && biasValues[0] == 2 && biasValues[1] == -4,
+                "indexed routed trained B bias was not selected or scaled");
+  const std::vector<RawTensor> zeroBias{raw(zero.name, ".lora_B.bias", {2}, {1, 0})};
+  writeAdapter(root.path() / "zero-bias", {zero}, Dtype::F32, "{}", zeroBias);
+  const model::SafetensorsCheckpoint zeroBiasCheckpoint(root.path() / "zero-bias");
+  const auto zeroBiasLayers = model::planRoutedLora(zeroBiasCheckpoint, biasLayout, shapes, {}).pack(backend);
+  test::require(zeroBiasLayers[3].projectionMask == 4 && entries(zeroBiasLayers[3])[8].biasOffset,
+                "zero routed B discarded its independently trained bias");
+  const std::vector<RawTensor> magnitude{raw(indexedName, ".lora_magnitude_vector.weight", {2}, {1, 2})};
+  writeAdapter(root.path() / "dora", {indexed}, Dtype::F32, "{}", magnitude);
+  const model::SafetensorsCheckpoint doraCheckpoint(root.path() / "dora");
+  auto doraLayout = layout;
+  doraLayout.useDora = true;
+  bool rejectedWithoutResidentBase = false;
+  try {
+    static_cast<void>(model::planRoutedLora(doraCheckpoint, doraLayout, shapes, {}).pack(backend));
+  } catch (const std::exception &) { rejectedWithoutResidentBase = true; }
+  test::require(rejectedWithoutResidentBase, "routed DoRA accepted without the resident base");
+  auto distinctShapes = shapes;
+  distinctShapes[1] = {3, 2, 3};
+  const std::vector<RawTensor> distinct{
+      raw(p1, aSide.c_str(), {3, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9}),
+      raw(p1, bSide.c_str(), {2, 3}, {1, 2, 3, 4, 5, 6})};
+  writeAdapter(root.path() / "disambiguated", {}, Dtype::F32, "{}", distinct);
+  const model::SafetensorsCheckpoint distinctCheckpoint(root.path() / "disambiguated");
+  const std::vector<std::string> distinctTargets{p1 + ".down_proj", p1 + ".up_proj"};
+  bool missingTargetRejected = false;
+  try {
+    static_cast<void>(model::planRoutedLora(distinctCheckpoint, layout, distinctShapes, distinctTargets));
+  } catch (const std::exception &) { missingTargetRejected = true; }
+  test::require(missingTargetRejected, "missing explicitly declared up projection was accepted");
+  const std::vector<std::string> suffixTargets{"mlp.experts.down_proj", "mlp.experts.up_proj"};
+  bool missingSuffixRejected = false;
+  try {
+    static_cast<void>(model::planRoutedLora(distinctCheckpoint, layout, distinctShapes, suffixTargets));
+  } catch (const std::exception &) { missingSuffixRejected = true; }
+  test::require(missingSuffixRejected, "missing suffix-selected routed projection was accepted");
+  const std::vector<std::string> oneSuffix{"mlp.experts.down_proj"};
+  const auto selectedLayer = model::planRoutedLora(distinctCheckpoint, layout, distinctShapes, oneSuffix).pack(backend);
+  test::require(selectedLayer[1].projectionMask == 4 && !selectedLayer[0].weights && !selectedLayer[2].weights,
+                "suffix-selected target incorrectly required unselected layers");
+  const std::vector<RawTensor> complete{
+      raw(p1 + ".down_proj", aSide.c_str(), {3, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9}),
+      raw(p1 + ".down_proj", bSide.c_str(), {2, 3}, {1, 2, 3, 4, 5, 6}),
+      raw(p1 + ".up_proj", aSide.c_str(), {3, 2}, {1, 2, 3, 4, 5, 6}),
+      raw(p1 + ".up_proj", bSide.c_str(), {3, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9})};
+  writeAdapter(root.path() / "complete-targets", {}, Dtype::F32, "{}", complete);
+  const model::SafetensorsCheckpoint completeCheckpoint(root.path() / "complete-targets");
+  const auto suffixLayers = model::planRoutedLora(completeCheckpoint, layout, distinctShapes, suffixTargets).pack(backend);
+  test::require(suffixLayers[1].projectionMask == 6, "complete suffix-selected routed projections were not loaded");
+  auto twoLayers = complete;
+  twoLayers.push_back(raw(p2 + ".up_proj", aSide.c_str(), {3, 2}, {1, 2, 3, 4, 5, 6}));
+  twoLayers.push_back(raw(p2 + ".up_proj", bSide.c_str(), {2, 3}, {1, 2, 3, 4, 5, 6}));
+  writeAdapter(root.path() / "partial-layer", {}, Dtype::F32, "{}", twoLayers);
+  const model::SafetensorsCheckpoint partialLayer(root.path() / "partial-layer");
+  bool rejectedLayer = false;
+  try {
+    static_cast<void>(model::planRoutedLora(partialLayer, layout, distinctShapes, suffixTargets));
+  } catch (const std::exception &error) {
+    const std::string_view message = error.what();
+    rejectedLayer = message.find("down_proj") != std::string_view::npos && message.find("layer 2") != std::string_view::npos;
+  }
+  test::require(rejectedLayer, "layer 1 down factors concealed missing layer 2 down factors");
+  twoLayers.push_back(raw(p2 + ".down_proj", aSide.c_str(), {3, 2}, {1, 2, 3, 4, 5, 6}));
+  twoLayers.push_back(raw(p2 + ".down_proj", bSide.c_str(), {2, 3}, {1, 2, 3, 4, 5, 6}));
+  writeAdapter(root.path() / "both-layers", {}, Dtype::F32, "{}", twoLayers);
+  const model::SafetensorsCheckpoint both(root.path() / "both-layers");
+  const auto bothLayers = model::planRoutedLora(both, layout, distinctShapes, suffixTargets).pack(backend);
+  test::require(bothLayers[1].projectionMask == 6 && bothLayers[2].projectionMask == 6,
+                "complete packed layers lost a selected projection");
+  auto excluded = layout;
+  excluded.excludeModulesKind = model::LoraAdapterLayout::ExcludeModules::List;
+  excluded.excludeModules = {p2 + ".down_proj"};
+  std::vector<RawTensor> wrappedTwo{distinct[0], distinct[1], complete[2], complete[3], twoLayers[4], twoLayers[5]};
+  writeAdapter(root.path() / "excluded-wrapped", {}, Dtype::F32, "{}", wrappedTwo);
+  const model::SafetensorsCheckpoint excludedCheckpoint(root.path() / "excluded-wrapped");
+  const auto excludedLayers = model::planRoutedLora(excludedCheckpoint, excluded, distinctShapes, suffixTargets).pack(backend);
+  test::require(excludedLayers[1].projectionMask == 6 && excludedLayers[2].projectionMask == 2,
+                "excluded packed down projection was required in the second layer");
+  excluded.excludeModules = {p1 + ".down_proj"};
+  bool excludedResolvedRejected = false;
+  try { static_cast<void>(model::planRoutedLora(excludedCheckpoint, excluded, distinctShapes, suffixTargets)); }
+  catch (const std::exception &) { excludedResolvedRejected = true; }
+  test::require(excludedResolvedRejected, "excluded resolved packed parameter retained contradictory weights");
+  excluded.excludeModules = {p1};
+  const auto rejectsExcludedParent = [&](const model::SafetensorsCheckpoint &source,
+                                         const std::vector<std::string> &selection) {
+    try { static_cast<void>(model::planRoutedLora(source, excluded, distinctShapes, selection)); }
+    catch (const std::exception &error) {
+      return std::string_view(error.what()).find("not selected by target_parameters") != std::string_view::npos;
+    }
+    return false;
+  };
+  test::require(rejectsExcludedParent(distinctCheckpoint, oneSuffix),
+                "excluded packed parent retained wrapped factors");
+  test::require(rejectsExcludedParent(completeCheckpoint, suffixTargets),
+                "excluded packed parent retained explicitly named factors");
+  excluded.excludeModules = {p2};
+  const std::vector<std::string> namedLayers{p1 + ".down_proj", p1 + ".up_proj", p2 + ".down_proj", p2 + ".up_proj"};
+  const auto omitted = model::planRoutedLora(completeCheckpoint, excluded, distinctShapes, namedLayers).pack(backend);
+  test::require(omitted[1].projectionMask == 6 && !omitted[2].weights,
+                "a fully excluded packed layer required weights or removed another layer");
+  test::require(rejectsExcludedParent(both, namedLayers), "explicit targets overrode a packed parent exclusion");
+  const std::vector<std::string> shorthand{"layers.1.mlp.experts.down_proj", "layers.1.mlp.experts.up_proj",
+                                           "layers.2.mlp.experts.down_proj"};
+  const auto shortPlan = model::planRoutedLora(completeCheckpoint, excluded, distinctShapes, shorthand).geometry();
+  test::require(shortPlan[1].projectionMask == 6 && !shortPlan[2].projectionMask,
+                "a shorthand target required an excluded parent's weights");
+  auto selected = layout;
+  selected.layersToTransform = {1};
+  selected.layersPattern = {"layers"};
+  bool missingSelected = false;
+  try {
+    static_cast<void>(model::planRoutedLora(distinctCheckpoint, selected, distinctShapes, shorthand));
+  } catch (const std::exception &error) {
+    missingSelected = std::string_view(error.what()).find("layers.1.mlp.experts.up_proj") != std::string_view::npos;
+  }
+  test::require(missingSelected, "a shorthand layer selector concealed a missing selected up projection");
+  const auto headOnlyPath = root.path() / "head-only";
+  writeAdapter(headOnlyPath, {}, Dtype::F32, "{}", {raw("lm_head", ".weight", {2, 2}, {1, 2, 3, 4})});
+  const model::SafetensorsCheckpoint headOnly(headOnlyPath);
+  const std::vector<std::string> downOnly{shorthand.front()};
+  const auto missingExpert = [&] {
+    try { static_cast<void>(model::planRoutedLora(headOnly, selected, distinctShapes, downOnly)); }
+    catch (const std::exception &error) {
+      return std::string_view(error.what()).find(downOnly.front()) != std::string_view::npos;
+    }
+    return false;
+  };
+  test::require(missingExpert(), "a saved head concealed a missing selected expert");
+  selected.excludeModulesKind = model::LoraAdapterLayout::ExcludeModules::Regex;
+  selected.compiledExcludeModules = std::make_shared<const std::regex>("^layers[.].*");
+  test::require(missingExpert(), "a regex matching only the shorthand concealed a missing expert");
+  selected.compiledExcludeModules.reset();
+  selected.excludeModulesKind = model::LoraAdapterLayout::ExcludeModules::List;
+  selected.excludeModules = {p1};
+  const std::vector<std::string> qualifiedDown{p1 + ".down_proj"};
+  test::require(model::planRoutedLora(headOnly, selected, distinctShapes, qualifiedDown).bytes() == 0,
+                "a saved head required a fully qualified excluded expert");
+  test::require(missingExpert(), "an ambiguous shorthand inherited one possible namespace's exclusion");
+  selected.excludeModules = {"layers.1.mlp.experts"};
+  test::require(model::planRoutedLora(headOnly, selected, distinctShapes, downOnly).bytes() == 0,
+                "a saved head required an expert excluded in every namespace");
+
+  const auto distinctLayers = model::planRoutedLora(completeCheckpoint, layout, distinctShapes, distinctTargets).pack(backend);
+  test::require(distinctLayers[1].projectionMask == 6 && entries(distinctLayers[1])[6].rank == 1 &&
+                    entries(distinctLayers[1])[3].rank == 1,
+                "complete explicitly declared routed projections were not loaded");
+  const auto rejects = [&](const fs::path &dir, const std::vector<RawTensor> &tensors,
+                           const std::vector<std::string> &declared, bool packValues) {
+    writeAdapter(dir, {}, Dtype::F32, "{}", tensors);
+    try {
+      const model::SafetensorsCheckpoint ckpt(dir);
+      const auto invalid = model::planRoutedLora(ckpt, layout, shapes, declared);
+      if (packValues) static_cast<void>(invalid.pack(backend));
+    } catch (const std::exception &) { return true; }
+    return false;
+  };
+  test::require(rejects(root.path() / "missing", {packed[0]}, {targets[0]}, false),
+                "missing routed B was accepted");
+  test::require(rejects(root.path() / "ambiguous", {packed[0], packed[1]},
+                        {targets[0], p1 + ".up_proj"}, false),
+                "ambiguous parent parameter factors were accepted");
+  auto nonfinite = packed[0];
+  nonfinite.bytes.clear();
+  for (float v : {1.f, 2.f, 0.f, 0.f, std::numeric_limits<float>::infinity(), 6.f})
+    appendValue(nonfinite.bytes, Dtype::F32, v);
+  test::require(rejects(root.path() / "nonfinite", {nonfinite, packed[1]}, {targets[0]}, true),
+                "non-finite routed factor was accepted");
+  auto nonfiniteB = packed[1];
+  nonfiniteB.bytes.clear();
+  for (float v : {10.f, std::numeric_limits<float>::infinity(), 30.f, 40.f, 50.f, 60.f})
+    appendValue(nonfiniteB.bytes, Dtype::F32, v);
+  test::require(rejects(root.path() / "nonfinite-b", {packed[0], nonfiniteB}, {targets[0]}, true),
+                "non-finite routed B for a zero A expert was accepted");
+  section("routed PEFT expert selection and factor packing");
+}
+
+void graphTargetAdmission() {
+  const test::TemporaryDirectory root("splash-lora-graph-targets");
+  model::LoraTargetShapes shapes;
+  shapes.layers.resize(1);
+  shapes.routed.resize(1);
+  shapes.layers[0].router = {64, 128};
+  shapes.layers[0].sharedScalarGate = {1, 128};
+  shapes.layers[0].pleKey = {256, 128};
+  shapes.layers[0].pleValue = {128, 128};
+  shapes.layers[0].mixerHyperDown = {64, 256};
+  shapes.layers[0].mixerHyperUp = {256, 64};
+  shapes.layers[0].ffnHyperDown = {64, 256};
+  shapes.layers[0].ffnHyperUp = {256, 64};
+  shapes.head = {128, 128};
+  const std::vector<Module> modules{
+      randomModule("model.layers.0.mlp.gate", 128, 64, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.mlp.shared_expert_gate", 128, 1, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.ple.key_proj", 128, 256, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.ple.value_proj", 128, 128, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.attn_hyper_connection.input_mix_weight_down", 256, 64, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.attn_hyper_connection.input_mix_weight_up", 64, 256, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.mlp_hyper_connection.input_mix_weight_down", 256, 64, 16, 1, 1, Dtype::BF16),
+      randomModule("model.layers.0.mlp_hyper_connection.input_mix_weight_up", 64, 256, 16, 1, 1, Dtype::BF16)};
+  writeAdapter(root.path(), modules, Dtype::BF16, adapterConfig(16, 16, false));
+  const model::LoraAdapterLayout layout{16, 1.0f};
+  test::require(model::loraAdapterBytes(root.path(), layout, shapes) > 0, "graph targets refused");
+  shapes.layers[0].sharedScalarGate.rows = 2;
+  rejects(root.path(), layout, shapes, "shared_expert_gate", "scalar gate with wrong shape");
+  shapes.layers[0].finalHyperDown = {64, 256};
+  auto savedLayout = layout;
+  savedLayout.modulesToSave = {"hyper_connection_mixer.input_mix_weight_down"};
+  const auto savedPath = root.path() / "global";
+  RawTensor savedHyper{"base_model.model.model.hyper_connection_mixer.input_mix_weight_down.weight", "BF16",
+                       {64, 256}, std::vector<uint8_t>(64 * 256 * 2)};
+  writeAdapter(savedPath, {}, Dtype::BF16, adapterConfig(16, 16, false), {savedHyper});
+  test::require(model::loraAdapterBytes(savedPath, savedLayout, shapes) == 64 * 256 * 2,
+                "global saved mixer must bind at the head");
+  savedHyper.name.insert(savedHyper.name.find("hyper_connection_mixer"), "layers.0.");
+  writeAdapter(savedPath, {}, Dtype::BF16, adapterConfig(16, 16, false), {savedHyper});
+  rejects(savedPath, savedLayout, shapes, "hyper_connection_mixer", "layer-local final mixer");
+  section("graph target admission and scalar gate shape");
+}
+
+void qsaProjection(MetalBackend &backend) {
+  const test::TemporaryDirectory root("splash-lora-qsa");
+  auto layer = makeLayer(backend, Q80, false);
+  Projection query = projection({&layer->q}), key = projection({&layer->k});
+  query.destination = key.destination = FloatOutput::Float32;
+  const Projection baseQuery = query, baseKey = key;
+  std::vector<model::LoraLayerTargets> bindings(1);
+  bindings[0].indexerQuery = &query;
+  bindings[0].indexerKey = &key;
+  const uint32_t q = query.outputSize, k = key.outputSize;
+  Module fused{"model.layers.0.self_attn.indexer.index_qk_proj", kHidden, q + k,
+               std::vector<float>(16 * kHidden), std::vector<float>((q + k) * 16)};
+  fused.a[0] = 1;
+  for (uint32_t row = 0; row < q + k; ++row) fused.b[row * 16] = row < q ? 1 : 2;
+  writeAdapter(root.path(), {fused}, Dtype::F32, adapterConfig(16, 16, false));
+  const model::LoraAdapterLayout layout{16, 1.0f};
+  auto shapes = model::loraTargetShapes(bindings, layer->weights.logitsProjection, false, {});
+  test::require(model::loraAdapterBytes(root.path(), layout, shapes) > 0, "fused QSA projection refused");
+  shapes.layers[0].indexerKey.rows++;
+  rejects(root.path(), layout, shapes, "index_qk_proj", "fused QSA key shape");
+  shapes.layers[0].indexerKey.rows--;
+  RawTensor saved{pefted(fused.name) + ".modules_to_save.default.weight", "F32", {q + k, kHidden},
+                  std::vector<uint8_t>(uint64_t{q + k} * kHidden * sizeof(float))};
+  writeAdapter(root.path() / "saved", {}, Dtype::F32, adapterConfig(16, 16, false), {saved});
+  auto savedLayout = layout;
+  savedLayout.modulesToSave = {"index_qk_proj"};
+  const auto version = model::prepareLoraAdapter(backend, bindings, layer->weights.logitsProjection,
+                                                  root.path() / "saved", savedLayout, false, {});
+  const auto *savedQ = version.findReplacement(0, model::LoraProjection::IndexerQuery);
+  const auto *savedK = version.findReplacement(0, model::LoraProjection::IndexerKey);
+  test::require(savedQ && savedK && savedQ->slices.at(0).rows == q && savedK->slices.at(0).rows == k &&
+                savedK->slices.at(0).column == 0 && savedK->slices.at(0).weight.contents() ==
+                    static_cast<const float *>(savedQ->slices.at(0).weight.contents()) + uint64_t{q} * kHidden,
+                "saved QSA weight did not bind its two adjacent physical views");
+  model::attachLoraAdapter(backend, bindings, root.path(), layout, layer->weights, false, {});
+  test::require(query.lora && key.lora, "fused QSA did not bind both physical views");
+  for (const StepKind kind : {StepKind::Prefill, StepKind::Decode}) {
+    const Linear linear(backend.capabilities(), Int8Activations::On, kind);
+    for (const uint32_t rows : {1u, 4u, 37u}) {
+      std::vector<float> x(uint64_t{rows} * kHidden);
+      for (uint32_t row = 0; row < rows; ++row) x[uint64_t{row} * kHidden] = 1;
+      for (const auto &[base, adapted, delta] :
+           {std::tuple{&baseQuery, &query, 1.f}, std::tuple{&baseKey, &key, 2.f}}) {
+        const Run before = run(backend, linear, Kind::Head, *base, x, {}, rows);
+        const Run after = run(backend, linear, Kind::Head, *adapted, x, {}, rows);
+        test::require(before.intact && after.intact, "QSA projection overwrote a guard");
+        for (size_t i = 0; i < before.y.size(); ++i)
+          test::require(std::abs(after.y[i] - before.y[i] - delta) < 0.03f,
+                        "fused QSA B rows applied to the wrong physical projection");
+      }
+    }
+  }
+  section("fused QSA query and key projections");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] "
-                   "[NAME of a format...]\n";
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [owners] [layers] [shared] [muse] "
+                   "[muse-head-bias] [refusals] [plan] [live] [routed-import] [graph-targets] [qsa-projection] [negative] [NAME of a format...]\n";
       return 2;
     }
     std::vector<std::string> sections(argv + 2, argv + argc);
@@ -2097,7 +3718,8 @@ int main(int argc, char **argv) {
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
       if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
-          s != "refusals" && s != "plan" && s != "negative") {
+          s != "refusals" && s != "plan" && s != "negative" && s != "owners" && s != "live" &&
+          s != "routed-import" && s != "graph-targets" && s != "qsa-projection" && s != "muse-head-bias") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
       }
@@ -2115,11 +3737,17 @@ int main(int argc, char **argv) {
       }
       if (wants("formats") || !only.empty()) formats(backend, only);
       if (wants("zero")) zero(backend);
+      if (wants("owners")) owners(backend);
       if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);
       if (wants("muse")) muse(backend);
+      if (wants("muse-head-bias")) museHeadBias(backend);
+      if (wants("routed-import")) routedImport(backend);
+      if (wants("graph-targets")) graphTargetAdmission();
+      if (wants("qsa-projection")) qsaProjection(backend);
       if (wants("refusals")) refusals(backend);
       if (wants("plan")) plan(argv[1]);
+      if (wants("live")) live(argv[1]);
     } catch (const std::exception &e) {
       std::cerr << "lora-peft: " << e.what() << '\n';
       return 1;

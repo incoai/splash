@@ -141,6 +141,8 @@ struct GdnDecodeBuffers final {
   // state before the block along its own path.
   metal::MetalBuffer tree;
   LinearScratch linearScratch{};
+  // timeBias holds one BF16 value-head row per lane rather than one shared row.
+  bool laneTimeBias = false;
 };
 
 // Folds the rows that one lane retained of its step into a cached state.

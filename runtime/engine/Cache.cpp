@@ -281,7 +281,7 @@ size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_
     identity.images = spansFrom(identity.images, begin);
     ++hashed;
     auto match = kv_.find(parent, prompt.subspan(begin, KvCache::pageTokens),
-                          blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt));
+                          blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt, identity.adapter));
     if (!match)
       break;
     blocks.push_back(match->id);
@@ -313,6 +313,7 @@ std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> c
 CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identity) {
   CacheProbe result;
   result.owner_ = this;
+  result.adapter_ = identity.adapter;
   result.kvGeneration_ = kv_.generation();
   lookup_.probeHashedBlocks += extendMatch(result.blocks_, prompt, identity);
   result.cachedTokens_ = stateTokens(result.blocks_);
@@ -323,6 +324,10 @@ void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
                     PromptIdentity identity) {
   if (probe.owner_ != this)
     throw std::logic_error("a scheduling probe belongs to another cache");
+  if (probe.adapter_ != identity.adapter) {
+    probe = this->probe(prompt, identity);
+    return;
+  }
   if (probe.kvGeneration_ != kv_.generation()) {
     probe.blocks_.resize(probe.matchableChain(probe.blocks_).size());
     lookup_.probeHashedBlocks += extendMatch(probe.blocks_, prompt, identity);
@@ -338,7 +343,8 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
   CacheLookup result;
   std::vector<uint64_t> fallback;
   std::span<const uint64_t> blocks;
-  if (probe && probe->owner_ == this && probe->kvGeneration_ == kv_.generation()) {
+  if (probe && probe->owner_ == this && probe->adapter_ == identity.adapter &&
+      probe->kvGeneration_ == kv_.generation()) {
     blocks = probe->blocks_;
   } else {
     extendMatch(fallback, prompt, identity);
@@ -494,7 +500,7 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
     windowAtInto(active, logical, writerWindow);
     auto inserted =
         kv_.insert(parent, exactTokens.subspan(begin, KvCache::pageTokens), active.pages[logical],
-                   blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt), writerWindow);
+                   blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt, identity.adapter), writerWindow);
     if (inserted.physicalPage != active.pages[logical]) {
       if (readBytes && !active.indexPages && pool_.form(inserted.physicalPage) == kv::PageForm::Index)
         indexed.push_back(logical);

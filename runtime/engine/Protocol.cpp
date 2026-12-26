@@ -2,7 +2,6 @@
 #include "Checked.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -19,10 +18,6 @@ using engine::EngineFinishReason;
 using engine::RequestPriority;
 using model::ExecutionLimits;
 
-std::string_view frameTypeName(FrameType type);
-std::string_view failureClassName(FailureClass failureClass);
-
-constexpr std::array<uint8_t, 4> kMagic{'S', 'P', 'L', 'H'};
 // Cancel and Stop: one u64 request id.
 constexpr uint64_t kRequestEndFixedBytes = 8;
 constexpr uint64_t kMaskResponseFixedBytes = 24;
@@ -100,6 +95,9 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
     return bounded(kReleaseRequestFixedBytes, kReleaseRequestFixedBytes);
   case FrameType::GpuShare:
     return bounded(kGpuShareFixedBytes, kGpuShareFixedBytes);
+  case FrameType::AdapterCommand:
+    return bounded(kAdapterCommandFixedBytes, kAdapterCommandFixedBytes +
+                   kMaxAdapterNameBytes + kMaxAdapterPathBytes);
   case FrameType::ImagePixels:
     // At most the largest image, or a video's group of such frames.
     return bounded(kImagePixelsFixedBytes + 1,
@@ -137,105 +135,6 @@ validatePayloadLength(FrameType type, uint64_t payloadBytes,
   }
   return std::nullopt;
 }
-
-// Little-endian, as all on the wire.
-template <typename Number> Number load(const uint8_t *bytes) {
-  Number result = 0;
-  for (size_t index = 0; index < sizeof(Number); ++index)
-    result |= static_cast<Number>(Number{bytes[index]} << (index * 8));
-  return result;
-}
-
-class Writer {
-public:
-  explicit Writer(size_t reserveBytes) { bytes_.reserve(reserveBytes); }
-
-  void u8(uint8_t value) { bytes_.push_back(value); }
-
-  void u16(uint16_t value) { number(value); }
-
-  void u32(uint32_t value) { number(value); }
-
-  void u64(uint64_t value) { number(value); }
-
-  void f32(float value) { u32(std::bit_cast<uint32_t>(value)); }
-
-  void raw(std::span<const uint8_t> bytes) {
-    bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
-  }
-
-  void text(std::string_view value) {
-    raw(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(value.data()), value.size()));
-  }
-
-  [[nodiscard]] std::vector<uint8_t> take() { return std::move(bytes_); }
-
-private:
-  template <typename Number> void number(Number value) {
-    for (size_t index = 0; index < sizeof(Number); ++index)
-      u8(static_cast<uint8_t>(value >> (index * 8)));
-  }
-
-  std::vector<uint8_t> bytes_;
-};
-
-// A frame's header, in a buffer sized for the payload the caller writes next.
-Writer frameWriter(FrameType type, uint64_t payloadBytes) {
-  Writer writer(kFrameHeaderBytes + payloadBytes);
-  writer.raw(kMagic);
-  writer.u16(kProtocolVersion);
-  writer.u16(static_cast<uint16_t>(type));
-  writer.u64(payloadBytes);
-  return writer;
-}
-
-class Reader {
-public:
-  explicit Reader(std::span<const uint8_t> bytes) : bytes_(bytes) {}
-
-  bool u8(uint8_t &value) { return number(value); }
-
-  bool u32(uint32_t &value) { return number(value); }
-
-  bool u64(uint64_t &value) { return number(value); }
-
-  bool f32(float &value) {
-    uint32_t bits = 0;
-    if (!u32(bits))
-      return false;
-    value = std::bit_cast<float>(bits);
-    return true;
-  }
-
-  bool words(uint32_t count, std::vector<uint32_t> &values) {
-    uint64_t bytes = 0;
-    if (!checkedMultiply(count, sizeof(uint32_t), bytes) ||
-        bytes > remaining()) {
-      return false;
-    }
-    values.resize(count);
-    for (uint32_t &value : values) {
-      if (!u32(value))
-        return false;
-    }
-    return true;
-  }
-
-  [[nodiscard]] size_t remaining() const { return bytes_.size() - offset_; }
-
-private:
-  template <typename Number> bool number(Number &value) {
-    if (remaining() < sizeof(Number))
-      return false;
-    value = load<Number>(bytes_.data() + offset_);
-    offset_ += sizeof(Number);
-    return true;
-  }
-
-  std::span<const uint8_t> bytes_;
-  size_t offset_ = 0;
-};
 
 template <typename Enum>
 bool validEnum(uint8_t raw, std::initializer_list<Enum> values) {
@@ -753,6 +652,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   uint32_t scoreCount = 0;
   uint32_t thinkingEndCount = 0;
   uint32_t thinkingStartCount = 0;
+  uint32_t adapterBytes = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -774,7 +674,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
       !reader.u32(thinkingStartCount) || !reader.u32(request.callOpening.tag) ||
-      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); })) {
+      !std::ranges::all_of(request.callOpening.mark,
+                           [&](uint32_t &token) { return reader.u32(token); }) ||
+      !reader.u32(adapterBytes) || !reader.u64(request.adapterLease)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
@@ -786,6 +688,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidCount, request.requestId,
                      "thinking start and end tokens need a thinking budget"));
+  if (adapterBytes > kMaxAdapterNameBytes)
+    return failure<ClientMessage>(requestIssue(IssueCode::LimitExceeded, request.requestId,
+                                               "adapter name exceeds its limit"));
   if (thinkingEndCount > kMaximumThinkingEndTokens) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidCount, request.requestId,
@@ -833,20 +738,29 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount + (spanFrames ? imageSpanCount : 0)) *
       sizeof(uint32_t);
-  if (reader.remaining() != wordBytes ||
+  if (reader.remaining() != wordBytes + adapterBytes ||
       !reader.words(scoreCount, request.scoreTokens) ||
       !reader.words(thinkingEndCount, thinking.end) ||
       !reader.words(thinkingStartCount, thinking.start)) {
     return failure<ClientMessage>(requestIssue(
         IssueCode::InvalidPayloadLength, request.requestId,
-        spanFrames ? "score, thinking or image span frame count payload does not match its counts"
-                   : "score or thinking token payload does not match its counts"));
+        "score, thinking, image span frame count or adapter payload does not match its counts"));
   }
   // A span of more than one frame is a video's group; validation refuses one that the tower cannot take.
   for (ImageSpan &span : request.imageSpans) {
     if (spanFrames) static_cast<void>(reader.u32(span.frames));
     span.pool = span.frames > 1 ? limits.videoPool : 1;
   }
+  if (!reader.text(adapterBytes, request.adapter)) {
+    return failure<ClientMessage>(requestIssue(
+        IssueCode::InvalidPayloadLength, request.requestId, "adapter payload is truncated"));
+  }
+  if (request.adapterLease && !request.adapter.empty())
+    return failure<ClientMessage>(requestIssue(IssueCode::InvalidCount, request.requestId,
+                                               "adapter lease and name are mutually exclusive"));
+  if (!validUtf8(request.adapter))
+    return failure<ClientMessage>(requestIssue(IssueCode::InvalidCount, request.requestId,
+                                               "adapter name is not UTF-8"));
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
   if (auto issue = validateRequest(request, limits)) {
@@ -949,62 +863,6 @@ ProtocolResult<ClientMessage> decodeGpuShare(const Frame &frame) {
   return success(ClientMessage{share});
 }
 
-std::string_view frameTypeName(FrameType type) {
-  switch (type) {
-  case FrameType::Request:
-    return "request";
-  case FrameType::Cancel:
-    return "cancel";
-  case FrameType::MaskResponse:
-    return "mask_response";
-  case FrameType::StatusRequest:
-    return "status_request";
-  case FrameType::ReleaseRequest:
-    return "release_request";
-  case FrameType::Stop:
-    return "stop";
-  case FrameType::GpuShare:
-    return "gpu_share";
-  case FrameType::ImagePixels:
-    return "image_pixels";
-  case FrameType::Ready:
-    return "ready";
-  case FrameType::PromptProgress:
-    return "prompt_progress";
-  case FrameType::Start:
-    return "start";
-  case FrameType::Tokens:
-    return "tokens";
-  case FrameType::MaskRequest:
-    return "mask_request";
-  case FrameType::Done:
-    return "done";
-  case FrameType::Error:
-    return "error";
-  case FrameType::StatusJson:
-    return "status_json";
-  case FrameType::StartFailed:
-    return "start_failed";
-  case FrameType::Warming:
-    return "warming";
-  case FrameType::PixelsRequest:
-    return "pixels_request";
-  }
-  return "unknown";
-}
-
-std::string_view failureClassName(FailureClass failureClass) {
-  switch (failureClass) {
-  case FailureClass::RequestError:
-    return "request_error";
-  case FailureClass::EngineUnhealthy:
-    return "engine_unhealthy";
-  case FailureClass::ProtocolFatal:
-    return "protocol_fatal";
-  }
-  return "unknown";
-}
-
 } // namespace
 
 std::optional<ProtocolIssue> validateLimits(const ProtocolLimits &limits) {
@@ -1034,60 +892,6 @@ std::optional<ProtocolIssue> validateLimits(const ProtocolLimits &limits) {
   return std::nullopt;
 }
 
-bool connectionMustClose(FailureClass failureClass) {
-  return failureClass != FailureClass::RequestError;
-}
-
-std::string_view issueCodeName(IssueCode code) {
-  switch (code) {
-  case IssueCode::None:
-    return "none";
-  case IssueCode::BadMagic:
-    return "bad_magic";
-  case IssueCode::UnsupportedVersion:
-    return "unsupported_version";
-  case IssueCode::UnknownFrameType:
-    return "unknown_frame_type";
-  case IssueCode::FrameTooLarge:
-    return "frame_too_large";
-  case IssueCode::InvalidPayloadLength:
-    return "invalid_payload_length";
-  case IssueCode::TruncatedFrame:
-    return "truncated_frame";
-  case IssueCode::InvalidRequestId:
-    return "invalid_request_id";
-  case IssueCode::InvalidEnumValue:
-    return "invalid_enum_value";
-  case IssueCode::InvalidDeadline:
-    return "invalid_deadline";
-  case IssueCode::InvalidSampling:
-    return "invalid_sampling";
-  case IssueCode::InvalidCount:
-    return "invalid_count";
-  case IssueCode::InvalidConstraint:
-    return "invalid_constraint";
-  case IssueCode::InvalidErrorClassification:
-    return "invalid_error_classification";
-  case IssueCode::LimitExceeded:
-    return "limit_exceeded";
-  case IssueCode::IntegerOverflow:
-    return "integer_overflow";
-  case IssueCode::AllocationFailure:
-    return "allocation_failure";
-  }
-  return "unknown";
-}
-
-std::string ProtocolIssue::describe() const {
-  std::ostringstream out;
-  out << failureClassName(failureClass) << ':' << issueCodeName(code);
-  if (requestId)
-    out << " request=" << requestId;
-  if (!message.empty())
-    out << ": " << message;
-  return out.str();
-}
-
 ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
                                           const ProtocolLimits &limits) {
   if (auto issue =
@@ -1112,6 +916,12 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
       return decodeGpuShare(frame);
     case FrameType::ImagePixels:
       return decodeImagePixels(std::move(frame.payload));
+    case FrameType::AdapterCommand: {
+      auto result = decodeAdapterCommand(frame);
+      if (result.issue)
+        return failure<ClientMessage>(std::move(*result.issue));
+      return success(ClientMessage{std::move(*result.value)});
+    }
     default:
       break;
     }
@@ -1149,13 +959,13 @@ std::optional<ProtocolIssue> FrameParser::parseHeader() {
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::BadMagic, 0,
                      "frame magic is not SPLH");
   }
-  uint16_t version = load<uint16_t>(header_.data() + 4);
+  uint16_t version = loadU16(header_.data() + 4);
   if (version != kProtocolVersion) {
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::UnsupportedVersion,
                      0, "unsupported native protocol version");
   }
-  currentType_ = static_cast<FrameType>(load<uint16_t>(header_.data() + 6));
-  expectedPayloadBytes_ = load<uint64_t>(header_.data() + 8);
+  currentType_ = static_cast<FrameType>(loadU16(header_.data() + 6));
+  expectedPayloadBytes_ = loadU64(header_.data() + 8);
   if (auto issue =
           validatePayloadLength(currentType_, expectedPayloadBytes_, limits_)) {
     return issue;

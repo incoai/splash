@@ -66,6 +66,10 @@ struct LaneShape final {
   bool spill = false;
   // Its request ended between its command's passes, so it runs to the last pass for no one.
   bool ended = false;
+  // Routed adapters can change precision on different layers. A command
+  // joins only equal active identities while int8 expert prefill is eligible.
+  const void *routedAdapter = nullptr;
+  std::optional<uint32_t> adapterActivation;
 };
 
 // The command between its passes, at its next one.

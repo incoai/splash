@@ -81,6 +81,7 @@ struct ProjectionShape final {
   // oQh segments, whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  bool replacement = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -168,6 +169,9 @@ struct ProjectionLora final {
     // bf16 rows [the segment's outputSize][rank]; empty for no update.
     metal::MetalBuffer b;
     uint32_t slot = 0;
+    // FP32 per-output B bias (already scaled) or DoRA magnitude / norm.
+    metal::MetalBuffer bias{};
+    metal::MetalBuffer magnitudeRatio{};
   };
   uint32_t rank = 0;
   uint32_t slots = 0;
@@ -179,7 +183,22 @@ struct ProjectionLora final {
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }
 };
 
-// Segments tile the leading output columns in order; columns past the last are padding.
+// Full saved linear modules replace only their logical output slice.
+struct ProjectionReplacement final {
+  struct Slice final {
+    uint32_t column = 0, rows = 0, inputs = 0;
+    metal::MetalBuffer weight, bias;
+    bool float32 = false;
+  };
+  std::vector<Slice> slices;
+  [[nodiscard]] explicit operator bool() const noexcept { return !slices.empty(); }
+};
+
+// A projection of outputSize x inputSize. Its segments tile its leading
+// output columns in order: each takes every input and starts where the
+// previous one ends; the columns past the last are padding. A view of some of
+// its segments (segmentView) keeps their columns. A default value holds no
+// segments, which a reader replaces.
 class Projection final {
 public:
   Projection() = default;
@@ -219,13 +238,14 @@ public:
       for (const QuantizedSegment &s : weights_.segments) bits16 = std::max(bits16, 2 * s.trellisCode);
       return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true,
               .formats = {.registerTakes = false, .weightBits16 = bits16}, .planOutputs = planOutputs_,
-              .float32Output = destination == FloatOutput::Float32, .trellis = true,
-              .rotationBlock = rotation.block};
+              .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32, .trellis = true,
+              .rotationBlock = rotation.block, .replacement = bool(replacement)};
     }
     const Projection *self = this;
     return {.outputSize = outputSize, .inputSize = inputSize, .rotated = static_cast<bool>(rotation),
             .formats = segmentFormats(std::span(&self, 1)), .planOutputs = planOutputs_,
-            .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32};
+            .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32,
+            .replacement = bool(replacement)};
   }
 
   // Projections of one input as one projection of their outputs side by side, planned as one of them alone, so that
@@ -272,6 +292,7 @@ public:
   bool keepDecodeMatrix = false;
   // Attached by a loader.
   ProjectionLora lora;
+  ProjectionReplacement replacement;
 
 private:
   BlockWeights weights_;

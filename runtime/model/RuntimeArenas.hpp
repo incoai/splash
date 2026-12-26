@@ -46,6 +46,7 @@ struct RuntimeGeometry final {
   // The chunks of one prefill command, which share its most rows evenly.
   uint32_t prefillChunks = 1;
   bool streamedExperts = false, streamedTable = false;
+  bool startupAdapter = false, startupSavedHead = false;
   // The step scratch the target keeps itself beside the arenas.
   QwenTargetScratchBytes targetScratch{};
   TargetLayout layout{};
@@ -97,6 +98,8 @@ struct RuntimeGeometry final {
     target.shardedSelection = shardedSelection;
     target.hyperStreamElement = streamElement;
     result.draft = draft;
+    result.startupAdapter = descriptor.lora.has_value();
+    result.startupSavedHead = descriptor.lora && descriptor.lora->savesHead();
     result.target = std::move(target);
     result.target.kvLayout.format = kvFormat;
     result.target.stateLayout.format = stateFormat;
@@ -472,7 +475,16 @@ struct PrefillArenaLayout final {
 };
 [[nodiscard]] PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry,
                                                     const ops::ExecutionPlans &operators);
-// Includes the target's own prefill scratch.
+struct StartupLoraWorkspace final {
+  uint64_t inputs = 0, indices = 0, sharedIntermediate = 0, sharedOutput = 0, routed = 0;
+  uint64_t savedHeadInput = 0, savedHeadOutput = 0;
+  [[nodiscard]] uint64_t bytes() const noexcept {
+    return inputs + indices + 2 * sharedIntermediate + sharedOutput + routed + savedHeadInput + savedHeadOutput;
+  }
+};
+[[nodiscard]] StartupLoraWorkspace startupLoraWorkspace(const QwenTargetGeometry &target, bool startupAdapter = false,
+                                                        bool savedHead = false);
+// The arena's and the target's own prefill scratch, including startup LoRA.
 [[nodiscard]] uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                                            const ops::ExecutionPlans &operators);
 

@@ -17,6 +17,7 @@ CHAT_GENERATION_FIELDS = (
     "seed",
     "priority",
     "cache_salt",
+    "lora_adapter",
 )
 
 
@@ -71,6 +72,22 @@ def generation(body):
         )
     flags = wire.RequestFlag.RETURN_PROGRESS if progress else wire.RequestFlag(0)
     return stream, flags
+
+
+def lora_adapter(body):
+    """The adapter alias, or the startup adapter when omitted."""
+    value = body.get("lora_adapter")
+    if value is None:
+        return ""
+    if not isinstance(value, str) or ("\x00" in value):
+        raise APIError(400, "lora_adapter must be a string without NUL")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise APIError(400, "lora_adapter must be valid UTF-8") from None
+    if len(encoded) > wire.MAX_ADAPTER_NAME_BYTES:
+        raise APIError(400, "lora_adapter exceeds the adapter name byte limit")
+    return value
 
 
 def priority(body):

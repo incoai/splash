@@ -4,8 +4,76 @@
 #include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/short_convolution_row.h"
 
-// Selects each row's top_k experts, by descending score then ascending id, and their fp32 weights, one row per
-// threadgroup. A biased selection ranks by sigmoid(score) + bias but weighs by the sigmoid alone.
+// Router scores are updated before top-k. A scalar gate owns a single logit;
+// recompute it with the same reduction as selection, never invert its sigmoid.
+kernel void moe_route_lora(device const bfloat *input [[buffer(0)]],
+                           device const bfloat *a [[buffer(1)]], device const bfloat *b [[buffer(2)]],
+                           device const float *bias [[buffer(3)]], device const float *ratio [[buffer(4)]],
+                           device const uint *indices [[buffer(5)]], device const float *gate [[buffer(6)]],
+                           device float *out [[buffer(7)]], constant MoeRouteLoraParams &p [[buffer(8)]],
+                           uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+  const uint row = p.indexed ? indices[group] - p.first : group + p.first;
+  if (row >= p.route.rows) return;
+  const uint n = p.route.input_size, columns = p.scalar ? 1 : p.route.experts;
+  device const bfloat *x = input + ulong(row) * n;
+  threadgroup float partial[SPLASH_MOE_WIDE_EXPERT_SLOTS / 32];
+  float sum = 0;
+  if (!p.rank) {
+    if (tid >= columns) return;
+    const ulong start = ulong(tid) * n;
+    for (uint i = 0; i < n; ++i) {
+      const float weight = p.replacement_f32 ? reinterpret_cast<device const float *>(a)[start+i] : float(a[start+i]);
+      sum += weight * float(x[i]);
+    }
+  } else {
+    if (p.scalar) {
+      for (uint i = tid; i < n; i += p.width) sum += float(x[i]) * gate[i];
+      sum = simd_sum(sum);
+      if (!lane) partial[simd] = sum;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      sum = 0;
+      if (!tid) for (uint i = 0; i < p.width / 32; ++i) sum += partial[i];
+    } else if (tid < columns) sum = out[ulong(row) * p.width + tid];
+    for (uint first = 0; first < p.rank; first += p.width / 32) {
+      float t = 0;
+      const uint r = first + simd;
+      if (r < p.rank)
+        for (uint i = lane; i < n; i += 32) t += float(x[i]) * float(a[ulong(r) * n + i]);
+      t = simd_sum(t);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!lane) partial[simd] = t;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid < columns)
+        for (uint j = 0; j < min(p.width / 32, p.rank - first); ++j)
+          sum += partial[j] * float(b[ulong(tid) * p.rank + first + j]);
+    }
+    if (tid >= columns) return;
+  }
+  if (p.bias) sum += bias[tid];
+  if (p.ratio) sum *= ratio[tid];
+  if (p.scalar) out[ulong(row) * (p.route.top_k + 1) + p.route.top_k] = splash_sigmoid(sum);
+  else out[ulong(row) * p.width + tid] = sum;
+}
+// Routes group rows by expert so each tile streams its weights once. Each row
+// carries top_k routed experts plus the Shared slices of the shared expert
+// (ids `experts` on, moe_shared_slice), weighted by the sigmoid of the
+// block's scalar gate (SharedGate) or by 1.
+//
+// One row per threadgroup: thread e holds expert e's score, the threadgroup
+// reduces the shared expert's F32 scalar gate with a fixed partial-sum order,
+// and simdgroup 0 orders the experts, descending score then ascending id,
+// which is the order the shape's routing and tie-break contract requires.
+// Scores and routing weights are fp32: on real 35B router rows, top-8 sets
+// chosen from bf16-rounded scores differ from the fp64 choice on 12-15% of
+// rows (fp32: at most 0.0024%), and bf16 weights round a fifth of the
+// combine's outputs away from bf16 of its exact sum. The router
+// (ops::MoeRouter) then weights the top_k experts by the softmax of their
+// scores, or by each one's sigmoid over the sum of theirs
+// (SigmoidNormalized), summed in rank order. A biased selection
+// (ops::MoeShape::selectionBias) of a sigmoid router without a shared expert
+// ranks expert e by sigmoid(score) + bias[e] instead, and weights the top_k
+// by their sigmoids, which its biases only ranked, times its routing's scale.
 enum class MoeRouter : uint { Softmax, SigmoidNormalized };
 inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows; }
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
@@ -230,7 +298,7 @@ inline void moe_group_routes_phase(
       prefix += simd_totals[group];
     total += simd_totals[group];
   }
-  const uint shared_tiles =
+  const uint shared_tiles = params.skip_shared ? 0 :
       (params.rows + params.tile_rows - 1) / params.tile_rows;
   const uint resident = total.x + Shared * shared_tiles;
   const uint shared_first_row = total.z;

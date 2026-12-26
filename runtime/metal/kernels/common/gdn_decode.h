@@ -458,7 +458,8 @@ inline void gdn_decode_batch_phase(
   device bfloat *lane_hidden = gdn_hidden + ulong(first_row) * ValueWidth;
   gdn_decode_prologue<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Simdgroups>(
       packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree,
-      rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
+      rows, a_scale, dt_bias + ((params.flags & GDN_LANE_TIME_BIAS) ? batch * ValueHeads : 0),
+      shared, group.x, lane, simd_group);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const bool direct = rows <= kGdnDirectRead && gdn_decode_chain(shared, rows, lane);
   if (!direct)

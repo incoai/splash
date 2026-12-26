@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -27,6 +28,34 @@ void shard(const std::filesystem::path &path, std::string_view header, size_t by
   splash::test::writeFile(path, file);
 }
 constexpr auto valid = R"({"a":{"dtype":"U32","shape":[2,2],"data_offsets":[0,16]}})";
+
+void testDigestCancellation() {
+  const splash::test::TemporaryDirectory directory("splash-digest-cancellation");
+  const auto &root = directory.path();
+  constexpr auto large = R"({"a":{"dtype":"U8","shape":[1048577],"data_offsets":[0,1048577]}})";
+  shard(root / "first.safetensors", large, 1048577);
+  shard(root / "second.safetensors",
+        R"({"b":{"dtype":"U32","shape":[2,2],"data_offsets":[0,16]}})");
+  SafetensorsCheckpoint source(root);
+  const auto digest = source.contentDigest();
+  require(source.contentDigest([] {}) == digest, "cancellation check changed digest");
+
+  int checks = 0;
+  rejects([&] {
+    (void)source.contentDigest([&] {
+      if (++checks == 4) throw std::runtime_error("cancelled during shard");
+    });
+  }, "cancelled during shard", "hashing ignored cancellation during a shard");
+  require(checks == 4, "hashing continued after cancellation");
+
+  checks = 0;
+  rejects([&] {
+    (void)source.contentDigest([&] {
+      if (++checks == 5) throw std::runtime_error("cancelled between shards");
+    });
+  }, "cancelled between shards", "hashing ignored cancellation between shards");
+  require(checks == 5, "hashing continued after cancellation between shards");
+}
 
 void testOqh() {
   require(oqhCode("t2") == TrellisT2 && oqhCode("t2p5") == TrellisT2p5 && oqhCode("t3") == TrellisT3 &&
@@ -107,10 +136,28 @@ void testOqh() {
 int main() {
   try {
     testOqh();
+    testDigestCancellation();
     const splash::test::TemporaryDirectory directory("splash-safetensors-checkpoint");
     const std::filesystem::path &root = directory.path();
     shard(root / "model.safetensors", valid);
     SafetensorsCheckpoint source(root);
+    const auto index = root / "adapter_model.safetensors.index.json";
+    {
+      std::ofstream file(index);
+      file << R"({"weight_map":{"a":"model.safetensors"}})";
+    }
+    { SafetensorsCheckpoint indexed(root); }
+    for (const auto *bad : {R"({"weight_map":{"a":"missing.safetensors"}})",
+                            R"({"weight_map":{"other":"model.safetensors"}})",
+                            R"({"weight_map":{}})", R"({"weight_map":[]})"}) {
+      { std::ofstream file(index); file << bad; }
+      rejects([&] { SafetensorsCheckpoint invalid(root); }, "invalid adapter safetensors index",
+              "invalid adapter index accepted");
+    }
+    std::filesystem::resize_file(index, (uint64_t{256} << 20) + 1);
+    rejects([&] { SafetensorsCheckpoint invalid(root); }, "invalid adapter safetensors index",
+            "oversized adapter index accepted");
+    std::filesystem::remove(index);
     require(source.require("a").shape == std::vector<uint64_t>({2, 2}), "shape changed");
     std::array<uint8_t, 4> data{};
     source.require("a").read(7, data);

@@ -209,6 +209,13 @@ class LocalModelTest(unittest.TestCase):
         self.assertNotEqual(prepared, without)
         self.assertFalse((without / "lora").exists())
         self.assertEqual(
+            (prepared / "base-model.json").read_bytes(),
+            (without / "model.json").read_bytes(),
+        )
+        # A stock installation has only model.json; its files still verify.
+        (prepared / "base-model.json").unlink()
+        self.assertEqual(assembly.verify(prepared, full=True), record)
+        self.assertEqual(
             models.local_selection_link(self.models, target, draft, None, False),
             models.local_selection_link(self.models, target, draft, None, False, None),
         )
@@ -227,6 +234,32 @@ class LocalModelTest(unittest.TestCase):
             "is not a PEFT LoRA adapter's directory: it holds no adapter_config.json",
         ):
             self.prepare(target, draft, lora=adapter)
+
+    def test_lora_preserves_shards_and_admission_sidecars(self):
+        adapter = self.root / "sharded"
+        adapter.mkdir()
+        names = (
+            "adapter_config.json",
+            "a.safetensors",
+            "b.safetensors",
+            "tokenizer.json",
+            "splash_base_binding.json",
+            "config.json",
+            "custom.py",
+        )
+        for name in names:
+            (adapter / name).write_text(name)
+        index = adapter / assembly.LORA_INDEX
+        index.write_text(
+            json.dumps({"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}})
+        )
+        selected = local._lora_files(adapter)
+        self.assertEqual(
+            set(selected), {"lora/" + name for name in (*names, assembly.LORA_INDEX)}
+        )
+        index.write_text(json.dumps({"weight_map": {"a": "../a.safetensors"}}))
+        with self.assertRaisesRegex(local.ModelError, "invalid"):
+            local._lora_files(adapter)
 
     def test_a_gguf_projector_is_loaded_when_mmproj_names_it(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")

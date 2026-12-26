@@ -46,6 +46,27 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
+        "embedding_lora_rows embedding_lora_rows_f32",
+        "output",
+        "each thread updates one column of its own output row, not the token's row",
+    ),
+    (
+        "embedding_dora_finish",
+        "ratios",
+        "each thread divides its own dimension's ratio",
+    ),
+    (
+        "moe_route_lora",
+        "out",
+        "a group owns one router row; each thread updates its own expert score",
+    ),
+    (
+        "routed_lora_ax",
+        "*addresses",
+        "the table points to read-only factors and routing data and a separate scratch"
+        " buffer; each projection, grouped row and rank writes a distinct slot",
+    ),
+    (
         "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join",
         "output",
         "each thread adds to its own elements",
