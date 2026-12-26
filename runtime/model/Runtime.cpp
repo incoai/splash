@@ -4126,7 +4126,9 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows, PrefillWarmup warmup) {
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{id, rows}},
                    .decodeStage = DecodeStage::Regular};
-    if (warmup == PrefillWarmup::RunFirstLayers)
+    // The Neural Engine needs all layers in one pass, even during warmup.
+    if (warmup == PrefillWarmup::RunFirstLayers &&
+        !(impl_->aneFfn && impl_->aneFfn->splits(rows)))
       plan.passes = std::min(impl_->limits.layers, impl_->geometry.target.kvLayout.attentionLayers);
     ModelBatchItem item = warmupItem(id, 0, rows, pages);
     item.inputTokens = request.prompt;
