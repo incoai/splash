@@ -239,7 +239,7 @@ class OutputReader:
         self.state = (
             "opening"
             if chat_format.think_start_ids
-            and not (thinking or chat_format.reasoning_returns)
+            and not (thinking or answering or chat_format.reasoning_returns)
             else "text"
         )
         self.reasoning = thinking

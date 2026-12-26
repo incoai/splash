@@ -723,6 +723,92 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         self.assertEqual(code, status, payload)
         return json.loads(payload)
 
+    def test_continue_final_message(self):
+        runtime = fixtures.FakeRuntime(
+            fixtures.Plan([[4]]), fixtures.Plan([[1], [26], [4]])
+        )
+        harness = self.harness(source("qwen4"), runtime)
+        final = {
+            "role": "assistant",
+            "content": " one, two, three, fo ",
+            "reasoning_content": "count",
+        }
+        body = fixtures.chat_body(
+            continue_final_message=True, add_generation_prompt=False
+        )
+        body["messages"].append(final)
+        prompt = self.post(harness, "/apply-template", body)["prompt"]
+        self.assertTrue(
+            prompt.endswith("<think>count</think> one, two, three, fo "), prompt
+        )
+        count = self.post(harness, "/v1/chat/completions/count_tokens", body)
+        response = self.post(harness, "/v1/chat/completions", body)
+        self.assertEqual(count["input_tokens"], response["usage"]["prompt_tokens"])
+        self.assertEqual(response["choices"][0]["message"]["content"], "plain answer\n")
+        final.update(content=None, reasoning_content="count ")
+        body.pop("add_generation_prompt")
+        prompt = self.post(harness, "/apply-template", body)["prompt"]
+        self.assertTrue(prompt.endswith("<think>count "), prompt)
+        status, _, data = harness.request(
+            "POST", "/v1/chat/completions", {**body, "stream": True}
+        )
+        self.assertEqual(status, 200, data)
+        self.assertIn(b'"reasoning_content"', data)
+        self.assertIn(b"because ", data)
+        self.assertIn(b"plain answer", data)
+
+    def test_continuation_respects_the_effective_reasoning_switch(self):
+        for options, fields in (
+            ({"reasoning_effort": "none"}, {"enable_thinking": True}),
+            ({"default_reasoning_effort": "none"}, {}),
+            ({}, {"reasoning_effort": "none"}),
+            ({}, {"chat_template_kwargs": {"enable_thinking": False}}),
+        ):
+            app = chat_frontend(source("qwen4"), **options)
+            body = fixtures.chat_body(continue_final_message=True, **fields)
+            final = {"role": "assistant", "content": "", "reasoning_content": "plan"}
+            body["messages"].append(final)
+            for operation in (app.prepare, app.apply_template, app.count_tokens):
+                with self.assertRaisesRegex(APIError, "cannot resume reasoning"):
+                    operation(body, deadline=fixtures.FOREVER)
+            final["content"] = "answer"
+            self.assertTrue(app.prepare(body, deadline=fixtures.FOREVER).answering)
+
+    def test_continuation_tokenizes_the_open_turn_and_quotes_literal_tags(self):
+        app = chat_frontend(source("qwen4_gguf"))
+        body = fixtures.chat_body(continue_final_message=True, reasoning_effort="none")
+        final = {"role": "assistant", "content": "one, two, three, fo"}
+        body["messages"].append(final)
+        for prefix in ("one, two, three, fo", " <think> trip <|im_end|> "):
+            final["content"] = prefix
+            job = app.prepare(body, deadline=fixtures.FOREVER)
+            text = app.tokenizer.decode(list(job.prompt_tokens))
+            self.assertTrue(text.endswith("<think></think>" + prefix), text)
+            self.assertEqual(job.generation_prompt_tokens, 0)
+            self.assertFalse(job.thinking)
+            for tag, count in (("<think>", 1), ("<|im_end|>", 2)):
+                self.assertEqual(
+                    list(job.prompt_tokens).count(
+                        app.tokenizer.convert_tokens_to_ids(tag)
+                    ),
+                    count,
+                )
+
+    def test_continue_final_message_errors(self):
+        harness = self.harness(source("qwen4"))
+        body = fixtures.chat_body(continue_final_message=True)
+        self.post(harness, "/v1/chat/completions", body, 400)
+        body["messages"].append({"role": "assistant", "content": ""})
+        self.post(harness, "/v1/chat/completions", body, 400)
+        body["messages"][-1]["content"] = "word"
+        for invalid in [
+            {"add_generation_prompt": True},
+            {"add_generation_prompt": 0},
+            {"continue_final_message": "true"},
+            {"response_format": {"type": "json_object"}},
+        ]:
+            self.post(harness, "/v1/chat/completions", {**body, **invalid}, 400)
+
     def test_every_request_path_uses_the_template_chosen_at_startup(self):
         harness = self.harness(
             source("qwen36"), fixtures.FakeRuntime(fixtures.Plan([[1]]))
