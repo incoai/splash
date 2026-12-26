@@ -849,6 +849,10 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   for (const MetalBuffer *buffer : {&b.moe.scratch.groupedRoutes, &b.moe.scratch.groupedInput})
     std::memset(buffer->contents(), kCanary, buffer->sizeBytes());
+  // Start the down projection with bf16 NaNs so an untouched element
+  // cannot pass for a zero written by the kernel.
+  const auto &expertOutput = b.moe.scratch.expertOutput;
+  std::memset(expertOutput.contents(), 0xff, expertOutput.sizeBytes());
   // The grouping must zero the chained passes' counters.
   std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
   CommandGraph graph;
@@ -912,6 +916,13 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   const uint32_t routes = rows * kRoutes;
   const auto *codes = static_cast<const int8_t *>(b.moe.scratch.expertIntermediate.contents());
   const auto *scales = reinterpret_cast<const float *>(codes + uint64_t{routes} * kIntermediate);
+  const auto *bits = static_cast<const uint16_t *>(expertOutput.contents());
+  const auto end = bits + uint64_t{routes} * kHidden;
+  const auto first = std::find(bits, end, uint16_t{0xffff});
+  if (first != end)
+    fail(label + ": " + std::to_string(std::count(first, end, uint16_t{0xffff})) +
+         " down elements hold the NaN sentinel, first at grouped row " + std::to_string((first - bits) / kHidden) +
+         " column " + std::to_string((first - bits) % kHidden));
   const auto coded = [&](uint32_t grouped, uint32_t n) {
     const uint32_t k = n % GGUF_PREFILL_INT8_GROUP, g = n - k;
     return codes[uint64_t{grouped} * kIntermediate + g + gguf_int8_rows_position(k)];
