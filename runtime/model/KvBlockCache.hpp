@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -68,12 +69,15 @@ public:
   [[nodiscard]] uint64_t floorBytes(uint32_t lanes) const noexcept;
 
   // A host step that resolves `layer`'s block lists, lane l's from blocks.list + l x laneLists on, and writes their
-  // locations. A lane's source is null when none of its pages holds only its index.
+  // locations. A lane's source is null when none of its pages holds only its index. When `beside` is set, its
+  // dispatches run on the GPU while the resolve runs on the CPU; they must not access `locations` or this cache's
+  // extents.
   [[nodiscard]] ops::AttentionBlocks addResolve(metal::CommandGraph &graph, uint32_t layer,
                                                 std::span<const std::shared_ptr<const KvPageSources>> lanes,
                                                 const ops::AttentionBlocks &blocks, uint32_t laneLists,
                                                 const metal::MetalBuffer &locations,
-                                                std::shared_ptr<KvReadStats> stats);
+                                                std::shared_ptr<KvReadStats> stats,
+                                                const std::function<void()> &beside = {});
   // Once the command completed: the blocks its resolves could not read, once for every failed read and lane.
   [[nodiscard]] std::vector<KvReadFailure> takeFailures();
 

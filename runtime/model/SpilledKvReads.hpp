@@ -10,6 +10,7 @@
 #include "ops/PagedAttention.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -38,7 +39,8 @@ public:
   [[nodiscard]] bool active() const noexcept;
   // The lists with their entries' locations, between a layer's block lists and its attention.
   [[nodiscard]] ops::AttentionBlocks verify(metal::CommandGraph &graph, uint32_t layer,
-                                            const ops::AttentionBlocks &blocks, uint32_t laneLists);
+                                            const ops::AttentionBlocks &blocks, uint32_t laneLists,
+                                            const std::function<void()> &beside = {});
   // The K/V a chunk's attention reads after its store: staged for Index pages, else `pool`.
   [[nodiscard]] PrefillKv prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
                                   uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool,

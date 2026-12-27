@@ -45,6 +45,8 @@ public:
   }
   // Measured from the buffers; KvPool's record of its extents must match.
   [[nodiscard]] uint64_t actualAllocatedBytes() const noexcept;
+  // Every currently allocated extent buffer.
+  [[nodiscard]] std::vector<metal::MetalBuffer> extentBuffers() const;
   [[nodiscard]] bool isAllocated(uint32_t page) const;
   // Index pages need a layout that can spill (Layout::spillable).
   [[nodiscard]] metal::AllocationResult allocateExtent(uint32_t extent,

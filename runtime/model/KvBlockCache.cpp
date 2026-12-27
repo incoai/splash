@@ -344,7 +344,8 @@ ops::AttentionBlocks KvBlockCache::addResolve(metal::CommandGraph &graph, uint32
                                               std::span<const std::shared_ptr<const KvPageSources>> lanes,
                                               const ops::AttentionBlocks &blocks, uint32_t laneLists,
                                               const metal::MetalBuffer &locations,
-                                              std::shared_ptr<KvReadStats> stats) {
+                                              std::shared_ptr<KvReadStats> stats,
+                                              const std::function<void()> &beside) {
   const Impl &impl = *impl_;
   const uint64_t lists = blocks.list + uint64_t{laneLists} * lanes.size(), entries = lists * blocks.stride;
   if (layer >= impl.format.layout().attentionLayers || lanes.empty() || lanes.size() > kLanes || !laneLists ||
@@ -356,15 +357,22 @@ ops::AttentionBlocks KvBlockCache::addResolve(metal::CommandGraph &graph, uint32
     throw std::invalid_argument("a resolve's lists, counts and locations are not CPU-visible or too small");
   Impl::Resolve resolve{blocks.lists, blocks.counts, locations, blocks.stride, blocks.list, laneLists,
                         {lanes.begin(), lanes.end()}};
+  auto work = [impl = impl_, layer, resolve = std::move(resolve), stats = std::move(stats)] {
+    impl->resolve(layer, resolve, *stats);
+  };
+  auto timed = [impl = impl_](const metal::HostStepTiming &timing) {
+    impl->pickup.add(nanoseconds(timing.pickupSeconds));
+    impl->work.add(nanoseconds(timing.workSeconds));
+    impl->resume.add(nanoseconds(timing.resumeSeconds));
+  };
   // Awake: most resolves end before an idle GPU would be back at speed.
-  graph.host([impl = impl_, layer, resolve = std::move(resolve),
-              stats = std::move(stats)] { impl->resolve(layer, resolve, *stats); },
-             [impl = impl_](const metal::HostStepTiming &timing) {
-               impl->pickup.add(nanoseconds(timing.pickupSeconds));
-               impl->work.add(nanoseconds(timing.workSeconds));
-               impl->resume.add(nanoseconds(timing.resumeSeconds));
-             },
-             metal::HostStepGpu::Awake);
+  if (beside) {
+    std::vector<metal::MetalBuffer> writes = impl.pages.extentBuffers();
+    writes.push_back(locations);
+    graph.host(std::move(work), std::move(timed), metal::HostStepGpu::Awake, {}, beside, std::move(writes));
+  } else {
+    graph.host(std::move(work), std::move(timed), metal::HostStepGpu::Awake);
+  }
   ops::AttentionBlocks located = blocks;
   located.locations = locations;
   located.locationPages = impl.locationPages;
