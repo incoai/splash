@@ -10,11 +10,14 @@ enum Localization {
     static var language: String { language(preferring: Locale.preferredLanguages) }
 
     /// The language `languages` asks for, most wanted first: Simplified Chinese
-    /// for any Chinese, English for English, and English for any other.
+    /// for a Simplified Chinese tag (`zh-Hans`, `zh-CN`, `zh-SG` or plain `zh`),
+    /// English for English, and English for any other, Traditional Chinese included.
     static func language(preferring languages: [String]) -> String {
         for tag in languages {
-            let lower = tag.lowercased()
-            if lower.hasPrefix("zh") { return "zh-Hans" }
+            let lower = tag.lowercased().replacingOccurrences(of: "_", with: "-")
+            if lower == "zh" || lower.hasPrefix("zh-hans") || lower.hasPrefix("zh-cn") || lower.hasPrefix("zh-sg") {
+                return "zh-Hans"
+            }
             if lower.hasPrefix("en") { return "en" }
         }
         return "en"

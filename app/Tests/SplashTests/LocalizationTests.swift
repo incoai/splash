@@ -6,9 +6,12 @@ import Testing
 /// The app's own words: English, and the Simplified Chinese it ships beside.
 struct LocalizationTests {
     @Test func picksTheFirstLanguageItSpeaks() {
+        #expect(Localization.language(preferring: ["zh-Hans-JP", "ja-JP", "en-JP"]) == "zh-Hans")
         #expect(Localization.language(preferring: ["zh-CN", "en-US"]) == "zh-Hans")
         #expect(Localization.language(preferring: ["en-GB", "zh-Hans"]) == "en")
-        #expect(Localization.language(preferring: ["fr-FR", "zh-Hant"]) == "zh-Hans")
+        #expect(Localization.language(preferring: ["fr-FR", "zh-Hant-TW"]) == "en")
+        #expect(Localization.language(preferring: ["zh-Hant-TW", "zh-Hans-CN"]) == "zh-Hans")
+        #expect(Localization.language(preferring: ["zh_CN"]) == "zh-Hans")
         #expect(Localization.language(preferring: ["fr-FR", "de-DE"]) == "en")
     }
 
@@ -16,7 +19,8 @@ struct LocalizationTests {
         let resources = Bundle.resources
         // The bundle names a localization's folder as it stores it, lowercased here.
         let language = try #require(resources.localizations.first { $0.hasPrefix("zh") })
-        let chinese = try #require(Bundle(url: resources.bundleURL.appendingPathComponent("\(language).lproj")))
+        let folder = try #require(resources.path(forResource: language, ofType: "lproj"))
+        let chinese = try #require(Bundle(url: URL(filePath: folder)))
         #expect(chinese.localizedString(forKey: "New Chat", value: nil, table: nil) == "新建对话")
         // The format specifiers keep their arguments' order as the translation needs it.
         #expect(chinese.localizedString(forKey: "Port %d", value: nil, table: nil) == "端口 %1$d")

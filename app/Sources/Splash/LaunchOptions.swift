@@ -37,7 +37,7 @@ struct LaunchOptions: View {
                                 VStack(alignment: .leading, spacing: 12) {
                                     OptionRow(option: option, family: family)
                                     OptionRow(option: cache, family: family)
-                                        .environment(\.optionRowShortTitle, "File cache")
+                                        .environment(\.optionRowShortTitle, L("File cache"))
                                         .padding(.leading, 18)
                                 }
                                 .padding(.leading, 42)
@@ -166,9 +166,12 @@ private struct ConcurrencyNote: View {
 
     var body: some View {
         if let first = concurrency.typical.first {
-            let held = ["\(first.requests) \(first.requests == 1 ? "request" : "requests") of \(first.context / 1024)K tokens at once"]
-                + concurrency.typical.dropFirst().map { "\($0.requests) of \($0.context / 1024)K" }
-            Label("This Mac’s memory holds \(held.formatted(.list(type: .and))), of the \(concurrency.lanes) requests the model running may answer; more wait for memory.",
+            let firstTokens = first.context / 1024
+            let held = [first.requests == 1 ? L("1 request of %dK tokens at once", firstTokens)
+                            : L("%d requests of %dK tokens at once", first.requests, firstTokens)]
+                + concurrency.typical.dropFirst().map { L("%d of %dK", $0.requests, $0.context / 1024) }
+            Label(L("This Mac’s memory holds %@, of the %d requests the model running may answer; more wait for memory.",
+                    held.formatted(.list(type: .and)), concurrency.lanes),
                   systemImage: "info.circle")
                 .font(.callout)
                 .foregroundStyle(.secondary)

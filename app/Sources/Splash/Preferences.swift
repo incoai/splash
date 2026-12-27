@@ -326,7 +326,7 @@ struct ModelReasoning: Decodable, Hashable, Sendable {
 
     /// The menus' choices, from the most effort to none; medium stands for all that render alike.
     var levels: [(value: String, title: String)] {
-        (efforts.isEmpty ? [(value: "medium", title: "Thinking")] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
+        (efforts.isEmpty ? [(value: "medium", title: L("Thinking"))] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
             + [(value: "none", title: Self.title("none"))]
     }
 
@@ -338,8 +338,13 @@ struct ModelReasoning: Decodable, Hashable, Sendable {
 
     static func title(_ effort: String) -> String {
         switch effort {
-        case "none": "No Thinking"
-        case "xhigh": "Extra High"
+        case "none": L("No Thinking")
+        case "xhigh": L("Extra High")
+        case "minimal": L("Minimal")
+        case "low": L("Low")
+        case "medium": L("Medium")
+        case "high": L("High")
+        case "max": L("Max")
         default: effort.capitalized
         }
     }
@@ -452,10 +457,10 @@ extension LaunchOption {
             flag: "--max-memory", title: "Memory limit",
             help: "Limits Metal memory for weights, the KV cache and computation. Auto sets a budget for this Mac. The server, media processing and macOS file caches can use additional memory.",
             section: .main,
-            kind: .choice(standard: "Auto", choices: ServeSettings.memoryLimits(memory: Catalog.memory).map { ("\($0)G", "\($0) GB") },
+            kind: .choice(standard: "Auto", choices: ServeSettings.memoryLimits(memory: Catalog.memory).map { ("\($0)G", L("%d GB", $0)) },
                           custom: Value(prompt: "40", message: L("Gigabytes, a whole number. This Mac has %d GB.", Catalog.memory),
                                         parse: { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? "\($0)G" : nil } },
-                                        text: { String($0.dropLast()) }, title: { "\($0.dropLast()) GB" }))),
+                                        text: { String($0.dropLast()) }, title: { L("%@ GB", String($0.dropLast())) }))),
         LaunchOption(
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
@@ -510,7 +515,7 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
             flag: "--expert-file-cache", title: "Expert file cache",
-            help: "Caching expert weights during generation can speed up repeated SSD reads. \(fileCacheMemory)",
+            help: L("Caching expert weights during generation can speed up repeated SSD reads. %@", fileCacheMemory),
             section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
@@ -519,7 +524,7 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
         LaunchOption(
             flag: "--ple-file-cache", title: "PLE file cache",
-            help: "Caching PLE rows can speed up repeated SSD reads. Auto uses it for eligible MLX models on Macs with at least 48 GB when memory allows. \(fileCacheMemory)",
+            help: L("Caching PLE rows can speed up repeated SSD reads. Auto uses it for eligible MLX models on Macs with at least 48 GB when memory allows. %@", fileCacheMemory),
             section: .memory, kind: .choice(standard: "Auto", choices: [("on", "On"), ("off", "Off")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “PLE table”.") { $0["--ple-memory"] != "off" }]),
         LaunchOption(
@@ -547,12 +552,12 @@ extension LaunchOption {
             flag: "--cache-history-spacing", title: "Checkpoint interval",
             help: "Set the spacing between checkpoints in earlier turns. Shorter intervals can speed up edits but write more data to the SSD.",
             section: .cache,
-            kind: .choice(standard: "Every \(ContextLength.figure(HistorySpacing.standard)) tokens",
+            kind: .choice(standard: L("Every %@ tokens", ContextLength.figure(HistorySpacing.standard)),
                           choices: [HistorySpacing.floor, 16 * 1024].map {
-                              (ContextLength.text($0), "Every \(ContextLength.figure($0)) tokens")
+                              (ContextLength.text($0), L("Every %@ tokens", ContextLength.figure($0)))
                           },
                           custom: Value(prompt: "12K",
-                                        message: "A token count from \(ContextLength.figure(HistorySpacing.floor)) up, such as 12K.",
+                                        message: L("A token count from %@ up, such as 12K.", ContextLength.figure(HistorySpacing.floor)),
                                         parse: { ContextLength.parse($0).flatMap { $0 >= HistorySpacing.floor ? ContextLength.text($0) : nil } })),
             requires: [ssdCache]),
         LaunchOption(
@@ -718,15 +723,17 @@ extension LaunchOption {
             flag: "--decode-gap", title: "Prompt step time",
             help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer on a slow model or deep in a long conversation, where the smallest prompt step takes more: 512 tokens, or the Neural Engine’s smallest step where that is larger. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
-            kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
-                                                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
+            kind: .choice(standard: L("%d ms", DecodeGap.standard), choices: [], custom: Value(prompt: "250", message: L("Milliseconds, 1 to %@.", DecodeGap.most.formatted()),
+                                                                        parse: whole(upTo: DecodeGap.most), title: { L("%@ ms", $0) }))),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),
     ]
 
-    private static let fileCacheMemory = "macOS uses reclaimable memory outside “Memory limit” for this cache, which can leave less for other apps."
+    private static var fileCacheMemory: String {
+        L("macOS uses reclaimable memory outside “Memory limit” for this cache, which can leave less for other apps.")
+    }
 
     /// What the options of the SSD cache need: the cache itself.
     private static let ssdCache = Requirement("Turn on the SSD cache by choosing a size.") { $0["--max-cache-disk"] != "0" }

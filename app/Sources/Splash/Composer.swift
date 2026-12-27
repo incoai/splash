@@ -341,7 +341,7 @@ struct Composer: View {
     /// The draft's, else that the open chat isn't on disk.
     private var notice: String? {
         let unsaved = state.chats.selection.map(state.chats.unsaved.contains) == true
-        return draft.notice ?? (unsaved ? "This chat isn’t saved: the disk is full or can’t be written" : nil)
+        return draft.notice ?? (unsaved ? L("This chat isn’t saved: the disk is full or can’t be written") : nil)
     }
 
     private var help: String {

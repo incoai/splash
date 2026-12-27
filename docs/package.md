@@ -235,6 +235,16 @@ Auto.
 
 ### The Chat
 
+The app's words follow the language macOS picks for Splash: English, and
+Simplified Chinese (`zh-Hans`). Set the language per app in System Settings ›
+General › Language & Region › Applications. The strings live in the resource
+bundle's `en.lproj/Localizable.strings` and `zh-Hans.lproj/Localizable.strings`
+under `app/Sources/Splash/Resources`; the key is the English sentence, and the
+translation uses positional format specifiers such as `%1$@` where the language
+puts them in another order. Another language adds its `.lproj` folder and its
+tag to `CFBundleLocalizations` in `dev/tools/package_app.py`. The transcript
+pages take the words they draw from the app, so they follow the same language.
+
 The app's chat is its own, not the chat page: it streams `/v1/chat/completions`
 and keeps each conversation as a JSON file in `~/Library/Application
 Support/Splash/Chats`, its attachments as files of their own in that folder's

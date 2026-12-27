@@ -693,7 +693,7 @@ private struct ModelRow: View {
         }
         .onHover { hovering = $0 }
         .hoverRowAligned()
-        .accessibilityLabel("\(state.displayName(of: model.id)), \(detail)")
+        .accessibilityLabel(L("%@, %@", state.displayName(of: model.id), detail))
         .accessibilityValue(phase ?? "")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(state.catalog.about(of: model.id).map { L($0) } ?? model.id)
@@ -818,14 +818,13 @@ private struct Deletion: ViewModifier {
         content
             // The question goes where its answer no longer could, as a start begun from the menu bar.
             .onChange(of: state.canDelete(model.id)) { _, can in if !can { asks = false } }
-            .confirmationDialog("Delete \(state.displayName(of: model.id))?", isPresented: $asks) {
-                Button("Delete", role: .destructive) { state.delete(model.id) }
+            .confirmationDialog(L("Delete %@?", state.displayName(of: model.id)), isPresented: $asks) {
+                Button(L("Delete"), role: .destructive) { state.delete(model.id) }
             } message: {
-                let files = model.missingFrom == nil ? "the model’s files\(model.bytes.map { " (\(Format.size($0)))" } ?? "")"
-                    : "what is left of the model’s files"
-                Text("This removes \(files) from the Hugging Face cache "
-                    + "used by the splash command and other apps. Splash keeps files shared with other models "
-                    + "and any drafts or LoRA adapters downloaded separately.")
+                let files = model.missingFrom == nil
+                    ? L("the model’s files%@", model.bytes.map { L(" (%@)", Format.size($0)) } ?? "")
+                    : L("what is left of the model’s files")
+                Text(L("This removes %@ from the Hugging Face cache used by the splash command and other apps. Splash keeps files shared with other models and any drafts or LoRA adapters downloaded separately.", files))
             }
     }
 }
@@ -838,15 +837,15 @@ struct IncompleteRow: View {
 
     func words(_ catalog: Catalog) -> (title: String, message: String) {
         let folder = ((model.missingFrom ?? "") as NSString).abbreviatingWithTildeInPath
-        return ("\(catalog.name(of: model.id)) · Files missing",
-                "\(model.id): files are gone from \(folder). Download it again, or connect the disk it was on.")
+        return (L("%@ · Files missing", catalog.name(of: model.id)),
+                L("%@: files are gone from %@. Download it again, or connect the disk it was on.", model.id, folder))
     }
 
     var body: some View {
         let words = words(state.catalog)
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             NoticeRow(title: words.title, message: words.message,
-                      action: state.ready && !state.installer.running ? ("Download Again", { state.download(model.id) }) : nil)
+                      action: state.ready && !state.installer.running ? (L("Download Again"), { state.download(model.id) }) : nil)
             RowMenuButton(trailing: 0) { actions }
         }
         .contextMenu { actions }
@@ -856,7 +855,7 @@ struct IncompleteRow: View {
     @ViewBuilder private var actions: some View {
         CopyModelID(id: model.id)
         Divider()
-        Button("Delete…", role: .destructive) { deleting = true }
+        Button(L("Delete…"), role: .destructive) { deleting = true }
             .disabled(!state.canDelete(model.id))
     }
 }

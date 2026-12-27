@@ -84,6 +84,10 @@ def info_plist(version, build, macos_min):
         "CFBundleVersion": build,
         "CFBundleIconFile": "AppIcon",
         "CFBundleIconName": "AppIcon",
+        # The languages the app's words ship in; System Settings › General ›
+        # Language & Region › Applications picks one of them for Splash.
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": ["en", "zh-Hans"],
         "LSMinimumSystemVersion": macos_min,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
         "NSHighResolutionCapable": True,
