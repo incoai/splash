@@ -4293,10 +4293,13 @@ void requireCycleEndsWithoutItsMask(model::Runtime &executor, std::span<const ui
   constexpr uint32_t kPromptTokens = 64;
   constexpr std::array<uint64_t, 2> ids{950, 951};
   const std::array pages{pageRange(40, 8), pageRange(48, 8)};
+  std::vector<uint32_t> prompt(kPromptTokens);
+  for (uint32_t index = 0; index < kPromptTokens; ++index)
+    prompt[index] = seed[index % seed.size()];
   std::vector<uint32_t> beside;
   for (const std::string_view given : {"early", "held", "dropped"}) {
     for (uint32_t lane = 0; lane < 2; ++lane) {
-      EngineRequest request = makeRequest(ids[lane], {seed.begin(), seed.begin() + kPromptTokens}, 64);
+      EngineRequest request = makeRequest(ids[lane], prompt, 64);
       request.flags = RequestIgnoreEndOfSequence;
       if (!lane)
         request.constraint = ConstraintMode::TokenMask;
