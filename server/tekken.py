@@ -284,9 +284,20 @@ class Tekken:
             template_effort=None,
             response_format=None,
         )
-        return self.render(prompt, deadline, self._turn_openings, True, [])
+        return self.render(
+            prompt, deadline, self._turn_openings, True, [], decode_text=True
+        )
 
-    def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
+    def render(
+        self,
+        prompt,
+        deadline,
+        turn_openings,
+        add_generation_prompt,
+        images,
+        *,
+        decode_text=False,
+    ):
         effort = (
             prompt.template_effort
             or prompt.reasoning_effort
@@ -354,7 +365,7 @@ class Tekken:
                 if not thinking:
                     suffix.append(TEKKEN.think_end_id)
         ids = tokens + suffix
-        text = self.decode(ids)
+        text = self.decode(ids) if decode_text else ""
         remaining_request_time(deadline)
         positions = [i for i, token in enumerate(ids) if token == 10]
         if len(positions) != len(images):

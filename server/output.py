@@ -618,7 +618,8 @@ class OutputReader:
         # The reasoning's close, or a stray one, which is dropped.
         if self.reasoning:
             self._note_reasoning_bound()
-            self.separator = True
+            # Tekken has no template separator: those newlines belong to the answer.
+            self.separator = self.syntax != TEKKEN.call_syntax
         self.reasoning = self.in_call_message = False
         self.pending = rest[len(tag) :]
         return True

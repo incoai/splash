@@ -713,6 +713,7 @@ class Frontend:
                 without_slot=without_slot,
                 reasoning_off=self._reasoning_off(prompt, body),
                 decode_videos=False,
+                decode_text=True,
             ).text
 
     @contextmanager
@@ -957,6 +958,7 @@ class Frontend:
         without_slot=nullcontext,
         reasoning_off=None,
         decode_videos=True,
+        decode_text=False,
     ):
         """Render and tokenize the prompt and prepare its images and videos."""
         if self.chat_format == TEKKEN:
@@ -977,6 +979,7 @@ class Frontend:
                 self.turn_openings,
                 add_generation_prompt,
                 images,
+                decode_text=decode_text,
             )
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source

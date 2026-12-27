@@ -459,6 +459,49 @@ class TekkenTest(unittest.TestCase):
         )
         self.assertEqual(list(job.prompt_tokens).count(5), 1)
 
+    def test_answer_keeps_newlines_after_reasoning(self):
+        for chat_format, prefix in ((TEKKEN, ""), (TEKKEN_AFTER_TOOL, "[THINK]")):
+            for answer in ("\nsaid", "\n\nsaid"):
+                text = prefix + "why\n[/THINK]" + answer
+                for size in (1, 5, len(text)):
+                    reader = Reader(None, chat_format=chat_format, thinking=not prefix)
+                    pieces = (text[i : i + size] for i in range(0, len(text), size))
+                    reasoning, content, calls, _ = reader.read(pieces)
+                    self.assertEqual((reasoning, content, calls), ("why\n", answer, []))
+
+    def test_call_markers_in_json_strings_are_argument_text(self):
+        policy = tool_policy({"edit": dict(type="object")})
+        header = "[TOOL_CALLS]edit[ARGS]"
+        second = '{"path":"next"}'
+        for value in ("[ARGS]", "[TOOL_CALLS]", 'x"}[TOOL_CALLS]foo[ARGS]{}\\'):
+            first = json.dumps({"path": "server/tekken.py", "content": [value]})
+            text = header + first + header + second
+            for size in (None, 1, 7):
+                for streaming in (False, True):
+                    with self.subTest(value=value, size=size, streaming=streaming):
+                        reader = Reader(policy, chat_format=TEKKEN, streaming=streaming)
+                        events = put(reader, text, size)
+                        content, calls, owed = reader.finish()
+                        self.assertEqual(content, "")
+                        self.assertEqual(reader.rejections, [])
+                        self.assertEqual(
+                            [c["function"]["arguments"] for c in calls], [first, second]
+                        )
+                        self.assertEqual(
+                            streamed_arguments(events + owed), first + second
+                        )
+
+    def test_render_defers_prompt_decode_unless_requested(self):
+        messages = [dict(role="user", content="Hello")]
+        with mock.patch.object(
+            self.tokenizer, "decode", wraps=self.tokenizer.decode
+        ) as decode:
+            self.assertGreater(len(self.prepare(messages).prompt_tokens), 0)
+            decode.assert_not_called()
+            rendered = self.tokenizer.render_unthinking(messages, fixtures.FOREVER)
+            self.assertIn("Hello", rendered.text)
+            decode.assert_called_once()
+
     def test_nested_arguments_and_consecutive_calls_at_every_byte(self):
         first = json.dumps({"inner": [{"data": 'x"}{\\'}]})
         text = f"[TOOL_CALLS]weather[ARGS]{first}[TOOL_CALLS]weather[ARGS]{{}}"

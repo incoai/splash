@@ -71,6 +71,8 @@ struct StatusSample final {
   // None for a target that keeps its KV in memory.
   std::optional<KvSpill> kvSpill;
   model::SlotFileDamage cacheDamage{};
+  // A resident target has no start-time memory plan to supply its width.
+  uint32_t residentLanes = 1;
 };
 
 // Serves both /status and the protocol's status events.

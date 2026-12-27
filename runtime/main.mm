@@ -434,7 +434,7 @@ std::unique_ptr<ResidentRuntime> startResident(engine::RuntimeBootstrapConfig co
   runtime->loop =
       std::make_unique<NativeRuntime>(config.nativeLoop, *runtime->cache, *runtime->target, transport.outputSink(), limits);
   runtime->control = std::make_unique<MemoryControl>(*runtime->governor, *runtime->backend, *runtime->loop);
-  runtime->loop->serveStatus([raw = runtime.get(), &transport] {
+  runtime->loop->serveStatus([raw = runtime.get(), &transport, lanes] {
     const bool healthy = raw->backend->healthy();
     return runtimeStatusJson({.engine = raw->loop->statusSnapshot(),
                               .resourceWait = raw->loop->resourceWaitSnapshot(),
@@ -448,7 +448,8 @@ std::unique_ptr<ResidentRuntime> startResident(engine::RuntimeBootstrapConfig co
                               .memoryGovernor = raw->governor->snapshot(),
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = raw->target->expertStoreStats()});
+                              .streamedExperts = raw->target->expertStoreStats(),
+                              .residentLanes = lanes});
   });
   try {
     runtime->target->preparePipelines();

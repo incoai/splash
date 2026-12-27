@@ -566,11 +566,22 @@ void testFixedMemoryStatus() {
   sample.metalMemory.allocatedBytes = kGiB;
   sample.engine.cancelled = 3;
   sample.metrics.prefillInputTokens = 4097;
+  sample.residentLanes = 8;
+  sample.engine.scheduler.decodeBatchesByWidth[7] = 1;
+  require(runtimeStatusJson(sample).find("\"b8\":null") != std::string::npos,
+          "an unpriced first cycle reported a timing residual");
+  sample.engine.scheduler.decodeBatchesByWidth[7] = 13;
+  sample.telemetry.stepResidualMilliseconds[7] = -0.5;
   const auto status = runtimeStatusJson(sample);
   require(status.find("\"ready\":true") != std::string::npos && status.find("\"cancelled\":3") != std::string::npos &&
               status.find("\"prefill_input_tokens\":4097") != std::string::npos &&
               status.find("\"memory_plan\"") == std::string::npos,
           "fixed-size target did not report real request counters and readiness");
+  require(status.find("\"decode_batches_by_width\":{\"b1\":0,\"b2\":0,\"b3\":0,\"b4\":0,"
+                      "\"b5\":0,\"b6\":0,\"b7\":0,\"b8\":13}") != std::string::npos &&
+              status.find("\"step_residual_ms\":{\"b1\":null,\"b2\":null,\"b3\":null,\"b4\":null,"
+                          "\"b5\":null,\"b6\":null,\"b7\":null,\"b8\":-0.5}") != std::string::npos,
+          "resident status did not report every configured decode width");
   sample.metalMemory.allocatedBytes++;
   require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos,
           "fixed-size target exceeded its memory budget");
