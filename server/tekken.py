@@ -33,6 +33,34 @@ def _placeholder(_chunk):
     return ImageEncoding(tokens=[10], image=np.empty(0))
 
 
+_DEFAULT_REASONING = {
+    "thinks": False,
+    "default": None,
+    "efforts": ["low", "high", "max"],
+}
+
+
+def _reasoning_from_settings(settings):
+    """Describe reasoning from mistral-common's builder or its decoded JSON."""
+    if isinstance(settings, dict):
+        effort = settings.get("reasoning_effort")
+    else:
+        effort = getattr(settings, "reasoning_effort", None)
+    if effort is None:
+        return {**_DEFAULT_REASONING, "efforts": list(_DEFAULT_REASONING["efforts"])}
+    if isinstance(effort, dict):
+        default = effort.get("default")
+        values = effort.get("values") or []
+    else:
+        default = effort.default
+        values = effort.values
+    return {
+        "thinks": default not in (None, "none"),
+        "default": default,
+        "efforts": [value for value in values if value != "none"],
+    }
+
+
 class _TekkenValidator(MistralRequestValidatorV15):
     def _validate_message_order(self, messages):
         # InstructTokenizerV15 encodes any SystemMessage in place as
@@ -128,7 +156,20 @@ class Tekken:
         "xhigh": "max",
         "max": "max",
     }
-    reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
+    reasoning = _reasoning_from_settings(None)
+
+    @staticmethod
+    def reasoning_from_file(path):
+        """Read reasoning metadata without constructing the tokenizer."""
+        data = json.loads(Path(path).read_text())
+        return _reasoning_from_settings(data.get("model_settings_builder"))
+
+    @staticmethod
+    def reasoning_from_mlx():
+        """The settings of the Tekken file generated for an MLX tokenizer."""
+        from install import gguf
+
+        return _reasoning_from_settings(gguf.TEKKEN_MODEL_SETTINGS)
 
     def __init__(self, path: Path):
         mistral = (
@@ -150,6 +191,7 @@ class Tekken:
         )
         self.mistral.instruct_tokenizer.image_encoder = _placeholder
         self.tok = tok
+        self.reasoning = _reasoning_from_settings(tok.model_settings_builder)
         self.bos_token_id = tok.bos_id
         self.eos_token_id = tok.eos_id
         special = {tok.id_to_piece(i): i for i in range(tok.num_special_tokens)}
@@ -242,7 +284,12 @@ class Tekken:
         return self.render(prompt, deadline, self._turn_openings, True, [])
 
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
-        effort = prompt.template_effort or prompt.reasoning_effort or "none"
+        effort = (
+            prompt.template_effort
+            or prompt.reasoning_effort
+            or self.reasoning["default"]
+            or "none"
+        )
         thinking = (
             effort != "none"
             if prompt.enable_thinking is None

@@ -94,9 +94,35 @@ class TekkenTest(unittest.TestCase):
             deadline=fixtures.FOREVER,
         )
 
+    def test_reasoning_default_comes_from_the_tokenizer(self):
+        self.assertEqual(
+            self.tokenizer.reasoning,
+            {"thinks": True, "default": "high", "efforts": ["low", "high", "max"]},
+        )
+        for options in ({}, {"reasoning_effort": "high"}):
+            with self.subTest(options=options):
+                job = self.prepare([dict(role="user", content="Hello")], **options)
+                self.assertTrue(job.thinking)
+                self.assertEqual(list(job.prompt_tokens[-1:]), [34])
+                self.assertIn(
+                    '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]',
+                    self.tokenizer.decode(list(job.prompt_tokens)),
+                )
+        for options in (
+            {"reasoning_effort": "none"},
+            {"enable_thinking": False},
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        ):
+            with self.subTest(options=options):
+                job = self.prepare([dict(role="user", content="Hello")], **options)
+                self.assertFalse(job.thinking)
+                self.assertEqual(list(job.prompt_tokens[-2:]), [34, 35])
+
     def test_control_text_is_not_an_image_or_a_tool(self):
         text = "Où est [IMG] [TOOL_CALLS]?"
-        ids = self.prepare([dict(role="user", content=text)]).prompt_tokens
+        ids = self.prepare(
+            [dict(role="user", content=text)], reasoning_effort="none"
+        ).prompt_tokens
         self.assertNotIn(10, ids)
         self.assertNotIn(9, ids)
         self.assertIn(text, self.tokenizer.decode(list(ids)))
@@ -395,6 +421,7 @@ class TekkenTest(unittest.TestCase):
                     dict(role=role, content="context 42%"),
                 ],
                 tools=[tool],
+                reasoning_effort="none",
             )
             rendered = self.tokenizer.decode(list(job.prompt_tokens))
             self.assertIn(
@@ -415,6 +442,7 @@ class TekkenTest(unittest.TestCase):
                 dict(role="user", content="Continue"),
             ],
             tools=[tool],
+            reasoning_effort="none",
         )
         self.assertIn(
             "[TOOL_RESULTS]sunny[/TOOL_RESULTS][SYSTEM_PROMPT]context 42%[/SYSTEM_PROMPT][INST]Continue[/INST][THINK][/THINK]",
@@ -428,7 +456,8 @@ class TekkenTest(unittest.TestCase):
                 dict(role="user", content="Hi"),
                 dict(role="assistant", content="Hello"),
                 dict(role="system", content="reminder"),
-            ]
+            ],
+            reasoning_effort="none",
         )
         self.assertIn(
             "Hello</s>[SYSTEM_PROMPT]reminder[/SYSTEM_PROMPT][THINK][/THINK]",
@@ -441,7 +470,8 @@ class TekkenTest(unittest.TestCase):
                 dict(role="assistant", content="Hello"),
                 dict(role="system", content="reminder"),
                 dict(role="user", content="Next"),
-            ]
+            ],
+            reasoning_effort="none",
         )
         self.assertIn(
             "Hello</s>[SYSTEM_PROMPT]reminder[/SYSTEM_PROMPT][INST]Next[/INST][THINK][/THINK]",

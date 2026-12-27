@@ -38,6 +38,21 @@ TEKKEN_DERIVED_FILES = (
     "tokenizer/tekken.json",
 )
 
+# The settings shared by Tekken files reconstructed from GGUF and MLX vocabularies.
+TEKKEN_MODEL_SETTINGS = {
+    "reasoning_effort": {
+        "type": "enum",
+        "accepts_none": True,
+        "default": "high",
+        "values": ["low", "high", "max"],
+    },
+    "json_schema": {
+        "type": "json_schema",
+        "accepts_none": False,
+        "default": None,
+    },
+}
+
 
 class Metadata:
     """Bounded little-endian GGUF v3 metadata reader."""
@@ -340,19 +355,7 @@ def tekken_bytes(tokens):
             "max_image_size": 1540,
             "spatial_merge_size": 2,
         },
-        "model_settings_builder": {
-            "reasoning_effort": {
-                "type": "enum",
-                "accepts_none": True,
-                "default": "high",
-                "values": ["low", "high", "max"],
-            },
-            "json_schema": {
-                "type": "json_schema",
-                "accepts_none": False,
-                "default": None,
-            },
-        },
+        "model_settings_builder": TEKKEN_MODEL_SETTINGS,
     }
     return models.json_bytes(tekken)
 

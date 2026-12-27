@@ -534,7 +534,14 @@ class NemoChonkGgufTests(unittest.TestCase):
             self.assertEqual(record["vision_format"], "gguf")
             self.assertEqual(set(record["sources"]), {"target"})
             self.assertEqual(record["quantizable_weights"], expected_quant)
-            self.assertEqual(record["reasoning"], Tekken.reasoning)
+            self.assertEqual(
+                record["reasoning"],
+                {
+                    "thinks": True,
+                    "default": "high",
+                    "efforts": ["low", "high", "max"],
+                },
+            )
             self.assertIn(assembly.GGUF_PREDICTOR, record["files"])
             self.assertTrue(
                 record["files"][assembly.GGUF_PREDICTOR]["path"].endswith(

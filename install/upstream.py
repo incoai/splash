@@ -1556,6 +1556,14 @@ def _reasoning(family, files):
     if "tokenizer/tekken.json" in files or "target/params.json" in files:
         from server.tekken import Tekken
 
+        try:
+            if "tokenizer/tekken.json" in files:
+                return Tekken.reasoning_from_file(files["tokenizer/tekken.json"])
+            if "tokenizer/tokenizer.json" in files:
+                # MLX conversion reconstructs the same Tekken settings in memory.
+                return Tekken.reasoning_from_mlx()
+        except Exception:  # a tokenizer's parsers raise what they like
+            return None
         return Tekken.reasoning
     with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
         try:

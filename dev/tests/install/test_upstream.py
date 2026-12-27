@@ -295,6 +295,44 @@ class UpstreamTest(unittest.TestCase):
         # A tokenizer.json that is none.
         self.assertIsNone(upstream._reasoning(MOE.name, files))
 
+    def test_tekken_reasoning_comes_from_its_model_settings(self):
+        family = families.named("NemoChonk-Nano-95B-A7B").name
+        tekken = self.root / "tekken.json"
+        tekken.write_text(
+            json.dumps(
+                {
+                    "model_settings_builder": {
+                        "reasoning_effort": {
+                            "type": "enum",
+                            "accepts_none": True,
+                            "default": "low",
+                            "values": ["low", "high", "max"],
+                        }
+                    }
+                }
+            )
+        )
+        self.assertEqual(
+            upstream._reasoning(family, {"tokenizer/tekken.json": tekken}),
+            {"thinks": True, "default": "low", "efforts": ["low", "high", "max"]},
+        )
+
+        # MLX has no tekken.json on disk: its converter supplies these settings.
+        params = self.root / "params.json"
+        tokenizer = self.root / "tokenizer.json"
+        params.write_text("{}")
+        tokenizer.write_text("{}")
+        self.assertEqual(
+            upstream._reasoning(
+                family,
+                {
+                    "target/params.json": params,
+                    "tokenizer/tokenizer.json": tokenizer,
+                },
+            ),
+            {"thinks": True, "default": "high", "efforts": ["low", "high", "max"]},
+        )
+
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's model-check, with and without the draft.
         for family in families.FAMILIES:
