@@ -295,13 +295,14 @@ void times(MetalBackend &backend) {
   ane::Handoff lanes(backend, kBound);
   Agent one(Behaviour::Succeed, kLayers, markers, kPace);
   const auto start = AwakeClock::now();
-  for (uint32_t lane = 0; lane < ane::Handoff::kLanes; ++lane) {
+  for (uint32_t lane = 0; lane < 2; ++lane) {
     const uint64_t ready = lanes.next(lane), done = lanes.next(lane);
     lanes.event(lane).signal(ready);
     lanes.queue(ready, done, one.start(), lane);
   }
   const std::optional<ane::Handoff::Ran> both = lanes.finish();
-  require(both && both->total <= AwakeClock::now() - start, "finish() counted a job's wait behind the other lane's");
+  require(both.has_value(), "two lanes' jobs failed: " + lanes.reason());
+  require(both->total <= AwakeClock::now() - start, "finish() counted a job's wait behind the other lane's");
   std::cout << "PASS finish() reports the agent's time over a command's jobs\n";
 }
 

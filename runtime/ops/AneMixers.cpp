@@ -212,7 +212,8 @@ float AneMixers::factorOf(uint32_t layer, const metal::MetalBuffer &peaks) const
     }
   static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
   const float *values = static_cast<const float *>(peaks.contents());
-  // A row's products sum to at most the inputs times the largest weight, as its input's largest magnitude is one.
+  // A row's products sum to at most the inputs times the largest weight, as its input's largest magnitude is one. The
+  // kernel floors each peak, so zeros have a factor too.
   return std::exp2(std::floor(std::log2(65504.0f / (float(inputs_) * *std::max_element(values, values + count)))));
 }
 

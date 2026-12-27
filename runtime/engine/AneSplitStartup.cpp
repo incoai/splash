@@ -473,8 +473,9 @@ AneSplitStart startAneMixers(const AneMixersModel &model, const AneSplitSetting 
   if (setting.given) start.givenRows = setting.given->minimumRows;
   start.calibration = setting.recalibrate || setting.given ? std::nullopt : model.recall();
   if (start.calibration && start.calibration->refusals == Calibration::kRefusals)
-    return without(Kind::Unavailable, "two starts in a row found no gain or no split; " +
-                                          Calibration::nextStart(start.calibration));
+    // A Mac whose GPU is quicker alone has nothing to be warned of; a start the Neural Engine refused has said so.
+    return without(Kind::NoGain, "two starts in a row found no gain or no split; " +
+                                     Calibration::nextStart(start.calibration));
   // The split's memory comes out of the KV cache, but not out of the requests that run at once.
   EngineMemoryPlanResult beside = planMemory(model.plannedBytes);
   const uint32_t asked = std::min(requested.tokens, start.outcome.contextWithout);

@@ -275,6 +275,16 @@ void computes(MetalBackend &backend, const Linear &linear) {
     if (turned.outputs[layer][1] != whole[layer]) fail("layer " + std::to_string(layer) + " differs as the second chunk");
   section("projections: the same bits in either chunk");
 
+  Model silent = hybrid(backend);
+  BlockWeights zeros;
+  zeros.segments.push_back(QuantizedSegment::floats(768, kInputs, filled(backend, 768 * kInputs * sizeof(float), 0)));
+  silent.projections[kLayers - 1] = Projection(768, kInputs, std::move(zeros));
+  const Forward none = forward(backend, linear, silent, splitOf(backend, silent).get(), inputs, {2048, 2048});
+  for (const std::vector<uint16_t> &output : none.outputs[kLayers - 1])
+    if (!none.usable || !std::ranges::all_of(output, [](uint16_t value) { return !(value & 0x7FFF); }))
+      fail("a layer of zeros gave values");
+  section("projections: zeros from a layer of zeros");
+
   if (!split->release()) fail("the idle split did not unload");
   split->restore();
   const Forward restored = forward(backend, linear, model, split.get(), inputs, {2048, 2048});

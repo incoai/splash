@@ -1743,9 +1743,9 @@ void testMixersWithoutAGain() {
               second.log.find(kLeft) != std::string::npos,
           "a second miss: " + second.log);
   const MixersRun third = run(fake);
-  require(third.start.outcome.kind == Kind::Unavailable && !third.start.plan && !fake.prepared &&
-              third.start.outcome.context == contextWith(0),
-          "a third start set the split up again: " + third.log);
+  require(third.start.outcome.kind == Kind::NoGain && !third.start.plan && !fake.prepared &&
+              third.start.outcome.context == contextWith(0) && third.log.find("Warning") == std::string::npos,
+          "a third start set the split up again, or warned: " + third.log);
 }
 
 // A failure that is no refusal leaves the GPU alone and counts nothing.

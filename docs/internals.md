@@ -2715,7 +2715,9 @@ otherwise the start halves the rows while they still gain 5%, down to 512. It
 took 3.0 s on an M3 Ultra with Qwen4-35B-A3B, and later starts, which recall it,
 1.6 s. The record is the FFN split's, under a key of its own, and is dropped for
 a busier Mac's in the same way. Two starts in a row without a gain or without a
-split leave the GPU alone until the key changes, or until `--recalibrate-ane`.
+split leave the GPU alone until the key changes, or until `--recalibrate-ane`; an
+M5 Max's GPU is quicker alone, so its later starts say so in a line of the log,
+not in a warning.
 
 ### Refused splits
 
