@@ -189,6 +189,17 @@ class TekkenTest(unittest.TestCase):
                         "high", app.tokenizer.decode(list(enabled.prompt_tokens))
                     )
 
+    def test_unrecognized_builder_efforts_still_initialize_and_allow_off(self):
+        with mock.patch("server.tekken.REASONING_EFFORTS", ("none",)):
+            tok = tokenizer("high", ["high"])
+        self.assertEqual(tok.reasoning["efforts"], [])
+        app = self.frontend(8192, tok=tok)
+        off = app.prepare(
+            fixtures.chat_body(reasoning_effort="none"), deadline=fixtures.FOREVER
+        )
+        self.assertFalse(off.thinking)
+        self.assertEqual(list(off.prompt_tokens[-2:]), [34, 35])
+
     def test_invalid_template_effort_does_not_turn_thinking_on(self):
         for invalid in ("bogus", False, 5, []):
             with self.subTest(invalid=invalid):

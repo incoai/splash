@@ -185,7 +185,9 @@ class Tekken:
         field = settings.reasoning_effort
         self._off_level = None
         if field is not None:
-            self._off_level = "none" if "none" in field.values else efforts[0]
+            self._off_level = (
+                "none" if "none" in field.values else (efforts[0] if efforts else None)
+            )
         self.mistral = MistralTokenizer(
             mistral.instruct_tokenizer,
             validator=_TekkenValidator(mode=mistral.mode),
