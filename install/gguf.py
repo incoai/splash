@@ -952,7 +952,6 @@ def pixtral_vision_config(vision):
     }
 
 
-
 def muse_glimmer_vision_config(vision):
     """Muse Glimmer 1.5's vision_config as its config.json states it: its sizes from the
     projector's header, the rest as the projector's type fixes it."""

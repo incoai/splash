@@ -303,8 +303,16 @@ def pixtral_metadata():
         "clip.vision.spatial_merge_size": 2,
         "clip.vision.image_size": 1540,
         "clip.vision.attention.layer_norm_epsilon": 1e-5,
-        "clip.vision.image_mean": [0.48145467042922974, 0.45782750844955444, 0.40821072459220886],
-        "clip.vision.image_std": [0.2686295509338379, 0.2613025903701782, 0.27577710151672363],
+        "clip.vision.image_mean": [
+            0.48145467042922974,
+            0.45782750844955444,
+            0.40821072459220886,
+        ],
+        "clip.vision.image_std": [
+            0.2686295509338379,
+            0.2613025903701782,
+            0.27577710151672363,
+        ],
     }
 
 
@@ -312,7 +320,11 @@ def pixtral_tensors(weight_kind="BF16"):
     wk = GGML[weight_kind]
     f32 = GGML["F32"]
     tensors = [
-        ("v.patch_embd.weight", [14, 14, 3, 2048], f32 if weight_kind == "BF16" else wk),
+        (
+            "v.patch_embd.weight",
+            [14, 14, 3, 2048],
+            f32 if weight_kind == "BF16" else wk,
+        ),
         ("v.pre_ln.weight", [2048], f32),
         ("mm.input_norm.weight", [2048], f32),
         ("mm.patch_merger.weight", [8192, 2048], f32 if weight_kind == "BF16" else wk),
@@ -361,7 +373,9 @@ class NemoChonkGgufTests(unittest.TestCase):
 
     def test_derived_config_and_tekken_tokenizer(self):
         target_path = write_target(
-            self.root / "nano.gguf", nemochonk_metadata(), nemochonk_target_tensors("BF16")
+            self.root / "nano.gguf",
+            nemochonk_metadata(),
+            nemochonk_target_tensors("BF16"),
         )
         vision_path = write_target(
             self.root / "mmproj-BF16.gguf", pixtral_metadata(), pixtral_tensors("BF16")
@@ -449,11 +463,20 @@ class NemoChonkGgufTests(unittest.TestCase):
                     )
                 )
             )
-            checked = upstream._model_check("gguf", "gguf", config_path, target_dir, None)
+            checked = upstream._model_check(
+                "gguf", "gguf", config_path, target_dir, None
+            )
             self.assertEqual(checked["family"], "NemoChonk-Nano-95B-A7B")
             self.assertEqual(checked["quantizable_weights"], want_quantizable)
             models.run_engine(
-                ["vision-check", "gguf", "gguf", str(config_path), str(case_dir), "headers"],
+                [
+                    "vision-check",
+                    "gguf",
+                    "gguf",
+                    str(config_path),
+                    str(case_dir),
+                    "headers",
+                ],
                 "vision check",
             )
 

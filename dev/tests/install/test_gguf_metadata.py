@@ -22,6 +22,7 @@ from dev.tests.install import (
     test_gguf_inkling2,
     test_gguf_muse_glimmer,
     test_gguf_muse_glimmer_vision,
+    test_gguf_nemochonk,
 )
 from dev.tests.installer_fixtures import (
     BYTE,
@@ -571,7 +572,11 @@ class GgufMetadataTests(unittest.TestCase):
     def test_the_adapter_names_what_it_derives(self):
         """Where this digest changes for the same tokenizers version, change ADAPTER too:
         installed models keep what was derived under the old one."""
-        inkling2, muse = test_gguf_inkling2, test_gguf_muse_glimmer
+        inkling2, muse, nemochonk = (
+            test_gguf_inkling2,
+            test_gguf_muse_glimmer,
+            test_gguf_nemochonk,
+        )
         muse_vision = test_gguf_muse_glimmer_vision
         dense = {k.replace("qwen35moe", "qwen35"): v for k, v in fixture().items()}
         headers = (
@@ -583,10 +588,11 @@ class GgufMetadataTests(unittest.TestCase):
             (inkling2.header_values(inkling2.UNSLOTH_METADATA),),
             (muse.header_values(), muse_vision.metadata(), muse_vision.tensors()),
             (muse.changed("tokenizer.ggml.pre", "llama4"),),
+            (nemochonk.nemochonk_metadata(), nemochonk.pixtral_metadata()),
         )
         for key, known in (
             ("general.architecture", gguf.ARCHITECTURES),
-            ("tokenizer.ggml.pre", gguf.TOKENIZER_PROFILES),
+            ("tokenizer.ggml.pre", (*gguf.TOKENIZER_PROFILES, "tekken-num3")),
         ):
             self.assertEqual({target[key] for target, *_ in headers}, set(known))
         derived = hashlib.sha256()
@@ -601,7 +607,7 @@ class GgufMetadataTests(unittest.TestCase):
             (gguf.ADAPTER[:8], derived.hexdigest()),
             (
                 "5a8c1411",
-                "84c5a6a5b80d01899977760dbd29cddb297651fbaaa470642d472beeca048e45",
+                "9b6b6c5dc70d86c1f56659820fe3b2486f2f006039a3ca777dd5824d9cda861e",
             ),
         )
 
