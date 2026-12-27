@@ -187,7 +187,7 @@
 "It needs %@ of disk space, %@ more than is free. Free some space, then try again." = "它需要 %1$@ 磁盘空间，比可用空间多 %2$@。释放一些空间后重试。";
 "It needs %@ of memory but the memory limit is %@. Raise the memory limit in Launch Options." = "它需要 %1$@ 内存，但内存上限是 %2$@。在启动选项中提高内存上限。";
 "It needs %@ of memory but this Mac can give it %@. Choose a smaller model." = "它需要 %1$@ 内存，但这台 Mac 只能提供 %2$@。选择更小的模型。";
-"It stopped unexpectedly. The log has the details." = "它意外停止了。详情见日志。";
+"It stopped unexpectedly. The log has the details." = "进程意外停止了。详情见日志。";
 "It stopped: %@. The log has the details." = "它停止了：%1$@。详情见日志。";
 "Its context fits up to %@ tokens in the SSD cache. Choose a shorter context length, or a larger SSD cache." = "SSD 缓存最多能容纳 %1$@ 个 token 的上下文。缩短上下文长度，或增大 SSD 缓存。";
 "Its context fits up to %@ tokens on this Mac. Choose a shorter context length, or Auto." = "这台 Mac 上最多能容纳 %1$@ 个 token 的上下文。缩短上下文长度，或选择“自动”。";
