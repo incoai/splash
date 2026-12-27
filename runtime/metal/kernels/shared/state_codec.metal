@@ -107,9 +107,11 @@ __attribute__((noinline)) inline void state_quantize_unaligned(
   }
   amax = max(amax, simd_shuffle_xor(amax, 1));
   const bfloat scale = state_codec_scale(amax);
+  const ushort scaleBits = as_type<ushort>(scale);
   const float wide = float(scale);
   char4 c0 = char4(0), c1 = char4(0), c2 = char4(0), c3 = char4(0);
-  if (wide > 0.0f) {
+  // Check finite non-zero scale in integer bits so fast-math cannot miscompile NaN comparisons.
+  if (scaleBits != 0u && scaleBits < 0x7f80u) {
     c0 = state_code4<State>(valueBytes, wide);
     c1 = state_code4<State>(valueBytes + 4 * sizeof(State), wide);
     c2 = state_code4<State>(valueBytes + 8 * sizeof(State), wide);
@@ -160,13 +162,13 @@ __attribute__((noinline)) inline void state_dequantize_unaligned(
 }
 
 template <class State>
-inline void state_quantize_thread(device const State *state, device char *codes, constant StateCodecParams &p,
+inline void state_quantize_thread(device const uchar *state, device char *codes, constant StateCodecParams &p,
                                   uint index, uint layer) {
   // Both threads of a block are in or out together: threads_per_layer is
   // even and the pairs start at even threads.
   if (index >= p.threads_per_layer)
     return;
-  device const uchar *layerState = reinterpret_cast<device const uchar *>(state) + ulong(layer) * p.state_layer_bytes;
+  device const uchar *layerState = state + ulong(layer) * p.state_layer_bytes;
   device const uchar *valueBytes = layerState + ulong(index) * kValues * sizeof(State);
   device char *layerCodes = codes + ulong(layer) * p.codes_layer_bytes;
   device char *threadCodes = layerCodes + ulong(index) * kValues;
@@ -202,13 +204,13 @@ inline void state_quantize_thread(device const State *state, device char *codes,
 }
 
 template <class State>
-inline void state_dequantize_thread(device const char *codes, device State *state, constant StateCodecParams &p,
+inline void state_dequantize_thread(device const char *codes, device uchar *state, constant StateCodecParams &p,
                                     uint index, uint layer) {
   if (index >= p.threads_per_layer)
     return;
   device const char *layerCodes = codes + ulong(layer) * p.codes_layer_bytes;
   device const char *threadCodes = layerCodes + ulong(index) * kValues;
-  device uchar *layerState = reinterpret_cast<device uchar *>(state) + ulong(layer) * p.state_layer_bytes;
+  device uchar *layerState = state + ulong(layer) * p.state_layer_bytes;
   device uchar *valueBytes = layerState + ulong(index) * kValues * sizeof(State);
   const bool aligned = ((reinterpret_cast<ulong>(layerState) & (4ul * sizeof(State) - 1ul)) == 0ul) &&
                        ((reinterpret_cast<ulong>(layerCodes) & 15ul) == 0ul) && ((p.scales_offset & 1ul) == 0ul);
@@ -251,14 +253,14 @@ kernel void state_copy(device const uchar *from [[buffer(0)]], device uchar *to 
 }
 
 #define STATE_CODEC_KERNELS(Suffix, State)                                                           \
-  kernel void state_quantize##Suffix(device const State *state [[buffer(0)]],                        \
+  kernel void state_quantize##Suffix(device const uchar *state [[buffer(0)]],                        \
                                      device char *codes [[buffer(1)]],                               \
                                      constant StateCodecParams &p [[buffer(2)]],                     \
                                      uint2 position [[thread_position_in_grid]]) {                   \
     state_quantize_thread<State>(state, codes, p, position.x, position.y);                           \
   }                                                                                                  \
   kernel void state_dequantize##Suffix(device const char *codes [[buffer(0)]],                       \
-                                       device State *state [[buffer(1)]],                            \
+                                       device uchar *state [[buffer(1)]],                            \
                                        constant StateCodecParams &p [[buffer(2)]],                   \
                                        uint2 position [[thread_position_in_grid]]) {                 \
     state_dequantize_thread<State>(codes, state, p, position.x, position.y);                         \
