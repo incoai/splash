@@ -5,16 +5,25 @@
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/quant_formats.h"
 
-constant constexpr uint kInt8StageGroups = GGUF_PREFILL_INT8_STAGE_INPUTS / 32;
+// The 32-groups of a stage. NVFP4's holds half as many again, for a third fewer barriers; its last one may end early.
+template <class F> constant constexpr uint kInt8StageGroups =
+    (F::Id == GGUF_FMT_NVFP4 ? GGUF_PREFILL_INT8_LONG_STAGE_INPUTS : GGUF_PREFILL_INT8_STAGE_INPUTS) / 32;
+template <class F> constant constexpr uint kInt8StageScales = 32 / quant_prefill_int8_inputs(F::Id);
+// Whether a stage holds the scales in halves, less the tensor's g, and a tile that overlaps its products folds each
+// pair of them in half. A stage's scale s is E4M3 / 512, at most 448 / 512, and a product's sum i of 16 inputs at most
+// 16 * 127 * 12 = 24,384, so that s0 i0 + s1 i1 stays under 42,672 in any file. Every s is a multiple of 2^-18 and i a
+// whole number, so that below 2^-7 the pair is exact, subnormals included. Above, three roundings to 11 bits leave it
+// within 3 * 2^-11 (|s0 i0| + |s1 i1|); in RMS that is less than rounding the rows to int8 adds, even where every code
+// and row is at its largest.
+template <class F> constant constexpr bool kInt8HalfScales = F::Id == GGUF_FMT_NVFP4;
 // codes[h][y][x][j]: of 32-group h and column y + 8 j the inputs 16 t + 4 x + i, i < 4, in word t, as the lanes of a
 // product take them (MatmulLaneQuads); scales[h][Scales][column], or scales[column] where Scales is 0.
-template <uint Scales> struct Int8WeightStage {
-  uint4 codes[kInt8StageGroups * 64];
-  float4 scales[(Scales ? kInt8StageGroups * Scales : 1) * kInt8FragN / 4];
+template <class F> struct Int8WeightStage {
+  static constant constexpr uint Scales = kInt8StageScales<F>;
+  typedef conditional_t<kInt8HalfScales<F>, half, float> Scale;
+  uint4 codes[kInt8StageGroups<F> * 64];
+  vec<Scale, 4> scales[(Scales ? kInt8StageGroups<F> * Scales : 1) * kInt8FragN / 4];
 };
-template <class F> constant constexpr uint kInt8StageScales = 32 / quant_prefill_int8_inputs(F::Id);
-// Whether a tile that overlaps its products holds the scales in halves, less the tensor's g: NVFP4's take 10% less time.
-template <class F> constant constexpr bool kInt8HalfScales = F::Id == GGUF_FMT_NVFP4;
 
 // The codes of a quant_prefill_int8_scaled_format times their 16 inputs' scale, and the superblock's scale.
 template <class F> struct Int8Scaled;
@@ -41,20 +50,21 @@ template <> struct Int8Scaled<FmtQ2K> {
   }
 };
 // Looks up a stage of the lane's column, whose first 32-group is group `first` of the meta unit at `meta` and has its
-// planes at w0 and w1: the simdgroups take its 32-groups in turn.
+// planes at w0 and w1: the simdgroups take its `groups` 32-groups in turn.
 template <class F>
-inline void int8_stage_weights(threadgroup Int8WeightStage<kInt8StageScales<F>> &stage, device uchar *w0,
-                               device uchar *w1, device uchar *meta, uint first, uint simd_group, uint simdgroups,
+inline void int8_stage_weights(threadgroup Int8WeightStage<F> &stage, device uchar *w0, device uchar *w1,
+                               device uchar *meta, uint first, uint groups, uint simd_group, uint simdgroups,
                                ushort lane) {
   constexpr uint Scales = kInt8StageScales<F>;
-  static_assert((F::MetaGroups == 1 || F::MetaGroups % kInt8StageGroups == 0) &&
-                    (Scales ? F::Group * Scales >= 32 : quant_prefill_int8_scaled_format(F::Id)),
-                "a meta unit holds a 32-group or whole stages, and a 32-group the scales the format lists");
+  static_assert(Scales ? F::Group * Scales >= 32
+                       : quant_prefill_int8_scaled_format(F::Id) && F::MetaGroups == kInt8StageGroups<F>,
+                "a 32-group holds the scales the format lists, or a stage the superblock of its one scale");
   threadgroup uint2 *codes = (threadgroup uint2 *)stage.codes;
-  threadgroup float *scales = (threadgroup float *)stage.scales;
-  for (uint h = simd_group; h < kInt8StageGroups; h += simdgroups) {
+  typedef typename Int8WeightStage<F>::Scale Scale;
+  threadgroup Scale *scales = (threadgroup Scale *)stage.scales;
+  for (uint h = simd_group; h < groups; h += simdgroups) {
     const typename F::Payload w = F::load(w0 + h * QUANT_TILE_ROWS * F::P0, w1 + h * QUANT_TILE_ROWS * F::P1);
-    const typename F::Meta m = F::loadMeta(meta + h / F::MetaGroups * QUANT_TILE_ROWS * F::MetaBytes);
+    const typename F::Meta m = F::loadMeta(meta + (first + h) / F::MetaGroups * QUANT_TILE_ROWS * F::MetaBytes);
     const ushort j = (first + h) % F::MetaGroups;
 #pragma unroll
     for (ushort x = 0; x < 4; ++x) {
@@ -67,19 +77,12 @@ inline void int8_stage_weights(threadgroup Int8WeightStage<kInt8StageScales<F>> 
       if (h == 0) scales[lane] = Int8Scaled<F>::scale(m);
       continue;
     } else {
-      if constexpr (kInt8HalfScales<F>)
-        if (kInt8Ahead) {
-          const half2 s = quant_e4m3_pair(quant_byte_pairs(quant_scale_pair(m.sc, j)).x);
-          threadgroup half *halves = (threadgroup half *)stage.scales;
-          halves[h * 2 * kInt8FragN + lane] = s.x;
-          halves[(h * 2 + 1) * kInt8FragN + lane] = s.y;
-          continue;
-        }
-      QuantCoef k;
-      if constexpr (F::ScaleInChunk) k = F::coef(m, F::chunk(w, 0));
-      else k = F::coef(m, j);
-      scales[h * Scales * kInt8FragN + lane] = k.s.x;
-      if constexpr (Scales == 2) scales[(h * Scales + 1) * kInt8FragN + lane] = k.s.y;
+      vec<Scale, 2> s;
+      if constexpr (kInt8HalfScales<F>) s = quant_e4m3_pair(quant_byte_pairs(quant_scale_pair(m.sc, j)).x) * 0.5h;
+      else if constexpr (F::ScaleInChunk) s = F::coef(m, F::chunk(w, 0)).s;
+      else s = F::coef(m, j).s;
+      scales[h * Scales * kInt8FragN + lane] = s.x;
+      if constexpr (Scales == 2) scales[(h * Scales + 1) * kInt8FragN + lane] = s.y;
     }
   }
 }
@@ -139,7 +142,7 @@ template <class F, GgufEpilogue Ep, class Out>
 inline void prefill_int8_stage_tile(device const uint4 *codes, device const float4 *scales, device uchar *w0,
                                     device uchar *w1, device uchar *meta, device Out *output, device const bfloat *aux,
                                     PrefillInt8Shape p, uint column0, uint tile, uint simd_group, uint simdgroups,
-                                    ushort lane, threadgroup Int8WeightStage<kInt8StageScales<F>> *stages) {
+                                    ushort lane, threadgroup Int8WeightStage<F> *stages) {
   using namespace mpp::tensor_ops;
   constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
@@ -157,9 +160,16 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) sums[f][e] = 0.0f;
 
+  constexpr uint StageGroups = kInt8StageGroups<F>;
+  static_assert(StageGroups % 2 == 0, "the walks take 32-groups in pairs");
+  // Constant where every stage is whole, as the format's inputs are a multiple of GGUF_PREFILL_INT8_STAGE_INPUTS.
+  const auto stage_groups = [&](uint step) __attribute__((always_inline)) {
+    if constexpr (StageGroups * 32 == GGUF_PREFILL_INT8_STAGE_INPUTS) return StageGroups;
+    else return min(StageGroups, p.input_size / 32 - step * StageGroups);
+  };
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const uint x = coord.x / 4, y = coord.y, row0 = tile * GGUF_PREFILL_INT8_ROWS,
-             steps = p.input_size / GGUF_PREFILL_INT8_STAGE_INPUTS, groups = steps * kInt8StageGroups;
+             groups = p.input_size / 32, steps = (groups + StageGroups - 1) / StageGroups;
   const bool live = row0 < p.rows;
   device uchar *column = meta + quant_tile_index(column0, 0, p.plane_input_size / 256) * F::MetaBytes;
   device const half4 *terms =
@@ -175,12 +185,13 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
   w1 += record * F::P1;
   meta += unit * F::MetaBytes;
   const auto look_up = [&](uint step) __attribute__((always_inline)) {
-    const uint group = step * kInt8StageGroups, records = group * QUANT_TILE_ROWS;
+    const uint group = step * StageGroups, records = group * QUANT_TILE_ROWS;
     int8_stage_weights<F>(stages[step % 2], w0 + records * F::P0, w1 + records * F::P1,
                           meta + group / F::MetaGroups * QUANT_TILE_ROWS * F::MetaBytes, group % F::MetaGroups,
-                          simd_group, simdgroups, lane);
+                          stage_groups(step), simd_group, simdgroups, lane);
   };
   constexpr int Scales = kInt8StageScales<F>;
+  typedef typename Int8WeightStage<F>::Scale Scale;
   // A product's operands: four columns' inputs 16 t to 16 t + 15 of the 32-group whose codes b0 and b1 are, and two rows.
   const auto put = [&](uint4 b0, uint4 b1, uint2 a, int t) __attribute__((always_inline)) {
     int8_put(ct_b, 0, b0[t]), int8_put(ct_b, 4, b0[2 + t]), int8_put(ct_b, 8, b1[t]), int8_put(ct_b, 12, b1[2 + t]);
@@ -197,15 +208,16 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (step + 1 < steps) look_up(step + 1);
     if (!live) continue;
-    threadgroup const Int8WeightStage<Scales> &stage = stages[step % 2];
+    threadgroup const Int8WeightStage<F> &stage = stages[step % 2];
+    const int count = int(stage_groups(step));
     threadgroup const uint4 *weights = stage.codes + (y * 4 + x) * 2;
-    threadgroup const float4 *runs = stage.scales + x;
+    threadgroup const vec<Scale, 4> *runs = stage.scales + x;
     if constexpr (Scales == 0) {
       // One fold for the 64 inputs of an activation scale, whose codes all load before their four products.
-      const float4 s0 = runs[0], s1 = runs[4];
+      const float4 s0 = float4(runs[0]), s1 = float4(runs[4]);
 #pragma clang loop unroll(disable)
-      for (int h = 0; h < int(kInt8StageGroups); h += 2) {
-        const uint at = step * kInt8StageGroups + h;
+      for (int h = 0; h < count; h += 2) {
+        const uint at = step * StageGroups + h;
         const float4 sa = scales[at * 8];
         // Not in arrays, which the GPU compiler would keep in memory.
         const uint4 a0 = codes[at * 64], a1 = codes[at * 64 + 1], a2 = codes[at * 64 + 64], a3 = codes[at * 64 + 65],
@@ -229,35 +241,32 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
       }
     } else if (Scales == 2 && kInt8Ahead) {
       // Both products of an activation scale's 32 inputs start before either's sums are read, for one fold.
-      typedef conditional_t<kInt8HalfScales<F>, half, float> Scale;
-      threadgroup const vec<Scale, 4> *of = reinterpret_cast<threadgroup const vec<Scale, 4> *>(stage.scales) + x;
 #pragma clang loop unroll(disable)
-      for (int h = 0; h < int(kInt8StageGroups); ++h) {
-        const uint at = step * kInt8StageGroups + h;
+      for (int h = 0; h < count; ++h) {
+        const uint at = step * StageGroups + h;
 #pragma unroll
         for (int f = 0; f < kInt8RowFrags; ++f) {
           const Rows own = rows(at);
           const uint4 b0 = weights[h * 64], b1 = weights[h * 64 + 1];
-          const vec<Scale, 4> s0 = of[h * 16], s1 = of[h * 16 + 4], t0 = of[h * 16 + 8], t1 = of[h * 16 + 12];
+          const vec<Scale, 4> s0 = runs[h * 16], s1 = runs[h * 16 + 4], t0 = runs[h * 16 + 8], t1 = runs[h * 16 + 12];
           put(b0, b1, f ? own.t0.zw : own.t0.xy, 0);
           op_set.run(ct_a, ct_b, acc0);
           put(b0, b1, f ? own.t1.zw : own.t1.xy, 1);
           op_set.run(ct_a, ct_b, acc1);
 #pragma unroll
           for (int e = 0; e < kInt8Elements; ++e) {
-            const float part = fma(float((e / 8 ? t1 : t0)[e % 4]), float(acc1[e]),
-                                   float((e / 8 ? s1 : s0)[e % 4]) * float(acc0[e]));
-            sums[f][e] = fma(own.sa[2 * f + e / 4 % 2], part, sums[f][e]);
+            const Scale part = fma((e / 8 ? t1 : t0)[e % 4], Scale(acc1[e]), (e / 8 ? s1 : s0)[e % 4] * Scale(acc0[e]));
+            sums[f][e] = fma(own.sa[2 * f + e / 4 % 2], float(part), sums[f][e]);
           }
         }
       }
     } else
 #pragma clang loop unroll(disable)
-    for (int pair = 0; pair < int(kInt8StageGroups); pair += 2) {
+    for (int pair = 0; pair < count; pair += 2) {
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int h = pair + i;
-        const uint at = step * kInt8StageGroups + h;
+        const uint at = step * StageGroups + h;
         if (!kInt8Ahead) next = rows(at);
         const uint4 a[2] = {next.t0, next.t1}, b[2] = {weights[h * 64], weights[h * 64 + 1]};
         const float4 sa = next.sa;
@@ -265,8 +274,8 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
         float4 s[Scales][2];
 #pragma unroll
         for (int k = 0; k < Scales; ++k) {
-          s[k][0] = runs[(h * Scales + k) * 8];
-          s[k][1] = runs[(h * Scales + k) * 8 + 4];
+          s[k][0] = float4(runs[(h * Scales + k) * 8]);
+          s[k][1] = float4(runs[(h * Scales + k) * 8 + 4]);
         }
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
@@ -302,8 +311,7 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
       const uint m = row0 + y + f * GGUF_FRAGMENT_ROWS + offset.y;
       if (m >= p.rows) continue;
       const uint n = coord.x + offset.x;
-      if constexpr (kInt8HalfScales<F>)
-        if (kInt8Ahead) sums[f][e] *= 128.0f * F::loadMeta(column + n * F::MetaBytes).g;
+      if constexpr (kInt8HalfScales<F>) sums[f][e] *= 256.0f * F::loadMeta(column + n * F::MetaBytes).g;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + column0 + n;
       output[o] = gguf_epilogue<Ep, Out>(sums[f][e], aux, o);
     }

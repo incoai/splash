@@ -2090,19 +2090,21 @@ and Q4_K and Q5_K codes: small integers under a scale for each 32 or 16 inputs, 
 are exact. The matmuls and folds leave a simdgroup no time to look up the codes of its own 32 rows, so a
 threadgroup of these formats (`kernels/common/gguf_prefill_int8_stage.h`) is up to eight row tiles down
 one column of 32 (`GGUF_PREFILL_INT8_STAGE_TILES`; `ops::int8PrefillStack` spreads a chunk's evenly over
-the fewest threadgroups), whose simdgroups look up 256 inputs of the columns together into one of two
-stages in threadgroup memory while their products run from the other. They multiply activations by row
-tiles (`LinearInput::Int8Tiles`), with a scale for each 32 inputs, which load beside the products of the
-inputs before (`GGUF_CONSTANT_PREFILL_INT8_AHEAD`): 2 to 4% less time on a 32-core M5 Max. Apple11 loads them in
+the fewest threadgroups), whose simdgroups look up 256 inputs of the columns together, or 384 of NVFP4
+(`kInt8StageGroups`), into one of two stages in threadgroup memory while their products run from the other.
+They multiply activations by row tiles (`LinearInput::Int8Tiles`), with a scale for each 32 inputs, which load
+beside the products of the inputs before (`GGUF_CONSTANT_PREFILL_INT8_AHEAD`): 2 to 4% less time on a 32-core M5 Max. Apple11 loads them in
 their turn (`ProjectionCalibration::int8ReadsAhead`): the M6 gained 2 to 3% to 10,240 inputs and lost 3 to 8%
 over 17,408, and under shader validation its sums came out wrong. The sums convert and add in
 fp32 once a scale of the weights, so the inputs that the finest of a projection's scales covers decide
 whether a device takes the tile (`ProjectionCalibration::prefillInt8Inputs`). From 32 on, those formats took 10-31%
 less time than on the bf16 tile at 2048 rows on a 32-core M5 Max. IQ2_XS, IQ2_S and NVFP4 have one for 16: there
 Apple10 starts both products of an activation scale's 32 inputs before it reads either's sums, and converts and adds
-them under one scale of the rows (NVFP4's own scales in halves, its tensor's `g` once at the end), which took NVFP4 6 to
-10%, IQ2_S 4 to 8% and IQ2_XS 2 to 6% less time at 512 and 2,048 rows on a 64-core M5 Ultra; with a fold for each
-product they took as long as in bf16. Below 1,024 rows they keep the bf16 tile (`int8FineFromRows`): at 128 the int8 one
+them under one scale of the rows, which took NVFP4 6 to 10%, IQ2_S 4 to 8% and IQ2_XS 2 to 6% less time at 512 and
+2,048 rows on a 64-core M5 Ultra; with a fold for each product they took as long as in bf16. NVFP4's scales lie in the
+stages in halves, its tensor's `g` left for the end, and the two products add up in half, which can neither overflow
+nor lose more than a fraction of what rounding the rows does (`kInt8HalfScales`); with the longer stage that took
+another 3% off. Below 1,024 rows they keep the bf16 tile (`int8FineFromRows`): at 128 the int8 one
 took 8 to 17% longer even over 39,936 outputs, as many tiles a core as 32 cores have of 19,968, and at 520, whose last
 row tile is mostly empty, IQ2_XS up to 12% over 6,656, though NVFP4 no more than 1%. Q3_K and Q2_K have a
 superblock's scale times small integers: Apple10 looks up their codes times those integers (`Int8Scaled`), exact in
@@ -2110,7 +2112,7 @@ int8, so that only the superblock's scale is left, and folds once for the 64 inp
 (`LinearInput::Int8Tiles64`), in 32 to 37% and 24 to 29% less time. Apple11, on which none of this was measured, keeps
 its fold a scale, and Q3_K and Q2_K in bf16. A chunk of fewer than 24 tiles of 32 rows by 32
 columns a core of looked-up codes keeps the bf16 tiles, as cores would idle, and so does a projection in
-IQ4_NL or NVFP4 whose rows end within a stage. Q4_K's and Q5_K's mins, one
+IQ4_NL or NVFP4 whose rows are not whole 256s of inputs. Q4_K's and Q5_K's mins, one
 for each 32 inputs, and Q2_K's, one for 16, multiply the rows' scaled sums of codes, which the quantizer writes past
 the scales, in one fp16 product for every 512 inputs or 256 (`int8_stage_mins`). On rows of mostly one sign, where
 the mins nearly cancel the codes, as in weights quantized from values around zero, that product leaves the tile up

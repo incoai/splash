@@ -156,7 +156,7 @@ kernel void gguf_prefill_int8_q80_l(
       constant GgufPrefillInt8Params &params [[buffer(13)]], uint at [[threadgroup_position_in_grid]],                 \
       ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) {               \
     typedef typename QuantFormatOf<F>::type Format;                                                                    \
-    threadgroup Int8WeightStage<kInt8StageScales<Format>> stages[2];                                                   \
+    threadgroup Int8WeightStage<Format> stages[2];                                                                     \
     constant GgufPrefillSegmentsParams &p = params.segments;                                                           \
     const uint stack = params.stack,                                                                                   \
                rows = (p.rows + GGUF_PREFILL_INT8_ROWS * stack - 1) / (GGUF_PREFILL_INT8_ROWS * stack),                \

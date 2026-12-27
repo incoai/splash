@@ -185,9 +185,11 @@ static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters a
 // The quantize kernel's threadgroup: this many simdgroups, each a pair of groups over this many rows.
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
 #define GGUF_PREFILL_INT8_QUANTIZE_ROWS 4u
-// The most row tiles a threadgroup looks codes up for, and the inputs it looks up at a time.
+// The most row tiles a threadgroup looks codes up for, and the inputs it looks up at a time: a projection's are a
+// multiple of the first, and NVFP4 takes the second (kInt8StageGroups).
 #define GGUF_PREFILL_INT8_STAGE_TILES 8u
 #define GGUF_PREFILL_INT8_STAGE_INPUTS 256u
+#define GGUF_PREFILL_INT8_LONG_STAGE_INPUTS 384u
 // The most row tiles a threadgroup of the byte formats stacks, on both columns of a column tile.
 #define GGUF_PREFILL_INT8_BYTE_TILES 4u
 // The most simdgroups that share a tile.
