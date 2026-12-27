@@ -72,6 +72,7 @@ class MainTests(unittest.TestCase):
 
     VOCABULARY = 60
     CAP = 30.0
+    MARGIN = 2.0
     P, C = draft_golden.POSITIONS, draft_golden.CANDIDATES
 
     def golden(self, directory: Path) -> dict:
@@ -99,7 +100,7 @@ class MainTests(unittest.TestCase):
             "selector_capped": draft_golden.softcap(values, self.CAP).astype(
                 np.float32
             )[None],
-            "selector_margin": np.full((1, self.P), 2.0, np.float32),
+            "selector_margin": np.full((1, self.P), self.MARGIN, np.float32),
             "proposals": proposals[None],
         }
         write_safetensors(directory / "prompt.safetensors", tensors)
@@ -210,6 +211,29 @@ class MainTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("draft golden: passed", output)
         self.assertIn("unary max |d| 0.000", output)
+
+    def test_nonfinite_draft_scores_fail_even_when_the_proposal_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for field in ("unary", "edges"):
+                with self.subTest(field=field):
+                    lattice = self.golden(Path(directory))
+                    lattice[field][0] = float("nan")
+                    status, output = self.run_main(lattice)
+                    self.assertEqual(status, 1, output)
+                    self.assertIn("non-finite", output)
+
+    def test_the_anchor_has_only_one_predecessor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lattice = self.golden(Path(directory))
+        lattice["edges"][self.C] = float("nan")
+        status, output = self.run_main(lattice)
+        self.assertEqual(status, 0, output)
+
+    def test_nonfinite_reference_margin_cannot_skip_a_proposal(self):
+        with mock.patch.object(self, "MARGIN", float("nan")):
+            status, output = self.run_main({})
+        self.assertEqual(status, 1, output)
+        self.assertIn("non-finite", output)
 
     def test_a_close_candidate_at_the_cutoff_must_still_be_distinct(self):
         with tempfile.TemporaryDirectory() as directory:
