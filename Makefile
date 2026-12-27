@@ -271,6 +271,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/BlockIndexer.cpp \
 	runtime/ops/TokenAttention.cpp \
 	runtime/ops/TokenIndexer.cpp \
+	runtime/ops/DcBox.cpp \
 	runtime/ops/PagedAttention.cpp \
 	runtime/ops/PageStorage.cpp \
 	runtime/ops/KvSlotFormat.cpp \

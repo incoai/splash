@@ -74,6 +74,7 @@ $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-ungated $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
+$(METAL_TEST_ENV) $T/dc-box $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
 $T/qwen4-kernels $(LIB) bitwise
@@ -259,6 +260,7 @@ $T/gguf-moe-ungated: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_IN
 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=3.16f -DGGUF_MOE_ACTIVATION=ClampedSquare
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
+$T/dc-box: dev/tests/engine/dc_box_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
