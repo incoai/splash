@@ -98,6 +98,13 @@ class LogitCompareTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "lacks 1"):
                 logit_compare.compare(reference, short)
 
+    def test_a_record_of_no_sequence_is_refused(self):
+        for sequence in (-1, len(SEQUENCES)):
+            with self.subTest(sequence=sequence), TemporaryDirectory() as directory:
+                bad = dump(Path(directory) / "bad", [(sequence, 1)], self.ROWS[:1])
+                with self.assertRaisesRegex(ValueError, "record 0 names no sequence"):
+                    logit_compare.read_dump(bad)
+
     def test_records_match_by_prefix_in_any_order(self):
         # The second prefix's two most likely tokens are swapped; a constant added to a
         # row changes nothing.
