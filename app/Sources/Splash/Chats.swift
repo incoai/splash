@@ -470,7 +470,7 @@ enum ChatClient {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             throw Failure(errorDescription: message(of: data, for: messages, server: server)
-                ?? HTTPURLResponse.localizedString(forStatusCode: status))
+                ?? FailureText.httpStatus(status))
         }
         struct Count: Decodable { let input_tokens: Int }
         guard let count = try? JSONDecoder().decode(Count.self, from: data), count.input_tokens >= 0 else {
@@ -503,7 +503,7 @@ enum ChatClient {
             var data = Data()
             for try await byte in bytes { data.append(byte) }
             throw Failure(errorDescription: message(of: data, for: messages, server: server)
-                ?? HTTPURLResponse.localizedString(forStatusCode: status))
+                ?? FailureText.httpStatus(status))
         }
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -630,7 +630,7 @@ enum ChatClient {
             let error: Problem?
         }
         let chunk = try JSONDecoder().decode(Chunk.self, from: Data(payload.utf8))
-        if let error = chunk.error { throw Failure(errorDescription: error.message) }
+        if let error = chunk.error { throw Failure(errorDescription: FailureText.chat(error.message)) }
         let choice = chunk.choices?.first
         let progress = chunk.prompt_progress.flatMap { $0.total > 0 ? min(Double($0.processed) / Double($0.total), 1) : nil }
         return .delta(Delta(text: choice?.delta?.content ?? "", reasoning: choice?.delta?.reasoning_content ?? "",
@@ -644,7 +644,7 @@ enum ChatClient {
         struct Body: Decodable { struct Problem: Decodable { let message: String; let code: String? }; let error: Problem }
         guard let problem = try? JSONDecoder().decode(Body.self, from: data).error else { return nil }
         guard problem.code == "context_length_exceeded", problem.message.hasPrefix("prompt exceeds the context window")
-        else { return problem.message }
+        else { return FailureText.chat(problem.message) }
         // A new chat leaves the earlier messages behind; a first message has none to leave.
         let context = server.context.map { L("the model’s %@-token context", ContextLength.figure($0)) } ?? L("the model’s context")
         return messages.count == 1 ? L("This message is longer than %@.", context)

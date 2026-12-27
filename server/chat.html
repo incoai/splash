@@ -322,6 +322,7 @@
       loading: 'Loading…',
       attachmentTooLarge: '{0} is larger than the model’s {1} limit',
       connectionClosed: 'Connection closed early',
+      errorGeneric: 'Something went wrong while generating the reply. Check the server log for details.',
       effortMinimal: 'Minimal',
       effortLow: 'Low',
       effortMedium: 'Medium',
@@ -372,6 +373,7 @@
       loading: '加载中…',
       attachmentTooLarge: '{0} 超过了模型的 {1} 上限',
       connectionClosed: '连接提前断开',
+      errorGeneric: '生成回复时出错。详情见服务器日志。',
       effortMinimal: '最少',
       effortLow: '低',
       effortMedium: '中',
@@ -411,6 +413,12 @@
     const words = translations[locale] ?? translations.en;
     return (words[key] ?? translations.en[key] ?? key)
       .replace(/\{(\d+)\}/g, (_, index) => String(args[index] ?? ''));
+  }
+
+  // Server and browser errors arrive in English. The Chinese page keeps a
+  // Chinese note for them; the original text remains in the server log.
+  function errorText(message) {
+    return locale === 'zh-Hans' && !/[\u3400-\u9fff]/.test(message) ? t('errorGeneric') : message;
   }
 
   // Puts the page's words in the markup that carries them, and names the
@@ -862,7 +870,7 @@
     const stats = document.createElement('div');
     stats.className = 'stats';
     // Why the reply is not whole, or how fast it came.
-    stats.textContent = message.note ? (message.note === 'Stopped' ? t('stopped') : message.note)
+    stats.textContent = message.note ? (message.note === 'Stopped' ? t('stopped') : errorText(message.note))
       : (message.tps ? `${message.tps.toLocaleString(undefined, {maximumFractionDigits: 1})} tok/s` : '');
     stats.hidden = !stats.textContent;
     const copy = document.createElement('button');
@@ -1232,7 +1240,7 @@
         attachments.unshift(...pendingAttachments);
         renderAttachments();
         resize();
-        if (!stopped) addMessage({role: 'assistant', content: error.message}).classList.add('error');
+        if (!stopped) addMessage({role: 'assistant', content: errorText(error.message)}).classList.add('error');
       }
     } finally {
       followResponse = false;

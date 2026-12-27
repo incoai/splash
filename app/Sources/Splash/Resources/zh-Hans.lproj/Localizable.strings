@@ -666,3 +666,11 @@
 "Download a Model…" = "下载模型…";
 "Repository" = "仓库";
 "Images, 1M-token context" = "支持图片，1M token 上下文";
+"The installer reported an error. See the Download Log for details." = "安装程序报告了错误。详情见下载日志。";
+"Splash couldn’t prepare its files. See the server log for details." = "Splash 无法准备所需文件。详情见服务器日志。";
+"Splash can’t serve this model. See the server log for details." = "Splash 无法运行此模型。详情见服务器日志。";
+"The launch settings were refused. See the server log for details." = "启动设置无效。详情见服务器日志。";
+"The value is not valid. See the server log for details." = "设置的值无效。详情见服务器日志。";
+"Splash couldn’t start. See the server log for details." = "Splash 无法启动。详情见服务器日志。";
+"Something went wrong while generating the reply. See the server log for details." = "生成回复时出错。详情见服务器日志。";
+"The server returned an error (HTTP %d). See the server log for details." = "服务器返回了错误（HTTP %1$d）。详情见服务器日志。";

@@ -473,15 +473,15 @@ final class Server {
         case ("upgrade", _):
             return L("Splash is being updated. Wait for the update to finish, then start it again.")
         case ("install", _):
-            return L("Splash couldn’t prepare its files: %@", failure.message)
+            return FailureText.serverInstall(failure.message)
         case ("model", _):
-            return L("Splash can’t serve this model: %@", failure.message)
+            return FailureText.serverModel(failure.message)
         case ("internal", _):
-            return L("It stopped: %@. The log has the details.", failure.message)
+            return FailureText.serverInternal(failure.message)
         case ("configuration", _):
-            return refusedOption(failure.message) ?? failure.message
+            return refusedOption(failure.message) ?? FailureText.serverConfiguration(failure.message)
         default:
-            return failure.message
+            return FailureText.serverUnknown(failure.message)
         }
     }
 
@@ -490,7 +490,7 @@ final class Server {
         guard let refusal = message.wholeMatch(of: /argument (--[a-z0-9-]+): (.+)/),
               let option = LaunchOption.all.first(where: { $0.flag == refusal.1 })
         else { return nil }
-        return L("%@: %@", L(option.title), String(refusal.2))
+        return L("%@: %@", L(option.title), FailureText.configurationDetail(String(refusal.2)))
     }
 
     private func follow(_ pid: pid_t) async {

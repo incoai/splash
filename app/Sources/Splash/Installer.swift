@@ -111,7 +111,7 @@ final class Installer {
         case "auth":
             return L("Hugging Face refused access to %@. Sign in with an account that can read it (hf auth login) and, if the model asks, accept its terms at huggingface.co/%@, then try again.", name, name)
         default:
-            return failure.message
+            return FailureText.installer(failure.message)
         }
     }
 

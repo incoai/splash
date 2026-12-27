@@ -430,7 +430,7 @@ private struct RequestRow: View {
                     Text(L("Run again after the engine restart")).foregroundStyle(.secondary)
                 case .error:
                     Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.system(size: 11))
-                    Text(end.message ?? "").foregroundStyle(.secondary)
+                    Text(end.message.map { FailureText.chat($0) } ?? "").foregroundStyle(.secondary)
                 case .done, .started:
                     Text(tokens(end.output ?? 0))
                     Text(Self.facts(end)).foregroundStyle(.secondary)
