@@ -197,6 +197,10 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item{id, position, 0, pages, 1};
     item.windowTables = windowTables;
+    // The forced token chain can skip the draft. Force the first step to fill the requested lattice.
+    const bool captureDraft = draft && cycle == 0;
+    if (captureDraft)
+      model::RuntimeInstrumentation::forceStepRows(executor, kRows);
     const std::vector<ModelStepResult> results = executor.decode(plan, std::span(&item, 1));
     require(results.size() == 1 && results[0].failure.empty(),
             "decode failed: " + (results.empty() ? std::string("no result") : results[0].failure));
@@ -206,9 +210,11 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     require(emitted.size() == kRows && results[0].outputTokensWithoutKv == 0 &&
                 std::ranges::equal(emitted, tokens.subspan(position, kRows)),
             "decode cycle " + std::to_string(cycle) + " did not retain the forced ids");
-    if (draft && !cycle)
+    if (captureDraft) {
+      model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
       writeDraftLattice(executor, output + "-" + std::to_string(window.end) + ".draft.json", position,
                         tokens[position]);
+    }
     const std::span<const float> rows = model::RuntimeInstrumentation::lastLogits(executor, 0);
     for (uint32_t row = 0; row < kRows; ++row)
       logits.put(1 + cycle * kRows + row, rows.subspan(uint64_t{row} * vocabulary, vocabulary),
