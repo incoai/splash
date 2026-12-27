@@ -380,7 +380,7 @@
 "The model picked serves at most %@; it starts on Auto." = "所选模型最多支持 %1$@；将以“自动”启动。";
 "The models Splash suggests need at least %d GB of memory, and this Mac has %d GB. A smaller model may still run here: download one by its Hugging Face ID, or add model files from this Mac." = "Splash 推荐的模型至少需要 %1$d GB 内存，而这台 Mac 有 %2$d GB。较小的模型仍可能在这里运行：可以按 Hugging Face ID 下载一个，或从这台 Mac 添加模型文件。";
 "The model returned an invalid token count." = "模型返回了无效的 token 数。";
-"The model running answers %d requests at once, which leaves %@ of context; 4 would leave %@." = "正在运行的模型同时回答 %1$d 个请求，留下 %2$@ 上下文；4 个请求会留下 %3$@。";
+"The model running answers %d requests at once, which leaves %@ of context; 4 would leave %@." = "正在运行的模型同时回答 %1$d 个请求，上下文只剩 %2$@；若同时回答 4 个请求，则剩 %3$@。";
 "The model running has the SSD cache off: %@." = "正在运行的模型已关闭 SSD 缓存：%1$@。";
 "The most a request that sets none thinks before its thinking closes." = "未设置上限的请求在思考结束前最多思考的 token 数。";
 "The most memory the model may use, to leave room for other apps. Auto gives it what this Mac can." = "模型最多可使用的内存，以便为其他应用留出空间。“自动”会分配这台 Mac 能提供的量。";
@@ -401,8 +401,8 @@
 "This Mac Only" = "仅这台 Mac";
 "This Mac only, or every network it is on, for other devices to reach the model." = "仅这台 Mac，或它所在的每个网络，以便其他设备访问模型。";
 "This PDF" = "此 PDF";
-"This chat is longer than %@. Start a new chat to continue." = "此对话的长度超过了%1$@。请新建对话以继续。";
-"This message is longer than %@." = "此消息的长度超过了%1$@。";
+"This chat is longer than %@. Start a new chat to continue." = "此对话已超出%1$@。请新建对话以继续。";
+"This message is longer than %@." = "此消息已超出%1$@。";
 "This model can’t read PDFs" = "此模型无法读取 PDF";
 "This model can’t see images" = "此模型无法查看图片";
 "To first token" = "首 token 用时";
@@ -613,7 +613,7 @@
 "This chat’s PDFs have more pages together than the model’s %d. Start a new chat to attach more." = "此对话的 PDF 合计页数超过了模型的 %1$d 页上限。请新建对话以添加更多内容。";
 "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more." = "此对话的附件超过了一条发往模型的消息的大小上限。请新建对话以添加更多内容。";
 "This chat’s images and PDF pages are more than the model’s %d. Start a new chat to attach more." = "此对话的图片和 PDF 页数超过了模型的 %1$d 页上限。请新建对话以添加更多内容。";
-"This removes the model’s files%@ from the Hugging Face cache used by the splash command and other apps. Splash keeps files shared with other models and any drafts or LoRA adapters downloaded separately." = "此操作会从 splash 命令及其他应用所用的 Hugging Face 缓存中移除该模型的文件%1$@。Splash 会保留与其他模型共用的文件，以及单独下载的草稿或 LoRA 适配器。";
+"This removes the model’s files%@ from the Hugging Face cache used by the splash command and other apps. Splash keeps files shared with other models and any drafts or LoRA adapters downloaded separately." = "此操作会从 splash 命令及其他应用所用的 Hugging Face 缓存中移除该模型的文件%1$@。Splash 会保留与其他模型共用的文件，以及单独下载的草稿模型和 LoRA 适配器。";
 "Use Default Chat Template" = "使用默认对话模板";
 "Vision Projector" = "视觉投影器";
 "custom template" = "自定义模板";
@@ -654,7 +654,7 @@
 "Sets how much of the memory budget holds MoE experts. Auto uses what’s left after context. All keeps every expert in memory." = "设置内存预算中用于存放 MoE 专家的部分。“自动”使用上下文之外的剩余内存。“全部”会将所有专家保留在内存中。";
 "Splash reads more vision towers now. %@ it to check whether it can serve images." = "Splash 现在支持更多视觉塔。请%1$@，以检查它能否处理图片。";
 "These" = "这些";
-"This Mac’s memory holds %@, of the %d requests the model running may answer; more wait for memory." = "这台 Mac 的内存可同时容纳 %1$@，而运行中的模型可响应 %2$d 个请求；更多请求需等待内存。";
+"This Mac’s memory holds %@, of the %d requests the model running may answer; more wait for memory." = "这台 Mac 的内存可同时容纳 %1$@，而运行中的模型最多可同时回答 %2$d 个请求；更多请求需等待内存。";
 "This chat isn’t saved: the disk is full or can’t be written" = "此对话未保存：磁盘已满或无法写入。";
 "This chat’s" = "此对话的";
 "This removes %@ from the Hugging Face cache used by the splash command and other apps. Splash keeps files shared with other models and any drafts or LoRA adapters downloaded separately." = "此操作会从 splash 命令及其他应用所用的 Hugging Face 缓存中移除%1$@。Splash 会保留与其他模型共用的文件，以及单独下载的草稿模型和 LoRA 适配器。";
