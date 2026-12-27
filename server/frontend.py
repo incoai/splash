@@ -800,12 +800,24 @@ class Frontend:
                     "enable_thinking and chat_template_kwargs enable_thinking differ",
                 )
             enable_thinking = top_level
+        template_effort = template_kwargs.get("reasoning_effort")
+        if self.chat_format == TEKKEN and template_effort is not None:
+            template_effort = named_effort(template_effort)
+            if template_effort is None:
+                raise APIError(400, "invalid chat_template_kwargs reasoning_effort")
         if self.reasoning_effort is not None:
             # The server's effort replaces everything the request says of reasoning, but only after the checks above, so
             # that a malformed field is still refused.
             reasoning_effort, enable_thinking = self.reasoning_effort, None
             template_kwargs.pop("reasoning_effort", None)
-        template_effort = template_kwargs.get("reasoning_effort")
+            template_effort = None
+        elif self.chat_format == TEKKEN:
+            # Preserve sent_effort so diagnostics can distinguish omission.
+            reasoning_effort = (
+                template_effort
+                or reasoning_effort
+                or self.chat_templates.reasoning["default"]
+            )
         messages, leading, later = _declarations(
             normalize_messages(
                 body.get("messages"),

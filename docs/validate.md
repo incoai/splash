@@ -213,7 +213,8 @@ selection across a prefill boundary. The second check can take over an hour.
 
 The checker places a random code only at the beginning of the prompt. It
 uses the chat token count endpoint to reach exactly 1,048,560 input tokens
-and reserves 16 for the answer. A pass requires the exact code, full prefill
+and reserves 16 for the answer. It sets effort to `none` for both the token
+count and the chat request. A pass requires the exact code, full prefill
 progress, matching prompt usage, a stop event and the final `[DONE]` marker.
 
 ## Release check

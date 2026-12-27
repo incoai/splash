@@ -17,11 +17,12 @@ from mistral_common.protocol.instruct.validator import MistralRequestValidatorV1
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from mistral_common.tokens.tokenizers.image import ImageEncoding
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+from mistral_common.tokens.tokenizers.model_settings_builder import ModelSettingsBuilder
 from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 from tiktoken import Encoding
 from tokenizers import Tokenizer, decoders, models
 
-from .chat_format import TEKKEN, TEKKEN_AFTER_TOOL
+from .chat_format import REASONING_EFFORTS, TEKKEN, TEKKEN_AFTER_TOOL
 from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
 from .frontend import Prompt, RenderedPrompt, _head_tokens
@@ -31,6 +32,23 @@ def _placeholder(_chunk):
     # Splash has validated the data URL. Keep the pixels in its image cache
     # until the engine requests them, just as for Jinja prompts.
     return ImageEncoding(tokens=[10], image=np.empty(0))
+
+
+def _reasoning_from_settings(settings):
+    """Use the runtime builder's validation for install records too."""
+    if not isinstance(settings, ModelSettingsBuilder):
+        settings = ModelSettingsBuilder.model_validate(settings)
+    effort = settings.reasoning_effort
+    default = effort.default if effort and effort.default != "none" else None
+    return {
+        "thinks": default is not None,
+        "default": default,
+        "efforts": [
+            name
+            for name in REASONING_EFFORTS
+            if name != "none" and effort and name in effort.values
+        ],
+    }
 
 
 class _TekkenValidator(MistralRequestValidatorV15):
@@ -120,15 +138,27 @@ class Tekken:
     reads_response_format = False
     needs_tool_call_id = True
     thinking_end = None
-    effort_names = {
+    _aliases = {
         "minimal": "low",
-        "low": "low",
         "medium": "high",
-        "high": "high",
         "xhigh": "max",
-        "max": "max",
     }
-    reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
+
+    @staticmethod
+    def reasoning_from_file(path):
+        """Read reasoning metadata without constructing the tokenizer."""
+        from install import models
+
+        return _reasoning_from_settings(
+            models.read_json(Path(path)).get("model_settings_builder")
+        )
+
+    @staticmethod
+    def reasoning_from_mlx():
+        """The settings of the Tekken file generated for an MLX tokenizer."""
+        from install import gguf
+
+        return _reasoning_from_settings(gguf.TEKKEN_MODEL_SETTINGS)
 
     def __init__(self, path: Path):
         mistral = (
@@ -143,6 +173,19 @@ class Tekken:
             or tok.num_special_tokens != 1000
         ):
             raise ValueError("expected Tekken v15 with 1000 special tokens")
+        settings = tok.model_settings_builder
+        if settings is None:
+            raise ValueError("expected Tekken v15 model_settings_builder")
+        self.reasoning = _reasoning_from_settings(settings)
+        efforts = self.reasoning["efforts"]
+        self.effort_names = {
+            alias: level for alias, level in self._aliases.items() if level in efforts
+        } | {level: level for level in efforts}
+        # Nano has no "none" setting. Close the block with its lowest legal level.
+        field = settings.reasoning_effort
+        self._off_level = None
+        if field is not None:
+            self._off_level = "none" if "none" in field.values else efforts[0]
         self.mistral = MistralTokenizer(
             mistral.instruct_tokenizer,
             validator=_TekkenValidator(mode=mistral.mode),
@@ -242,13 +285,25 @@ class Tekken:
         return self.render(prompt, deadline, self._turn_openings, True, [])
 
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
-        effort = prompt.template_effort or prompt.reasoning_effort or "none"
+        effort = (
+            prompt.template_effort
+            or prompt.reasoning_effort
+            or self.reasoning["default"]
+            or "none"
+        )
         thinking = (
             effort != "none"
             if prompt.enable_thinking is None
             else prompt.enable_thinking
         )
-        level = self.effort_names.get(effort, "low") if thinking else "low"
+        level = self._off_level
+        if thinking:
+            level = self.effort_names.get(effort)
+            if effort in (None, "none") and self.reasoning["efforts"]:
+                # An explicit enable_thinking can turn an off default back on.
+                level = self.reasoning["efforts"][0]
+            if level is None:
+                raise APIError(400, "unsupported reasoning_effort for this tokenizer")
         remaining_request_time(deadline)
         try:
             messages = []

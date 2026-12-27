@@ -1556,7 +1556,15 @@ def _reasoning(family, files):
     if "tokenizer/tekken.json" in files or "target/params.json" in files:
         from server.tekken import Tekken
 
-        return Tekken.reasoning
+        try:
+            if "tokenizer/tekken.json" in files:
+                return Tekken.reasoning_from_file(files["tokenizer/tekken.json"])
+            if "tokenizer/tokenizer.json" in files:
+                # MLX conversion reconstructs the same Tekken settings in memory.
+                return Tekken.reasoning_from_mlx()
+        except (models.ModelError, ValueError):
+            return None
+        return None
     with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
         try:
             assembly.link_files(files, Path(scratch))
@@ -1571,8 +1579,23 @@ def _reasoning(family, files):
 OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
+def _tekken_reasoning_update(installed):
+    # Earlier Tekken records always advertised this fixed value. No tokenizer
+    # or weight files changed, so only these records need to be published again.
+    files = installed["files"]
+    if "tokenizer/tekken.json" not in files and "target/params.json" not in files:
+        return None
+    old = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
+    if installed.get("reasoning") != old:
+        return None
+    # Keep the record if the checkpoint declares "none" or cannot be read.
+    paths = {name: Path(entry["path"]) for name, entry in files.items()}
+    current = _reasoning(installed["family"], paths)
+    return current if current != old else None
+
+
 def bring_records_current(models_root, first=None):
-    """Publish again, without the Hub, each installation whose record lacks OPTION_KEYS,
+    """Publish again, without the Hub, each installation with outdated options,
     the model first's before the others."""
     models_root = Path(models_root).resolve()
     stale = []
@@ -1580,7 +1603,9 @@ def bring_records_current(models_root, first=None):
         with suppress(models.ModelError, OSError):
             installed = assembly.verify(link)
             if not OPTION_KEYS <= installed.keys():
-                stale.append((link, installed))
+                stale.append((link, installed, None))
+            elif (reasoning := _tekken_reasoning_update(installed)) is not None:
+                stale.append((link, installed, {"reasoning": reasoning}))
     stale.sort(key=lambda found: found[1]["model"] != first)
 
     def options(installed):
@@ -1592,9 +1617,9 @@ def bring_records_current(models_root, first=None):
             "reasoning": _reasoning(installed["family"], files),
         }
 
-    for link, installed in stale:
+    for link, installed, update in stale:
         with suppress(models.ModelError, OSError):
-            said = options(installed)
+            said = update if update is not None else options(installed)
             with models.installation_lock(models_root):
                 # Read again under the lock: another installation may have
                 # replaced it, and its files are checked as it is built.
@@ -1692,7 +1717,7 @@ def _file_records(previous, paths):
 
 def _changes(installed, family, draft):
     """What a start changes in a verified assembly of the installed commit: its draft,
-    its GGUF metadata, or the OPTION_KEYS its record lacks."""
+    its GGUF metadata, or its recorded options."""
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
@@ -1715,9 +1740,9 @@ def _changes(installed, family, draft):
     ] != assembly.metadata_key(installed["files"]):
         changes.append("the GGUF metadata adapter changed")
     if not OPTION_KEYS <= installed.keys():
-        # An assembly made before 1.7.4: assembled again from its snapshots,
-        # its record says what the app offers of --weights and of Thinking.
         changes.append("its record gains what the app offers its options by")
+    elif _tekken_reasoning_update(installed) is not None:
+        changes.append("its record now uses the tokenizer's reasoning default")
     return changes
 
 
