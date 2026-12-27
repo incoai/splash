@@ -1836,7 +1836,10 @@ void NemoChonk::inspectDraft(const std::filesystem::path &configPath) {
 void NemoChonk::validateFiles(const std::filesystem::path &directory,
                               const std::optional<std::filesystem::path> &draftDirectory, bool vision) {
   const bool externalDraft = draftDirectory.has_value();
-  if (externalDraft) static_cast<void>(readDraftConfig(*draftDirectory / "config.json"));
+  if (externalDraft) {
+    const NemoDraftConfig cfg = readDraftConfig(*draftDirectory / "config.json");
+    static_cast<void>(draftImageBytes(*draftDirectory, cfg.layout));
+  }
   std::error_code error;
   if (std::filesystem::is_regular_file(directory / "params.json", error)) {
     const bool mlx = checkParameters(directory, vision);

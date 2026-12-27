@@ -5,6 +5,7 @@
 #include "TestFiles.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/NemoChonk.hpp"
 #include "model/WeightSource.hpp"
 
 #include <cstdlib>
@@ -500,6 +501,81 @@ void testRefusals() {
   require(threwModelRoot, "truncated resident params.json did not throw ModelRootError");
 }
 
+// Resident file prevalidation checks target files and external DFlash2 draft
+// checkpoints on CPU, independent of Metal availability or physical memory.
+void testResidentValidateFiles() {
+  const test::TemporaryDirectory resident("splash-resident-validate-files");
+  const auto target = resident.path() / "target";
+  const auto draft = resident.path() / "draft";
+  std::filesystem::create_directories(target);
+  std::filesystem::create_directories(draft);
+
+  // Valid GGUF v3 header with no metadata or tensors.
+  {
+    std::ofstream gguf(target / "model.gguf", std::ios::binary);
+    const char header[24] = {'G', 'G', 'U', 'F', 3, 0, 0, 0};
+    gguf.write(header, sizeof(header));
+  }
+  rejects([&] { model::NemoChonk::validateFiles(target, std::nullopt, false); }, "",
+          "minimal GGUF header without tensors passed resident prevalidation");
+
+  // Valid GGUF v3 header declaring one 1024-byte F32 tensor whose payload runs past EOF.
+  {
+    std::ofstream gguf(target / "model.gguf", std::ios::binary | std::ios::trunc);
+    const auto writeU32 = [&](uint32_t v) { gguf.write(reinterpret_cast<const char *>(&v), sizeof(v)); };
+    const auto writeU64 = [&](uint64_t v) { gguf.write(reinterpret_cast<const char *>(&v), sizeof(v)); };
+    gguf.write("GGUF", 4);
+    writeU32(3);
+    writeU64(1);
+    writeU64(0);
+    writeU64(1);
+    gguf.write("x", 1);
+    writeU32(1);
+    writeU64(256);
+    writeU32(0);
+    writeU64(0);
+  }
+  rejects([&] { model::NemoChonk::validateFiles(target, std::nullopt, false); }, "",
+          "GGUF with truncated tensor payload passed resident prevalidation");
+
+  // Valid DFlash2 draft config.json with missing, empty, or truncated safetensors weights
+  // must fail during prevalidation before memory admission.
+  test::writeFile(draft / "config.json",
+                  R"({"architectures":["DFlash2DraftModel"],"hidden_size":3072,"vocab_size":262144,)"
+                  R"("head_dim":128,"sliding_window":2048,"rms_norm_eps":1e-6,"hidden_act":"silu",)"
+                  R"("attention_bias":false,"tie_word_embeddings":false,"num_hidden_layers":5,)"
+                  R"("intermediate_size":6144,"num_attention_heads":16,"num_key_value_heads":2,)"
+                  R"("is_causal":false,"layer_types":["sliding_attention","sliding_attention",)"
+                  R"("sliding_attention","sliding_attention","sliding_attention"],)"
+                  R"("rope_parameters":{"rope_type":"default","rope_theta":10000.0},)"
+                  R"("dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,)"
+                  R"("selector_rank":256,"selector_top_k":16,"mask_token_id":500,)"
+                  R"("target_layer_ids":[5,21,39,57,72]}})");
+
+  rejects([&] { model::NemoChonk::validateFiles(target, draft, false); }, "safetensors",
+          "valid draft config with missing safetensors weights passed resident prevalidation");
+
+  {
+    std::ofstream st(draft / "model.safetensors", std::ios::binary | std::ios::trunc);
+    const uint64_t headerLen = 2;
+    st.write(reinterpret_cast<const char *>(&headerLen), sizeof(headerLen));
+    st.write("{}", 2);
+  }
+  rejects([&] { model::NemoChonk::validateFiles(target, draft, false); }, "layers.0.input_layernorm.weight",
+          "valid draft config with empty safetensors weights passed resident prevalidation");
+
+  {
+    std::ofstream st(draft / "model.safetensors", std::ios::binary | std::ios::trunc);
+    const std::string header =
+        R"({"layers.0.input_layernorm.weight":{"dtype":"BF16","shape":[3072],"data_offsets":[0,6144]}})";
+    const uint64_t headerLen = header.size();
+    st.write(reinterpret_cast<const char *>(&headerLen), sizeof(headerLen));
+    st.write(header.data(), static_cast<std::streamsize>(header.size()));
+  }
+  rejects([&] { model::NemoChonk::validateFiles(target, draft, false); }, "safetensors",
+          "valid draft config with truncated safetensors payload passed resident prevalidation");
+}
+
 } // namespace
 
 // A relaunch of a server started with --max-context keeps it as MAX_CONTEXT
@@ -533,6 +609,7 @@ int main(int argc, char **argv) {
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
     testRefusals();
+    testResidentValidateFiles();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";
     return EXIT_SUCCESS;

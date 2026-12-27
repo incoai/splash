@@ -8,6 +8,7 @@
 #include "engine/Json.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
+#include "engine/ResidentKvMemory.hpp"
 #include "model/ModelDescriptor.hpp"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -242,45 +243,6 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
-class ResidentKvMemory final : public model::WeightMemory {
-public:
-  ResidentKvMemory(engine::KvPool &pool, engine::Cache &cache) noexcept : pool_(pool), cache_(cache) {}
-
-  [[nodiscard]] bool released() const noexcept override {
-    return pool_.allocatedExtents(kv::PageForm::Full) == 0;
-  }
-
-  void release() override {
-    cache_.setWantedChains({});
-    const uint64_t targetBytes = pool_.allocatedBytes();
-    if (!targetBytes) return;
-    engine::VictimQuery query;
-    query.need.bytes = targetBytes;
-    query.lackingBytes = targetBytes;
-    query.rights.units = true;
-    query.rights.inUse = true;
-    query.rights.certainReuse = engine::TakeRights::CertainReuse::All;
-    query.rights.reserves = engine::TakeRights::Reserves::NextExtent;
-    while (const auto victim = cache_.peek(query, nullptr)) {
-      if (!cache_.take(query, *victim).gave()) break;
-    }
-    static_cast<void>(cache_.releaseEmptyExtents(false));
-  }
-
-  [[nodiscard]] bool restore(const metal::AllocationAdmission &) override {
-    const metal::AllocationResult restored = pool_.fillRunway(kv::PageForm::Full);
-    if (!restored)
-      throw metal::MetalAllocationError(
-          "unable to restore KV history: " + std::string(metal::allocationFailureName(restored.failure)),
-          restored.failure);
-    return true;
-  }
-
-private:
-  engine::KvPool &pool_;
-  engine::Cache &cache_;
-};
-
 // Owns a resident target's runtime so startup completes before Ready, matching ServingRuntime.
 struct ResidentRuntime final {
   std::unique_ptr<metal::MetalBackend> backend;
@@ -288,7 +250,7 @@ struct ResidentRuntime final {
   std::unique_ptr<engine::ResidentModel> target;
   std::unique_ptr<engine::KvPool> pool;
   std::unique_ptr<engine::Cache> cache;
-  std::unique_ptr<ResidentKvMemory> kvMemory;
+  std::unique_ptr<engine::ResidentKvMemory> kvMemory;
   std::unique_ptr<engine::NativeRuntime> loop;
   std::unique_ptr<engine::MemoryControl> control;
   protocol::ReadyEvent ready;

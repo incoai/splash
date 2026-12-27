@@ -10,6 +10,7 @@
 #include "engine/MemoryControl.hpp"
 #include "engine/NativeRuntime.hpp"
 #include "engine/ReleasableMemory.hpp"
+#include "engine/ResidentKvMemory.hpp"
 #include "engine/WriteBehind.hpp"
 
 #include <algorithm>
@@ -925,38 +926,20 @@ void testRestoreTakesTheFloorWhateverTheHostSpares() {
   }
 }
 
-// Resident-style weight + KV release (matching ResidentKvMemory in main.mm) drains cached prefix pages and states on
-// ReleaseRequestFrame, restores cleanly on the next request, and reuses the shared prefix across identical prompts and
-// a changed-ending follow-up: cached prefix tokens follow 0 -> 2720 -> 0 -> 2720 -> 2720.
+// Resident-style weight + KV release (using production engine::ResidentKvMemory) drains cached prefix pages and states
+// on ReleaseRequestFrame, restores cleanly on the next request, and reuses the shared prefix across identical prompts
+// and a changed-ending follow-up: cached prefix tokens follow 0 -> 2720 -> 0 -> 2720 -> 2720.
 void testReleaseRequestDrainsCacheAndReusesAfterReload() {
   struct ResidentCombinedMemory final : model::WeightMemory {
     Weights weights;
-    KvPool *pool = nullptr;
-    Cache *cache = nullptr;
+    std::optional<ResidentKvMemory> kvMemory;
     uint32_t kvRestores = 0;
 
     [[nodiscard]] bool released() const noexcept override {
-      return weights.released() || (pool && pool->allocatedExtents(kv::PageForm::Full) == 0);
+      return weights.released() || (kvMemory && kvMemory->released());
     }
     void release() override {
-      if (pool && cache) {
-        cache->setWantedChains({});
-        const uint64_t targetBytes = pool->allocatedBytes();
-        if (targetBytes) {
-          VictimQuery query;
-          query.need.bytes = targetBytes;
-          query.lackingBytes = targetBytes;
-          query.rights.units = true;
-          query.rights.inUse = true;
-          query.rights.certainReuse = TakeRights::CertainReuse::All;
-          query.rights.reserves = TakeRights::Reserves::NextExtent;
-          while (const auto victim = cache->peek(query, nullptr)) {
-            if (!cache->take(query, *victim).gave())
-              break;
-          }
-          static_cast<void>(cache->releaseEmptyExtents(false));
-        }
-      }
+      if (kvMemory) kvMemory->release();
       weights.release();
     }
     bool restore(const metal::AllocationAdmission &admit) override {
@@ -965,10 +948,8 @@ void testReleaseRequestDrainsCacheAndReusesAfterReload() {
           return false;
         return !released();
       }
-      if (pool && pool->allocatedExtents(kv::PageForm::Full) == 0) {
-        const metal::AllocationResult restored = pool->fillRunway(kv::PageForm::Full);
-        if (!restored)
-          throw metal::MetalAllocationError("unable to restore KV history", restored.failure);
+      if (kvMemory && kvMemory->released()) {
+        static_cast<void>(kvMemory->restore(admit));
         ++kvRestores;
       }
       return !released();
@@ -984,8 +965,7 @@ void testReleaseRequestDrainsCacheAndReusesAfterReload() {
   protocol::ProtocolLimits limits;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = 4096;
   LoopFixture fixture(config, {.pages = 128, .extentPages = 128, .runwayPages = 128}, limits);
-  memory.pool = &fixture.pool;
-  memory.cache = &fixture.cache;
+  memory.kvMemory.emplace(fixture.pool, fixture.cache);
   fixture.executor.kv = &fixture.storage;
   fixture.executor.decodeStateCaptures = false;
 

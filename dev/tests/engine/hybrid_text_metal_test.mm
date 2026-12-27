@@ -3,6 +3,7 @@
 #include "TestChecks.hpp"
 #include "engine/Cache.hpp"
 #include "engine/KvPool.hpp"
+#include "engine/ResidentKvMemory.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/abi/DeltaProduct.h"
 #include "metal/abi/LatentExperts.h"
@@ -2522,35 +2523,7 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
     ResidentDecoder fullDec(backend, directory, 256, 0, 1, true, {floor, floor});
     splash::engine::KvPool pool(fullDec, fullDec.pageCount());
     splash::engine::Cache cache(pool, nullptr, {});
-    struct LocalKvMemory final : splash::model::WeightMemory {
-      splash::engine::KvPool &pool;
-      splash::engine::Cache &cache;
-      LocalKvMemory(splash::engine::KvPool &p, splash::engine::Cache &c) noexcept : pool(p), cache(c) {}
-      [[nodiscard]] bool released() const noexcept override {
-        return pool.allocatedExtents(splash::kv::PageForm::Full) == 0;
-      }
-      void release() override {
-        cache.setWantedChains({});
-        const uint64_t targetBytes = pool.allocatedBytes();
-        if (!targetBytes) return;
-        splash::engine::VictimQuery query;
-        query.need.bytes = targetBytes;
-        query.lackingBytes = targetBytes;
-        query.rights.units = true;
-        query.rights.inUse = true;
-        query.rights.certainReuse = splash::engine::TakeRights::CertainReuse::All;
-        query.rights.reserves = splash::engine::TakeRights::Reserves::NextExtent;
-        while (const auto victim = cache.peek(query, nullptr)) {
-          if (!cache.take(query, *victim).gave()) break;
-        }
-        static_cast<void>(cache.releaseEmptyExtents(false));
-      }
-      [[nodiscard]] bool restore(const AllocationAdmission &) override {
-        const AllocationResult restored = pool.fillRunway(splash::kv::PageForm::Full);
-        if (!restored) throw MetalAllocationError("unable to restore KV history", restored.failure);
-        return true;
-      }
-    } kvMem(pool, cache);
+    splash::engine::ResidentKvMemory kvMem(pool, cache);
     fullDec.setKvMemory(&kvMem);
 
     constexpr uint32_t kPrefixTokens = 64u;

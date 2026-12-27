@@ -21,6 +21,40 @@ TRUNCATED_TENSOR_GGUF = (
     + b"x"
     + struct.pack("<IQIQ", 1, 256, 0, 0)
 )
+VALID_DFLASH2_CONFIG = {
+    "architectures": ["DFlash2DraftModel"],
+    "hidden_size": 3072,
+    "vocab_size": 262144,
+    "head_dim": 128,
+    "sliding_window": 2048,
+    "rms_norm_eps": 1e-6,
+    "hidden_act": "silu",
+    "attention_bias": False,
+    "tie_word_embeddings": False,
+    "num_hidden_layers": 5,
+    "intermediate_size": 6144,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "is_causal": False,
+    "layer_types": ["sliding_attention"] * 5,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+    "dflash_config": {
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "mask_token_id": 500,
+        "target_layer_ids": [5, 21, 39, 57, 72],
+    },
+}
+# The minimal non-Q8 GGUF fixture plus 8 GiB explicit experts and external draft needs ~22 GiB of
+# Metal working set; require at least 36 GiB physical memory so automatic budget passes on this host.
+MIN_PHYSICAL_MEMORY_FOR_LOADER_INTEGRATION = 36 << 30
+
+
+def _physical_memory_bytes() -> int:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
 
 
 def _has_supported_metal() -> bool:
@@ -127,7 +161,7 @@ class ResidentStartFailedTests(unittest.TestCase):
             self.assertIsInstance(events[0], wire.StartFailedEvent)
             self.assertIs(events[0].kind, wire.StartFailureKind.MODEL)
 
-    def test_memory_cap_and_loader_errors_emit_expected_start_failed(self):
+    def test_tight_memory_caps_emit_memory_budget_start_failed(self):
         if not _has_supported_metal():
             self.skipTest("supported Apple Silicon Metal device required")
 
@@ -138,7 +172,8 @@ class ResidentStartFailedTests(unittest.TestCase):
             root = _make_resident_root(base)
             target = root / "target"
 
-            # Tight memory caps on both a valid GGUF header and a safetensors root.
+            # Tight memory caps on both a valid GGUF header (including explicit --expert-memory)
+            # and a safetensors root.
             cases = [
                 ("gguf-512m", "model.gguf", MINIMAL_GGUF_HEADER, 512 << 20, []),
                 ("gguf-2g", "model.gguf", MINIMAL_GGUF_HEADER, 2 << 30, []),
@@ -148,6 +183,13 @@ class ResidentStartFailedTests(unittest.TestCase):
                     MINIMAL_GGUF_HEADER,
                     512 << 20,
                     ["--expert-memory", "off"],
+                ),
+                (
+                    "gguf-512m-8g-experts",
+                    "model.gguf",
+                    MINIMAL_GGUF_HEADER,
+                    512 << 20,
+                    ["--expert-memory", str(8 << 30)],
                 ),
                 ("safetensors-512m", "params.json", b'{"dim": 4096}', 512 << 20, []),
                 ("safetensors-2g", "params.json", b'{"dim": 4096}', 2 << 30, []),
@@ -167,6 +209,21 @@ class ResidentStartFailedTests(unittest.TestCase):
                     self.assertEqual(event.budget_bytes, cap)
                     self.assertGreater(event.required_bytes, cap)
                     self.assertEqual(event.plan_context_tokens, 0)
+
+    def test_loader_errors_emit_model_start_failed_when_budget_fits(self):
+        if not _has_supported_metal():
+            self.skipTest("supported Apple Silicon Metal device required")
+        if _physical_memory_bytes() < MIN_PHYSICAL_MEMORY_FOR_LOADER_INTEGRATION:
+            self.skipTest(
+                "at least 36 GiB physical memory required for resident auto-budget loader integration"
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            home.mkdir()
+            root = _make_resident_root(base)
+            target = root / "target"
 
             # Valid GGUF headers with missing metadata/tensors or truncated tensor payload fail as MODEL
             # immediately without waiting in the startup memory retry window.
@@ -194,6 +251,37 @@ class ResidentStartFailedTests(unittest.TestCase):
                     event = events[0]
                     self.assertIsInstance(event, wire.StartFailedEvent)
                     self.assertIs(event.kind, wire.StartFailureKind.MODEL)
+
+            # Valid external DFlash2 draft config with missing or empty draft safetensors weights
+            # must also fail as MODEL during prevalidation before memory admission.
+            draft = root / "draft"
+            draft.mkdir()
+            (draft / "config.json").write_text(json.dumps(VALID_DFLASH2_CONFIG))
+            (target / "model.gguf").write_bytes(MINIMAL_GGUF_HEADER)
+
+            for label, draft_weights, expected_fragment in (
+                ("draft-missing-weights", None, b"safetensors"),
+                (
+                    "draft-empty-weights",
+                    (2).to_bytes(8, "little") + b"{}",
+                    b"layers.0.input_layernorm.weight",
+                ),
+            ):
+                with self.subTest(case=label):
+                    weights_path = draft / "model.safetensors"
+                    if weights_path.exists():
+                        weights_path.unlink()
+                    if draft_weights is not None:
+                        weights_path.write_bytes(draft_weights)
+                    rc, events, _ = _probe(
+                        root, home, ["8192", "auto", "--expert-memory", str(8 << 30)]
+                    )
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(len(events), 1)
+                    event = events[0]
+                    self.assertIsInstance(event, wire.StartFailedEvent)
+                    self.assertIs(event.kind, wire.StartFailureKind.MODEL)
+                    self.assertIn(expected_fragment, event.message)
 
 
 if __name__ == "__main__":
