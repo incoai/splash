@@ -63,7 +63,7 @@ class Element {
 const tabs = new Map();
 
 function createChat(storage = new Map(), writable = true, models = null,
-                    crypto = require('node:crypto').webcrypto) {
+                    crypto = require('node:crypto').webcrypto, languages) {
   const elements = {};
   const requests = [];
   const modelRequests = [];
@@ -120,7 +120,7 @@ function createChat(storage = new Map(), writable = true, models = null,
       context.scrollY = Math.min(options.top, viewport.scrollHeight - 800);
     },
     AbortController, TextDecoder, Uint8Array, console, FileReader,
-    navigator: {clipboard},
+    navigator: {clipboard, ...(languages ? {languages} : {})},
     confirm(message) { dialog.messages.push(message); return dialog.accept; },
     setTimeout: callback => { timers.push(callback); },
     atob: value => Buffer.from(value, 'base64').toString('binary'),
@@ -461,6 +461,30 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
     assert.equal(chat.requests[0].body.reasoning_effort, 'low');
     assert.equal(storage.get('splash-thinking-effort'), 'low');
   }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_the_chat_page_speaks_the_browsers_language_and_can_switch(self):
+        self.run_chat(r"""
+(async () => {
+  const storage = new Map();
+  const chat = createChat(storage, true, null, undefined, ['zh-CN', 'en']);
+  assert.equal(chat.elements['language-select'].value, 'zh-Hans');
+  assert.equal(chat.elements.chat.children[0].textContent, '有什么可以帮你的？');
+  // The effort menu, from the markup while the server is offline, speaks too.
+  assert.deepEqual(effortMenu(chat), [['', '自动'], ['none', '关闭']]);
+  // A direction picked here outranks the browser on the next load.
+  chat.elements['language-select'].value = 'en';
+  chat.elements['language-select'].handlers.change();
+  assert.equal(storage.get('splash-language'), 'en');
+  assert.equal(chat.elements.chat.children[0].textContent, 'How can I help?');
+  const english = createChat(new Map([['splash-language', 'en']]), true, null, undefined, ['zh-CN']);
+  assert.equal(english.elements['language-select'].value, 'en');
+  assert.equal(english.elements.chat.children[0].textContent, 'How can I help?');
+  // Traditional Chinese is not Simplified Chinese: it falls through to English.
+  const traditional = createChat(new Map(), true, null, undefined, ['zh-Hant-TW']);
+  assert.equal(traditional.elements['language-select'].value, 'en');
+  assert.equal(traditional.elements.chat.children[0].textContent, 'How can I help?');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
