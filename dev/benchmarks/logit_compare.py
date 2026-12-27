@@ -59,8 +59,13 @@ def read_dump(directory: Path) -> tuple[dict, np.ndarray]:
         tokens = sequences[sequence]
         if not 0 < prefix < len(tokens):
             raise ValueError(f"{directory}: record {row} is no proper prefix")
+        following = tokens[prefix]
+        if not 0 <= following < rows.shape[1]:
+            raise ValueError(
+                f"{directory}: record {row} has next token {following} outside the vocabulary"
+            )
         key = tokens[:prefix]
-        keyed[key, occurrences[key]] = (row, tokens[prefix])
+        keyed[key, occurrences[key]] = (row, following)
         occurrences[key] += 1
     return keyed, rows
 
