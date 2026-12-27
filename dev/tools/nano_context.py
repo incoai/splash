@@ -28,7 +28,10 @@ def prompt_for(endpoint: str, target: int, code: str) -> str:
         prompt = text + " water" * padding + end
         res = requests.post(
             endpoint + "/count_tokens",
-            json={"messages": [{"role": "user", "content": prompt}]},
+            json={
+                "messages": [{"role": "user", "content": prompt}],
+                "reasoning_effort": "none",
+            },
             timeout=120,
         )
         res.raise_for_status()
@@ -65,6 +68,7 @@ def check(port: int, target: int) -> None:
         "model": model["id"],
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": OUTPUT_BUDGET,
+        "reasoning_effort": "none",
         "temperature": 0,
         "stream": True,
         "return_progress": True,

@@ -177,6 +177,86 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(set(draft_record["sources"]), {"target", "draft"})
         self.assertTrue((with_draft.link / "draft/model.safetensors").is_file())
 
+    def test_stale_tekken_reasoning_refreshes_once_from_the_checkpoint(self):
+        efforts = ["low", "high", "max"]
+
+        def checkpoint(path):
+            path.mkdir(parents=True)
+            (path / "params.json").write_text('{"vocab_size": 262144}')
+            setting = dict(
+                type="enum", accepts_none=True, default="max", values=efforts
+            )
+            (path / "tekken.json").write_text(
+                json.dumps({"model_settings_builder": {"reasoning_effort": setting}})
+            )
+            (path / "consolidated.safetensors").write_bytes(
+                (2).to_bytes(8, "little") + b"{}"
+            )
+
+        fake = FakeHub(self, self.cache)
+        chosen = selection(self.root, "someone/preview")
+        fake.publish(chosen.repo_id, "a" * 40, checkpoint)
+        family = families.named("NemoChonk-Nano-95B-A7B")
+        old = {"thinks": False, "default": None, "efforts": efforts}
+        with (
+            mock.patch.object(upstream, "check_model", return_value=family),
+            mock.patch.object(upstream, "_reasoning", return_value=old),
+            mock.patch.object(upstream, "_weights_auto_changes", return_value=True),
+        ):
+            self.prepare(chosen)
+        stale = assembly.verify(chosen.link)
+        self.assertTrue(upstream._changes(stale, family, None))
+        fake.requests.clear()
+        fake.downloads.clear()
+        with mock.patch.object(upstream, "_reasoning", return_value=None):
+            self.assertFalse(upstream._changes(stale, family, None))
+            upstream.bring_records_current(chosen.models_root)
+            self.assertEqual(assembly.verify(chosen.link), stale)
+        with mock.patch.object(upstream, "_weights_auto_changes") as weights:
+            upstream.bring_records_current(chosen.models_root)
+            weights.assert_not_called()
+        current = assembly.verify(chosen.link)
+        self.assertEqual(
+            current["reasoning"], {"thinks": True, "default": "max", "efforts": efforts}
+        )
+        self.assertEqual(current, stale | {"reasoning": current["reasoning"]})
+        self.assertFalse(upstream._changes(current, family, None))
+        with mock.patch.object(assembly, "build") as build:
+            upstream.bring_records_current(chosen.models_root)
+            build.assert_not_called()
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+
+    def test_incomplete_tekken_settings_do_not_publish_a_default(self):
+        path = self.root / "tekken.json"
+        for settings in (
+            None,
+            {"reasoning_effort": {"default": "high", "values": ["low"]}},
+        ):
+            with self.subTest(settings=settings):
+                path.write_text(json.dumps({"model_settings_builder": settings}))
+                self.assertIsNone(
+                    upstream._reasoning(
+                        "NemoChonk-Nano-95B-A7B", {"tokenizer/tekken.json": path}
+                    )
+                )
+
+    def test_tekken_with_an_actual_off_default_is_current(self):
+        path = self.root / "tekken.json"
+        efforts = ["low", "high", "max"]
+        setting = dict(
+            type="enum", accepts_none=True, default="none", values=["none", *efforts]
+        )
+        path.write_text(
+            json.dumps({"model_settings_builder": {"reasoning_effort": setting}})
+        )
+        record = dict(
+            family="NemoChonk-Nano-95B-A7B",
+            files={"tokenizer/tekken.json": {"path": str(path)}},
+            quantizable_weights=None,
+            reasoning=dict(thinks=False, default=None, efforts=efforts),
+        )
+        self.assertIsNone(upstream._tekken_reasoning_update(record))
+
     def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
         """A start pinned to a target commit never asks for the draft again; a draft the
         selection names has no stand-in."""

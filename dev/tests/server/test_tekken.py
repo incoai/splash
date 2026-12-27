@@ -15,13 +15,13 @@ from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
 from dev.tests.tool_output import Reader, put, streamed_arguments, tool_policy
 from server import images, tool_schema
-from server.chat_format import TEKKEN
+from server.chat_format import TEKKEN, TEKKEN_AFTER_TOOL
 from server.dialects import scoring
 from server.errors import APIError
 from server.tekken import Tekken
 
 
-def tokenizer():
+def tokenizer(default="high", values=("low", "high", "max")):
     controls = {
         0: "<unk> <s> </s> [INST] [/INST] [AVAILABLE_TOOLS] [/AVAILABLE_TOOLS]",
         7: "[TOOL_RESULTS] [/TOOL_RESULTS] [TOOL_CALLS] [IMG] <pad> [IMG_BREAK] [IMG_END]",
@@ -56,11 +56,13 @@ def tokenizer():
             "reasoning_effort": dict(
                 type="enum",
                 accepts_none=True,
-                default="high",
-                values=["low", "high", "max"],
+                default=default,
+                values=values,
             )
         },
     }
+    if values is None:
+        model["model_settings_builder"] = {}
     with tempfile.TemporaryDirectory() as root:
         path = Path(root) / "tekken.json"
         path.write_text(json.dumps(model))
@@ -74,9 +76,10 @@ class TekkenTest(unittest.TestCase):
         cls.app = cls.frontend(8192)
 
     @classmethod
-    def frontend(cls, max_context):
+    def frontend(cls, max_context, *, tok=None, **options):
+        tok = cls.tokenizer if tok is None else tok
         return fixtures.make_frontend(
-            cls.tokenizer,
+            tok,
             None,
             "test-model",
             max_context,
@@ -84,8 +87,9 @@ class TekkenTest(unittest.TestCase):
             1,
             vision=True,
             chat_format=TEKKEN,
-            chat_templates=cls.tokenizer,
+            chat_templates=tok,
             image_format=images.PIXTRAL_IMAGES,
+            **options,
         )
 
     def prepare(self, messages, **options):
@@ -117,6 +121,117 @@ class TekkenTest(unittest.TestCase):
                 job = self.prepare([dict(role="user", content="Hello")], **options)
                 self.assertFalse(job.thinking)
                 self.assertEqual(list(job.prompt_tokens[-2:]), [34, 35])
+
+    def test_omitted_and_null_efforts_use_the_tokenizer_default(self):
+        body = fixtures.chat_body()
+        for default, app in (
+            ("high", self.app),
+            ("low", self.frontend(8192, tok=tokenizer("low"))),
+        ):
+            with self.subTest(default=default):
+                self.assertEqual(
+                    app.reasoning,
+                    dict(thinks=True, default=default, efforts=["low", "high", "max"]),
+                )
+            explicit = app.prepare(
+                dict(body, reasoning_effort=default), deadline=fixtures.FOREVER
+            )
+            for request in (
+                body,
+                dict(body, reasoning_effort=None),
+                dict(body, enable_thinking=True),
+            ):
+                with self.subTest(default=default, request=request):
+                    job = app.prepare(request, deadline=fixtures.FOREVER)
+                    self.assertEqual(job.prompt_tokens, explicit.prompt_tokens)
+                    self.assertEqual(list(job.prompt_tokens[-2:]), [4, 34])
+                    self.assertTrue(job.thinking)
+                    self.assertIsNone(job.reasoning.sent)
+                    self.assertEqual(job.reasoning.effort, default)
+
+    def test_declared_levels_take_precedence_over_aliases(self):
+        app = self.frontend(8192, tok=tokenizer("medium", ["medium", "high"]))
+        self.assertEqual(
+            app.reasoning,
+            dict(thinks=True, default="medium", efforts=["medium", "high"]),
+        )
+        body = fixtures.chat_body()
+        job = app.prepare(body, deadline=fixtures.FOREVER)
+        self.assertIn("medium", app.tokenizer.decode(list(job.prompt_tokens)))
+        off = app.prepare(
+            dict(body, reasoning_effort="none"), deadline=fixtures.FOREVER
+        )
+        self.assertFalse(off.thinking)
+        self.assertEqual(list(off.prompt_tokens[-2:]), [34, 35])
+
+    def test_a_restricted_builder_never_opens_thinking_at_an_off_level(self):
+        for values in (None, ["none"], ["none", "high"]):
+            with self.subTest(values=values):
+                app = self.frontend(8192, tok=tokenizer("none", values))
+                job = app.prepare(fixtures.chat_body(), deadline=fixtures.FOREVER)
+                self.assertFalse(job.thinking)
+                self.assertFalse(app.reasoning["thinks"])
+                with self.assertRaisesRegex(
+                    APIError, "unsupported reasoning_effort"
+                ) as error:
+                    app.prepare(
+                        fixtures.chat_body(reasoning_effort="max"),
+                        deadline=fixtures.FOREVER,
+                    )
+                self.assertEqual(error.exception.status, 400)
+                if app.reasoning["efforts"]:
+                    enabled = app.prepare(
+                        fixtures.chat_body(enable_thinking=True),
+                        deadline=fixtures.FOREVER,
+                    )
+                    self.assertTrue(enabled.thinking)
+                    self.assertIn(
+                        "high", app.tokenizer.decode(list(enabled.prompt_tokens))
+                    )
+
+    def test_invalid_template_effort_does_not_turn_thinking_on(self):
+        for invalid in ("bogus", False, 5, []):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(APIError) as error:
+                    self.prepare(
+                        [dict(role="user", content="hello")],
+                        chat_template_kwargs={"reasoning_effort": invalid},
+                    )
+                self.assertEqual(error.exception.status, 400)
+
+    def test_requests_can_turn_thinking_off(self):
+        messages = [dict(role="user", content="hello")]
+        off = self.prepare(messages, reasoning_effort="none")
+        self.assertFalse(off.thinking)
+        self.assertEqual(list(off.prompt_tokens[-3:]), [4, 34, 35])
+        for options in (
+            dict(reasoning_effort="off"),
+            dict(chat_template_kwargs={"reasoning_effort": "off"}),
+            dict(
+                reasoning_effort="high",
+                chat_template_kwargs={"reasoning_effort": "off"},
+            ),
+        ):
+            with self.subTest(options=options):
+                job = self.prepare(messages, **options)
+                self.assertEqual(job.prompt_tokens, off.prompt_tokens)
+                self.assertFalse(job.thinking)
+
+    def test_server_effort_overrides(self):
+        body = fixtures.chat_body()
+        off = self.prepare(body["messages"], reasoning_effort="none")
+        soft = self.frontend(8192, default_reasoning_effort="none")
+        job = soft.prepare(body, deadline=fixtures.FOREVER)
+        self.assertEqual(job.prompt_tokens, off.prompt_tokens)
+        body["chat_template_kwargs"] = {"reasoning_effort": "max"}
+        job = soft.prepare(body, deadline=fixtures.FOREVER)
+        maximum = self.prepare(body["messages"], reasoning_effort="max")
+        self.assertEqual(job.prompt_tokens, maximum.prompt_tokens)
+        forced = self.frontend(8192, reasoning_effort="none")
+        job = forced.prepare(
+            dict(body, enable_thinking=True), deadline=fixtures.FOREVER
+        )
+        self.assertEqual(job.prompt_tokens, off.prompt_tokens)
 
     def test_control_text_is_not_an_image_or_a_tool(self):
         text = "Où est [IMG] [TOOL_CALLS]?"
@@ -198,6 +313,12 @@ class TekkenTest(unittest.TestCase):
         )
 
     def test_tool_reply_leaves_the_next_block_to_the_model(self):
+        default = self.prepare(**self.after_tool())
+        high = self.prepare(**self.after_tool(reasoning_effort="high"))
+        self.assertEqual(default.prompt_tokens, high.prompt_tokens)
+        self.assertEqual(default.chat_format, TEKKEN_AFTER_TOOL)
+        self.assertFalse(default.thinking)
+        self.assertEqual(default.generation_prompt_tokens, 0)
         for effort in ("low", "high", "max"):
             body = self.after_tool(reasoning_effort=effort)
             job = self.prepare(**body)

@@ -189,6 +189,10 @@ class NanoMlxTests(unittest.TestCase):
         record = assembly.verify(root)
         self.assertEqual(record["target_format"], "mistral")
         self.assertEqual(record["vision_format"], "none")
+        self.assertEqual(
+            record["reasoning"],
+            {"thinks": True, "default": "high", "efforts": ["low", "high", "max"]},
+        )
         self.assertEqual(assembly.vocabulary(root), 262144)
         self.assertTrue(
             (root / "target/model.safetensors").samefile(

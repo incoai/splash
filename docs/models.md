@@ -265,13 +265,17 @@ verification retains the recurrent state of the accepted prefix (with lossless
 rejection sampling when `temperature > 0`). Grammar constraints, penalties and
 image prompts use target-only decoding.
 
-The server uses Tekken v15 for chat and tool history. Direct answers and
-greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
-or `max` for reasoning. With reasoning enabled, a user turn opens a
-reasoning block. After a tool result, Nano can instead call another tool
-directly or answer without opening a new block. This applies to both
-Safetensors and GGUF. The server still renders earlier reasoning supplied
-by the client. Setting `reasoning_effort` to `none` keeps reasoning off.
+The server uses Tekken v15 for chat and tool history. Chat Completions
+and Responses use the tokenizer's default effort (`high` for Nano) when
+you omit it or send `null`, unless the server sets an effort. Choose
+`low`, `high` or `max` for reasoning. For a short answer, set
+`reasoning_effort` to `none` in Chat or `reasoning.effort` to `none` in
+Responses. To make that the server default, start Splash with
+`--default-reasoning-effort none`. Reasoning uses part of the output limit.
+
+With reasoning on, a user turn opens a reasoning block. After a tool
+result, Nano can call another tool or answer without opening a new block.
+The server still renders earlier reasoning supplied by the client.
 
 Images use a 14-pixel patch grid with 2×2 merging,
 a 1,540-pixel long-side limit and one separator per merged row. Resizing uses
