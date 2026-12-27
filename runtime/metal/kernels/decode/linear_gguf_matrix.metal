@@ -24,6 +24,8 @@ struct Shared {
 
 // Elements t and t + 256 of a fragment's 16 x 32.
 constant constexpr uint kOutputs = GGUF_FRAGMENT_ROWS * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
+// With a nested array, shader validation on Apple10 loses sums on the walked IQ2_XS tile.
+static_assert(kOutputs == 2, "a float2 holds each thread's sums for one fragment");
 
 // The (column tile, row group) of threadgroup x; Walked, the row groups go in blocks of `block`, 0 all of them.
 template <ushort Fragments, bool Walked> inline uint2 walk(uint x, uint width, uint rows, uint block) {
@@ -35,7 +37,7 @@ template <ushort Fragments, bool Walked> inline uint2 walk(uint x, uint width, u
 // The live rows' sums over groups [begin, end) of K; own[f][o]: element tid + o * GGUF_COLUMN_THREADS of fragment f.
 template <class F, ushort Fragments, bool Walked>
 inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint column0, uint begin, uint end, uint live,
-                      uint sg, uint lane, threadgroup Shared &shared, thread float (&own)[Fragments][kOutputs]) {
+                      uint sg, uint lane, threadgroup Shared &shared, thread float2 (&own)[Fragments]) {
   const uint tid = sg * 32 + lane;
   quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
   const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
@@ -71,7 +73,7 @@ inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint col
 }
 // Calls fn(row of the group, column of the tile, element).
 template <ushort Fragments, class Fn>
-inline void each_element(uint live, uint tid, thread float (&own)[Fragments][kOutputs], Fn fn) {
+inline void each_element(uint live, uint tid, thread float2 (&own)[Fragments], Fn fn) {
 #pragma unroll
   for (ushort fi = 0; fi < Fragments; ++fi)
 #pragma unroll
@@ -98,7 +100,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     const ulong at = ulong(row0 + row) * p.out_stride + destination0 + column;
     output[at] = gguf_epilogue<Ep, Out>(total, aux, at);
   };
-  float own[Fragments][kOutputs];
+  float2 own[Fragments];
   output_formats<Out>()(p.format, [&](auto f) {
     tile_sums<decltype(f), Fragments, Walked>(input + ulong(row0) * K, K, planes, column0, begin, end, live, sg, lane,
                                               shared, own);
@@ -148,7 +150,7 @@ inline void project_ranked(device const bfloat *input, Planes planes, device con
   const GgufColumnParams p = params.column;
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32, live = p.rows;
   const uint column0 = tile * GGUF_COLUMN_COLUMNS;
-  float own[Fragments][kOutputs];
+  float2 own[Fragments];
   output_formats<float>()(p.format, [&](auto f) {
     typedef decltype(f) F;
     if constexpr (F::Id & GGUF_FMT_SPLIT) {
