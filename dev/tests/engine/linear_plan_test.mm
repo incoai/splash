@@ -814,9 +814,9 @@ void ggufPlans() {
             const LinearScratchSize need = plan.scratchSize(), pairNeed = pair.scratchSize(),
                                     bound = m5.scratchSize(p.shape(), rows);
             const bool matrix = plan.configuration().tile == LinearTile::GgufMatrix;
-            // The pair plans as the plain projection, in one dispatch where it is an unsplit matrix Q4_K one.
+            // The pair plans as the plain projection, in one dispatch where it is an unsplit matrix one.
             LinearConfig pairConfig = plan.configuration();
-            pairConfig.oneGateUpPass = pairs && matrix && pairConfig.splits == 1 && format == GGUF_FMT_Q4K;
+            pairConfig.oneGateUpPass = pairs && matrix && pairConfig.splits == 1;
             require((matrix || plan.configuration().tile == LinearTile::GgufPrefill) &&
                         pair.configuration() == pairConfig &&
                         plan.storageRows() == (matrix ? matrixStorageRows(rows) : prefillStorageRows(rows)) &&
@@ -896,7 +896,8 @@ void ggufPlans() {
             device.plan({down.matrix, rows, LinearEpilogue::Residual}, iq).configuration();
         require((decode.tile == LinearTile::GgufStaged) == (family == 9), "GGUF decode tile default");
       }
-      // The gate runs into the gate scratch; the decode scratch bound covers the partials of either format's.
+      // A pair of one format runs in one dispatch on the unsplit matrix tile, otherwise the gate runs into the gate
+      // scratch; the decode scratch bound covers the partials of either format's.
       for (const uint32_t n : {1024U, 17408U}) {
         const LinearMatrix matrix{n, 5120};
         const Projection up = blockProjection(n, 5120, 1, GGUF_FMT_IQ2XXS),
@@ -905,8 +906,9 @@ void ggufPlans() {
         for (const uint32_t rows : {8U, 32U}) {
           const LinearWorkload gateUp{matrix, rows, LinearEpilogue::GateUp};
           const LinearPlan one = device.plan(gateUp, up, &same), two = device.plan(gateUp, up, &other);
-          require(!one.configuration().oneGateUpPass && !two.configuration().oneGateUpPass &&
-                      one.gateScratchBytes() == gateBytes(one),
+          const bool fused = one.configuration().tile == LinearTile::GgufMatrix && one.configuration().splits == 1;
+          require(one.configuration().oneGateUpPass == fused && !two.configuration().oneGateUpPass &&
+                      one.gateScratchBytes() == (fused ? 0 : gateBytes(one)),
                   "GGUF gate/up pass default");
           const LinearScratchSize bound = device.scratchSize({n, 5120}, kMaximumDecodeTileRows);
           for (const LinearPlan *plan : {&one, &two}) {

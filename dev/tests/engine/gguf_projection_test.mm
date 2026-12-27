@@ -704,17 +704,22 @@ void matrixWideQ4K(MetalBackend &backend) {
   section("Q4_K matrix decode, plain and fused 33-48 rows equal to a 64-row plan and within fp64");
 }
 
-// Gate/up in one dispatch on the matrix tile (gguf_matrix_p_*), unsplit,
-// for Q4_K, its uniform form and MLX 4-bit: bitwise the two passes at every
-// row count the tile holds, 3 to 64, over the m16, m32 and w32 row groups.
+// Gate/up in one dispatch on the matrix tile (gguf_matrix_p_*), unsplit, for
+// every format the tile takes and uniform Q4_K: bitwise the two passes at
+// every row count the tile holds, 3 to 64, over the m16, m32 and w32 row
+// groups. Q4_K, uniform Q4_K and MLX 4-bit also at wide and deep shapes.
 void matrixOnePass(MetalBackend &backend, const Linear &linear) {
   if (!matrixRuns(linear)) {
     section("matrix one-pass gate/up: skipped, the family does not plan the matrix tile");
     return;
   }
-  for (const Fmt f : {Q4K, Q4KU, fmtNamed("af4g64")}) {
-    for (const uint32_t K : {2048U, 5120U}) {
-      for (const uint32_t N : {768U, 17408U}) {
+  std::vector<Fmt> formats = tileFormats(LinearTile::GgufMatrix);
+  formats.push_back(Q4KU);
+  for (const Fmt f : formats) {
+    if (!testedFormat(f)) continue;
+    const bool wide = f == Q4K || f == Q4KU || f == fmtNamed("af4g64");
+    for (const uint32_t K : wide ? std::vector<uint32_t>{2048, 5120} : std::vector<uint32_t>{2048}) {
+      for (const uint32_t N : wide ? std::vector<uint32_t>{768, 17408} : std::vector<uint32_t>{768}) {
         const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
         const Projection gate = projection({&g}, N + kPadding), up = projection({&u}, N + kPadding);
         const std::vector<float> x = activations(Inputs::Dense, 64, K);
@@ -735,8 +740,8 @@ void matrixOnePass(MetalBackend &backend, const Linear &linear) {
       }
     }
   }
-  section("matrix one-pass gate/up: Q4_K, uniform Q4_K and MLX 4-bit at 768x2048, 768x5120, 17408x2048 and "
-          "17408x5120, rows 3-64, bitwise the two passes");
+  section("matrix one-pass gate/up: " + coveredCount(formats) + " formats at 768x2048, Q4_K, uniform Q4_K and MLX "
+          "4-bit also at 768x5120, 17408x2048 and 17408x5120, rows 3-64, bitwise the two passes");
 }
 
 // Within fp64 on the staged tiles' half weights; rows past the live ones, which hold NaN, neither read nor written.

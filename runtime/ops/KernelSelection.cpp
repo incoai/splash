@@ -223,11 +223,8 @@ bool matrixOnePassPair(const Projection &up, const Projection &gate) noexcept {
   const std::vector<QuantizedSegment> &ups = up.blocks().segments, &gates = gate.blocks().segments;
   if (ups.size() != 1 || gates.size() != 1) return false;
   const QuantizedSegment &u = ups.front(), &g = gates.front();
-  // The kernel decodes any format; these are the ones it was measured and checked on.
-  const uint32_t format = u.kernelFormat();
-  return !u.isFloat() && !g.isFloat() && u.layout == QuantizedSegment::Layout::Planes &&
-         g.layout == QuantizedSegment::Layout::Planes && format == g.kernelFormat() &&
-         (format == GGUF_FMT_Q4K || format == GGUF_FMT_Q4K_UNIFORM || format == GGUF_FMT_AF4G64);
+  return u.layout == QuantizedSegment::Layout::Planes && g.layout == QuantizedSegment::Layout::Planes &&
+         u.kernelFormat() == g.kernelFormat();
 }
 
 UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept {
