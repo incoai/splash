@@ -222,6 +222,16 @@ class MainTests(unittest.TestCase):
                     self.assertEqual(status, 1, output)
                     self.assertIn("non-finite", output)
 
+    def test_softcap_cannot_hide_an_infinite_edge_after_the_anchor(self):
+        with mock.patch.object(self, "CAP", 1.0):
+            with tempfile.TemporaryDirectory() as directory:
+                lattice = self.golden(Path(directory))
+            # The next position's winning score already rounds to the cap within tolerance.
+            lattice["edges"][self.C * self.C] = float("inf")
+            status, output = self.run_main(lattice)
+        self.assertEqual(status, 1, output)
+        self.assertIn("non-finite edges", output)
+
     def test_the_anchor_has_only_one_predecessor(self):
         with tempfile.TemporaryDirectory() as directory:
             lattice = self.golden(Path(directory))
