@@ -1869,13 +1869,13 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, NemoLayout 
   const uint64_t visionBytes =
       imagePatches ? ((3200ULL << 20) + ops::Pixtral::plannedArenaBytes(imagePatches)) : 0ULL;
   const uint64_t base = (layout.q8Trunk ? (6272ULL << 20) : (11520ULL << 20)) + visionBytes;
-  const uint64_t scoresBytes = uint64_t{64} * context * 4;
+  const uint32_t chunkRows = std::clamp(context, 32u, 4096u);
+  const uint64_t scoresBytes = ops::HybridText::scoreBytes(chunkRows, context, layout.int8Activations);
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
   // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
   const uint64_t longContextScratch = scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  const uint32_t chunkRows = std::clamp(context, 32u, 4096u);
   const uint32_t groupChunks =
       streamedExperts
           ? std::max<uint32_t>(1u, std::min<uint32_t>(streamedPrefillGroupChunks, (context + chunkRows - 1u) / chunkRows))
@@ -2862,33 +2862,25 @@ struct NemoChonk::Impl final {
       }
     }
 
-    // Sparse attention and SparseSelect (dense, split MQA, unsharded & sharded top-k, batched).
-    if (sampleSparse && !history.empty()) {
-      auto prepAttn = [&](uint32_t pos, uint32_t rows) {
-        if (rows <= capacity && uint64_t{pos} + rows <= context)
-          text.attention(graph, *sampleSparse, history[0], pos, rows, ops::SparsePass::Target);
-      };
-      prepAttn(0u, 1u);
-      prepAttn(SPARSE_MQA_SPLIT_KEYS, 1u);
-      prepAttn(SPARSE_KEYS, 1u);
-      prepAttn(SPARSE_KEYS, 2u);
-      prepAttn(SPARSE_KEYS, 16u);
-      prepAttn(8192u, 1u);
-      // Compile the batch variants even on a single-lane INT8 startup.
-      // This graph is never submitted, so both lanes can name one page table.
-      if (capacity >= 2u && (numLanes > 1u || text.int8Activations())) {
-        auto prepAttnBatch = [&](uint32_t pos) {
-          if (uint64_t{pos} + 1u > context) return;
-          const std::array<ops::AttentionLane, 2> two{
-              ops::AttentionLane{0u, 1u, pos, lanes[0].pages},
-              ops::AttentionLane{1u, 1u, pos, lanes[numLanes > 1u ? 1u : 0u].pages},
-          };
-          text.attention(graph, *sampleSparse, history[0], two, ops::SparsePass::Target);
+    // Prepare split and unsplit attention, including the short-context batch path.
+    auto prepMqa = [&](const ops::SparseWeights &s, const ops::SparseHistory &cache, ops::SparsePass pass) {
+      const bool batch = capacity >= 2u && (numLanes > 1u || text.int8Activations());
+      for (const uint32_t pos : {0u, SPARSE_MQA_SPLIT_KEYS, SPARSE_KEYS, 8192u}) {
+        if (pos >= context) break;
+        // This graph never runs, so both lanes can name one page table.
+        const std::array<ops::AttentionLane, 2> two{
+            ops::AttentionLane{0u, 1u, pos, lanes[0].pages},
+            ops::AttentionLane{1u, 1u, pos, lanes[numLanes > 1u ? 1u : 0u].pages},
         };
-        prepAttnBatch(0u);
-        prepAttnBatch(SPARSE_KEYS);
-        prepAttnBatch(8192u);
+        text.attention(graph, s, cache, {two.data(), 1}, pass);
+        if (batch) text.attention(graph, s, cache, two, pass);
       }
+    };
+    if (sampleSparse && !history.empty()) {
+      prepMqa(*sampleSparse, history.front(), ops::SparsePass::Target);
+      for (const uint32_t rows : {2u, SPARSE_LITETOPK_MIN_ROWS})
+        if (rows <= capacity && SPARSE_KEYS + rows <= context)
+          text.attention(graph, *sampleSparse, history.front(), SPARSE_KEYS, rows);
     }
 
     // Head argmax, logits argmax/filter, row copy, and row gather.
@@ -2909,7 +2901,8 @@ struct NemoChonk::Impl final {
                         1u);
       const ops::AttentionLane predLane{0u, 1u, 0u, lanes[0].pages};
       text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
-                   {&predLane, 1}, true);
+                   {&predLane, 1}, false);
+      prepMqa(weights.predictor.attention, history.back(), ops::SparsePass::Prediction);
     }
 
     // External DFlash2 draft kernels (context prefill/rebuild + decode for 1..numLanes).
@@ -3186,7 +3179,7 @@ struct NemoChonk::Impl final {
             text.project(graph, d->output, text.delta.output, text.update, chunk.rows);
           } else {
             text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(layerHistoryIndex),
-                           chunk.targetLanes, ops::SparsePass::Target);
+                           chunk.targetLanes, ops::SparsePass::Target, true);
           }
           pendingWriter = &m.writer;
         };
@@ -3680,7 +3673,7 @@ struct NemoChonk::Impl final {
         text.project(graph, d->output, text.delta.output, text.update, totalRows);
       } else {
         text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(historyIndex++), targetLanes,
-                       ops::SparsePass::Target);
+                       ops::SparsePass::Target, isPrefillStep);
       }
       pendingWriter = &m.writer;
     };

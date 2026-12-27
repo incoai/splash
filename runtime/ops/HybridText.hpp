@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/SparseSelect.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
 
@@ -118,6 +119,7 @@ public:
   // Rows one proposeProxy call takes: the proxy head's scratch holds this many.
   static constexpr uint32_t proxyRows = 8;
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, bool int8Activations = false);
+  static uint64_t scoreBytes(uint32_t rows, uint32_t context, bool int8Index) noexcept;
   [[nodiscard]] bool int8Activations() const noexcept { return int8Activations_; }
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
   void initializeConstants() const noexcept;
@@ -156,9 +158,10 @@ public:
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
-                 uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
+                 uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target, bool prefill = false) const;
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
-                 std::span<const AttentionLane> lanes, SparsePass pass = SparsePass::Target) const;
+                 std::span<const AttentionLane> lanes, SparsePass pass = SparsePass::Target,
+                 bool prefill = false) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
                uint32_t offset, uint32_t rows, bool cacheOnly) const;

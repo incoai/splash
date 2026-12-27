@@ -22,6 +22,7 @@
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1502,7 +1503,7 @@ void multiRequestKernels(MetalBackend &backend) {
 // boundaries whether run as 1-row decode, 4-row speculative verification, or
 // ragged multi-lane batches (both FP8 Target and BF16 Prediction caches).
 void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
-  constexpr uint32_t kLaneCtx = 2176u;
+  constexpr uint32_t kLaneCtx = 16384u;
   constexpr uint32_t kTotalCtx = kLaneCtx * 2u;
   constexpr uint32_t kPage = SPLASH_TARGET_KV_BLOCK_TOKENS;
   constexpr uint32_t kLanePages = (kLaneCtx + kPage - 1u) / kPage;
@@ -1558,7 +1559,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
     w.qHeads = {qh, qhOut, WIDE_WIDTH};
   }
 
-  splash::ops::HybridText ht(backend, 16, kTotalCtx, int8Index);
+  splash::ops::HybridText ht(backend, 64, kTotalCtx, int8Index);
   const auto pages0 = sharedBuffer(backend, kLanePages * 4);
   const auto pages1 = sharedBuffer(backend, kLanePages * 4);
   for (uint32_t i = 0; i < kLanePages; ++i) {
@@ -1657,6 +1658,106 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
     require(!std::memcmp(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u),
             "batched multi-lane attention changed row-0 output across a split boundary");
   }
+
+  // A dense prefix, partial four-row groups and a second batch after 31
+  // rows. Exercise the actual score/select dispatches against read-only
+  // pages so the lanes can share two fixtures without overwriting them.
+  const std::array<splash::ops::AttentionLane, 6> lanes = {{
+      {0, 8, 2046, pages0}, {8, 8, 2109, pages1}, {16, 8, 2048, pages0},
+      {24, 7, 2047, pages1}, {31, 8, 2077, pages0}, {39, 9, 2111, pages1},
+  }};
+  CommandGraph graph;
+  ht.attention(graph, w, predCache, lanes, splash::ops::SparsePass::Prediction);
+  auto *codes = static_cast<uint8_t *>(predCache.index.contents());
+  std::fill_n(codes, kTotalCtx * SPARSE_INDEX_WIDTH, 0);
+  if (int8Index)
+    std::fill_n(static_cast<_Float16 *>(predCache.indexScales.contents()), kTotalCtx, 1.0F);
+  else
+    std::fill_n(static_cast<uint8_t *>(predCache.indexScales.contents()), kTotalCtx, 127u);
+  // On pages0 only, every sparse key outranks the tied prefix. On pages1
+  // all keys tie. Predictor key k occupies physical slot k+1.
+  for (uint32_t k = SPARSE_KEYS; k + 1 < kLaneCtx; ++k)
+    codes[(k + 1) * SPARSE_INDEX_WIDTH] = int8Index ? 1u : 0x38u;
+  const auto dispatches = graph.dispatches();
+  uint32_t batches = 0, splits = 0;
+  for (size_t i = 0; i < dispatches.size(); ++i) {
+    const auto &score = dispatches[i];
+    if (score.pipelineName == "sparse_mqa_split_bf16_batch") {
+      require(score.threadgroups.x == 256u / score.threadgroups.y, "verify MQA did not reuse all split slots");
+      ++splits;
+    }
+    if (score.pipelineName != (int8Index ? "sparse_token_scores_verify_i8" : "sparse_token_scores_verify")) continue;
+    const auto &select = dispatches[i + 1];
+    require(select.pipelineName == "sparse_select_tokens_batch", "verify scores lost their batched selection");
+    const auto &params = *static_cast<const SparseBatchSelectParams *>(select.bytes[0].data);
+    auto *queries = bits(score.buffers[0].buffer), *heads = bits(score.buffers[3].buffer);
+    std::fill_n(queries, 48 * kIndex, 0);
+    std::fill_n(heads, 48 * SPARSE_INDEX_HEADS, 0);
+    for (uint32_t r = 0; r < 48; ++r) {
+      queries[r * kIndex] = roundBfloat16(r + 1);
+      heads[r * SPARSE_INDEX_HEADS] = roundBfloat16(1);
+    }
+    const auto *scores = static_cast<const float *>(score.buffers[4].buffer.contents());
+    const auto *positions = static_cast<const uint32_t *>(select.buffers[1].buffer.contents());
+    static_cast<void>(backend.submitCommandAsync(dispatches.subspan(i, 2)).wait());
+    uint32_t s = 0, runs = 0;
+    for (const auto &lane : lanes) {
+      if ((lane.rowOffset < 31) != (batches == 0)) continue;
+      const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
+      runs += (lane.rows - dense + 3) / 4;
+      for (uint32_t r = dense; r < lane.rows; ++r, ++s) {
+        const uint32_t row = lane.rowOffset + r, length = lane.position + r + 1;
+        require(params.lengths[s] == length && params.dst_rows[s] == row, "wrong compact verify row");
+        const auto *values = scores + s * params.score_stride;
+        const bool positive = lane.pages.sameView(pages0);
+        require(std::abs(values[length - 1] - (positive ? (row + 1) / std::sqrt(512.0F) : 0.0F)) < 1e-5F,
+                "verify query used another row or page table");
+        for (uint32_t k = length; k < params.score_stride; ++k)
+          require(values[k] == -INFINITY, "future key escaped the verify mask");
+        const uint32_t winners = positive ? length - SPARSE_KEYS : 0;
+        for (uint32_t k = 0; k < SPARSE_KEYS; ++k)
+          require(positions[row * SPARSE_KEYS + k] == (k < SPARSE_KEYS - winners ? k : k + winners),
+                  "verify causal selection or tie ordering changed");
+      }
+    }
+    require(score.threadgroups.y == runs && select.threadgroups.x == s, "wrong same-lane verification grouping");
+    if (batches == 0) {
+      // Poison key 2049. It is live for the second query in the shared
+      // tile, but the first must still write the causal sentinel.
+      constexpr uint32_t slot = SPARSE_KEYS + 2;
+      if (int8Index)
+        static_cast<_Float16 *>(predCache.indexScales.contents())[slot] = INFINITY;
+      else
+        static_cast<uint8_t *>(predCache.indexScales.contents())[slot] = 255u;
+      static_cast<void>(backend.submitCommandAsync(dispatches.subspan(i, 1)).wait());
+      require(scores[SPARSE_KEYS + 1] == -INFINITY, "non-finite future key leaked into a verify row");
+      if (int8Index)
+        static_cast<_Float16 *>(predCache.indexScales.contents())[slot] = 1.0F;
+      else
+        static_cast<uint8_t *>(predCache.indexScales.contents())[slot] = 127u;
+    }
+    ++batches;
+  }
+  require(batches == 2 && splits == 2, "verification fell back to serial per-lane attention");
+
+  // At 32K, 31 verify rows fit a single MQA group but need two INT8
+  // score tiles. The second tile starts inside the third lane.
+  const std::array<splash::ops::AttentionLane, 4> longLanes = {{
+      {0, 7, kTotalCtx - 7, ht.pages}, {7, 8, kTotalCtx - 8, ht.pages},
+      {15, 8, kTotalCtx - 8, ht.pages}, {23, 8, kTotalCtx - 8, ht.pages},
+  }};
+  CommandGraph wide;
+  ht.attention(wide, w, targetCache, longLanes, splash::ops::SparsePass::Target);
+  uint32_t selected = 0, tiles = 0, mqa = 0;
+  for (const auto &step : wide.dispatches()) {
+    if (step.pipelineName == "sparse_mqa_split_fp8_batch") ++mqa;
+    if (step.pipelineName != "sparse_select_hist_batch") continue;
+    const auto &params = *static_cast<const SparseBatchSelectParams *>(step.bytes[0].data);
+    for (uint32_t r = 0; r < step.threadgroups.y; ++r)
+      require(params.dst_rows[r] == selected++, "a score tile lost or repeated a verify row");
+    ++tiles;
+  }
+  require(mqa == 1 && selected == 31 && tiles == (int8Index ? 2u : 1u), "wrong long-context verify tiling");
 }
 
 // Queued expert work can follow a failed host step. Before the first
@@ -3146,6 +3247,8 @@ void sizingAndStepScratch(MetalBackend &backend) {
   using splash::ops::Pixtral;
   constexpr splash::model::NemoLayout q8{.q8Trunk = true};
   for (bool int8 : {false, true}) {
+    const uint64_t scoreBytes = splash::ops::HybridText::scoreBytes(4096, 1048576, int8);
+    require(scoreBytes == ((int8 ? 64ULL : 256ULL) << 20), "incorrect long-context sparse score budget");
     const uint64_t layerPage = splash::kv::kPageTokens * (int8 ? 646u : 645u);
     require(NemoChonk::pageBytes({.hasPredictor = false, .int8Activations = int8}) == 8u * layerPage &&
                 NemoChonk::pageBytes({.int8Activations = int8}) == 9u * layerPage,

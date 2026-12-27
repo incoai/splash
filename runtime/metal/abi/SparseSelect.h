@@ -72,3 +72,33 @@ struct SparseBatchSelectParams {
   uint32_t lengths[SPARSE_MAX_BATCH_ROWS];
   uint32_t dst_rows[SPARSE_MAX_BATCH_ROWS];
 };
+
+#define SPARSE_LITETOPK_MIN_STRIDE 8192u
+#define SPARSE_LITETOPK_MIN_ROWS 16u
+#define SPARSE_LITETOPK_MAX_ROWS 256u
+#define SPARSE_LITETOPK_SAMPLES 4096u
+#define SPARSE_LITETOPK_TILE_KEYS 64u
+#define SPARSE_LITETOPK_SAMPLE_ROWS 64u
+#define SPARSE_LITETOPK_SCORE_THREADS 128u
+#define SPARSE_LITETOPK_MAX_CANDS SPARSE_SELECT_MAX_CANDS
+#define SPARSE_LITETOPK_MAX_WAVES 16u
+
+struct SparseLiteParams {
+  uint32_t first_position;
+  uint32_t rows;
+  uint32_t score_stride;
+  uint32_t top_k;
+  uint32_t slot_bias;
+  uint32_t fallback_cap;
+};
+
+struct SparseLiteFallbackWave {
+  uint32_t score_grid[3];
+  uint32_t shard_grid[3];
+  uint32_t row_grid[3];
+  uint32_t shards;
+  uint32_t row_scratch_bytes;
+  uint32_t wave_base;
+  uint32_t wave_rows;
+  uint32_t pad;
+};
