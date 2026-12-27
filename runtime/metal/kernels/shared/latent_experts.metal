@@ -3452,7 +3452,7 @@ __attribute__((always_inline)) inline void text_proxy_emit_row(
   if (trail_barrier) threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template<uint Live>
+template<uint Live, bool Dynamic = false>
 inline void text_proxy_score_rows(device const half4 *x_half, device const float *x_bias,
                                   device const uint4 *proxy_codes, device const half2 *proxy_scales,
                                   device const uint *dv2v, device const TextDraftRowParams *row_params,
@@ -3483,7 +3483,9 @@ inline void text_proxy_score_rows(device const half4 *x_half, device const float
     if constexpr (Live > 3u) a3 = step(3u, a3);
   }
   const uint proxy_r = tile * TEXT_PROXY_TILE_ROWS + lane;
-  const uint tok = dv2v[proxy_r];
+  const uint tok = (Dynamic && proxy_r >= TEXT_PROXY_BASE_ROWS + row_params[0].proxy.context_rows)
+                       ? UINT_MAX
+                       : dv2v[proxy_r];
   const uint vocab_size = p.vocab_size, n_tiles = p.n_tiles;
   text_proxy_emit_row(a0, 0u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc,
                       Live > 1u);
@@ -3510,8 +3512,25 @@ kernel void text_proxy_score(device const half4 *x_half [[buffer(0)]],
                              uint tile [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_simdgroup]],
                              uint sg [[simdgroup_index_in_threadgroup]]) {
-  if (tile >= p.n_tiles) return;
   threadgroup float tg_acc[4][32];
+  constexpr uint base_tiles = TEXT_PROXY_BASE_ROWS / TEXT_PROXY_TILE_ROWS;
+  if (tile >= base_tiles) {
+    if (p.n_tiles <= base_tiles) return;
+    // The candidate table uses logical tiles. Only the packed weights and
+    // vocabulary use the lane's physical offset, independent of draft order.
+    const uint ctx_tiles = p.n_tiles - base_tiles;
+    const uint r = (tile - base_tiles) / ctx_tiles;
+    if (r >= p.rows) return;
+    const uint logical_tile = base_tiles + (tile - base_tiles) % ctx_tiles;
+    const uint offset = row_params[r].proxy.lane_id * TEXT_PROXY_CTX_ROWS;
+    const ulong out = ulong(r) * p.n_tiles * 4u;
+    text_proxy_score_rows<1, true>(x_half + ulong(r) * (WIDE_WIDTH / 4u), x_bias + ulong(r) * TEXT_PROXY_BLOCKS,
+                                   proxy_codes + ulong(offset) * TEXT_PROXY_GPS,
+                                   proxy_scales + ulong(offset) * TEXT_PROXY_GPS, dv2v + offset, row_params + r,
+                                   cand_val + out, cand_row + out, p, logical_tile, lane, sg, tg_acc);
+    return;
+  }
+  if (tile >= p.n_tiles) return;
   const uint live = min(8u, p.rows);
   if (live == 1u) {
     text_proxy_score_rows<1>(x_half, x_bias, proxy_codes, proxy_scales, dv2v, row_params, cand_val, cand_row, p, tile,
@@ -3567,7 +3586,7 @@ kernel void text_proxy_score(device const half4 *x_half [[buffer(0)]],
 }
 
 inline void text_proxy_select_top64(device const float *cand_val, device const uint *cand_row,
-                                    device const uint *dv2v, uint row, uint n_cands,
+                                    device const uint *dv2v, uint row, uint n_cands, uint lane_id,
                                     threadgroup float (&tg_val)[256], threadgroup uint (&tg_row)[256],
                                     threadgroup uint (&tg_tok)[TEXT_PROXY_TOP_CANDS],
                                     threadgroup float (&tg_exact)[TEXT_PROXY_TOP_CANDS],
@@ -3630,10 +3649,16 @@ inline void text_proxy_select_top64(device const float *cand_val, device const u
   if (tid < TEXT_PROXY_TOP_CANDS) {
     const uint pr = tg_row[tid];
     const uint max_proxy_rows = n_cands * 8u;
-    tg_tok[tid] = (pr < max_proxy_rows && tg_val[tid] > -INFINITY) ? dv2v[pr] : UINT_MAX;
+    const uint offset = pr < TEXT_PROXY_BASE_ROWS ? 0u : lane_id * TEXT_PROXY_CTX_ROWS;
+    tg_tok[tid] = (pr < max_proxy_rows && tg_val[tid] > -INFINITY) ? dv2v[pr + offset] : UINT_MAX;
     tg_exact[tid] = -INFINITY;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// A bit test preserves the finite check under Metal's fast math.
+inline bool text_proxy_finite(float v) {
+  return (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
 }
 
 inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraftRowParams *row_params,
@@ -3649,7 +3674,7 @@ inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraf
     for (uint k = 0; k < TEXT_PROXY_TOP_CANDS; ++k) {
       const uint tok = tg_tok[k];
       const float v = tg_exact[k];
-      if (tok < vocab_size && text_token_allowed(tok, rp.allow_mask) && isfinite(v)) {
+      if (tok < vocab_size && text_token_allowed(tok, rp.allow_mask) && text_proxy_finite(v)) {
         valid_tok[n_valid] = tok;
         valid_val[n_valid] = v;
         if (v > max_v) max_v = v;
@@ -3659,16 +3684,25 @@ inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraf
     if (n_valid == 0u) {
       ids_out[row] = 1000u;
       sample_dist[row].token = 1000u;
-      sample_dist[row].count = 0u;
+      sample_dist[row].ids[0] = 1000u;
+      sample_dist[row].probs[0] = 1.0f;
+      sample_dist[row].count = 1u;
       return;
     }
-    float w[TEXT_PROXY_TOP_CANDS];
+    // Compact before drawing so the CDF fallback and the verifier see the
+    // same support, even when the last rescored candidate was cut.
+    const float min_p = min(rp.proxy.min_p, 1.0f);
+    uint kept = 0u;
     float total = 0.0f;
     for (uint i = 0; i < n_valid; ++i) {
-      w[i] = exp((valid_val[i] - max_v) * rp.inv_temperature);
-      total += w[i];
+      const float w = valid_val[i] == max_v ? 1.0f : exp((valid_val[i] - max_v) * rp.inv_temperature);
+      if (w > 0.0f && w >= min_p) {
+        valid_tok[kept] = valid_tok[i];
+        valid_val[kept++] = w;
+        total += w;
+      }
     }
-    const float inv_tot = total > 0.0f ? (1.0f / total) : (1.0f / float(n_valid));
+    const float inv_tot = 1.0f / total;
     ulong z = ulong(rp.seed_lo) | (ulong(rp.seed_hi) << 32);
     z += 0x9e3779b97f4a7c15ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -3676,10 +3710,10 @@ inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraf
     z ^= (z >> 31);
     const float u = (float(uint(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
     float cdf = 0.0f;
-    uint chosen = valid_tok[n_valid - 1u];
+    uint chosen = valid_tok[kept - 1u];
     bool picked = false;
-    for (uint i = 0; i < n_valid; ++i) {
-      const float pr = w[i] * inv_tot;
+    for (uint i = 0; i < kept; ++i) {
+      const float pr = valid_val[i] * inv_tot;
       sample_dist[row].ids[i] = valid_tok[i];
       sample_dist[row].probs[i] = pr;
       cdf += pr;
@@ -3690,14 +3724,14 @@ inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraf
     }
     ids_out[row] = chosen;
     sample_dist[row].token = chosen;
-    sample_dist[row].count = n_valid;
+    sample_dist[row].count = kept;
   } else {
     float best_v = -INFINITY;
     uint best_tok = UINT_MAX;
     for (uint k = 0; k < TEXT_PROXY_TOP_CANDS; ++k) {
       const uint tok = tg_tok[k];
       const float v = tg_exact[k];
-      if (tok < vocab_size && text_token_allowed(tok, rp.allow_mask) && isfinite(v)) {
+      if (tok < vocab_size && text_token_allowed(tok, rp.allow_mask) && text_proxy_finite(v)) {
         if (v > best_v || (v == best_v && tok < best_tok)) {
           best_v = v;
           best_tok = tok;
@@ -3722,7 +3756,8 @@ inline void text_proxy_rescore_q8_impl(device const bfloat *x, device const ucha
   const uint row = g.y;
   if (row >= p.rows) return;
   for (uint i = tid; i < WIDE_WIDTH; i += 512u) x_tg[i] = x[ulong(row) * WIDE_WIDTH + i];
-  text_proxy_select_top64(cand_val, cand_row, dv2v, row, p.n_cands, tg_val, tg_row, tg_tok, tg_exact, tid, lane, sg);
+  text_proxy_select_top64(cand_val, cand_row, dv2v, row, p.n_cands, row_params[row].proxy.lane_id, tg_val, tg_row,
+                          tg_tok, tg_exact, tid, lane, sg);
   threadgroup const uint4 *x_quads = reinterpret_cast<threadgroup const uint4 *>(x_tg);
   constexpr uint blocks = WIDE_WIDTH / 32u;
   for (uint pass = 0; pass < TEXT_PROXY_TOP_CANDS / 16u; ++pass) {
@@ -3821,7 +3856,8 @@ kernel void text_proxy_rescore_bf16(device const bfloat *x [[buffer(0)]],
   const uint row = g.y;
   if (row >= p.rows) return;
   for (uint i = tid; i < WIDE_WIDTH; i += 512u) x_tg[i] = x[ulong(row) * WIDE_WIDTH + i];
-  text_proxy_select_top64(cand_val, cand_row, dv2v, row, p.n_cands, tg_val, tg_row, tg_tok, tg_exact, tid, lane, sg);
+  text_proxy_select_top64(cand_val, cand_row, dv2v, row, p.n_cands, row_params[row].proxy.lane_id, tg_val, tg_row,
+                          tg_tok, tg_exact, tid, lane, sg);
   threadgroup const uint4 *x_quads = reinterpret_cast<threadgroup const uint4 *>(x_tg);
   constexpr uint chunks = WIDE_WIDTH / 8u;
   for (uint pass = 0; pass < TEXT_PROXY_TOP_CANDS / 16u; ++pass) {

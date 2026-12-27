@@ -1,9 +1,9 @@
 #pragma once
 
+#include "model/LookupProposals.hpp"
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/RowCosts.hpp"
-#include "model/StepCosts.hpp"
 #include "model/WeightMemory.hpp"
 
 #include <optional>
@@ -89,18 +89,15 @@ private:
   ModelTelemetry telemetry_;
   uint32_t lanes_;
   uint32_t commandRows_;
+  uint32_t decodeCapacity_;
   uint32_t pages_;
   uint32_t maxCachedStates_;
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
   metal::AllocationAdmission admit_;
   NemoChonk model_;
-  // The measured cost of a decode cycle's rows (CostLine), which sets each
-  // lane's built-in predictor depth; none with an external draft.
-  std::optional<CostLine> costLine_;
-  // The measured cost of a cycle by its lanes and rows, which picks an
-  // unconstrained cycle's depths; none with an external draft.
-  std::optional<RowCosts<NemoChonk::predictionDepth>> rowCosts_;
+  RowCosts rowCosts_;
+  LookupAcceptance lookupAcceptance_;
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

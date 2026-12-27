@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -32,6 +33,7 @@ struct NemoDraftOptions final {
   uint64_t seed = 0;
   float filterCutoffOffset = 0.0f;
   bool gpuFilterLogits = false;
+  float minP = 0.0f;
 };
 
 struct NemoFilteredLogits final {
@@ -168,7 +170,7 @@ public:
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;
-  void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, bool predict);
+  void restoreState(uint32_t lane, std::span<const uint32_t> prefix, std::span<const uint8_t> src, bool predict);
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
     // even for a target that uses only its first row.
@@ -187,6 +189,41 @@ public:
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+};
+
+// Only tokens outside the shared base need packing. Dirty slots are the
+// contiguous suffix behind the cursor, even after more than one full turn.
+class NemoProxyRing final {
+public:
+  [[nodiscard]] uint32_t size() const noexcept { return size_; }
+
+  void append(std::span<const uint32_t> tokens) {
+    for (uint32_t token : tokens) {
+      if (token < TEXT_PROXY_BASE_ROWS || token >= NemoChonk::vocabulary || present_[token]) continue;
+      if (size_ == TEXT_PROXY_CTX_ROWS) present_.reset(tokens_[cursor_]);
+      else ++size_;
+      tokens_[cursor_] = token;
+      present_.set(token);
+      cursor_ = (cursor_ + 1u) % TEXT_PROXY_CTX_ROWS;
+      if (dirty_ < TEXT_PROXY_CTX_ROWS) ++dirty_;
+    }
+  }
+
+  uint32_t pack(uint32_t lane, uint32_t *pairs) {
+    const uint32_t count = dirty_;
+    while (dirty_) {
+      const uint32_t slot = (cursor_ + TEXT_PROXY_CTX_ROWS - dirty_) % TEXT_PROXY_CTX_ROWS;
+      *pairs++ = TEXT_PROXY_BASE_ROWS + lane * TEXT_PROXY_CTX_ROWS + slot;
+      *pairs++ = tokens_[slot];
+      --dirty_;
+    }
+    return count;
+  }
+
+private:
+  std::bitset<NemoChonk::vocabulary> present_;
+  std::array<uint32_t, TEXT_PROXY_CTX_ROWS> tokens_{};
+  uint32_t cursor_ = 0, size_ = 0, dirty_ = 0;
 };
 
 } // namespace splash::model

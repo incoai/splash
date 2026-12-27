@@ -2513,6 +2513,9 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   using splash::model::NemoChonk;
   constexpr uint32_t rows = 16;
   NemoChonk model(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes});
+  model.preparePipelines();
+  backend.beginServing();
+  const auto warmPipelines = backend.pipelinesCreatedWhileServing();
   model.reset(true);
   model.reset(false, 1);
   const uint32_t token[] = {1024}, first[] = {0}, second[] = {1};
@@ -2635,7 +2638,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     require(!model.weightMemory().released(), "weight memory did not restore");
 
     model.reset(true, 1);
-    model.restoreState(1, static_cast<uint32_t>(prefix.size()), snap, true);
+    model.restoreState(1, prefix, snap, true);
     const NemoChonk::LaneSubmit replay{1, cont, true, second};
     static_cast<void>(model.submitBatch({&replay, 1}, {}, NemoChonk::Phase::Decode).wait());
     model.finishStep(1, true);
@@ -2643,6 +2646,8 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     for (size_t i = 0; i < expected.size(); ++i)
       require(actual[i] == expected[i], "prefix KV was corrupted across idle weight release");
   }
+
+  require(backend.pipelinesCreatedWhileServing() == warmPipelines, "mixed decode compiled a pipeline after warmup");
 
   // Layer-major multi-chunk prefill (prefillChunks=3, capacity=16) must match
   // sequential single-chunk prefill bit-exact on logits, MTP continuation, and
@@ -3363,7 +3368,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   // allow_mask filtering, dynamic context arena, and sampled distribution).
   constexpr uint32_t kVocab = 4096u;
   constexpr uint32_t kBaseRows = 2048u;
-  constexpr uint32_t kCapRows = 2112u; // 66 tiles of 32
+  constexpr uint32_t kCapRows = TEXT_PROXY_BASE_ROWS + 2u * TEXT_PROXY_CTX_ROWS;
   constexpr uint32_t kTiles = kCapRows / TEXT_PROXY_TILE_ROWS;
   splash::ops::HybridText ht(backend, 8, 64);
 
@@ -3433,8 +3438,8 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   };
   for (const auto &head : heads) {
     splash::ops::ProxyDraftHead proxy{
-        sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u),
-        sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u),
+        zeros(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u),
+        zeros(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u),
         sharedBuffer(backend, uint64_t{kCapRows} * 4u),
         kCapRows,
         kBaseRows,
@@ -3456,10 +3461,10 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     }
 
     auto *rp = static_cast<TextDraftRowParams *>(rowParams.contents());
-    rp[0] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[1] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[2] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 1.0f, 12345u, 6789u, 0u, {0u, 0u, 0u}};
+    rp[0] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0.0f}};
+    rp[1] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0.0f}};
+    rp[2] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0.0f}};
+    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 1.0f, 12345u, 6789u, 0u, {0u, 0u, 0.0f}};
     {
       CommandGraph g;
       ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
@@ -3482,12 +3487,14 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
       require(found && std::abs(sum - 1.0) < 1e-4, "proxy sampled distribution not normalized");
     }
 
-    // Now allow kEnd on row 0 and dynamically pack rare token 3500 into slot 2048.
+    // Draft row 2 belongs to lane 1, independent of its place in this batch.
     auto *pairPtr = static_cast<uint32_t *>(pairs.contents());
-    pairPtr[0] = kBaseRows;
+    pairPtr[0] = TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS;
     pairPtr[1] = 3500u;
-    proxy.activeRows = kBaseRows + 1u;
+    proxy.activeRows = TEXT_PROXY_BASE_ROWS + 1u;
     rp[0].allow_mask = TEXT_ALLOW_MASKED | TEXT_ALLOW_END;
+    rp[2].proxy = {1u, 1u, 0.0f};
+    rp[3].proxy.min_p = 1.0f;
     {
       CommandGraph g;
       ht.packProxyRows(g, head, proxy, pairs, 1u, false, 0u);
@@ -3497,6 +3504,14 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
       require(ids[0] == 2u, "proxy unmasked row 0 missed kEnd winner");
       require(ids[1] == 1800u, "proxy row 1 regressed after dynamic pack");
       require(ids[2] == 3500u, "proxy row 2 missed dynamically packed rare token");
+      const auto &d = static_cast<const TextProxySampleDist *>(distOut.contents())[3];
+      require(d.count == 1 && d.token == 1700u && d.ids[0] == d.token && d.probs[0] == 1.0f,
+              "proxy min_p failed to retain only the peak");
+      rp[2].proxy.lane_id = 0;
+      CommandGraph other;
+      ht.proposeProxy(other, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
+      static_cast<void>(backend.submitCommandAsync(other.dispatches()).wait());
+      require(ids[2] == 1600u, "proxy row read the other lane's context ring");
     }
   }
 }

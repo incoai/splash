@@ -179,6 +179,16 @@ void acrossThePromptsEnd() {
   spanning.append(std::vector<uint32_t>{24});
   require(spanning.match() == Match{3, 4} && proposalsOf(spanning, 2) == std::vector<uint32_t>{25, 9},
           "a match ending at the output's first token was not found");
+
+  // The first decode anchor can complete a six-token match and expose a
+  // full block of copies before the width has any timing samples.
+  LookupIndex first = indexOf({1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022,
+                               1010, 1011, 1012, 1013, 1014});
+  require(first.match().length == 5, "the prompt did not end just short of the resident lookup threshold");
+  first.append(std::array{1015u});
+  require(first.match().length == 6 &&
+              proposalsOf(first, 7) == std::vector<uint32_t>{1016, 1017, 1018, 1019, 1020, 1021, 1022},
+          "the first anchor failed to expose seven lookup proposals");
 }
 
 void appendsAtOnceOrApart() {

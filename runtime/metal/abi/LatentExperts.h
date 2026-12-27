@@ -148,13 +148,19 @@ struct TextArgmaxReduceParams {
   uint32_t rows;
 };
 
+struct TextProxyRow {
+  uint32_t lane_id;
+  uint32_t context_rows;
+  float min_p;
+};
+
 struct TextDraftRowParams {
   uint32_t allow_mask;
   float inv_temperature;
   uint32_t seed_lo;
   uint32_t seed_hi;
   uint32_t write_logits;
-  uint32_t pad[3];
+  TextProxyRow proxy;
 };
 
 struct TextLogitsArgmaxParams {
@@ -169,8 +175,8 @@ struct TextPackCacheParams {
 };
 
 // 2-bit unshrunk least-squares proxy draft head: 32,768 sequential base tokens
-// plus a 512-token dynamic context ring, rescored exactly against top-64 rows
-// of weights.output for both greedy and lossless sampled MTP drafting.
+// shared across lanes, plus one 512-token context ring per lane. Each score
+// row sees only its own ring; the top 64 are rescored against weights.output.
 #define TEXT_PROXY_BASE_ROWS 32768u
 #define TEXT_PROXY_CTX_ROWS 512u
 #define TEXT_PROXY_TOTAL_ROWS (TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS)

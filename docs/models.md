@@ -239,28 +239,30 @@ spill or LoRA adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
-its entire causal history. Target KV and index caches store block-scaled
-FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
+its entire causal history (using INT8 index activations and LiteTopK candidate
+filtering past 8,192 tokens during prefill on Apple10+ GPUs). Target KV and
+index caches store block-scaled FP8 E4M3 codes with per-128-channel power-of-two
+scales (or INT8 with FP16 scales for the index on Apple10+), while predictor KV
 stays BF16. The original and GGUF checkpoints use MXFP4 routed experts. By default
 (`--weights original`), the linear trunk stays in unquantized BF16; pass
 `--weights auto` to load the dense/GDP/attention/FFN trunk projections and
-target LM head as symmetric block-32 Q8_0 (~3.7 GiB lower memory and faster
-decode) while keeping embeddings, expert routers, indexer head weights, norms
-and vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
-`28G`) streams the 29 layers of routed MXFP4 experts from the consolidated
-safetensors or GGUF shards through an ARC GPU cache (overlapped with each
-layer's mixer and shared FFN via shortcut routing, with next-layer read-ahead
-during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at
-`--expert-memory 28G --weights auto`). On Macs whose budget holds the full
-checkpoint, `auto` keeps all experts resident. For unconstrained text
-generation (both greedy and sampled) the built-in predictor proposes up to
-three tokens through a 2-bit proxy of the LM head (with prompt-lookup copy
-drafting up to seven tokens via `LookupIndex` on strong matches). Each cycle
-verifies the rows with the most expected tokens per millisecond, by the measured
-cost of a cycle at its lanes and rows (row counts not yet sampled priced by
-`CostLine`'s line), at every lane count: a lane's first draft row counts its own
-acceptance rate, deeper rows the rate all lanes see at that depth. While a
-prompt waits to prefill, a cycle stays within `--decode-gap`. Target
+target LM head as symmetric block-32 Q8_0 with FP16 scales and fused FFN
+epilogues (~3.7 GiB lower memory and faster decode) while keeping embeddings,
+expert routers, indexer head weights, norms and vision encoder in BF16.
+`--expert-memory` (`auto`, `off`, or a size such as `28G`) streams the 29 layers
+of routed MXFP4 experts from the consolidated safetensors or GGUF shards through
+an ARC GPU cache (overlapped with each layer's mixer and shared FFN via shortcut
+routing, with next-layer read-ahead during prefill), fitting Nano on 64 GiB Macs
+(~39 GiB Metal memory at `--expert-memory 28G --weights auto`). On Macs whose
+budget holds the full checkpoint, `auto` keeps all experts resident. For
+unconstrained text generation (both greedy and sampled) the built-in predictor
+proposes up to three tokens through a 2-bit proxy of the LM head (32,768 shared
+base tokens plus a per-lane 512-token context ring, with `min_p` filtering on
+sampled draws), and any lane with a strong match can propose up to seven copied
+tokens via `LookupIndex`. Each cycle verifies the combination of copied chains
+and predictor prefixes with the most expected tokens per millisecond across
+separate per-depth `CostLine` fits and measured `(lanes, depth, rows)` costs.
+While a prompt waits to prefill, a cycle stays within `--decode-gap`. Target
 verification retains the recurrent state of the accepted prefix (with lossless
 rejection sampling when `temperature > 0`). Grammar constraints, penalties and
 image prompts use target-only decoding.

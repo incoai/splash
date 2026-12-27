@@ -321,8 +321,8 @@ void awaitFirstMask(Sim &sim, uint64_t id) {
 
 // A decode command of the ready lanes, whose cycle nothing bounds where no prefill waits.
 void testRealDecodeWidths() {
-  for (uint32_t width = 1; width <= 4; ++width) {
-    DenseSim sim;
+  for (uint32_t width = 1; width <= 8; ++width) {
+    Sim sim(test::k48GQwen4, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), 8));
     for (uint32_t lane = 0; lane < width; ++lane)
       sim.decoder(lane + 1);
     const BatchPlan plan = sim.plan();

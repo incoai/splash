@@ -1208,7 +1208,7 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
                               const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
                               const MetalBuffer &sampleDist, uint32_t rows) const {
   if (!rows || rows > proxyRows || head.inputs != WIDE_WIDTH || !proxy.activeRows ||
-      proxy.activeRows > proxy.capacityRows || proxy.capacityRows > TEXT_PROXY_TOTAL_ROWS ||
+      proxy.activeRows > proxy.capacityRows || proxy.activeRows > TEXT_PROXY_TOTAL_ROWS ||
       proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
     throw std::invalid_argument("invalid proxy draft proposal");
   const uint32_t nTiles = (proxy.activeRows + TEXT_PROXY_TILE_ROWS - 1u) / TEXT_PROXY_TILE_ROWS;
@@ -1221,9 +1221,12 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
   requireBytes(proxy.scales, capTiles * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u, "proxy draft scales");
   requireBytes(proxy.dv2v, uint64_t{proxy.capacityRows} * 4u, "proxy draft vocab");
   graph.add("text_proxy_prep_x", {in, proxyXHalf_, proxyXBias_}, {1, rows, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
+  // Score the shared tiles once, then each row's own context tiles in parallel.
+  const uint32_t baseTiles = std::min(nTiles, TEXT_PROXY_BASE_ROWS / TEXT_PROXY_TILE_ROWS);
+  const uint32_t scoreTiles = baseTiles + (nTiles - baseTiles) * rows;
   graph.add("text_proxy_score",
             {proxyXHalf_, proxyXBias_, proxy.codes, proxy.scales, proxy.dv2v, rowParams, proxyCandVal_, proxyCandRow_},
-            TextProxyScoreParams{head.inputs, head.outputs, nTiles, rows}, {nTiles, 1, 1}, {128, 1, 1});
+            TextProxyScoreParams{head.inputs, head.outputs, nTiles, rows}, {scoreTiles, 1, 1}, {128, 1, 1});
   const TextProxyRescoreParams rp{head.inputs, head.outputs, nTiles * 4u, rows};
   if (head.isQ8()) {
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 proxy rescore codes");
