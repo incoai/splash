@@ -1966,6 +1966,12 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
   for (size_t index = 0; index < sequences.size(); ++index) {
     const kv::ChunkedPrefillParams &sequence = sequences[index];
     const uint32_t stride = sequence.chunk_stride;
+    // The slots before its rows on their first page, which hold its history's last tokens.
+    for (uint32_t token = sequence.committed_tokens / 32 * 32; token < sequence.committed_tokens; ++token)
+      for (uint32_t head = 0; head < kvHeads; ++head)
+        for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
+          for (const std::byte *byte : pool.tokenBytes(0, tensor, pageIds[index][token / 32], head, token % 32))
+            require(*byte == kPageFill, "the attention prepare stored a key, value or scale before its sequence's rows");
     for (uint32_t row = held[index]; row < sequence.chunk_tokens; ++row)
       for (uint32_t head = 0; head < kvHeads; ++head) {
         const uint32_t token = sequence.committed_tokens + row;

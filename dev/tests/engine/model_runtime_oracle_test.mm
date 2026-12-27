@@ -4536,26 +4536,37 @@ std::vector<uint8_t> slotBytes(const kv::PageStorage &pages, std::span<const uin
   std::vector<uint8_t> bytes;
   for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
     const kv::Layout storage = layout.forLayer(layer);
-    const uint32_t row = storage.dataBytesPerTokenHead(), scaleRow = storage.scaleBytesPerTokenHead();
-    // Dimension-major values have one column per dimension, or per pair for packed Q4.
-    const uint32_t columns = std::min(row, storage.headDimension), element = row / columns;
+    const uint32_t scaleRow = storage.scaleBytesPerTokenHead();
     const std::array<std::span<std::byte>, 4> spans =
         pages.layerSpans(pageOfLayer(layout, pageTable[position / kv::kPageTokens], layer), layer);
     const auto append = [&](uint32_t tensor, uint64_t at, uint64_t count) {
+      require(at + count <= spans[tensor].size(), "a K/V slot past its page");
       const auto *data = reinterpret_cast<const uint8_t *>(spans[tensor].data()) + at;
       bytes.insert(bytes.end(), data, data + count);
     };
     for (uint32_t head = 0; head < layout.kvHeads; ++head) {
       const uint64_t place = uint64_t{head} * kv::kPageTokens + token;
-      for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
-        if (storage.inBlocks())
-          for (uint32_t at = 0; at < columns; ++at)
-            append(tensor, splash_kv_block_element(head, token, at, columns), 1);
-        else if (tensor == SPLASH_KV_KEYS || storage.valuesTokenMajor)
-          append(tensor, place * row, row);
-        else
-          for (uint32_t at = 0; at < columns; ++at)
-            append(tensor, splash_kv_value_element(head, token, at, columns) * element, element);
+      for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
+        if (storage.inBlocks()) {
+          for (uint32_t at = 0; at < storage.headDimension; ++at)
+            append(tensor, splash_kv_block_element(head, token, at, storage.headDimension), 1);
+          continue;
+        }
+        // A head's slab holds every token's 4-bit codes, then every token's factors (kv::Layout::tokenParts).
+        const std::array<uint64_t, 2> parts = storage.tokenParts(tensor == SPLASH_KV_VALUES);
+        uint64_t first = head * kv::kPageTokens * (parts[0] + parts[1]);
+        for (const uint64_t row : parts) {
+          if (!row) continue;
+          // Dimension-major values have one column per dimension, or per byte where that holds more.
+          const uint64_t columns = std::min<uint64_t>(row, storage.headDimension), element = row / columns;
+          if (tensor == SPLASH_KV_KEYS || storage.valuesTokenMajor)
+            append(tensor, first + token * row, row);
+          else
+            for (uint64_t at = 0; at < columns; ++at)
+              append(tensor, first + (at * kv::kPageTokens + token) * element, element);
+          first += row * kv::kPageTokens;
+        }
+      }
       if (scaleRow)
         for (const uint32_t scales : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
           append(scales, place * scaleRow, scaleRow);
