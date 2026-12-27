@@ -377,6 +377,9 @@ such as `https://example.com/splash/`, and strips the path from what it
 forwards: the page names its files and the API relative to its own address, so
 it is opened at the path with its trailing slash.
 
+The chat page speaks English and Simplified Chinese: it follows the browser's
+language, and the Language menu in its sidebar keeps the reader's choice.
+
 From a phone on the same network, open the chat page at the server's LAN IP,
 such as `http://192.168.1.50:8000/`, since some Android networks do not resolve
 the Mac's `.local` name; the page asks for the API key. Plain HTTP leaves the

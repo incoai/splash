@@ -16,7 +16,8 @@ struct MenuBarPanel: View {
             HStack(spacing: 10) {
                 StatusMark(look: state.serverStatus.look, since: server.since)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(model.map(state.displayName(of:)) ?? "No model running")
+                    // At its end, as the Server button cuts the model's name.
+                    Text(model.map(state.displayName(of:)) ?? L("No model running"))
                         .font(.headline)
                         .truncationMode(.tail)
                     if model != nil { Text(state.serverStatus.phrase).font(.callout).foregroundStyle(.secondary) }
@@ -36,12 +37,12 @@ struct MenuBarPanel: View {
                 Text(download).font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.bottom, 6)
             }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
-            PanelRow(title: "Open Server") { show(.server) }
-            PanelRow(title: "Open Chat") { show(.chat) }
+            PanelRow(title: L("Open Server")) { show(.server) }
+            PanelRow(title: L("Open Chat")) { show(.chat) }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             if !state.installed.isEmpty {
                 // Not animated: rows that slide in draw over the ones they move past.
-                PanelRow(title: "Model", open: models) { models.toggle() }
+                PanelRow(title: L("Model"), open: models) { models.toggle() }
                 if models {
                     let checked = state.checkedModel
                     ScrollView {
@@ -60,11 +61,11 @@ struct MenuBarPanel: View {
                 }
             }
             if let stop = state.stopItem {
-                PanelRow(title: "Stop \(state.displayName(of: stop.model))") { state.stop() }
+                PanelRow(title: L("Stop %@", state.displayName(of: stop.model))) { state.stop() }
                     .disabled(!stop.enabled)
             }
             if server.phase == .ready {
-                PanelRow(title: "Coding Agents", open: agents) { agents.toggle() }
+                PanelRow(title: L("Coding Agents"), open: agents) { agents.toggle() }
                 if agents {
                     ForEach(Agent.allCases) { agent in
                         PanelRow(title: state.agentFolder == nil ? "\(agent.title)…" : agent.title, indent: true) {
@@ -72,17 +73,17 @@ struct MenuBarPanel: View {
                             state.open(agent)
                         }
                     }
-                    PanelRow(title: "Choose Folder…", shortcut: state.agentFolder?.lastPathComponent, indent: true) {
+                    PanelRow(title: L("Choose Folder…"), shortcut: state.agentFolder?.lastPathComponent, indent: true) {
                         state.chooseAgentFolder()
                     }
-                    CopyButton(copy: state.copyAPIAddress) { PanelLabel(title: "Copy API Address", indent: true, check: $0) }
+                    CopyButton(copy: state.copyAPIAddress) { PanelLabel(title: L("Copy API Address"), indent: true, check: $0) }
                         .buttonStyle(.hoverFlush)
                 }
             }
             if server.running || !state.installed.isEmpty {
                 Divider().padding(.horizontal, 8).padding(.vertical, 4)
             }
-            PanelRow(title: "Quit Splash", shortcut: "⌘Q") { NSApp.terminate(nil) }
+            PanelRow(title: L("Quit Splash"), shortcut: "⌘Q") { NSApp.terminate(nil) }
         }
         .padding(6)
         .frame(width: 300)
@@ -94,14 +95,14 @@ struct MenuBarPanel: View {
         let memory = activity.memory.map { Format.parts(Format.memory($0)) }
         return VStack(spacing: 10) {
             HStack(spacing: 0) {
-                Figure(value: activity.generation.map(Format.whole), unit: "tok/s", caption: "Answering", compact: true)
-                Figure(value: activity.served.formatted(), caption: "Requests", compact: true)
-                Figure(value: memory?.0, unit: memory?.1, caption: "Memory", compact: true)
+                Figure(value: activity.generation.map(Format.whole), unit: "tok/s", caption: L("Answering"), compact: true)
+                Figure(value: activity.served.formatted(), caption: L("Requests"), compact: true)
+                Figure(value: memory?.0, unit: memory?.1, caption: L("Memory"), compact: true)
             }
             HStack(spacing: 0) {
-                Figure(value: Format.count(activity.generated), caption: "Generated", compact: true)
-                Figure(value: Format.count(activity.read), caption: "Prompt read", compact: true)
-                Figure(value: Format.count(activity.cached), caption: "From cache", compact: true)
+                Figure(value: Format.count(activity.generated), caption: L("Generated"), compact: true)
+                Figure(value: Format.count(activity.read), caption: L("Prompt read"), compact: true)
+                Figure(value: Format.count(activity.cached), caption: L("From cache"), compact: true)
             }
         }
         .padding(.horizontal, 10)
@@ -129,7 +130,7 @@ private struct PanelRow: View {
             PanelLabel(title: title, shortcut: shortcut, open: open, indent: indent, check: check)
         }
         .buttonStyle(.hoverFlush)
-        .accessibilityValue(open.map { $0 ? "Expanded" : "Collapsed" } ?? "")
+        .accessibilityValue(open.map { $0 ? L("Expanded") : L("Collapsed") } ?? "")
         .accessibilityAddTraits(check ? .isSelected : [])
     }
 }

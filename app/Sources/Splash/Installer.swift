@@ -7,8 +7,8 @@ enum ModelComponent: String, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .draft: "Draft Model"
-        case .lora: "LoRA Adapter"
+        case .draft: L("Draft Model")
+        case .lora: L("LoRA Adapter")
         }
     }
 }
@@ -83,36 +83,35 @@ final class Installer {
     /// `done` tells whether it did what was asked.
     nonisolated static func words(_ result: Result, name: String) -> (title: String, detail: String, done: Bool) {
         switch result {
-        case .checked(.updated): ("\(name) is updated", "Its next start uses the new files.", true)
-        case .checked(.upToDate): ("\(name) is up to date", "Hugging Face has nothing newer.", true)
-        case .checked(.unreachable): ("Splash couldn’t check \(name) for updates", "Hugging Face was not reachable.", false)
-        case .checked(.kept): ("Splash couldn’t update \(name)", "It kept the installed version.", false)
-        case .deleted(let freed) where freed > 0: ("Deleted \(name)", "Freed \(Format.size(freed)).", true)
-        case .deleted: ("Deleted \(name)", "It freed no space: its files weren’t found, or other models or tools may use them.", true)
+        case .checked(.updated): (L("%@ is updated", name), L("Its next start uses the new files."), true)
+        case .checked(.upToDate): (L("%@ is up to date", name), L("Hugging Face has nothing newer."), true)
+        case .checked(.unreachable): (L("Splash couldn’t check %@ for updates", name), L("Hugging Face was not reachable."), false)
+        case .checked(.kept): (L("Splash couldn’t update %@", name), L("It kept the installed version."), false)
+        case .deleted(let freed) where freed > 0: (L("Deleted %@", name), L("Freed %@.", Format.size(freed)), true)
+        case .deleted: (L("Deleted %@", name), L("It freed no space: its files weren’t found, or other models or tools may use them."), true)
         }
     }
 
     /// A failure in words a user can act on; a full disk is worded for the model asked for, even while its draft downloads.
     nonisolated static func problem(_ failure: Failure, model: String) -> String {
-        let name = model.split(separator: ":")[0]
+        let name = String(model.split(separator: ":")[0])
         switch failure.kind {
         case "disk":
             if let needed = failure.needed, let available = failure.available {
-                return "It needs \(Format.size(needed)) of disk space, \(Format.size(needed - available)) more than is free. "
-                    + "Free some space, then try again."
+                return L("It needs %@ of disk space, %@ more than is free. Free some space, then try again.",
+                         Format.size(needed), Format.size(needed - available))
             }
-            return "The disk is full. Free some space, then try again."
+            return L("The disk is full. Free some space, then try again.")
         case "not_found":
-            return "Hugging Face has no public model named \(name). Check the name, then try again."
+            return L("Hugging Face has no public model named %@. Check the name, then try again.", name)
         case "offline":
-            return "Splash couldn’t reach Hugging Face. Check the internet connection, then try again."
+            return L("Splash couldn’t reach Hugging Face. Check the internet connection, then try again.")
         case "interrupted":
-            return "The connection to Hugging Face dropped during the download. Check the internet connection, then try again."
+            return L("The connection to Hugging Face dropped during the download. Check the internet connection, then try again.")
         case "auth":
-            return "Hugging Face refused access to \(name). Sign in with an account that can read it (hf auth login) and, "
-                + "if the model asks, accept its terms at huggingface.co/\(name), then try again."
+            return L("Hugging Face refused access to %@. Sign in with an account that can read it (hf auth login) and, if the model asks, accept its terms at huggingface.co/%@, then try again.", name, name)
         default:
-            return failure.message
+            return FailureText.installer(failure.message)
         }
     }
 
@@ -129,10 +128,10 @@ final class Installer {
 
         func phrase(_ name: String, downloading: Bool) -> String {
             switch self {
-            case .download: "Downloading \(name)"
-            case .component(let kind, _): "Downloading \(name) (\(kind.title))"
-            case .check: downloading ? "Downloading \(name)" : "Checking \(name) for updates"
-            case .removal: "Deleting \(name)"
+            case .download: L("Downloading %@", name)
+            case .component(let kind, _): L("Downloading %@ (%@)", name, kind.title)
+            case .check: downloading ? L("Downloading %@", name) : L("Checking %@ for updates", name)
+            case .removal: L("Deleting %@", name)
             }
         }
     }
@@ -226,7 +225,7 @@ final class Installer {
                 exited: { [weak self] in self?.exited($0, unlinked: removed) }
             )
         } catch {
-            run?.failure = (model, "Splash couldn’t start: \(error.localizedDescription)")
+            run?.failure = (model, L("Splash couldn’t start: %@", error.localizedDescription))
             return
         }
         guard work != .removal else { return }
@@ -262,7 +261,7 @@ final class Installer {
         guard status == 0 else {
             guard !run.cancelled else { return }
             let message = if case .error(let failure) = run.report { Self.problem(failure, model: model) } else {
-                "It stopped unexpectedly. The log has the details."
+                L("It stopped unexpectedly. The log has the details.")
             }
             run.failure = (model, message)
             return
@@ -273,7 +272,7 @@ final class Installer {
         case (.component(let kind, let target), .component(let component))
             where component.kind == kind && component.repo == model && component.path.hasPrefix("/"):
             componentInstalled(target, component)
-        case (.component, _): run.failure = (model, "The download did not return a folder for this selection.")
+        case (.component, _): run.failure = (model, L("The download did not return a folder for this selection."))
         case (.check, let report):
             if case .prepared(let outcome) = report { run.finished = (model, .checked(outcome)) }
             changed(nil)

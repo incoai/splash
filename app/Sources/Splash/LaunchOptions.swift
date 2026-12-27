@@ -18,7 +18,7 @@ struct LaunchOptions: View {
             if state.server.phase == .ready, let concurrency = state.server.concurrency {
                 ConcurrencyNote(concurrency: concurrency)
             }
-            DisclosureRow(title: "Advanced", open: row.disclosure($advanced) { row.view },
+            DisclosureRow(title: L("Advanced"), open: row.disclosure($advanced) { row.view },
                           count: groups.reduce(0) { $0 + $1.count })
                 .background(ViewAnchor { row.view = $0 })
             if advanced {
@@ -27,7 +27,7 @@ struct LaunchOptions: View {
                     let open = Binding(get: { expanded.contains(section) }, set: { show in
                         if show { expanded.insert(section) } else { expanded.remove(section) }
                     })
-                    OptionDisclosure(title: section.rawValue, open: open, hint: group.preview, count: group.count, scroll: row)
+                    OptionDisclosure(title: L(section.rawValue), open: open, hint: group.preview.map { L($0) }, count: group.count, scroll: row)
                         .padding(.leading, 14)
                     if open.wrappedValue {
                         ForEach(group.rows) { option in
@@ -37,7 +37,7 @@ struct LaunchOptions: View {
                                 VStack(alignment: .leading, spacing: 12) {
                                     OptionRow(option: option, family: family)
                                     OptionRow(option: cache, family: family)
-                                        .environment(\.optionRowShortTitle, "File cache")
+                                        .environment(\.optionRowShortTitle, L("File cache"))
                                         .padding(.leading, 18)
                                 }
                                 .padding(.leading, 42)
@@ -53,12 +53,12 @@ struct LaunchOptions: View {
             }
         } header: {
             HStack(alignment: .firstTextBaseline) {
-                SectionTitle(text: LaunchOption.Section.main.rawValue)
+                SectionTitle(text: L(LaunchOption.Section.main.rawValue))
                 Spacer()
                 // Laid out while hidden, so that the header keeps its height.
                 let defaults = state.options.defaults(for: family)
                 let changed = state.options != defaults
-                Button("Restore Defaults") { state.options = defaults }
+                Button(L("Restore Defaults")) { state.options = defaults }
                     .buttonStyle(.hover)
                     .foregroundStyle(.tint)
                     .font(.callout)
@@ -145,11 +145,14 @@ extension EnvironmentValues {
     @Entry var optionRowNeeds: String?
 }
 
+
+/// What the server running pays in context for a concurrency limit past four.
 private struct LanesCostNote: View {
     let cost: Server.LanesCost
 
     var body: some View {
-        Label("The model running answers \(cost.lanes) requests at once, which leaves \(ContextLength.title(cost.context)) of context; 4 would leave \(ContextLength.title(cost.defaultContext)).",
+        Label(L("The model running answers %d requests at once, which leaves %@ of context; 4 would leave %@.",
+                cost.lanes, ContextLength.title(cost.context), ContextLength.title(cost.defaultContext)),
               systemImage: "info.circle")
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -163,9 +166,12 @@ private struct ConcurrencyNote: View {
 
     var body: some View {
         if let first = concurrency.typical.first {
-            let held = ["\(first.requests) \(first.requests == 1 ? "request" : "requests") of \(first.context / 1024)K tokens at once"]
-                + concurrency.typical.dropFirst().map { "\($0.requests) of \($0.context / 1024)K" }
-            Label("This Mac’s memory holds \(held.formatted(.list(type: .and))), of the \(concurrency.lanes) requests the model running may answer; more wait for memory.",
+            let firstTokens = first.context / 1024
+            let held = [first.requests == 1 ? L("1 request of %dK tokens at once", firstTokens)
+                            : L("%d requests of %dK tokens at once", first.requests, firstTokens)]
+                + concurrency.typical.dropFirst().map { L("%d of %dK", $0.requests, $0.context / 1024) }
+            Label(L("This Mac’s memory holds %@, of the %d requests the model running may answer; more wait for memory.",
+                    held.formatted(.list(type: .and)), concurrency.lanes),
                   systemImage: "info.circle")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -179,7 +185,7 @@ private struct CacheOffNote: View {
     let reason: String
 
     var body: some View {
-        Label("The model running has the SSD cache off: \(reason).", systemImage: "exclamationmark.triangle.fill")
+        Label(L("The model running has the SSD cache off: %@.", reason), systemImage: "exclamationmark.triangle.fill")
             .font(.callout)
             .foregroundStyle(.secondary)
             .symbolRenderingMode(.multicolor)
@@ -208,12 +214,12 @@ private struct OptionLabel: View {
                     Text(title)
                 }
             }
-            .accessibilityLabel(modified ? "\(title), modified" : title)
+            .accessibilityLabel(modified ? L("%@, modified", title) : title)
             if modified {
                 Circle()
                     .fill(.tint)
                     .frame(width: 6, height: 6)
-                    .help("Restore Defaults clears this saved setting.")
+                    .help(L("Restore Defaults clears this saved setting."))
                     .accessibilityHidden(true)
             }
             Button { shown.toggle() } label: {
@@ -225,7 +231,7 @@ private struct OptionLabel: View {
             .animation(Motion.quick, value: visible)
             // A dimmed option still explains itself.
             .environment(\.isEnabled, true)
-            .accessibilityLabel("About \(title)")
+            .accessibilityLabel(L("About %@", title))
             .popover(isPresented: $shown, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(help)
@@ -262,7 +268,7 @@ private struct SamplingRows: View {
     var body: some View {
         let values = Sampling.values(state.options["--sampling-default"])
         ForEach(Sampling.main) { row($0).padding(.leading, 42) }
-        OptionDisclosure(title: "More sampling options", open: $more,
+        OptionDisclosure(title: L("More sampling options"), open: $more,
                          count: Sampling.more.count { values[$0.name] != nil }, scroll: scroll)
             .padding(.leading, 42)
         if more {
@@ -306,19 +312,19 @@ private struct OptionRow: View {
                 case .toggle(let on):
                     Toggle(isOn: Binding(get: { applies && (value.wrappedValue == "true") == on },
                                          set: { value.wrappedValue = $0 == on ? "true" : nil })) {
-                        OptionLabel(title: option.title, help: option.help)
+                        OptionLabel(title: L(option.title), help: L(option.help))
                     }
                 case .choice(_, _, let custom):
                     let chosen = Binding(get: { value.wrappedValue == family.standard(option.flag) ? nil : value.wrappedValue },
                                          set: { value.wrappedValue = $0 })
-                    ChoicePicker(title: option.title, help: option.help, choices: option.choices(for: family), custom: custom,
+                    ChoicePicker(title: L(option.title), help: L(option.help), choices: option.choices(for: family), custom: custom,
                                  family: family, takes: takes, value: chosen)
                 case .text(let custom, _):
-                    TextRow(title: option.title, help: option.help, custom: custom, takes: takes, value: value)
+                    TextRow(title: L(option.title), help: L(option.help), custom: custom, takes: takes, value: value)
                 case .folder:
-                    FolderRow(title: option.title, help: option.help, value: value)
+                    FolderRow(title: L(option.title), help: L(option.help), value: value)
                 case .secret:
-                    TextRow(title: option.title, help: option.help, custom: LaunchOption.Value(prompt: "None", message: "", parse: { $0.isEmpty ? nil : $0 }),
+                    TextRow(title: L(option.title), help: L(option.help), custom: LaunchOption.Value(prompt: "None", message: "", parse: { $0.isEmpty ? nil : $0 }),
                             takes: takes, secure: true, value: $state.options.apiKey, left: state.keepKey)
                         .disabled(state.keyProblem != nil)
                 }
@@ -362,11 +368,11 @@ private struct ChoicePicker: View {
 
     var body: some View {
         let typed = value.flatMap { value in
-            choices.contains { $0.value == value } ? nil : custom.map { PopupItem(id: value, title: $0.title(value)) }
+            choices.contains { $0.value == value } ? nil : custom.map { PopupItem(id: value, title: L($0.title(value))) }
         }
-        let items = choices.map { PopupItem(id: $0.value ?? Self.none, title: $0.title, badge: $0.value == nil ? "Default" : nil) }
+        let items = choices.map { PopupItem(id: $0.value ?? Self.none, title: L($0.title), badge: $0.value == nil ? L("Default") : nil) }
             + [typed].compactMap { $0 }
-            + (custom == nil ? [] : [PopupItem(id: Self.other, title: "Custom…", separated: true)])
+            + (custom == nil ? [] : [PopupItem(id: Self.other, title: L("Custom…"), separated: true)])
         let shown = (items.first { $0.id == value } ?? items.first { $0.id == Self.none })?.title ?? ""
         OptionLabeled(title: title, help: help) {
             let menu = PopupMenu(items: items, chosen: value ?? Self.none) { choice in
@@ -411,9 +417,9 @@ private struct TextRow: View {
         OptionLabeled(title: title, help: help) {
             Group {
                 if secure {
-                    SecureField(title, text: $text, prompt: Text(custom.prompt))
+                    SecureField(title, text: $text, prompt: Text(L(custom.prompt)))
                 } else {
-                    TextField(title, text: $text, prompt: Text(custom.prompt))
+                    TextField(title, text: $text, prompt: Text(L(custom.prompt)))
                 }
             }
             .labelsHidden()
@@ -458,13 +464,13 @@ private struct FolderRow: View {
         OptionLabeled(title: title, help: help) {
             HStack {
                 Spacer(minLength: 0)
-                Text(value.map { URL(filePath: $0).lastPathComponent } ?? "Default")
+                Text(value.map { URL(filePath: $0).lastPathComponent } ?? L("Default"))
                     .foregroundStyle(.secondary)
                     .truncationMode(.middle)
                     .layoutPriority(1)
                     .help(value ?? "")
                 if value != nil {
-                    Button { value = nil } label: { Text("Use Default").optionField() }.buttonStyle(.hoverFlush)
+                    Button { value = nil } label: { Text(L("Use Default")).optionField() }.buttonStyle(.hoverFlush)
                 }
                 Button {
                     let panel = NSOpenPanel()
@@ -473,7 +479,7 @@ private struct FolderRow: View {
                     panel.canCreateDirectories = true
                     if panel.runModal() == .OK, let url = panel.url { value = url.path }
                 } label: {
-                    Text("Choose…").optionField()
+                    Text(L("Choose…")).optionField()
                 }
                 .buttonStyle(.hoverFlush)
             }
@@ -495,7 +501,7 @@ private struct CustomValueSheet: View {
     var body: some View {
         Form {
             Section {
-                TextField(title, text: $text, prompt: Text(custom.prompt))
+                TextField(title, text: $text, prompt: Text(L(custom.prompt)))
                     .labelsHidden()
                     .focused($focused)
                     .onSubmit(done)
@@ -512,9 +518,9 @@ private struct CustomValueSheet: View {
             focused = true
         }
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .cancellationAction) { Button(L("Cancel")) { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Set", action: done).disabled(value == nil)
+                Button(L("Set"), action: done).disabled(value == nil)
             }
         }
     }

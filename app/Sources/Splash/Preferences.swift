@@ -260,7 +260,7 @@ struct LaunchOption: Identifiable, Sendable {
 
     /// What the option lacks to have effect with the others set as they are; nil while it has it.
     func lacks(_ settings: ServeSettings) -> String? {
-        let reasons = requires.filter { !$0.met(settings) }.map(\.reason)
+        let reasons = requires.filter { !$0.met(settings) }.map { L($0.reason) }
         return reasons.isEmpty ? nil : reasons.joined(separator: " ")
     }
 
@@ -326,7 +326,7 @@ struct ModelReasoning: Decodable, Hashable, Sendable {
 
     /// The menus' choices, from the most effort to none; medium stands for all that render alike.
     var levels: [(value: String, title: String)] {
-        (efforts.isEmpty ? [(value: "medium", title: "Thinking")] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
+        (efforts.isEmpty ? [(value: "medium", title: L("Thinking"))] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
             + [(value: "none", title: Self.title("none"))]
     }
 
@@ -338,8 +338,13 @@ struct ModelReasoning: Decodable, Hashable, Sendable {
 
     static func title(_ effort: String) -> String {
         switch effort {
-        case "none": "No Thinking"
-        case "xhigh": "Extra High"
+        case "none": L("No Thinking")
+        case "xhigh": L("Extra High")
+        case "minimal": L("Minimal")
+        case "low": L("Low")
+        case "medium": L("Medium")
+        case "high": L("High")
+        case "max": L("Max")
         default: effort.capitalized
         }
     }
@@ -420,10 +425,10 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     func refusal(_ flag: String, _ value: String) -> String? {
         if flag == "--kv-format" {
             guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
-            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+            return L("The model picked was not trained with this KV cache; it starts on 8-bit.")
         }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
-        return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
+        return L("The model picked serves at most %@; it starts on Auto.", ContextLength.title(most))
     }
 
     /// What to beware of with `value` for the option `flag`, which its models take: a context
@@ -452,17 +457,17 @@ extension LaunchOption {
             flag: "--max-memory", title: "Memory limit",
             help: "Limits Metal memory for weights, the KV cache and computation. Auto sets a budget for this Mac. The server, media processing and macOS file caches can use additional memory.",
             section: .main,
-            kind: .choice(standard: "Auto", choices: ServeSettings.memoryLimits(memory: Catalog.memory).map { ("\($0)G", "\($0) GB") },
-                          custom: Value(prompt: "40", message: "Gigabytes, a whole number. This Mac has \(Catalog.memory) GB.",
+            kind: .choice(standard: "Auto", choices: ServeSettings.memoryLimits(memory: Catalog.memory).map { ("\($0)G", L("%d GB", $0)) },
+                          custom: Value(prompt: "40", message: L("Gigabytes, a whole number. This Mac has %d GB.", Catalog.memory),
                                         parse: { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? "\($0)G" : nil } },
-                                        text: { String($0.dropLast()) }, title: { "\($0.dropLast()) GB" }))),
+                                        text: { String($0.dropLast()) }, title: { L("%@ GB", String($0.dropLast())) }))),
         LaunchOption(
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
             section: .main,
             kind: .choice(standard: String(ServeSettings.defaultConcurrentRequests),
                           choices: ServeSettings.concurrencyLimits(memory: Catalog.memory).map { (String($0), String($0)) },
-                          custom: Value(prompt: "12", message: "A whole number, 1 to \(ServeSettings.mostConcurrentRequests).",
+                          custom: Value(prompt: "12", message: L("A whole number, 1 to %d.", ServeSettings.mostConcurrentRequests),
                                         parse: whole(upTo: ServeSettings.mostConcurrentRequests)))),
         LaunchOption(
             flag: "--gpu-share", title: "Energy Mode",
@@ -475,7 +480,7 @@ extension LaunchOption {
             section: .main,
             kind: .choice(standard: "After 10 Minutes",
                           choices: [("30m", "After 30 Minutes"), ("1h", "After 1 Hour"), ("off", "Never")],
-                          custom: duration(message: "Seconds, or with s, m or h, such as 45m."))),
+                          custom: duration(message: L("Seconds, or with s, m or h, such as 45m.")))),
         LaunchOption(
             flag: "--language-only", title: "Text only",
             help: "Leaves the model’s vision out: it loads less, and refuses images and PDFs.",
@@ -510,7 +515,7 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
             flag: "--expert-file-cache", title: "Expert file cache",
-            help: "Caching expert weights during generation can speed up repeated SSD reads. \(fileCacheMemory)",
+            help: L("Caching expert weights during generation can speed up repeated SSD reads. %@", fileCacheMemory),
             section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
@@ -519,7 +524,7 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
         LaunchOption(
             flag: "--ple-file-cache", title: "PLE file cache",
-            help: "Caching PLE rows can speed up repeated SSD reads. Auto uses it for eligible MLX models on Macs with at least 48 GB when memory allows. \(fileCacheMemory)",
+            help: L("Caching PLE rows can speed up repeated SSD reads. Auto uses it for eligible MLX models on Macs with at least 48 GB when memory allows. %@", fileCacheMemory),
             section: .memory, kind: .choice(standard: "Auto", choices: [("on", "On"), ("off", "Off")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “PLE table”.") { $0["--ple-memory"] != "off" }]),
         LaunchOption(
@@ -547,12 +552,12 @@ extension LaunchOption {
             flag: "--cache-history-spacing", title: "Checkpoint interval",
             help: "Set the spacing between checkpoints in earlier turns. Shorter intervals can speed up edits but write more data to the SSD.",
             section: .cache,
-            kind: .choice(standard: "Every \(ContextLength.figure(HistorySpacing.standard)) tokens",
+            kind: .choice(standard: L("Every %@ tokens", ContextLength.figure(HistorySpacing.standard)),
                           choices: [HistorySpacing.floor, 16 * 1024].map {
-                              (ContextLength.text($0), "Every \(ContextLength.figure($0)) tokens")
+                              (ContextLength.text($0), L("Every %@ tokens", ContextLength.figure($0)))
                           },
                           custom: Value(prompt: "12K",
-                                        message: "A token count from \(ContextLength.figure(HistorySpacing.floor)) up, such as 12K.",
+                                        message: L("A token count from %@ up, such as 12K.", ContextLength.figure(HistorySpacing.floor)),
                                         parse: { ContextLength.parse($0).flatMap { $0 >= HistorySpacing.floor ? ContextLength.text($0) : nil } })),
             requires: [ssdCache]),
         LaunchOption(
@@ -607,7 +612,7 @@ extension LaunchOption {
             section: .network,
             kind: .choice(standard: "This Mac Only", choices: [("0.0.0.0", "All Networks")], custom: nil),
             warning: { $0["--host"] != nil && $0.apiKey == nil
-                ? "Any device on these networks can use the model. Set an API key to require one." : nil }),
+                ? L("Any device on these networks can use the model. Set an API key to require one.") : nil }),
         LaunchOption(
             flag: "--allowed-host", title: "Allowed hostnames",
             help: "Additional hostnames clients can use to reach this Mac, such as a DNS name.",
@@ -621,7 +626,7 @@ extension LaunchOption {
             kind: .text(Value(prompt: "None", message: "", parse: { items($0).isEmpty ? nil : items($0).joined(separator: ", ") }),
                         list: true),
             warning: { $0["--allowed-origin"].map(items)?.contains("*") == true && $0.apiKey == nil
-                ? "Any website open in a browser can use the model. Set an API key to require one." : nil }),
+                ? L("Any website open in a browser can use the model. Set an API key to require one.") : nil }),
         LaunchOption(
             flag: "--api-key", title: "API key",
             help: "A key every request but the chat page’s must carry. Splash’s own chat and coding agents send it.",
@@ -644,7 +649,7 @@ extension LaunchOption {
             flag: "--thinking-token-budget", title: "Thinking token limit",
             help: "Limit how many tokens the model can spend thinking unless the request specifies its own limit.",
             section: .api,
-            kind: .choice(standard: "No Limit", choices: [], custom: Value(prompt: "4096", message: "Tokens, a whole number.",
+            kind: .choice(standard: "No Limit", choices: [], custom: Value(prompt: "4096", message: L("Tokens, a whole number."),
                                                                           parse: whole()))),
         LaunchOption(
             flag: "--thinking-end-text", title: "Thinking cutoff text",
@@ -680,7 +685,7 @@ extension LaunchOption {
             help: "How long a request may wait and run before it ends with an error.",
             section: .requests,
             kind: .choice(standard: "None", choices: [("5m", "5 Minutes"), ("30m", "30 Minutes"), ("1h", "1 Hour")],
-                          custom: duration(message: "Seconds, or with s, m or h, such as 10m."))),
+                          custom: duration(message: L("Seconds, or with s, m or h, such as 10m.")))),
         LaunchOption(
             flag: "--shutdown-timeout", title: "Shutdown grace period",
             help: "How long active requests have to finish when you stop or switch models. Waiting and new requests are rejected.",
@@ -695,7 +700,7 @@ extension LaunchOption {
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
             kind: .choice(standard: "Auto", choices: [],
-                          custom: Value(prompt: "64", message: "A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                          custom: Value(prompt: "64", message: L("A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least %d.", ServeSettings.leastQueueSize),
                                         parse: whole()))),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
@@ -705,35 +710,37 @@ extension LaunchOption {
             flag: "--max-image-pixels", title: "Image pixels",
             help: "The most pixels an image is resized to, 65,536 to 4,194,304.",
             section: .requests,
-            kind: .choice(standard: "4,194,304", choices: [], custom: Value(prompt: "1048576", message: "Pixels, 65,536 to 4,194,304.",
+            kind: .choice(standard: "4,194,304", choices: [], custom: Value(prompt: "1048576", message: L("Pixels, 65,536 to 4,194,304."),
                                                                            parse: whole())),
             requires: [Requirement("Turn off “Text only” to enable vision.") { !$0.textOnly }]),
         LaunchOption(
             flag: "--decode-share", title: "Decode-to-prefill time ratio",
             help: "At 0.5, allow half a second of generation per second spent processing new prompts. Set to 0 to alternate one step at a time.",
             section: .requests,
-            kind: .choice(standard: "0.5", choices: [], custom: Value(prompt: "1", message: "A number, 0 or more.",
+            kind: .choice(standard: "0.5", choices: [], custom: Value(prompt: "1", message: L("A number, 0 or more."),
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
             flag: "--decode-gap", title: "Prompt step time",
             help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer on a slow model or deep in a long conversation, where the smallest prompt step takes more: 512 tokens, or the Neural Engine’s smallest step where that is larger. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
-            kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
-                                                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
+            kind: .choice(standard: L("%d ms", DecodeGap.standard), choices: [], custom: Value(prompt: "250", message: L("Milliseconds, 1 to %@.", DecodeGap.most.formatted()),
+                                                                        parse: whole(upTo: DecodeGap.most), title: { L("%@ ms", $0) }))),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),
     ]
 
-    private static let fileCacheMemory = "macOS uses reclaimable memory outside “Memory limit” for this cache, which can leave less for other apps."
+    private static var fileCacheMemory: String {
+        L("macOS uses reclaimable memory outside “Memory limit” for this cache, which can leave less for other apps.")
+    }
 
     /// What the options of the SSD cache need: the cache itself.
     private static let ssdCache = Requirement("Turn on the SSD cache by choosing a size.") { $0["--max-cache-disk"] != "0" }
 
     /// A size typed in: a number with K, M or G, or bytes as `splash serve` takes them, from a million on.
     private static func size(example: String) -> Value {
-        Value(prompt: example, message: "A size with K, M or G, such as \(example).",
+        Value(prompt: example, message: L("A size with K, M or G, such as %@.", example),
               parse: { text in
                   let value = text.trimmingCharacters(in: .whitespaces).uppercased().replacing(/\s+/, with: "")
                   return value.wholeMatch(of: /\d+(\.\d+)?[KMG]|\d{7,}/) != nil ? value : nil
@@ -861,7 +868,7 @@ enum ContextLength {
 
     /// A length as the menu names it: 32K tokens, 1M tokens, 100,000 tokens.
     static func title(_ tokens: Int) -> String {
-        "\(figure(tokens)) tokens"
+        L("%@ tokens", figure(tokens))
     }
 
     /// A length in short: 32K, 1M, 100,000.
@@ -879,18 +886,19 @@ enum ContextLength {
     /// What the sheet that asks for a length says, for a model of `family`: the most it serves,
     /// and whether YaRN stretches its own window that far.
     static let message: @Sendable (ModelFamily) -> String = { family in
-        let units = "Tokens, with K for 1024 or M for a million"
+        let units = L("Tokens, with K for 1024 or M for a million")
         guard let window = family.contextTokens, let most = family.maxContextTokens else {
-            return "\(units), such as 100K or 1M. \(yarn(nil))"
+            return L("%@, such as 100K or 1M. %@", units, yarn(nil))
         }
-        guard most > window else { return "\(units), such as 100K; at most \(figure(window)), the model’s own window." }
-        return "\(units), such as 100K or 1M; at most \(figure(most)). \(yarn(window))"
+        guard most > window else { return L("%@, such as 100K; at most %@, the model’s own window.", units, figure(window)) }
+        return L("%@, such as 100K or 1M; at most %@. %@", units, figure(most), yarn(window))
     }
 
     /// What a length past a model's own window `window`, which YaRN stretches, costs: one sentence,
     /// the window named where it is known.
     static func yarn(_ window: Int?) -> String {
-        "Past the model’s own window\(window.map { ", \(figure($0))," } ?? "") it stretches it with YaRN, which changes answers at every length."
+        L("Past the model’s own window%@ it stretches it with YaRN, which changes answers at every length.",
+          window.map { L(", %@,", figure($0)) } ?? "")
     }
 
     /// The most context `splash serve` takes, its MAX_CONTEXT_TOKENS, which a test holds this to.
@@ -918,7 +926,7 @@ struct Keychain: Sendable {
     /// Why the Keychain didn't read or keep the key.
     struct Failure: LocalizedError {
         let status: OSStatus
-        var errorDescription: String? { SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)." }
+        var errorDescription: String? { SecCopyErrorMessageString(status, nil) as String? ?? L("Keychain error %d.", Int(status)) }
     }
 
     private var query: [CFString: Any] {
