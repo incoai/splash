@@ -1783,19 +1783,17 @@ NemoLayout NemoChonk::weightLayout(const std::filesystem::path &directory) {
     @autoreleasepool {
       NSData *data = [NSData dataWithContentsOfFile:@((directory / "params.json").c_str())];
       id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-      if ([root isKindOfClass:NSDictionary.class] && mlxParameters(root)) return {.mlxExperts = true};
+      if (![root isKindOfClass:NSDictionary.class])
+        throw WeightStoreError("invalid NemoChonk params.json: " + (directory / "params.json").string());
+      if (mlxParameters(root)) return {.mlxExperts = true};
     }
     return {};
   }
-  try {
-    const OpenGguf headers(findTargetGgufs(directory), SourceContents::Headers);
-    const GgufTensor *t = headers.file().find("blk.0.ffn_up.weight");
-    return {.q8Trunk = t && t->type == ggml::kQ8_0,
-            .hasPredictor = headers.file().find(kEmbeddedPredictor) ||
-                            std::filesystem::is_regular_file(directory.parent_path() / kPredictorFile, error)};
-  } catch (...) {
-    return {};
-  }
+  const OpenGguf headers(findTargetGgufs(directory), SourceContents::Headers);
+  const GgufTensor *t = headers.file().find("blk.0.ffn_up.weight");
+  return {.q8Trunk = t && t->type == ggml::kQ8_0,
+          .hasPredictor = headers.file().find(kEmbeddedPredictor) ||
+                          std::filesystem::is_regular_file(directory.parent_path() / kPredictorFile, error)};
 }
 
 uint64_t NemoChonk::packedExpertBytes(const std::filesystem::path &directory, bool externalDraft) {
@@ -1833,6 +1831,28 @@ void NemoChonk::inspectVisionGguf(const std::filesystem::path &visionDirectory, 
 
 void NemoChonk::inspectDraft(const std::filesystem::path &configPath) {
   static_cast<void>(readDraftConfig(configPath));
+}
+
+void NemoChonk::validateFiles(const std::filesystem::path &directory,
+                              const std::optional<std::filesystem::path> &draftDirectory, bool vision) {
+  const bool externalDraft = draftDirectory.has_value();
+  if (externalDraft) static_cast<void>(readDraftConfig(*draftDirectory / "config.json"));
+  std::error_code error;
+  if (std::filesystem::is_regular_file(directory / "params.json", error)) {
+    const bool mlx = checkParameters(directory, vision);
+    SafetensorsCheckpoint source(directory);
+    if (mlx) NemoMlx(source).map(kLayers);
+    Loader(source, nullptr).load(externalDraft);
+    if (vision) Loader(source, nullptr).vision();
+    return;
+  }
+  const OpenGguf target(findTargetGgufs(directory));
+  std::unique_ptr<OpenGguf> mtp;
+  const auto mtpPath = directory.parent_path() / kPredictorFile;
+  if (!externalDraft && std::filesystem::is_regular_file(mtpPath, error))
+    mtp = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{mtpPath});
+  GgufLoader(target.file(), mtp ? &mtp->file() : nullptr, nullptr).load(nullptr, externalDraft);
+  if (vision) inspectVisionGguf(directory.parent_path() / "vision", SourceContents::Files);
 }
 
 uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }

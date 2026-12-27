@@ -925,6 +925,151 @@ void testRestoreTakesTheFloorWhateverTheHostSpares() {
   }
 }
 
+// Resident-style weight + KV release (matching ResidentKvMemory in main.mm) drains cached prefix pages and states on
+// ReleaseRequestFrame, restores cleanly on the next request, and reuses the shared prefix across identical prompts and
+// a changed-ending follow-up: cached prefix tokens follow 0 -> 2720 -> 0 -> 2720 -> 2720.
+void testReleaseRequestDrainsCacheAndReusesAfterReload() {
+  struct ResidentCombinedMemory final : model::WeightMemory {
+    Weights weights;
+    KvPool *pool = nullptr;
+    Cache *cache = nullptr;
+    uint32_t kvRestores = 0;
+
+    [[nodiscard]] bool released() const noexcept override {
+      return weights.released() || (pool && pool->allocatedExtents(kv::PageForm::Full) == 0);
+    }
+    void release() override {
+      if (pool && cache) {
+        cache->setWantedChains({});
+        const uint64_t targetBytes = pool->allocatedBytes();
+        if (targetBytes) {
+          VictimQuery query;
+          query.need.bytes = targetBytes;
+          query.lackingBytes = targetBytes;
+          query.rights.units = true;
+          query.rights.inUse = true;
+          query.rights.certainReuse = TakeRights::CertainReuse::All;
+          query.rights.reserves = TakeRights::Reserves::NextExtent;
+          while (const auto victim = cache->peek(query, nullptr)) {
+            if (!cache->take(query, *victim).gave())
+              break;
+          }
+          static_cast<void>(cache->releaseEmptyExtents(false));
+        }
+      }
+      weights.release();
+    }
+    bool restore(const metal::AllocationAdmission &admit) override {
+      if (weights.released()) {
+        if (!weights.restore(admit))
+          return false;
+        return !released();
+      }
+      if (pool && pool->allocatedExtents(kv::PageForm::Full) == 0) {
+        const metal::AllocationResult restored = pool->fillRunway(kv::PageForm::Full);
+        if (!restored)
+          throw metal::MetalAllocationError("unable to restore KV history", restored.failure);
+        ++kvRestores;
+      }
+      return !released();
+    }
+  } memory;
+
+  constexpr uint32_t kPrefixTokens = 2720; // 85 full 32-token pages.
+  constexpr uint32_t kTailTokens = 5;
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 4096;
+  config.engine.prefillCheckpointTokens = 0;
+  config.engine.weights = WeightResidencyConfig{.weights = &memory};
+  protocol::ProtocolLimits limits;
+  limits.maxPromptTokens = limits.maxLogicalOutputTokens = 4096;
+  LoopFixture fixture(config, {.pages = 128, .extentPages = 128, .runwayPages = 128}, limits);
+  memory.pool = &fixture.pool;
+  memory.cache = &fixture.cache;
+  fixture.executor.kv = &fixture.storage;
+  fixture.executor.decodeStateCaptures = false;
+
+  engine::NativeRuntime &loop = fixture.loop;
+  protocol::ReadyEvent ready = protocol::peer::kTestReady;
+  ready.maxContextTokens = 4096;
+  loop.announceReady(ready);
+
+  std::vector<uint32_t> promptA(kPrefixTokens + kTailTokens);
+  for (uint32_t i = 0; i < promptA.size(); ++i)
+    promptA[i] = 1000u + (i * 17u) % 4096u;
+  std::vector<uint32_t> promptB = promptA;
+  for (uint32_t i = kPrefixTokens; i < promptB.size(); ++i)
+    promptB[i] += 13u;
+
+  struct TurnResult {
+    protocol::StartEvent start;
+    std::vector<uint32_t> tokens;
+    uint32_t prefilled = 0;
+  };
+  const auto runTurn = [&](uint64_t id, const std::vector<uint32_t> &prompt) -> TurnResult {
+    const uint32_t beforeRows = fixture.executor.prefillRows;
+    protocol::RequestFrame frame = request(id, 2);
+    frame.promptTokens = prompt;
+    require(loop.receive(protocol::peer::serialize(frame)), "turn request was refused");
+    fixture.run([&] { return idle(loop); }, "turn request did not finish");
+    TurnResult out;
+    out.prefilled = fixture.executor.prefillRows - beforeRows;
+    bool sawStart = false, sawDone = false;
+    for (const auto &message : fixture.events()) {
+      if (const auto *start = std::get_if<protocol::StartEvent>(&message); start && start->requestId == id) {
+        out.start = *start;
+        sawStart = true;
+      } else if (const auto *tok = std::get_if<protocol::TokensEvent>(&message); tok && tok->requestId == id) {
+        out.tokens.insert(out.tokens.end(), tok->tokens.begin(), tok->tokens.end());
+      } else if (const auto *done = std::get_if<protocol::DoneEvent>(&message); done && done->requestId == id) {
+        require(done->promptTokens == prompt.size(), "done prompt token count mismatch");
+        sawDone = true;
+      }
+    }
+    require(sawStart && sawDone && !out.tokens.empty(), "turn did not emit Start, Tokens, and Done");
+    return out;
+  };
+
+  const TurnResult t1 = runTurn(1, promptA);
+  require(t1.start.prefixTokens == 0 && t1.start.stateSource == StateSource::None &&
+              t1.prefilled == promptA.size(),
+          "turn 1 did not run cold prefill");
+
+  const TurnResult t2 = runTurn(2, promptA);
+  require(t2.start.prefixTokens == kPrefixTokens && t2.start.stateSource == StateSource::Memory &&
+              t2.prefilled == kTailTokens && t2.tokens == t1.tokens,
+          "turn 2 did not reuse the cached 2720-token prefix");
+
+  const WeightsSnapshot released = releaseAnswer(fixture, 901);
+  require(released.released && !released.restoring && memory.released() &&
+              fixture.pool.allocatedExtents(kv::PageForm::Full) == 0 &&
+              fixture.cache.snapshot().pool.pagesPrefix == 0 &&
+              fixture.cache.snapshot().stateCache.entries == 0,
+          "release request did not drain resident weights, KV extents, and prefix cache");
+
+  const TurnResult t3 = runTurn(3, promptA);
+  require(!memory.released() && memory.kvRestores == 1 &&
+              fixture.pool.allocatedExtents(kv::PageForm::Full) == 1 &&
+              t3.start.prefixTokens == 0 && t3.start.stateSource == StateSource::None &&
+              t3.prefilled == promptA.size() && t3.tokens == t1.tokens,
+          "turn 3 did not reload cleanly and miss the drained cache");
+
+  const TurnResult t4 = runTurn(4, promptA);
+  require(t4.start.prefixTokens == kPrefixTokens && t4.start.stateSource == StateSource::Memory &&
+              t4.prefilled == kTailTokens && t4.tokens == t1.tokens,
+          "turn 4 did not reuse the repopulated 2720-token prefix");
+
+  const TurnResult t5 = runTurn(5, promptB);
+  require(t5.start.prefixTokens == kPrefixTokens && t5.start.stateSource == StateSource::Memory &&
+              t5.prefilled == kTailTokens,
+          "turn 5 with changed ending did not reuse the shared 2720-token prefix");
+
+  const std::vector<uint32_t> reused = {t1.start.prefixTokens, t2.start.prefixTokens, t3.start.prefixTokens,
+                                        t4.start.prefixTokens, t5.start.prefixTokens};
+  require(reused == std::vector<uint32_t>({0, kPrefixTokens, 0, kPrefixTokens, kPrefixTokens}),
+          "unexpected prefix reuse progression across release/reload");
+}
+
 } // namespace
 
 std::span<const test::TestCase> weightsTests() {
@@ -948,6 +1093,7 @@ std::span<const test::TestCase> weightsTests() {
       {"testARestoredRequestWaitsAfreshAtItsStart", testARestoredRequestWaitsAfreshAtItsStart},
       {"testIdleRestoreTakesTheFloorForTheRequest", testIdleRestoreTakesTheFloorForTheRequest},
       {"testRestoreTakesTheFloorWhateverTheHostSpares", testRestoreTakesTheFloorWhateverTheHostSpares},
+      {"testReleaseRequestDrainsCacheAndReusesAfterReload", testReleaseRequestDrainsCacheAndReusesAfterReload},
   };
   return kTests;
 }

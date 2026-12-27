@@ -569,3 +569,168 @@ class TekkenTest(unittest.TestCase):
         disconnected = iter((False, False, True))
         with self.assertRaises(ConnectionResetError):
             self.judge(disconnected=lambda: next(disconnected))
+
+    def test_streamed_unclosed_tool_call_stays_incomplete_on_eos(self):
+        schema = {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        }
+        policy = tool_policy({"weather": schema})
+        unclosed = '[TOOL_CALLS]weather[ARGS]{"city":"Par'
+        for size in (1, 5, None):
+            for streaming in (False, True):
+                for at_length in (False, True):
+                    with self.subTest(
+                        size=size, streaming=streaming, at_length=at_length
+                    ):
+                        reader = Reader(
+                            policy, "req1", chat_format=TEKKEN, streaming=streaming
+                        )
+                        events = put(reader, unclosed, size)
+                        content, calls, owed = reader.finish(at_length)
+                        if streaming:
+                            self.assertTrue(reader.in_call)
+                            self.assertEqual(reader.rejections, ["cut"])
+                            self.assertEqual(content, "")
+                            self.assertEqual(
+                                [call["function"]["arguments"] for call in calls],
+                                ['{"city":"Par'],
+                            )
+                            self.assertEqual(
+                                streamed_arguments(events + owed), '{"city":"Par'
+                            )
+                        elif at_length:
+                            self.assertTrue(reader.in_call)
+                            self.assertEqual(reader.rejections, ["cut"])
+                            self.assertEqual(content, "")
+                            self.assertEqual(calls, [])
+                        else:
+                            self.assertFalse(reader.in_call)
+                            self.assertEqual(reader.rejections, ["invalid_arguments"])
+                            self.assertEqual(content, unclosed)
+                            self.assertEqual(calls, [])
+
+        # A closed call followed by an unclosed one keeps the first and leaves the stream in_call.
+        paired = '[TOOL_CALLS]weather[ARGS]{"city":"Paris"}' + unclosed
+        reader = Reader(policy, "req2", chat_format=TEKKEN, streaming=True)
+        put(reader, paired, 3)
+        content, calls, _ = reader.finish(False)
+        self.assertTrue(reader.in_call)
+        self.assertEqual(reader.rejections, ["cut"])
+        self.assertEqual(content, "")
+        self.assertEqual(
+            [call["function"]["arguments"] for call in calls],
+            ['{"city":"Paris"}', '{"city":"Par'],
+        )
+
+        # End-to-end across all three HTTP dialects when EOS arrives before the JSON object closes.
+        tokens = self.tokenizer.encode(unclosed, add_special_tokens=False)
+        plan_tokens = [[tok] for tok in tokens]
+        weather_tool = {
+            "type": "function",
+            "function": {"name": "weather", "parameters": schema},
+        }
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            for stream in (True, False):
+                with self.subTest(path=path, stream=stream):
+                    harness = fixtures.Harness(
+                        fixtures.FakeRuntime(fixtures.Plan(plan_tokens, reason="stop")),
+                        tokenizer=self.tokenizer,
+                        chat_format=TEKKEN,
+                        chat_templates=self.tokenizer,
+                        max_context=8192,
+                    )
+                    self.addCleanup(harness.close)
+                    if path == "/v1/responses":
+                        body = {
+                            "model": "test-model",
+                            "stream": stream,
+                            "input": "Weather?",
+                            "reasoning": {"effort": "none"},
+                            "tools": [{"type": "function", **weather_tool["function"]}],
+                        }
+                    elif path == "/v1/messages":
+                        body = {
+                            "model": "test-model",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "Weather?"}],
+                            "max_tokens": 256,
+                            "thinking": {"type": "disabled"},
+                            "tools": [{"name": "weather", "input_schema": schema}],
+                        }
+                    else:
+                        body = {
+                            "model": "test-model",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "Weather?"}],
+                            "max_tokens": 256,
+                            "reasoning_effort": "none",
+                            "tools": [weather_tool],
+                        }
+                    status, _, payload = harness.request("POST", path, body)
+                    self.assertEqual(status, 200, payload)
+                    rejected = harness.app.status()["tool_calls"]["rejected"]
+                    if stream:
+                        self.assertEqual(rejected, {"invalid_arguments": 0, "cut": 1})
+                        sse_events = [
+                            json.loads(line[6:])
+                            for line in payload.decode().splitlines()
+                            if line.startswith("data: {")
+                        ]
+                        if path == "/v1/responses":
+                            response = sse_events[-1]["response"]
+                            self.assertTrue(response["end_turn"])
+                            self.assertEqual(len(response["output"]), 1)
+                            item = response["output"][0]
+                            self.assertEqual(item["type"], "function_call")
+                            self.assertEqual(item["status"], "incomplete")
+                            self.assertEqual(item["arguments"], '{"city":"Par')
+                        elif path == "/v1/chat/completions":
+                            finish = next(
+                                choice["finish_reason"]
+                                for chunk in sse_events
+                                for choice in chunk["choices"]
+                                if choice.get("finish_reason")
+                            )
+                            self.assertEqual(finish, "stop")
+                            args = "".join(
+                                call["function"].get("arguments", "")
+                                for chunk in sse_events
+                                for choice in chunk["choices"]
+                                for call in choice["delta"].get("tool_calls") or ()
+                            )
+                            self.assertEqual(args, '{"city":"Par')
+                        else:
+                            stop = next(
+                                ev["delta"]["stop_reason"]
+                                for ev in sse_events
+                                if ev["type"] == "message_delta"
+                            )
+                            self.assertEqual(stop, "end_turn")
+                            args = "".join(
+                                ev["delta"]["partial_json"]
+                                for ev in sse_events
+                                if ev["type"] == "content_block_delta"
+                                and ev["delta"]["type"] == "input_json_delta"
+                            )
+                            self.assertEqual(args, '{"city":"Par')
+                    else:
+                        self.assertEqual(rejected, {"invalid_arguments": 1, "cut": 0})
+                        doc = json.loads(payload)
+                        if path == "/v1/responses":
+                            self.assertTrue(doc["end_turn"])
+                            self.assertEqual(doc["output"][0]["type"], "message")
+                            self.assertEqual(
+                                doc["output"][0]["content"][0]["text"], unclosed
+                            )
+                        elif path == "/v1/chat/completions":
+                            choice = doc["choices"][0]
+                            self.assertEqual(choice["finish_reason"], "stop")
+                            self.assertEqual(choice["message"]["content"], unclosed)
+                            self.assertNotIn("tool_calls", choice["message"])
+                        else:
+                            self.assertEqual(doc["stop_reason"], "end_turn")
+                            self.assertEqual(
+                                doc["content"], [{"type": "text", "text": unclosed}]
+                            )

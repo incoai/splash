@@ -242,10 +242,73 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
+class ResidentKvMemory final : public model::WeightMemory {
+public:
+  ResidentKvMemory(engine::KvPool &pool, engine::Cache &cache) noexcept : pool_(pool), cache_(cache) {}
+
+  [[nodiscard]] bool released() const noexcept override {
+    return pool_.allocatedExtents(kv::PageForm::Full) == 0;
+  }
+
+  void release() override {
+    cache_.setWantedChains({});
+    const uint64_t targetBytes = pool_.allocatedBytes();
+    if (!targetBytes) return;
+    engine::VictimQuery query;
+    query.need.bytes = targetBytes;
+    query.lackingBytes = targetBytes;
+    query.rights.units = true;
+    query.rights.inUse = true;
+    query.rights.certainReuse = engine::TakeRights::CertainReuse::All;
+    query.rights.reserves = engine::TakeRights::Reserves::NextExtent;
+    while (const auto victim = cache_.peek(query, nullptr)) {
+      if (!cache_.take(query, *victim).gave()) break;
+    }
+    static_cast<void>(cache_.releaseEmptyExtents(false));
+  }
+
+  [[nodiscard]] bool restore(const metal::AllocationAdmission &) override {
+    const metal::AllocationResult restored = pool_.fillRunway(kv::PageForm::Full);
+    if (!restored)
+      throw metal::MetalAllocationError(
+          "unable to restore KV history: " + std::string(metal::allocationFailureName(restored.failure)),
+          restored.failure);
+    return true;
+  }
+
+private:
+  engine::KvPool &pool_;
+  engine::Cache &cache_;
+};
+
+// Owns a resident target's runtime so startup completes before Ready, matching ServingRuntime.
+struct ResidentRuntime final {
+  std::unique_ptr<metal::MetalBackend> backend;
+  std::unique_ptr<engine::MemoryGovernor> governor;
+  std::unique_ptr<engine::ResidentModel> target;
+  std::unique_ptr<engine::KvPool> pool;
+  std::unique_ptr<engine::Cache> cache;
+  std::unique_ptr<ResidentKvMemory> kvMemory;
+  std::unique_ptr<engine::NativeRuntime> loop;
+  std::unique_ptr<engine::MemoryControl> control;
+  protocol::ReadyEvent ready;
+
+  ~ResidentRuntime() {
+    if (backend) backend->stop();
+    if (target) target->setKvMemory(nullptr);
+  }
+
+  void announceReady() {
+    backend->beginServing();
+    loop->announceReady(ready);
+  }
+};
+
 // Single-sequence targets own their KV extent and state. They share the
 // native scheduler, framing, command control and memory admission with
 // targets whose external draft and paged state need a full resource plan.
-int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
+std::unique_ptr<ResidentRuntime> startResident(engine::RuntimeBootstrapConfig config,
+                                               engine::FdTransport &transport) {
   using namespace engine;
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
@@ -253,19 +316,26 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto lanes = resources.lanes;
   core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
   core.imagePatchPixels = ResidentModel::imagePatchPixels;
-  metal::MetalBackend backend(resources.metallibPath.string(), resources.idleReleaseSeconds);
-  const auto &device = backend.capabilities();
-  const auto physical = device.physicalMemoryBytes;
-  const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
-                                                         resources.maximumMemoryBytes, physical);
-  MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
-                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory,
-                          model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes);
-  governor.setPressure(resources.memoryPressure());
-  auto admit = governor.allocationAdmission();
-  std::unique_ptr<ResidentModel> target;
+
+  auto runtime = std::make_unique<ResidentRuntime>();
+  try {
+    runtime->backend = std::make_unique<metal::MetalBackend>(resources.metallibPath.string(),
+                                                             resources.idleReleaseSeconds);
+  } catch (const std::exception &error) {
+    throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::BackendCreation, error));
+  }
+  const auto &device = runtime->backend->capabilities();
+  if (auto error = device.validationError())
+    throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::CapabilityValidation, *error));
+  runtime->backend->setWaitInterrupt(resources.cancelled);
+
   const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
-  auto layout = ResidentModel::weightLayout(resources.modelRoot / "target");
+  model::NemoLayout layout;
+  try {
+    layout = ResidentModel::weightLayout(resources.modelRoot / "target");
+  } catch (const std::exception &error) {
+    throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error));
+  }
   layout.q8Trunk |= quantizeTrunk;
   layout.int8Activations = resources.int8Activations.value_or(ops::Int8Activations::On) == ops::Int8Activations::On &&
                            device.gpuClass() >= GpuClass::Apple10;
@@ -273,13 +343,30 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
+
+  const auto physical = device.physicalMemoryBytes;
+  const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
+                                                         resources.maximumMemoryBytes, physical);
+  const uint64_t reserves = model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes;
+  static_cast<void>(runtime->backend->refreshMemoryStats());
+  const metal::MetalMemoryStats initialMemory = runtime->backend->memoryStats();
+  const uint64_t baselineCharged =
+      std::max(initialMemory.allocatedBytes + reserves, initialMemory.deviceCurrentAllocatedBytes);
+  const uint64_t budget = limit > baselineCharged ? limit - baselineCharged : 0;
+
+  const auto refuseMemoryBudget = [&](uint64_t requiredBytes, std::string message) -> void {
+    throw RuntimeBootstrapError(RuntimeResourcesError(
+        RuntimeResourceStage::MemoryPlanning, std::move(message), {},
+        protocol::StartShortfall{.bound = memoryBound(resources.maximumMemoryBytes, limit),
+                                 .requiredBytes = requiredBytes,
+                                 .budgetBytes = limit}));
+  };
+
   ResidentModel::ExpertStreaming expertStreaming{};
   const uint64_t residentBytes =
       ResidentModel::requiredBytes(context, lanes, layout, 0, externalDraft, core.maxImagePatches);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
-  const uint64_t charged = governor.snapshot().chargedBytes;
-  const uint64_t budget = limit > charged ? limit - charged : 0;
   switch (resources.expertMemory.mode) {
     case StreamedSetting::Mode::Off:
       break;
@@ -298,121 +385,124 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       if (!layout.mlxExperts && residentBytes > budget) {
         const uint64_t nonExpert =
             ResidentModel::nonExpertBytes(context, lanes, layout, externalDraft, core.maxImagePatches, true);
-        if (budget < nonExpert + minExperts)
-          throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
-                           " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
+        if (budget < nonExpert + minExperts) {
+          const uint64_t minimumTotal = baselineCharged + nonExpert + minExperts;
+          refuseMemoryBudget(minimumTotal,
+                             "resident target needs at least " + std::to_string(minimumTotal >> 20) +
+                                 " MiB with streamed experts (budget " + std::to_string(limit >> 20) + " MiB)");
+        }
         expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts),
                            .floorBytes = 0,
                            .fileCache = resources.expertFileCache};
       }
       break;
   }
-  const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
-  {
-    MemoryGovernor::Scope start(governor, claim);
-    const uint64_t startupExpertBytes =
-        expertStreaming.memoryBytes
-            ? (expertStreaming.floorBytes
-                   ? expertStreaming.floorBytes
-                   : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * kExpertFloorShare),
-                                minExperts, expertStreaming.memoryBytes))
-            : 0;
-    const auto bytes =
-        ResidentModel::requiredBytes(context, lanes, layout, startupExpertBytes, externalDraft, core.maxImagePatches);
-    const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit,
-                                               layout.int8Activations);
-    });
-    if (!result)
-      throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
-                       metal::allocationFailureName(result.failure));
+
+  const uint64_t startupExpertBytes =
+      expertStreaming.memoryBytes
+          ? (expertStreaming.floorBytes
+                 ? expertStreaming.floorBytes
+                 : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * kExpertFloorShare),
+                              minExperts, expertStreaming.memoryBytes))
+          : 0;
+  const uint64_t startupBytes =
+      ResidentModel::requiredBytes(context, lanes, layout, startupExpertBytes, externalDraft, core.maxImagePatches);
+  if (startupBytes > budget) {
+    const uint64_t requiredTotal = baselineCharged + startupBytes;
+    refuseMemoryBudget(requiredTotal,
+                       "resident target needs " + std::to_string(requiredTotal >> 20) + " MiB (budget " +
+                           std::to_string(limit >> 20) + " MiB)");
   }
-  governor.ledger().close(claim);
-  for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
-  KvPool pool(*target, target->pageCount());
-  Cache cache(pool, nullptr, {});
-  class ResidentKvMemory final : public model::WeightMemory {
-  public:
-    ResidentKvMemory(KvPool &pool, Cache &cache) noexcept : pool_(pool), cache_(cache) {}
 
-    [[nodiscard]] bool released() const noexcept override {
-      return pool_.allocatedExtents(kv::PageForm::Full) == 0;
-    }
+  try {
+    ResidentModel::validateFiles(resources.modelRoot / "target", draftDir, core.maxImagePatches != 0);
+  } catch (const std::exception &error) {
+    throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error));
+  }
 
-    void release() override {
-      cache_.setWantedChains({});
-      const uint64_t targetBytes = pool_.allocatedBytes();
-      if (!targetBytes) return;
-      VictimQuery query;
-      query.need.bytes = targetBytes;
-      query.lackingBytes = targetBytes;
-      query.rights.units = true;
-      query.rights.inUse = true;
-      query.rights.certainReuse = TakeRights::CertainReuse::All;
-      query.rights.reserves = TakeRights::Reserves::NextExtent;
-      while (const auto victim = cache_.peek(query, nullptr)) {
-        if (!cache_.take(query, *victim).gave()) break;
+  try {
+    runtime->governor = std::make_unique<MemoryGovernor>(
+        *runtime->backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
+        EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, reserves);
+  } catch (const std::exception &error) {
+    throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, error));
+  }
+  runtime->governor->setPressure(resources.memoryPressure());
+  auto admit = runtime->governor->allocationAdmission();
+
+  const ClaimId claim = runtime->governor->ledger().open({.cls = ClaimClass::Floor});
+  {
+    MemoryGovernor::Scope start(*runtime->governor, claim);
+    const auto result = admit(startupBytes, [&] {
+      try {
+        runtime->target = std::make_unique<ResidentModel>(
+            *runtime->backend, resources.modelRoot / "target", context, core.maxImagePatches, lanes, quantizeTrunk,
+            expertStreaming, draftDir, admit, layout.int8Activations);
+      } catch (const RuntimeBootstrapError &) {
+        throw;
+      } catch (const std::exception &error) {
+        throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error));
       }
-      static_cast<void>(cache_.releaseEmptyExtents(false));
+    });
+    if (!result) {
+      const uint64_t requiredTotal = baselineCharged + startupBytes;
+      const std::string message = "resident target needs " + std::to_string(requiredTotal >> 20) + " MiB: " +
+                                  std::string(metal::allocationFailureName(result.failure));
+      if (result.failure == metal::AllocationFailure::EngineBudget)
+        refuseMemoryBudget(requiredTotal, message);
+      throw RuntimeBootstrapError(RuntimeResourcesError(
+          RuntimeResourceStage::MemoryPlanning, metal::MetalAllocationError(message, result.failure)));
     }
+  }
+  runtime->governor->ledger().close(claim);
+  for (model::ElasticPool *elastic : runtime->target->pools()) runtime->governor->ledger().addPool(*elastic);
+  runtime->pool = std::make_unique<KvPool>(*runtime->target, runtime->target->pageCount());
+  runtime->cache = std::make_unique<Cache>(*runtime->pool, nullptr, std::shared_ptr<model::DiskBudget>{});
+  runtime->kvMemory = std::make_unique<ResidentKvMemory>(*runtime->pool, *runtime->cache);
+  runtime->target->setKvMemory(runtime->kvMemory.get());
 
-    [[nodiscard]] bool restore(const metal::AllocationAdmission &) override {
-      const metal::AllocationResult restored = pool_.fillRunway(kv::PageForm::Full);
-      if (!restored)
-        throw metal::MetalAllocationError(
-            "unable to restore KV history: " + std::string(metal::allocationFailureName(restored.failure)),
-            restored.failure);
-      return true;
-    }
-
-  private:
-    KvPool &pool_;
-    Cache &cache_;
-  };
-  ResidentKvMemory kvMemory(pool, cache);
-  target->setKvMemory(&kvMemory);
-  struct KvMemoryGuard final {
-    ResidentModel &target;
-    ~KvMemoryGuard() { target.setKvMemory(nullptr); }
-  } kvMemoryGuard{*target};
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
-  core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
-  connectToGovernor(core, governor);
+  core.weights = WeightResidencyConfig{&runtime->target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
+  connectToGovernor(core, *runtime->governor);
   protocol::ProtocolLimits limits;
   limits.imagePatchPixels = core.imagePatchPixels;
   limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
-  NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
-  MemoryControl control(governor, backend, loop);
-  loop.serveStatus([&] {
-    const bool healthy = backend.healthy();
-    return runtimeStatusJson({.engine = loop.statusSnapshot(),
-                              .resourceWait = loop.resourceWaitSnapshot(),
-                              .weights = loop.weightsSnapshot(),
-                              .metrics = loop.metricsSnapshot(),
-                              .telemetry = target->telemetry(),
-                              .metalMemory = backend.memoryStats(),
+  runtime->loop =
+      std::make_unique<NativeRuntime>(config.nativeLoop, *runtime->cache, *runtime->target, transport.outputSink(), limits);
+  runtime->control = std::make_unique<MemoryControl>(*runtime->governor, *runtime->backend, *runtime->loop);
+  runtime->loop->serveStatus([raw = runtime.get(), &transport] {
+    const bool healthy = raw->backend->healthy();
+    return runtimeStatusJson({.engine = raw->loop->statusSnapshot(),
+                              .resourceWait = raw->loop->resourceWaitSnapshot(),
+                              .weights = raw->loop->weightsSnapshot(),
+                              .metrics = raw->loop->metricsSnapshot(),
+                              .telemetry = raw->target->telemetry(),
+                              .metalMemory = raw->backend->memoryStats(),
                               .metalHealthy = healthy,
-                              .metalFailureReason = healthy ? std::string{} : backend.unhealthyReason(),
-                              .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
-                              .memoryGovernor = governor.snapshot(),
+                              .metalFailureReason = healthy ? std::string{} : raw->backend->unhealthyReason(),
+                              .pipelinesCreatedWhileServing = raw->backend->pipelinesCreatedWhileServing(),
+                              .memoryGovernor = raw->governor->snapshot(),
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = target->expertStoreStats()});
+                              .streamedExperts = raw->target->expertStoreStats()});
   });
-  target->preparePipelines();
-  governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());
-  backend.beginServing();
-  transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
-  loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
-                      .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
-  const auto exit = transport.run(loop);
-  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
-  if (!backend.healthy()) _exit(static_cast<int>(exit));
-  backend.stop();
-  return static_cast<int>(exit);
+  try {
+    runtime->target->preparePipelines();
+    runtime->governor->growToTargets(runtime->loop->monotonicMilliseconds(), resources.memoryPressure());
+  } catch (const RuntimeBootstrapError &) {
+    throw;
+  } catch (const std::exception &error) {
+    throw RuntimeBootstrapError(RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, error));
+  }
+  runtime->ready = {.maxConcurrentRequests = lanes,
+                    .maxContextTokens = context,
+                    .vision = core.maxImagePatches != 0,
+                    .vocabularySize = core.vocabularySize,
+                    .stopTokens = {2},
+                    .maskRows = 1};
+  return runtime;
 }
 
 // The transport opens before the command line is read, so that every failure before Ready reaches the server.
@@ -425,12 +515,13 @@ int serveNative(int argc, char **argv) {
   IdleSleepAssertion idleSleep;
 
   std::unique_ptr<engine::ServingRuntime> runtime;
+  std::unique_ptr<ResidentRuntime> resident;
   try {
     const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;
-    while (!runtime) {
+    while (!runtime && !resident) {
       if (transport.shutdownRequested())
         return static_cast<int>(engine::NativeProcessExit::CleanEof);
       engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
@@ -438,10 +529,12 @@ int serveNative(int argc, char **argv) {
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
         config.nativeLoop.holdingRequests = [&](bool held) { idleSleep.hold(held); };
-      if (arguments.residentTarget) return serveResident(std::move(config), transport);
       try {
-        runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
-                                                [&transport] { return transport.maxTickMilliseconds(); });
+        if (arguments.residentTarget)
+          resident = startResident(std::move(config), transport);
+        else
+          runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
+                                                  [&transport] { return transport.maxTickMilliseconds(); });
       } catch (const engine::RuntimeBootstrapError &error) {
         if (transport.shutdownRequested())
           return static_cast<int>(engine::NativeProcessExit::CleanEof);
@@ -466,6 +559,22 @@ int serveNative(int argc, char **argv) {
     return refuseStart(transport, argv[0]);
   }
   // The server takes a StartFailed after Ready for a protocol failure, so from here a failure only reports.
+  if (resident) {
+    try {
+      resident->announceReady();
+    } catch (const std::exception &) {
+      if (transport.shutdownRequested())
+        return static_cast<int>(engine::NativeProcessExit::CleanEof);
+      throw;
+    }
+    transport.setControlHandler([&pressureMonitor, &resident] {
+      return resident->control->run(pressureMonitor->pressure());
+    });
+    const auto exit = transport.run(*resident->loop);
+    if (!resident->loop->engineHealthy()) writeStderrLine("error: " + resident->loop->engineFailure());
+    if (!resident->backend->healthy()) _exit(static_cast<int>(exit));
+    return static_cast<int>(exit);
+  }
   try {
     runtime->announceReady();
   } catch (const std::exception &) {

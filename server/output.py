@@ -928,9 +928,9 @@ class OutputReader:
             self._end_body(text, events)
 
     def finish(self, at_length=False, stopped=False):
-        """The events still owed. Output cut `at_length` or `stopped` by a stop sequence drops
-        a held call and ends a streamed one incomplete, and in_call stays true; other output
-        closes its open call."""
+        """The events still owed. Output cut `at_length`, `stopped` by a stop sequence, or
+        ending inside an unclosed streamed bare-object call drops a held call and ends a
+        streamed one incomplete, and in_call stays true; other output closes its open call."""
         events = []
         cut = at_length or stopped
         if self.state == "opening":
@@ -945,6 +945,8 @@ class OutputReader:
             self._not_a_call(events)
         self._read(events)
         while self.in_call and not cut:
+            if self.state == "object" and self.call_streams:
+                break
             self._end_in_call(events)
             self._read(events)
         if self.in_call:

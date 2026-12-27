@@ -236,6 +236,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     if (result.maxContext > model::NemoChonk::maximumContext)
       throw UsageError("MAX_CONTEXT exceeds the target's native context");
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
+    try {
+      static_cast<void>(model::NemoChonk::weightLayout(resources.modelRoot / "target"));
+    } catch (const std::exception &error) {
+      throw ModelRootError(error.what());
+    }
   } else {
     model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
     try {

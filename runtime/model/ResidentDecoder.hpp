@@ -26,6 +26,10 @@ public:
   static NemoLayout weightLayout(const std::filesystem::path &directory) {
     return NemoChonk::weightLayout(directory);
   }
+  static void validateFiles(const std::filesystem::path &directory,
+                            const std::optional<std::filesystem::path> &draftDirectory, bool vision) {
+    NemoChonk::validateFiles(directory, draftDirectory, vision);
+  }
   static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft) {
     return NemoChonk::packedExpertBytes(directory, externalDraft);
   }

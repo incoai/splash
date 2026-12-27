@@ -2553,30 +2553,66 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
     } kvMem(pool, cache);
     fullDec.setKvMemory(&kvMem);
 
-    std::vector<uint32_t> p40(40u);
-    for (uint32_t i = 0; i < 40u; ++i) p40[i] = 1024u + (i * 19u) % 2000u;
-    auto runGreedy = [&](uint64_t id) {
+    constexpr uint32_t kPrefixTokens = 64u;
+    std::vector<uint32_t> promptA(kPrefixTokens + 5u);
+    for (uint32_t i = 0; i < promptA.size(); ++i) promptA[i] = 1024u + (i * 19u) % 2000u;
+    std::vector<uint32_t> promptB = promptA;
+    for (uint32_t i = kPrefixTokens; i < promptB.size(); ++i) promptB[i] = 1024u + ((i * 37u) + 71u) % 2000u;
+
+    struct TurnOutput {
+      uint32_t reused = 0;
+      std::vector<uint32_t> tokens;
+    };
+    auto runTurn = [&](uint64_t id, std::span<const uint32_t> prompt) -> TurnOutput {
+      auto hit = cache.lookup(prompt, {});
+      const uint32_t boundary = hit.resumeBoundary();
+      require(boundary == 0 || (boundary == kPrefixTokens && hit.state.has_value()),
+              "full idle-release test saw unexpected prefix boundary");
       cache.beginRequest(id);
-      require(cache.ensureTokens(id, p40.size() + 4u).granted(), "full idle-release ensureTokens failed");
+      if (boundary > 0) {
+        require(cache.restoreRequest(id, hit).granted(), "full idle-release restoreRequest failed");
+      }
+      require(cache.ensureTokens(id, prompt.size() + 4u).granted(), "full idle-release ensureTokens failed");
       const auto table = cache.cutPageTable(id);
       splash::ModelRequest req{};
       req.id = id;
-      req.prompt = p40;
+      req.prompt = prompt;
+      req.restoredTokens = boundary;
       req.maxNewTokens = 4;
       req.flags = splash::RequestIgnoreEndOfSequence;
       require(fullDec.begin(req).granted(), "full idle-release begin failed");
+      if (boundary > 0) {
+        static_cast<void>(fullDec.beginRestore(id, boundary, hit.state->state(), false, {}));
+      }
       splash::ModelBatchItem item{};
       item.requestId = id;
+      item.logicalPosition = boundary;
       item.pageTable = table.pages;
-      item.inputTokens = p40;
-      item.tokenCount = static_cast<uint32_t>(p40.size());
+      item.inputTokens = prompt.subspan(boundary);
+      item.tokenCount = static_cast<uint32_t>(prompt.size() - boundary);
       splash::BatchPlan p{};
       p.kind = splash::WorkKind::Prefill;
-      static_cast<void>(fullDec.submit(p, {&item, 1}, {})->wait());
-      static_cast<void>(cache.publishCommittedBlocks(id, p40, 32u, {}));
-      const auto snap = fullDec.snapshot(id);
-      if (snap) cache.publishCompositeState(cache.blockAt(id, 32u), snap, false);
-      item.logicalPosition = static_cast<uint32_t>(p40.size());
+      if (boundary == 0) {
+        splash::metal::AllocationFailure refusal = splash::metal::AllocationFailure::None;
+        auto resv = fullDec.reserveState(id, kPrefixTokens, refusal);
+        require(resv != nullptr, "full idle-release reserveState failed");
+        item.stateCaptures.push_back({kPrefixTokens, resv});
+        auto ticket = fullDec.submit(p, {&item, 1}, {});
+        while (!ticket->ready()) {
+          ticket->advance();
+          std::this_thread::yield();
+        }
+        const auto preRes = ticket->wait();
+        require(preRes.size() == 1 && preRes[0].failure.empty() && preRes[0].capturedStates.size() == 1,
+                "full idle-release prefill state capture failed");
+        static_cast<void>(cache.publishCommittedBlocks(id, prompt, kPrefixTokens, {}));
+        cache.publishCompositeState(cache.blockAt(id, kPrefixTokens), preRes[0].capturedStates[0], false);
+      } else {
+        const auto preRes = fullDec.submit(p, {&item, 1}, {})->wait();
+        require(preRes.size() == 1 && preRes[0].failure.empty(), "full idle-release cached tail prefill failed");
+      }
+      item.stateCaptures.clear();
+      item.logicalPosition = static_cast<uint32_t>(prompt.size());
       item.inputTokens = {};
       item.tokenCount = 1;
       p.kind = splash::WorkKind::Decode;
@@ -2585,27 +2621,47 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
               "full idle-release decode failed");
       fullDec.end(id);
       cache.endRequest(id);
-      return decRes[0].outputTokens;
+      return {boundary, decRes[0].outputTokens};
     };
 
-    const auto expectedTokens = runGreedy(201);
+    const auto releaseAndRestore = [&] {
+      fullDec.weightMemory().release();
+      require(fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 0 &&
+                  cache.snapshot().pool.pagesPrefix == 0 && cache.snapshot().stateCache.entries == 0,
+              "full idle-release did not drain KV pool and cache");
+      require(backend.memoryStats().allocatedBytes == beforeFull,
+              "full ResidentDecoder idle release leaked Metal memory");
+      while (!fullDec.weightMemory().restore(splash::metal::admittedWithin)) {
+        while (fullDec.weightMemory().writing()) std::this_thread::yield();
+      }
+      require(!fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 1,
+              "full ResidentDecoder restore did not recover KV extent");
+    };
+
+    const TurnOutput t1 = runTurn(201, promptA);
     require(cache.snapshot().pool.pagesPrefix > 0 && cache.snapshot().stateCache.entries > 0,
             "full idle-release test did not populate cache");
+    const TurnOutput t2 = runTurn(202, promptA);
+    require(t2.tokens == t1.tokens, "warm cached promptA decode diverged before release");
 
-    fullDec.weightMemory().release();
-    require(fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 0 &&
-                cache.snapshot().pool.pagesPrefix == 0 && cache.snapshot().stateCache.entries == 0,
-            "full idle-release did not drain KV pool and cache");
-    require(backend.memoryStats().allocatedBytes == beforeFull,
-            "full ResidentDecoder idle release leaked Metal memory");
+    releaseAndRestore();
+    require(cache.lookup(promptA, {}).kvBoundary == 0, "stale prefix hit survived full idle release");
 
-    while (!fullDec.weightMemory().restore(splash::metal::admittedWithin)) {
-      while (fullDec.weightMemory().writing()) std::this_thread::yield();
-    }
-    require(!fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 1,
-            "full ResidentDecoder restore did not recover KV extent");
-    require(cache.lookup(p40, {}).kvBoundary == 0, "stale prefix hit survived full idle release");
-    require(runGreedy(202) == expectedTokens, "post-restore greedy decode diverged after full idle release");
+    const TurnOutput t3 = runTurn(203, promptA);
+    const TurnOutput t4 = runTurn(204, promptA);
+    const TurnOutput t5 = runTurn(205, promptB);
+    require(t3.tokens == t1.tokens && t4.tokens == t1.tokens,
+            "post-restore promptA greedy decode diverged after full idle release");
+
+    const std::vector<uint32_t> reused = {t1.reused, t2.reused, t3.reused, t4.reused, t5.reused};
+    require(reused == std::vector<uint32_t>({0u, kPrefixTokens, 0u, kPrefixTokens, kPrefixTokens}),
+            "unexpected Metal ResidentDecoder prefix reuse across release/reload");
+
+    // Verify turn 5's cached-prefix reply for promptB matches a cold post-release prefill of promptB.
+    releaseAndRestore();
+    const TurnOutput refB = runTurn(206, promptB);
+    require(refB.reused == 0 && t5.tokens == refB.tokens,
+            "cached-prefix follow-up promptB diverged from cold prefill");
     fullDec.setKvMemory(nullptr);
   }
 }

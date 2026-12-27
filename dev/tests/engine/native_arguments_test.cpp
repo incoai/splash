@@ -467,6 +467,37 @@ void testRefusals() {
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
                  "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+
+  // A resident root with a truncated GGUF or invalid params.json fails as ModelRootError.
+  const test::TemporaryDirectory resident("splash-native-arguments-resident");
+  std::filesystem::create_directories(resident.path() / "target");
+  {
+    std::ofstream config(resident.path() / "config.json");
+    config << R"({"model_type":"nemochonk"})";
+  }
+  {
+    std::ofstream gguf(resident.path() / "target/model.gguf", std::ios::binary);
+    gguf.write("GGUF\x03\x00\x00\x00", 8);
+  }
+  bool threwModelRoot = false;
+  try {
+    static_cast<void>(parseCommand({"serve-native", resident.path().string(), "8192", "auto"}));
+  } catch (const splash::engine::ModelRootError &error) {
+    threwModelRoot = std::string_view(error.what()).find("GGUF") != std::string_view::npos;
+  }
+  require(threwModelRoot, "truncated resident GGUF did not throw ModelRootError");
+  std::filesystem::remove(resident.path() / "target/model.gguf");
+  {
+    std::ofstream params(resident.path() / "target/params.json");
+    params << R"({"dim":)";
+  }
+  threwModelRoot = false;
+  try {
+    static_cast<void>(parseCommand({"serve-native", resident.path().string(), "8192", "auto"}));
+  } catch (const splash::engine::ModelRootError &) {
+    threwModelRoot = true;
+  }
+  require(threwModelRoot, "truncated resident params.json did not throw ModelRootError");
 }
 
 } // namespace

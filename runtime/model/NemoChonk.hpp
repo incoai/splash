@@ -104,6 +104,8 @@ public:
                           std::optional<gguf::WeightModes> *weights = nullptr);
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
   static void inspectDraft(const std::filesystem::path &configPath);
+  static void validateFiles(const std::filesystem::path &directory,
+                            const std::optional<std::filesystem::path> &draftDirectory, bool vision);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
