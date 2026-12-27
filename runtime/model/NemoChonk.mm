@@ -335,10 +335,10 @@ void quantizeBf16RowToSplitQ8(const uint16_t *src, int8_t *dstCode, uint16_t *ds
       const float a = std::fabs(f);
       if (a > maxAbs) maxAbs = a;
     }
-    const uint16_t bfScale = floatToBf16(maxAbs / 127.0f);
-    dstScale[b] = bfScale;
-    const float roundedScale = bf16ToFloat(bfScale);
-    const float inv = roundedScale > 0.0f ? 1.0f / roundedScale : 0.0f;
+    // Round once to the scale the projection reads.
+    const __fp16 scale = static_cast<__fp16>(std::min(maxAbs / 127.0f, 65504.0f));
+    std::memcpy(dstScale + b, &scale, sizeof(scale));
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
     int8_t *outBlk = dstCode + b * 32u;
     for (uint32_t k = 0; k < 32u; ++k)
       outBlk[k] = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lround(vals[k] * inv)), -127, 127));
@@ -452,7 +452,7 @@ private:
 
   TextMatrix quantizeQ8Parts(const std::string &label, std::span<const SourceTensor *const> parts, uint32_t totalRows,
                              uint32_t in) const {
-    if (!storage_) return {{}, totalRows, in};
+    if (!storage_) return {{}, totalRows, in, {}, true};
     const uint64_t codeBytes = uint64_t{totalRows} * in;
     const uint64_t scaleBytes = uint64_t{totalRows} * (in / 32u) * 2u;
     std::vector<const SourceTensor *> list(parts.begin(), parts.end());
@@ -484,7 +484,8 @@ private:
           }
           for (auto &th : threads) th.join();
         });
-    return {backend_->view(combined, 0, codeBytes), totalRows, in, backend_->view(combined, codeBytes, scaleBytes)};
+    return {backend_->view(combined, 0, codeBytes), totalRows, in, backend_->view(combined, codeBytes, scaleBytes),
+            true};
   }
 
   TextMatrix trunkMatrix(const std::string &name, uint32_t out, uint32_t in) const {
@@ -574,7 +575,8 @@ private:
       auto sliceQ8 = [&](uint32_t rowOff, uint32_t rows) -> TextMatrix {
         return {viewOrEmpty(kvik.values, uint64_t{rowOff} * WIDE_WIDTH, uint64_t{rows} * WIDE_WIDTH), rows, WIDE_WIDTH,
                 viewOrEmpty(kvik.scales, uint64_t{rowOff} * (WIDE_WIDTH / 32u) * 2u,
-                            uint64_t{rows} * (WIDE_WIDTH / 32u) * 2u)};
+                            uint64_t{rows} * (WIDE_WIDTH / 32u) * 2u),
+                kvik.fp16Scales};
       };
       return {trunkMatrix(p + "wq", query, WIDE_WIDTH),
               sliceQ8(0u, SPARSE_MQA_WIDTH),
@@ -761,14 +763,11 @@ void permuteGdpRows(const uint8_t *src, uint8_t *dst, uint32_t dim, uint64_t row
   }
 }
 
-void unpackGgmlQ8Row(const uint8_t *rowRaw, int8_t *dstCode, uint16_t *dstScale, uint32_t in,
-                     bool keepFp16Scales = false) noexcept {
+void unpackGgmlQ8Row(const uint8_t *rowRaw, int8_t *dstCode, uint16_t *dstScale, uint32_t in) noexcept {
   const uint32_t blocks = in / 32u;
   for (uint32_t b = 0; b < blocks; ++b) {
     const uint8_t *blk = rowRaw + uint64_t{b} * 34u;
-    uint16_t d16 = 0;
-    std::memcpy(&d16, blk, 2);
-    dstScale[b] = keepFp16Scales ? d16 : floatToBf16(fp16ToFloat(d16));
+    std::memcpy(dstScale + b, blk, 2);
     std::memcpy(dstCode + b * 32u, blk + 2, 32u);
   }
 }
@@ -1122,13 +1121,13 @@ private:
   }
 
   TextMatrix packQ8Parts(const GgufFile &file, const std::string &label, std::vector<MatrixPart> parts,
-                         uint32_t totalRows, uint32_t in, bool keepFp16Scales = false) {
-    if (!storage_) return {{}, totalRows, in, {}, keepFp16Scales};
+                         uint32_t totalRows, uint32_t in) {
+    if (!storage_) return {{}, totalRows, in, {}, true};
     const uint64_t codeBytes = uint64_t{totalRows} * in;
     const uint64_t scaleBytes = uint64_t{totalRows} * (in / 32u) * 2u;
     auto combined = storage_->loadBuffer(
         label, codeBytes + scaleBytes,
-        [&file, parts = std::move(parts), in, codeBytes, keepFp16Scales](std::span<uint8_t> dst, const MetalBuffer &) {
+        [&file, parts = std::move(parts), in, codeBytes](std::span<uint8_t> dst, const MetalBuffer &) {
           std::memset(dst.data(), 0, dst.size());
           auto *codes = reinterpret_cast<int8_t *>(dst.data());
           auto *scales = reinterpret_cast<uint16_t *>(dst.data() + codeBytes);
@@ -1150,7 +1149,7 @@ private:
               auto run = [&](uint32_t rBegin, uint32_t rEnd) {
                 for (uint32_t r = rBegin; r < rEnd; ++r)
                   unpackGgmlQ8Row(srcBase + uint64_t{r} * rowBytes, codes + (rowOff + r) * in,
-                                  scales + (rowOff + r) * blocks, in, keepFp16Scales);
+                                  scales + (rowOff + r) * blocks, in);
               };
               if (part.rows < 512u || workers == 1u) {
                 run(0, part.rows);
@@ -1195,14 +1194,13 @@ private:
           }
         });
     return {backend_->view(combined, 0, codeBytes), totalRows, in, backend_->view(combined, codeBytes, scaleBytes),
-            keepFp16Scales};
+            true};
   }
 
   TextMatrix embeddingMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
     const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
     countTrunk(t.type, out, in);
-    if (t.type == ggml::kQ8_0) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, true);
-    if (quantizeTrunk_) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, false);
+    if (quantizeTrunk_ || t.type == ggml::kQ8_0) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
   }
 
@@ -1328,7 +1326,8 @@ private:
       auto sliceQ8 = [&](uint32_t rowOff, uint32_t rows) -> TextMatrix {
         return {viewOrEmpty(kvik.values, uint64_t{rowOff} * WIDE_WIDTH, uint64_t{rows} * WIDE_WIDTH), rows, WIDE_WIDTH,
                 viewOrEmpty(kvik.scales, uint64_t{rowOff} * (WIDE_WIDTH / 32u) * 2u,
-                            uint64_t{rows} * (WIDE_WIDTH / 32u) * 2u)};
+                            uint64_t{rows} * (WIDE_WIDTH / 32u) * 2u),
+                kvik.fp16Scales};
       };
       kMat = sliceQ8(0u, SPARSE_MQA_WIDTH);
       vMat = sliceQ8(SPARSE_MQA_WIDTH, SPARSE_MQA_WIDTH);
@@ -2814,13 +2813,12 @@ struct NemoChonk::Impl final {
     if (q8Wide) prepareProjectMatrix(*q8Wide, q8Unpack == q8Wide);
     if (q8Unpack && q8Unpack != q8Wide && capacity >= 2048u)
       text.project(graph, *q8Unpack, text.input, text.delta.packed, 2048u, false);
-    text.project(graph, weights.output, batchReadout, batchLogits, 1u, true);
-    // A verify past 8 rows takes the head's FP32 tiles, the 16-row one from 9
-    // rows and the 64-row one from 128, when that many verify rows fit.
-    if (weights.output.isQ8())
-      for (const uint32_t rows : {9u, 128u})
-        if (rows <= numLanes * verifyRows && rows <= capacity)
-          text.project(graph, weights.output, draftHidden, batchLogits, rows, true);
+    // Warm the real head as well: the trunk samples need not have its scale
+    // format, and INT8 activation projections skip the FP32 verify tiles.
+    const uint32_t maxVerify = std::min(capacity, numLanes * verifyRows);
+    for (uint32_t r = 1; r <= std::min(maxVerify, 9u); ++r)
+      text.project(graph, weights.output, batchReadout, batchLogits, r, true);
+    if (maxVerify > 9u) text.project(graph, weights.output, batchReadout, batchLogits, maxVerify, true);
 
     for (uint32_t r = 1; r <= maxSmallRows; ++r) {
       if (gateDownMat)
@@ -2841,8 +2839,10 @@ struct NemoChonk::Impl final {
     // DeltaProduct single-lane (decode + prefill) and batched multi-lane kernels.
     if (sampleDelta && !lanes[0].states.empty()) {
       ops::DeltaProduct::add(graph, sampleDelta->weights, lanes[0].states[0], sliceDelta(0, 1u), 1u, false);
-      if (capacity >= 17u)
-        ops::DeltaProduct::add(graph, sampleDelta->weights, lanes[0].states[0], sliceDelta(0, 17u), 17u, false);
+      if (capacity >= 9u) {
+        const uint32_t rows = std::min(capacity, 17u);
+        ops::DeltaProduct::add(graph, sampleDelta->weights, lanes[0].states[0], sliceDelta(0, rows), rows, false);
+      }
       if (numLanes > 1u && capacity >= 2u) {
         std::array<ops::DeltaBatchLane, 2> deltaLanes{
             ops::DeltaBatchLane{&lanes[0].states[0], 0u, 1u, false},
@@ -2855,7 +2855,7 @@ struct NemoChonk::Impl final {
     // Routed MoE kernels (skip addLoad so warmup performs zero SSD I/O).
     for (const ops::LatentWeights *routed : {sampleRouted, sampleRoutedAlt}) {
       if (!routed) continue;
-      for (const uint32_t r : {1u, 2u, 17u, 128u}) {
+      for (const uint32_t r : {1u, 2u, 9u, 17u, 128u}) {
         if (r > capacity) break;
         text.routedPrepare(graph, *routed, r, true);
         text.routedExecute(graph, *routed, r, true);

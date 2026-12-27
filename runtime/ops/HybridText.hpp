@@ -211,10 +211,14 @@ public:
   DeltaProductBuffers delta;
 
 private:
+  bool projectFfn(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &x,
+                  const metal::MetalBuffer &out, uint32_t rows, TextEpilogue epilogue) const;
+
   metal::MetalBackend &backend_;
   DenseLinear linear_;
   uint32_t capacity_, context_;
   bool int8Activations_;
+  metal::MetalBuffer tokenInt8_, groupedInt8_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
