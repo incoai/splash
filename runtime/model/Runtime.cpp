@@ -2,6 +2,8 @@
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "model/RuntimeInstrumentation.hpp"
 #endif
+#include "model/DSpine2Commit.hpp"
+#include "model/DSpine2Session.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
@@ -331,6 +333,20 @@ struct Runtime::Impl {
   };
 
   struct Request final {
+    std::optional<spine_cpu::DraftInputs> spine;
+    std::vector<uint32_t> spineTokens;
+    uint32_t gpuChainDepth = 0;
+    std::optional<std::array<uint32_t, 2>> spineTreeAudit;
+    bool spineEnabled=false;
+    MetalBuffer spineTaps;
+    MetalBuffer spineQueries;
+    double draftMs=0;
+    uint32_t queryRow=0;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    std::optional<std::array<uint32_t,7>> fixedChain;
+    uint32_t fixedDepth=7;
+#endif
+    MetalBuffer anchorTrace;
     uint64_t id = 0;
     uint32_t stateLane = 0;
     bool resident = false;
@@ -456,6 +472,759 @@ struct Runtime::Impl {
   const RuntimeGeometry geometry;
   const ops::ExecutionPlans &operators;
   kv::PageStorage &kvPages;
+  std::shared_ptr<spine_cpu::DraftSession> spineSession;
+  struct EntryArena {
+    struct BridgeRead {
+      MetalBuffer head,emb,scores,prob,partial,aggregate;
+      MetalBuffer embeddings,stateScale,embScale,hn,en;
+      MetalBuffer features,bias,table,spine,steering,mods,steer,write;
+      MetalBuffer residual,fifthInput;
+      float residualGain=0;
+      std::array<MetalBuffer,10> weights;
+      std::array<MetalBuffer,8> featureRows;
+      float beta=0;
+      unsigned parts=1;
+      MetalBuffer gain,gate,down,up,router,core,novel,hidden,norm,g,d,u,q,r,ids,counts;
+      uint64_t matrixBytes=0;
+      unsigned hop;
+      BridgeRead(MetalBackend &gpu,const DSpine2Weights &w,unsigned index):hop(index){
+        const auto &p=w.bridgeConstants->hops.at(hop);
+        const auto suffix="."+std::to_string(hop)+".weight";
+        auto alloc=[&](size_t n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"Bridge read");};
+        auto matrix=[&](const char *key,unsigned rows,unsigned cols,float scale=1.f){
+          auto &t=w.tensor(std::string("bridge.")+key+(std::string_view(key).ends_with(".weight")?"":suffix));
+          if(t.dtype!="BF16" || t.shape.size()!=2 || t.shape[0]!=rows || t.shape[1]!=cols || t.bytes!=rows*cols*2)throw std::logic_error("bridge matrix");
+          matrixBytes+=t.bytes;
+          auto b=alloc(rows*cols/2);t.read(0,{static_cast<uint8_t *>(b.contents()),t.bytes});
+          if(scale!=1.f)for(auto &v:std::span(static_cast<uint16_t *>(b.contents()),rows*cols))
+            v=std::bit_cast<uint32_t>(spine_cpu::bf(std::bit_cast<float>(uint32_t(v)<<16)*scale))>>16;
+          return b;
+        };
+        gate=matrix("read_gate",384,2048);down=matrix("read_down",384,2048);
+        up=matrix("read_up",2048,384,p.read.front());router=matrix("cluster_routers",1024,2048);
+        auto scales=spine_cpu::load(w,"bridge.read_norms"+suffix);
+        if(scales.size()!=2048)throw std::logic_error("bridge norm");
+        gain=alloc(2048);std::memcpy(gain.contents(),scales.data(),8192);
+        auto base=spine_cpu::bridgeTable<int64_t>(w,"bridge.core_ids");
+        auto tokens=spine_cpu::bridgeTable<int32_t>(w,"bridge.cluster_token_ids");
+        auto mask=spine_cpu::bridgeTable<uint8_t>(w,"bridge.cluster_valid_mask"),fresh=spine_cpu::bridgeTable<uint8_t>(w,"bridge.cluster_is_novel");
+        if(base.size()!=8192 || tokens.size()!=262144 || mask.size()!=tokens.size() || fresh.size()!=tokens.size())throw std::logic_error("bridge tables");
+        core=alloc(8192);novel=alloc(tokens.size());
+        auto token=[](int64_t id){if(id<0 || id>=248320)throw std::logic_error("bridge token");return uint32_t(id);};
+        for(size_t i=0;i<base.size();++i)static_cast<uint32_t *>(core.contents())[i]=token(base[i]);
+        for(size_t i=0;i<tokens.size();++i)static_cast<uint32_t *>(novel.contents())[i]=mask[i] && fresh[i]?token(tokens[i]):UINT32_MAX;
+        hidden=alloc(14336);norm=alloc(12288);g=alloc(2304);d=alloc(2304);u=alloc(12288);q=alloc(12288);r=alloc(6144);ids=alloc(6*8704);counts=alloc(6);
+        if(w.bridgeBatch && std::getenv("SPLASH_SPINE_GRAPH_BRIDGE_SCORE") && !std::getenv("SPLASH_SPINE_CHECK_BRIDGE")){
+          head=gpu.externalDraftBuffer(w.bridgeBuffers.head,248320*2176);
+          emb=gpu.externalDraftBuffer(w.bridgeBuffers.embedding,248320*1408);
+          parts=std::getenv("SPLASH_SPINE_PARALLEL_BRIDGE")?16:1;
+          beta=p.beta;
+          scores=alloc(6*8704);prob=alloc(6*8704);partial=alloc(24576*parts);aggregate=parts==1?partial:alloc(24576);
+          if(std::getenv("SPLASH_SPINE_GRAPH_BRIDGE_PREPARE")){
+            stateScale=alloc(2048);embScale=alloc(2048);
+            std::memcpy(stateScale.contents(),p.state.data(),8192);
+            std::memcpy(embScale.contents(),p.emb.data(),8192);
+            embeddings=alloc(14336);hn=alloc(14336);en=alloc(14336);
+            if(std::getenv("SPLASH_SPINE_GRAPH_BRIDGE_FEATURES")){
+              const char *names[]={"pfx_q.weight","gate_q.weight","ctx_mods","pfx_k.weight","pfx_v.weight","gate_e.weight","adj_v.weight","steer_e_projs"};
+              features=alloc(8*3584);
+              for(unsigned i=0;i<8;++i){
+                weights[i]=matrix(names[i],512,2048);
+                featureRows[i]=gpu.view(features,i*3584*4,3584*4);
+              }
+              weights[8]=matrix("steer_out_projs",2048,1024,p.steer.front());
+              weights[9]=matrix("write_projs",2048,512);
+              bias=alloc(1032);table=alloc(65536+262);
+              auto b=static_cast<float *>(bias.contents());
+              std::copy_n(p.recGain.data(),512,b+520);
+              std::copy_n(w.bridgeConstants->gates.data()+hop*512,512,b);
+              for(unsigned i=0;i<8;++i)b[512+i]=.25f*std::exp2(float(i)/7);
+              auto e=static_cast<float *>(table.contents());
+              for(uint32_t i=0;i<65536;++i)e[i]=std::tanh(std::bit_cast<float>(i<<16));
+              e+=65536;
+              for(unsigned i=0;i<=130;++i){
+                double v=i==129?0.005415217308896754:i==130?1.4662262378543872e-05:i?std::exp2(double(i-1)/128):128/std::log(2.);
+                e[2*i]=float(v);e[2*i+1]=float(v-e[2*i]);
+              }
+              spine=alloc(3584);steering=alloc(7168);mods=alloc(3584);steer=alloc(14336);write=alloc(14336);
+              if(std::getenv("SPLASH_SPINE_GRAPH_BRIDGE_RESIDUAL")){
+                residual=alloc(14336);residualGain=p.write;
+                if(hop==3 && std::getenv("SPLASH_SPINE_GRAPH_FIFTH_INPUT"))fifthInput=alloc(14336);
+              }
+            }
+          }
+        }
+      }
+      void append(CommandGraph &graph,MetalBuffer &src,spine_cpu::BridgeReadView &view,bool audit,uint32_t anchor,MetalBuffer *previous=nullptr){
+        graph.add("spine_entry_rms",{src,gain,norm},{6,1,1},{256,1,1});
+        auto dot=[&](MetalBuffer &w,MetalBuffer &x,MetalBuffer &y,unsigned width,unsigned height){
+          graph.add("spine_bridge_dot6",{w,x,y},std::array<uint32_t,2>{width,height},{height/4,1,1},{128,1,1});
+        };
+        dot(gate,norm,g,2048,384);dot(down,norm,d,2048,384);
+        graph.add("spine_bridge_gate",{g,d},{18,1,1},{128,1,1});dot(up,g,u,384,2048);
+        graph.add("spine_layer_add",{norm,u,q},{96,1,1},{128,1,1});dot(router,q,r,2048,1024);
+        graph.add("spine_bridge_pack",{r,core,novel,ids,counts},{6,1,1},{256,1,1});
+        view={{static_cast<const float *>(q.contents()),12288},{static_cast<const float *>(r.contents()),6144},
+              {static_cast<const uint32_t *>(ids.contents()),6*8704},{static_cast<const uint32_t *>(counts.contents()),6},audit};
+        view.hop=hop;
+        if(head){
+          graph.add("spine_bridge_score",{head,ids,q,scores},{816,1,1},{64,1,1});
+          graph.add("spine_bridge_softmax",{scores,prob,counts},beta,{6,1,1},{256,1,1});
+          std::array<uint32_t,2> shape{24576,parts};
+          graph.add("spine_bridge_embed",{emb,ids,prob,partial},shape,{384*parts,1,1},{64,1,1});
+          if(parts>1)graph.add("spine_bridge_reduce",{partial,aggregate},shape,{384,1,1},{64,1,1});
+          view.scores={static_cast<const float *>(scores.contents()),52224};
+          view.prob={static_cast<const float *>(prob.contents()),52224};
+          view.aggregates={static_cast<const float *>(aggregate.contents()),24576};
+          if(embeddings){
+            if(anchor>=248320)throw std::logic_error("bridge anchor");
+            graph.add("spine_bridge_prepare",{aggregate,emb,embeddings},anchor,{56,1,1},{256,1,1});
+            graph.add("spine_entry_rms",{src,stateScale,hn},{7,1,1},{256,1,1});
+            graph.add("spine_entry_rms",{embeddings,embScale,en},{7,1,1},{256,1,1});
+            view.embeddings={static_cast<const float *>(embeddings.contents()),14336};
+            view.hn={static_cast<const float *>(hn.contents()),14336};
+            view.en={static_cast<const float *>(en.contents()),14336};
+            if(features){
+              auto project=[&](unsigned i,MetalBuffer &x,MetalBuffer &y,unsigned width,unsigned height){
+                graph.add("spine_layer_dot7",{weights[i],x,y},std::array<uint32_t,2>{width,height},{height/4,1,1},{128,1,1});
+              };
+              for(unsigned i=0;i<8;++i)project(i,i<3?hn:en,featureRows[i],2048,512);
+              if(previous)view.previous={static_cast<const float *>(previous->contents()),3584};
+              graph.add("spine_bridge_prefix",{features,bias,table,spine,steering,mods,previous?*previous:features},uint32_t(previous!=nullptr),{56,1,1},{64,1,1});
+              project(8,steering,steer,1024,2048);project(9,mods,write,512,2048);
+              view.features={static_cast<const float *>(features.contents()),8*3584};
+              view.spine={static_cast<const float *>(spine.contents()),3584};
+              view.steer={static_cast<const float *>(steer.contents()),14336};
+              view.write={static_cast<const float *>(write.contents()),14336};
+              if(residual){
+                graph.add("spine_bridge_residual",{src,write,residual},residualGain,{7,1,1},{256,1,1});
+                view.residual={static_cast<const float *>(residual.contents()),14336};
+              }
+            }
+          }
+        }
+      }
+    };
+    std::array<std::optional<BridgeRead>,4> bridges;
+    std::unique_ptr<EntryArena> second,third,fourth,fifth;
+    MetalBuffer guidedQ,guidedKv;
+    MetalBuffer finalScale,finalNorm,headTiles,headLogits,headIds;
+    MetalBuffer tailScales,tailPack;
+    struct NativeTail {
+      std::array<MetalBuffer,9> w;
+      MetalBuffer work,y,cache,bias,tmp,act,picks,bad,ids;
+      uint64_t bytes=0;
+      NativeTail(MetalBackend &gpu,const DSpine2Weights &weights){
+        auto alloc=[&](unsigned n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"native Tail");};
+        work=alloc(7*19970);y=alloc(7*13312);cache=alloc(7*4096);bias=alloc(16);
+        tmp=alloc(8192);act=alloc(6144);picks=alloc(7);bad=alloc(1);ids=alloc(7);
+        for(unsigned i=0;i<16;++i)static_cast<float *>(bias.contents())[i]=.25f*std::exp2(float(i)/15);
+        unsigned i=0;
+        for(auto key:{"bridge.innov_down","bridge.innov_up","tail_corrector.gate_proj","tail_corrector.up_proj","tail_corrector.down_proj","tail_corrector.pfx_q","tail_corrector.pfx_k","tail_corrector.pfx_v","tail_corrector.pfx_o"}){
+          auto &t=weights.tensor(std::string(key)+".weight");
+          unsigned width=i==0?2560:i==1?384:i<4?6144:2048,height=i?2048:384;
+          if(t.dtype!="BF16" || t.shape.size()!=2 || t.shape[0]!=height || t.shape[1]!=width || t.bytes!=2*width*height)throw std::logic_error("native Tail matrix");
+          auto &m=w[i++];m=alloc(t.bytes/4);bytes+=t.bytes;t.read(0,{static_cast<uint8_t *>(m.contents()),t.bytes});
+        }
+      }
+      void append(MetalBackend &gpu,CommandGraph &g,BridgeRead &br,MetalBuffer &pack,MetalBuffer &top,MetalBuffer dst,unsigned count,bool audit){
+        auto view=[&](MetalBuffer &b,unsigned off,unsigned n){return gpu.view(b,off*4,n*4);};
+        if(audit)g.add("spine_tail_copy",{pack,work},{(7*19970+127)/128,1,1},{128,1,1});
+        auto table=view(br.table,65536,262);
+        auto gate=view(tmp,0,2048),up=view(tmp,2048,2048),mid=view(tmp,4096,2048),delta=view(tmp,6144,2048);
+        for(unsigned s=0;s<7;++s){
+          auto x=view(audit?work:pack,s*19970,19970),out=view(y,s*13312,13312);
+          auto prev=view(picks,s?s-1:0,1),winner=view(picks,s,1),row=view(top,s*1024,1024);
+          auto dot=[&](unsigned i,MetalBuffer src,MetalBuffer dest,unsigned width){
+            g.add("spine_tail_dot",{w[i],src,dest},width,{i?1024u:192u,1,1},{64,1,1});
+          };
+          g.add("spine_native_chain_rows",{br.emb,br.head,x,prev},{16,1,1},{128,1,1});
+          g.add("spine_native_chain_norm",{x},{1,1,1},{256,1,1});
+          dot(0,x,act,2560);
+          g.add("spine_native_tail_silu",{act},{3,1,1},{128,1,1});
+          dot(1,act,delta,384);
+          auto scales=view(x,8704,8192);
+          g.add("spine_native_tail_norm",{view(x,2560,6144),delta,scales,mid,act},0u,{3,1,1},{256,1,1});
+          dot(2,act,gate,6144);dot(3,act,up,6144);
+          g.add("spine_native_swiglu",{gate,up,act},{16,1,1},{128,1,1});
+          dot(4,act,delta,2048);
+          g.add("spine_native_tail_norm",{mid,delta,scales,out,act},1u,{1,1,1},{256,1,1});
+          for(unsigned i=5;i<=7;++i)dot(i,act,view(out,(i-4)*2048,2048),2048);
+          g.add("spine_native_tail_prefix",{out,cache,bias,table},s,{16,1,1},{128,1,1});
+          auto corrected=view(out,10240,2048);
+          dot(8,view(out,8192,2048),corrected,2048);
+          g.add("spine_native_tail_finish",{out},{16,1,1},{128,1,1});
+          g.add("spine_bridge_score",{br.head,row,corrected,view(out,12288,1024)},{16,1,1},{64,1,1});
+          g.add("spine_native_chain_pick",{row,out,winner},{1,1,1},{256,1,1});
+          if(!audit && std::getenv("SPLASH_SPINE_TRACE_CONTEXT"))std::fprintf(stderr,"spine_tail_ids %u\n",s);
+        }
+        if(count>7 || (count && dst.sizeBytes()<count*4))throw std::logic_error("native Tail export");
+        g.add("spine_native_export_chain",{picks,count?dst:ids,bad},std::array<unsigned,2>{7,count?count:7},{1,1,1},{1,1,1});
+      }
+    };
+    std::optional<NativeTail> nativeTail;
+    MetalBuffer chainDst;
+    unsigned chainCount=0;
+    const std::string prefix;
+    MetalBuffer down, up, context, lut, input, taps, latent, slots, base;
+    MetalBuffer mix, ctxScale, layerScale, inject, first, fused, inputs, deltas, hidden, normalized;
+    MetalBuffer convW, convBase, coeff, frontH, qkvW, qkv;
+    MetalBuffer pages, selected, query, keys, gathered;
+    MetalBuffer qsaQ, qsaLocal, qsaAux, qsaScores, qsaLogs, qsaPrefix, qsaMerged;
+    struct LayerEnd {
+      uint64_t matrixBytes=0;
+      struct ReadOnly {
+        MetalBuffer q,z,o,hd,gu,sw,bias,base,conv,table,exp,boundary,state,proj,zout,unit,params,products,gated,go,lat,act,dyn;
+      };
+      std::optional<ReadOnly> ro;
+      MetalBuffer o,adaptDown,adaptUp,kernel,gate,up,down,scale,base;
+      MetalBuffer output,latent,delta,mixed,mid,norm,coeff,conv,g,u,act,projected,result;
+      LayerEnd(MetalBackend &gpu,const DSpine2Weights &w,const std::string &prefix){
+        auto alloc=[&](size_t n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"DSpine2 layer end");};
+        auto matrix=[&](const char *name,size_t height,size_t width){
+          auto &t=w.tensor(prefix+name+".weight");
+          if(t.dtype!="BF16" || t.shape.size()!=2 || t.shape[0]!=height || t.shape[1]!=width || t.bytes!=height*width*2)
+            throw std::logic_error("native layer end weight");
+          auto b=alloc(height*width/2);t.read(0,{static_cast<uint8_t *>(b.contents()),t.bytes});matrixBytes+=b.allocatedBytes();return b;
+        };
+        auto vector=[&](const char *name,size_t n){
+          auto v=spine_cpu::load(w,prefix+name);if(v.size()!=n)throw std::logic_error("layer end vector");
+          auto b=alloc(n);std::memcpy(b.contents(),v.data(),n*4);return b;
+        };
+        o=matrix("qsa_reader.o_proj",2048,4096);adaptDown=matrix("qsa_reader.o_adapt_down",256,2048);
+        adaptUp=matrix("qsa_reader.o_adapt_up",2048,256);kernel=matrix("mlp_conv.kernel_projection",512,2048);
+        gate=matrix("mlp.gate_proj",6144,2048);up=matrix("mlp.up_proj",6144,2048);down=matrix("mlp.down_proj",2048,6144);
+        scale=vector("post_attention_layernorm.weight",2048);base=vector("mlp_conv.base_kernel",8192);
+        constexpr size_t n=7*2048;
+        output=alloc(n);latent=alloc(n/8);delta=alloc(n);mixed=alloc(n);mid=alloc(n);norm=alloc(n);
+        coeff=alloc(n/4);conv=alloc(n);g=alloc(n*3);u=alloc(n*3);act=alloc(n*3);projected=alloc(n);result=alloc(n);
+        if(prefix=="layers.2." || prefix=="layers.3." || prefix=="layers.4."){
+          auto &r=ro.emplace();
+          r.hd=matrix("clsm_gate.h_down",128,2048);r.gu=matrix("clsm_gate.gate_up",2048,128);
+          r.sw=vector("clsm_gate.s_down.weight",4096);r.bias=vector("clsm_gate.s_down.bias",128);r.base=vector("clsm_gate.base_scale",2048);
+          r.lat=alloc(7*128);r.act=alloc(7*128);r.dyn=alloc(n);
+          r.table=alloc(65536);
+          for(uint32_t i=0;i<65536;++i)static_cast<float *>(r.table.contents())[i]=std::tanh(std::bit_cast<float>(i<<16));
+          if(prefix!="layers.2.")return;
+          r.q=matrix("gdn_reader.q_proj",2048,2048);r.z=matrix("gdn_reader.in_proj_z",4096,2048);r.o=matrix("gdn_reader.out_proj",2048,4096);
+          r.conv=alloc(8321);auto cv=spine_cpu::load(w,prefix+"gdn_reader.conv_q_weight"),gain=spine_cpu::load(w,prefix+"gdn_reader.norm.weight");
+          if(cv.size()!=8192 || gain.size()!=128)throw std::logic_error("read GDN constants");
+          std::memcpy(r.conv.contents(),cv.data(),8192*4);std::copy(gain.begin(),gain.end(),static_cast<float *>(r.conv.contents())+8192);
+          r.exp=alloc(262);
+          auto e=static_cast<float *>(r.exp.contents());
+          for(unsigned i=0;i<=130;++i){
+            double v=i==129?0.005415217308896754:i==130?1.4662262378543872e-05:i?std::exp2(double(i-1)/128):128/std::log(2.);
+            e[2*i]=float(v);e[2*i+1]=float(v-e[2*i]);
+          }
+          r.boundary=alloc(6144);r.state=alloc(4096*128);r.proj=alloc(10*2048+2*n);r.zout=gpu.view(r.proj,10*2048*4,2*n*4);
+          r.unit=alloc(n);r.params=alloc(7*512+128+2*n);r.products=alloc(2*n);r.gated=alloc(2*n);r.go=alloc(n);
+        }
+      }
+      void append(CommandGraph &graph,EntryArena &entry,spine_cpu::QsaHistory &hist){
+        auto dot=[&](MetalBuffer &w,MetalBuffer &x,MetalBuffer &y,uint32_t width,uint32_t height){
+          graph.add("spine_layer_dot7",{w,x,y},std::array<uint32_t,2>{width,height},{height/4,1,1},{128,1,1});
+        };
+        dot(o,entry.qsaMerged,output,4096,2048);
+        dot(adaptDown,output,latent,2048,256);
+        graph.add("spine_layer_silu",{latent,entry.lut},{14,1,1},{128,1,1});
+        dot(adaptUp,latent,delta,256,2048);
+        graph.add("spine_layer_add",{output,delta,mixed},{112,1,1},{128,1,1});
+        if(ro && ro->q){
+          auto &r=*ro;
+          graph.add("spine_ro_q",{r.q,r.boundary,hist.guided.buffer?entry.guidedQ:entry.frontH,r.proj},{512,1,1},{128,1,1});
+          dot(r.z,entry.frontH,r.zout,2048,4096);
+          graph.add("spine_ro_gdn_front",{r.proj,r.conv,r.exp,r.unit,r.params},7u,{224,1,1},{128,1,1});
+          graph.add("spine_ro_gdn_unit",{r.unit},{1,1,1},{112,1,1});
+          std::array<uint32_t,2> shape{7,2048};
+          graph.add("spine_ro_state_products",{r.state,r.unit,r.products},shape,{224,1,1},{128,1,1});
+          graph.add("spine_ro_recurrent",{r.products,r.unit,r.params,r.gated},shape,{32,1,1},{128,1,1});
+          dot(r.o,r.gated,r.go,4096,2048);
+        }
+        if(ro){
+          auto &r=*ro;
+          graph.add("spine_ro_clsm",{r.hd,entry.frontH,r.lat},std::array<uint32_t,2>{2048,128},{7,1,1},{128,1,1});
+          graph.add("spine_ro_gate",{r.lat,r.sw,r.bias,entry.qsaMerged,r.act},{7,1,1},{128,1,1});
+          graph.add("spine_ro_clsm",{r.gu,r.act,r.dyn},std::array<uint32_t,2>{128,2048},{112,1,1},{128,1,1});
+          graph.add("spine_ro_mix",{mixed,r.go,r.dyn,r.base,r.table},{112,1,1},{128,1,1});
+        }
+        graph.add("spine_layer_residual",{mixed,entry.convBase,entry.coeff,entry.hidden,mid},{112,1,1},{128,1,1});
+        graph.add("spine_entry_rms",{mid,scale,norm},{7,1,1},{256,1,1});
+        dot(kernel,norm,coeff,2048,512);
+        graph.add("spine_front_conv",{norm,base,coeff,conv},{112,1,1},{128,1,1});
+        dot(gate,conv,g,2048,6144);dot(up,conv,u,2048,6144);
+        graph.add("spine_layer_swiglu",{g,u,act},{336,1,1},{128,1,1});
+        dot(down,act,projected,6144,2048);
+        graph.add("spine_layer_residual",{projected,base,coeff,mid,result},{112,1,1},{128,1,1});
+        auto view=[](const MetalBuffer &b){return std::span(static_cast<const float *>(b.contents()),b.sizeBytes()/4);};
+        if(ro){hist.nativeGdn=view(ro->go);hist.nativeAct=view(ro->act);hist.nativeDyn=view(ro->dyn);hist.nativeState=view(ro->state);}
+        hist.nativeLayer={view(output),view(mixed),view(mid),view(norm),view(conv),view(projected),view(result),
+          bool(std::getenv("SPLASH_SPINE_CHECK_LAYER") || std::getenv("SPLASH_SPINE_CHECK_HISTORY") || std::getenv("SPLASH_SPINE_CHECK_LOCAL") || std::getenv("SPLASH_SPINE_CHECK_GROUP"))};
+      }
+    };
+    std::optional<LayerEnd> layerEnd;
+    void appendAttention(MetalBackend &gpu,CommandGraph &graph,spine_cpu::QsaHistory &hist,
+                         const DSpine2Weights &weights,unsigned position,unsigned rows){
+      if(!qsaAux){
+        auto alloc=[&](size_t n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"DSpine2 QSA");};
+        qsaQ=alloc(112*256);qsaLocal=alloc(7280+112*256);qsaScores=alloc(112*2048);
+        qsaLogs=alloc(112);qsaPrefix=alloc(112*256);qsaMerged=alloc(28672+224);qsaAux=alloc(62416);
+        auto put=[&](const char *name,unsigned offset,size_t count){
+          auto x=spine_cpu::load(weights,prefix+"qsa_reader."+name);
+          if(x.size()!=count)throw std::logic_error("native QSA weight shape");
+          std::copy(x.begin(),x.end(),static_cast<float *>(qsaAux.contents())+offset);
+        };
+        put("q_scale",448,4096);put("sink_logits",4544,16);put("q_norm.weight",61904,256);put("k_norm.weight",62160,256);
+      }
+      auto angles=spine_cpu::qsaAngles(position,rows);
+      std::copy(angles.begin(),angles.end(),static_cast<float *>(qsaAux.contents()));
+      unsigned n=hist.encodeIndex?2048:hist.positions.size(),heads=16*rows;
+      graph.add("spine_qsa_prepare",{qkv,qsaQ,qsaLocal,qsaAux},rows,{18*rows,1,1},{256,1,1});
+      graph.add("spine_qsa_rotate",{qsaQ,qsaLocal,qsaAux},{18*rows,1,1},{128,1,1});
+      unsigned threads=n%8==0?128:n%4==0?64:n%2==0?32:16;
+      graph.add("spine_qsa_dot",{gathered,qsaQ,qsaScores},n,{n*heads/threads,1,1},{threads,1,1});
+      graph.add("spine_qsa_softmax",{qsaScores,qsaLogs},n,{heads,1,1},{256,1,1});
+      graph.add("spine_qsa_acc",{gathered,qsaScores,qsaPrefix},n,{heads*2,1,1},{128,1,1});
+      graph.add("spine_qsa_local",{qsaQ,qsaLocal},{heads,1,1},{256,1,1});
+      graph.add("spine_qsa_merge",{qsaPrefix,qsaLogs,qsaLocal,qsaAux,qsaMerged},{heads*2,1,1},{128,1,1});
+      auto view=[](const MetalBuffer &b){return std::span(static_cast<const float *>(b.contents()),b.sizeBytes()/4);};
+      hist.nativeAttention={view(qsaQ),view(qsaLocal),view(qsaLogs),view(qsaPrefix),view(qsaMerged),view(qsaAux).first(rows*64),rows};
+    }
+    void appendHistory(MetalBackend &gpu,CommandGraph &graph,spine_cpu::QsaHistory &hist,
+                       std::span<const MetalBuffer> reached){
+      static_assert(sizeof(spine_cpu::QsaHistory::Source)==40);
+      const unsigned limit=spine_cpu::historyLimit();
+      if(hist.sources.empty() || hist.sources.size()>limit/32 || reached.empty() || reached.size()!=hist.resources.size())
+        throw std::logic_error("native history page table");
+      if(!gathered){
+        auto alloc=[&](size_t bytes){return gpu.allocateBuffer(bytes,BufferStorage::Shared,"DSpine2 history");};
+        pages=alloc(limit/32*40);selected=alloc(2048*4);query=alloc(1024);keys=alloc(limit/4*256);
+        gathered=alloc(2048*1024*2);
+      }
+      std::memcpy(pages.contents(),hist.sources.data(),hist.sources.size()*40);
+      gpu.setTableReach(pages,reached);
+      unsigned n=2048;
+      if(hist.encodeIndex){
+        unsigned pos=hist.indexPosition;
+        if(pos<=2048 || pos>limit || hist.sources.size()!=(pos+31)/32 || hist.indexQuery.size()!=512 || hist.indexKeys.size()!=pos/4*128)
+          throw std::logic_error("native index shape");
+        std::memcpy(query.contents(),hist.indexQuery.data(),1024);
+        std::memcpy(keys.contents(),hist.indexKeys.data(),hist.indexKeys.size()*2);
+        graph.add("spine_select_history",{query,keys,selected},pos,{1,1,1},{256,1,1});
+      }else{
+        if(hist.positions.empty() || hist.positions.size()>2048)throw std::logic_error("native history count");
+        for(auto t:hist.positions)if(t/32>=hist.sources.size() || !hist.sources[t/32].planes[0])throw std::logic_error("native history page");
+        n=hist.positions.size();std::memcpy(selected.contents(),hist.positions.data(),n*4);
+      }
+      graph.add("spine_gather_nv",{pages,gathered,selected},n,{n*4,1,1},{256,1,1});
+      hist.nativeKv=gathered.nativeResource();hist.nativePositions=static_cast<const unsigned *>(selected.contents());
+    }
+    EntryArena(MetalBackend &gpu, const DSpine2Weights &w,EntryArena *parent=nullptr,unsigned layer=0)
+      :prefix("layers."+std::to_string(layer)+".") {
+      auto alloc=[&](size_t bytes){return gpu.allocateBuffer(bytes,BufferStorage::Shared,"DSpine2 entry");};
+      auto matrix=[&](const std::string &name,size_t elements){
+        const auto &t=w.tensor(name);
+        if(t.dtype!="BF16" || t.bytes!=elements*2)throw std::logic_error("entry weight shape");
+        auto b=alloc(t.bytes);
+        t.read(0,{static_cast<uint8_t *>(b.contents()),t.bytes});
+        return b;
+      };
+      auto upload=[&](const auto &values,size_t count){
+        if(values.size()!=count)throw std::logic_error("entry constant shape");
+        auto b=alloc(count*4);std::memcpy(b.contents(),values.data(),count*4);return b;
+      };
+      if(parent)lut=parent->lut;
+      else {
+      down=matrix("slot_init.down.weight",3072*4096);
+      up=matrix("slot_init.up",3072*2048);
+      context=matrix("context_proj.weight",2048*12288);
+      lut=alloc(65536*4);
+      for(uint32_t i=0;i<65536;++i){
+        float x=std::bit_cast<float>(i<<16);
+        static_cast<float *>(lut.contents())[i]=spine_cpu::bf(x/(1.f+std::exp(-x)));
+      }
+      input=alloc(16384*4); taps=alloc(12288*4); latent=alloc(3072*4);
+      slots=alloc(24576*4); base=alloc(2048*4);
+      if(!std::getenv("SPLASH_SPINE_GRAPH_CONTEXT"))return;
+      auto logits=spine_cpu::load(w,"layer_fusion_weights");
+      if(logits.size()!=30)throw std::logic_error("fusion weights shape");
+      inject=alloc(5*2048*2048*2);
+      for(unsigned l=0;l<5;++l){
+        auto p=std::span(logits).subspan(l*6,6);
+        float peak=*std::max_element(p.begin(),p.end()),sum=0;
+        for(auto &v:p){v=std::exp(v-peak);sum+=v;}
+        for(auto &v:p)v=spine_cpu::bf(v/sum);
+        auto prefix="layers."+std::to_string(l)+".ctx_inject_";
+        auto m=spine_cpu::load(w,prefix+"proj.weight"),g=spine_cpu::load(w,prefix+"gate");
+        if(m.size()!=2048*2048 || g.size()!=2048)throw std::logic_error("injection shape");
+        auto dst=static_cast<uint16_t *>(inject.contents())+l*2048*2048;
+        for(size_t i=0;i<m.size();++i)dst[i]=std::bit_cast<uint32_t>(spine_cpu::bf(m[i]*g[i/2048]))>>16;
+      }
+      mix=upload(logits,30);ctxScale=upload(spine_cpu::load(w,"context_norm.weight"),2048);
+      first=alloc(2048*4);fused=alloc(10240*4);inputs=alloc(10240*4);deltas=alloc(10240*4);
+      }
+      layerScale=upload(spine_cpu::load(w,prefix+"input_layernorm.weight"),2048);
+      hidden=alloc(14336*4);normalized=alloc(14336*4);
+      if(std::getenv("SPLASH_SPINE_GRAPH_FRONT")){
+        convW=matrix(prefix+"attn_conv.kernel_projection.weight",512*2048);
+        convBase=upload(spine_cpu::load(w,prefix+"attn_conv.base_kernel"),8192);
+        coeff=alloc(7*512*4);frontH=alloc(14336*4);qkv=alloc(7*9216*4);
+        qkvW=alloc(9216*2048*2);
+        if(layer==4 || (layer==3 && std::getenv("SPLASH_SPINE_GRAPH_HOP3")) || (layer==1 && std::getenv("SPLASH_SPINE_GRAPH_HOP1")) || (layer==2 && std::getenv("SPLASH_SPINE_GRAPH_HOP2"))){guidedQ=alloc(14336*4);guidedKv=alloc(14336*4);}
+        size_t offset=0;
+        for(auto name:{"q","k","v"}){
+          auto &t=w.tensor(prefix+"qsa_reader."+name+"_proj.weight");
+          if(t.dtype!="BF16" || t.bytes!=(offset?512u:8192u)*2048*2)throw std::logic_error("front shape");
+          t.read(0,{static_cast<uint8_t *>(qkvW.contents())+offset,t.bytes});offset+=t.bytes;
+        }
+      }
+    }
+    void appendGuided(MetalBackend &gpu,CommandGraph &graph,MetalBuffer &src,MetalBuffer &guide,spine_cpu::QsaHistory &hist,bool audit){
+      auto &b=*this;
+      graph.add("spine_entry_rms",{src,b.layerScale,b.normalized},{7,1,1},{256,1,1});
+      graph.add("spine_front_dot7",{b.convW,b.normalized,b.coeff},263u,{128,1,1},{128,1,1});
+      graph.add("spine_front_conv",{b.normalized,b.convBase,b.coeff,b.frontH},{56,1,1},{256,1,1});
+      graph.add("spine_qsa_steer",{b.frontH,guide,b.guidedQ,b.guidedKv},{112,1,1},{128,1,1});
+      for(unsigned offset:{0u,8192u,8704u}){
+        unsigned width=offset?512:8192;
+        auto mat=gpu.view(b.qkvW,offset*4096,width*4096);
+        auto dst=gpu.view(b.qkv,offset*28,width*28);
+        graph.add("spine_layer_dot7",{mat,offset?b.guidedKv:b.guidedQ,dst},std::array<uint32_t,2>{2048,width},{width/4,1,1},{128,1,1});
+      }
+      auto span=[](const MetalBuffer &m){return std::span(static_cast<const float *>(m.contents()),m.sizeBytes()/4);};
+      hist.guided={span(b.normalized),span(b.coeff),span(b.frontH),span(b.guidedQ),span(b.guidedKv),span(b.qkv),b.qkv.nativeResource(),audit};
+    }
+    DSpine2Weights::EntryLink run(MetalBackend &gpu, std::span<const float> pair, std::span<const float> history,
+             std::span<float> out, std::span<float> projected,std::span<const float> anchor,float rms,unsigned rows,
+             spine_cpu::QsaHistory *history0,std::span<const MetalBuffer> reached,const DSpine2Weights &weights,unsigned position,
+             spine_cpu::QsaHistory *history1,std::span<const MetalBuffer> reached1,spine_cpu::DraftInputs &draft,std::span<const MetalBuffer> reached2,
+             std::span<const MetalBuffer> reached3,std::span<const MetalBuffer> reached4,const std::function<void(CommandGraph &,MetalBuffer &,MetalBuffer &,MetalBuffer &,MetalBuffer *,unsigned)> &appendWy){
+      if(pair.size()!=16384 || history.size()!=12288 || (out.size()!=12288 && out.size()!=24576) || projected.size()!=2048)
+        throw std::logic_error("native entry dimensions");
+      std::memcpy(input.contents(),pair.data(),pair.size_bytes());
+      std::memcpy(taps.contents(),history.data(),history.size_bytes());
+      CommandGraph graph(!reached3.empty()?168:!reached2.empty()?112:history1?64:35);
+      const bool fixed7=qkv && rows==7 && std::getenv("SPLASH_SPINE_GRAPH_FIXED7");
+      graph.add("spine_entry_dot",{down,input,latent},4096u,{1536,1,1},{64,1,1});
+      graph.add("spine_entry_silu",{latent,lut},{12,1,1},{256,1,1});
+      graph.add("spine_entry_up",{up,latent,input,slots},uint32_t(out.size()==24576),{96,1,1},{128,1,1});
+      graph.add("spine_entry_dot",{context,taps,base},12288u,{1024,1,1},{64,1,1});
+      if(inject){
+        if(anchor.size()!=2048)throw std::logic_error("slot zero shape");
+        std::memcpy(first.contents(),anchor.data(),anchor.size_bytes());
+        graph.add("spine_fusion",{taps,base,mix,fused},{40,1,1},{256,1,1});
+        graph.add("spine_entry_rms",{fused,ctxScale,inputs},{5,1,1},{256,1,1});
+        graph.add("spine_inject",{inject,inputs,deltas},{2560,1,1},{128,1,1});
+        graph.add("spine_residual",{slots,first,deltas,hidden},rms,{56,1,1},{256,1,1});
+        graph.add("spine_entry_rms",{hidden,layerScale,normalized},{7,1,1},{256,1,1});
+        if(qkv){
+          if(!rows || rows>7)throw std::logic_error("invalid front depth");
+          const char *dot=fixed7?"spine_front_dot7":"spine_front_dot";
+          graph.add(dot,{convW,normalized,coeff},rows|256u,{128,1,1},{128,1,1});
+          graph.add("spine_front_conv",{normalized,convBase,coeff,frontH},{rows*8,1,1},{256,1,1});
+          graph.add(dot,{qkvW,frontH,qkv},rows,{2304,1,1},{128,1,1});
+          if(history0)appendHistory(gpu,graph,*history0,reached);
+          if(history0 && std::getenv("SPLASH_SPINE_GRAPH_QSA"))appendAttention(gpu,graph,*history0,weights,position,rows);
+          if(history0 && history0->nativeAttention.rows==7 && std::getenv("SPLASH_SPINE_GRAPH_LAYER0") &&
+             !std::getenv("SPLASH_SPINE_MLP_BITS") && !std::getenv("SPLASH_SPINE_MLP_PACK8")){
+            if(!layerEnd)layerEnd.emplace(gpu,weights,prefix);
+            layerEnd->append(graph,*this,*history0);
+            auto stageRead=[&](LayerEnd &end){
+              auto &r=end.ro.value();
+              if(draft.boundaryMask>7 || draft.boundary[0].size()!=6144 || draft.state[0].size()!=4096*128)throw std::logic_error("read GDN state");
+              std::memcpy(r.boundary.contents(),draft.boundary[0].data(),6144*4);
+              std::memcpy(r.state.contents(),draft.state[0].data(),4096*128*4);
+              static_cast<float *>(r.conv.contents())[8320]=float(draft.boundaryMask);
+            };
+            for(unsigned l=1;history1 && l<=(!reached3.empty()?3u:reached2.empty()?1u:2u);++l){
+              auto &slot=l==1?second:l==2?third:fourth;
+              if(!slot)slot=std::make_unique<EntryArena>(gpu,weights,this,l);
+              auto &b=*slot;auto &hist=draft.history[l];
+              auto &prev=l==1?layerEnd->result:(l==2?second:third)->layerEnd->result;
+              graph.add("spine_layer_transition",{prev,deltas,b.hidden},l,{112,1,1},{128,1,1});
+              graph.add("spine_entry_rms",{b.hidden,b.layerScale,b.normalized},{7,1,1},{256,1,1});
+              graph.add(dot,{b.convW,b.normalized,b.coeff},rows|256u,{128,1,1},{128,1,1});
+              graph.add("spine_front_conv",{b.normalized,b.convBase,b.coeff,b.frontH},{rows*8,1,1},{256,1,1});
+              graph.add(dot,{b.qkvW,b.frontH,b.qkv},rows,{2304,1,1},{128,1,1});
+              b.appendHistory(gpu,graph,hist,l==1?reached1:l==2?reached2:reached3);
+              b.appendAttention(gpu,graph,hist,weights,position,rows);
+              if(!b.layerEnd)b.layerEnd.emplace(gpu,weights,b.prefix);
+              if(l==2)stageRead(*b.layerEnd);
+              if(l==3){auto &r=b.layerEnd->ro.value();appendWy(graph,b.frontH,r.go,r.state,nullptr,l);}
+              b.layerEnd->append(graph,b,hist);
+              hist.nativeInput={static_cast<const float *>(b.hidden.contents()),7*2048};
+            }
+            const char *omit=std::getenv("SPLASH_SPINE_SKIP_LAYER"),*skip=std::getenv("SPLASH_SPINE_SKIP_BRIDGE");
+            const bool bypass=omit && std::string_view(omit).find('3')!=std::string_view::npos;
+            if(!skip && !omit && !history1 && !std::getenv("SPLASH_SPINE_TENSOR_MLP") &&
+               std::getenv("SPLASH_SPINE_GRAPH_HOP0") && std::getenv("SPLASH_SPINE_GRAPH_BRIDGE_READ")){
+              auto &firstHop=bridges[0];
+              if(!firstHop)firstHop.emplace(gpu,weights,0);
+              firstHop->append(graph,layerEnd->result,draft.bridgeRead[0],history0->nativeLayer.audit,draft.anchor);
+              for(unsigned l=1;l<=3;++l){
+                auto pagesForLayer=l==1?reached1:l==2?reached2:reached3;
+                auto &prev=*bridges[l-1];
+                if(!prev.residual || pagesForLayer.empty() || !std::getenv(l==1?"SPLASH_SPINE_GRAPH_HOP1":l==2?"SPLASH_SPINE_GRAPH_HOP2":"SPLASH_SPINE_GRAPH_HOP3"))break;
+                auto &slot=l==1?second:l==2?third:fourth;
+                if(!slot)slot=std::make_unique<EntryArena>(gpu,weights,this,l);
+                auto &b=*slot;auto &hist=draft.history[l];
+                graph.add("spine_layer_transition",{prev.residual,deltas,b.hidden},l,{112,1,1},{128,1,1});
+                b.appendGuided(gpu,graph,b.hidden,prev.steer,hist,history0->nativeLayer.audit);
+                hist.nativeInput={static_cast<const float *>(b.hidden.contents()),14336};
+                b.appendHistory(gpu,graph,hist,pagesForLayer);
+                b.appendAttention(gpu,graph,hist,weights,position,rows);
+                if(!b.layerEnd)b.layerEnd.emplace(gpu,weights,b.prefix);
+                if(l==2)stageRead(*b.layerEnd);
+                if(l==3){auto &r=b.layerEnd->ro.value();appendWy(graph,b.frontH,r.go,r.state,&prev.steer,l);}
+                b.layerEnd->append(graph,b,hist);
+                if(!bridges[l])bridges[l].emplace(gpu,weights,l);
+                bridges[l]->append(graph,b.layerEnd->result,draft.bridgeRead[l],history0->nativeLayer.audit,draft.anchor,&prev.spine);
+              }
+            }
+            if(std::getenv("SPLASH_SPINE_GRAPH_BRIDGE_READ") && !reached2.empty() && (bypass || !reached3.empty()) && skip &&
+               std::string_view(skip).find('2')!=std::string_view::npos && std::string_view(skip).find('3')==std::string_view::npos){
+              auto &bridge=bridges[3];
+              if(!bridge)bridge.emplace(gpu,weights,3);
+              if(bypass)graph.add("spine_layer_transition",{third->layerEnd->result,deltas,bridge->hidden},3u,{112,1,1},{128,1,1});
+              auto &read=draft.bridgeRead[3];
+              bridge->append(graph,bypass?bridge->hidden:fourth->layerEnd->result,read,history0->nativeLayer.audit,draft.anchor);
+            }
+            if(!draft.bridgeRead[3].residual.empty() && bridges[3]->fifthInput){
+              auto &bridge=bridges[3];auto &read=draft.bridgeRead[3];
+              graph.add("spine_layer_transition",{bridge->residual,deltas,bridge->fifthInput},4u,{112,1,1},{128,1,1});
+              read.fifthInput={static_cast<const float *>(bridge->fifthInput.contents()),14336};
+              if(std::getenv("SPLASH_SPINE_GRAPH_FIFTH_QKV")){
+                if(!fifth)fifth=std::make_unique<EntryArena>(gpu,weights,this,4);
+                auto &b=*fifth;
+                b.appendGuided(gpu,graph,bridge->fifthInput,bridge->steer,draft.history[4],read.audit);
+                auto span=[](const MetalBuffer &m){return std::span(static_cast<const float *>(m.contents()),m.sizeBytes()/4);};
+                if(!reached4.empty()){
+                  auto &hist=draft.history[4];
+                  b.appendHistory(gpu,graph,hist,reached4);
+                  b.appendAttention(gpu,graph,hist,weights,position,rows);
+                  if(std::getenv("SPLASH_SPINE_GRAPH_FIFTH_WY")){
+                    MetalBuffer go,state;
+                    appendWy(graph,b.frontH,go,state,&bridge->steer,4);
+                    hist.nativeGdn=span(go);hist.nativeState=span(state);
+                    if(std::getenv("SPLASH_SPINE_GRAPH_LAYER4")){
+                      if(!b.layerEnd)b.layerEnd.emplace(gpu,weights,b.prefix);
+                      auto &r=b.layerEnd->ro.value();
+                      r.go=go;r.state=state;
+                      b.hidden=bridge->fifthInput;
+                      hist.nativeInput=span(b.hidden);
+                      b.layerEnd->append(graph,b,hist);
+                      if(std::getenv("SPLASH_SPINE_GRAPH_HEAD") && weights.bridgeBuffers.tiles && std::getenv("SPLASH_SPINE_TOPK") &&
+                         !std::getenv("SPLASH_SPINE_CORE_HEAD") && !std::getenv("SPLASH_SPINE_FUSED_RANK")){
+                        if(!b.headLogits){
+                          auto scale=spine_cpu::load(weights,"norm.weight");
+                          if(scale.size()!=2048)throw std::logic_error("final RMS scale");
+                          b.finalScale=gpu.allocateBuffer(8192,BufferStorage::Shared,"Final RMS scale");
+                          std::memcpy(b.finalScale.contents(),scale.data(),8192);
+                          b.finalNorm=gpu.allocateBuffer(14336*4,BufferStorage::Shared,"Final RMS");
+                          b.headTiles=gpu.externalDraftBuffer(weights.bridgeBuffers.tiles,248320*2176,true);
+                          b.headLogits=gpu.allocateBuffer(7*248320*4,BufferStorage::Shared,"Head logits");
+                        }
+                        graph.add("spine_entry_rms",{b.layerEnd->result,b.finalScale,b.finalNorm},{7,1,1},{256,1,1});
+                        graph.add("spine_head_tiled",{b.headTiles,b.finalNorm,b.headLogits},7u,{1940,1,1},{128,1,1});
+                        read.finalNorm=span(b.finalNorm);read.logits=b.headLogits.nativeResource();
+                        if(std::getenv("SPLASH_SPINE_GRAPH_TOPK")){
+                          if(!b.headIds)b.headIds=gpu.allocateBuffer(7*1024*4,BufferStorage::Shared,"Head shortlist");
+                          graph.add("spine_shortlist1024",{b.headLogits,b.headIds},{7,1,1},{256,1,1});
+                          read.topIds={static_cast<const unsigned *>(b.headIds.contents()),7*1024};
+                          if(std::getenv("SPLASH_SPINE_GRAPH_TAIL_PACK") && std::getenv("SPLASH_SPINE_GRAPH_TAIL_IDS")){
+                            if(!b.tailPack){
+                              auto scales=spine_cpu::load(weights,"bridge.spine_norm.weight");
+                              if(scales.size()!=512)throw std::logic_error("Tail spine gain");
+                              for(auto key:{"tail_corrector.h_norm.weight","tail_corrector.embed_norm.weight","tail_corrector.lm_norm.weight","tail_corrector.pfx_norm.weight","bridge.innov_norm.weight"}){
+                                auto gain=spine_cpu::load(weights,key);
+                                if(gain.size()!=2048)throw std::logic_error("Tail gain");
+                                spine_cpu::append(scales,gain);
+                              }
+                              b.tailScales=gpu.allocateBuffer(scales.size()*4,BufferStorage::Shared,"Tail gains");
+                              std::memcpy(b.tailScales.contents(),scales.data(),scales.size()*4);
+                              b.tailPack=gpu.allocateBuffer(7*19970*4,BufferStorage::Shared,"Tail inputs");
+                            }
+                            graph.add("spine_tail_pack",{bridge->embeddings,bridge->spine,b.finalNorm,b.tailScales,b.headIds,b.tailPack},uint32_t(draft.anchor),{7,1,1},{256,1,1});
+                            read.tailPack=b.tailPack.nativeResource();
+                            if(std::getenv("SPLASH_SPINE_GRAPH_TAIL_NATIVE") && std::getenv("SPLASH_SPINE_SIMD") && std::getenv("SPLASH_SPINE_CHAIN") && std::getenv("SPLASH_SPINE_TOKENS_ONLY") && std::getenv("SPLASH_SPINE_TAIL_FULL") && std::getenv("SPLASH_SPINE_TAIL_GRAPH") && !std::getenv("SPLASH_SPINE_NO_TAIL")){
+                              if(!nativeTail)nativeTail.emplace(gpu,weights);
+                              nativeTail->append(gpu,graph,*bridge,b.tailPack,b.headIds,chainDst,chainCount,read.audit);
+                              read.nativeTail=span(nativeTail->y);read.nativePicks=span(nativeTail->picks);
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      auto timing=gpu.submitCommandAsync(graph.command()).wait();
+      if(!draft.bridgeRead[3].nativePicks.empty() && *static_cast<const unsigned *>(nativeTail->bad.contents()))throw std::logic_error("invalid native Tail winner");
+      if(fixed7 && std::getenv("SPLASH_SPINE_TRACE_CONTEXT"))std::fprintf(stderr,"spine_front_fixed7\n");
+      if(std::getenv("SPLASH_SPINE_TIMELINE"))std::fprintf(stderr,"native_front %u %.9f %.9f\n",rows,timing.gpuSeconds,timing.wallSeconds);
+      DSpine2Weights::EntryLink link;
+      if(inject){
+        auto view=[](const MetalBuffer &b){return std::span(static_cast<const float *>(b.contents()),b.sizeBytes()/4);};
+        link={view(fused),view(inputs),view(deltas),view(hidden),view(normalized)};
+        if(out.size()==12288)return link;
+      }
+      std::memcpy(out.data(),slots.contents(),out.size_bytes());
+      std::memcpy(projected.data(),base.contents(),projected.size_bytes());
+      if(out.size()==24576)std::fprintf(stderr,"spine_entry_dispatched\n");
+      return link;
+    }
+  };
+  std::optional<EntryArena> entryArena;
+  struct WyEnd {
+    struct InputWeights { MetalBuffer q,kv,z,a,b,lut; };
+    std::array<std::optional<InputWeights>,2> inputs;
+    MetalBuffer srcRows,hRows,steering,aOut;
+    unsigned inputLayer=0;
+    spine_cpu::Row refX,refZ,refA,refS;
+    void stage(MetalBackend &gpu,const DSpine2Weights &weights,unsigned layer,spine_cpu::View h,spine_cpu::View steer,spine_cpu::View boundary,spine_cpu::View a){
+      if((!h.empty() && h.size()!=14336) || boundary.size()!=6144 || (!steer.empty() && steer.size()!=h.size()))throw std::logic_error("WY input dimensions");
+      auto &slot=inputs.at(layer-3);
+      auto alloc=[&](size_t n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"WY inputs");};
+      if(!slot){
+        auto p="layers."+std::to_string(layer)+".gdn_reader.";
+        auto matrix=[&](const char *name,unsigned rows){
+          auto &t=weights.tensor(p+name+".weight");
+          if(t.dtype!="BF16" || t.shape.size()!=2 || t.shape[0]!=rows || t.shape[1]!=2048 || t.bytes!=rows*4096)throw std::logic_error("WY input matrix");
+          auto buf=alloc(rows*1024);t.read(0,{static_cast<uint8_t *>(buf.contents()),t.bytes});return buf;
+        };
+        auto lut=alloc(32*65536+32);auto f=static_cast<float *>(lut.contents());
+        auto bias=spine_cpu::load(weights,p+"dt_bias"),logA=spine_cpu::load(weights,p+"A_log");
+        if(bias.size()!=32 || logA.size()!=32)throw std::logic_error("WY scalar weights");
+        for(unsigned i=0;i<32;++i){
+          f[32*65536+i]=std::exp(logA[i]);
+          for(unsigned j=0;j<65536;++j){float u=std::bit_cast<float>(j<<16)+bias[i];f[i*65536+j]=u>20?u:std::log1p(std::exp(u));}
+        }
+        slot.emplace(InputWeights{matrix("q_proj",2048),matrix("kv_proj",6144),matrix("in_proj_z",4096),matrix("in_proj_a",32),matrix("in_proj_b",32),std::move(lut)});
+      }
+      if(!srcRows){srcRows=alloc(20480);hRows=gpu.view(srcRows,6144*4,14336*4);steering=alloc(14336);aOut=alloc(224);}
+      std::memcpy(srcRows.contents(),boundary.data(),boundary.size_bytes());
+      if(!h.empty())std::memcpy(hRows.contents(),h.data(),h.size_bytes());
+      if(steer.empty())std::memset(steering.contents(),0,14336*4);else std::memcpy(steering.contents(),steer.data(),steer.size_bytes());
+      refA.assign(a.begin(),a.end());inputLayer=layer;
+    }
+    MetalBuffer x,conv,factors,expTable;
+    unsigned mask=0;
+    bool pending=false;
+    MetalBuffer scalars,z,den;
+    spine_cpu::Row expectedFactors;
+    bool gpuParams=false;
+    void prepare(MetalBackend &gpu,spine_cpu::View src,spine_cpu::View kernel,unsigned bits,spine_cpu::View scale,spine_cpu::View s,spine_cpu::View zv){
+      gpuParams=inputLayer || !s.empty();
+      if(pending || bits>7 || (!inputLayer && src.size()!=10*8192) || kernel.size()!=4*8192 || (scale.size()!=7*32*7 && !(gpuParams && scale.empty())))throw std::logic_error("WY front inputs");
+      if(!expTable){
+        auto alloc=[&](size_t n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"WY front");};
+        x=alloc(10*8192);conv=alloc(kernel.size());factors=alloc(7*32*7);expTable=alloc(262);
+        auto e=static_cast<float *>(expTable.contents());
+        for(unsigned i=0;i<=130;++i){
+          double v=i==129?0.005415217308896754:i==130?1.4662262378543872e-05:i?std::exp2(double(i-1)/128):128/std::log(2.);
+          e[2*i]=float(v);e[2*i+1]=float(v-e[2*i]);
+        }
+      }
+      if(!inputLayer)std::memcpy(x.contents(),src.data(),src.size_bytes());
+      std::memcpy(conv.contents(),kernel.data(),kernel.size_bytes());
+      if(gpuParams){
+        if(!inputLayer && (s.size()!=480 || zv.size()!=7*4096))throw std::logic_error("WY scalars");
+        if(!den){
+          scalars=gpu.allocateBuffer(480*4,BufferStorage::Shared,"WY scalars");
+          z=gpu.allocateBuffer(7*4096*4,BufferStorage::Shared,"WY z");
+          den=gpu.allocateBuffer(65536*4,BufferStorage::Shared,"WY BF16 denominator");
+          for(unsigned i=0;i<65536;++i)static_cast<float *>(den.contents())[i]=1+std::exp(-std::bit_cast<float>(i<<16));
+        }
+        if(inputLayer){refX.assign(src.begin(),src.end());refZ.assign(zv.begin(),zv.end());refS.assign(s.begin(),s.end());}
+        else {std::memcpy(scalars.contents(),s.data(),s.size_bytes());std::memcpy(z.contents(),zv.data(),zv.size_bytes());}
+        expectedFactors.assign(scale.begin(),scale.end());
+      }else std::memcpy(factors.contents(),scale.data(),scale.size_bytes());
+      mask=bits;pending=true;
+    }
+    MetalBuffer state,y,params,products,gated,out;
+    std::array<MetalBuffer,2> matrices;
+    explicit WyEnd(MetalBackend &gpu){
+      auto alloc=[&](size_t n){return gpu.allocateBuffer(n*4,BufferStorage::Shared,"DSpine2 WY");};
+      state=alloc(4096*128);y=alloc(7*8192);params=alloc(7*4608+128);
+      products=alloc(7*8192);gated=alloc(7*4096);out=alloc(7*2048);
+    }
+    void run(MetalBackend &gpu,unsigned layer,const SourceTensor &t,spine_cpu::View cell,spine_cpu::View input,
+             spine_cpu::View coeff,std::span<float> gate,std::span<float> projected,const DSpine2Weights::GdnGraph &reference,CommandGraph *parent=nullptr,MetalBuffer *guide=nullptr){
+      auto upload=[](MetalBuffer &dst,spine_cpu::View src){
+        if(dst.sizeBytes()!=src.size_bytes())throw std::logic_error("WY input shape");
+        std::memcpy(dst.contents(),src.data(),src.size_bytes());
+      };
+      const bool front=pending;pending=false;
+      upload(state,cell);if(!front)upload(y,input);
+      if(front && gpuParams){
+        if(coeff.size()<3712)throw std::logic_error("WY gain");
+        std::memset(params.contents(),0,3584*4);
+        std::memcpy(static_cast<float *>(params.contents())+3584,coeff.data()+3584,128*4);
+      }else upload(params,coeff);
+      if((!parent && (gate.size()!=7*4096 || projected.size()!=7*2048)) || t.dtype!="BF16" || t.shape.size()!=2 || t.shape[0]!=2048 || t.shape[1]!=4096 || t.bytes!=2048*4096*2)throw std::logic_error("WY projection shape");
+      auto &w=matrices.at(layer-3);
+      if(!w){
+        auto buf=gpu.allocateBuffer(t.bytes,BufferStorage::Shared,"DSpine2 WY output weight");
+        t.read(0,{static_cast<uint8_t *>(buf.contents()),t.bytes});w=std::move(buf);
+      }
+      std::optional<CommandGraph> local;
+      if(!parent)local.emplace(inputLayer?12:front?7:3);
+      auto &graph=parent?*parent:*local;
+      if(inputLayer){
+        if(!front || inputLayer!=layer)throw std::logic_error("WY layer handoff");
+        auto &m=inputs.at(layer-3).value();
+        graph.add("spine_wy_qkv",{m.q,m.kv,srcRows,guide?*guide:steering,x},{2048,1,1},{128,1,1});
+        auto dot=[&](MetalBuffer &mat,MetalBuffer &dst,unsigned rows){graph.add("spine_layer_dot7",{mat,hRows,dst},std::array<uint32_t,2>{2048,rows},{rows/4,1,1},{128,1,1});};
+        auto bOut=gpu.view(scalars,256*4,224*4);
+        dot(m.z,z,4096);dot(m.a,aOut,32);dot(m.b,bOut,32);
+        graph.add("spine_wy_soft",{aOut,m.lut,scalars},{7,1,1},{32,1,1});
+      }
+      if(front){
+        if(gpuParams)graph.add("spine_wy_params",{scalars,z,den,expTable,params,factors},{224,1,1},{128,1,1});
+        graph.add("spine_wy_conv",{x,conv,expTable,y},mask,{448,1,1},{128,1,1});
+        graph.add("spine_wy_unit",{y},{7,1,1},{32,1,1});
+        graph.add("spine_wy_coeff",{y,factors,params},{49,1,1},{32,1,1});
+      }
+      std::array<uint32_t,2> shape{7,8192};
+      graph.add("spine_ro_state_products",{state,y,products},shape,{448,1,1},{128,1,1});
+      graph.add("spine_ro_recurrent",{products,y,params,gated},shape,{32,1,1},{128,1,1});
+      graph.add("spine_layer_dot7",{w,gated,out},std::array<uint32_t,2>{4096,2048},{512,1,1},{128,1,1});
+      if(parent){inputLayer=0;return;}
+      auto timing=gpu.submitCommandAsync(graph.command()).wait();
+      if(std::getenv("SPLASH_SPINE_TIMELINE"))std::fprintf(stderr,"native_wy %u %.9f %.9f\n",layer,timing.gpuSeconds,timing.wallSeconds);
+      bool audit=std::getenv("SPLASH_SPINE_CHECK_STATE");
+      if(audit){
+        if(front){
+          auto check=[](const MetalBuffer &b,spine_cpu::View ref,const char *label){
+            if(b.sizeBytes()!=ref.size_bytes())throw std::logic_error(label);
+            auto data=static_cast<const float *>(b.contents());
+            for(size_t i=0;i<ref.size();++i)if(std::memcmp(data+i,&ref[i],4))throw std::logic_error(std::string(label)+" mismatch "+std::to_string(i)+" "+std::to_string(std::bit_cast<unsigned>(data[i]))+" / "+std::to_string(std::bit_cast<unsigned>(ref[i])));
+          };
+          if(inputLayer){check(x,refX,"WY QKV");check(z,refZ,"WY Z");check(aOut,refA,"WY A");check(scalars,refS,"WY scalars");}
+          if(gpuParams)check(factors,expectedFactors,"WY factors");
+          check(y,input,"WY y");check(params,coeff,"WY params");
+        }
+        reference(true,cell,input,coeff,t,gate,projected);
+        if(std::memcmp(cell.data(),state.contents(),cell.size_bytes()))throw std::logic_error("WY state changed");
+        if(std::memcmp(gate.data(),gated.contents(),gate.size_bytes()))throw std::logic_error("WY gated mismatch");
+        if(std::memcmp(projected.data(),out.contents(),projected.size_bytes()))throw std::logic_error("WY projection mismatch");
+      }
+      std::memcpy(gate.data(),gated.contents(),gate.size_bytes());
+      std::memcpy(projected.data(),out.contents(),projected.size_bytes());
+      if(std::getenv("SPLASH_SPINE_TRACE_CONTEXT")){
+        if(front)std::fprintf(stderr,"spine_wy_front_consumed\n");
+        if(front && gpuParams)std::fprintf(stderr,"spine_wy_params_consumed\n");
+        if(inputLayer)std::fprintf(stderr,"spine_wy_input_consumed\n");
+        std::fprintf(stderr,"spine_wy_consumed %u %s\n",layer,audit?"strict":"fast");
+      }
+      inputLayer=0;
+    }
+  };
+  std::optional<WyEnd> wyEnd,wyFourth,wyFifth;
+  std::array<uint32_t,7> proposeSpine(const ModelBatchItem &item,unsigned depth=7,bool direct=false);
   QwenStateStorage &states;
   std::unique_ptr<PrefillArena> prefillArena;
   std::unique_ptr<DecodeArena> decodeArena;
@@ -496,9 +1265,18 @@ struct Runtime::Impl {
   }
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
-  DFlashDraft draftModel;
-  // They size a cycle's step under --verify-rows auto, `costLine` for a target whose experts stream. Under
-  // --verify-rows all there are none: a step verifies eight rows a lane, so that its outputs repeat.
+  // The vocabulary head the draft runs where the target's has a LoRA update:
+  // the target's without it, as the draft runs without the adapter (its
+  // layers have no modules an adapter names). Unused without an update,
+  // where the draft runs the target's head itself.
+  std::unique_ptr<DFlashDraft> draftModel;
+  // The acceptance model and costs a decode cycle's rows follow
+  // (--verify-rows auto): its step's rows, by the costs the start measures
+  // (StepCosts), each of which a lane holds it verifies, or for a target
+  // whose experts stream those at least the floor of its cycles' online cost
+  // line (CostLine). None under --verify-rows all: a cycle's step then
+  // verifies a draft's block a lane, no more than each lane holds, so that
+  // its outputs repeat.
   std::optional<VerifyBudget> verifyBudget;
   std::optional<StepCosts> stepCosts;
   std::optional<CostLine> costLine;
@@ -669,6 +1447,7 @@ struct Runtime::Impl {
                                        value.joinsExperts)),
         operators(value.operators),
         kvPages(value.kvPages),
+        spineSession(value.model.spine),
         states(value.stateStorage),
         sampling(geometry.target.vocabularySize),
         targetModel(std::visit(
@@ -677,11 +1456,10 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        // The draft runs without the adapter, and reads a split head by its leading bits.
-        draftModel(value.model.draft, geometry.draft.longestBlock, value.backend, operators,
+        draftModel(spineSession?nullptr:std::make_unique<DFlashDraft>(value.model.draft, geometry.draft.longestBlock, value.backend, operators,
                    withoutLora(targetModel->vocabularyProjection()).leadingBits(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
-                   geometry.target.narrowDraftVocabulary),
+                   geometry.target.narrowDraftVocabulary)),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -713,10 +1491,10 @@ struct Runtime::Impl {
     if (geometry.target.ffnKind == QwenFfnKind::SparseMoe)
       moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
     mostStepRows = geometry.target.stepRows();
-    if (value.verifyRows == VerifyRows::All) {
-      mostStepRows = geometry.target.lanes * kDraftRows;
-    } else if (model.expertStore()) {
-      // Rows past a streamed expert store's whole rounds would take another round, so a step ends at one.
+    if (value.verifyRows == VerifyRows::All) mostStepRows = geometry.target.lanes * kDraftRows;
+    if (geometry.spine && std::getenv("SPLASH_SPINE_TARGET_ONLY"))
+      forcedStep=ForcedStep{std::getenv("SPLASH_SPINE_PAD")?8u:1u,std::nullopt};
+    if (model.expertStore()) {
       const uint32_t round = ExpertStore::cycleRows();
       mostStepRows = std::min(mostStepRows, (geometry.target.lanes + kDraftRows + round - 1) / round * round);
     }
@@ -1263,10 +2041,12 @@ struct Runtime::Impl {
     // A target without RoPE gets only its draft's tables.
     const uint32_t rotatedRows = geometry.target.rotaryPairs ? targetRows : 0;
     if (!rotatedRows && !draftRows) return;
+    // The shared RoPE kernel binds both sets even with zero draft rows.
+    if (geometry.spine) { draftCos=targetCos; draftSin=targetSin; }
     ops::RoPE::addTables(
         graph, std::move(targetPositions), std::move(draftPositions),
         prefillArena->get(PrefillTensor::TargetInverseFrequencies),
-        prefillArena->get(PrefillTensor::DraftInverseFrequencies),
+        prefillArena->get(geometry.spine?PrefillTensor::TargetInverseFrequencies:PrefillTensor::DraftInverseFrequencies),
         std::move(targetCos), std::move(targetSin), std::move(draftCos),
         std::move(draftSin),
         {.target_rows = rotatedRows,
@@ -1805,12 +2585,14 @@ struct Runtime::Impl {
     ops::RoPE::addDraftRangeTables(graph, prefillArena->get(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
                                    rebuild.rows, rebuild.begin, kPrefillRows);
-    draftModel.addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
+    if (!draftModel) throw std::invalid_argument("DSpine2 requires cold prefill");
+    draftModel->addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
                                  states.draft(lane), rebuild.rows, rebuild.begin);
   }
 
   // Creates the pipelines without running them.
   void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
+    if (geometry.spine) return; // No draft rings to rebuild during warmup.
     // The ops add their plans' alternates too.
     CommandGraph graph;
     graph.prepareAlternates();
@@ -1907,6 +2689,7 @@ struct Runtime::Impl {
   // Creates the pipelines of every decode cycle these lanes may run, without running one. It overwrites the lanes'
   // inputs, which every decode writes anew.
   void prepareDecodeSteps(std::span<Request *const> entries, std::span<const ModelBatchItem> items) {
+    if (geometry.spine) return; // No DFlash pipeline or draft-ahead tail to prepare.
     // A tail may read the inputs written below.
     dropDraftAhead();
     const auto width = static_cast<uint32_t>(entries.size());
@@ -1956,6 +2739,7 @@ struct Runtime::Impl {
 
   // Creates, without running them, the pipelines of a decode cycle's state capture, which few cycles reach.
   void prepareCapturePipelines(uint32_t lane, uint32_t stateLane) const {
+    if (geometry.spine) return; // No DFlash context window commit pipeline.
     if (!capturesInDecode())
       return;
     CommandGraph graph;
@@ -2009,7 +2793,7 @@ struct Runtime::Impl {
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows, spans,
+    draftModel->addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows, spans,
                                  windowCaptures);
   }
 
@@ -2099,9 +2883,30 @@ struct Runtime::Impl {
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
       model.buffers = prefillBuffers(*prefillArena, c);
       model.rows = chunk.rows;
+      if (geometry.spine) {
+        if (lanes!=1 || states.layout().target.format!=ops::GdnStateFormat::Float32 ||
+            samplingEnabled(*entries.front()) || entries.front()->constraint!=ConstraintMode::None)
+          throw std::invalid_argument("DSpine2 requires one greedy FP32 state lane");
+        entries.front()->spineEnabled=true;
+      }
+      if (entries.front()->spineEnabled) {
+        // A suffix of three or more rows fully replaces both GDN boundaries.
+        const auto start=items.front().logicalPosition;
+        auto &entry=*entries.front();
+        const auto count=items.front().tokenCount;
+        if (lanes!=1 || (start && count<3 && (!entry.spine || entry.spine->position!=start)))
+          throw std::invalid_argument("incomplete DSpine2 prefill boundaries");
+        auto offset=chunk.sequences.front().part.logicalPosition-start;
+        if (begins && !c) {
+          entry.spineTaps=backend.allocateBuffer(uint64_t(count)*28672,BufferStorage::Shared,"spine prefill taps");
+          if (start+count>2048) entry.spineQueries=backend.allocateBuffer(uint64_t(count)*5120,BufferStorage::Shared,"spine queries");
+        }
+        model.buffers.spineTaps=backend.view(entry.spineTaps,offset*28672,uint64_t(chunk.rows)*28672);
+        if (start+count>2048) model.buffers.spineQueries=backend.view(entry.spineQueries,offset*5120,uint64_t(chunk.rows)*5120);
+      }
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
-                      chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
+                      geometry.spine?0:chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
                       p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
         targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows);
       }
@@ -2142,7 +2947,7 @@ struct Runtime::Impl {
     }
     const std::vector<MetalBuffer> finalHidden =
         targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
-    for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
+    for (uint32_t c = 0; draftModel && ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     std::vector<PrefillOutput> outputs(lanes);
     std::array<InitialSelection, kLaneCount> selections{};
@@ -2184,10 +2989,11 @@ struct Runtime::Impl {
       throw std::logic_error("decode token history is not exact");
     static_cast<void>(synchronizedTables(entry, item));
     targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), path);
+    if (geometry.spine) return;
     // The last cycle's tail wrote the draft's inputs and may still read them.
     if (layers == DraftLayers::RanAhead)
       return;
-    const uint32_t block = draftModel.blockRows(lanes);
+    const uint32_t block = draftModel->blockRows(lanes);
     auto *draftInput = contents<uint32_t>(decodeArena->all(DecodeTensor::DraftInputTokens), "draft input tokens") +
                        uint64_t{lane} * block;
     draftInput[0] = *entry.pendingToken;
@@ -2317,8 +3123,8 @@ struct Runtime::Impl {
     encodeDraftPositions(graph, lanes);
     const MetalBuffer rows = draftRows(DecodeTensor::DraftHidden0, lanes);
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes), rows,
-                                   lanes * draftModel.blockRows(lanes));
-    draftModel.addMaskRows(graph, rows, lanes);
+                                   lanes * draftModel->blockRows(lanes));
+    draftModel->addMaskRows(graph, rows, lanes);
   }
 
   // As the draft's selector grows a chain alone, which takes no row of a stop token.
@@ -2394,34 +3200,49 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTrees),      d(DecodeTensor::DraftTreeScores), d(DecodeTensor::DraftTreeSizes),
         d(DecodeTensor::DraftTreeCaps),   d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),
         d(DecodeTensor::LaneLayout)};
-    if (!drafted) {
-      if (layers == DraftLayers::Run)
+    if (!drafted || geometry.spine) {
+      if (draftModel && layers == DraftLayers::Run)
         encodeDraftPositions(graph, lanes);
-      for (uint32_t lane = 0; lane < lanes; ++lane)
+      if (geometry.spine && lanes == 1 && !trees[0].temperature && trees[0].chain <= 7 &&
+          std::getenv("SPLASH_SPINE_GRAPH_TREE")) {
+        auto d = [&](DecodeTensor tensor) { return decodeArena->get(0, tensor); };
+        std::array<uint32_t, 2 + SPLASH_STOP_TOKENS> params{trees[0].anchor, trees[0].chain};
+        const auto &stops = geometry.target.stopTokens.ids;
+        if (std::getenv("SPLASH_SPINE_CHECK_TREE"))
+          entries.front()->spineTreeAudit.emplace(std::array<uint32_t, 2>{params[0], params[1]});
+        std::copy(stops.begin(), stops.end(), params.begin() + 2);
+        graph.add("spine_chain_tree",
+                  {d(DecodeTensor::ChainTokens), d(DecodeTensor::DraftTreeTokens), d(DecodeTensor::DraftTrees),
+                   d(DecodeTensor::DraftTreeScores), d(DecodeTensor::DraftTreeSizes),
+                   d(DecodeTensor::DraftTreeCaps)}, params, {1, 1, 1}, {1, 1, 1});
+      } else {
+        for (uint32_t lane = 0; lane < lanes; ++lane)
         writeChainTree(lane, trees[lane], proposals[lane].chances);
+      }
     } else {
       const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
-      const DFlashDraftStep draft = draftModel.step(std::span(tokens).first(lanes), std::span(trees).first(lanes));
+      const DFlashDraftStep draft = draftModel->step(std::span(tokens).first(lanes), std::span(trees).first(lanes));
       if (layers == DraftLayers::Run) {
         encodeDraftInputs(graph, lanes);
         const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
         ops::DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), draftAttention(lanes));
-        draftModel.addLayers(graph, buffers, lanes, lengths);
+        draftModel->addLayers(graph, buffers, lanes, lengths);
       }
-      draftModel.addHead(graph, buffers, draft);
-      draftModel.addSelection(graph, selection, draft);
+      draftModel->addHead(graph, buffers, draft);
+      draftModel->addSelection(graph, selection, draft);
     }
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 
   [[nodiscard]] ops::DraftAttentionPlan draftAttention(uint32_t lanes) const {
-    return operators.draftAttention(geometry.draft.attentionShape(draftModel.blockRows(lanes)), lanes);
+    return operators.draftAttention(geometry.draft.attentionShape(draftModel->blockRows(lanes)), lanes);
   }
 
   // Encodes a decode cycle's tail: the draft layers of the lanes' next cycle, which the GPU runs while the host
   // takes this cycle's results. Its inputs come from what this cycle's verify leaves.
   void encodeDraftAhead(CommandGraph &graph, std::span<Request *const> entries,
                         std::span<const uint64_t> positions) {
+    if (geometry.spine) return;
     const auto lanes = static_cast<uint32_t>(entries.size());
     std::array<uint32_t, kLaneCount> starts{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -2434,7 +3255,7 @@ struct Runtime::Impl {
         decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lengths, std::span(starts).first(lanes),
         geometry.target.maskToken, draftAttention(lanes));
     encodeDraftInputs(graph, lanes);
-    draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
+    draftModel->addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
   }
 
   // Derives each lane's next position and anchor as the tail does. Call before the host acts on the results.
@@ -2487,8 +3308,25 @@ struct Runtime::Impl {
   // A thinking cutoff's tokens come first, then the tokens the grammar forces, then a lookup chain.
   LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (entry.fixedChain) return proposeForcedChain(lane,*entry.fixedChain,std::min(depth,entry.fixedDepth));
+#endif
+    if (entry.spineEnabled) {
+      if (!entry.spine || (depth && entry.spineTokens.empty() && !entry.gpuChainDepth) || policy.thinkingCutoff || samplingEnabled(entry) ||
+          entry.constraint == ConstraintMode::TokenMask || entry.pendingToken!=entry.spine->anchor)
+        throw std::logic_error("DSpine2 needs fresh greedy proposals");
+      // Force the tree to contain only this chain, not target acceptance.
+      if (entry.gpuChainDepth) {
+        const auto count=entry.gpuChainDepth;
+        if(lane || count>depth)throw std::logic_error("invalid GPU chain depth");
+        return {.forced=true,.chances=std::vector<float>(count,1.f)};
+      }
+      return proposeForcedChain(lane,entry.spineTokens,depth);
+    }
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
+    if (entry.grammarChain.empty() && std::getenv("SPLASH_SPINE_COMPARE_FLASH") && std::getenv("SPLASH_FLASH_NO_LOOKUP"))
+      return {};
     return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
                                       : proposeForcedChain(lane, entry.grammarChain, depth);
   }
@@ -2655,6 +3493,27 @@ struct Runtime::Impl {
     const uint32_t lanes = step.lanes;
     const TargetArena &target = decodeArena->target();
     QwenTargetPrefillBuffers buffers = targetBuffers(target, 0);
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if ((spineSession || std::getenv("SPLASH_TEST_FLASH_TIMING")) && lanes==1 && geometry.target.layers==40 && geometry.target.hiddenSize==2048) {
+#else
+    if ((geometry.spine || std::getenv("SPLASH_SPINE_COMPARE_FLASH")) && std::getenv("SPLASH_SPINE_TRACE")) {
+#endif
+      auto &trace=entries.front()->anchorTrace;
+      if (!trace.sizeBytes()) trace=backend.allocateBuffer((214+40*8)*2048*2,BufferStorage::Shared,"Qwen4 anchor trace");
+      buffers.anchorTrace=trace;
+      if (step.rows==1) buffers.comparisonRows=8;
+    }
+    if (entries.front()->spineEnabled) {
+      if (lanes!=1) throw std::invalid_argument("DSpine2 reference requires one lane");
+      if (step.rows==1 && geometry.spine) buffers.comparisonRows=8;
+      entries.front()->spineTaps=backend.allocateBuffer(uint64_t(step.rows)*7*2048*2,
+          BufferStorage::Shared,"spine decode taps");
+      buffers.spineTaps=entries.front()->spineTaps;
+      if (items.front().logicalPosition+step.rows>2048) {
+        entries.front()->spineQueries=backend.allocateBuffer(step.rows*5120,BufferStorage::Shared,"spine decode queries");
+        buffers.spineQueries=entries.front()->spineQueries;
+      }
+    }
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
@@ -2741,7 +3600,7 @@ struct Runtime::Impl {
     buffers.retainedRows = d(DecodeTensor::RetainedRows);
     buffers.laneRows = d(DecodeTensor::LaneLayout);
     buffers.rings = draftRings(entries);
-    draftModel.addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
+    draftModel->addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
   }
 
   void encodeBatchAcceptance(CommandGraph &graph,
@@ -2839,6 +3698,7 @@ struct Runtime::Impl {
                                .fold = fold.stateBase,
                                .foldAuxiliary = fold.auxiliary},
                               rows, step);
+    if (geometry.spine) return;
     ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
                                          window, decodeArena->get(lane, DecodeTensor::RetainedRows),
                                          decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
@@ -2853,7 +3713,7 @@ struct Runtime::Impl {
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
     encodeTargetStateCommit(graph, entries, step);
-    encodeDraftStateCommitBatch(graph, entries, items, step);
+    if (!geometry.spine) encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
 
@@ -2891,7 +3751,7 @@ struct Runtime::Impl {
   // tokens whatever the target would choose.
   void learnAcceptance(std::span<const DecodeLaneResult> lanes) {
     const uint64_t cells =
-        uint64_t{draftModel.blockRows(static_cast<uint32_t>(lanes.size())) - 1} * SPLASH_DRAFT_CANDIDATES;
+        uint64_t{draftModel->blockRows(static_cast<uint32_t>(lanes.size())) - 1} * SPLASH_DRAFT_CANDIDATES;
     const uint32_t *candidates = contents<uint32_t>(decodeArena->all(DecodeTensor::Candidates), "draft candidates");
     std::vector<VerifyBudget::Lane> observed(lanes.size());
     for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
@@ -2934,6 +3794,30 @@ struct Runtime::Impl {
                                                 "GPU accepted draft count");
       laneResult.retainedRows = *contents<uint32_t>(d(DecodeTensor::RetainedRows), "GPU retained rows");
       laneResult.rows = laneRows(lane);
+      auto &audit = requests.at(items[lane].requestId).spineTreeAudit;
+      if (audit) {
+        const auto [anchor, depth] = *audit;
+        audit.reset();
+        const auto *chain = contents<uint32_t>(d(DecodeTensor::ChainTokens), "chain");
+        const auto *ids = contents<uint32_t>(d(DecodeTensor::DraftTreeTokens), "tokens");
+        const auto *tree = contents<ops::TreeRow>(d(DecodeTensor::DraftTrees), "tree");
+        const auto *scores = contents<float>(d(DecodeTensor::DraftTreeScores), "scores");
+        const auto *caps = contents<float>(d(DecodeTensor::DraftTreeCaps), "caps");
+        uint32_t i = 0;
+        for (; i <= depth; ++i) {
+          const auto token = i ? chain[i - 1] : anchor;
+          if (i && isStopToken(geometry, token)) break;
+          if (ids[i] != token || tree[i].ancestors != (2u << i) - 1 || tree[i].depth != i ||
+              tree[i].parent != (i ? i - 1 : SPLASH_TREE_ROOT) || caps[i] != 1.f ||
+              scores[2*i] != (i ? -1.f : 1.f) || scores[2*i+1] != 1.f)
+            throw std::logic_error("spine graph tree row mismatch");
+        }
+        if (*contents<uint32_t>(d(DecodeTensor::DraftTreeSizes), "size") != i)
+          throw std::logic_error("spine graph tree size/draw mismatch");
+        std::fprintf(stderr, "spine_tree_checked %u %u\n", depth, i);
+      }
+      // The step's rows hold its lanes', at most its cap each; the rows past
+      // them are of no lane.
       const uint32_t rows = laneResult.rows.rows;
       if (rows > step.laneCap || uint64_t{laneResult.rows.first} + rows > step.rows)
         throw std::runtime_error("draft selector produced invalid lane rows");
@@ -2954,7 +3838,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && lanes[lane].request->unreadableBlocks.empty();
     const auto learning = AwakeClock::now();
-    if (verifyBudget && commits && !forcedStep)
+    if (draftModel && verifyBudget && commits && !forcedStep)
       learnAcceptance(lanes.first(items.size()));
     const AwakeClock::duration learned = AwakeClock::now() - learning;
 
@@ -2986,7 +3870,68 @@ struct Runtime::Impl {
       output.insert(output.end(), targetTokens,
                     targetTokens + (laneResult.retained - 1));
 
-      // The lane's next step folds the retained rows.
+      // The lane's next step folds the path of rows acceptance retained.
+      if (std::getenv("SPLASH_SPINE_CYCLES") && items.size()==1)
+        std::fprintf(stderr,"cycle pos=%llu draft_ms=%.3f verify_gpu_ms=%.3f accepted=%u rows=%u ahead_ms=%.3f front_ms=%.3f propose_ms=%.3f gap_ms=%.3f\n",
+          (unsigned long long)items[lane].logicalPosition,entry.draftMs+1000*(timing.aheadSeconds+timing.firstPartSeconds),
+          timing.verifySeconds*1000.,laneResult.retained-1,step.rows,timing.aheadSeconds*1000.,timing.firstPartSeconds*1000.,entry.draftMs,
+          (timing.gpuSeconds-timing.aheadSeconds-timing.firstPartSeconds-timing.verifySeconds)*1000.);
+      if (entry.anchorTrace.sizeBytes() && std::getenv("SPLASH_SPINE_TRACE")) {
+          std::fprintf(stderr,"path %u %u\n",unsigned(items[lane].logicalPosition),unsigned(laneResult.retainedRows));
+          auto data=contents<uint16_t>(entry.anchorTrace,"trace");
+          if(step.rows<=8 && entry.anchorTrace.sizeBytes()>=(214+40*8)*2048*2){
+            unsigned pos=items[lane].logicalPosition;
+            for(unsigned bits=laneResult.retainedRows;bits;bits&=bits-1){
+              std::string row="retained "+std::to_string(pos++)+" "+std::to_string(std::countr_zero(bits));
+              for(unsigned l=0;l<40;++l){
+                unsigned hash=2166136261u;
+                for(unsigned j=0;j<2048;++j)hash=(hash^data[(214+l*8+std::countr_zero(bits))*2048+j])*16777619u;
+                row+=" "+std::to_string(hash);
+              }
+              std::fprintf(stderr,"%s\n",row.c_str());
+            }
+          }
+          std::string line="anchor "+std::to_string(items[lane].logicalPosition);
+          for (unsigned i=0;i<214;++i) {
+            if (i>=160 && (i<174 || step.rows<5)) continue;
+            unsigned hash=2166136261u;
+            for (unsigned j=0;j<2048;++j) hash=(hash^data[i*2048+j])*16777619u;
+            line+=" "+std::to_string(hash);
+          }
+          std::fprintf(stderr,"%s\n",line.c_str());
+        }
+      if (entry.spine) {
+        const auto first=laneResult.rows.first;
+        const auto n=laneResult.rows.rows;
+        const auto *mixed=contents<uint16_t>(entry.spineTaps,"spine mixer taps");
+        const auto *final=contents<uint16_t>(decodeArena->all(DecodeTensor::FinalHidden),"spine final rows");
+        const auto proposed=entry.gpuChainDepth?std::span<const uint32_t>(contents<uint32_t>(decodeArena->get(lane,DecodeTensor::ChainTokens),"verified chain"),entry.gpuChainDepth):std::span<const uint32_t>(entry.spineTokens);
+        if (entry.spine->position!=items[lane].logicalPosition || n>8 ||
+            laneResult.retainedRows!=(1u<<laneResult.retained)-1 ||
+            output.size()>proposed.size()+1 ||
+            !std::equal(output.begin()+1,output.end(),proposed.begin()))
+          throw std::logic_error("unexpected DSpine2 retained path");
+        spine_cpu::commitDraft(*entry.spine,{laneResult.retainedRows,targetTokens[laneResult.retained-1],output},
+                               {mixed+first*7*2048,n*7*2048},{final+first*2048,n*2048});
+        if(std::getenv("SPLASH_SPINE_COMMIT_TRACE")){
+          const auto &next=*entry.spine;
+          uint64_t digest=14695981039346656037ull;
+          for(auto *row:{&next.previous,&next.auxiliary,&next.boundary[0],&next.boundary[1]})
+            for(float x:*row)digest=(digest^std::bit_cast<uint32_t>(x))*1099511628211ull;
+          const auto accepted=output.size()-1;
+          const bool mismatch=accepted<proposed.size() && accepted+1<n && proposed[accepted]!=next.anchor;
+          std::string line="spine_commit";
+          auto field=[&](auto v){line+=" "+std::to_string(v);};
+          field(items[lane].logicalPosition);field(output.front());field(n);field(accepted);
+          field(mismatch?int(accepted):-1);field(laneResult.retainedRows);field(next.position);
+          field(next.anchor);field(next.boundaryMask);field(digest);
+          for(auto token:proposed)field(token);
+          std::fprintf(stderr,"%s\n",line.c_str());
+        }
+        entry.spineTokens.clear();
+        entry.gpuChainDepth=0;
+        entry.queryRow=first+laneResult.retained-1;
+      }
       states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
       const uint64_t nextLength =
           items[lane].logicalPosition + laneResult.retained;
@@ -3336,7 +4281,7 @@ void Runtime::finishRestore(uint64_t requestId, uint32_t restoredPrefixLength,
   }
   entry.draftContextPlan.reset();
   entry.draftRebuild.reset();
-  if (restoreDraftState)
+  if (restoreDraftState && !impl_->geometry.spine)
     entry.draftRebuild = Impl::Request::DraftRebuild{
         static_cast<uint32_t>(lengths.draftBase), lengths.draftLength};
 }
@@ -3496,6 +4441,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
           item.tokenCount - Impl::captureRows(outputs[lane].captures);
       impl->states.updateLengths(entry.stateLane, lengths);
       entry.promptComplete = nextLength == entry.promptTokens;
+      if (entry.spineEnabled && !entry.promptComplete) {
+        unsigned n=std::min(3u,item.tokenCount);
+        if (!entry.spine) entry.spine.emplace();
+        auto *mix=contents<uint16_t>(entry.spineTaps,"spine partial taps")+(item.tokenCount-n)*7*2048;
+        entry.spine->position=nextLength-n;
+        spine_cpu::captureRows(*entry.spine,{mix,n*7*2048},std::vector<uint16_t>(n*2048),(1u<<n)-1,0);
+      }
       ModelStepResult result{entry.id, item.tokenCount, {}, false,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
@@ -3518,6 +4470,27 @@ Runtime::prefillAsync(const BatchPlan &plan,
           }
           result.finished = true;
         } else if (selected) {
+          if (entry.spineEnabled) {
+            const unsigned n=std::min(3u,item.tokenCount);
+            auto *mix=contents<uint16_t>(entry.spineTaps,"spine prefill taps")+(item.tokenCount-n)*7*2048;
+            // Qwen4 addHeadBatch reads Hidden0 directly; it does not write
+            // DecodeTensor::FinalHidden during initial token selection.
+            const auto &last=outputs[lane].lastRow;
+            std::vector<uint16_t> final(n*2048);
+            if (impl->geometry.target.residualElement()==ops::FloatOutput::BFloat16)
+              std::copy_n(contents<uint16_t>(last,"spine prefill final"),2048,final.end()-2048);
+            else {
+              auto *row=contents<float>(last,"spine prefill final");
+              std::transform(row,row+2048,final.end()-2048,[](float v){
+                return uint16_t(std::bit_cast<uint32_t>(spine_cpu::bf(v))>>16);
+              });
+            }
+            entry.queryRow=item.tokenCount-1;
+            if (!entry.spine) entry.spine.emplace();
+            auto &in=*entry.spine;
+            in.position=item.logicalPosition+item.tokenCount-n;
+            spine_cpu::captureRows(in,{mix,n*7*2048},final,(1u<<n)-1,*selected);
+          }
           impl->commitSelected(entry, {&*selected, 1});
           // The client gets the first token now, before the decode cycle that would echo it.
           if (!impl->emitTerminalAnchor(entry, result))
@@ -3651,6 +4624,33 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
+#ifndef SPLASH_RUNTIME_INSTRUMENTATION
+    // Eight-row verification diverges from single-row greedy on long code.
+    // Keep the full width available only for explicit comparison runs.
+    if ((impl_->geometry.spine && !std::getenv("SPLASH_SPINE_DEPTH")) ||
+        (std::getenv("SPLASH_SPINE_COMPARE_FLASH") && !std::getenv("SPLASH_COMPARE_FULL_WIDTH")))
+      depths[lane]=std::min(depths[lane],6u);
+#endif
+    if (impl_->geometry.spine) {
+      entry.draftMs=0;
+      if (auto d=std::getenv("SPLASH_SPINE_DEPTH")) {
+        if (*d<'1' || *d>'7' || d[1]) throw std::invalid_argument("DSpine2 depth 1..7");
+        depths[lane]=std::min(depths[lane],unsigned(*d-'0'));
+      }
+    }
+    if (impl_->geometry.spine && impl_->forcedStep && (impl_->forcedStep->rows==1 || std::getenv("SPLASH_SPINE_TARGET_ONLY"))) depths[lane]=0;
+    if (impl_->geometry.spine && depths[lane] && entry.spineTokens.empty()) {
+      if (width!=1 || !entry.spine || !entry.spineEnabled)
+        throw std::invalid_argument("DSpine2 requires a single prefetched lane");
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+      if (!entry.fixedChain)
+#endif
+      {
+        auto start=AwakeClock::now();
+        impl_->proposeSpine(item,std::min(7u,depths[lane]),std::getenv("SPLASH_SPINE_GRAPH_CHAIN")!=nullptr);
+        entry.draftMs=std::chrono::duration<double,std::milli>(AwakeClock::now()-start).count();
+      }
+    }
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // A forced chain grows no tree beside it.
@@ -3772,9 +4772,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
     return tail.command();
   };
+  std::function<metal::Command()> nextDraft=tailPart;
+  if (impl_->geometry.spine) nextDraft={};
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  if (entries.front()->spineEnabled || entries.front()->fixedChain) nextDraft={};
+#endif
   CommandTicket command =
       impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion),
-                                             ahead ? tailPart : nullptr, layers == Impl::DraftLayers::RanAhead,
+                                             ahead ? nextDraft : nullptr, layers == Impl::DraftLayers::RanAhead,
                                              std::move(draftEnded));
   if (const uint64_t follows = impl_->backend.tailFollows()) {
     Impl::DraftAhead next{.follows = follows};
@@ -4052,6 +5057,7 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
     throw std::logic_error("decode warmup has no non-terminal input token");
   auto &entry = impl_->request(requestId);
   entry.pendingToken = anchor;
+  if (entry.spine) entry.spine->anchor=anchor;
   entry.generatedTokens = 0;
   // The lookup index must hold the forced anchor in place of the selected one.
   entry.lookup = LookupIndex();
@@ -4463,8 +5469,15 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
+  uint64_t matrices=0;
+  if(impl_->entryArena){
+    auto &a=*impl_->entryArena;
+    if(a.nativeTail)matrices+=a.nativeTail->bytes;
+    for(auto &bridge:a.bridges)if(bridge)matrices+=bridge->matrixBytes;
+    for(auto *layer:{&a,a.second.get(),a.third.get(),a.fourth.get(),a.fifth.get()})if(layer && layer->layerEnd)matrices+=layer->layerEnd->matrixBytes;
+  }
   return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
-          impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
+          impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes(),matrices};
 }
 
 void Runtime::setAneFfn(ops::AneFfn *split) {
@@ -4617,6 +5630,300 @@ std::span<const float> RuntimeInstrumentation::lastLogits(const Runtime &runtime
           rows.rows * vocabulary};
 }
 
+std::vector<uint16_t> RuntimeInstrumentation::anchorTrace(Runtime &runtime,uint64_t id) {
+  auto &trace=runtime.impl_->request(id).anchorTrace;
+  auto *ptr=contents<uint16_t>(trace,"anchor trace");
+  return {ptr,ptr+trace.sizeBytes()/2};
+}
+void RuntimeInstrumentation::fixedTargetChain(Runtime &runtime,uint64_t id,std::array<uint32_t,7> tokens,uint32_t depth) {
+  runtime.impl_->dropDraftAhead();
+  runtime.impl_->request(id).fixedDepth=depth;
+  runtime.impl_->request(id).fixedChain=tokens;
+}
+
+void RuntimeInstrumentation::enableSpine(Runtime &runtime,uint64_t id) {
+  auto &impl=*runtime.impl_;
+  auto &entry=impl.request(id);
+  if (entry.promptComplete || impl.geometry.target.hiddenSize!=2048 || !impl.geometry.target.draftReadsNextMix ||
+      impl.geometry.target.layers!=40 || impl.kvPages.layout().blockPages()!=1 ||
+      impl.states.layout().target.format!=ops::GdnStateFormat::Float32)
+    throw std::invalid_argument("DSpine2 requires Qwen4 cold prompt with FP32 running state");
+  entry.spineEnabled=true;
+}
+
+void RuntimeInstrumentation::loadSpine(Runtime &runtime,
+    const std::filesystem::path &draft,const std::vector<std::filesystem::path> &target) {
+  auto &session=runtime.impl_->spineSession;
+  if (session) throw std::logic_error("DSpine2 already loaded");
+  session=std::make_unique<spine_cpu::DraftSession>(draft,target);
+}
+
+std::array<uint32_t,7> RuntimeInstrumentation::proposeSpine(Runtime &runtime,const ModelBatchItem &item) {
+  return runtime.impl_->proposeSpine(item);
+}
+#endif
+std::array<uint32_t,7> Runtime::Impl::proposeSpine(const ModelBatchItem &item,unsigned depth,bool direct) {
+  auto &impl=*this;
+  if (!impl.spineSession) throw std::logic_error("DSpine2 not loaded");
+  auto &entry=impl.request(item.requestId);
+  if (!entry.spineEnabled || !entry.spine || !entry.spineTokens.empty() || item.pageSources ||
+      item.logicalPosition!=entry.spine->position ||
+      item.pageTable.size()<(item.logicalPosition+31)/32)
+    throw std::invalid_argument("DSpine2 requires synchronized resident history");
+  impl.dropDraftAhead();
+  auto in=*entry.spine;
+  in.depth=depth;
+  auto &cell=impl.states.current(entry.stateLane);
+  auto layout=impl.states.layout().target;
+  auto path=impl.states.metadata(entry.stateLane).pendingPath;
+  for (unsigned j=0;j<2;++j) {
+    auto &r=cell.recurrentLayers.at(j?29:26);
+    auto *data=contents<float>(r,"spine recurrent state");
+    in.state[j].assign(data,data+32*128*128);
+    if (path) {
+      auto *tape=contents<uint8_t>(cell.tape,"spine pending tape");
+      spine_cpu::foldSpineTape(in.state[j],{tape+(j?29:26)*layout.tapeLayerBytes(),layout.tapeLayerBytes()},path);
+    }
+  }
+  auto bytes=[](auto slab){return std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(slab.data()),slab.size_bytes());};
+  auto kvLayout=impl.kvPages.layout();
+  std::vector<MetalBuffer> frontPages,secondPages,thirdPages,fourthPages,fifthPages;
+  const auto skipBridge=std::getenv("SPLASH_SPINE_SKIP_BRIDGE");
+  const bool dual=depth==7 && std::getenv("SPLASH_SPINE_GRAPH_LAYER1") && skipBridge && std::string_view(skipBridge).find('0')!=std::string_view::npos;
+  const bool nativeGather=std::getenv("SPLASH_SPINE_GRAPH_GATHER") && std::getenv("SPLASH_SPINE_KMAJOR") && std::getenv("SPLASH_SPINE_COMPACT_HISTORY");
+  for (unsigned l=0;l<5;++l) {
+    std::vector<unsigned> selected;
+    if(auto omit=std::getenv("SPLASH_SPINE_SKIP_LAYER");omit && std::string_view(omit).find(char('0'+l))!=std::string_view::npos)continue;
+    auto &hist=in.history[l];
+    unsigned tail=0;
+    unsigned historyLimit=2048;
+    if(auto recent=std::getenv("SPLASH_SPINE_RECENT")){
+      if(std::string_view(recent)=="0")continue;
+      if(std::string_view(recent)!="512")throw std::invalid_argument("recent history must be 0 or 512");
+      historyLimit=512;
+      tail=in.position-std::min(historyLimit,in.position);
+    }else if (in.position>2048) {
+      tail=in.position-512;
+      auto *q=contents<uint16_t>(entry.spineQueries,"spine query")+entry.queryRow*2560+l*512;
+      auto fp=[](uint16_t v){return std::bit_cast<float>(uint32_t(v)<<16);};
+      std::vector<std::pair<float,unsigned>> rank;
+      const bool gpu=impl.spineSession->select && in.position<=(std::getenv("SPLASH_SPINE_LONG_INDEX")?spine_cpu::historyLimit():8192u);
+      const bool combine=gpu && impl.spineSession->history && kvLayout.format==kv::Format::Nvfp4 && !std::getenv("SPLASH_SPINE_SPLIT_INDEX");
+      const bool check=std::getenv("SPLASH_SPINE_CHECK_INDEX") || std::getenv("SPLASH_SPINE_CHECK_HISTORY");
+      std::vector<uint16_t> packed;
+      if (gpu) packed.reserve(in.position/4*128);
+      for (unsigned t=0;t+4<=in.position;t+=32) {
+        auto keys=impl.kvPages.indexSpans(item.pageTable[t/32]).at(5+l);
+        if (keys.size()!=8*128*2) throw std::logic_error("unexpected QSA index layout");
+        auto *k=reinterpret_cast<const uint16_t *>(keys.data());
+        if (gpu) {
+          packed.insert(packed.end(),k,k+std::min(8u,(in.position-t)/4)*128);
+          if (!check) continue;
+        }
+        for (unsigned b=0;b<8 && t+b*4+4<=in.position;++b) {
+          float score=0;
+          for (unsigned h=0;h<4;++h) {
+            float dot=0;
+            for (unsigned j=0;j<128;++j) dot+=fp(q[h*128+j])*fp(k[b*128+j]);
+            score+=std::max(0.f,dot);
+          }
+          rank.emplace_back(-score,t+b*4);
+        }
+      }
+      if (!gpu || check) {
+      std::partial_sort(rank.begin(),rank.begin()+512,rank.end());
+      for (unsigned b=0;b<512;++b) for (unsigned j=0;j<4;++j)
+        if (rank[b].second+j<tail && selected.size()<1536) selected.push_back(rank[b].second+j);
+      }
+      if (combine) {
+        hist.indexQuery.assign(q,q+512);
+        hist.indexKeys=std::move(packed);
+        hist.indexPosition=in.position;
+        hist.encodeIndex=impl.spineSession->encodeIndex;
+      } else if (gpu) {
+        auto positions=impl.spineSession->select(q,packed,in.position);
+        if (check && positions!=selected) throw std::logic_error("QSA index order mismatch");
+        selected=std::move(positions);
+      }
+    }
+    if (!hist.encodeIndex || !selected.empty()) {
+      for (unsigned t=tail;t<in.position;++t) selected.push_back(t);
+      if (selected.size()!=std::min(historyLimit,in.position)) throw std::logic_error("QSA selection length");
+    }
+    if (impl.spineSession->history && kvLayout.format==kv::Format::Nvfp4 && in.position<=spine_cpu::historyLimit()) {
+      hist.attendGpu=impl.spineSession->history;
+      hist.positions=selected;
+      hist.sources.resize((in.position+31)/32);
+      if (hist.encodeIndex) {
+        selected.clear();
+        for (unsigned t=0;t<in.position;t+=32) selected.push_back(t);
+      }
+    }
+    for (size_t i=0;i<selected.size();) {
+    unsigned block=selected[i]/32;
+    if (hist.attendGpu && hist.sources[block].planes[0] && !std::getenv("SPLASH_SPINE_CHECK_HISTORY")) { ++i; continue; }
+    auto planes=impl.kvPages.layerSpans(item.pageTable[block],5+l);
+    spine_cpu::QsaPage page{kvLayout.format,kvLayout.valuesTokenMajor,bytes(planes[0]),bytes(planes[2]),
+                           bytes(planes[1]),bytes(planes[3])};
+    spine_cpu::QsaHistory::Source source{};
+    if (hist.attendGpu) {
+      auto extent=impl.kvPages.pageExtent(item.pageTable[block]);
+      auto resource=extent.nativeResource();
+      if (!resource || !extent.gpuAddress()) throw std::logic_error("missing QSA extent");
+      if (std::ranges::find(hist.resources,resource)==hist.resources.end()) {
+        hist.resources.push_back(resource);
+        if(nativeGather && !l)frontPages.push_back(extent);
+        if(nativeGather && l==4 && !thirdPages.empty() && std::getenv("SPLASH_SPINE_GRAPH_FIFTH_ATTN"))fifthPages.push_back(extent);
+        if(nativeGather && l==1 && (dual || (!skipBridge && std::getenv("SPLASH_SPINE_GRAPH_HOP1"))))secondPages.push_back(extent);
+        if(nativeGather && dual && l==2 && !secondPages.empty() && std::getenv("SPLASH_SPINE_GRAPH_LAYER2") && std::string_view(skipBridge).find('1')!=std::string_view::npos)thirdPages.push_back(extent);
+        if(nativeGather && !skipBridge && l==2 && !secondPages.empty() && std::getenv("SPLASH_SPINE_GRAPH_HOP2") && std::getenv("SPLASH_SPINE_GRAPH_LAYER2"))thirdPages.push_back(extent);
+        if(nativeGather && l==3 && !thirdPages.empty() && std::getenv("SPLASH_SPINE_GRAPH_LAYER3") &&
+           ((dual && std::string_view(skipBridge).find('2')!=std::string_view::npos) || (!skipBridge && std::getenv("SPLASH_SPINE_GRAPH_HOP3"))))fourthPages.push_back(extent);
+      }
+      for (unsigned j=0;j<4;++j) source.planes[j]=extent.gpuAddress()+(planes[j].data()-static_cast<std::byte *>(extent.contents()));
+      source.major=kvLayout.valuesTokenMajor;
+      hist.sources[block]=source;
+    }
+    while (i<selected.size() && selected[i]/32==block) {
+      source.token=selected[i++]%32;
+      if (!hist.attendGpu || (!hist.encodeIndex && std::getenv("SPLASH_SPINE_CHECK_HISTORY"))) hist.append(page,source.token);
+    }
+    }
+    if (hist.encodeIndex && std::getenv("SPLASH_SPINE_CHECK_HISTORY")) for (auto pos:hist.positions) {
+      auto p=impl.kvPages.layerSpans(item.pageTable[pos/32],5+l);
+      hist.append({kvLayout.format,kvLayout.valuesTokenMajor,bytes(p[0]),bytes(p[2]),bytes(p[1]),bytes(p[3])},pos%32);
+    }
+  }
+  auto &weights=impl.spineSession->entryWeights();
+  struct RestoreGdn {
+    DSpine2Weights::GdnGraph &fn,original;
+    DSpine2Weights::WyFront &front;
+    decltype(weights.wyInput) &input;
+    ~RestoreGdn(){input={};front={};if(original)fn=std::move(original);}
+  } restore{weights.gdnGraph,{},weights.wyFront,weights.wyInput};
+  if(depth==7 && weights.gdnGraph && std::getenv("SPLASH_SPINE_GRAPH_WY")){
+    if(!wyEnd)wyEnd.emplace(backend);
+    wyEnd->inputLayer=0;wyEnd->pending=false;
+    if(std::getenv("SPLASH_SPINE_GRAPH_WY_INPUT") && std::getenv("SPLASH_SPINE_GRAPH_WY_FRONT") && std::getenv("SPLASH_SPINE_GRAPH_WY_PARAMS"))
+      weights.wyInput=[this,&weights](unsigned l,auto h,auto steer,auto boundary,auto a){wyEnd->stage(backend,weights,l,h,steer,boundary,a);};
+    if(std::getenv("SPLASH_SPINE_GRAPH_WY_FRONT"))weights.wyFront=[this](auto x,auto conv,unsigned mask,auto factors,auto s,auto z){wyEnd->prepare(backend,x,conv,mask,factors,s,z);};
+    restore.original=std::move(weights.gdnGraph);
+    weights.gdnGraph=[this,&weights,&restore,&in](bool wy,auto cell,auto input,auto coeff,const SourceTensor &t,auto gate,auto projected){
+      if(!wy)return restore.original(wy,cell,input,coeff,t,gate,projected);
+      unsigned layer=&t==&weights.tensor("layers.3.gdn_reader.out_proj.weight")?3:4;
+      if(layer==4 && &t!=&weights.tensor("layers.4.gdn_reader.out_proj.weight"))throw std::logic_error("unknown WY layer");
+      wyEnd->run(backend,layer,t,cell,input,coeff,gate,projected,restore.original);
+      if(in.history[layer].guided.audit && !in.history[layer].nativeGdn.empty()){
+        for(auto field:{&WyEnd::x,&WyEnd::z,&WyEnd::aOut,&WyEnd::scalars,&WyEnd::factors,&WyEnd::y,&WyEnd::params,&WyEnd::products,&WyEnd::gated}){
+          auto &a=(*(layer==4?wyFifth:wyFourth)).*field,&b=(*wyEnd).*field;
+          if(!a || !b || a.sizeBytes()!=b.sizeBytes() || std::memcmp(a.contents(),b.contents(),a.sizeBytes()))throw std::logic_error("guided WY intermediate mismatch");
+        }
+      }
+    };
+  }
+  struct ResetEntry { decltype(weights.nativeEntry) &fn; ~ResetEntry(){fn={};} } resetEntry{weights.nativeEntry};
+  if(std::getenv("SPLASH_SPINE_GRAPH_ENTRY")){
+    if(!entryArena)entryArena.emplace(backend,weights);
+    weights.nativeEntry=[this,&weights,depth,&in,&frontPages,&secondPages,&thirdPages,&fourthPages,&fifthPages,dual](auto x,auto taps,auto slots,auto base,auto first,float rms){
+      auto appendWy=[&](CommandGraph &graph,MetalBuffer &hidden,MetalBuffer &go,MetalBuffer &state,MetalBuffer *guide,unsigned layer){
+        auto &slot=layer==4?wyFifth:wyFourth;
+        if(!slot)slot.emplace(backend);
+        auto &wy=*slot;
+        unsigned index=layer-3;
+        auto p="layers."+std::to_string(layer)+".gdn_reader.";
+        wy.stage(backend,weights,layer,{},{},in.boundary[index],{});
+        graph.add("spine_wy_hidden",{hidden,wy.srcRows},{112,1,1},{128,1,1});
+        auto conv=spine_cpu::load(weights,p+"conv_q_weight");
+        spine_cpu::append(conv,spine_cpu::load(weights,p+"conv_kv_weight"));
+        wy.prepare(backend,{},conv,in.boundaryMask,{},{},{});
+        spine_cpu::Row params(3584);spine_cpu::append(params,spine_cpu::load(weights,p+"norm.weight"));
+        wy.run(backend,layer,weights.tensor(p+"out_proj.weight"),in.state[index],{},params,{},{},{},&graph,guide);
+        go=wy.out;state=wy.state;
+      };
+      entryArena->chainCount=spineSession->entrySink().count;
+      if(entryArena->chainCount)entryArena->chainDst=decodeArena->get(0,DecodeTensor::ChainTokens);
+      auto link=entryArena->run(backend,x,taps,slots,base,first,rms,depth,frontPages.empty()?nullptr:&in.history[0],frontPages,weights,in.position,
+                                !dual || secondPages.empty()?nullptr:&in.history[1],secondPages,in,thirdPages,fourthPages,fifthPages,appendWy);
+      auto &last=in.bridgeRead[3];
+      if(!last.nativePicks.empty() && entryArena->chainCount){
+        auto &sink=spineSession->entrySink();
+        if(sink.view!=entryArena->chainDst.contents())throw std::logic_error("native chain destination");
+        if(last.audit)for(unsigned i=0;i<sink.count;++i)
+          if(static_cast<const unsigned *>(sink.view)[i]!=unsigned(last.nativePicks[i]))throw std::logic_error("native chain export mismatch");
+        sink.written=true;
+      }
+      if(!last.topIds.empty() && std::getenv("SPLASH_SPINE_GRAPH_TAIL_IDS") && weights.batch && weights.tailScore &&
+         std::getenv("SPLASH_SPINE_TOKENS_ONLY") && std::getenv("SPLASH_SPINE_TAIL_FULL") && std::getenv("SPLASH_SPINE_TAIL_GRAPH") &&
+         std::getenv("SPLASH_SPINE_CHAIN") && !std::getenv("SPLASH_SPINE_NO_TAIL")){
+        spineSession->entrySink().tailIds=entryArena->fifth->headIds.nativeResource();
+        spineSession->entrySink().tailPack=last.tailPack;
+        last.directIds=true;
+      }
+      if(!in.history[0].nativeLayer.hidden.empty() && !in.history[0].nativeLayer.audit)return link;
+      if(!link.hidden.empty()){
+        auto &sink=spineSession->entrySink();
+        sink.normalized=entryArena->normalized.nativeResource();sink.hidden=entryArena->hidden.nativeResource();
+        sink.conv=&weights.tensor("layers.0.attn_conv.kernel_projection.weight");
+        if(entryArena->qkv){
+          sink.qkv=entryArena->qkv.nativeResource();
+          sink.frontH=static_cast<const float *>(entryArena->frontH.contents());
+          sink.frontCoeff=static_cast<const float *>(entryArena->coeff.contents());
+          sink.frontRows=depth;
+          sink.q=&weights.tensor("layers.0.qsa_reader.q_proj.weight");
+          sink.k=&weights.tensor("layers.0.qsa_reader.k_proj.weight");
+          sink.v=&weights.tensor("layers.0.qsa_reader.v_proj.weight");
+        }
+        sink.adapter=&weights.tensor("layers.0.qsa_reader.o_adapt_down.weight");
+      }
+      return link;
+    };
+  }
+  if(direct){
+    auto dst=decodeArena->get(0,DecodeTensor::ChainTokens);
+    if(!std::getenv("SPLASH_SPINE_GRAPH_TREE") || !dst.contents() || depth*4>dst.sizeBytes())
+      throw std::logic_error("GPU chain requires native tree and shared chain storage");
+    auto checked=impl.spineSession->propose(in,{dst.nativeResource(),dst.contents(),depth});
+    if(std::getenv("SPLASH_SPINE_CHECK_TAIL")){
+      for(unsigned i=0;i<depth;++i)if(checked[i].token!=contents<uint32_t>(dst,"chain audit")[i])
+        throw std::logic_error("GPU chain token mismatch");
+      std::fprintf(stderr,"spine_chain_checked %u\n",depth);
+    }
+    entry.gpuChainDepth=depth;
+    return {};
+  }
+  auto result=impl.spineSession->propose(in);
+  std::array<uint32_t,7> tokens;
+  for (unsigned i=0;i<7;++i) tokens[i]=result[i].token;
+  entry.spineTokens.assign(tokens.begin(),tokens.begin()+depth);
+  if (std::getenv("SPLASH_SPINE_TRACE")) {
+    std::string line="chain "+std::to_string(item.logicalPosition);
+    for (auto t:entry.spineTokens) line+=" "+std::to_string(t);
+    std::fprintf(stderr,"%s\n",line.c_str());
+  }
+  return tokens;
+}
+
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+void RuntimeInstrumentation::stageSpine(Runtime &runtime,uint64_t id,const spine_cpu::DraftInputs &in,
+                                        std::span<const uint32_t> proposals) {
+  auto &impl=*runtime.impl_;
+  auto &entry=impl.request(id);
+  if (entry.spine || entry.pendingToken!=in.anchor || proposals.size()!=7 ||
+      std::ranges::any_of(proposals,[](auto t){return t>=248320;}) ||
+      !entry.spineEnabled)
+    throw std::invalid_argument("invalid DSpine2 instrumentation setup");
+  impl.dropDraftAhead();
+  entry.spineTokens.assign(proposals.begin(),proposals.end());
+  entry.spine=in;
+}
+spine_cpu::DraftInputs RuntimeInstrumentation::takeSpine(Runtime &runtime,uint64_t id) {
+  auto &entry=runtime.impl_->request(id);
+  if (!entry.spine || !entry.spineTokens.empty()) throw std::logic_error("no committed DSpine2 taps");
+  return std::move(*std::exchange(entry.spine,std::nullopt));
+}
+
+std::span<const uint16_t> RuntimeInstrumentation::lastCapturedRows(const Runtime &runtime, uint32_t chunk) {
+  const MetalBuffer captured = runtime.impl_->prefillArena->get(PrefillTensor::Captured, chunk);
 std::span<const uint16_t> RuntimeInstrumentation::lastCapturedRows(const Runtime &runtime) {
   const Runtime::Impl &impl = *runtime.impl_;
   const MetalBuffer captured = impl.prefillArena->get(PrefillTensor::Captured, 0);
@@ -4638,7 +5945,7 @@ std::span<const uint32_t> RuntimeInstrumentation::lastTargetPositions(const Runt
 // The offsets follow the layout in which the draft's selector kernels write these buffers.
 RuntimeInstrumentation::DraftLattice RuntimeInstrumentation::lastDraftLattice(const Runtime &runtime, uint32_t lane,
                                                                               uint32_t lanes) {
-  const uint64_t positions = runtime.impl_->draftModel.blockRows(lanes) - 1, candidates = SPLASH_DRAFT_CANDIDATES;
+  const uint64_t positions = runtime.impl_->draftModel->blockRows(lanes) - 1, candidates = SPLASH_DRAFT_CANDIDATES;
   if (!lanes || lane >= lanes || lanes > kLaneCount) throw std::invalid_argument("invalid draft lattice lane");
   const DecodeArena &arena = *runtime.impl_->decodeArena;
   const uint64_t cells = positions * candidates, table = cells * candidates;

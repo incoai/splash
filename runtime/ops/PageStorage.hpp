@@ -84,6 +84,7 @@ public:
   // By SPLASH_KV_KEYS to SPLASH_KV_VALUE_SCALES; a BF16 layer's scales are empty.
   [[nodiscard]] std::array<std::span<std::byte>, 4> layerSpans(uint32_t page, uint32_t layer) const;
   [[nodiscard]] std::vector<std::span<std::byte>> indexSpans(uint32_t page) const;
+  [[nodiscard]] metal::MetalBuffer pageExtent(uint32_t page) const { return allocatedExtent(page).buffer; }
 
 private:
   struct Extent final {

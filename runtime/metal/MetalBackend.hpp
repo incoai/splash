@@ -56,7 +56,9 @@ public:
   [[nodiscard]] MetalBuffer from(uint64_t offsetBytes) const;
   // Only an Addressed buffer has one; zero for released memory. Commands reach it only through a table that names it.
   [[nodiscard]] uint64_t gpuAddress() const;
-  // The same allocation and range; never reads the contents.
+  [[nodiscard]] void *nativeResource() const noexcept;
+  // Allocation identity and exact view range, including Private storage.
+  // This compares metadata only; it never maps or reads device contents.
   [[nodiscard]] bool sameView(const MetalBuffer &other) const noexcept;
   [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes) const noexcept {
     return overlaps(other, bytes, bytes);
@@ -145,6 +147,8 @@ struct ComputeDispatch {
   AddressTable addresses = {};
   // Function constants at indices 0 up; there is one pipeline per name and values.
   std::vector<uint32_t> constants = {};
+  unsigned profileStage = 0;
+  unsigned independent = 0;
 };
 
 // On the host clock: from the end of the GPU work before the step to its start, its work, and to the next GPU start.
@@ -200,6 +204,7 @@ struct CommandTiming {
   double wallSeconds = 0.0;
   // Of a command split at signals, its buffers' times, waits included.
   std::vector<double> bufferSeconds{};
+  double aheadSeconds=0,firstPartSeconds=0,verifySeconds=0;
 };
 
 // Destroying or replacing an unfinished ticket waits for the GPU. If the watchdog gives up, wait() throws
@@ -269,6 +274,7 @@ public:
                         double residencyKeepAliveSeconds = kResidencyKeepAliveSeconds,
                         double commandTimeoutSeconds = kCommandTimeoutSeconds);
   ~MetalBackend();
+  void enableSpineVerification();
   // Runs before allocations, given the bytes one takes, and submissions; may throw to stop the start.
   void setOperationGuard(std::function<void(uint64_t bytes)> guard);
   // Polled while a ticket waits; true gives the wait up and marks the backend unhealthy, for a shutdown.
@@ -300,6 +306,8 @@ public:
                                              std::shared_ptr<void> owner,
                                              std::string_view label);
 
+  // Retain a shared Metal resource already charged to the external draft budget.
+  [[nodiscard]] MetalBuffer externalDraftBuffer(void *resource,uint64_t bytes,bool privateStorage=false);
   [[nodiscard]] MetalBuffer view(const MetalBuffer &base, uint64_t offsetBytes,
                                  uint64_t lengthBytes) const;
   // Starts at 0; its callbacks run on this backend's event queue.

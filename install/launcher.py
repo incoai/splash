@@ -730,7 +730,7 @@ def parse_args(argv=None):
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
-        description="Load an upstream or local model with its DFlash2 draft, and serve in the foreground.",
+        description="Load an upstream or local model with its draft, and serve in the foreground.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
@@ -785,7 +785,8 @@ def parse_args(argv=None):
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
         help="override the family's default DFlash2 draft with a repository or local "
-        "directory containing compatible draft weights (a local directory with --model-dir)",
+        "directory containing compatible draft weights, including DSpine2-b8 for "
+        "Qwen4-35B-A3B (a local directory with --model-dir)",
     )
     model.add_argument(
         "--draft-revision",
@@ -841,7 +842,7 @@ def parse_args(argv=None):
                     parser.error(f"{flag} cannot be used with --model-dir")
             if args.draft_model is not None and not Path(args.draft_model).is_dir():
                 parser.error(
-                    "--draft-model must be a local DFlash2 draft directory with --model-dir"
+                    "--draft-model must be a local draft directory with --model-dir"
                 )
         elif args.mmproj is not None:
             parser.error("--mmproj requires --model-dir")

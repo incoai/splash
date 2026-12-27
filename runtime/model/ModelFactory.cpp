@@ -1,5 +1,6 @@
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
+#include "model/DSpine2Session.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
@@ -114,7 +115,7 @@ LoadedModel plannedTarget(metal::MetalBackend &backend, const std::filesystem::p
 
 QwenTargetGeometry targetGeometry(const LoadedModel &model) {
   return std::visit(
-      [&](const auto &weights) { return qwenTargetGeometry(weights, model.descriptor.draft.targetLayerIds()); },
+      [&](const auto &weights) { return qwenTargetGeometry(weights, model.descriptor.dspine2 ? std::span<const uint32_t>(DSpine2Layout::targetIds) : model.descriptor.draft.targetLayerIds()); },
       model.target);
 }
 
@@ -131,13 +132,17 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
   // adapter's by the sizing before the load (streamableWeights).
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (descriptor.dspine2)
+    result.spine=std::make_shared<spine_cpu::DraftSession>(root/"draft",findTargetGgufs(root/"target"));
+  else draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target =
       loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft) result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  else result.draft.actualAllocatedBytes=result.spine->plannedBytes();
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
@@ -147,6 +152,7 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  if (result.spine) result.manifestFingerprintSha256=weightDigest(result.manifestFingerprintSha256+" dspine2 "+result.spine->fingerprint());
   if (result.descriptor.lora)
     result.manifestFingerprintSha256 =
         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());

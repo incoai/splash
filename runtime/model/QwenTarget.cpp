@@ -315,17 +315,21 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   linear.add(step.graph,
              {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows,ops::LinearEpilogue::None,nullptr,b.comparisonRows));
   const ops::LinearPlan outputPlan = linear.plan(
-      mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
+      mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None,nullptr,b.comparisonRows);
   ops::PreparedInput hidden;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
+    if (layer==6 && b.anchorTrace.sizeBytes())
+      ops::RowCopy::add(step.graph,b.gdnPacked,{0,geometry_.packedGdnWidth,0},b.anchorTrace,{0,174*2048,165*2048},1,geometry_.packedGdnWidth);
     hidden = ops::GDN::addDecode(
         step.graph,
         {b.gdnPacked, mixer.convolutionWeights, d->gdnStates, d->gdnPendingPaths, b.laneRows, step.rows,
          d->step.laneCap, mixer.decay, mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
+    if (layer==6 && b.anchorTrace.sizeBytes())
+      ops::RowCopy::add(step.graph,b.gdnHidden,{0,4096,0},b.anchorTrace,{86,4096,0},1,4096);
   } else {
     hidden = {b.gdnHidden, outputPlan.int8Input()};
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
@@ -375,7 +379,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   linear.add(step.graph,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows,ops::LinearEpilogue::None,nullptr,b.comparisonRows));
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
@@ -409,7 +413,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
-                  output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
+                  output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, std::max(step.rows,b.comparisonRows));
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, historyTables, histories, rows,

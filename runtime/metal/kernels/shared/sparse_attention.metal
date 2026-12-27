@@ -1,5 +1,11 @@
 #include "metal/kernels/common/attention_gate.h"
 #include "metal/kernels/common/sparse_attention_tile.h"
+#ifdef SPLASH_DIRECT_CHAIN_8
+// The strict decode variant packs one independent list per verify row.
+#undef SPLASH_SPARSE_PARTS
+#define SPLASH_SPARSE_PARTS 8u
+#define attention_block_lists spine_attention_block_lists
+#endif
 
 // Attention over token-major values through block lists.
 
@@ -17,7 +23,13 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
                                   device uint *lists [[buffer(1)]],
                                   device uint *counts [[buffer(2)]],
                                   device const SplashLaneRows *layout [[buffer(3)]],
+#ifdef SPLASH_DIRECT_CHAIN_8
+                                  device const SplashTreeRow *tree [[buffer(4)]],
+                                  device const uint *row_masks [[buffer(5)]],
+                                  constant SplashAttentionBlockListParams &p [[buffer(6)]],
+#else
                                   constant SplashAttentionBlockListParams &p [[buffer(4)]],
+#endif
                                   uint2 group [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
@@ -43,6 +55,21 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   const uint per = (words + kBlockListThreads - 1) / kBlockListThreads;
   const uint w0 = min(tid * per, words), w1 = min(w0 + per, words);
   device const uint *bits = mask + (ulong(entry.first) + first_row) * p.mask_words;
+  auto word = [&](uint r,uint w){
+    uint value=bits[ulong(r)*p.mask_words+w];
+#ifdef SPLASH_DIRECT_CHAIN_8
+    uint first=s.first_position/4;
+    if(w>=first/32){
+      value &= w==first/32?(1u<<(first%32))-1u:0u;
+      uint id=entry.first+first_row+r,depth=0;
+      for(uint path=tree[id].ancestors;path;path&=path-1,++depth){
+        uint b=(s.first_position+depth)/4;
+        if(b/32==w && (row_masks[id]&(1u<<ctz(path))))value|=1u<<(b%32);
+      }
+    }
+#endif
+    return value;
+  };
   device uint *list = lists + ulong(s.list + index) * p.stride;
   const bool pair = p.list_rows == SPLASH_ATTENTION_PAIR_ROWS;
   // The blocks of each run in word `w`, all in the first unless the list is a pair's. Unrolled, so that each row's word
@@ -51,7 +78,7 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
     uint any = 0;
 #pragma unroll
     for (uint r = 0; r < Rows; ++r) {
-      row_bits[r] = r < rows ? bits[ulong(r) * p.mask_words + w] : 0u;
+      row_bits[r] = r < rows ? word(r,w) : 0u;
       any |= row_bits[r];
     }
     const uint3 runs = pair ? uint3(row_bits[0] & row_bits[1], row_bits[0] & ~row_bits[1], row_bits[1] & ~row_bits[0])
@@ -189,9 +216,11 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 #define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
   SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement)               \
   SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim, CacheElement)
+#ifndef SPLASH_DIRECT_CHAIN_8
 SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, 256, int8_t)
 SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, 256, bfloat)
-// Qwen4-35B-A3B's.
+#endif
+// Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
 SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, 256, int8_t)
 SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
 // The KV format Qwen4-35B-A3B was trained with.

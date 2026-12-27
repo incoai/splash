@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DSpine2.hpp"
 #include "Flint.hpp"
 #include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
@@ -64,6 +65,7 @@ struct ModelDescriptor final {
   std::string name;
   TargetLayout target;
   DFlashDraftLayout draft;
+  std::optional<DSpine2Layout> dspine2;
   ops::VisionLayout vision;
   ModelCapabilities capabilities;
   kv::Layout targetKvLayout;

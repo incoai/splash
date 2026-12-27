@@ -316,12 +316,10 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
         [values setConstantValues:constants.data() type:MTLDataTypeUInt
                         withRange:NSMakeRange(0, constants.size())];
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
         if (stagedExpertTiles && [source newFunctionWithName:key].functionConstantsDictionary[@"kMoeStagedOnly"]) {
             const bool staged = true;
             [values setConstantValue:&staged type:MTLDataTypeBool withName:@"kMoeStagedOnly"];
         }
-#endif
         function = [source newFunctionWithName:key constantValues:values error:&error];
     }
     if (!function) {
@@ -864,6 +862,9 @@ struct CommandTicket::State {
     AwakeClock::time_point wallStart;
     // Command buffers handed on before the last one, split at event signals and host steps.
     std::vector<id<MTLCommandBuffer>> leadingCommands;
+    bool splitParts=false;
+    // The first of leadingCommands is the tail of the command before, which
+    // this one continued (CommandTail).
     // The first of leadingCommands is the tail of the command before.
     bool continuesTail = false;
     std::shared_ptr<HostSteps> hostSteps;
@@ -880,9 +881,24 @@ struct CommandTicket::State {
         const double gpuStart = leadingCommands.size() > own
             ? leadingCommands[own].GPUStartTime : command.GPUStartTime;
         timing.gpuSeconds = command.GPUEndTime - gpuStart;
+        if (timing.gpuSeconds > .05 && std::getenv("SPLASH_SPINE_SCHEDULE")) {
+            double last = gpuStart;
+            auto trace = [&](id<MTLCommandBuffer> part) {
+                std::fprintf(stderr,"slow_part gap=%.3f gpu=%.3f\n",1000*(part.GPUStartTime-last),1000*(part.GPUEndTime-part.GPUStartTime));
+                last=part.GPUEndTime;
+            };
+            for(size_t i=own;i<leadingCommands.size();++i)trace(leadingCommands[i]);
+            trace(command);
+        }
+        if(splitParts && leadingCommands.size()>own){
+            timing.firstPartSeconds=leadingCommands[own].GPUEndTime-gpuStart;
+            auto target=leadingCommands.size()>own+1?leadingCommands[own+1]:command;
+            timing.verifySeconds=command.GPUEndTime-target.GPUStartTime;
+        }
         if (continuesTail) {
             id<MTLCommandBuffer> tail = leadingCommands.front();
-            timing.gpuSeconds += std::max(0.0, std::min(tail.GPUEndTime, gpuStart) - tail.GPUStartTime);
+            timing.aheadSeconds=std::max(0.0, std::min(tail.GPUEndTime, gpuStart) - tail.GPUStartTime);
+            timing.gpuSeconds += timing.aheadSeconds;
         }
         if (!std::isfinite(timing.gpuSeconds) || timing.gpuSeconds < 0.0) {
             timing.gpuSeconds = 0.0;
@@ -1285,6 +1301,10 @@ struct MetalBackend::Impl {
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
+    __strong id<MTLLibrary> testGdn = nil;
+    // Looked up for every dispatch when its command is prepared, which the
+    // GPU may be waiting for; a hit allocates nothing. Used only by the
+    // submitting thread.
     // Looked up for every dispatch, so a hit allocates nothing. The submitting thread's alone.
     std::unordered_map<PipelineKey, id<MTLComputePipelineState>,
                        PipelineKeyHash, PipelineKeyEqual>
@@ -1373,7 +1393,7 @@ struct MetalBackend::Impl {
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
         const bool staged = stagedExpertTiles;
 #else
-        constexpr bool staged = false;
+        const bool staged = testGdn != nil;
 #endif
         std::atomic<size_t> claimed{0};
         std::atomic<size_t> *next = &claimed;
@@ -1382,7 +1402,14 @@ struct MetalBackend::Impl {
                 @autoreleasepool {
                     const auto started = AwakeClock::now();
                     try {
-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
+                        id<MTLLibrary> source = library;
+                        if (testGdn && requested[index].name.starts_with("verify_gdn_fused")) source = testGdn;
+#ifndef SPLASH_BACKEND_INSTRUMENTATION
+                        if (testGdn && requested[index].name.starts_with("spine_attention_")) source=testGdn;
+#endif
+                        auto name=requested[index].name;
+                        if (name.starts_with("spine_attention_") && name!="spine_attention_block_lists") name.remove_prefix(6);
+                        created[index].pipeline = createPipeline(device, source, name,
                                                                  requested[index].constants, staged);
                     } catch (...) {
                         created[index].failure = std::current_exception();
@@ -1919,8 +1946,8 @@ struct MetalBackend::Impl {
                 encode(dispatches, tables, events);
                 size_t dispatchCount = dispatches.size();
                 if (rest) {
-                    // The GPU runs the first part while the second is built; its failure is the command's.
                     const bool ahead = firstPartAhead() || firstEnded;
+                    ticketState->splitParts=ahead;
                     if (ahead) {
                         if (firstEnded)
                             [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
@@ -2231,6 +2258,9 @@ MetalBuffer MetalBuffer::from(uint64_t offsetBytes) const {
     result->lengthBytes -= offsetBytes;
     return MetalBuffer(std::move(result));
 }
+void *MetalBuffer::nativeResource() const noexcept {
+    return impl_ ? (__bridge void *)impl_->allocation->buffer : nullptr;
+}
 
 uint64_t MetalBuffer::gpuAddress() const {
     if (impl_ && impl_->allocation->reach != BufferReach::Addressed)
@@ -2327,6 +2357,14 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
 
         impl_->library = loadLibrary(impl_->device, metallibPath);
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+        if (const char *path = std::getenv("SPLASH_TEST_GDN_SOURCE")) {
+            NSError *error = nil;
+            NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:&error];
+            if (src) impl_->testGdn = [impl_->device newLibraryWithSource:src options:nil error:&error];
+            if (!impl_->testGdn) throw MetalBackendError(error.localizedDescription.UTF8String);
+        }
+#endif
         impl_->hostStepLibraryPath =
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Built here, so that nothing is compiled when a keep-alive lapses.
@@ -2338,6 +2376,16 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
 }
 
 MetalBackend::~MetalBackend() = default;
+
+void MetalBackend::enableSpineVerification() {
+#ifndef SPLASH_BACKEND_INSTRUMENTATION
+    if (!impl_->pipelines.empty()) throw MetalBackendError("configure DSpine2 before pipeline creation");
+    NSError *error=nil;
+    NSString *src=[NSString stringWithUTF8String:spineGdnSource];
+    impl_->testGdn=[impl_->device newLibraryWithSource:src options:nil error:&error];
+    if (!impl_->testGdn) throw MetalBackendError(error.localizedDescription.UTF8String);
+#endif
+}
 
 void MetalBackend::stop() noexcept {
     std::lock_guard lock(impl_->asyncState->gateMutex);
@@ -2405,6 +2453,22 @@ MetalBuffer MetalBackend::reserveBuffer(uint64_t bytes,
     return MetalBuffer(std::move(result));
 }
 
+MetalBuffer MetalBackend::externalDraftBuffer(void *resource,uint64_t bytes,bool privateStorage) {
+    checkOperation();
+    id<MTLBuffer> buffer=(__bridge id<MTLBuffer>)resource;
+    if (!buffer || buffer.device!=impl_->device || buffer.length!=bytes || buffer.storageMode!=(privateStorage?MTLStorageModePrivate:MTLStorageModeShared))
+        throw MetalBackendError("invalid external draft buffer");
+    auto a=std::make_shared<MetalAllocation>();
+    a->accounting=impl_->accounting;
+    a->length=bytes;
+    a->buffer=buffer; // Already in externalDraftBytes; detach subtracts zero.
+    a->owner=std::shared_ptr<void>(resource,[](void *){});
+    a->residency=impl_->residency;
+    if(auto kept=a->residency.lock())kept->add(buffer);
+    auto result=std::make_shared<MetalBuffer::Impl>();
+    result->lengthBytes=bytes;result->allocation=std::move(a);
+    return MetalBuffer(std::move(result));
+}
 MetalBuffer MetalBackend::wrapSharedMemory(void *address, uint64_t bytes,
                                            std::shared_ptr<void> owner,
                                            std::string_view label) {

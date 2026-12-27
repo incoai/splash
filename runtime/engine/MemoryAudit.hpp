@@ -42,6 +42,7 @@ struct ActualMemoryReport {
     uint64_t aneFfnBytes = 0;
     // Host memory outside Metal's (--ple-memory).
     uint64_t streamedTableBytes = 0;
+    uint64_t hostDraftBytes = 0, externalDraftBytes = 0;
 
     uint64_t backendAllocatedBytes = 0;
     uint64_t deviceCurrentAllocatedBytes = 0;

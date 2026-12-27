@@ -12,12 +12,26 @@
 #include <vector>
 
 namespace splash::model {
+namespace spine_cpu { struct DraftInputs; }
 
 // What tests impose on a Runtime beyond its serving API, defined only with
 // SPLASH_RUNTIME_INSTRUMENTATION.
 class RuntimeInstrumentation final {
 public:
-  // The PLE rows gathered for the lane's rows, in order; valid until the next decode step.
+  // A single greedy cycle. Caller provides synchronized prefill/committed
+  // taps and fresh KV/GDN snapshots. Read the new taps after ticket completion.
+  static void stageSpine(Runtime &, uint64_t request, const spine_cpu::DraftInputs &,
+                         std::span<const uint32_t> proposals);
+  static spine_cpu::DraftInputs takeSpine(Runtime &, uint64_t request);
+  static void enableSpine(Runtime &, uint64_t request);
+  static void fixedTargetChain(Runtime &, uint64_t request, std::array<uint32_t,7> tokens,uint32_t depth=7);
+  static std::vector<uint16_t> anchorTrace(Runtime &, uint64_t request);
+  static std::array<uint32_t,7> proposeSpine(Runtime &, const ModelBatchItem &);
+  static void loadSpine(Runtime &,
+      const std::filesystem::path &draft, const std::vector<std::filesystem::path> &target);
+  // The PLE rows the last decode step gathered for batch lane `lane`'s rows
+  // of the step, each row's heads' in order (Qwen3.8-Flash-Next), until the
+  // next decode step; none for a target without them.
   [[nodiscard]] static std::vector<uint32_t> lastTableRows(const Runtime &runtime, uint32_t lane);
   // fp32, the target's vocabulary per row; valid until the next command. A decode step's hold every logit only while
   // capturing (captureTargetLogits).

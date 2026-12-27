@@ -199,7 +199,15 @@ inline void splash_sparse_softmax_lane(
   const uint causal_end = first_position + row + 1;
   // In a tree's block a row sees only its own path and, through a list, only the rows `attended` names.
   const uint anchor = tree.rows ? tree.anchor : causal_end;
-  const uint ancestors = tree.rows ? tree.rows[row].ancestors & (attended ? attended[row] : ~0u) : 0u;
+  uint ancestors = tree.rows ? tree.rows[row].ancestors & (attended ? attended[row] : ~0u) : 0u;
+#ifdef SPLASH_DIRECT_CHAIN_8
+  if constexpr (QueryHeadsPerKVHead==8) if(tree.rows && attended){
+    uint compact=0,depth=0;
+    for(uint path=tree.rows[row].ancestors;path;path&=path-1,++depth)
+      compact|=((ancestors>>ctz(path))&1u)<<depth;
+    ancestors=compact;
+  }
+#endif
   uint allowed = 0;
 #pragma unroll
   for (uint slot = 0; slot < 2; ++slot) {
@@ -376,12 +384,41 @@ inline void splash_sparse_attention_tile(
                                                      thread_index);
   };
   load_step_meta(begin);
+#ifdef SPLASH_DIRECT_CHAIN_8
+  // Match single-row reduction order: logical path depths occupy consecutive
+  // tensor columns, though the backing KV slots still include siblings.
+  auto compact_nv = [&](ulong data_delta,ulong scale_delta){
+    using Bytes = SplashKvPageBytes<KVHeads, HeadDim, SplashKvNvfp4>;
+    uint token=thread_index/8,pair=thread_index%8;
+    uint block=scratch.entries[token/4]>>SPLASH_ATTENTION_BLOCK_ROW_BITS;
+    uint logical=block*4+token%4;
+    if(block>=history || logical<tree.anchor)return;
+    uint depth=logical-tree.anchor,path=tree.rows[0].ancestors;
+    uint4 a=0,b=0,c=0,d=0;
+    if(depth<uint(popcount(path))){
+      for(uint i=0;i<depth;++i)path&=path-1;
+      uint physical=tree.anchor+ctz(path);
+      auto tensors=addressing.page(page_table[physical/SplashKvPageTokens]);
+      uint t=physical%SplashKvPageTokens;
+      uint4 codes=reinterpret_cast<device const uint4 *>(tensors.keys+data_delta+t*Bytes::TokenData)[pair];
+      ushort scales=reinterpret_cast<device const ushort *>(tensors.key_scales+scale_delta+t*Bytes::TokenScale)[pair];
+      splash_nvfp4_expand(codes.xy,scales&255u,a,b);splash_nvfp4_expand(codes.zw,scales>>8,c,d);
+    }
+    threadgroup uint4 *dst=reinterpret_cast<threadgroup uint4 *>(scratch.stage+token*D)+pair*4;
+    dst[0]=a;dst[1]=b;dst[2]=c;dst[3]=d;
+  };
+#endif
   if (thread_index == 0)
     atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint step = begin; step < end; step += Blocks) {
     gather(0, 0);
+#ifdef SPLASH_DIRECT_CHAIN_8
+    if constexpr (Nvfp4) {
+      if(tree.rows && attended)compact_nv(0,0);
+    }
+#endif
     if constexpr (Quantized) {
       if (thread_index < N) {
         const uint slot_index = thread_index / SplashSparseBlockTokens;
@@ -409,6 +446,11 @@ inline void splash_sparse_attention_tile(
 
     // The softmax reads only the scores and scales, so the values may already replace the keys.
     gather(addressing.values_offset, addressing.value_scales_offset - addressing.key_scales_offset);
+#ifdef SPLASH_DIRECT_CHAIN_8
+    if constexpr (Nvfp4) {
+      if(tree.rows && attended)compact_nv(addressing.values_offset,addressing.value_scales_offset-addressing.key_scales_offset);
+    }
+#endif
     threadgroup const float *k_scales = nullptr;
     threadgroup const float *v_scales = nullptr;
     if constexpr (Quantized) {

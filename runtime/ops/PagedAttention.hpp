@@ -121,6 +121,8 @@ struct AttentionBlocks final {
   // For tree rows: a bit per row of a block, a word per row of the command.
   metal::MetalBuffer rowMasks{};
   uint32_t listRows = kv::kAttentionListRows;
+  bool independentRows=false;
+  metal::MetalBuffer strictTree{};
 };
 
 struct AttentionHistory final {

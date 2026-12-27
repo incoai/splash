@@ -7,6 +7,8 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
+#include "model/DSpine2Session.hpp"
+#include "model/ModelSizing.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
@@ -748,6 +750,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   try {
     backend = std::make_unique<metal::MetalBackend>(config.metallibPath.string(),
                                                     config.idleReleaseSeconds);
+    if (config.model.dspine2) backend->enableSpineVerification();
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::BackendCreation, error);
   }
@@ -1375,6 +1378,11 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   ActualMemoryReport report;
   report.targetWeightsBytes = model_.targetActualAllocatedBytes();
   report.draftWeightsBytes = model_.draft.actualAllocatedBytes;
+  if (model_.spine) {
+    report.hostDraftBytes=model_.spine->hostBytes();
+    report.externalDraftBytes=model_.spine->deviceBytes();
+    report.draftWeightsBytes=report.hostDraftBytes+report.externalDraftBytes+modelMemory.nativeDraftMatrixBytes;
+  }
   report.visionWeightsBytes = model_.vision.actualAllocatedBytes - model_.unheldVisionBytes();
   report.stateAllocatedBytes = modelMemory.stateActualAllocatedBytes;
   report.sharedPrefillBytes = modelMemory.sharedPrefillActualAllocatedBytes;

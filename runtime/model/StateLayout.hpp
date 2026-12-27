@@ -104,8 +104,12 @@ struct DraftStateLayout final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
+  // DSpine2 borrows target KV/GDN. Its committed host taps are FP32:
+  // final + five auxiliary rows + two three-row mixer boundaries.
+  uint32_t spineTapRows = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
+    if (spineTapRows) return spineTapRows==12 && contextWidth==2048 && !layers && !kvHeads && !headDimension;
     return layers && kvHeads && headDimension && contextWidth &&
            contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0;
   }
@@ -116,6 +120,7 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
+    if (spineTapRows) return uint64_t{spineTapRows}*contextWidth*sizeof(float);
     return draft_context_window_bytes(contextWidth);
   }
 

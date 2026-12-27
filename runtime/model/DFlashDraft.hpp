@@ -59,7 +59,7 @@ public:
   }
 
 private:
-  StateAllocation base_;
+  std::optional<StateAllocation> base_;
   std::vector<DFlashDraftRingLayer> layers_;
 };
 

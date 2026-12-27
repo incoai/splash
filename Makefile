@@ -186,6 +186,13 @@ preflight: model-selection
 	@$(PYTHON) -m pip check >/dev/null
 	@TRANSFORMERS_VERBOSITY=error $(PYTHON) -c 'import server.server'
 
+# Match metalHistory's MTLMathModeSafe at BF16 rounding boundaries.
+$(METAL_BUILD)/decode/spine_history.air: PROD_METALFLAGS += -fmetal-math-mode=safe
+$(METAL_BUILD)/decode/spine_history.air: Makefile
+$(METAL_BUILD)/decode/spine_layer.air: PROD_METALFLAGS += -fmetal-math-mode=safe
+$(METAL_BUILD)/decode/spine_gdn.air: PROD_METALFLAGS += -fmetal-math-mode=safe
+$(METAL_BUILD)/decode/spine_bridge.air: PROD_METALFLAGS += -fmetal-math-mode=safe
+$(METAL_BUILD)/decode/spine_tail.air: PROD_METALFLAGS += -fmetal-math-mode=safe
 $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
@@ -359,6 +366,7 @@ ENGINE_MM_SOURCES := \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
+	runtime/model/DSpine2Metal.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \
@@ -387,6 +395,15 @@ $(ENGINE_BUILD)/%.o: runtime/%.cpp
 
 $(ENGINE_BUILD)/%.o: runtime/%.mm
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+SPINE_SOURCE := $(ENGINE_BUILD)/SpineGdn.hpp
+$(SPINE_SOURCE): dev/embed_spine_gdn.py $(shell find runtime/metal -name '*.metal' -o -name '*.h')
+	@mkdir -p $(dir $@)
+	python3 -B $< > $@.tmp
+	mv $@.tmp $@
+
+$(ENGINE_BUILD)/metal/MetalBackend.o $(ENGINE_INSTRUMENTED_METAL_OBJECT): $(SPINE_SOURCE)
+$(ENGINE_BUILD)/metal/MetalBackend.o $(ENGINE_INSTRUMENTED_METAL_OBJECT): ENGINE_OBJCXXFLAGS += -include $(SPINE_SOURCE)
 
 $(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \

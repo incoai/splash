@@ -700,10 +700,15 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
                                                      : listSplits(params, plan.layout.kvHeads,
                                                                   denseTileParts(plan.queryHeads, plan.layout));
-    graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
+    auto groups=plan.splitGroups(dispatch);
+    if (blocks.independentRows) {
+      if (blocks.locations || !plan.sparse || dispatch.sequences!=1) throw std::logic_error("strict sparse layout");
+      groups.x*=SPLASH_ATTENTION_LIST_ROWS;
+    }
+    graph.add(blocks.independentRows?"spine_"+splitPipeline:splitPipeline, std::move(split), params, groups, threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
-    graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
+    graph.add(blocks.independentRows?"spine_"+reducePipeline:reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
     if (!plan.sparse) graph.alsoBind(listed);
     return slot;
   };
@@ -820,7 +825,7 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
         SPLASH_ATTENTION_BLOCK_TOKENS;
     if (uint64_t{maskWords} * 32 < historyBlocks)
       throw std::invalid_argument("attention block masks narrower than their rows' history");
-    const uint32_t sequenceLists = kv::attentionLists(sequence.rows, blocks.listRows);
+    const uint32_t sequenceLists = blocks.independentRows ? rows.rows : kv::attentionLists(sequence.rows, blocks.listRows);
     lists = std::max(lists, uint64_t{blocks.list} + sequence.list + sequenceLists);
     widest = std::max(widest, sequenceLists);
     entries = std::max(entries, sequence.sequence + 1);
@@ -831,6 +836,13 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
   requireBytes(mask, uint64_t{rows.rows} * maskWords * sizeof(uint32_t), "attention block mask");
   requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
   requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");
+  if(blocks.independentRows){
+    // The strict split consumes one list per physical verification row.
+    params.list_rows = 1;
+    graph.add("spine_attention_block_lists",{mask,blocks.lists,blocks.counts,rows.layout,blocks.strictTree,blocks.rowMasks},params,
+              {widest,sequences.size(),1},{SPLASH_ATTENTION_BLOCK_LIST_THREADS,1,1});
+    return;
+  }
   graph.add("attention_block_lists", {mask, blocks.lists, blocks.counts, rows.layout}, params,
             {widest, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
 }

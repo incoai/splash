@@ -51,8 +51,12 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                 "warmup memory report is incomplete", actual);
   }
 
+  if (actual.hostDraftBytes > actual.draftWeightsBytes ||
+      actual.externalDraftBytes > actual.draftWeightsBytes - actual.hostDraftBytes ||
+      ((actual.hostDraftBytes || actual.externalDraftBytes) && actual.draftWeightsBytes > budget.draftWeightsBytes))
+    return fail(MemoryAuditError::CategoryExceedsPlan, "draft allocation exceeds plan", actual);
   // Weights and states have no bound of their own here; the reserves bound a buffer no category reports.
-  uint64_t categorized = actual.targetWeightsBytes + actual.draftWeightsBytes +
+  uint64_t categorized = actual.targetWeightsBytes + (actual.draftWeightsBytes - actual.hostDraftBytes - actual.externalDraftBytes) +
                          actual.visionWeightsBytes + actual.stateAllocatedBytes;
   struct Category {
     const char *name;
@@ -85,7 +89,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
             << " exceed planned bytes " << budget.streamedTableBytes;
     return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
   }
-  const uint64_t metalBudget = saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes);
+  const uint64_t metalBudget = saturatingSubtract(saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes), actual.hostDraftBytes);
   const uint64_t dynamic = actual.stateAllocatedBytes + actual.kvAllocatedBytes + actual.spilledKvHotBytes +
                            actual.spilledKvStagingBytes + actual.spilledKvTableBytes;
   // State and KV may take the held-back bytes the expert store has not grown into.
@@ -118,7 +122,9 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                 "reserves exceeds hard budget",
                 actual);
   }
-  if (backendUnclassified + deviceUntracked > reserves) {
+  if (actual.externalDraftBytes > deviceUntracked)
+    return fail(MemoryAuditError::BackendAccountingMismatch, "external draft exceeds device allocation", actual);
+  if (backendUnclassified + (deviceUntracked - actual.externalDraftBytes) > reserves) {
     return fail(
         MemoryAuditError::RuntimeReserveExceeded,
         "pipeline and runtime allocations exceed their explicit reserve",

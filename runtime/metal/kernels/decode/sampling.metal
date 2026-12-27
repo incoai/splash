@@ -1287,8 +1287,40 @@ kernel void draft_select_tree(
   }
 }
 
-// Packs the trees' best rows into a decode cycle's rows (VerifyRowsParams), each lane's in preorder, the likelier child
-// first, then the rows of no lane; a thread for each candidate row.
+// Single greedy lane. Match writeChainTree, excluding the first stop token.
+kernel void spine_chain_tree(device const uint *chain [[buffer(0)]],
+                             device uint *tokens [[buffer(1)]],
+                             device SplashTreeRow *tree [[buffer(2)]],
+                             device float2 *scores [[buffer(3)]],
+                             device uint *size [[buffer(4)]],
+                             device float *caps [[buffer(5)]],
+                             constant uint *params [[buffer(6)]]) {
+  uint n = 0;
+  for (; n <= params[1]; ++n) {
+    uint token = n ? chain[n - 1] : params[0];
+    if (n && stop_token(params + 2, token)) break;
+    tokens[n] = token;
+    tree[n] = {(2u << n) - 1u, ushort(n ? n - 1 : SPLASH_TREE_ROOT), ushort(n)};
+    scores[n] = float2(n ? -1.f : 1.f, 1.f);
+    caps[n] = 1.f;
+  }
+  *size = n;
+}
+
+// One threadgroup lays out a decode cycle's rows (VerifyRowsParams) from the
+// trees the selector grew, lane l's sizes[l] rows from row l *
+// SPLASH_TARGET_VERIFY_ROWS of tree_tokens, trees and scores: each lane's
+// rows, and its rows' tokens, tree rows and sources (the row of its lane's
+// tree each is), packed in lane order, and after them the rows of no lane,
+// each lane 0's anchor and no source (SPLASH_NO_TOKEN). A lane's rows are
+// numbered in preorder, the earlier-taken (likelier) child first, so that
+// the likeliest path of its tree lies on its first rows. A thread for each
+// of its lanes' verify block rows, so that every candidate row (a lane's rows
+// past its anchor) and every row of the step has one: every candidate row
+// ranks itself among the others in a thread of its own, the cap and floor
+// walk the ranks in one thread, and each row of the step is written in one;
+// one thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// Its arrays hold the most lanes'.
 kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device const SplashTreeRow *trees [[buffer(1)]],
                               device const float2 *scores [[buffer(2)]],

@@ -41,7 +41,10 @@ inline constexpr uint32_t kMaximumPageTableEntries = kv::pagesOf(kv::kMaximumPhy
 struct RuntimeGeometry final {
   QwenTargetGeometry target;
   DFlashDraftLayout draft;
-  // Set only for a target whose K/V spills to the SSD.
+  bool spine=false;
+  // The attention of a target whose K/V spills (ModelCapabilities::sparseKv),
+  // whose runtime reads it through the hot block cache and the history
+  // stream (RuntimeContext); none for K/V that stays in memory.
   std::optional<SparseKvShape> spilledKv;
   // The chunks of one prefill command, which share its most rows evenly.
   uint32_t prefillChunks = 1;
@@ -63,8 +66,9 @@ struct RuntimeGeometry final {
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
                                             bool joinsExperts = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
+    const auto ids=model.spine?std::span<const uint32_t>(DSpine2Layout::targetIds):draft.targetLayerIds();
     return from(model.descriptor, draft,
-                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
+                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, ids); },
                            model.target),
                 kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts);
   }
@@ -97,6 +101,7 @@ struct RuntimeGeometry final {
     target.shardedSelection = shardedSelection;
     target.hyperStreamElement = streamElement;
     result.draft = draft;
+    result.spine=descriptor.dspine2.has_value();
     result.target = std::move(target);
     result.target.kvLayout.format = kvFormat;
     result.target.stateLayout.format = stateFormat;
@@ -112,12 +117,12 @@ struct RuntimeGeometry final {
     } else if (!mixture) {
       result.prefillChunks = 2;
     }
-    if (!result.target.valid() || !result.draft.stateLayout().valid() ||
+    if (!result.target.valid() || (!result.spine && !result.draft.stateLayout().valid()) ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
         result.target.contextTokens() != descriptor.capabilities.maximumContextTokens ||
-        result.target.hiddenSize != result.draft.hiddenSize ||
+        (!result.spine && (result.target.hiddenSize != result.draft.hiddenSize ||
         result.target.vocabularySize != result.draft.vocabularySize ||
-        result.target.capturedHiddenSize() != result.draft.targetHiddenSize()) {
+        result.target.capturedHiddenSize() != result.draft.targetHiddenSize()))) {
       throw std::invalid_argument("invalid model runtime geometry");
     }
     result.layout = descriptor.target;
@@ -499,12 +504,12 @@ public:
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    if ((geometry.target.rotaryPairs && !target) || (!geometry.spine && !draft))
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                                geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
-    rotaryInverseFrequencies(geometry.draft.rotaryTheta, geometry.draftRotaryPairs(), {},
+    if (!geometry.spine) rotaryInverseFrequencies(geometry.draft.rotaryTheta, geometry.draftRotaryPairs(), {},
                              {draft, geometry.draftRotaryPairs()});
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
@@ -798,7 +803,7 @@ public:
   static uint64_t gateScratchBytes(const RuntimeGeometry &geometry,
                                   const ops::ExecutionPlans &operators) {
     // The target's dense FFN and the draft, which is always dense, use the one gate buffer in turn.
-    const uint64_t draft = operators.draftLinear().gateUpWorkspace(
+    const uint64_t draft = geometry.spine ? 0 : operators.draftLinear().gateUpWorkspace(
         {geometry.draft.intermediateSize, geometry.draft.hiddenSize},
         operators.draftStepRows(geometry.draft.longestBlock, geometry.target.lanes));
     uint64_t target = 0;

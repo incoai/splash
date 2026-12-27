@@ -416,6 +416,38 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual(self.hub.downloads, [REPO + "/" + weights.name])
         self.assertEqual(weights.read_bytes(), original)
 
+    def test_qwen4_dspine2_b8_component(self):
+        config = {
+            'architectures': ['Qwen4DSpine2DraftModel'],
+            'hidden_size': 2048, 'vocab_size': 248320, 'num_hidden_layers': 5,
+            'block_size': 8, 'num_proposals': 7,
+            'dspine2_config': {
+                'version': 2, 'block_size': 8, 'num_proposals': 7,
+                'target_layer_ids': [19, 23, 27, 31, 35],
+                'qsa_target_layers': [23, 27, 31, 35, 39],
+                'gdn_layer_map': [None, None, 34, 34, 38],
+                'gdn_modes': ['none', 'none', 'readonly', 'inblock_wy', 'inblock_wy'],
+            },
+        }
+        (self.repo / 'config.json').write_text(json.dumps(config))
+        write_safetensors(self.repo / 'model.safetensors', {'layer.weight': BF16})
+        self.assertEqual(components.fetch('draft', REPO, self.models), self.snapshot)
+
+    def test_dspine2_official_mixed_tensor_header(self):
+        root = Path(__file__).parents[1] / 'fixtures/model-configs/qwen4-35b-a3b'
+        header = (root / 'dspine2.header').read_bytes()
+        tensors = json.loads(header[8:])
+        size = max(t['data_offsets'][1] for n, t in tensors.items() if n != '__metadata__')
+        path = self.repo / 'model.safetensors'
+        with path.open('wb') as file:
+            file.write(header)
+            file.truncate(len(header) + size)  # sparse; only metadata is read
+        components._check_weights(path, 'draft', root / 'dspine2.json')
+        with path.open('r+b') as file:
+            file.write(header.replace(b'bridge.core_ids', b'bridge.fake_ids'))
+        with self.assertRaisesRegex(models.ModelError, 'bridge.fake_ids'):
+            components._check_weights(path, 'draft', root / 'dspine2.json')
+
     def test_target_weights_are_not_downloaded_as_a_draft(self):
         (self.repo / "config.json").write_text('{"architectures":["TargetModel"]}')
         (self.repo / "model.safetensors").write_bytes(b"base model")

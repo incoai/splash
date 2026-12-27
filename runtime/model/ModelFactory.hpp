@@ -26,6 +26,7 @@ class AneFfn;
 } // namespace splash::ops
 
 namespace splash::model {
+namespace spine_cpu { class DraftSession; }
 
 class KvBlockCache;
 class KvHistoryStream;
@@ -64,6 +65,7 @@ struct LoadedModel final {
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
   DFlashDraftWeights draft;
+  std::shared_ptr<spine_cpu::DraftSession> spine;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 

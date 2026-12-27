@@ -384,6 +384,15 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                    linear(step).plan(mixer.inputProjection, step.rows).input());
         // The mix just written is what the draft reads as the previous layer's output.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
+        if (b.spineTaps.sizeBytes()) {
+          constexpr std::array<unsigned,7> taps{20,24,28,32,34,36,38};
+          auto it=std::ranges::find(taps,index);
+          if (it!=taps.end()) {
+            const uint32_t slot=static_cast<uint32_t>(it-taps.begin());
+            ops::RowCopy::add(step.graph,b.normalized,{0,2048,0,geometry_.residualElement()},
+                              b.spineTaps,{0,7*2048,slot*2048},step.rows,2048);
+          }
+        }
         planOutputRows(step, index);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
@@ -392,6 +401,12 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+  if (b.anchorTrace.sizeBytes())
+    ops::RowCopy::add(step.graph,h.branch,{0,2048,0},b.anchorTrace,{3*index+1,2048,0},1,2048);
+  if (b.anchorTrace.sizeBytes()>=(214+40*8)*2048*2 && step.rows<=8)
+    ops::RowCopy::add(step.graph,h.branch,{0,2048,0},b.anchorTrace,{214+8*index,2048,0},step.rows,2048);
+  if (b.anchorTrace.sizeBytes() && b.anchorTrace.sizeBytes()>=214*2048*2 && step.rows>=5)
+    ops::RowCopy::add(step.graph,h.branch,{4,2048,0},b.anchorTrace,{174+index,2048,0},1,2048);
   // The mixer wrote its read rows alone, from row 0 on.
   addReadGather(step, h.streams, h.streams, geometry_.streamWidth(), geometry_.hyperStreamElement);
   addReadGather(step, h.weights, h.weights, geometry_.hyperConnections, ops::FloatOutput::Float32);
@@ -528,7 +543,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     sparse =
         sparse || ops::BlockIndexer::sparse(static_cast<uint32_t>(sequence.chunk.committed_tokens), sequence.rows, topBlocks);
   const metal::MetalBuffer allKeys = rowsOf<uint16_t>(h.qsaKeys, 0, step.rows, keyWidth);
-  if (sparse) {
+  if (sparse || (b.spineQueries.sizeBytes() && layer>=5)) {
     addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
                           b.linearScratch);
     ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
@@ -537,6 +552,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                   rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, b.laneRows,
                                   step.layoutRows());
+    if (b.spineQueries.sizeBytes() && layer>=5)
+      ops::RowCopy::add(step.graph,h.qsaQueries,{0,512,0},b.spineQueries,{0,2560,(layer-5)*512},step.rows,512);
   } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, allKeys, step.rows,
                                       b.linearScratch)) {
     ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
@@ -635,7 +652,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const metal::MetalBuffer blockKeys = rowsOf<uint16_t>(h.qsaBlockKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   const ops::IndexerBlocks pooled{step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
                                    step.laneBlocks.laneRecords, keys, step.auxiliary, steps_.qsaPendingOffset(layer)};
-  if (!sparse) {
+  if (!sparse && !(b.spineQueries.sizeBytes() && layer>=5)) {
     if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows,
                                  b.linearScratch))
       ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
@@ -652,8 +669,18 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                         rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs), queries, pooled,
                                         blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
                                         geometry_.ropeScaling.attentionFactor(), tree);
+  if (b.spineQueries.sizeBytes() && layer>=5)
+    ops::RowCopy::add(step.graph,queries,{0,512,0},b.spineQueries,{0,2560,(layer-5)*512},step.rows,512);
+  if (!sparse) return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   const metal::MetalBuffer rowMasks = rowsOf<uint32_t>(h.qsaRowMasks, 0, step.rows, 1);
-  const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
+  ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
+#ifndef SPLASH_RUNTIME_INSTRUMENTATION
+  if (geometry_.kvLayout.format==kv::Format::Nvfp4 && lanes==1 && step.rows>1 && step.rows<=8 && (b.spineTaps.sizeBytes() || std::getenv("SPLASH_SPINE_COMPARE_FLASH")) && !std::getenv("SPLASH_SPINE_UNION")) {
+    lists.independentRows=true;
+    lists.strictTree=d.tree;
+    lists.stride=topBlocks+kv::kVerifySlotBlocks;
+  }
+#endif
   ops::BlockIndexer::addTreeSelect(step.graph, queries, blockKeys, h.qsaScores,
                                    rowsOf<uint32_t>(h.qsaMask, 0, step.rows, h.maskWords), rowMasks, tree,
                                    h.qsaSelectScratch);

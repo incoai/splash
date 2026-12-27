@@ -200,11 +200,19 @@ inline void gdn_decode_prologue(
   }
 }
 
-// State rows lie as simdgroup_matrix products read them: a lane holds row fm, columns 8s + fn and the next of
-// each step s (sgmatrix::lane_map), so four lanes share a row.
-
-// A chain of up to this many rows advances the state in turn; any other tree reads the committed state.
+// Eight state rows of a value head in the layout of simdgroup_matrix products:
+// a lane holds row fm, columns 8s + fn and the next of each step s of sixteen
+// (sgmatrix::lane_map), so four lanes share a row and a row's sum over them is
+// two shuffles, where rows spread over a whole simdgroup took a reduction each.
+//
+// A chain of up to this many rows advances the state for its outputs; a longer
+// one, and every other tree, reads the committed state by products of eight
+// rows, which cost as much for one.
+#ifdef SPLASH_DIRECT_CHAIN_8
+constant constexpr uint kGdnDirectRead = 8;
+#else
 constant constexpr uint kGdnDirectRead = 4;
+#endif
 
 // The first column a lane holds of a state row. A lane of four pairs holds every fourth step: with all sixteen,
 // the fold alone lost values held in registers under shader validation.
@@ -264,6 +272,26 @@ inline void gdn_fold_rows(thread float2 (&state)[Steps], threadgroup const GdnPe
 template <uint HeadDim, uint Rows>
 inline void gdn_read_chain(thread float2 (&state)[HeadDim / 8], threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                            uint rows, uint value_dim, sgmatrix::Lane at) {
+#ifdef SPLASH_DIRECT_CHAIN_8
+  // A sibling starts from the committed state, never the preceding sibling.
+  // Replay only ancestors in increasing row order, as in single-row decode.
+  bool chain = true;
+  for (uint i=0;i<rows;++i) chain = chain && shared.paths[i] == (2u << i)-1u;
+  if (!chain) {
+    for (uint i=0;i<rows;++i) {
+      float2 branch[HeadDim / 8];
+      for (uint j=0;j<HeadDim/8;++j) branch[j]=state[j];
+      for (uint bits=shared.paths[i];bits;bits&=bits-1) {
+        uint t=ctz(bits);
+        gdn_advance_row(branch,shared.keys+t*HeadDim+at.fn,float(shared.values[value_dim*Rows+t]),
+                        shared.decay[t],float(shared.beta[t]));
+      }
+      float output=gdn_row_product(branch,shared.queries+i*HeadDim+at.fn);
+      if (at.fn==0) shared.rows[i*HeadDim+value_dim]=bfloat(output);
+    }
+    return;
+  }
+#endif
   for (uint token = 0; token < rows; ++token) {
     gdn_advance_row(state, shared.keys + token * HeadDim + at.fn, float(shared.values[value_dim * Rows + token]),
                     shared.decay[token], float(shared.beta[token]));
@@ -460,7 +488,11 @@ inline void gdn_decode_batch_phase(
       packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree,
       rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
   threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef SPLASH_DIRECT_CHAIN_8
+  const bool direct = rows <= kGdnDirectRead;
+#else
   const bool direct = rows <= kGdnDirectRead && gdn_decode_chain(shared, rows, lane);
+#endif
   if (!direct)
     gdn_decode_transform<HeadDim, Rows, Simdgroups>(shared, rows, lane, simd_group);
   gdn_decode_scan<HeadDim, Rows, State, Simdgroups>(state_in, state_out, shared, pending, rows, direct, group.x, lane,

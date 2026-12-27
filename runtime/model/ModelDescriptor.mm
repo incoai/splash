@@ -1,4 +1,6 @@
 #include "ModelDescriptor.hpp"
+#include "DSpine2Config.h"
+#include "DSpine2Weights.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
 #include "SafetensorsImage.hpp"
@@ -1196,14 +1198,23 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   else if (visionFormat == "gguf") visionSource = VisionSource::Gguf;
   else throw std::invalid_argument("unsupported vision source format: " + std::string(visionFormat));
   DFlashDraftLayout dflashLayout;
+  std::optional<DSpine2Layout> spine;
+  if ([draft[@"architectures"] isEqual:@[@"Qwen4DSpine2DraftModel"]]) {
+    const auto *qwen = std::get_if<Qwen4ExpLayout>(&*target);
+    if (!qwen || *qwen != kQwen4_35BLayout || targetSource != TargetSource::Gguf)
+      throw std::invalid_argument("DSpine2 requires the Qwen4-35B-A3B GGUF target");
+    spine = readDSpine2Layout(draft);
+  }
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
     validateTextConfig(text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
-    if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
-    if (draft) dflashLayout = readDraftLayout(draft, layout);
+    if (draft && !spine) {
+      if (layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
+      dflashLayout = readDraftLayout(draft, layout);
+    }
   }, *target);
   if (draft && stated(draft, @"quantization_config")) {
     NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");
@@ -1217,7 +1228,9 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
   ModelDescriptor result =
       makeModelDescriptor(std::move(name), *target, dflashLayout, vision, targetSource, visionSource);
-  // Sorted for lookup: an AutoRound export can have thousands of per-module overrides.
+  result.dspine2 = spine;
+  if (spine) result.stateLayout.draft={.contextWidth=2048,.spineTapRows=12};
+  // An AutoRound export can have thousands of per-module overrides.
   std::ranges::sort(schemes, {}, &gguf::IntegerScheme::module);
   result.integerSchemes = std::move(schemes);
   if (targetSource == TargetSource::Safetensors) result.oqh = readOqh(config, *target);
@@ -1267,8 +1280,9 @@ bool ModelDescriptor::valid() const noexcept {
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
       !targetKvLayout.valid() || !stateLayout.valid() ||
-      stateLayout.draft != draft.stateLayout() ||
-      vision.outputHiddenSize != draft.hiddenSize) {
+      (dspine2 ? (!qwen4 || *qwen4!=kQwen4_35BLayout || targetSource!=TargetSource::Gguf ||
+                   stateLayout.draft.spineTapRows!=12 || draft.targetLayerCount || lora)
+               : (stateLayout.draft != draft.stateLayout() || vision.outputHiddenSize != draft.hiddenSize))) {
     return false;
   }
   return std::visit(
@@ -1283,9 +1297,10 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
-               layout.hiddenSize == draft.hiddenSize &&
+               (dspine2 || (layout.hiddenSize == draft.hiddenSize &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
-               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
+               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers())) &&
+               // A family whose drafts choose the mask token holds its draft's.
                (!layout.draftChoosesMaskToken() ||
                 (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
                layout.kvLayout() == targetKvLayout &&
@@ -1497,10 +1512,14 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
     if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
+      throw std::invalid_argument("the model's root holds no draft/");
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
     result.sourceIdentity = std::move(sourceIdentity);
+    if (result.dspine2) {
+      const DSpine2Weights weights(root / "draft", SourceContents::Files);
+      if (std::filesystem::exists(root / "lora")) throw std::invalid_argument("DSpine2 does not support LoRA");
+    }
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
       // An adapted shared expert needs the dense SwiGLU path, which cannot run trellis projections.

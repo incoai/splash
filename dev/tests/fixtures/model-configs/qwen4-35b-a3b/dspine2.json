@@ -1,0 +1,121 @@
+{
+  "architectures": [
+    "Qwen4DSpine2DraftModel"
+  ],
+  "model_type": "qwen3",
+  "base_model_name_or_path": "Qwen/Qwen4-35B-A3B-FP8",
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "draft_vocab_size": 248320,
+  "max_position_embeddings": 1048576,
+  "initializer_range": 0.02,
+  "num_hidden_layers": 5,
+  "intermediate_size": 6144,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "tie_word_embeddings": false,
+  "has_embed_tokens": false,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 2,
+  "head_dim": 256,
+  "rope_theta": 10000000,
+  "partial_rotary_factor": 0.25,
+  "rope_scaling": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 0.25,
+    "rope_type": "default"
+  },
+  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 0.25,
+    "rope_type": "default"
+  },
+  "is_causal": true,
+  "block_size": 8,
+  "num_proposals": 7,
+  "torch_dtype": "bfloat16",
+  "dtype": "bfloat16",
+  "dflash_config": {
+    "block_size": 8,
+    "target_layer_ids": [
+      19,
+      23,
+      27,
+      31,
+      35
+    ],
+    "num_target_layers": 40,
+    "mask_token_id": 248077,
+    "mask_token": "<|MASK|>",
+    "attention_mode": "gqa",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "zero_draft_kv": true
+  },
+  "dspine2_config": {
+    "version": 2,
+    "block_size": 8,
+    "num_proposals": 7,
+    "target_layer_ids": [
+      19,
+      23,
+      27,
+      31,
+      35
+    ],
+    "qsa_target_layers": [
+      23,
+      27,
+      31,
+      35,
+      39
+    ],
+    "qsa_head_dim": 256,
+    "qsa_rotary_dim": 64,
+    "qsa_num_heads": 16,
+    "qsa_num_kv_heads": 2,
+    "qsa_use_qo_adapter": true,
+    "lexval_layers": [],
+    "use_sublayer_conv": true,
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "aux_fusion_rank": 512,
+    "ctx_slot_rank": 512,
+    "enable_clsm_gdn": true,
+    "gdn_layer_map": [
+      null,
+      null,
+      34,
+      34,
+      38
+    ],
+    "gdn_modes": [
+      "none",
+      "none",
+      "readonly",
+      "inblock_wy",
+      "inblock_wy"
+    ],
+    "gdn_use_conv_silu": true,
+    "clsm_use_sink_gate": true,
+    "clsm_gate_base_init": 0.15,
+    "enable_qsp_bridge": true,
+    "qsp_core_k": 8192,
+    "qsp_num_clusters": 1024,
+    "qsp_cluster_cap": 256,
+    "qsp_top_clusters": 2,
+    "qsp_translator_rank": 384,
+    "qsp_spine_dim": 512,
+    "qsp_num_heads": 8,
+    "qsp_enable_dynamic_clusters": true,
+    "qsp_enable_query_steer": true,
+    "qsp_enable_tail_innovation": true,
+    "tail_mode": "causal_dual",
+    "tail_intermediate_size": 2048,
+    "tail_num_heads": 16,
+    "k_sel": 2048,
+    "w_loc": 512,
+    "pass1_topk_cand": 1024,
+    "use_fp8_weights": true
+  }
+}

@@ -245,6 +245,11 @@ struct QwenTargetPrefillSequence final {
 };
 
 struct QwenTargetPrefillBuffers final {
+  metal::MetalBuffer spineTaps{};
+  metal::MetalBuffer spineQueries{};
+  metal::MetalBuffer anchorTrace{};
+  uint32_t comparisonRows=0;
+  // Split projections of the chunks the staged tile runs (LinearGguf.cpp).
   ops::LinearScratch linearScratch{};
   std::array<metal::MetalBuffer, 2> hidden;
   metal::MetalBuffer normalized;

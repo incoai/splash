@@ -690,6 +690,7 @@ struct ModelMemoryActual final {
   uint64_t sharedDecodeActualAllocatedBytes = 0;
   // The buffer through which a state goes to disk; zero without a disk tier.
   uint64_t stateStagingBytes = 0;
+  uint64_t nativeDraftMatrixBytes = 0;
 };
 
 struct ModelTelemetry final {

@@ -70,11 +70,13 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
 
 DFlashDraftRing::DFlashDraftRing(metal::MetalBackend &backend, std::shared_ptr<StateAllocationTracker> tracker,
                                  DraftStateLayout layout, std::string_view label)
-    : base_(backend, std::move(tracker), layout.ringBytes(), label), layers_(layout.layers) {
+    : layers_(layout.layers) {
+  if (layout.spineTapRows) return;
+  base_.emplace(backend, std::move(tracker), layout.ringBytes(), label);
   uint64_t cursor = 0;
   for (DFlashDraftRingLayer &layer : layers_)
     for (metal::MetalBuffer *tensor : {&layer.keys, &layer.values}) {
-      *tensor = backend.view(base_.buffer(), cursor, layout.tensorBytes());
+      *tensor = backend.view(base_->buffer(), cursor, layout.tensorBytes());
       cursor += layout.tensorBytes();
     }
 }

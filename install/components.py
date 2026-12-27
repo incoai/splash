@@ -107,14 +107,38 @@ def _files(repo, kind, prefix):
         return config, {weights}
 
     config = "config.json"
-    if models.read_json(repo.file(config)).get("architectures") != [
-        "DFlash2DraftModel"
-    ]:
-        raise models.ModelError(f"{repo.name} is not a DFlash2 draft")
+    draft = models.read_json(repo.file(config))
+    if draft.get("architectures") == ["Qwen4DSpine2DraftModel"]:
+        _check_dspine2(draft)
+        return config, upstream._weight_files(repo)
+    if draft.get("architectures") != ["DFlash2DraftModel"]:
+        raise models.ModelError(f"{repo.name} is not a DFlash2 draft or Qwen4 DSpine2 draft")
     weights = upstream._weight_files(repo)
     if upstream.DRAFT_MASK_EMBEDDING in repo.files:
         weights.add(upstream.DRAFT_MASK_EMBEDDING)
     return config, weights
+
+
+def _check_dspine2(draft):
+    # The b8 checkpoint uses separate auxiliary taps and QSA cache layers.
+    # Do not dispatch on dflash_config: both architectures can contain it.
+    spine = draft.get("dspine2_config")
+    if not isinstance(spine, dict) or draft.get("quantization_config") is not None:
+        raise models.ModelError("expected Qwen4 DSpine2-b8 configuration")
+    block = {"block_size": 8, "num_proposals": 7}
+    model = {**block, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5}
+    layout = {
+        **block,
+        "version": 2,
+        "target_layer_ids": [19, 23, 27, 31, 35],
+        "qsa_target_layers": [23, 27, 31, 35, 39],
+        "gdn_layer_map": [None, None, 34, 34, 38],
+        "gdn_modes": ["none", "none", "readonly", "inblock_wy", "inblock_wy"],
+    }
+    for section, expected in ((draft, model), (spine, layout)):
+        for key, value in expected.items():
+            if section.get(key) != value:
+                raise models.ModelError(f"unsupported Qwen4 DSpine2-b8 {key}")
 
 
 def _draft_types(config):
@@ -133,6 +157,26 @@ def _draft_types(config):
     return {"weight_packed": "U8", "weight_scale": "F16", "weight_offset": "F16"}
 
 
+def _spine_types():
+    types = {
+        'bridge.core_ids': 'I64', 'bridge.cluster_token_ids': 'I32',
+        'bridge.cluster_is_novel': 'BOOL', 'bridge.cluster_valid_mask': 'BOOL',
+        'layer_fusion_weights': 'F32',
+    }
+    for field in ('gate_biases', 'raw_inv_temp', 'read_res_scales', 'rec_gate_biases',
+                  'steer_scales', 'write_scales'):
+        types['bridge.' + field] = 'F32'
+    for i in range(5):
+        types[f'layers.{i}.qsa_reader.sink_logits'] = 'F32'
+        if i >= 2:
+            for field in ('base_scale', 's_down.bias', 's_down.weight'):
+                types[f'layers.{i}.clsm_gate.{field}'] = 'F32'
+        if i >= 3:
+            for field in ('A_log', 'dt_bias'):
+                types[f'layers.{i}.gdn_reader.{field}'] = 'F32'
+    return types
+
+
 def _check_weights(path, kind, config):
     # safe_open checks the header and payload bounds; only metadata is read.
     from safetensors import SafetensorError, safe_open
@@ -143,9 +187,10 @@ def _check_weights(path, kind, config):
             if not names:
                 raise models.ModelError(f"no tensors in {path.name}")
             if kind == "draft":
-                types = _draft_types(config)
+                spine = models.read_json(config).get('architectures') == ['Qwen4DSpine2DraftModel']
+                types = _spine_types() if spine else _draft_types(config)
                 for name in names:
-                    dtype = types.get(name.rpartition(".")[2], "BF16")
+                    dtype = types.get(name if spine else name.rpartition(".")[2], "BF16")
                     if file.get_slice(name).get_dtype() != dtype:
                         raise models.ModelError(
                             f"expected {dtype} for draft tensor {name} in {path.name}"

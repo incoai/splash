@@ -1,6 +1,7 @@
 #include "model/ModelSizing.hpp"
 
 #include "model/DraftCheckpoint.hpp"
+#include "model/DSpine2Weights.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
@@ -95,7 +96,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
-  result.draftBytes = draftImageBytes(root / "draft", descriptor.draft);
+  result.draftBytes = descriptor.dspine2 ? DSpine2Weights(root / "draft",SourceContents::Files).bytes() : draftImageBytes(root / "draft", descriptor.draft);
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));

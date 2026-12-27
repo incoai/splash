@@ -17,6 +17,8 @@
 #include "engine/Types.hpp"
 #include "metal/BackendInstrumentation.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/DSpine2Forward.hpp"
+#include "model/DSpine2Session.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvCopyRead.hpp"
 #include "model/KvHistoryStream.hpp"
@@ -7132,7 +7134,7 @@ int main(int argc, char **argv) {
       } else fail("unknown model-runtime-oracle option");
     }
     metal::MetalBackend backend(argv[1]);
-    if (siblingsOnly) BackendInstrumentation::stageExpertTiles(backend);
+    if (siblingsOnly || std::getenv("SPLASH_TEST_SPINE_STAGED")) BackendInstrumentation::stageExpertTiles(backend);
     const auto &device = backend.capabilities();
     if (const auto error = device.validationError())
       fail(*error);
@@ -7168,6 +7170,17 @@ int main(int argc, char **argv) {
     loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
     model::LoadedModel model =
         model::loadModel(backend, modelRoot, descriptor, loadOptions);
+    if (model.spine && std::getenv("SPLASH_TEST_SPINE_LOAD_ONLY")) {
+      require(!model.draft.layout.targetLayerCount && !descriptor.stateLayout.draft.ringBytes() &&
+              descriptor.stateLayout.draft.windowBytes()==98304,"unexpected DSpine2 state layout");
+      model::spine_cpu::DraftInputs cold;
+      cold.anchor=12345;
+      auto result=model.spine->propose(cold);
+      std::array<uint32_t,7> expected{42064,7701,198,91,220,17,735};
+      for (size_t i=0;i<7;++i) require(result[i].token==expected[i],"independent draft mismatch");
+      std::cout<<"PASS independent DSpine2 load bytes="<<model.spine->bytes()<<" taps=98304 rings=0 cold tokens=7\n";
+      return 0;
+    }
     if (loadOptions.streamedTableBytes)
       std::cout << "ple_memory=" << (model.streamedTable() ? "streamed" : "ignored") << '\n';
     ops::ExecutionPlans operators(backend.capabilities(), descriptor.activations(ops::Int8Activations::On));
@@ -7422,7 +7435,7 @@ int main(int argc, char **argv) {
       return 0;
     }
 
-    requireWeightReadsAreTheStoresAlone(executor, model, targetTokens->productionSeed);
+    if (!model.spine) requireWeightReadsAreTheStoresAlone(executor, model, targetTokens->productionSeed);
     const std::vector<uint32_t> &samplingSeedTokens = targetTokens->samplingSeed;
     if (prefillGroupsOnly) {
       requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
@@ -7452,6 +7465,227 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> prompt129 = prompt128;
     prompt129.push_back(samplingSeedTokens[128 % samplingSeedTokens.size()]);
     const std::vector<uint32_t> pageTable = pageRange(0, 8);
+    if (model.spine || std::getenv("SPLASH_TEST_FLASH_TIMING")) {
+      const unsigned rounds=std::getenv("SPLASH_TEST_REPEAT")?4:1;
+      for (unsigned round=0;round<rounds;++round) for (unsigned length:{128u,31u,65u}) {
+        std::vector<uint32_t> prompt(length);
+        for (unsigned i=0;i<length;++i) prompt[i]=samplingSeedTokens[(i+(length==128?0:length))%samplingSeedTokens.size()];
+        auto run=[&](unsigned width) {
+          model::RuntimeInstrumentation::forceStepRows(executor,width);
+          auto req=makeRequest(width,prompt,16);
+          beginCold(executor,req,0);
+          auto pre=prefillChunk(executor,width,0,prompt,pageTable);
+          require(pre.firstToken.has_value(),"missing DSpine2 anchor");
+          std::vector<uint32_t> tokens;
+          unsigned accepted=0;
+          auto started=std::chrono::steady_clock::now();
+          while (tokens.size()<16) {
+            auto step=decodeOne(executor,width,length+tokens.size(),pageTable);
+            require(step.failure.empty() && !step.outputTokens.empty(),"independent decode failed");
+            accepted+=step.acceptedDraftTokens;
+            tokens.insert(tokens.end(),step.outputTokens.begin(),step.outputTokens.end());
+            if (step.finished) break;
+          }
+          auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+          executor.end(width);
+          require(tokens.size()==16 && (width==1?accepted==0:accepted>0),"unexpected DSpine2 acceptance");
+          require(tokens.front()==*pre.firstToken,"prefill token missing from decode");
+          std::cout<<"round="<<round<<" prompt="<<length<<" width="<<width<<" accepted="<<accepted<<" seconds="<<seconds<<" tps="<<(tokens.size()-1)/seconds<<std::endl;
+          return tokens;
+        };
+        auto single=run(1);
+        require(run(8)==single,"eight-row vs single-row greedy mismatch");
+        std::cout<<"PASS "<<(model.spine?"DSpine2":"DFlash2")<<" prompt="<<length<<" tokens=16"<<std::endl;
+      }
+      return 0;
+    }
+    if (const char *draftPath = std::getenv("SPLASH_TEST_DSPINE2")) {
+      const char *first=std::getenv("SPLASH_TEST_TARGET_FIRST");
+      const char *second=std::getenv("SPLASH_TEST_TARGET_SECOND");
+      require(first && second,"DSpine2 oracle requires both UD-Q4_K_M shards");
+      model::RuntimeInstrumentation::loadSpine(executor,draftPath,{first,second});
+      std::vector<std::array<uint32_t,7>> chains;
+      std::vector<std::vector<uint8_t>> cells, tapes, kv;
+      std::vector<uint32_t> paths;
+      std::vector<uint16_t> singleTrace;
+      std::vector<uint8_t> referenceGdn;
+      std::array<std::vector<uint8_t>,16> folded,ple;
+      std::array<std::vector<float>,16> anchorKv;
+      auto generate=[&](uint64_t id,bool spine,std::span<const uint32_t> expected={}) {
+        if (id==2) { chains.clear(); cells.clear(); tapes.clear(); kv.clear(); paths.clear(); }
+        model::RuntimeInstrumentation::forceStepRows(executor,id==3?1:8);
+        auto req=makeRequest(id,prompt128,16);
+        // Whole-page snapshots include unwritten tail slots. Start replay from identical bytes.
+        if (id==2 || id==7) pages.clearPages(pageTable);
+        beginCold(executor,req,0);
+        if (id==5 || id==6 || id==8 || id==9) {
+          std::array<uint32_t,7> padding{};
+          padding.fill(id==6?5678:12345);
+          model::RuntimeInstrumentation::fixedTargetChain(executor,id,padding,id==8?3:id==9?4:7);
+        }
+        if (spine) model::RuntimeInstrumentation::enableSpine(executor,id);
+        auto pre=prefillChunk(executor,id,0,prompt128,pageTable);
+        require(pre.firstToken.has_value(),"expected pending anchor");
+        std::vector<uint32_t> emitted;
+        unsigned cycles=0;
+        while (emitted.size()<16) {
+          auto position=prompt128.size()+emitted.size();
+          if (id==7) {
+            auto taps=model::RuntimeInstrumentation::takeSpine(executor,id);
+            model::RuntimeInstrumentation::stageSpine(executor,id,taps,chains.at(cycles));
+          } else if (id==4 && cycles<2) {
+            auto taps=model::RuntimeInstrumentation::takeSpine(executor,id);
+            std::array<uint32_t,7> bad{};
+            const unsigned keep=cycles?3:0;
+            auto next=expected.subspan(emitted.size()+1);
+            std::copy_n(next.begin(),keep,bad.begin());
+            bad[keep]=(next[keep]+1)%248320;
+            model::RuntimeInstrumentation::stageSpine(executor,id,taps,bad);
+          } else if (spine) {
+            auto item=withRevision({id,position,0,pageTable});
+            auto proposed=model::RuntimeInstrumentation::proposeSpine(executor,item);
+            if (id==2) chains.push_back(proposed);
+            std::cout<<"DSpine2 position="<<position<<" first="<<proposed[0]<<'\n';
+          }
+          auto result=decodeOne(executor,id,position,pageTable);
+          // The cycle's output cell has folded the previous path, not this
+          // cycle's pending tape. Compare it at the same logical anchor.
+          if (prompt128.size()==31 && (id==3 || id==2)) {
+            auto &cell=states.current(0);
+            auto offset=emitted.size();
+            auto gdn=bytesOf(cell.recurrentLayers.at(6));
+            auto conv=bytesOf(cell.convolutionLayers.at(6));
+            gdn.insert(gdn.end(),conv.begin(),conv.end());
+            // PLE commits immediately, so the matched prefix is in the old parity.
+            auto aux=bytesOf(states.next(0).auxiliary);
+            model::spine_cpu::QsaHistory history;
+            for (unsigned l=0;l<10;++l) {
+              auto planes=pages.layerSpans(pageTable.at(position/32),l);
+              auto bytes=[&](unsigned i){return std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(planes[i].data()),planes[i].size());};
+              history.append({format,pages.layout().valuesTokenMajor,bytes(0),bytes(2),bytes(1),bytes(3)},position%32);
+            }
+            auto &v=history.keys;
+            v.insert(v.end(),history.values.begin(),history.values.end());
+            if (id==3) {
+              folded.at(offset)=std::move(gdn); ple.at(offset)=std::move(aux); anchorKv.at(offset)=std::move(v);
+            } else {
+              std::cout<<"anchor="<<position<<" folded="<<(folded.at(offset)==gdn)<<" ple="<<(ple.at(offset)==aux)<<" kv="<<(anchorKv.at(offset)==v)<<'\n';
+              require(folded.at(offset)==gdn && ple.at(offset)==aux && anchorKv.at(offset)==v,"anchor state mismatch");
+            }
+          }
+          if (id==2 || id==7) {
+            const auto &cell=states.current(0);
+            auto path=states.metadata(0).pendingPath;
+            std::vector<uint8_t> planes;
+            for (unsigned p=0;p<(position+8+31)/32;++p)
+              for (auto slab:pages.spans(pageTable.at(p))) {
+                auto *ptr=reinterpret_cast<const uint8_t *>(slab.data());
+                planes.insert(planes.end(),ptr,ptr+slab.size());
+              }
+            if (id==2) {
+              cells.push_back(bytesOf(cell.stateBase)); tapes.push_back(bytesOf(cell.tape));
+              kv.push_back(std::move(planes)); paths.push_back(path);
+            } else {
+              require(paths.at(cycles)==path,"fixed chain retained mask mismatch");
+              require(cells.at(cycles)==bytesOf(cell.stateBase),"fixed chain GDN cell mismatch");
+              require(tapes.at(cycles)==bytesOf(cell.tape),"fixed chain tape mismatch");
+              require(kv.at(cycles)==planes,"fixed chain page mismatch");
+            }
+          }
+          if (!cycles) {
+            auto trace=model::RuntimeInstrumentation::anchorTrace(executor,id);
+            if (prompt128.size()==31) {
+              auto &cell=states.current(0);
+              auto tape=bytesOf(cell.tape);
+              auto layer=std::span(tape).subspan(6*states.layout().target.tapeLayerBytes(),states.layout().target.tapeLayerBytes());
+              std::vector<uint8_t> snapshot;
+              auto check=[&](const char *name,std::span<const uint8_t> data) {
+                if (id==5 || id==8 || id==9) {
+                  auto diff=std::mismatch(data.begin(),data.end(),referenceGdn.begin()+snapshot.size());
+                  std::cout<<"GDN8 run="<<id<<' '<<name<<" equal bytes="<<diff.first-data.begin()<<'/'<<data.size()<<'\n';
+                }
+                snapshot.insert(snapshot.end(),data.begin(),data.end());
+              };
+              check("conv-history",bytesOf(cell.convolutionLayers.at(6)));
+              check("state",bytesOf(cell.recurrentLayers.at(6)));
+              check("packed",{reinterpret_cast<const uint8_t *>(trace.data()+165*2048),12352*2});
+              check("conv-input",layer.first(8192*2));
+              check("key",layer.subspan(gdn_tape_kv_offset(8192),2048*2));
+              check("value",layer.subspan(gdn_tape_kv_offset(8192)+2048*2,4096*2));
+              check("decay",layer.subspan(gdn_tape_decay_offset(8192,6144),32*4));
+              check("beta",layer.subspan(gdn_tape_beta_offset(8192,6144,32),32*2));
+              check("hidden",{reinterpret_cast<const uint8_t *>(trace.data()+172*2048),4096*2});
+              if (id==3) referenceGdn=std::move(snapshot);
+            }
+            if (id==3) singleTrace=trace;
+            else if (prompt128.size()==31) {
+              for (auto [off,n]:{std::pair{160*2048,8192},std::pair{164*2048,256}}) {
+                auto diff=std::mismatch(trace.begin()+off,trace.begin()+off+n,singleTrace.begin()+off);
+                std::cout<<"hyper run="<<id<<" matching="<<diff.first-trace.begin()-off<<"/"<<n<<'\n';
+              }
+              for (unsigned stage=0;stage<4;++stage) for (unsigned l=0;l<40;++l) {
+                auto off=(stage==3?120+l:3*l+stage)*2048;
+                auto diff=std::mismatch(trace.begin()+off,trace.begin()+off+2048,singleTrace.begin()+off);
+                if (diff.first!=trace.begin()+off+2048) {
+                  std::cout<<"trace run="<<id<<" stage="<<stage<<" layer="<<l<<" col="<<diff.first-trace.begin()-off<<" bits="<<*diff.first<<" vs "<<*diff.second<<'\n';
+                  break;
+                }
+              }
+            }
+            auto logits=model::RuntimeInstrumentation::lastLogits(executor,0).first(248320);
+            std::cout<<"first logits run="<<id<<" comma="<<logits[11]<<" period="<<logits[13]<<'\n';
+          }
+          require(result.failure.empty() && !result.outputTokens.empty(),"DSpine2 oracle decode failed");
+          std::cout<<"run="<<id<<" position="<<position<<" accepted="<<result.acceptedDraftTokens<<" emitted="<<result.outputTokens.size()<<'\n';
+          if (id==4 && cycles<2) require(result.outputTokens.size()==(cycles?4u:1u),"unexpected rejection boundary");
+          ++cycles;
+          emitted.insert(emitted.end(),result.outputTokens.begin(),result.outputTokens.end());
+          if (result.finished) break;
+        }
+        executor.end(id);
+        std::cout<<"output run="<<id<<":";
+        for (auto token:emitted) std::cout<<' '<<token;
+        std::cout<<'\n';
+        require(cycles>=2,"test needs a second cycle after a retained path");
+        return emitted;
+      };
+      const auto baseline=generate(1,false);
+      const auto actual=generate(2,true);
+      require(baseline==actual,"DSpine2 greedy mismatch against DFlash2");
+      require(generate(3,false)==actual,"single-row target mismatch");
+      require(actual.size()==16,"expected full oracle output");
+      require(generate(4,true,baseline)==actual,"DSpine2 rejection replay mismatch");
+      std::cout<<"PASS DSpine2 target-verified greedy tokens="<<actual.size()<<'\n';
+      bool matches=true;
+      for (unsigned length:{31u,65u}) {
+        prompt128.resize(length);
+        for (unsigned i=0;i<length;++i) prompt128[i]=samplingSeedTokens[(i+length)%samplingSeedTokens.size()];
+        const auto single=generate(3,false);
+        if (length==31) {
+          for (auto id:{8,9}) {
+            const auto trial=generate(id,false);
+            require(trial==single,"GDN chain threshold mismatch");
+            std::cout<<"chain rows="<<id-4<<" single prefix="<<std::ranges::mismatch(trial,single).in1-trial.begin()<<'\n';
+          }
+        }
+        const auto flash=generate(1,false);
+        const auto spine=generate(2,true);
+        require(generate(7,true)==spine,"fixed chain replay mismatch");
+        const auto fixed=generate(5,false);
+        const auto alternate=generate(6,false);
+        std::cout<<"fixed prompt="<<length<<" padding prefix="<<std::ranges::mismatch(fixed,alternate).in1-fixed.begin()
+                 <<" spine prefix="<<std::ranges::mismatch(fixed,spine).in1-fixed.begin()<<'\n';
+        if (spine!=flash || spine!=single || fixed!=single || alternate!=single) {
+          matches=false;
+          std::cout<<"FAIL prompt="<<length<<" spine vs flash prefix="<<std::ranges::mismatch(spine,flash).in1-spine.begin()
+                   <<" flash vs single prefix="<<std::ranges::mismatch(flash,single).in1-flash.begin()<<'\n';
+          continue;
+        }
+        std::cout<<"PASS resident DSpine2 prompt="<<length<<" tokens="<<single.size()<<'\n';
+      }
+      require(matches,"multi-prompt greedy mismatch");
+      return 0;
+    }
     EngineRequest request = makeRequest(1, prompt128, 16);
     beginCold(executor, request, 0);
     prefillChunk(executor, 1, 0, prompt128, pageTable);

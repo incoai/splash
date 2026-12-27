@@ -142,6 +142,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
   const auto &draft = geometry.draft;
+  if (!geometry.spine)
   for (const ops::ProjectionShape projection :
        {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
     linear.include(operators.draftLinear().scratchSize(projection, rows));
@@ -203,8 +204,8 @@ std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
   std::array<uint64_t, decodeTensorCount> result{};
-  const uint32_t block = operators.draftBlockRows(geometry.draft.longestBlock, 1);
-  const auto draftWorkspace = operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape(block));
+  const uint32_t block = geometry.spine ? kDraftRows : operators.draftBlockRows(geometry.draft.longestBlock, 1);
+  const auto draftWorkspace = geometry.spine ? ops::DraftAttentionWorkspace{} : operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape(block));
   const auto samplingWorkspace = ops::Sampling::workspace(kDecodeRows);
   const auto selectorWorkspace = ops::DraftSelector::workspace(block - 1);
   auto put = [&](DecodeTensor tensor, uint64_t bytes) { result[static_cast<uint32_t>(tensor)] = bytes; };
@@ -219,7 +220,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::ContextKv,
       bytesFor<uint16_t>(r * geometry.draft.contextKvSize()));
   put(DecodeTensor::CapturedTargetHidden,
-      bytesFor<uint16_t>(r * geometry.draft.targetHiddenSize()));
+      bytesFor<uint16_t>(r * geometry.target.capturedHiddenSize()));
   put(DecodeTensor::DraftQueryKeys, draftWorkspace.queryKeysBytes);
   put(DecodeTensor::DraftQueryValues, draftWorkspace.queryValuesBytes);
   // One table per lane serves the verify block, the draft and its context commit, which all use a prefix of it.
@@ -309,6 +310,7 @@ ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, bool fr
 } // namespace
 
 uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators, uint32_t lanes) {
+  if (geometry.spine) return lanes;
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
   const uint32_t rows = lanes * operators.draftBlockRows(d.longestBlock, lanes);
@@ -359,6 +361,7 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   // The vocabulary head, shared with the draft, is among the target's projections.
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
+  if (geometry.spine) return result;
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
