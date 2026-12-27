@@ -469,7 +469,7 @@ private struct ConversationView: View {
     private func page(_ conversation: Conversation) -> TranscriptPage {
         let server = state.server
         let askAgain = TranscriptPage.AskAgain(enabled: server.answers && state.chats.streaming == nil,
-                                               help: L("Ask %@ Again", server.model.map(state.displayName(of:)) ?? L("the model")))
+                                               help: server.model.map { L("Ask %@ Again", state.displayName(of: $0)) } ?? L("Ask Again"))
         return TranscriptPage(conversation, askAgain: askAgain, name: state.displayName(of:))
     }
 }
