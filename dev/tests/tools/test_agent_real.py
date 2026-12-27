@@ -98,6 +98,95 @@ class AgentRunnerTests(unittest.TestCase):
             with self.subTest(parsed=parsed):
                 self.assertEqual(agent.pi_completed(parsed), expected)
 
+    def test_dsh_counts_only_completed_bash_results(self):
+        for status in ("completed", "error"):
+            with self.subTest(status=status):
+                parsed = [
+                    {
+                        "type": "tool_call",
+                        "callId": "c1",
+                        "tool": "bash",
+                        "input": {"command": agent.TEST_COMMAND},
+                    },
+                    {
+                        "type": "tool_result",
+                        "callId": "unknown",
+                        "status": "completed",
+                    },
+                    {
+                        "type": "tool_result",
+                        "callId": "c1",
+                        "status": status,
+                    },
+                ]
+                self.assertEqual(
+                    agent.executed_commands("dsh", parsed),
+                    [] if status == "error" else [agent.TEST_COMMAND],
+                )
+
+    def test_dsh_completion_requires_completed_final_text(self):
+        def final(reason, text):
+            return {"type": "final", "reason": reason, "text": text}
+
+        completed = {"kind": "completed"}
+        for parsed, expected in (
+            ([final(completed, "Done")], True),
+            ([final(completed, " ")], False),
+            ([final({"kind": "error"}, "partial")], False),
+            ([final(None, "Done")], False),
+            ([{"type": "status", "phase": "turn_end"}], False),
+        ):
+            with self.subTest(parsed=parsed):
+                self.assertEqual(agent.dsh_completed(parsed), expected)
+
+    def test_dsh_compaction_reads_the_selected_plain_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = agent.ClientRun(
+                "dsh", "/bin/dsh", Path(directory) / "run", "test-model", 102400, 10, []
+            )
+            runner.session = "session-selected"
+            sessions = runner.dsh_home / "sessions/project"
+            sessions.mkdir(parents=True)
+            record = {
+                "type": "compaction/end",
+                "seq": 9,
+                "data": {"compactionId": "c1"},
+            }
+            failed = {
+                "type": "compaction/end",
+                "seq": 10,
+                "data": {"error": "failed"},
+            }
+            (sessions / "session-selected").mkdir()
+            (sessions / "session-selected/session.v4.jsonl").write_text(
+                "\n".join(
+                    json.dumps(row)
+                    for row in (
+                        {"type": "session", "id": "session-selected"},
+                        record,
+                        failed,
+                    )
+                )
+                + "\n"
+            )
+            (sessions / "session-other").mkdir()
+            (sessions / "session-other/session.v4.jsonl").write_text(
+                json.dumps({"type": "session", "id": "session-other"})
+                + "\n"
+                + json.dumps(record)
+                + "\n"
+            )
+            self.assertEqual(
+                runner.compaction(),
+                [
+                    {
+                        "type": "compaction/end",
+                        "seq": 9,
+                        "file": str(sessions / "session-selected/session.v4.jsonl"),
+                    }
+                ],
+            )
+
     def test_pi_compaction_reads_the_selected_saved_session(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = agent.ClientRun(
@@ -802,11 +891,14 @@ class AgentRunnerTests(unittest.TestCase):
                 ):
                     runner = agent.ClientRun.__new__(agent.ClientRun)
                     runner.name, runner.path = name, f"/test/{name}"
+                    runner.folder = Path(directory) / "run"
+                    runner.folder.mkdir()
                     runner.model, runner.context = "Actual-model", 102400
                     runner.input_modalities = ["text"]
                     runner.workspace = Path("/test/project")
                     runner.codex_home = Path(directory) / "codex-home"
                     runner.pi_home = Path(directory) / "pi-agent"
+                    runner.dsh_home = Path(directory) / "dsh-home"
                     runner.opencode_data = Path(directory) / "opencode-data"
                     runner.hermes_profile = "splash-test-0123abcd"
                     runner.session = session
@@ -824,6 +916,7 @@ class AgentRunnerTests(unittest.TestCase):
                     state = {
                         "pi": {"PI_CODING_AGENT_DIR": str(runner.pi_home)},
                         "codex": {"CODEX_HOME": str(runner.codex_home)},
+                        "dsh": {"DSH_HOME": str(runner.dsh_home)},
                         "opencode": {"XDG_DATA_HOME": str(runner.opencode_data)},
                     }.get(name, {})
                     self.assertEqual(env["PWD"], "/test/project")
@@ -865,6 +958,17 @@ class AgentRunnerTests(unittest.TestCase):
                         expected = ["--print", "--mode", "json"]
                         if session:
                             expected += ["--session", session]
+                        self.assertEqual(argv[1:], expected)
+                    if name == "dsh":
+                        expected = [
+                            "headless",
+                            "--patch",
+                            str(runner.folder / "dsh-session.yml"),
+                            "--json",
+                        ]
+                        if session:
+                            expected += ["--session-id", session]
+                        expected += ["-"]
                         self.assertEqual(argv[1:], expected)
                     if name == "hermes":
                         expected = ["chat", "--oneshot", "--query-file", "-"]

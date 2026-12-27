@@ -2,13 +2,14 @@ import Foundation
 
 /// The coding agents `splash AGENT --port PORT` connects to the served model.
 enum Agent: String, CaseIterable, Identifiable {
-    case claude, codex, opencode, hermes, pi
+    case claude, codex, dsh, opencode, hermes, pi
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .claude: "Claude Code"
         case .codex: "Codex"
+        case .dsh: "DeepSeek Harness"
         case .opencode: "OpenCode"
         case .hermes: "Hermes"
         case .pi: "Pi"

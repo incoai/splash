@@ -2559,6 +2559,12 @@ struct ModelFamilyTests {
 }
 
 struct AgentTests {
+    /// DeepSeek Harness sits third, after Claude Code and Codex, under its full name.
+    @Test func listsDeepSeekHarnessAfterCodexAndClaudeCode() {
+        #expect(Agent.allCases.map(\.rawValue) == ["claude", "codex", "dsh", "opencode", "hermes", "pi"])
+        #expect(Agent.dsh.title == "DeepSeek Harness")
+    }
+
     /// An agent's command line runs this runtime's `splash` on the server's port, each word quoted
     /// for the shell that types it.
     @Test func runsThisRuntimesSplashOnTheServersPort() {
@@ -2566,6 +2572,7 @@ struct AgentTests {
         let command = Agent.claude.command(runtime: runtime, port: 8100)
         #expect(command.hasPrefix(#"'/opt/it'\''s splash/.venv/bin/python' '-I' '-B' '-u'"#))
         #expect(command.hasSuffix(#"'claude' '--port' '8100'"#))
+        #expect(Agent.dsh.command(runtime: runtime, port: 8100).hasSuffix(#"'dsh' '--port' '8100'"#))
     }
 
     /// An agent opens in a new terminal of the drawer, which shows, in the agents' folder.

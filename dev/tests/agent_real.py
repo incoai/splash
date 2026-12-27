@@ -47,6 +47,7 @@ RAN_TESTS = re.compile(r"\bpython[\d.]*\s+-m\s+unittest\b")
 INSTALLED_CLIENT_TESTS = {
     "opencode": "InstalledOpenCodeTests",
     "codex": "InstalledCodexTests",
+    "dsh": "InstalledDshTests",
     "pi": "InstalledPiTests",
 }
 
@@ -167,6 +168,15 @@ def executed_commands(name, parsed, messages=(), turns=()):
                 and event.get("toolCallId") in calls
             ):
                 commands.append(calls[event["toolCallId"]])
+        if name == "dsh":
+            if event.get("type") == "tool_call" and event.get("tool") == "bash":
+                calls[event["callId"]] = event.get("input", {}).get("command", "")
+            if (
+                event.get("type") == "tool_result"
+                and event.get("status") == "completed"
+                and event.get("callId") in calls
+            ):
+                commands.append(calls[event["callId"]])
         if name == "codex" and event.get("type") == "item.completed":
             item = event.get("item", {})
             if item.get("type") == "command_execution" and item.get("exit_code") == 0:
@@ -204,6 +214,16 @@ def pi_completed(parsed):
             block.get("text", "").strip() for block in messages[-1].get("content", [])
         )
         and any(event.get("type") == "agent_end" for event in parsed)
+    )
+
+
+def dsh_completed(parsed):
+    """DeepSeek Harness's headless run ended on a completed turn with text."""
+    finals = [event for event in parsed if event.get("type") == "final"]
+    return bool(
+        finals
+        and (finals[-1].get("reason") or {}).get("kind") == "completed"
+        and finals[-1].get("text", "").strip()
     )
 
 
@@ -629,6 +649,7 @@ class ClientRun:
         self.phases = []
         self.codex_home = (folder / "codex-home").resolve()
         self.pi_home = (folder / "pi-agent").resolve()
+        self.dsh_home = (folder / "dsh-home").resolve()
         self.opencode_data = (folder / "opencode-data").resolve()
         # A profile of the developer's own Hermes root: Hermes takes any other
         # home for a root of its own, where it would install its tools and to
@@ -678,6 +699,22 @@ class ClientRun:
             arguments = ["--print", "--mode", "json"]
             if self.session:
                 arguments += ["--session", self.session]
+        elif self.name == "dsh":
+            # Read DSH's native session log after the run; its default
+            # compression needs zstd, which the harness does not ship.
+            session_patch = self.folder / "dsh-session.yml"
+            session_patch.write_text(
+                "- id: session-persistence-jsonl\n"
+                "  config:\n"
+                f"    root: {json.dumps(str(self.dsh_home / 'sessions'))}\n"
+                "    compression: none\n"
+                "- id: session-title-llm\n"
+                "  disabled: true\n"
+            )
+            arguments = ["headless", "--patch", str(session_patch), "--json"]
+            if self.session:
+                arguments += ["--session-id", self.session]
+            arguments += ["-"]
         else:
             arguments = ["chat", "--oneshot", "--query-file", "-"]
             if self.session:
@@ -700,6 +737,8 @@ class ClientRun:
                 environment["CODEX_HOME"] = str(self.codex_home)
             case "opencode":
                 environment["XDG_DATA_HOME"] = str(self.opencode_data)
+            case "dsh":
+                environment["DSH_HOME"] = str(self.dsh_home)
         argv, env = clients.command(
             self.name,
             self.path,
@@ -840,8 +879,17 @@ class ClientRun:
         for e in parsed:
             if self.name == "pi" and e.get("type") == "session":
                 self.session = e.get("id", self.session)
+            if self.name == "dsh" and e.get("type") == "session":
+                self.session = e.get("sessionId", self.session)
             self.session = e.get(
-                "session_id", e.get("sessionID", e.get("thread_id", self.session))
+                "session_id",
+                e.get(
+                    "sessionID",
+                    e.get(
+                        "sessionId",
+                        e.get("thread_id", self.session),
+                    ),
+                ),
             )
         messages = (
             [m for m in self.hermes_messages() if m["id"] > previous_message]
@@ -949,6 +997,11 @@ class ClientRun:
                     raise AgentFailure(
                         "Pi did not finish its user turn with assistant text"
                     )
+            elif self.name == "dsh":
+                if not dsh_completed(parsed):
+                    raise AgentFailure(
+                        "DeepSeek Harness did not finish its turn with assistant text"
+                    )
             else:
                 if any(e.get("type") == "error" for e in parsed):
                     raise AgentFailure("OpenCode reported a request error")
@@ -1003,6 +1056,23 @@ class ClientRun:
                 for entry in events(path.read_text())
                 if entry.get("type") == "compaction"
             ]
+        if self.name == "dsh":
+            found = []
+            for path in (self.dsh_home / "sessions").rglob("session*.jsonl"):
+                records = events(path.read_text(errors="replace"))
+                if not records or records[0].get("id") != self.session:
+                    continue
+                found += [
+                    {
+                        "type": record.get("type"),
+                        "seq": record.get("seq"),
+                        "file": str(path),
+                    }
+                    for record in records
+                    if record.get("type") == "compaction/end"
+                    and not (record.get("data") or {}).get("error")
+                ]
+            return found
         if self.name == "opencode":
             return self.opencode["compactions"]
         return [

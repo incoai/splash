@@ -78,8 +78,8 @@ publish-test:
 
 PYTHON_TEST_PATTERN ?= test_*.py
 PYTHON_TEST_JOBS ?= 4
-# Comma-separated subset of claude,opencode,codex,hermes,pi for the real client
-# gates on a machine that lacks one of them; empty runs all five.
+# Comma-separated subset of claude,opencode,codex,dsh,hermes,pi for the real
+# client gates on a machine that lacks one of them; empty runs all six.
 AGENT_CLIENTS ?=
 AGENT_CLIENT_ARGS = $(if $(AGENT_CLIENTS),--clients $(AGENT_CLIENTS),)
 # smoke: implement and resume; complete adds compaction and cancellation.
@@ -175,7 +175,7 @@ agent-preflight: model-selection install-development
 test-agent-real: preflight $(TARGET) agent-preflight verify-build-identity
 	TRANSFORMERS_VERBOSITY=error $(PYTHON) dev/tests/agent_real.py $(AGENT_ARGS)
 
-# The release path loads the model once for generic HTTP and all five official
+# The release path loads the model once for generic HTTP and all six official
 # clients. The individual targets remain useful while diagnosing one surface.
 test-release-real: preflight $(TARGET) agent-preflight verify-build-identity
 	TRANSFORMERS_VERBOSITY=error $(PYTHON) dev/tests/agent_real.py $(AGENT_ARGS) \
