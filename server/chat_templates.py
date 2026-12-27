@@ -440,6 +440,23 @@ def _prepare(render, encode, source, opens_own_message, efforts):
 
 def _declaring(render, source):
     """The source that also declares a later system message's tools, or None."""
+    # Qwen4 has multiple message loops and shares the first system frame
+    # between the reasoning effort and the tool list. Only the final loop
+    # writes messages. Reuse its own macro in a new frame at that position.
+    role = "{%- if role in ('system', 'user') -%}"
+    if (
+        "{%- macro render_tools(tools) -%}" in source
+        and "Reasoning effort is set to " in source
+        and source.count(role) == 1
+    ):
+        candidate = source.replace(
+            role,
+            r"""{%- if role == 'system' and message.get('tools') -%}
+            {{- '<|im_start|>system\n' + render_tools(message.tools) + '<|im_end|>\n' -}}
+        {%- elif role in ('system', 'user') -%}""",
+        )
+        if _declares_in_place(render, source, candidate, shared_frame=True):
+            return candidate
     candidate = _declaration_copy(source)
     if candidate is not None and _declares_in_place(render, source, candidate):
         return candidate
@@ -788,11 +805,11 @@ def _verified(render, original, patched):
     return True
 
 
-def _declares_in_place(render, source, candidate):
+def _declares_in_place(render, source, candidate, *, shared_frame=False):
     """Whether a declaration canary renders as the conversation without it plus
     the top-level declaration, where the turns before it stay a prefix."""
     for options in _OPTIONS:
-        declaration = _declaration(render, source, options)
+        declaration = _declaration(render, source, options, shared_frame)
         for before, after in _DECLARATION_CANARIES:
             plain = _outcome(render, source, before + after, options)
             history = _outcome(
@@ -812,13 +829,26 @@ def _declares_in_place(render, source, candidate):
     return True
 
 
-def _declaration(render, source, options):
+def _declaration(render, source, options, shared_frame=False):
     """The text _DECLARED adds ahead of a question at the top level, or None."""
     options = {**options, "add_generation_prompt": False}
     bare = _outcome(
         render, source, [_ASK], {k: v for k, v in options.items() if k != "tools"}
     )
     headed = _outcome(render, source, [_ASK], {**options, "tools": _DECLARED})
+    if shared_frame and isinstance(bare, str) and isinstance(headed, str):
+        # Require the same effort, closing delimiter and subsequent messages.
+        prefix, end, rest = bare.partition("<|im_end|>\n")
+        if (
+            not end
+            or not headed.startswith(prefix + "\n\n")
+            or not headed.endswith(end + rest)
+        ):
+            return None
+        block = headed[len(prefix) + 2 : -len(end + rest)]
+        if _DECLARED[0]["function"]["name"] not in block:
+            return None
+        return "<|im_start|>system\n" + block + end
     if not (
         isinstance(bare, str) and isinstance(headed, str) and headed.endswith(bare)
     ):

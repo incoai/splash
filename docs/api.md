@@ -413,10 +413,12 @@ carry `tools`, with or without `content`:
 ```
 
 They are offered from there on, and a tool declared again replaces the earlier
-one. Send the message again in later requests. Where the model's template allows
-it (Flint, Inkling 2; `/status` `chat_template.later_tools` is `in_place`), the
-earlier turns stay cached; elsewhere (`top_level`) the prompt is read again from
-the tools on.
+one. Replay each declaration in its original position in later requests.
+Each `/v1/models` entry reports where the template for requests with tools
+declares them (`later_tools`). With `in_place` (Flint, Inkling 2 and supported
+Qwen4 templates), keep the initial tool list unchanged so the earlier turns
+can stay cached. With `top_level`, the model reads the prompt again from the
+tools on. `/status` reports the placement as `chat_template.later_tools`.
 
 ### Reading calls
 

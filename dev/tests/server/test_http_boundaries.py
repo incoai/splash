@@ -44,6 +44,9 @@ class HttpBoundaryTests(HarnessTestCase):
         self.addCleanup(harness.close)
         model = harness.get("/v1/models")["data"][0]
         self.assertEqual(model["reasoning"], harness.app.reasoning)
+        self.assertEqual(
+            model["later_tools"], harness.app.chat_templates.select(True).later_tools
+        )
         for suffix in (
             "community/example-model",
             "community%2Fexample-model?beta=true",
