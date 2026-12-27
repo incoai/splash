@@ -2217,8 +2217,9 @@ running server. Put another DeepSeek Harness profile first to run that profile
 with the same connection: `splash dsh headless "run the tests"` answers one
 task and exits, and options after the profile pass to DeepSeek Harness, as in
 `splash dsh web --no-open`. `splash dsh --help`, `--version` and `plugin ...`
-pass straight to `dsh` without writing an overlay.
-Each launch writes
+pass straight to `dsh` without contacting Splash or writing an overlay. Other
+launches require DeepSeek Harness 0.4.0-rc.1 or later, whose provider-row
+plugin the overlay uses. Each launch writes
 `~/Library/Caches/Splash/agents/dsh-<provider>.yml` without editing DeepSeek
 Harness profiles. It adds a `splash` provider (`splash-<port>` for another
 port) through the Responses API with the served model's context, text/image

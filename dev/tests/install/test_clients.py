@@ -2152,7 +2152,11 @@ class InstalledDshTests(unittest.TestCase):
             api_key=api_key,
         )
         self.addCleanup(harness.close)
-        with tempfile.TemporaryDirectory() as directory:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            # The overlay is written under this process's home, not the child's.
+            mock.patch.dict(os.environ, {"HOME": directory}),
+        ):
             work = Path(directory)
             environment = {
                 key: os.environ[key] for key in ("PATH", "TMPDIR") if key in os.environ
@@ -2188,6 +2192,7 @@ class InstalledDshTests(unittest.TestCase):
                     client_args=arguments,
                 )
                 overlay = Path(argv[argv.index("--patch") + 1])
+                self.assertIn(work, overlay.parents)
                 self.assertNotIn(api_key, overlay.read_text())
                 result = subprocess.run(
                     argv,

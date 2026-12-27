@@ -348,17 +348,21 @@ def _codex_config_args(arguments):
     return config, remaining
 
 
+# DSH's global arguments that do not boot a profile: help, version and plugin
+# management. They need neither a running Splash server nor an overlay.
+DSH_GLOBAL_ARGUMENTS = ("plugin", "--help", "-h", "--version", "-V")
+
+
+def dsh_global_only(arguments):
+    """Whether dsh handles the arguments as global help, version or plugin
+    management, without booting a profile or connecting to Splash."""
+    return bool(arguments) and arguments[0] in DSH_GLOBAL_ARGUMENTS
+
+
 def _dsh(path, server, environment, arguments):
     # DSH reads a provider row and the default selection from an overlay, so
     # every Splash server keeps its own route without editing a DSH profile.
-    if arguments and arguments[0] in (
-        "plugin",
-        "--help",
-        "-h",
-        "--version",
-        "-V",
-    ):
-        # DSH's global help, version and plugin management do not boot a profile.
+    if dsh_global_only(arguments):
         return [path, *arguments]
     profile, arguments = _dsh_profile(arguments)
     environment["SPLASH_API_KEY"] = server.api_key
@@ -384,7 +388,8 @@ def _dsh_profile(arguments):
 
 
 def _write_dsh_patch(server):
-    """The DSH overlay naming Splash's served model as its provider."""
+    """The DSH overlay naming Splash's served model as its provider. It relies
+    on the provider-row plugin and reasoning fields of DSH 0.4.0-rc.1."""
     import yaml
 
     provider = server.name
