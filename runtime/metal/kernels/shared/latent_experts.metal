@@ -258,8 +258,10 @@ TEXT_PROJECT_SPLIT3(text_project_bf16_split3_r8, 8)
 // ============================================================================
 // Opt-in Q8_0 trunk projections (--weights auto): symmetric block-32 int8 codes
 // with BF16 scales (1.0625 B/weight, <0.06% rel RMSE vs BF16).
-// Unpacks 8 weights (2x char4) per step and reuses them in registers across all
-// live rows (and loads each x quad once across dual columns) to avoid spill.
+// Rows 1..4 pack 2 columns per simdgroup so each x quad is shared across both
+// columns. Rows 5..8 assign 1 column per threadgroup and 2 rows per simdgroup
+// so all simdgroups share weights in L1 while each lane keeps at most 2 row
+// sums live (avoiding register spills and macOS 27 shader-validation drops).
 // ============================================================================
 
 __attribute__((always_inline)) inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
@@ -273,6 +275,39 @@ __attribute__((always_inline)) inline float q8_dot_block(device const uint4 *xq,
   { const uint4 xv = xq[3]; s += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_hi.z))) +
                                  dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_hi.w))); }
   return s;
+}
+
+// Non-unrolled 4-quad block dot for 1 or 2 rows: keeps live loads bounded so
+// LLVM does not hoist all 4 quads' uint4 fetches simultaneously.
+__attribute__((always_inline)) inline float q8_dot_block_one(device const uint4 *xq0, device const uint2 *w2) {
+  float d0 = 0.0f;
+#pragma clang loop unroll(disable)
+  for (uint q = 0u; q < 4u; ++q) {
+    const uint2 wq = w2[q];
+    const float4 wa = float4(as_type<char4>(wq.x)), wb = float4(as_type<char4>(wq.y));
+    const uint4 xv = xq0[q];
+    d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+  }
+  return d0;
+}
+
+__attribute__((always_inline)) inline float2 q8_dot_block_pair(device const uint4 *xq0, uint row_quads,
+                                                               device const uint2 *w2) {
+  float d0 = 0.0f, d1 = 0.0f;
+#pragma clang loop unroll(disable)
+  for (uint q = 0u; q < 4u; ++q) {
+    const uint2 wq = w2[q];
+    const float4 wa = float4(as_type<char4>(wq.x)), wb = float4(as_type<char4>(wq.y));
+    {
+      const uint4 xv = xq0[q];
+      d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+    }
+    {
+      const uint4 xv = xq0[row_quads + q];
+      d1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+    }
+  }
+  return float2(d0, d1);
 }
 
 template<uint Rows, class Store>
@@ -347,52 +382,43 @@ __attribute__((always_inline)) inline void text_project_q8_single_fn(device cons
                                                                      device const bfloat *scales, uint inputs,
                                                                      uint outputs, uint group, uint lane, uint sg,
                                                                      Store store) {
-  const uint col = group * 4u + sg;
-  if (col >= outputs) return;
+  const uint col = group;
+  const uint first = sg * 2u;
+  if (col >= outputs || first >= Rows) return;
   const uint blocks = inputs / 32u;
   const uint row_quads = blocks * 4u;
-  device const uint4 *xb = reinterpret_cast<device const uint4 *>(x);
-  device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(col) * inputs);
+  device const uint4 *xb0 = reinterpret_cast<device const uint4 *>(x) + ulong(first) * row_quads;
+  device const uint2 *w2 = reinterpret_cast<device const uint2 *>(codes + ulong(col) * inputs);
   device const bfloat *s = scales + ulong(col) * blocks;
-  float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-  for (uint j = lane; j < blocks; j += 32u) {
-    const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
-    const float sc = float(s[j]);
-    float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
-    const uint q0 = j * 4u;
-    auto quad = [&](uint q, uint wx, uint wy) __attribute__((always_inline)) {
-      const float4 wa = float4(as_type<char4>(wx)), wb = float4(as_type<char4>(wy));
-      { const uint4 xv = xb[q0 + q]; d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      { const uint4 xv = xb[row_quads + q0 + q]; d1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      { const uint4 xv = xb[2u * row_quads + q0 + q]; d2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      { const uint4 xv = xb[3u * row_quads + q0 + q]; d3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      { const uint4 xv = xb[4u * row_quads + q0 + q]; d4 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if constexpr (Rows > 5u) { const uint4 xv = xb[5u * row_quads + q0 + q]; d5 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if constexpr (Rows > 6u) { const uint4 xv = xb[6u * row_quads + q0 + q]; d6 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if constexpr (Rows > 7u) { const uint4 xv = xb[7u * row_quads + q0 + q]; d7 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-    };
-    quad(0u, w_lo.x, w_lo.y);
-    quad(1u, w_lo.z, w_lo.w);
-    quad(2u, w_hi.x, w_hi.y);
-    quad(3u, w_hi.z, w_hi.w);
-    a0 += d0 * sc; a1 += d1 * sc; a2 += d2 * sc; a3 += d3 * sc; a4 += d4 * sc;
-    if constexpr (Rows > 5u) a5 += d5 * sc;
-    if constexpr (Rows > 6u) a6 += d6 * sc;
-    if constexpr (Rows > 7u) a7 += d7 * sc;
+  if ((Rows & 1u) == 0u || first + 1u < Rows) {
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint j = lane; j < blocks; j += 32u) {
+      const float sc = float(s[j]);
+      const float2 d = q8_dot_block_pair(xb0 + 4u * j, row_quads, w2 + 4u * j);
+      a0 += d.x * sc;
+      a1 += d.y * sc;
+    }
+    const float v0 = simd_sum(a0), v1 = simd_sum(a1);
+    if (!lane) {
+      store(first, col, v0);
+      store(first + 1u, col, v1);
+    }
+  } else {
+    float a0 = 0.0f;
+    for (uint j = lane; j < blocks; j += 32u) {
+      const float sc = float(s[j]);
+      a0 += q8_dot_block_one(xb0 + 4u * j, w2 + 4u * j) * sc;
+    }
+    const float v0 = simd_sum(a0);
+    if (!lane) store(first, col, v0);
   }
-  { const float v = simd_sum(a0); if (!lane) store(0u, col, v); }
-  { const float v = simd_sum(a1); if (!lane) store(1u, col, v); }
-  { const float v = simd_sum(a2); if (!lane) store(2u, col, v); }
-  { const float v = simd_sum(a3); if (!lane) store(3u, col, v); }
-  { const float v = simd_sum(a4); if (!lane) store(4u, col, v); }
-  if constexpr (Rows > 5u) { const float v = simd_sum(a5); if (!lane) store(5u, col, v); }
-  if constexpr (Rows > 6u) { const float v = simd_sum(a6); if (!lane) store(6u, col, v); }
-  if constexpr (Rows > 7u) { const float v = simd_sum(a7); if (!lane) store(7u, col, v); }
 }
 
 template<uint Rows, class OutT, uint Ep>
-inline void text_project_q8_ep(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
-                               device OutT *y, constant TextProjectionParams &p, uint group, uint lane, uint sg) {
+__attribute__((always_inline)) inline void text_project_q8_ep(device const bfloat *x, device const uchar *codes,
+                                                              device const bfloat *scales, device OutT *y,
+                                                              constant TextProjectionParams &p, uint group, uint lane,
+                                                              uint sg) {
   const uint outputs = p.outputs;
   auto store = [y, outputs](uint r, uint c, float s) __attribute__((always_inline)) {
     text_store_ep<OutT, Ep>(y + ulong(r) * outputs + c, s);
@@ -404,9 +430,9 @@ inline void text_project_q8_ep(device const bfloat *x, device const uchar *codes
 }
 
 template<uint Rows>
-inline void text_project_q8_split3_impl(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
-                                        device bfloat *y0, device bfloat *y1, device bfloat *y2,
-                                        constant TextSplit3Params &p, uint group, uint lane, uint sg) {
+__attribute__((always_inline)) inline void text_project_q8_split3_impl(
+    device const bfloat *x, device const uchar *codes, device const bfloat *scales, device bfloat *y0,
+    device bfloat *y1, device bfloat *y2, constant TextSplit3Params &p, uint group, uint lane, uint sg) {
   const uint out0 = p.out0, out1 = p.out1, out2 = p.out2;
   const uint split1 = out0 + out1;
   auto store = [y0, y1, y2, out0, out1, out2, split1](uint r, uint c, float s) __attribute__((always_inline)) {

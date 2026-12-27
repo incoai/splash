@@ -605,6 +605,84 @@ void q8Prefill(MetalBackend &backend, bool int8Activations) {
   }
 }
 
+// Check all rows, including the second half of the batch, against separate
+// one-row projections. Cross a SIMD stride and end on a lone output column.
+void q8RowParity(MetalBackend &backend) {
+  using splash::ops::TextEpilogue;
+  splash::ops::HybridText text(backend, 8, 64);
+  std::mt19937 rng(1312);
+  for (const auto &[inputs, outputs] : {std::pair{1056u, 13u}, std::pair{3072u, 12288u}}) {
+    const auto x = sharedBuffer(backend, 8u * inputs * 2u);
+    const auto codes = sharedBuffer(backend, outputs * inputs);
+    const auto scales = sharedBuffer(backend, outputs * (inputs / 32u) * 2u);
+    for (uint32_t i = 0; i < 8u * inputs; ++i)
+      bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0f);
+    for (uint32_t i = 0; i < outputs * inputs; ++i)
+      static_cast<int8_t *>(codes.contents())[i] = static_cast<int8_t>(int(rng() % 255) - 127);
+    for (uint32_t i = 0; i < outputs * (inputs / 32u); ++i)
+      bits(scales)[i] = roundBfloat16(float(1 + rng() % 8) / 128.0f);
+    const splash::ops::TextMatrix m{codes, outputs, inputs, scales};
+    for (auto ep : {TextEpilogue::None, TextEpilogue::Add, TextEpilogue::Relu2}) {
+      for (const bool fp32 : {false, true}) {
+        if (fp32 && ep != TextEpilogue::None) continue;
+        const uint32_t stride = outputs * (fp32 ? 4u : 2u);
+        const auto batched = sharedBuffer(backend, 8u * stride + 16u);
+        std::vector<MetalBuffer> single;
+        CommandGraph reference;
+        for (uint32_t row = 0; row < 8; ++row) {
+          single.push_back(sharedBuffer(backend, stride));
+          std::memset(single.back().contents(), 0, stride);
+          if (ep == TextEpilogue::Add)
+            std::fill_n(bits(single.back()), outputs, roundBfloat16(float(row + 1)));
+          text.project(reference, m, backend.view(x, row * inputs * 2u, inputs * 2u), single.back(), 1, fp32, ep);
+        }
+        static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
+        auto *dst = static_cast<uint8_t *>(batched.contents());
+        for (uint32_t rows : {5u, 6u, 7u, 8u}) {
+          std::memset(dst, 0xa5, 8u * stride + 16u);
+          if (ep == TextEpilogue::Add)
+            for (uint32_t row = 0; row < rows; ++row)
+              std::fill_n(bits(batched) + row * outputs, outputs, roundBfloat16(float(row + 1)));
+          CommandGraph graph;
+          text.project(graph, m, x, batched, rows, fp32, ep);
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          for (uint32_t row = 0; row < rows; ++row)
+            require(!std::memcmp(dst + row * stride, single[row].contents(), stride), "Q8 batch changed a row");
+          require(std::all_of(dst + rows * stride, dst + 8u * stride + 16u, [](uint8_t b) { return b == 0xa5; }),
+                  "Q8 batch wrote past the last row");
+          if (fp32 || ep != TextEpilogue::None) continue;
+          // The last dispatch can be correct even if earlier ones lost sums.
+          // Keep every output and compare all rows to a one-row run.
+          CommandGraph repeats;
+          std::vector<MetalBuffer> copies;
+          for (int i = 0; i < 16; ++i) {
+            copies.push_back(sharedBuffer(backend, rows * stride));
+            text.project(repeats, m, x, copies.back(), rows);
+          }
+          static_cast<void>(backend.submitCommandAsync(repeats.dispatches()).wait());
+          for (const auto &copy : copies)
+            require(!std::memcmp(copy.contents(), dst, rows * stride), "Q8 projection changed on replay");
+
+          const uint32_t n = outputs / 3u, tail = outputs - 2u * n;
+          const auto left = sharedBuffer(backend, rows * n * 2u);
+          const auto mid = sharedBuffer(backend, rows * n * 2u);
+          const auto right = sharedBuffer(backend, rows * tail * 2u);
+          CommandGraph split;
+          text.projectSplit3(split, m, x, left, mid, right, n, n, tail, rows);
+          static_cast<void>(backend.submitCommandAsync(split.dispatches()).wait());
+          for (uint32_t row = 0; row < rows; ++row) {
+            const auto *ref = bits(single[row]);
+            require(!std::memcmp(bits(left) + row * n, ref, n * 2u) &&
+                        !std::memcmp(bits(mid) + row * n, ref + n, n * 2u) &&
+                        !std::memcmp(bits(right) + row * tail, ref + 2u * n, tail * 2u),
+                    "Q8 split changed a row");
+          }
+        }
+      }
+    }
+  }
+}
+
 void projectionsAndArgmax(MetalBackend &backend) {
   std::mt19937 rng(991);
   // Multi-row text_project (inputs % 8 == 0 and inputs % 8 == 4) + fused argmax.
@@ -3536,6 +3614,7 @@ int main(int argc, char **argv) {
       attentionSplitBoundaryParity(backend, int8);
     }
     groupedExperts(backend);
+    q8RowParity(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
     proxyDraftHeadAndFusedRoutes(backend);
