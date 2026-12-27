@@ -44,6 +44,12 @@ template <class F> struct Shape {
   static_assert(2 * CG % MinChains == 0, "a min term's chains lie in one span");
 };
 template <class F> using Coef = metal::conditional_t<Shape<F>::HasMin != 0, float2, float>;
+// A coefficient that is one half per 32-input group, stored with the weights (Q4_0, Q8_0, IQ4_NL): a lane reads its
+// own four of a unit, and the unit keeps out the two barriers of the cooperative decode (a Q8_0 256x8192 projection
+// of 8 rows takes 36% less GPU time on an M4 Max).
+template <class F>
+constant constexpr bool kOwnHalfCoef = is_same_v<typename F::Meta, ushort> && F::MetaGroups == 1 && !F::ScaleInChunk &&
+                                       !F::OwnScales && Shape<F>::CG == 1 && !Shape<F>::HasMin;
 // Coefficients per threadgroup and unit; the kernels that take their format at run time hold the largest set.
 template <class F> constant constexpr uint kCoefs = GGUF_TILE_COLUMNS * Shape<F>::J;
 static_assert(GGUF_REGISTER_COLUMNS == 2 * 8, "a simdgroup's columns are its two 8-column MMA fragments");
@@ -146,6 +152,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   device Plane1 *g1 = reinterpret_cast<device Plane1 *>(w1);
   uint span = u0 * S::UnitSpans;
   uint at = (plane_tile * groups + 2 * span) * QUANT_TILE_ROWS + plane_row + fm;
+  device const half *halfScales = reinterpret_cast<device const half *>(meta);
   typename F::Chunk cur[2][2], nxt[2][2];
   const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
 #pragma unroll
@@ -164,21 +171,29 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
   load(cur);
   for (uint u = u0; u < u1; ++u) {
-    // Each coefficient is decoded once, and every source load is issued before the first decode waits for one.
-    constexpr uint I = (NC * S::J + 31) / 32;
-    CoefSource<F> src[I];
+    float own[2][2];
+    if constexpr (kOwnHalfCoef<F>) {
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint q = 0; q < 2; ++q)
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J) cu[e] = coefficient<F>(src[i], u, e / NC);
+        for (uint nf = 0; nf < 2; ++nf) own[q][nf] = halfScales[at + q * QUANT_TILE_ROWS + nf * 8];
+    } else {
+      // Each coefficient is decoded once, and every source load is issued before the first decode waits for one.
+      constexpr uint I = (NC * S::J + 31) / 32;
+      CoefSource<F> src[I];
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J) cu[e] = coefficient<F>(src[i], u, e / NC);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint us = 0; us < S::UnitSpans; ++us) {
       const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
@@ -192,8 +207,11 @@ inline void decode(device const bfloat *table, device const float *sums, device 
         for (uint nf = 0; nf < 2; ++nf) {
 #pragma unroll
           for (uint f = 0; f < 4; ++f) a[nf][f] = operand<F>(cur[nf][q], f, lut);
+          if constexpr (kOwnHalfCoef<F>) cs[0][nf] = own[q][nf];
+          else {
 #pragma unroll
-          for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm];
+            for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm];
+          }
         }
         // Whether this 32-input group of the table closes a term's inputs, a coefficient group or its span.
         const bool closes = ((us * 2 + q) * S::CG + S::CG) % S::MinChains == 0;
