@@ -76,6 +76,8 @@ public:
     // Whether the last cycle's tail ran its draft layers.
     bool continuesTail = false;
   };
+  // The greedy draft rows observed by the automatic verification budget.
+  [[nodiscard]] static size_t greedyAcceptanceLabels(const Runtime &runtime);
   // The choices since the last take.
   [[nodiscard]] static std::vector<StepChoice> takeStepChoices(Runtime &runtime);
   // None without --verify-rows auto.

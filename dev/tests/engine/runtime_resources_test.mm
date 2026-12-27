@@ -16,6 +16,7 @@
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/RuntimeInstrumentation.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WorkFormulas.hpp"
@@ -1093,6 +1094,8 @@ void testARestoreAfterTheOtherWarmupsCreatesNothing(const char *metallibPath) {
   metal::MetalBackend &backend = resources->backend();
   backend.beginServing();
   const std::string log = test::capturedStderr([&] { static_cast<void>(runtime->warmupCompositeStateRestore()); });
+  require(model::RuntimeInstrumentation::greedyAcceptanceLabels(*runtime) == 0,
+          "synthetic warmup tokens trained the draft acceptance estimate");
   require(backend.pipelinesCreatedWhileServing() == 0,
           "a restore after the start's other warmups created pipelines: " + log);
 }
