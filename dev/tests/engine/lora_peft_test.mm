@@ -1215,7 +1215,9 @@ void layers(MetalBackend &backend) {
 void headOnly(MetalBackend &backend) {
   const test::TemporaryDirectory root("splash-lora-head");
   auto layer = makeLayer(backend, Q4K, false);
-  const Module head = randomModule("lm_head", kHidden, kVocabulary, 37, 1.0, 0.7, Dtype::F16);
+  constexpr uint32_t rank = 37, unchangedToken = 17;
+  Module head = randomModule("lm_head", kHidden, kVocabulary, rank, 1.0, 0.7, Dtype::F16);
+  std::fill_n(head.b.begin() + unchangedToken * rank, rank, 0.0f);
   writeAdapter(root.path(), {head}, Dtype::F16,
                R"({"peft_type":"LORA","r":37,"lora_alpha":37,"target_modules":["lm_head"]})");
   const auto layout = model::loraAdapterLayout(root.path());
@@ -1237,6 +1239,11 @@ void headOnly(MetalBackend &backend) {
     const Run before = run(backend, linear, Kind::Head, plain, x, {}, rows);
     const Run after = run(backend, linear, Kind::Head, adapted, x, {}, rows);
     if (!before.intact || !after.intact) fail("lm_head alone: a write past a buffer");
+    for (uint32_t row = 0; row < rows; ++row) {
+      const size_t i = uint64_t{row} * kVocabulary + unchangedToken;
+      if (std::bit_cast<uint32_t>(after.y[i]) != std::bit_cast<uint32_t>(before.y[i]))
+        fail("lm_head alone: a zero row of B changed its token's logit");
+    }
     const Tally t = compare(after, before, base, delta, magnitude, true, "lm_head alone");
     if (t.outside) fail(t.first);
     if (!t.deltaWithin()) fail("lm_head alone: update exceeds the rounding tolerance");
