@@ -170,6 +170,8 @@ struct MoeCalibration final {
   uint32_t partedDownFromRows = kNever;
   // The rows from which oQh experts run strips of 32 columns on 32-row tiles.
   uint32_t trellisWideRows = kNever;
+  // Chained decode passes help Apple9-11; on Apple8 they ran 21.0 ms vs 17.4 ms apart.
+  bool chaining = true;
 };
 
 struct GdnKernelCalibration final {
@@ -201,6 +203,10 @@ struct KernelCalibration final {
   MessageGateCalibration messageGate;
   // Bytes a second of a plain read, for all cores; 0 for a device that reports no core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Apple8's fast cos/sin drift to 4e-2 at long-context RoPE angles; precise trig stays under 1e-6.
+  bool preciseRope = false;
+  // Apple8 caps the 1,024-thread block-indexer select kernels (832 for tree select); run 512-thread variants.
+  bool blockIndexerSmallSelect = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -351,6 +357,12 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   return row;
 }();
 
+// Apple8 scores INT8 queries faster than BF16: 9.30 -> 6.58 ms at 131K, 18.41 -> 11.98 ms at 250K (27B, 8 verify rows).
+inline constexpr AttentionCalibration kApple8Attention = [] {
+  AttentionCalibration row = kApple9Attention;
+  row.int8QueriesFromPages = 8;
+  return row;
+}();
 // ---- MoE experts ------------------------------------------------------------
 
 // Rows. A chained pass costs its waits and a larger kernel, which grid lookups win back only at few rows, as their
@@ -389,14 +401,25 @@ inline constexpr MessageGateCalibration kApple9MessageGate = [] {
   row.wholeFromRows = 24;
   return row;
 }();
+// Apple8 caps message_gate_apply_*_m16 at 384 threads (768 needed at hidden=2304); keep tiles sliced.
+inline constexpr MessageGateCalibration kApple8MessageGate = [] {
+  MessageGateCalibration row = kApple9MessageGate;
+  row.wholeFromRows = kNever;
+  return row;
+}();
 
 // ---- The device's row ------------------------------------------------------
 
 inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device) noexcept {
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
-  const MatmulLanes lanes = gpu == GpuClass::Apple9 ? MatmulLanes::Pairs : MatmulLanes::Quads;
-  AttentionCalibration attention = gpu != GpuClass::Apple9 ? kApple10Attention : kApple9Attention;
+  // Apple8 multiplies on the FP32 pipe as Apple9 does, taking Apple9's rows at every core count.
+  const bool apple9Rows = gpu == GpuClass::Apple8 || gpu == GpuClass::Apple9;
+  const MatmulLanes lanes = apple9Rows ? MatmulLanes::Pairs : MatmulLanes::Quads;
+  AttentionCalibration attention =
+      gpu == GpuClass::Apple8   ? kApple8Attention
+      : gpu != GpuClass::Apple9 ? kApple10Attention
+                                : kApple9Attention;
   attention.cores = cores;
   attention.matmulLanes = lanes;
   MoeCalibration moe;
@@ -406,16 +429,19 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
     moe.partedDownFromRows = gpu == GpuClass::Apple11 ? kApple11PartedDownFromRows : 1;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
-  if (gpu != GpuClass::Apple9)
+  if (gpu == GpuClass::Apple8) moe.chaining = false;
+  if (!apple9Rows)
     return {cores, lanes,
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kFloatTile,
             gpu == GpuClass::Apple11 ? kApple11DenseTile : kApple10DenseTile,
-            attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
+            attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond, false, false};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
-          kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
+          kApple9DenseTile, attention, moe, kApple9Gdn,
+          gpu == GpuClass::Apple8 ? kApple8MessageGate : kApple9MessageGate, device.memoryBytesPerSecond,
+          gpu == GpuClass::Apple8, gpu == GpuClass::Apple8};
 }
 
 } // namespace splash::ops

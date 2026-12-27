@@ -19,6 +19,7 @@
 #include "ops/LaneRows.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
+#include "ops/RoPE.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -38,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -1811,6 +1813,33 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 // ---- Golden file ----------------------------------------------------------
 
+void apple8AndRopeSelections() {
+  const auto check = [](uint32_t family, uint32_t cores) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const KernelCalibration &cal = plans.calibration();
+    const bool apple8 = family == 8;
+    test::require(cal.preciseRope == apple8 && cal.blockIndexerSmallSelect == apple8 && cal.moe.chaining == !apple8,
+                  "Apple" + std::to_string(family) + " has wrong preciseRope/blockIndexerSmallSelect/moe.chaining flags");
+    const std::string suffix = apple8 ? "_precise" : "";
+    const auto expect = [&](std::string_view selected, const char *upstream) {
+      test::require(selected == upstream + suffix,
+                    "Apple" + std::to_string(family) + " selected " + std::string(selected) + " for " + upstream);
+    };
+    expect(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, false, cal.preciseRope), "rope_build_tables");
+    expect(RoPE::tablePipeline(64, false, cal.preciseRope), "rope_build_tables_p64");
+    expect(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, true, cal.preciseRope), "rope_build_tree_tables");
+    expect(RoPE::tablePipeline(64, true, cal.preciseRope), "rope_build_tree_tables_p64");
+    expect(RoPE::draftRangePipeline(cal.preciseRope), "rope_build_draft_range_tables");
+    if (apple8)
+      for (const uint32_t format : {QuantizedSegment::kFloat32, uint32_t{GGUF_FMT_BF16}})
+        for (const uint32_t rows : {1u, 512u, 2048u})
+          test::require(plans.messageGate(format, 3, rows).slices >= 4,
+                        "Apple8 messageGate did not stay sliced for rows=" + std::to_string(rows));
+  };
+  for (const uint32_t cores : {10U, 38U}) check(8, cores);
+  for (const auto [family, cores] : kDevices) check(family, cores);
+}
+
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
   for (const auto [family, cores] : kDevices) {
@@ -1924,6 +1953,8 @@ int main(int argc, char **argv) {
       golden = write;
     }
     matchGolden(computed, *golden);
+    apple8AndRopeSelections();
+    std::cout << "PASS kernel selection: only Apple8 selects precise RoPE, small indexer selects, and unchained MoE\n";
     int8ActivationsOff();
     passed(std::to_string(computed.groups().size()) + " groups of " + std::to_string(std::size(kDevices)) +
            " devices match the golden; with int8 activations off every plan is its plan in bf16 activations");

@@ -31,9 +31,9 @@
 #define SPLASH_ATTENTION_TILE_ROWS 8u
 #define SPLASH_ATTENTION_MAXIMUM_SPLITS 128u
 #define SPLASH_TARGET_SAMPLING_SHARDS 16u
-// Threads per group sampling a row over the whole vocabulary, and the most
-// tokens a bracket orders in threadgroup memory.
-#define SPLASH_TARGET_VOCABULARY_THREADS 1024u
+// Threads per group sampling a row over the whole vocabulary; 256 fits Apple8's pipeline cap (576, 384 validated)
+// and decodes the 27B faster there than 512.
+#define SPLASH_TARGET_VOCABULARY_THREADS 256u
 // The most context tokens matched before an excluded token (ExcludedTokenParams, metal/abi/Sampling.h).
 #define SPLASH_EXCLUSION_CONTEXT_TOKENS 6u
 // A power of two: the merge's simdgroup holds each shard's sixteen in 32 / shards lanes.

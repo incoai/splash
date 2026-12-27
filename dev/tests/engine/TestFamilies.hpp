@@ -64,9 +64,9 @@ struct AttentionGeometry final {
   return row;
 }
 
-// The row on `gpu`: M3 and M4 have no kernels that attend in parts.
+// The row on `gpu`: M2, M3 and M4 have no kernels that attend in parts.
 [[nodiscard]] constexpr ops::AttentionCalibration onGpu(ops::AttentionCalibration row, GpuClass gpu) noexcept {
-  if (gpu == GpuClass::Apple9) row.chunkPart.reset();
+  if (gpu == GpuClass::Apple8 || gpu == GpuClass::Apple9) row.chunkPart.reset();
   return row;
 }
 

@@ -6,9 +6,9 @@
 
 namespace splash {
 
-// Apple9 (M3, M4) runs matrix operations on the FP32 pipe, Apple10 (M5) and Apple11 (M6) on a per-core
+// Apple8 (M2) and Apple9 (M3, M4) run matrix operations on the FP32 pipe; Apple10 (M5) and Apple11 (M6) use a per-core
 // neural accelerator.
-enum class GpuClass : uint8_t { Apple9, Apple10, Apple11 };
+enum class GpuClass : uint8_t { Apple8, Apple9, Apple10, Apple11 };
 
 struct DeviceCapabilities {
     std::string deviceName = "unknown";
@@ -19,7 +19,7 @@ struct DeviceCapabilities {
     uint32_t macosMinor = 0;
     uint32_t macosPatch = 0;
     // Highest supported MTLGPUFamilyAppleN.
-    static constexpr uint32_t kMinimumAppleGpuFamily = 9;
+    static constexpr uint32_t kMinimumAppleGpuFamily = 8;
     uint32_t appleGpuFamily = 0;
     // Zero where IORegistry reports none; kernel policy then plans for kAssumedGpuCores.
     uint32_t gpuCoreCount = 0;
@@ -38,7 +38,8 @@ struct DeviceCapabilities {
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {
         return appleGpuFamily >= 11   ? GpuClass::Apple11
                : appleGpuFamily == 10 ? GpuClass::Apple10
-                                      : GpuClass::Apple9;
+               : appleGpuFamily == 9  ? GpuClass::Apple9
+                                      : GpuClass::Apple8;
     }
     // Bytes a second of a class. An unlisted core count scales the nearest one below it, capped at the nearest
     // one above; 0 without a core count.
@@ -49,7 +50,14 @@ struct DeviceCapabilities {
             uint64_t bytesPerSecond;
         };
         // Sorted by family and count, rates never falling within a family: the lookup relies on it.
-        constexpr Class kClasses[] = {{GpuClass::Apple9, 10, 109'553'136'383},  {GpuClass::Apple10, 16, 290'677'085'356},
+        constexpr Class kClasses[] = {{GpuClass::Apple8, 10, 100'000'000'000},
+                                      {GpuClass::Apple8, 16, 200'000'000'000},
+                                      {GpuClass::Apple8, 19, 200'000'000'000},
+                                      {GpuClass::Apple8, 30, 400'000'000'000},
+                                      {GpuClass::Apple8, 38, 400'000'000'000},
+                                      {GpuClass::Apple8, 60, 800'000'000'000},
+                                      {GpuClass::Apple8, 76, 800'000'000'000},
+                                      {GpuClass::Apple9, 10, 109'553'136'383},  {GpuClass::Apple10, 16, 290'677'085'356},
                                       {GpuClass::Apple10, 20, 290'677'085'356}, {GpuClass::Apple10, 32, 450'935'564'252},
                                       {GpuClass::Apple11, 12, 161'859'877'733}};
         static_assert(

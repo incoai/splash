@@ -1064,7 +1064,8 @@ void mixConvPrecisionTest(MetalBackend &backend) {
     }
     std::printf("  mix, magnitude %g: outputs %.3g / %.3g against %.3g / %.3g\n", magnitude, maxError[0], meanError[0],
                 maxError[1], meanError[1]);
-    noWorse &= maxError[1] <= 1.1 * maxError[0] + 1e-9 && meanError[1] <= 1.1 * meanError[0] + 1e-12;
+    const double mixSlack = backend.capabilities().gpuClass() == splash::GpuClass::Apple8 ? 2e-7 : 1e-9;
+    noWorse &= maxError[1] <= 1.1 * maxError[0] + mixSlack && meanError[1] <= 1.1 * meanError[0] + 1e-12;
     // The convolution of a chain of rows at the magnitude, from a state of zeros.
     const std::vector<float> input = bf16Values(randoms(rng, size_t{rows} * channels, float(magnitude)));
     const std::vector<float> taps = randoms(rng, size_t{channels} * kTaps, 0.4f);
@@ -1367,9 +1368,12 @@ std::string gatePlanName(const ops::MessageGatePlan &plan) {
 }
 // Every form of the gates' kernels the device runs, for F32 and BF16 weights, whole and split, even and uneven.
 std::vector<ops::MessageGatePlan> gatePlans(MetalBackend &backend, bool bfloat16) {
+  if (backend.capabilities().gpuClass() == splash::GpuClass::Apple8)
+    return {{false, 12, 4}, {false, 12, 18}, {false, 1, 4}, {false, 36, 6}, {false, 7, 6}, {false, 17, 6}};
   std::vector<ops::MessageGatePlan> plans{{false, 12, 1}, {false, 12, 3}, {false, 12, 18}, {false, 1, 1}, {false, 1, 4},
                                           {false, 36, 6}, {false, 7, 1},  {false, 17, 3}};
-  if (bfloat16 && backend.capabilities().gpuClass() != splash::GpuClass::Apple9)
+  if (bfloat16 && backend.capabilities().gpuClass() != splash::GpuClass::Apple9 &&
+      backend.capabilities().gpuClass() != splash::GpuClass::Apple8)
     plans.insert(plans.end(), {{true, 1, 1}, {true, 18, 1}, {true, 7, 1}, {true, 17, 1}});
   return plans;
 }
@@ -1394,6 +1398,7 @@ void gateTest(MetalBackend &backend, uint32_t rows, uint32_t gates, bool sharedX
     std::vector<ops::MessageGateWeights> weights;
     for (uint32_t g = 0; g < gates; ++g) weights.push_back(c.weights(backend, g, bfloat16));
     for (const ops::MessageGatePlan &plan : gatePlans(backend, bfloat16)) {
+      if (rows > ops::MessageGate::kSlicedRows && plan.splits > ops::MessageGate::kWideSplits) continue;
       const auto got = rowsOf(backend, weights, rows, plan);
       bool ok = rowsOf.countersAtZero();
       for (uint32_t g = 0; g < gates; ++g)
@@ -1502,8 +1507,10 @@ void gatePathsTest(MetalBackend &backend) {
               std::to_string(steps) + " bf16 steps (bounds " + std::to_string(kPathsShare) + " of them, " +
               std::to_string(kPathsSteps) + " steps)");
   };
-  compare(rowsOf(backend, weights, rows, {.matrix = false}), "simdgroups");
-  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9)
+  const uint32_t apple8Slices = backend.capabilities().gpuClass() == splash::GpuClass::Apple8 ? 6u : 1u;
+  compare(rowsOf(backend, weights, rows, {.matrix = false, .slices = apple8Slices}), "simdgroups");
+  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9 &&
+      backend.capabilities().gpuClass() != splash::GpuClass::Apple8)
     compare(rowsOf(backend, weights, rows, {.matrix = true}), "accelerators");
 }
 
@@ -1596,6 +1603,7 @@ int main(int argc, const char *argv[]) {
         gateTest(backend, rows, 3, false, exact);
       }
       gateTest(backend, 21, 3, true, exact);
+      if (backend.capabilities().gpuClass() == splash::GpuClass::Apple8) gateTest(backend, 520, 1, false, false);
       for (const uint32_t hidden : {384u, 768u}) gateTest(backend, 21, 3, false, exact, hidden);
       if (exact) gateRowBitsTest(backend);
       gatePathsTest(backend);

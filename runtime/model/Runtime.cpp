@@ -1198,7 +1198,7 @@ struct Runtime::Impl {
         {.target_rows = rotatedRows,
          .draft_rows = draftRows,
          .target_scale = geometry.target.ropeScaling.attentionFactor()},
-        kPrefillRows, geometry.target.rotaryPairs);
+        kPrefillRows, geometry.target.rotaryPairs, operators.calibration().preciseRope);
   }
 
   // A constrained lane keeps its final prompt row, at its lane's row of Hidden0, until its first mask arrives.
@@ -1730,7 +1730,7 @@ struct Runtime::Impl {
     auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
     ops::RoPE::addDraftRangeTables(graph, prefillArena->get(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
-                                   rebuild.rows, rebuild.begin, kPrefillRows);
+                                   rebuild.rows, rebuild.begin, kPrefillRows, operators.calibration().preciseRope);
     draftModel.addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
                                  states.draft(lane), rebuild.rows, rebuild.begin);
   }
@@ -2799,7 +2799,8 @@ struct Runtime::Impl {
                                prefillArena->get(PrefillTensor::TargetInverseFrequencies),
                                decodeArena->lanesRows(TargetTensor::RopeCos, step.lanes),
                                decodeArena->lanesRows(TargetTensor::RopeSin, step.lanes), step,
-                               geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs);
+                               geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs,
+                               operators.calibration().preciseRope);
     targetModel->addEmbedding(graph, tokens, decodeArena->lanesRows(TargetTensor::Hidden0, step.lanes), step.rows,
                               ops::StepKind::Decode);
   }

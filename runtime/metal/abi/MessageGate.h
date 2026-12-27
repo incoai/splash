@@ -21,6 +21,7 @@
 #define MESSAGE_GATE_PIECE_COLUMNS 32u
 #define MESSAGE_GATE_MAXIMUM_PIECES 72u
 #define MESSAGE_GATE_ROW_COLUMNS 384u
+#define MESSAGE_GATE_SLICED_ROWS 512u
 
 // Each message's coefficients (softmax weight times inverse RMS of a state) and inverse RMS, and the inverse RMS of
 // each mixed input in its query's slot.
@@ -42,8 +43,9 @@ struct MessageGateParams {
   uint32_t state_plane;
   uint32_t splits;
   uint32_t slices;
+  uint32_t row_offset;
   uint32_t inputs[MESSAGE_GATE_MAXIMUM_GATES];
   uint32_t messages[MESSAGE_GATE_MAXIMUM_GATES];
 };
 
-static_assert(sizeof(MessageGateParams) == 52, "message gate parameters are 52 bytes on both sides");
+static_assert(sizeof(MessageGateParams) == 56, "message gate parameters are 56 bytes on both sides");

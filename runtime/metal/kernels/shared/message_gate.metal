@@ -271,7 +271,7 @@ kernel void message_gate_apply_split(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint Rows = 8;
   threadgroup MessageGateShared<Rows> shared;
-  const uint g = group.x, first = group.y * Rows, piece = group.z * sgs + sg;
+  const uint g = group.x, first = p.row_offset + group.y * Rows, piece = group.z * sgs + sg;
   if (g >= p.gates || first >= p.rows || group.z >= p.slices) return;
   const uint live = min(Rows, p.rows - first);
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);

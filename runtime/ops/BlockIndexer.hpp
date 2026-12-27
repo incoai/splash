@@ -101,7 +101,8 @@ struct BlockIndexer final {
                              metal::MetalBuffer layout, const LayoutRows &rows);
   // ropeScale must be that of the queries' tables: YaRN's attention factor, or 1.
   static void addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks, const NormWeights &keyNorm,
-                      metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence);
+                      metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence,
+                      bool precise = false);
   // The keys and query heads that a selection by codes holds, and the bytes of their codes, scales and limits.
   [[nodiscard]] static constexpr uint64_t codeEntries(uint32_t rows, uint32_t scoreStride) noexcept {
     return scoreStride + (uint64_t{rows} + 15) / 16 * 16 * BLOCK_INDEXER_HEADS;
@@ -113,17 +114,18 @@ struct BlockIndexer final {
   // In batches of the scoreRows rows that `scores` holds. byCodes ranks by codeBytes() of INT8 codes at its front, then
   // by bf16.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence, bool byCodes);
+                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence, bool byCodes,
+                        bool smallSelect = false);
   // Pools the block each row of a verify step completes into the row's block key. None goes into the index here.
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                          const IndexerTreeRows &rows);
+                          const IndexerTreeRows &rows, bool precise = false);
   // addProject and addTreePool in one dispatch, whose pool reads the raw keys as the bf16 the projection writes.
   static void addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
                                  const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                                  metal::MetalBuffer queries, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                  const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                                 const IndexerTreeRows &rows);
+                                 const IndexerTreeRows &rows, bool precise = false);
   // Once the largest lane's anchor has more complete blocks than this, tree selection shards its radix passes across
   // GPU cores and needs selectScratchRowBytes() of scratch for each row of the step.
   static constexpr uint32_t kShardedSelectBlocks = 32768;
@@ -138,11 +140,12 @@ struct BlockIndexer final {
   // word per row, the rows of its lane's block that it attends.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {},
+                            bool smallSelect = false);
   // The selection of addTreeSelect alone, over scores that the rows already hold.
   static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
                           metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
-                          metal::MetalBuffer selectScratch = {});
+                          metal::MetalBuffer selectScratch = {}, bool smallSelect = false);
   // Keeps the keys of the block that a sequence's first `retained` rows leave open. `pendingIn` holds those from before
   // the rows.
   static void addPending(metal::CommandGraph &graph, metal::MetalBuffer keys, metal::MetalBuffer pendingIn,

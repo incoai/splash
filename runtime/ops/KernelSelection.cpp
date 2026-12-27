@@ -497,8 +497,9 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     return config;
   }
   config.expertTile = routes <= shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
-  // Beyond 32 rows on 8-row tiles separate passes are faster.
-  config.chainedPasses = step == StepKind::Decode && shape.gated() && rows <= kMaximumDecodeTileRows &&
+  // Beyond 32 rows on 8-row tiles separate passes are faster; Apple8 keeps decode passes unchained.
+  config.chainedPasses = calibration.moe.chaining && step == StepKind::Decode && shape.gated() &&
+                         rows <= kMaximumDecodeTileRows &&
                          (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   // Trellis passes gather every step, unchained, on tiles of whole 16-row fragments.

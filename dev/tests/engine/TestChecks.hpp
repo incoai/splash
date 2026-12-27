@@ -27,13 +27,13 @@ namespace splash::test {
   return value && *value && std::string_view(value) != "0";
 }
 
-// Whether validation keeps the values of a prefill tile, or `int8`'s: it sums some of Apple9's wrong, affine and IQ4_NL
-// ones, Apple10's of looked-up codes and Apple11's of a split K, so test-engine-metal runs those without it.
+// Whether validation keeps the values of a prefill tile, or `int8`'s: it sums some of Apple8 and Apple9's wrong, affine
+// and IQ4_NL ones, Apple10's of looked-up codes and Apple11's of a split K, so test-engine-metal runs those without it.
 [[nodiscard]] inline bool validationKeeps(uint32_t appleGpuFamily, uint32_t format, uint32_t rows, bool int8 = false) {
   if (int8)
     return !(appleGpuFamily == 10 && quant_prefill_int8_stage_format(format)) &&
            !(appleGpuFamily == 11 && quant_prefill_int8_team_format(format));
-  return appleGpuFamily != 9 || !(quant_affine_format(format) || format == GGUF_FMT_IQ4NL) ||
+  return appleGpuFamily > 9 || !(quant_affine_format(format) || format == GGUF_FMT_IQ4NL) ||
          rows < 2 * GGUF_PREFILL_GROUP_ROWS;
 }
 // Whether this run judges values that validation keeps or not.

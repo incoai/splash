@@ -1239,9 +1239,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_unsupported_mac_is_refused_before_any_download(self):
         reason = (
-            "Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 26.4 "
-            "or newer; this Mac has Apple M2 Max (Apple GPU family 8) on macOS "
-            "26.4.1 (apple_gpu_family_9_required)"
+            "Splash needs Apple GPU family 8 or newer (M2 or later) on macOS 26.4 "
+            "or newer; this Mac has Apple M1 Max (Apple GPU family 7) on macOS "
+            "26.4.1 (apple_gpu_family_8_required)"
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1302,7 +1302,7 @@ class LauncherTests(unittest.TestCase):
         installer.chmod(0o755)
         runtime = mock.patch.object(launcher, "_ensure_runtime")
         upgrading = "Splash is being upgraded; wait for the upgrade to finish"
-        unsupported = "Splash needs Apple GPU family 9 or newer (M3 or later)"
+        unsupported = "Splash needs Apple GPU family 8 or newer (M2 or later)"
         busy = "cannot bind 127.0.0.1:8000: [Errno 48] Address already in use"
         in_use = OSError(errno.EADDRINUSE, "Address already in use")
         gone = "[Errno 2] No such file or directory"
