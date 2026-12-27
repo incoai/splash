@@ -104,6 +104,10 @@ class ClientTests(unittest.TestCase):
             reasoning=reasoning,
         )
 
+    def dsh_overlay(self, argv):
+        path = Path(argv[argv.index("--patch") + 1])
+        return path, yaml.safe_load(path.read_text())
+
     def test_server_key_reaches_every_provider_without_entering_argv(self):
         for name in clients.INSTALL_URLS:
             with self.subTest(client=name):
@@ -115,6 +119,14 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "test-server-key")
                 elif name == "codex":
                     self.assertEqual(env["SPLASH_API_KEY"], "test-server-key")
+                elif name == "dsh":
+                    self.assertEqual(env["SPLASH_API_KEY"], "test-server-key")
+                    patch, config = self.dsh_overlay(argv)
+                    self.assertNotIn("test-server-key", patch.read_text())
+                    self.assertEqual(
+                        config[0]["insert"][0]["config"]["apiKeyEnv"],
+                        "SPLASH_API_KEY",
+                    )
                 elif name == "opencode":
                     config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
                     self.assertEqual(
@@ -398,6 +410,207 @@ class ClientTests(unittest.TestCase):
             argv, _ = self.command("codex", context=context)
             provider = tomllib.loads("\n".join(argv[2::2]))["model_providers"]["splash"]
             self.assertEqual(provider.get("capabilities"), declared)
+
+    def test_dsh_launch_writes_a_provider_overlay_and_opens_web_by_default(self):
+        user_profile = self.home / ".dsh/profiles/web/cordis.patch.yml"
+        user_profile.parent.mkdir(parents=True)
+        user_profile.write_text("# the user's own settings\n")
+        argv, env = self.command(
+            "dsh",
+            reasoning={
+                "thinks": True,
+                "efforts": ["low", "high", "xhigh"],
+                "default": "high",
+            },
+        )
+        path = self.home / "Library/Caches/Splash/agents/dsh-splash.yml"
+        self.assertEqual(argv, ["/bin/dsh", "--profile", "web", "--patch", str(path)])
+        self.assertEqual(env, {"SPLASH_API_KEY": "local"})
+        self.assertEqual(
+            yaml.safe_load(path.read_text()),
+            [
+                {
+                    "insert": [
+                        {
+                            "id": "llm-pi-ai-splash",
+                            "name": "@deepseek-ai/dsh-llm-pi-ai/provider",
+                            "config": {
+                                "provider": "splash",
+                                "displayName": "Splash",
+                                "apiKeyEnv": "SPLASH_API_KEY",
+                                "api": "openai-responses",
+                                "baseURL": "http://127.0.0.1:8000/v1",
+                                "reasoning": "high",
+                                "models": [
+                                    {
+                                        "id": MODEL,
+                                        "name": MODEL,
+                                        "contextWindow": 102400,
+                                        "maxTokens": 32768,
+                                        "input": ["text", "image"],
+                                        "reasoningEfforts": {
+                                            "off": None,
+                                            "low": "low",
+                                            "high": "high",
+                                            "xhigh": "xhigh",
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+                {
+                    "id": "agent-default-model",
+                    "config": {"provider": "splash", "model": MODEL},
+                },
+            ],
+        )
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(user_profile.read_text(), "# the user's own settings\n")
+
+    def test_dsh_profile_first_and_options_after_it_pass_to_dsh(self):
+        for arguments, profile, rest in (
+            ([], "web", []),
+            (["--no-open"], "web", ["--no-open"]),
+            (["headless", "--json", "-"], "headless", ["--json", "-"]),
+            (
+                ["web", "--no-open", "--port", "8080"],
+                "web",
+                ["--no-open", "--port", "8080"],
+            ),
+            (["--profile", "headless", "run the tests"], "headless", ["run the tests"]),
+            (["--profile=headless", "run the tests"], "headless", ["run the tests"]),
+        ):
+            with self.subTest(arguments=arguments):
+                argv, _ = self.command("dsh", client_args=arguments)
+                path = self.home / "Library/Caches/Splash/agents/dsh-splash.yml"
+                self.assertEqual(
+                    argv,
+                    [
+                        "/bin/dsh",
+                        "--profile",
+                        profile,
+                        "--patch",
+                        str(path),
+                        *rest,
+                    ],
+                )
+        for arguments in (["--profile"], ["--profile="]):
+            with (
+                self.subTest(arguments=arguments),
+                self.assertRaisesRegex(
+                    clients.ClientError, "--profile requires a name"
+                ),
+            ):
+                self.command("dsh", client_args=arguments)
+
+    def test_dsh_help_version_and_plugin_pass_through_without_an_overlay(self):
+        for arguments in (
+            ["--help"],
+            ["-h"],
+            ["--version"],
+            ["-V"],
+            ["plugin", "--profile", "web", "list"],
+        ):
+            with self.subTest(arguments=arguments):
+                argv, env = self.command("dsh", client_args=arguments)
+                self.assertEqual(argv, ["/bin/dsh", *arguments])
+                self.assertEqual(env, {})
+                self.assertFalse((self.home / "Library/Caches/Splash/agents").exists())
+
+    def test_dsh_names_a_provider_and_overlay_per_port(self):
+        self.command("dsh")
+        argv, _ = clients.command(
+            "dsh",
+            "/bin/dsh",
+            "http://127.0.0.1:8001/",
+            "mlx-community/Qwen3.8-27B-4bit",
+            262144,
+            {},
+            input_modalities=["text"],
+        )
+        new_path, patch = self.dsh_overlay(argv)
+        self.assertEqual(
+            new_path, self.home / "Library/Caches/Splash/agents/dsh-splash-8001.yml"
+        )
+        self.assertEqual(
+            {path.name for path in new_path.parent.iterdir()},
+            {"dsh-splash.yml", "dsh-splash-8001.yml"},
+        )
+        route = patch[0]["insert"][0]
+        self.assertEqual(route["id"], "llm-pi-ai-splash-8001")
+        self.assertEqual(
+            route["config"],
+            {
+                "provider": "splash-8001",
+                "displayName": "Splash",
+                "apiKeyEnv": "SPLASH_API_KEY",
+                "api": "openai-responses",
+                "baseURL": "http://127.0.0.1:8001/v1",
+                "models": [
+                    {
+                        "id": "mlx-community/Qwen3.8-27B-4bit",
+                        "name": "mlx-community/Qwen3.8-27B-4bit",
+                        "contextWindow": 262144,
+                        "maxTokens": 32768,
+                        "input": ["text"],
+                        "reasoningEfforts": False,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            patch[1],
+            {
+                "id": "agent-default-model",
+                "config": {
+                    "provider": "splash-8001",
+                    "model": "mlx-community/Qwen3.8-27B-4bit",
+                },
+            },
+        )
+        _, default = self.dsh_overlay(
+            ["/bin/dsh", "--patch", str(new_path.parent / "dsh-splash.yml")]
+        )
+        self.assertEqual(default[0]["insert"][0]["config"]["provider"], "splash")
+
+    def test_dsh_reasoning_efforts_follow_the_server_metadata(self):
+        # A null "off" is DSH's protocol-specific off: openai-responses sends
+        # reasoning.effort "none".
+        for reasoning, efforts, default in (
+            (None, False, None),
+            ({"thinks": False, "efforts": [], "default": None}, False, None),
+            ({"thinks": True, "efforts": [], "default": None}, False, None),
+            (
+                {
+                    "thinks": True,
+                    "efforts": ["low", "medium", "xhigh"],
+                    "default": "xhigh",
+                },
+                {
+                    "off": None,
+                    "low": "low",
+                    "medium": "medium",
+                    "xhigh": "xhigh",
+                },
+                "xhigh",
+            ),
+        ):
+            with self.subTest(reasoning=reasoning):
+                argv, _ = self.command("dsh", reasoning=reasoning)
+                _, patch = self.dsh_overlay(argv)
+                route = patch[0]["insert"][0]["config"]
+                self.assertEqual(route["models"][0]["reasoningEfforts"], efforts)
+                self.assertEqual(route.get("reasoning"), default)
+
+    def test_dsh_output_capability_never_exceeds_the_context(self):
+        argv, _ = self.command("dsh", context=4096)
+        _, patch = self.dsh_overlay(argv)
+        model = patch[0]["insert"][0]["config"]["models"][0]
+        self.assertEqual(model["contextWindow"], 4096)
+        self.assertEqual(model["maxTokens"], 4096)
 
     def test_hermes_launch_writes_its_profile(self):
         # The user's own configuration, which Splash leaves as it is.
@@ -734,15 +947,36 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(launch.is_alive())
         self.assertIn("splash", json.loads(self.pi_models.read_text())["providers"])
 
+    def test_dsh_waits_for_another_launch_updating_its_overlay(self):
+        agents = self.home / "Library/Caches/Splash/agents"
+        agents.mkdir(parents=True)
+        other = os.open(agents, os.O_RDONLY)
+        self.addCleanup(os.close, other)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        launch = threading.Thread(target=self.command, args=("dsh",))
+        launch.start()
+        launch.join(0.5)
+        self.assertTrue(launch.is_alive())
+        path = agents / "dsh-splash.yml"
+        self.assertFalse(path.exists())
+        fcntl.flock(other, fcntl.LOCK_UN)
+        launch.join(10)
+        self.assertFalse(launch.is_alive())
+        self.assertEqual(
+            yaml.safe_load(path.read_text())[0]["insert"][0]["config"]["provider"],
+            "splash",
+        )
+
     def test_rewritten_configurations_keep_their_mode(self):
-        for name in ("hermes", "pi"):
+        for name in ("dsh", "hermes", "pi"):
             with self.subTest(client=name):
-                _, env = self.command(name)
-                path = (
-                    Path(env["HERMES_HOME"]) / "config.yaml"
-                    if name == "hermes"
-                    else self.pi_models
-                )
+                argv, env = self.command(name)
+                if name == "dsh":
+                    path = Path(argv[argv.index("--patch") + 1])
+                elif name == "hermes":
+                    path = Path(env["HERMES_HOME"]) / "config.yaml"
+                else:
+                    path = self.pi_models
                 path.chmod(0o640)
                 self.command(name, context=262144)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o640)
@@ -852,6 +1086,13 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(
                     config["providers"]["splash"]["models"][0]["input"],
                     ["text", "image"] if vision else ["text"],
+                )
+                argv, _ = self.command("dsh", input_modalities=modalities)
+                _, patch = self.dsh_overlay(argv)
+                model = patch[0]["insert"][0]["config"]["models"][0]
+                # DSH's pi-ai adapter accepts only text and images.
+                self.assertEqual(
+                    model["input"], ["text", "image"] if vision else ["text"]
                 )
         # Claude Code and Codex configurations declare no input modalities.
         for name in ("claude", "codex"):
@@ -1190,7 +1431,7 @@ class ClientTests(unittest.TestCase):
             self.command("codex", client_args=["exec", "-c"])
 
     def test_other_clients_preserve_passthrough_arguments(self):
-        for name in ("claude", "opencode", "hermes", "pi"):
+        for name in ("claude", "dsh", "opencode", "hermes", "pi"):
             with self.subTest(name=name):
                 args = ["--help", "--", "literal"]
                 argv, _ = self.command(name, client_args=args)
@@ -1486,7 +1727,7 @@ class ClientLifecycleTests(unittest.TestCase):
         execute.assert_not_called()
 
     def test_version_probe_is_scoped_to_opencode(self):
-        for name in ("claude", "codex", "hermes"):
+        for name in ("claude", "codex", "dsh", "hermes", "pi"):
             with (
                 self.subTest(name=name),
                 mock.patch.object(clients, "probe_major_version") as probe,
@@ -1875,6 +2116,106 @@ class InstalledCodexTests(unittest.TestCase):
                                 for tool in body.get("tools", [])
                             )
                         )
+
+
+@unittest.skipUnless(
+    os.environ.get("SPLASH_DSH_BINARY"),
+    "set SPLASH_DSH_BINARY for DSH HTTP test",
+)
+class InstalledDshTests(unittest.TestCase):
+    def test_text_tools_and_session_resume_against_splash_http(self):
+        from dev.tests.agent_real import dsh_completed, events, executed_commands
+        from dev.tests.server_fixtures import (
+            FakeRuntime,
+            FakeTokenizer,
+            Harness,
+            Plan,
+            byte_backend,
+        )
+
+        # The installed client and production HTTP adapter are real; the
+        # controlled runtime answers with one tool call, then plain text.
+        tokenizer = FakeTokenizer()
+        tokenizer.fragments[5] = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            "printf 'dsh-tool-ok'\n</parameter>\n</function>\n</tool_call>\n"
+        )
+        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
+        runtime = FakeRuntime(Plan([[5]]), Plan([[26, 4]]), Plan([[26, 4]]))
+        # A key that would be unsafe in YAML or a shell must never reach the overlay.
+        api_key = "!test-$" + secrets.token_hex(16)
+        harness = Harness(
+            runtime,
+            tokenizer=tokenizer,
+            max_context=131072,
+            timeout=60,
+            api_key=api_key,
+        )
+        self.addCleanup(harness.close)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            # The overlay is written under this process's home, not the child's.
+            mock.patch.dict(os.environ, {"HOME": directory}),
+        ):
+            work = Path(directory)
+            environment = {
+                key: os.environ[key] for key in ("PATH", "TMPDIR") if key in os.environ
+            }
+            environment.update(
+                HOME=directory,
+                DSH_HOME=str(work / "dsh-home"),
+                SPLASH_API_KEY=api_key,
+            )
+            session = None
+            for resume in (False, True):
+                session_patch = work / "dsh-session.yml"
+                session_patch.write_text(
+                    "- id: session-persistence-jsonl\n"
+                    "  config:\n"
+                    f"    root: {json.dumps(str(work / 'dsh-home/sessions'))}\n"
+                    "    compression: none\n"
+                    "- id: session-title-llm\n"
+                    "  disabled: true\n"
+                )
+                arguments = ["headless", "--patch", str(session_patch), "--json"]
+                if resume:
+                    arguments += ["--session-id", session]
+                arguments += ["-"]
+                argv, configured = clients.command(
+                    "dsh",
+                    os.environ["SPLASH_DSH_BINARY"],
+                    f"http://127.0.0.1:{harness.server.server_port}",
+                    "test-model",
+                    131072,
+                    environment,
+                    input_modalities=["text", "image", "pdf"],
+                    client_args=arguments,
+                )
+                overlay = Path(argv[argv.index("--patch") + 1])
+                self.assertIn(work, overlay.parents)
+                self.assertNotIn(api_key, overlay.read_text())
+                result = subprocess.run(
+                    argv,
+                    input="Use the bash tool and then reply.\n",
+                    cwd=work,
+                    env=configured,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                parsed = events(result.stdout)
+                header = next(e for e in parsed if e.get("type") == "session")
+                if session:
+                    self.assertEqual(header["sessionId"], session)
+                session = header["sessionId"]
+                self.assertTrue(dsh_completed(parsed), output)
+                if not resume:
+                    self.assertEqual(
+                        executed_commands("dsh", parsed), ["printf 'dsh-tool-ok'"]
+                    )
+            self.assertEqual(len(runtime.requests), 3)
 
 
 @unittest.skipUnless(

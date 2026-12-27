@@ -883,6 +883,32 @@ class LauncherTests(unittest.TestCase):
                 ],
             )
 
+    def test_dsh_global_arguments_need_no_running_server(self):
+        """DSH's help, version and plugin management boot no profile."""
+        for arguments in (
+            ["--help"],
+            ["-h"],
+            ["--version"],
+            ["-V"],
+            ["plugin", "--profile", "web", "list"],
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                tempfile.TemporaryDirectory() as home,
+                mock.patch.dict(os.environ, {"HOME": home}),
+                mock.patch.object(
+                    launcher.clients, "find_executable", return_value="/bin/dsh"
+                ),
+                mock.patch.object(launcher, "_request_json") as request,
+                mock.patch.object(launcher.os, "execvpe") as execute,
+            ):
+                self.assertIsNone(launcher.main(["dsh", *arguments]))
+                execute.assert_called_once_with(
+                    "/bin/dsh", ["/bin/dsh", *arguments], dict(os.environ)
+                )
+                request.assert_not_called()
+                self.assertFalse((Path(home) / "Library/Caches/Splash/agents").exists())
+
     def test_only_a_given_port_that_finds_no_server_mentions_the_agents_own(self):
         with (
             mock.patch.object(

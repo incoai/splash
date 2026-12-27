@@ -321,7 +321,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 ["splash", ""],
-                ["serve", "claude", "codex", "opencode", "hermes", "pi"],
+                ["serve", "claude", "codex", "dsh", "opencode", "hermes", "pi"],
             ),
             (["splash", "co"], ["codex"]),
             (
@@ -394,7 +394,7 @@ class CompletionTests(unittest.TestCase):
                         ),
                         expected,
                     )
-            for agent in ("claude", "codex", "opencode", "hermes", "pi"):
+            for agent in ("claude", "codex", "dsh", "opencode", "hermes", "pi"):
                 with self.subTest(shell=shell, agent=agent):
                     self.assertEqual(
                         self.bash_complete(
@@ -683,7 +683,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 "splash ",
-                sorted(("serve", "claude", "codex", "opencode", "hermes", "pi")),
+                sorted(("serve", "claude", "codex", "dsh", "opencode", "hermes", "pi")),
             ),
             ("splash co", ["codex"]),
             ("splash serve --model ", models),
@@ -706,7 +706,7 @@ class CompletionTests(unittest.TestCase):
             ("splash opencode serve --model ", []),
             *(
                 (f"splash {agent} --model ", [])
-                for agent in ("claude", "codex", "opencode", "hermes", "pi")
+                for agent in ("claude", "codex", "dsh", "opencode", "hermes", "pi")
             ),
         )
         for line, expected in cases:

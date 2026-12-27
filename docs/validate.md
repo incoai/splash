@@ -94,19 +94,21 @@ its `--revision`, `--draft-model`, `--draft-revision` and `--language-only`:
 | `test-vision-real` | Checks image and video embeddings against the family's FP32 references, with and without Metal shader validation. Muse selects its INT4 or BF16 reference from the vision weights, independently of text quantization. A text-only installation skips this check, and so does one whose tower is in MLX's affine formats, which no reference is pinned for. |
 | `test-real` | Runs `test-vision-real` and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`, every expert tile on the staged tile: a branched lane's path against the same step with its tree's other rows replaced, a score lane's prompt beside other prompts, and where the target has them a command of several chunks against its chunks' commands, one whose first rows lead beside the PLE table's reads against its rounding, and the states captured inside commands), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
 | `test-http-real` | the HTTP frontend on an isolated server (`dev/tests/smoke_real.py`), whose greedy comparisons (a penalized greedy request repeats once its prompt is cached, `min_p` 1 answers as greedy) run where `/status` reports `verify_rows` `all`, which takes `HTTP_SMOKE_ARGS="--verify-rows all"`; where `/status` reports `reasoning_switch` `false` (Flint, Inkling 2), it gives each request whose answer it checks room for the model's reasoning and leaves out the thinking budget's check; with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`, instead of that smoke, the [persistent cache](server.md#persistent-cache) across a restart in a fresh cache directory: a clean stop, a restart that takes the restore point back, and a next turn that restores the prompt from disk; `release-check` runs both |
-| `test-agent-real` | the five official clients through `splash serve` (`dev/tests/agent_real.py`), in `AGENT_SCENARIO` `complete` (the default) or `smoke` |
-| `test-release-real` | the HTTP smoke and all five clients on one `splash serve` |
+| `test-agent-real` | the six official clients through `splash serve` (`dev/tests/agent_real.py`), in `AGENT_SCENARIO` `complete` (the default) or `smoke` |
+| `test-release-real` | the HTTP smoke and all six clients on one `splash serve` |
 | `test-performance-real` | the native decode, partial-prefix and short-prompt benchmark, or with `BASELINE` its ABBA comparison with that build, in which both builds' `weight-digests` take `WEIGHT_DIGESTS_ARGS` (`dev/benchmarks/backend_regression.py`) |
 | `test-pressure-real` | the installation on this checkout's own server under `PRESSURE_ARGS` (default `--max-memory 18G`), which must make it stream its routed experts, with the [serving benchmark](#serving-benchmark)'s three churn clients for `PRESSURE_MINUTES` (default 5), checked on its own by [`check.py run`](#serving-benchmark) on G4, G8, G9, Store, Churn (its load window and every client served) and First token; results in `build/release/<model>/pressure` |
 | `release-check` | one model on this Mac ([Release check](#release-check)) |
 
 `test-agent-real` and `test-release-real` first run the tests
-`dev/tests/install/test_clients.py` has of the installed OpenCode, Codex and Pi
-among the selected clients, which need no model.
+`dev/tests/install/test_clients.py` has of the installed OpenCode, Codex,
+DeepSeek Harness and Pi among the selected clients, which need no model.
 
 `test-agent-real` runs Hermes in a profile of its own in the developer's Hermes
 root, `splash-test-<id>`, which moves into the run's folder under
-`build/release` when Hermes finishes.
+`build/release` when Hermes finishes. It runs DeepSeek Harness with a
+`DSH_HOME` of its own in the run's folder and reads its plain JSONL session log
+for automatic compaction.
 
 Each phase's record keeps what its requests reused of the cache (`reuse`).
 Every request after a phase's first resends the conversation, so a phase that
@@ -298,7 +300,7 @@ same `WEIGHT_DIGESTS_ARGS`, must be identical on the two Macs. The unpinned
 names the pinned commit, resolves the branch online, and its unreachable-Hub
 restart must fall back with the Hub's reason. The agent
 clients depend on neither the model's format nor the GPU: run the smoke
-scenario once per Mac, with the five clients split between the Macs, and
+scenario once per Mac, with the six clients split between the Macs, and
 `AGENT_SCENARIO=complete` for one model when the client integration changed.
 Expect about 1.5 hours on an M5 Pro and 2.5 hours on an M3 Max, most of it in
 the three 27B comparisons. A laptop can cap its GPU power during a long

@@ -20,11 +20,13 @@ INSTALL_URLS = {
     "claude": "https://code.claude.com/docs/en/overview",
     "opencode": "https://opencode.ai/docs/",
     "codex": "https://developers.openai.com/codex/cli/",
+    "dsh": "https://github.com/deepseek-ai/deepseek-harness",
     "hermes": "https://hermes-agent.nousresearch.com/docs/getting-started/installation/",
     "pi": "https://pi.dev/",
 }
-# The output of one response for OpenCode, Pi and Hermes, as Qwen recommends for most
-# queries; in a smaller window, at most a quarter of it (_Server.response_tokens).
+# The output allowance clients declare, as Qwen recommends for most queries:
+# 32768 tokens, or for OpenCode and Hermes at most a quarter of a smaller window
+# (_Server.response_tokens); DSH declares it up to the server's context.
 CLIENT_RESPONSE_TOKENS = 32768
 # From this context on Codex keeps 64,000 tokens of the user's messages, not 20,000.
 CODEX_COMPACTION_CONTEXT = 200_000
@@ -159,6 +161,8 @@ def command(
             argv = _opencode(path, server, environment, client_args, client_version)
         case "codex":
             argv = _codex(path, server, environment, client_args)
+        case "dsh":
+            argv = _dsh(path, server, environment, client_args)
         case "hermes":
             argv = _hermes(path, server, environment, client_args, hermes_profile)
         case "pi":
@@ -342,6 +346,103 @@ def _codex_config_args(arguments):
         else:
             remaining.append(argument)
     return config, remaining
+
+
+# DSH's global arguments that do not boot a profile: help, version and plugin
+# management. They need neither a running Splash server nor an overlay.
+DSH_GLOBAL_ARGUMENTS = ("plugin", "--help", "-h", "--version", "-V")
+
+
+def dsh_global_only(arguments):
+    """Whether dsh handles the arguments as global help, version or plugin
+    management, without booting a profile or connecting to Splash."""
+    return bool(arguments) and arguments[0] in DSH_GLOBAL_ARGUMENTS
+
+
+def _dsh(path, server, environment, arguments):
+    # DSH reads a provider row and the default selection from an overlay, so
+    # every Splash server keeps its own route without editing a DSH profile.
+    if dsh_global_only(arguments):
+        return [path, *arguments]
+    profile, arguments = _dsh_profile(arguments)
+    environment["SPLASH_API_KEY"] = server.api_key
+    patch = _write_dsh_patch(server)
+    return [path, "--profile", profile, "--patch", str(patch), *arguments]
+
+
+def _dsh_profile(arguments):
+    """The profile DSH runs, and the arguments it owns. DSH's own grammar
+    names the profile first; without one, open its browser app."""
+    if arguments and arguments[0] == "--profile":
+        if len(arguments) < 2:
+            raise ClientError("DeepSeek Harness --profile requires a name")
+        return arguments[1], arguments[2:]
+    if arguments and arguments[0].startswith("--profile="):
+        profile = arguments[0].split("=", 1)[1]
+        if not profile:
+            raise ClientError("DeepSeek Harness --profile requires a name")
+        return profile, arguments[1:]
+    if arguments and not arguments[0].startswith("-"):
+        return arguments[0], arguments[1:]
+    return "web", arguments
+
+
+def _write_dsh_patch(server):
+    """The DSH overlay naming Splash's served model as its provider. It relies
+    on the provider-row plugin and reasoning fields of DSH 0.4.0-rc.1."""
+    import yaml
+
+    provider = server.name
+    model = {
+        "id": server.model,
+        "name": server.model,
+        "contextWindow": server.context,
+        "maxTokens": min(CLIENT_RESPONSE_TOKENS, server.context),
+        # Pi-ai's DSH adapter accepts text and images, not PDFs or video.
+        "input": ["text", "image"] if "image" in server.input_modalities else ["text"],
+    }
+    route = {
+        "provider": provider,
+        "displayName": "Splash",
+        "apiKeyEnv": "SPLASH_API_KEY",
+        "api": "openai-responses",
+        "baseURL": server.endpoint,
+        "models": [model],
+    }
+    reasoning = server.reasoning or {}
+    efforts = reasoning.get("efforts") or []
+    if reasoning.get("thinks") is not None and efforts:
+        # A null "off" sends reasoning.effort "none" on the Responses route.
+        model["reasoningEfforts"] = {
+            "off": None,
+            **{effort: effort for effort in efforts},
+        }
+        if (default := reasoning.get("default")) in efforts:
+            route["reasoning"] = default
+    else:
+        # DSH refuses a reasoning map with only "off"; with no server-named
+        # levels, leave the model at Splash's own default.
+        model["reasoningEfforts"] = False
+    patch = [
+        {
+            "insert": [
+                {
+                    "id": f"llm-pi-ai-{provider}",
+                    "name": "@deepseek-ai/dsh-llm-pi-ai/provider",
+                    "config": route,
+                }
+            ]
+        },
+        {
+            "id": "agent-default-model",
+            "config": {"provider": provider, "model": server.model},
+        },
+    ]
+    path = Path.home() / "Library/Caches/Splash/agents" / f"dsh-{provider}.yml"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _locked(path.parent):
+        _replace_file(path, yaml.safe_dump(patch, sort_keys=False))
+    return path
 
 
 def _hermes(path, server, environment, arguments, profile):

@@ -601,6 +601,11 @@ def _renders_later_system(port):
 
 def coding_client(args):
     path = clients.find_executable(args.command)
+    if args.command == "dsh" and clients.dsh_global_only(args.client_args):
+        # DSH's global help, version and plugin management boot no profile:
+        # pass them straight through without asking for a running server.
+        os.execvpe(path, [path, *args.client_args], dict(os.environ))
+        return
     listing = _request_json("/v1/models", port=args.port)
     if listing is None:
         holder = _port_holder(args.port)

@@ -1759,6 +1759,7 @@ also when a new draft has Splash assemble it again.
 | `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache)'s files, on by default, without `--persistent-cache`, or when another process holds the persistent cache's directory or it cannot be used: one of KV pages and one of states, together at most about the SSD cache's limit: under `auto` a quarter of the volume's free space beyond its floor, up to 32 GiB, or the size `--max-cache-disk` sets while the volume keeps its floor. Each is unlinked as it is created, so no directory lists it and macOS's storage settings count it as System Data, and its space returns when the engine exits, even after a crash. `--cache-dir` does not move them; they follow `TMPDIR`. |
 | `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces), with `SPLASH_CRASH_TRACE=1` only. |
 | Pi's `models.json` (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and the Hermes profile (`~/.hermes/profiles/splash`, or `splash-<port>`) | The settings `splash pi` and `splash hermes` write ([agent launchers](#agent-launchers)). Every agent keeps its sessions in its own home; `splash claude`, `codex` and `opencode` pass their settings at launch and write none. |
+| `~/Library/Caches/Splash/agents/dsh-*.yml` | The provider overlay `splash dsh` writes for each port ([agent launchers](#agent-launchers)). DeepSeek Harness's profiles and sessions stay in its own `$DSH_HOME`. |
 
 `SPLASH_DATA_DIR` keeps the models and the thinking key apart, as for a second
 installation beside the first: an absolute path, `~` and `~USER` expanded,
@@ -2099,9 +2100,10 @@ suppressed stop tokens.
 
 ## Agent launchers
 
-Agents must already be installed; `splash claude|opencode|codex|hermes|pi`
+Agents must already be installed; `splash claude|codex|dsh|opencode|hermes|pi`
 connects to the running server. Arguments pass through, for example
-`splash codex resume --last` or `splash hermes chat -q "Hello"`. `splash`
+`splash codex resume --last`, `splash dsh headless "run the tests"` or
+`splash hermes chat -q "Hello"`. `splash`
 reaches the server on loopback without a proxy, over TCP at
 `http://127.0.0.1:PORT`, once it is ready. Where none answers there but a
 Splash server holds the port, one that listens on another address or a UNIX
@@ -2199,6 +2201,9 @@ Hermes, which reserve it out of the context they compact at, get a quarter of a
 context under 128K instead. Hermes 2026.9.7 and later ignore it and, like Codex,
 leave the limit to the server; Claude Code keeps its own, which
 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` raises.
+`splash dsh` declares the model's output capability up to 32K tokens, or the
+context when smaller; DeepSeek Harness sends no per-request cap from that
+declaration.
 
 `splash hermes` runs Hermes in the `splash` profile (`splash-<port>`) of the
 user's Hermes root, `~/.hermes` or the root `HERMES_HOME` belongs to, and
@@ -2206,6 +2211,21 @@ creates it with `hermes profile create` on first use. It changes only the
 profile's model settings, though its rewrite of the profile's `config.yaml`
 drops any comments there; Hermes's tools and the root's `config.yaml` remain
 the user's.
+
+`splash dsh` opens DeepSeek Harness's browser app (`dsh web`) connected to the
+running server. Put another DeepSeek Harness profile first to run that profile
+with the same connection: `splash dsh headless "run the tests"` answers one
+task and exits, and options after the profile pass to DeepSeek Harness, as in
+`splash dsh web --no-open`. `splash dsh --help`, `--version` and `plugin ...`
+pass straight to `dsh` without contacting Splash or writing an overlay. Other
+launches require DeepSeek Harness 0.4.0-rc.1 or later, whose provider-row
+plugin the overlay uses. Each launch writes
+`~/Library/Caches/Splash/agents/dsh-<provider>.yml` without editing DeepSeek
+Harness profiles. It adds a `splash` provider (`splash-<port>` for another
+port) through the Responses API with the served model's context, text/image
+inputs and reasoning efforts, and exports `SPLASH_API_KEY` for the launch.
+DeepSeek Harness's pi-ai adapter accepts text and images, not PDF or video
+input.
 
 With `SPLASH_API_KEY` set, Pi's `models.json` and the Hermes profile name the
 variable instead of holding the key: Pi and Hermes read the key from their
