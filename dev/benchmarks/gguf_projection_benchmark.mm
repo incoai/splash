@@ -390,7 +390,8 @@ int main(int argc, char **argv) {
           }
           cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, destination),
                            matrix == policy, {}});
-          if (pairGate && splits == 1 && rows <= kMaximumDecodeTileRows) {
+          if (pairGate && splits == 1 && rows <= kMaximumDecodeTileRows &&
+              matrixOnePassPair(ring.front(), *pairGate)) {
             const LinearConfig one{.tile = LinearTile::GgufMatrix, .splits = 1, .oneGateUpPass = true};
             cases.push_back({line, "matrix S1 one-pass", Linear::plan(w, one, destination), one == policy, {}});
           }

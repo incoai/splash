@@ -814,9 +814,11 @@ void ggufPlans() {
             const LinearScratchSize need = plan.scratchSize(), pairNeed = pair.scratchSize(),
                                     bound = m5.scratchSize(p.shape(), rows);
             const bool matrix = plan.configuration().tile == LinearTile::GgufMatrix;
+            // The pair plans as the plain projection, in one dispatch where it is an unsplit matrix Q4_K one.
+            LinearConfig pairConfig = plan.configuration();
+            pairConfig.oneGateUpPass = pairs && matrix && pairConfig.splits == 1 && format == GGUF_FMT_Q4K;
             require((matrix || plan.configuration().tile == LinearTile::GgufPrefill) &&
-                        pair.configuration().tile == plan.configuration().tile &&
-                        pair.configuration().splits == plan.configuration().splits &&
+                        pair.configuration() == pairConfig &&
                         plan.storageRows() == (matrix ? matrixStorageRows(rows) : prefillStorageRows(rows)) &&
                         plan.storageRows() <= m5.storageRows(rows, p.shape()) && bound.partials >= need.partials &&
                         bound.counters >= need.counters && bound.partials >= pairNeed.partials &&

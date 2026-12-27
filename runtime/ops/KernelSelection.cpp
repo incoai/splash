@@ -219,12 +219,15 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
   return formats;
 }
 
-// The formats gguf_matrix_p_* decode: Q4_K and its uniform form and MLX
-// 4-bit in groups of 64, and PQ2_0 over rotated inputs. The kernel reads
-// each pair from plane storage exactly, as the one-pass kernels do.
-bool matrixOnePassFormat(uint32_t kernelFormat) noexcept {
-  return kernelFormat == GGUF_FMT_Q4K || kernelFormat == GGUF_FMT_Q4K_UNIFORM || kernelFormat == GGUF_FMT_PQ20 ||
-         kernelFormat == GGUF_FMT_AF4G64;
+bool matrixOnePassPair(const Projection &up, const Projection &gate) noexcept {
+  const std::vector<QuantizedSegment> &ups = up.blocks().segments, &gates = gate.blocks().segments;
+  if (ups.size() != 1 || gates.size() != 1) return false;
+  const QuantizedSegment &u = ups.front(), &g = gates.front();
+  // The kernel decodes any format; these are the ones it was measured and checked on.
+  const uint32_t format = u.kernelFormat();
+  return !u.isFloat() && !g.isFloat() && u.layout == QuantizedSegment::Layout::Planes &&
+         g.layout == QuantizedSegment::Layout::Planes && format == g.kernelFormat() &&
+         (format == GGUF_FMT_Q4K || format == GGUF_FMT_Q4K_UNIFORM || format == GGUF_FMT_AF4G64);
 }
 
 UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept {
@@ -236,15 +239,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     unit.oneFormat = segments.size() == 1 && gates.size() == 1 && !segments.front().isFloat() &&
                      segments.front().formatId == gates.front().formatId;
-    if (segments.size() == 1 && gates.size() == 1) {
-      const QuantizedSegment &first = segments.front(), &second = gates.front();
-      unit.matrixOnePassTakes =
-          !first.isFloat() && !second.isFloat() &&
-          first.layout == QuantizedSegment::Layout::Planes && second.layout == QuantizedSegment::Layout::Planes &&
-          first.kernelFormat() == second.kernelFormat() && matrixOnePassFormat(first.kernelFormat()) &&
-          (first.kernelFormat() != GGUF_FMT_PQ20 ||
-           (static_cast<bool>(up->rotation) && static_cast<bool>(gate->rotation)));
-    }
+    unit.matrixOnePassTakes = matrixOnePassPair(*up, *gate);
     return unit;
   }
   unit.keepDecodeMatrix = up->keepDecodeMatrix && up->destination == FloatOutput::BFloat16 && !up->planOutputs() &&

@@ -1390,9 +1390,9 @@ K partitions alone. A plan costs the 16-row fragments its rows fill: one up to 1
 up to 32 (`_m32`), and row groups of two past them (`_w32`). On Apple10 GPUs of fewer than 32 cores a
 decode step's plain, unsplit Q4_K projection of 4096 inputs or more runs 33 to 48 rows as one group of
 three (`_m48`) from six column tiles a core (`q4kWideFromTiles`). A gate/up pair of single
-plane-layout tensors of one format the tile decodes in one dispatch (`gguf_matrix_p_*`, holding
-both tensors' sums in registers) runs in one pass where the matrix law splits K once, and in two
-passes where it splits.
+plane-layout tensors of one format among Q4_K, its uniform form and MLX 4-bit in groups of 64
+(`matrixOnePassPair`) runs in one dispatch where the matrix law splits K once
+(`gguf_matrix_p_*`, holding both tensors' sums in registers), and in two passes otherwise.
 The tile is written for the operand layout of Apple10's and Apple11's `matmul2d`, and `Linear` refuses
 a plan of it on Apple9.
 

@@ -705,14 +705,14 @@ void matrixWideQ4K(MetalBackend &backend) {
 }
 
 // Gate/up in one dispatch on the matrix tile (gguf_matrix_p_*), unsplit,
-// for Q4_K and MLX 4-bit: bitwise the two passes at every row count the
-// tile holds, 3 to 64, over the m16, m32 and w32 row groups.
+// for Q4_K, its uniform form and MLX 4-bit: bitwise the two passes at every
+// row count the tile holds, 3 to 64, over the m16, m32 and w32 row groups.
 void matrixOnePass(MetalBackend &backend, const Linear &linear) {
   if (!matrixRuns(linear)) {
     section("matrix one-pass gate/up: skipped, the family does not plan the matrix tile");
     return;
   }
-  for (const Fmt f : {Q4K, fmtNamed("af4g64")}) {
+  for (const Fmt f : {Q4K, Q4KU, fmtNamed("af4g64")}) {
     for (const uint32_t K : {2048U, 5120U}) {
       for (const uint32_t N : {768U, 17408U}) {
         const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
@@ -735,8 +735,8 @@ void matrixOnePass(MetalBackend &backend, const Linear &linear) {
       }
     }
   }
-  section("matrix one-pass gate/up: Q4_K and MLX 4-bit at 768x2048, 768x5120, 17408x2048 and 17408x5120, rows 3-64, "
-          "bitwise the two passes");
+  section("matrix one-pass gate/up: Q4_K, uniform Q4_K and MLX 4-bit at 768x2048, 768x5120, 17408x2048 and "
+          "17408x5120, rows 3-64, bitwise the two passes");
 }
 
 // Within fp64 on the staged tiles' half weights; rows past the live ones, which hold NaN, neither read nor written.
