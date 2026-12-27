@@ -42,6 +42,8 @@ struct AneFfnModel final {
   // Why this Mac cannot run the split; none when it can.
   std::function<std::optional<std::string>()> unavailable;
   uint32_t units = 0, layers = 0;
+  // Of the split's program a Neural Engine; the functions below count them in the shares they are given.
+  uint32_t programs = 1;
   std::function<uint64_t(uint32_t aneUnits)> plannedBytes;
   std::function<ops::ane_ffn::Timings(uint32_t most)> time;
   std::function<ops::ane_ffn::Timing(uint32_t aneUnits)> timeAt;

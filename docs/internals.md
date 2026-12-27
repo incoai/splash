@@ -2444,6 +2444,20 @@ the Neural Engine runs through the hand-offs; each step has surfaces of its own
 for its rows and for what the ANE makes of them. A layer's weights go into the
 set of the layer before the last, which the second step's add stages, once both
 of that layer's steps have joined.
+
+An Ultra has two Neural Engines (`ane::engines`, macOS's own count), and an
+evaluation runs on one of them. There the split divides the ANE's channels
+between two programs (`AneFfn::Shares::programs`, `AneFfn::partsOf`), the odd
+unit to the first, whose evaluations of a step run at once: 1,024 rows of Muse
+Glimmer's FFN at share 0.49 took one program 33.6 ms and two 17.6 ms (M3 Ultra).
+Both read the step's one packed input; each has weight surfaces, row scales and
+a partial of its own channels, a shared event for each step and the 127
+evaluations in flight above, and the join adds both partials. Calibration times
+the shares with the programs that serve, so it gives an Ultra's engines more
+channels than one program's: 0.67 of Muse Glimmer's in two steps against 0.46,
+with which a cold prompt of 16,384 tokens took 25.2 s against 32.0. The record's
+key names the programs. Every other Mac runs the one program.
+
 On Qwen3.8-27B MLX 4-bit, with 1.7.1's kernels, a full chunk's layer took the
 GPU alone 37.0 ms, of which 23.6 were the FFN, and the Neural Engine's whole FFN
 56 ms at 2,048 rows (19.5 int8 TFLOPS, 20-core M5 Pro): one step's split, the
@@ -2634,8 +2648,9 @@ and the ANE's channels are the one the share sets: an M3 Max's on macOS 27.2.1
 refuses Qwen3.8-27B's two steps at 33 units, 16,896 channels, which an M6's on
 macOS 27.0 compiles and serves (#1062). Where the Neural Engine refuses a split
 that gives it more than 16,384 channels a function, calibration, and a given
-share, prepare the same shares cut to the units within them (32 of 34) before
-the refusal counts, and keep those; a Mac that compiles more keeps its choice.
+share, prepare the same shares cut to the units within them (32 of 34, or 32 a
+program) before the refusal counts, and keep those; a Mac that compiles more
+keeps its choice.
 
 Beside the remembered split the start keeps how many starts in a row the Neural
 Engine refused a split (`ane::Refused`: its service did not compile, load or run

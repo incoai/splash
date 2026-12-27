@@ -1472,7 +1472,8 @@ constexpr std::string_view kLimited =
 // 32 of 34 units of 512 channels, and all but one of fewer.
 void testLimitedUnits() {
   require(AneFfn::limitedUnits(34) == 32 && AneFfn::kMostAneChannels == 32 * 512 && AneFfn::limitedUnits(33) == 32 &&
-              AneFfn::limitedUnits(32) == 31 && AneFfn::limitedUnits(2) == 1 && AneFfn::limitedUnits(100) == 32,
+              AneFfn::limitedUnits(32) == 31 && AneFfn::limitedUnits(2) == 1 && AneFfn::limitedUnits(100) == 32 &&
+              AneFfn::limitedUnits(100, 2) == 64 && AneFfn::limitedUnits(34, 2) == 33,
           "the units within the limit");
 }
 

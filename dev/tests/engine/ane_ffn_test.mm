@@ -748,6 +748,57 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
           "alone, and a step joins before its next and the commit");
 }
 
+// Two programs divide the ANE's channels, an odd unit to the first, and compute what one does within int8's error.
+void twoPrograms(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
+  const bool postNormed = !model.postNorms.empty();
+  fillRows(chunk, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; }, model.hidden);
+  // Of one unit the second program takes none.
+  for (const AneFfn::Shares shares :
+       {AneFfn::Shares{kAneUnits, kAneUnits, 2}, AneFfn::Shares{3, 7, 2}, AneFfn::Shares{1, kAneUnits, 2}}) {
+    const std::string name = model.name + ", two programs of " + std::to_string(shares.oneStep) + " and " +
+                             std::to_string(shares.twoSteps) + " units";
+    const std::unique_ptr<AneFfn> two = splitOf(backend, model, shares);
+    const uint64_t planned = AneFfn::plannedBytes(model.layers, shares, model.end()), allocated = two->allocatedBytes();
+    if (allocated > planned || planned - allocated >= 8 * kHostPageBytes)
+      fail(name + ": allocated " + std::to_string(allocated) + " bytes, planned " + std::to_string(planned));
+    for (const uint32_t rows : {AneFfn::kMaximumRows, 700u, 1100u}) {
+      const uint32_t steps = two->steps(rows) == AneFfn::Steps::Two ? 2 : 1,
+                     units = steps == 2 ? shares.twoSteps : shares.oneStep;
+      const uint64_t before = two->served().evaluations;
+      const Forward alone = forward(backend, linear, model, nullptr, chunk, rows),
+                    got = forward(backend, linear, model, two.get(), chunk, rows);
+      const auto [error, finite] = difference(alone, got);
+      std::cout << "  " << name << ", " << rows << " rows: " << 100.0 * error << "% RMS from the GPU alone, "
+                << got.milliseconds << " ms\n";
+      if (!got.usable || !finite || !(error <= kMaximumError))
+        fail(name + ", " + std::to_string(rows) + " rows: " + std::to_string(100.0 * error) +
+             "% RMS from the GPU alone" + (got.usable ? "" : ", unusable: " + two->reason()));
+      if (two->served().evaluations - before != uint64_t{steps} * std::min(units, 2u) * kLayers)
+        fail(name + ", " + std::to_string(rows) + " rows: ran " + std::to_string(two->served().evaluations - before) +
+             " evaluations");
+    }
+    static_cast<void>(two->verify(model.layers, chunk.ffn, chunk.hidden));
+    if (two->retired()) fail(name + ": verify stopped the split: " + two->reason());
+  }
+  // The steps of a command and the halves alone.
+  const std::unique_ptr<AneFfn> both = splitOf(backend, model, {kAneUnits, kAneUnits, 2}),
+                                one = splitOf(backend, model, {kAneUnits, 0, 2}, kOneStep);
+  fillRows(chunk, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; }, model.hidden);
+  const uint32_t first = both->firstStepRows(AneFfn::kMaximumRows);
+  const Forward steps = forward(backend, linear, model, both.get(), chunk, AneFfn::kMaximumRows);
+  Forward halves = forward(backend, linear, model, one.get(), chunk, first);
+  const Chunk rest = rowsFrom(backend, chunk, first, model.hidden, postNormed);
+  const Forward second = forward(backend, linear, model, one.get(), rest, AneFfn::kMaximumRows - first);
+  halves.bits.insert(halves.bits.end(), second.bits.begin(), second.bits.end());
+  if (!steps.usable || !halves.usable || !second.usable || halves.bits != steps.bits)
+    fail(model.name + ": two steps of two programs computed other rows than their halves in one step each");
+  for (const uint32_t programs : {0u, AneFfn::kMostPrograms + 1})
+    test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(model.layers, {kAneUnits, 0, programs})); }, "programs",
+                  model.name + ": a split of " + std::to_string(programs) + " programs was planned");
+  section("two programs: " + model.name + " layers whose ANE channels two programs divide, of even and odd units and "
+          "of one unit, within the bound, their planned memory, verify(), and two steps bit for bit their halves");
+}
+
 // A function bound to a procedure of fewer rows leaves output rows unwritten, which verify() fails.
 void misbound(MetalBackend &backend, const Model &model, const Chunk &chunk) {
   ane::ProgramInstrumentation::arm({.swappedBinding = {"ffn3072_640", "ffn3072_512"}});
@@ -942,6 +993,7 @@ void postNormed(MetalBackend &backend, const Linear &linear) {
                 "ANE FFN post norm of a residual into other rows",
                 model.name + ": a split added a post norm onto other rows than its residual's");
   if (!graph.empty()) fail("a refused add encoded a dispatch");
+  twoPrograms(backend, linear, model, buffers);
   section("post norms: " + model.name + " layers whose outputs pass a post norm, chunks of 2048, 512, 700 and 1100 "
           "rows within the bound, two steps bit for bit their halves, verify(), its planned memory, and adds of the "
           "other end refused");
@@ -989,9 +1041,10 @@ void idle(MetalBackend &backend, const Linear &linear, const Model &model, const
 // it does on its own.
 void stops(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk,
            ane::ProgramInstrumentation::Faults faults, const std::string &what, uint32_t rows,
-           std::string_view reason) {
+           std::string_view reason,
+           AneFfn::Shares shares = kShares) {
   ane::ProgramInstrumentation::arm(faults);
-  const auto split = std::make_unique<AneFfn>(backend, linear, model.layers, kShares, kBothRows, nullptr);
+  const auto split = std::make_unique<AneFfn>(backend, linear, model.layers, shares, kBothRows, nullptr);
   const Forward faulted = forward(backend, linear, model, split.get(), chunk, rows);
   const std::string label = what + ", " + std::to_string(rows) + " rows";
   if (faulted.usable) fail(label + ": the results were usable");
@@ -1007,7 +1060,10 @@ void stops(MetalBackend &backend, const Linear &linear, const Model &model, cons
 }
 
 // A lag at every evaluation makes the split lose on any GPU: it pauses at once and stops at the losing probe.
-void loses(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
+// `shares` run a full chunk in two steps of one program, or in one step of two programs that overlap: either way two
+// evaluations a layer.
+void loses(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk, AneFfn::Shares shares,
+           AneFfn::Rows rowsTaken) {
   constexpr uint32_t kRows = AneFfn::kMaximumRows;
   ane_ffn::ChunkTimings timings;
   for (const uint32_t index : {0u, 1u}) {
@@ -1016,7 +1072,7 @@ void loses(MetalBackend &backend, const Linear &linear, const Model &model, cons
   }
   double evaluation = 0.0;
   {
-    AneFfn unlagged(backend, linear, model.layers, kShares, kBothRows, nullptr);
+    AneFfn unlagged(backend, linear, model.layers, shares, rowsTaken, nullptr);
     if (!forward(backend, linear, model, &unlagged, chunk, kRows).usable) {
       fail("a slow Neural Engine: a split without the lag was unusable: " + unlagged.reason());
       return;
@@ -1026,8 +1082,10 @@ void loses(MetalBackend &backend, const Linear &linear, const Model &model, cons
   const auto lag = std::chrono::ceil<std::chrono::milliseconds>(
       2.0 * std::chrono::duration<double, std::milli>(std::max(timings.gpu[1].milliseconds, evaluation)));
   ane::ProgramInstrumentation::arm({.lag = lag});
-  const auto split = std::make_unique<AneFfn>(backend, linear, model.layers, kShares, kBothRows, nullptr);
-  split->setBreaker(ane_ffn::Breaker(timings.gpu, 0.0), AwakeClock::duration::zero());
+  const auto split = std::make_unique<AneFfn>(backend, linear, model.layers, shares, rowsTaken, nullptr);
+  // One step's evaluations compare with the FFN alone, whatever the mixer.
+  split->setBreaker(ane_ffn::Breaker(timings.gpu, rowsTaken.twoSteps ? 0.0 : 100.0 * timings.gpu[1].milliseconds),
+                    AwakeClock::duration::zero());
   const Forward alone = forward(backend, linear, model, nullptr, chunk, kRows);
   // The paused split, the GPU alone, the probe.
   for (uint32_t command = 1; command <= 3; ++command) {
@@ -1047,7 +1105,7 @@ void loses(MetalBackend &backend, const Linear &linear, const Model &model, cons
   const AneFfn::Served served = split->served();
   // Each layer of a full chunk runs two evaluations.
   if (served.commands != 2 || served.evaluations != 2 * 2 * kLayers ||
-      !(served.milliseconds >= 0.9 * 2 * kLayers * lag.count()))
+      !(served.milliseconds >= 0.9 * (3 - shares.programs) * kLayers * lag.count()))
     fail("a slow Neural Engine: served " + std::to_string(served.commands) + " commands, " +
          std::to_string(served.evaluations) + " evaluations in " + std::to_string(served.milliseconds) + " ms");
   const Forward after = forward(backend, linear, model, split.get(), chunk, kRows);
@@ -1141,6 +1199,8 @@ void split(MetalBackend &backend) {
   split(backend, linear, gguf, buffers);
   pipelined(backend, linear, mlx, buffers);
   pipelined(backend, linear, gguf, buffers);
+  twoPrograms(backend, linear, mlx, buffers);
+  twoPrograms(backend, linear, gguf, buffers);
   programAndInFlight(backend, linear, mlx, buffers);
   misbound(backend, mlx, buffers);
   refusals(backend, mlx, buffers);
@@ -1185,6 +1245,13 @@ void faults(MetalBackend &backend) {
     section(std::string("faults: ") + kind.name + " at each layer of chunks of 512, 700 and 2048 rows");
   }
 
+  // Of a chunk's first layer in two steps: each program's in turn.
+  for (uint64_t evaluation = 1; evaluation <= 4; ++evaluation)
+    stops(backend, linear, model, buffers, Faults{.failingEvaluation = evaluation},
+          "evaluation " + std::to_string(evaluation) + " of two programs", AneFfn::kMaximumRows, "an evaluation failed",
+          {kAneUnits, kAneUnits, 2});
+  section("faults: a failed evaluation of either of two programs stops the split");
+
   // Calibration's timing of a split whose evaluation fails throws the Neural Engine's refusal, as verify() does.
   ane::ProgramInstrumentation::arm({.failingEvaluation = 1});
   const std::string timed = test::thrown<ane::Refused>([&] {
@@ -1216,7 +1283,8 @@ void faults(MetalBackend &backend) {
   section("faults: a program that does not load again stops the split, and the GPU alone then computes what it "
           "computes on its own");
 
-  loses(backend, linear, model, buffers);
+  loses(backend, linear, model, buffers, kShares, kBothRows);
+  loses(backend, linear, model, buffers, {kAneUnits, 0, 2}, kOneStep);
   section("faults: a Neural Engine slower than the GPU alone pauses the split at its first usable command, the GPU "
           "alone runs the next, and the probe after the pause stops the split");
 
