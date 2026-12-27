@@ -14,7 +14,7 @@ inline float clamped_square(float x) {
 }
 
 template<class OutT, uint Ep>
-inline void text_store_ep(device OutT *dst, float s) {
+__attribute__((always_inline)) inline void text_store_ep(device OutT *dst, float s) {
   if constexpr (Ep == 1u) {
     *dst = OutT(clamped_square(float(bfloat(s))));
   } else if constexpr (Ep == 2u) {
@@ -29,8 +29,9 @@ inline void text_store_ep(device OutT *dst, float s) {
 // x[0..Rows-1] are loaded once from L1 and reused in registers across both
 // columns (455-498 GB/s).
 template<uint Rows, class Store>
-inline void text_project_dual_fn(device const bfloat *x, device const bfloat *weight, uint inputs, uint outputs,
-                                 uint group, uint lane, uint sg, Store store) {
+__attribute__((always_inline)) inline void text_project_dual_fn(device const bfloat *x, device const bfloat *weight,
+                                                                uint inputs, uint outputs, uint group, uint lane,
+                                                                uint sg, Store store) {
   const uint col0 = (group * 4u + sg) * 2u;
   if (col0 >= outputs) return;
   const bool has1 = (col0 + 1u) < outputs;
@@ -91,8 +92,9 @@ inline void text_project_dual_fn(device const bfloat *x, device const bfloat *we
 // per TG (grid = ceil(N/4)) keeps full 40-core occupancy even on narrow N=128..768
 // and holds only Rows accumulators per thread (zero register spill).
 template<uint Rows, class Store>
-inline void text_project_single_fn(device const bfloat *x, device const bfloat *weight, uint inputs, uint outputs,
-                                   uint group, uint lane, uint sg, Store store) {
+__attribute__((always_inline)) inline void text_project_single_fn(device const bfloat *x, device const bfloat *weight,
+                                                                  uint inputs, uint outputs, uint group, uint lane,
+                                                                  uint sg, Store store) {
   const uint col = group * 4u + sg;
   if (col >= outputs) return;
   const uint chunks = inputs / 8u;
@@ -121,45 +123,57 @@ inline void text_project_single_fn(device const bfloat *x, device const bfloat *
   if constexpr (Rows > 7u) { const float s = simd_sum(a7); if (!lane) store(7u, col, s); }
 }
 
+// Store closures capture their constant parameters by value and force
+// inlining: under macOS 27 shader validation, loads through a captured
+// constant-parameter reference can read as zero, and out-of-line helpers taking
+// product sums can drop results on Apple10.
 template<uint Rows, class OutT, uint Ep>
 inline void text_project_dual(device const bfloat *x, device const bfloat *weight, device OutT *y,
                               constant TextProjectionParams &p, uint group, uint lane, uint sg) {
-  text_project_dual_fn<Rows>(x, weight, p.inputs, p.outputs, group, lane, sg,
-                             [&](uint r, uint c, float s) { text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, s); });
+  const uint outputs = p.outputs;
+  text_project_dual_fn<Rows>(x, weight, p.inputs, outputs, group, lane, sg,
+                             [y, outputs](uint r, uint c, float s) __attribute__((always_inline)) {
+                               text_store_ep<OutT, Ep>(y + ulong(r) * outputs + c, s);
+                             });
 }
 
 template<uint Rows, class OutT, uint Ep>
 inline void text_project_single(device const bfloat *x, device const bfloat *weight, device OutT *y,
                                 constant TextProjectionParams &p, uint group, uint lane, uint sg) {
-  text_project_single_fn<Rows>(x, weight, p.inputs, p.outputs, group, lane, sg,
-                               [&](uint r, uint c, float s) { text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, s); });
+  const uint outputs = p.outputs;
+  text_project_single_fn<Rows>(x, weight, p.inputs, outputs, group, lane, sg,
+                               [y, outputs](uint r, uint c, float s) __attribute__((always_inline)) {
+                                 text_store_ep<OutT, Ep>(y + ulong(r) * outputs + c, s);
+                               });
 }
 
 template<uint Rows, class Out0, class Out1>
 inline void text_project_split2(device const bfloat *x, device const bfloat *weight, device Out0 *y0, device Out1 *y1,
                                 constant TextSplit2Params &p, uint group, uint lane, uint sg) {
-  auto store = [&](uint r, uint c, float s) {
-    if (c < p.out0) y0[ulong(r) * p.out0 + c] = Out0(s);
-    else y1[ulong(r) * p.out1 + (c - p.out0)] = Out1(s);
+  const uint out0 = p.out0, out1 = p.out1;
+  auto store = [y0, y1, out0, out1](uint r, uint c, float s) __attribute__((always_inline)) {
+    if (c < out0) y0[ulong(r) * out0 + c] = Out0(s);
+    else y1[ulong(r) * out1 + (c - out0)] = Out1(s);
   };
-  if constexpr (Rows <= 4u) text_project_dual_fn<Rows>(x, weight, p.inputs, p.out0 + p.out1, group, lane, sg, store);
-  else text_project_single_fn<Rows>(x, weight, p.inputs, p.out0 + p.out1, group, lane, sg, store);
+  if constexpr (Rows <= 4u) text_project_dual_fn<Rows>(x, weight, p.inputs, out0 + out1, group, lane, sg, store);
+  else text_project_single_fn<Rows>(x, weight, p.inputs, out0 + out1, group, lane, sg, store);
 }
 
 template<uint Rows>
 inline void text_project_split3(device const bfloat *x, device const bfloat *weight, device bfloat *y0,
                                 device bfloat *y1, device bfloat *y2, constant TextSplit3Params &p, uint group,
                                 uint lane, uint sg) {
-  const uint split1 = p.out0 + p.out1;
-  auto store = [&](uint r, uint c, float s) {
-    if (c < p.out0) y0[ulong(r) * p.out0 + c] = bfloat(s);
-    else if (c < split1) y1[ulong(r) * p.out1 + (c - p.out0)] = bfloat(s);
-    else y2[ulong(r) * p.out2 + (c - split1)] = bfloat(s);
+  const uint out0 = p.out0, out1 = p.out1, out2 = p.out2;
+  const uint split1 = out0 + out1;
+  auto store = [y0, y1, y2, out0, out1, out2, split1](uint r, uint c, float s) __attribute__((always_inline)) {
+    if (c < out0) y0[ulong(r) * out0 + c] = bfloat(s);
+    else if (c < split1) y1[ulong(r) * out1 + (c - out0)] = bfloat(s);
+    else y2[ulong(r) * out2 + (c - split1)] = bfloat(s);
   };
   if constexpr (Rows <= 4u)
-    text_project_dual_fn<Rows>(x, weight, p.inputs, split1 + p.out2, group, lane, sg, store);
+    text_project_dual_fn<Rows>(x, weight, p.inputs, split1 + out2, group, lane, sg, store);
   else
-    text_project_single_fn<Rows>(x, weight, p.inputs, split1 + p.out2, group, lane, sg, store);
+    text_project_single_fn<Rows>(x, weight, p.inputs, split1 + out2, group, lane, sg, store);
 }
 
 #define TEXT_PROJECT_DUAL(name, R, OutT, Ep) \
@@ -248,7 +262,7 @@ TEXT_PROJECT_SPLIT3(text_project_bf16_split3_r8, 8)
 // live rows (and loads each x quad once across dual columns) to avoid spill.
 // ============================================================================
 
-inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
+__attribute__((always_inline)) inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
   float s = 0.0f;
   { const uint4 xv = xq[0]; s += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_lo.x))) +
                                  dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_lo.y))); }
@@ -262,8 +276,10 @@ inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
 }
 
 template<uint Rows, class Store>
-inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
-                                    uint inputs, uint outputs, uint group, uint lane, uint sg, Store store) {
+__attribute__((always_inline)) inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *codes,
+                                                                   device const bfloat *scales, uint inputs,
+                                                                   uint outputs, uint group, uint lane, uint sg,
+                                                                   Store store) {
   const uint col0 = (group * 4u + sg) * 2u;
   if (col0 >= outputs) return;
   const bool has1 = (col0 + 1u) < outputs;
@@ -283,7 +299,7 @@ inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *
     float da0 = 0, da1 = 0, da2 = 0, da3 = 0;
     float db0 = 0, db1 = 0, db2 = 0, db3 = 0;
     const uint q0 = j * 4u;
-    auto quad = [&](uint q, uint w0x, uint w0y, uint w1x, uint w1y) {
+    auto quad = [&](uint q, uint w0x, uint w0y, uint w1x, uint w1y) __attribute__((always_inline)) {
       const float4 w0a = float4(as_type<char4>(w0x)), w0b = float4(as_type<char4>(w0y));
       const float4 w1a = float4(as_type<char4>(w1x)), w1b = float4(as_type<char4>(w1y));
       {
@@ -327,8 +343,10 @@ inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *
 }
 
 template<uint Rows, class Store>
-inline void text_project_q8_single_fn(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
-                                      uint inputs, uint outputs, uint group, uint lane, uint sg, Store store) {
+__attribute__((always_inline)) inline void text_project_q8_single_fn(device const bfloat *x, device const uchar *codes,
+                                                                     device const bfloat *scales, uint inputs,
+                                                                     uint outputs, uint group, uint lane, uint sg,
+                                                                     Store store) {
   const uint col = group * 4u + sg;
   if (col >= outputs) return;
   const uint blocks = inputs / 32u;
@@ -342,7 +360,7 @@ inline void text_project_q8_single_fn(device const bfloat *x, device const uchar
     const float sc = float(s[j]);
     float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
     const uint q0 = j * 4u;
-    auto quad = [&](uint q, uint wx, uint wy) {
+    auto quad = [&](uint q, uint wx, uint wy) __attribute__((always_inline)) {
       const float4 wa = float4(as_type<char4>(wx)), wb = float4(as_type<char4>(wy));
       { const uint4 xv = xb[q0 + q]; d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
       { const uint4 xv = xb[row_quads + q0 + q]; d1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
@@ -375,27 +393,31 @@ inline void text_project_q8_single_fn(device const bfloat *x, device const uchar
 template<uint Rows, class OutT, uint Ep>
 inline void text_project_q8_ep(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
                                device OutT *y, constant TextProjectionParams &p, uint group, uint lane, uint sg) {
-  auto store = [&](uint r, uint c, float s) { text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, s); };
+  const uint outputs = p.outputs;
+  auto store = [y, outputs](uint r, uint c, float s) __attribute__((always_inline)) {
+    text_store_ep<OutT, Ep>(y + ulong(r) * outputs + c, s);
+  };
   if constexpr (Rows <= 4u)
-    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
+    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, outputs, group, lane, sg, store);
   else
-    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
+    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, outputs, group, lane, sg, store);
 }
 
 template<uint Rows>
 inline void text_project_q8_split3_impl(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
                                         device bfloat *y0, device bfloat *y1, device bfloat *y2,
                                         constant TextSplit3Params &p, uint group, uint lane, uint sg) {
-  const uint split1 = p.out0 + p.out1;
-  auto store = [&](uint r, uint c, float s) {
-    if (c < p.out0) y0[ulong(r) * p.out0 + c] = bfloat(s);
-    else if (c < split1) y1[ulong(r) * p.out1 + (c - p.out0)] = bfloat(s);
-    else y2[ulong(r) * p.out2 + (c - split1)] = bfloat(s);
+  const uint out0 = p.out0, out1 = p.out1, out2 = p.out2;
+  const uint split1 = out0 + out1;
+  auto store = [y0, y1, y2, out0, out1, out2, split1](uint r, uint c, float s) __attribute__((always_inline)) {
+    if (c < out0) y0[ulong(r) * out0 + c] = bfloat(s);
+    else if (c < split1) y1[ulong(r) * out1 + (c - out0)] = bfloat(s);
+    else y2[ulong(r) * out2 + (c - split1)] = bfloat(s);
   };
   if constexpr (Rows <= 4u)
-    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, split1 + p.out2, group, lane, sg, store);
+    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, split1 + out2, group, lane, sg, store);
   else
-    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, split1 + p.out2, group, lane, sg, store);
+    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, split1 + out2, group, lane, sg, store);
 }
 
 #define TEXT_PROJECT_Q8(name, R, OutT, Ep) \
@@ -629,7 +651,6 @@ kernel void text_project_q8_int8(device const char *row_codes [[buffer(0)]],
                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
   constexpr int kFragRows = int(TEXT_INT8_FRAG_ROWS);
   constexpr int kFragN = int(TEXT_INT8_FRAG_N);
-  constexpr int kElements = 16;
   constexpr ushort kRuns = 2;
   constexpr int kStageGroups = 8; // 256 K per stage
 
@@ -659,13 +680,10 @@ kernel void text_project_q8_int8(device const char *row_codes [[buffer(0)]],
   auto acc0 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
   auto acc1 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
 
-  float sums0[kElements];
-  float sums1[kElements];
-#pragma unroll
-  for (int e = 0; e < kElements; ++e) {
-    sums0[e] = 0.0f;
-    sums1[e] = 0.0f;
-  }
+  // Hold running sums in named float4 registers rather than thread-local arrays
+  // live across the stage threadgroup_barrier under macOS 27 shader validation.
+  float4 s0_0 = float4(0.0f), s0_1 = float4(0.0f), s0_2 = float4(0.0f), s0_3 = float4(0.0f);
+  float4 s1_0 = float4(0.0f), s1_1 = float4(0.0f), s1_2 = float4(0.0f), s1_3 = float4(0.0f);
 
   const uint safe_row = live ? row0 : 0u;
   device const uint4 *a_codes =
@@ -780,13 +798,22 @@ kernel void text_project_q8_int8(device const char *row_codes [[buffer(0)]],
           text_int8_put(ct_a, 12, a_cur.t1.w);
           op_set.run(ct_a, ct_b, acc1);
 
-#pragma unroll
-          for (int e = 0; e < kElements; ++e) {
-            const float col_s = (e < 8) ? s0[e & 3] : s1[e & 3];
-            const int row_sub = (e >> 2) & 1;
-            sums0[e] = fma(own[row_sub] * col_s, float(acc0[e]), sums0[e]);
-            sums1[e] = fma(own[2 + row_sub] * col_s, float(acc1[e]), sums1[e]);
-          }
+          const float4 a0_0 = float4(float(acc0[0]), float(acc0[1]), float(acc0[2]), float(acc0[3]));
+          const float4 a0_1 = float4(float(acc0[4]), float(acc0[5]), float(acc0[6]), float(acc0[7]));
+          const float4 a0_2 = float4(float(acc0[8]), float(acc0[9]), float(acc0[10]), float(acc0[11]));
+          const float4 a0_3 = float4(float(acc0[12]), float(acc0[13]), float(acc0[14]), float(acc0[15]));
+          s0_0 = fma(own[0] * s0, a0_0, s0_0);
+          s0_1 = fma(own[1] * s0, a0_1, s0_1);
+          s0_2 = fma(own[0] * s1, a0_2, s0_2);
+          s0_3 = fma(own[1] * s1, a0_3, s0_3);
+          const float4 a1_0 = float4(float(acc1[0]), float(acc1[1]), float(acc1[2]), float(acc1[3]));
+          const float4 a1_1 = float4(float(acc1[4]), float(acc1[5]), float(acc1[6]), float(acc1[7]));
+          const float4 a1_2 = float4(float(acc1[8]), float(acc1[9]), float(acc1[10]), float(acc1[11]));
+          const float4 a1_3 = float4(float(acc1[12]), float(acc1[13]), float(acc1[14]), float(acc1[15]));
+          s1_0 = fma(own[2] * s0, a1_0, s1_0);
+          s1_1 = fma(own[3] * s0, a1_1, s1_1);
+          s1_2 = fma(own[2] * s1, a1_2, s1_2);
+          s1_3 = fma(own[3] * s1, a1_3, s1_3);
         }
       }
     }
@@ -796,15 +823,23 @@ kernel void text_project_q8_int8(device const char *row_codes [[buffer(0)]],
   }
 
   if (!live) return;
+  const uint rows = p.rows, outputs = p.outputs;
+  const auto store_quad = [row0, col0, coord, rows, outputs, output](ushort base, float4 v0,
+                                                                     float4 v1) __attribute__((always_inline)) {
 #pragma unroll
-  for (ushort e = 0; e < kElements; ++e) {
-    const uint2 off = MatmulLaneQuads::offset(e, kRuns);
-    const uint r0 = row0 + coord.y + off.y;
-    const uint r1 = r0 + uint(kFragRows);
-    const uint col = col0 + coord.x + off.x;
-    if (r0 < p.rows) output[ulong(r0) * p.outputs + col] = bfloat(sums0[e]);
-    if (r1 < p.rows) output[ulong(r1) * p.outputs + col] = bfloat(sums1[e]);
-  }
+    for (ushort i = 0; i < 4; ++i) {
+      const uint2 off = MatmulLaneQuads::offset(base + i, kRuns);
+      const uint r0 = row0 + coord.y + off.y;
+      const uint r1 = r0 + uint(kFragRows);
+      const uint col = col0 + coord.x + off.x;
+      if (r0 < rows) output[ulong(r0) * outputs + col] = bfloat(v0[i]);
+      if (r1 < rows) output[ulong(r1) * outputs + col] = bfloat(v1[i]);
+    }
+  };
+  store_quad(0, s0_0, s1_0);
+  store_quad(4, s0_1, s1_1);
+  store_quad(8, s0_2, s1_2);
+  store_quad(12, s0_3, s1_3);
 }
 
 // Generic Q8_0 projection fallback for unaligned outputs or unpadded inputs.
@@ -970,6 +1005,22 @@ inline float text_gumbel(ulong seed, uint col) {
   return -log(-log(u));
 }
 
+__attribute__((always_inline)) inline void text_argmax_update_sg(threadgroup float (&sg_val)[8][8],
+                                                                 threadgroup uint (&sg_idx)[8][8], uint r, uint sg,
+                                                                 uint lane, float val, uint column, uint mask) {
+  if (!lane) {
+    if (!text_token_allowed(column, mask)) return;
+    const float cur = sg_val[r][sg];
+    if (!isfinite(val)) {
+      sg_val[r][sg] = INFINITY;
+      sg_idx[r][sg] = UINT_MAX;
+    } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
+      sg_val[r][sg] = val;
+      sg_idx[r][sg] = column;
+    }
+  }
+}
+
 // Up to eight rows share each BF16 weight load, fused with per-threadgroup argmax
 // so greedy verification emits token IDs instead of materializing full logits.
 kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device const bfloat *weight [[buffer(1)]],
@@ -989,24 +1040,19 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
       sg_idx[r][sg] = UINT_MAX;
     }
   }
-  uint any_allow = p.allow_mask;
+  const uint allow_mask = p.allow_mask;
+  const uint m0 = allow_mask ? allow_mask : p.row_masks[0];
+  const uint m1 = allow_mask ? allow_mask : p.row_masks[1];
+  const uint m2 = allow_mask ? allow_mask : p.row_masks[2];
+  const uint m3 = allow_mask ? allow_mask : p.row_masks[3];
+  const uint m4 = allow_mask ? allow_mask : p.row_masks[4];
+  const uint m5 = allow_mask ? allow_mask : p.row_masks[5];
+  const uint m6 = allow_mask ? allow_mask : p.row_masks[6];
+  const uint m7 = allow_mask ? allow_mask : p.row_masks[7];
+  uint any_allow = allow_mask;
   if (!any_allow) {
     for (uint r = 0; r < live; ++r) any_allow |= p.row_masks[r];
   }
-  auto update_row = [&](uint r, float val, uint column) {
-    if (!lane) {
-      const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
-      if (!text_token_allowed(column, mask)) return;
-      const float cur = sg_val[r][sg];
-      if (!isfinite(val)) {
-        sg_val[r][sg] = INFINITY;
-        sg_idx[r][sg] = UINT_MAX;
-      } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
-        sg_val[r][sg] = val;
-        sg_idx[r][sg] = column;
-      }
-    }
-  };
   for (uint k = 0; k < 8; ++k) {
     const uint column = group * 64 + k * 8 + sg;
     if (column >= p.outputs) break;
@@ -1023,10 +1069,10 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
         if (live > 2u) { const uint4 xv = x_base[2u * chunks + j]; a2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
         if (live > 3u) { const uint4 xv = x_base[3u * chunks + j]; a3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
       }
-      update_row(0, simd_sum(a0), column);
-      if (live > 1u) update_row(1, simd_sum(a1), column);
-      if (live > 2u) update_row(2, simd_sum(a2), column);
-      if (live > 3u) update_row(3, simd_sum(a3), column);
+      text_argmax_update_sg(sg_val, sg_idx, 0u, sg, lane, simd_sum(a0), column, m0);
+      if (live > 1u) text_argmax_update_sg(sg_val, sg_idx, 1u, sg, lane, simd_sum(a1), column, m1);
+      if (live > 2u) text_argmax_update_sg(sg_val, sg_idx, 2u, sg, lane, simd_sum(a2), column, m2);
+      if (live > 3u) text_argmax_update_sg(sg_val, sg_idx, 3u, sg, lane, simd_sum(a3), column, m3);
     } else {
       float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
       for (uint j = lane; j < chunks; j += 32) {
@@ -1042,14 +1088,14 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
         if (live > 6u) { const uint4 xv = x_base[6u * chunks + j]; a6 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
         if (live > 7u) { const uint4 xv = x_base[7u * chunks + j]; a7 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
       }
-      update_row(0, simd_sum(a0), column);
-      update_row(1, simd_sum(a1), column);
-      update_row(2, simd_sum(a2), column);
-      update_row(3, simd_sum(a3), column);
-      update_row(4, simd_sum(a4), column);
-      if (live > 5u) update_row(5, simd_sum(a5), column);
-      if (live > 6u) update_row(6, simd_sum(a6), column);
-      if (live > 7u) update_row(7, simd_sum(a7), column);
+      text_argmax_update_sg(sg_val, sg_idx, 0u, sg, lane, simd_sum(a0), column, m0);
+      text_argmax_update_sg(sg_val, sg_idx, 1u, sg, lane, simd_sum(a1), column, m1);
+      text_argmax_update_sg(sg_val, sg_idx, 2u, sg, lane, simd_sum(a2), column, m2);
+      text_argmax_update_sg(sg_val, sg_idx, 3u, sg, lane, simd_sum(a3), column, m3);
+      text_argmax_update_sg(sg_val, sg_idx, 4u, sg, lane, simd_sum(a4), column, m4);
+      if (live > 5u) text_argmax_update_sg(sg_val, sg_idx, 5u, sg, lane, simd_sum(a5), column, m5);
+      if (live > 6u) text_argmax_update_sg(sg_val, sg_idx, 6u, sg, lane, simd_sum(a6), column, m6);
+      if (live > 7u) text_argmax_update_sg(sg_val, sg_idx, 7u, sg, lane, simd_sum(a7), column, m7);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1073,25 +1119,10 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
 }
 
 template<uint Rows>
-inline void text_project_q8_argmax_rows(device const uint4 *x_base, device const uchar *codes,
-                                        device const bfloat *scales, uint inputs, uint outputs, uint blocks,
-                                        uint row_quads, uint group, uint lane, uint sg, uint any_allow,
-                                        constant TextArgmaxParams &p, threadgroup float (&sg_val)[8][8],
-                                        threadgroup uint (&sg_idx)[8][8]) {
-  auto update_row = [&](uint r, float val, uint column) {
-    if (!lane) {
-      const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
-      if (!text_token_allowed(column, mask)) return;
-      const float cur = sg_val[r][sg];
-      if (!isfinite(val)) {
-        sg_val[r][sg] = INFINITY;
-        sg_idx[r][sg] = UINT_MAX;
-      } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
-        sg_val[r][sg] = val;
-        sg_idx[r][sg] = column;
-      }
-    }
-  };
+__attribute__((always_inline)) inline void text_project_q8_argmax_rows(
+    device const uint4 *x_base, device const uchar *codes, device const bfloat *scales, uint inputs, uint outputs,
+    uint blocks, uint row_quads, uint group, uint lane, uint sg, uint any_allow, uint m0, uint m1, uint m2, uint m3,
+    threadgroup float (&sg_val)[8][8], threadgroup uint (&sg_idx)[8][8]) {
   for (uint k = 0; k < 8u; ++k) {
     const uint column = group * 64u + k * 8u + sg;
     if (column >= outputs) break;
@@ -1104,7 +1135,7 @@ inline void text_project_q8_argmax_rows(device const uint4 *x_base, device const
       const float sc = float(s[j]);
       float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
       const uint q0 = j * 4u;
-      auto quad = [&](uint q, uint wx, uint wy) {
+      auto quad = [&](uint q, uint wx, uint wy) __attribute__((always_inline)) {
         const float4 wa = float4(as_type<char4>(wx)), wb = float4(as_type<char4>(wy));
         {
           const uint4 xv = x_base[q0 + q];
@@ -1132,10 +1163,10 @@ inline void text_project_q8_argmax_rows(device const uint4 *x_base, device const
       if constexpr (Rows > 2u) a2 += d2 * sc;
       if constexpr (Rows > 3u) a3 += d3 * sc;
     }
-    update_row(0, simd_sum(a0), column);
-    if constexpr (Rows > 1u) update_row(1, simd_sum(a1), column);
-    if constexpr (Rows > 2u) update_row(2, simd_sum(a2), column);
-    if constexpr (Rows > 3u) update_row(3, simd_sum(a3), column);
+    text_argmax_update_sg(sg_val, sg_idx, 0u, sg, lane, simd_sum(a0), column, m0);
+    if constexpr (Rows > 1u) text_argmax_update_sg(sg_val, sg_idx, 1u, sg, lane, simd_sum(a1), column, m1);
+    if constexpr (Rows > 2u) text_argmax_update_sg(sg_val, sg_idx, 2u, sg, lane, simd_sum(a2), column, m2);
+    if constexpr (Rows > 3u) text_argmax_update_sg(sg_val, sg_idx, 3u, sg, lane, simd_sum(a3), column, m3);
   }
 }
 
@@ -1157,37 +1188,32 @@ kernel void text_project_q8_argmax(device const bfloat *x [[buffer(0)]], device 
       sg_idx[r][sg] = UINT_MAX;
     }
   }
-  uint any_allow = p.allow_mask;
+  const uint allow_mask = p.allow_mask;
+  const uint m0 = allow_mask ? allow_mask : p.row_masks[0];
+  const uint m1 = allow_mask ? allow_mask : p.row_masks[1];
+  const uint m2 = allow_mask ? allow_mask : p.row_masks[2];
+  const uint m3 = allow_mask ? allow_mask : p.row_masks[3];
+  const uint m4 = allow_mask ? allow_mask : p.row_masks[4];
+  const uint m5 = allow_mask ? allow_mask : p.row_masks[5];
+  const uint m6 = allow_mask ? allow_mask : p.row_masks[6];
+  const uint m7 = allow_mask ? allow_mask : p.row_masks[7];
+  uint any_allow = allow_mask;
   if (!any_allow) {
     for (uint r = 0; r < live; ++r) any_allow |= p.row_masks[r];
   }
   if (live == 1u) {
     text_project_q8_argmax_rows<1>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
-                                   any_allow, p, sg_val, sg_idx);
+                                   any_allow, m0, m1, m2, m3, sg_val, sg_idx);
   } else if (live == 2u) {
     text_project_q8_argmax_rows<2>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
-                                   any_allow, p, sg_val, sg_idx);
+                                   any_allow, m0, m1, m2, m3, sg_val, sg_idx);
   } else if (live == 3u) {
     text_project_q8_argmax_rows<3>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
-                                   any_allow, p, sg_val, sg_idx);
+                                   any_allow, m0, m1, m2, m3, sg_val, sg_idx);
   } else if (live == 4u) {
     text_project_q8_argmax_rows<4>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
-                                   any_allow, p, sg_val, sg_idx);
+                                   any_allow, m0, m1, m2, m3, sg_val, sg_idx);
   } else {
-    auto update_row = [&](uint r, float val, uint column) {
-      if (!lane) {
-        const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
-        if (!text_token_allowed(column, mask)) return;
-        const float cur = sg_val[r][sg];
-        if (!isfinite(val)) {
-          sg_val[r][sg] = INFINITY;
-          sg_idx[r][sg] = UINT_MAX;
-        } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
-          sg_val[r][sg] = val;
-          sg_idx[r][sg] = column;
-        }
-      }
-    };
     for (uint k = 0; k < 8; ++k) {
       const uint column = group * 64u + k * 8u + sg;
       if (column >= p.outputs) break;
@@ -1208,14 +1234,14 @@ kernel void text_project_q8_argmax(device const bfloat *x [[buffer(0)]], device 
         if (live > 6u) a6 += q8_dot_block(x_base + 6u * row_quads + q0, w_lo, w_hi) * sc;
         if (live > 7u) a7 += q8_dot_block(x_base + 7u * row_quads + q0, w_lo, w_hi) * sc;
       }
-      update_row(0, simd_sum(a0), column);
-      update_row(1, simd_sum(a1), column);
-      update_row(2, simd_sum(a2), column);
-      update_row(3, simd_sum(a3), column);
-      update_row(4, simd_sum(a4), column);
-      if (live > 5u) update_row(5, simd_sum(a5), column);
-      if (live > 6u) update_row(6, simd_sum(a6), column);
-      if (live > 7u) update_row(7, simd_sum(a7), column);
+      text_argmax_update_sg(sg_val, sg_idx, 0u, sg, lane, simd_sum(a0), column, m0);
+      text_argmax_update_sg(sg_val, sg_idx, 1u, sg, lane, simd_sum(a1), column, m1);
+      text_argmax_update_sg(sg_val, sg_idx, 2u, sg, lane, simd_sum(a2), column, m2);
+      text_argmax_update_sg(sg_val, sg_idx, 3u, sg, lane, simd_sum(a3), column, m3);
+      text_argmax_update_sg(sg_val, sg_idx, 4u, sg, lane, simd_sum(a4), column, m4);
+      if (live > 5u) text_argmax_update_sg(sg_val, sg_idx, 5u, sg, lane, simd_sum(a5), column, m5);
+      if (live > 6u) text_argmax_update_sg(sg_val, sg_idx, 6u, sg, lane, simd_sum(a6), column, m6);
+      if (live > 7u) text_argmax_update_sg(sg_val, sg_idx, 7u, sg, lane, simd_sum(a7), column, m7);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1253,16 +1279,20 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
   const uint blocks = p.inputs / 32;
   device const uint4 *x_quads = reinterpret_cast<device const uint4 *>(x);
   const ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32);
+  const uint write_logits = p.write_logits;
+  const float inv_temperature = p.inv_temperature;
   float best = -INFINITY;
   uint best_col = UINT_MAX;
-  auto update_col = [&](uint column, float val, bool allowed) {
+  auto update_col = [lane, write_logits, inv_temperature, seed, logits_out](
+                        uint column, float val, bool allowed, thread float &best_ref,
+                        thread uint &best_col_ref) __attribute__((always_inline)) {
     if (!lane) {
-      if (p.write_logits) logits_out[column] = val;
+      if (write_logits) logits_out[column] = val;
       if (allowed) {
-        const float score = p.inv_temperature > 0.0f ? (val * p.inv_temperature + text_gumbel(seed, column)) : val;
-        if (score > best || (score == best && column < best_col)) {
-          best = score;
-          best_col = column;
+        const float score = inv_temperature > 0.0f ? (val * inv_temperature + text_gumbel(seed, column)) : val;
+        if (score > best_ref || (score == best_ref && column < best_col_ref)) {
+          best_ref = score;
+          best_col_ref = column;
         }
       }
     }
@@ -1306,8 +1336,8 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
         acc0 += (bd0 - bias) * sc0;
         acc1 += (bd1 - bias) * sc1;
       }
-      update_col(c0, simd_sum(acc0), allow0);
-      update_col(c1, simd_sum(acc1), allow1);
+      update_col(c0, simd_sum(acc0), allow0, best, best_col);
+      update_col(c1, simd_sum(acc1), allow1, best, best_col);
     } else {
       const uint col = run0 ? c0 : c1;
       const bool allow = run0 ? allow0 : allow1;
@@ -1330,7 +1360,7 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
         }
         acc += (bd - 8.0f * xsum) * sc;
       }
-      update_col(col, simd_sum(acc), allow);
+      update_col(col, simd_sum(acc), allow, best, best_col);
     }
   }
   if (!lane) {
@@ -1356,9 +1386,9 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
 // Q4 weight pass with per-row allow masks, temperatures, seeds, and optional logits.
 // Specializes 2..4 rows (zero inner branches, factored block scale) vs 5..8 rows.
 template<uint Live>
-inline void q4_batch_column(device const uint4 *x_quads, device const uint4 *w_blocks,
-                            device const bfloat *s_blocks, uint blocks, uint row_quads,
-                            uint lane, thread float (&vals)[Live]) {
+__attribute__((always_inline)) inline void q4_batch_column(device const uint4 *x_quads, device const uint4 *w_blocks,
+                                                           device const bfloat *s_blocks, uint blocks, uint row_quads,
+                                                           uint lane, thread float (&vals)[Live]) {
 #pragma unroll
   for (uint r = 0; r < Live; ++r) vals[r] = 0.0f;
   for (uint j = lane; j < blocks; j += 32u) {
@@ -1386,6 +1416,24 @@ inline void q4_batch_column(device const uint4 *x_quads, device const uint4 *w_b
   }
 }
 
+__attribute__((always_inline)) inline void text_q4_finish_row(
+    threadgroup float (&sg_val)[8][8], threadgroup uint (&sg_idx)[8][8], device const TextDraftRowParams *row_params,
+    device float *logits_out, uint outputs, uint r, float sum, uint column, uint lane, uint sg) {
+  const float val = simd_sum(sum);
+  if (!lane) {
+    const TextDraftRowParams rp = row_params[r];
+    if (rp.write_logits) logits_out[ulong(r) * outputs + column] = val;
+    if (text_token_allowed(column, rp.allow_mask)) {
+      const ulong seed = ulong(rp.seed_lo) | (ulong(rp.seed_hi) << 32);
+      const float score = rp.inv_temperature > 0.0f ? (val * rp.inv_temperature + text_gumbel(seed, column)) : val;
+      if (score > sg_val[r][sg] || (score == sg_val[r][sg] && column < sg_idx[r][sg])) {
+        sg_val[r][sg] = score;
+        sg_idx[r][sg] = column;
+      }
+    }
+  }
+}
+
 kernel void text_project_q4_argmax_batch(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
                                          device const bfloat *scales [[buffer(2)]], device float *best_values [[buffer(3)]],
                                          device uint *best_indices [[buffer(4)]], device float *logits_out [[buffer(5)]],
@@ -1399,7 +1447,8 @@ kernel void text_project_q4_argmax_batch(device const bfloat *x [[buffer(0)]], d
   const uint blocks = p.inputs / 32u;
   const uint row_quads = blocks * 4u;
   const uint live = min(8u, p.rows);
-  const uint groups = (p.outputs + 63u) / 64u;
+  const uint outputs = p.outputs;
+  const uint groups = (outputs + 63u) / 64u;
   device const uint4 *x_quads = reinterpret_cast<device const uint4 *>(x);
   if (!lane) {
     for (uint r = 0; r < live; ++r) {
@@ -1413,45 +1462,30 @@ kernel void text_project_q4_argmax_batch(device const bfloat *x [[buffer(0)]], d
     any_allow |= row_params[r].allow_mask;
     any_write = any_write || (row_params[r].write_logits != 0u);
   }
-  auto finish_row = [&](uint r, float sum, uint column) {
-    const float val = simd_sum(sum);
-    if (!lane) {
-      const TextDraftRowParams rp = row_params[r];
-      if (rp.write_logits) logits_out[ulong(r) * p.outputs + column] = val;
-      if (text_token_allowed(column, rp.allow_mask)) {
-        const ulong seed = ulong(rp.seed_lo) | (ulong(rp.seed_hi) << 32);
-        const float score = rp.inv_temperature > 0.0f ? (val * rp.inv_temperature + text_gumbel(seed, column)) : val;
-        if (score > sg_val[r][sg] || (score == sg_val[r][sg] && column < sg_idx[r][sg])) {
-          sg_val[r][sg] = score;
-          sg_idx[r][sg] = column;
-        }
-      }
-    }
-  };
   for (uint k = 0; k < 8u; ++k) {
     const uint column = group * 64u + k * 8u + sg;
-    if (column >= p.outputs) break;
+    if (column >= outputs) break;
     if (!any_write && !text_token_allowed(column, any_allow)) continue;
     device const uint4 *w_blocks = reinterpret_cast<device const uint4 *>(codes + ulong(column) * (p.inputs / 2u));
     device const bfloat *s_blocks = scales + ulong(column) * blocks;
     if (live == 2u) {
       float vals[2];
       q4_batch_column<2>(x_quads, w_blocks, s_blocks, blocks, row_quads, lane, vals);
-      finish_row(0u, vals[0], column);
-      finish_row(1u, vals[1], column);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 0u, vals[0], column, lane, sg);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 1u, vals[1], column, lane, sg);
     } else if (live == 3u) {
       float vals[3];
       q4_batch_column<3>(x_quads, w_blocks, s_blocks, blocks, row_quads, lane, vals);
-      finish_row(0u, vals[0], column);
-      finish_row(1u, vals[1], column);
-      finish_row(2u, vals[2], column);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 0u, vals[0], column, lane, sg);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 1u, vals[1], column, lane, sg);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 2u, vals[2], column, lane, sg);
     } else if (live == 4u) {
       float vals[4];
       q4_batch_column<4>(x_quads, w_blocks, s_blocks, blocks, row_quads, lane, vals);
-      finish_row(0u, vals[0], column);
-      finish_row(1u, vals[1], column);
-      finish_row(2u, vals[2], column);
-      finish_row(3u, vals[3], column);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 0u, vals[0], column, lane, sg);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 1u, vals[1], column, lane, sg);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 2u, vals[2], column, lane, sg);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 3u, vals[3], column, lane, sg);
     } else {
       float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
       for (uint j = lane; j < blocks; j += 32u) {
@@ -1484,8 +1518,14 @@ kernel void text_project_q4_argmax_batch(device const bfloat *x [[buffer(0)]], d
         if (live > 6u) a6 += b6 * sc;
         if (live > 7u) a7 += b7 * sc;
       }
-      const float vals[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
-      for (uint r = 0; r < live; ++r) finish_row(r, vals[r], column);
+      text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 0u, a0, column, lane, sg);
+      if (live > 1u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 1u, a1, column, lane, sg);
+      if (live > 2u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 2u, a2, column, lane, sg);
+      if (live > 3u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 3u, a3, column, lane, sg);
+      if (live > 4u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 4u, a4, column, lane, sg);
+      if (live > 5u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 5u, a5, column, lane, sg);
+      if (live > 6u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 6u, a6, column, lane, sg);
+      if (live > 7u) text_q4_finish_row(sg_val, sg_idx, row_params, logits_out, outputs, 7u, a7, column, lane, sg);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1782,35 +1822,31 @@ inline float text_reduce(float sum, threadgroup float *partial, uint lane, uint 
   return result;
 }
 
+// Hold normalized quads in named registers rather than thread-local arrays,
+// which macOS 27 shader validation can lose across reduction barriers.
 kernel void wide_read_norm(device const float *streams [[buffer(0)]], device const bfloat *read [[buffer(1)]],
                            device const bfloat *norm [[buffer(2)]], device bfloat *x [[buffer(3)]],
                            uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(WIDE_WIDTH / 4u / 256u == 3u, "wide_read_norm assumes 3 float4s per thread");
   threadgroup float partial[8];
   const float r0 = text_sigmoid(float(read[0]));
   const float r1 = text_sigmoid(float(read[1]));
   const float r2 = text_sigmoid(float(read[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u; // 768
   device const float4 *s0 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
   device const float4 *s1 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
   device const float4 *s2 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
   device const bfloat4 *n4 = reinterpret_cast<device const bfloat4 *>(norm);
   device bfloat4 *x4 = reinterpret_cast<device bfloat4 *>(x + ulong(row) * WIDE_WIDTH);
-  float4 values[kQuads / 256u];
-  float square = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 v = float4(bfloat4(r0 * s0[q] + r1 * s1[q] + r2 * s2[q]));
-    values[i] = v;
-    square += dot(v, v);
-  }
+  const uint q0 = tid, q1 = 256u + tid, q2 = 512u + tid;
+  const float4 v0 = float4(bfloat4(r0 * s0[q0] + r1 * s1[q0] + r2 * s2[q0]));
+  const float4 v1 = float4(bfloat4(r0 * s0[q1] + r1 * s1[q1] + r2 * s2[q1]));
+  const float4 v2 = float4(bfloat4(r0 * s0[q2] + r1 * s1[q2] + r2 * s2[q2]));
+  const float square = (dot(v0, v0) + dot(v1, v1)) + dot(v2, v2);
   const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    x4[q] = bfloat4(values[i] * scale * float4(n4[q]));
-  }
+  x4[q0] = bfloat4(v0 * scale * float4(n4[q0]));
+  x4[q1] = bfloat4(v1 * scale * float4(n4[q1]));
+  x4[q2] = bfloat4(v2 * scale * float4(n4[q2]));
 }
 
 kernel void wide_write(device float *streams [[buffer(0)]], device const bfloat *update [[buffer(1)]],
@@ -1841,12 +1877,12 @@ kernel void wide_read_norm_pair(device const float *streams [[buffer(0)]], devic
                                 device bfloat *out_b [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(WIDE_WIDTH / 4u / 256u == 3u, "wide_read_norm_pair assumes 3 float4s per thread");
   threadgroup float pa[8], pb[8];
   const float ra0 = text_sigmoid(float(read_a[0])), ra1 = text_sigmoid(float(read_a[1])),
               ra2 = text_sigmoid(float(read_a[2]));
   const float rb0 = text_sigmoid(float(read_b[0])), rb1 = text_sigmoid(float(read_b[1])),
               rb2 = text_sigmoid(float(read_b[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u;
   device const float4 *s0 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
   device const float4 *s1 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
   device const float4 *s2 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
@@ -1854,17 +1890,18 @@ kernel void wide_read_norm_pair(device const float *streams [[buffer(0)]], devic
   device const bfloat4 *nb4 = reinterpret_cast<device const bfloat4 *>(norm_b);
   device bfloat4 *oa4 = reinterpret_cast<device bfloat4 *>(out_a + ulong(row) * WIDE_WIDTH);
   device bfloat4 *ob4 = reinterpret_cast<device bfloat4 *>(out_b + ulong(row) * WIDE_WIDTH);
-  float4 va[kQuads / 256u], vb[kQuads / 256u];
-  float sqa = 0.0f, sqb = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 st0 = s0[q], st1 = s1[q], st2 = s2[q];
-    const float4 a = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
-    const float4 b = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
-    va[i] = a; sqa += dot(a, a);
-    vb[i] = b; sqb += dot(b, b);
-  }
+  const uint q0 = tid, q1 = 256u + tid, q2 = 512u + tid;
+  const float4 st0_0 = s0[q0], st1_0 = s1[q0], st2_0 = s2[q0];
+  const float4 va0 = float4(bfloat4(ra0 * st0_0 + ra1 * st1_0 + ra2 * st2_0));
+  const float4 vb0 = float4(bfloat4(rb0 * st0_0 + rb1 * st1_0 + rb2 * st2_0));
+  const float4 st0_1 = s0[q1], st1_1 = s1[q1], st2_1 = s2[q1];
+  const float4 va1 = float4(bfloat4(ra0 * st0_1 + ra1 * st1_1 + ra2 * st2_1));
+  const float4 vb1 = float4(bfloat4(rb0 * st0_1 + rb1 * st1_1 + rb2 * st2_1));
+  const float4 st0_2 = s0[q2], st1_2 = s1[q2], st2_2 = s2[q2];
+  const float4 va2 = float4(bfloat4(ra0 * st0_2 + ra1 * st1_2 + ra2 * st2_2));
+  const float4 vb2 = float4(bfloat4(rb0 * st0_2 + rb1 * st1_2 + rb2 * st2_2));
+  const float sqa = (dot(va0, va0) + dot(va1, va1)) + dot(va2, va2);
+  const float sqb = (dot(vb0, vb0) + dot(vb1, vb1)) + dot(vb2, vb2);
   const float la = simd_sum(sqa), lb = simd_sum(sqb);
   if (!lane) { pa[sg] = la; pb[sg] = lb; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1872,12 +1909,12 @@ kernel void wide_read_norm_pair(device const float *streams [[buffer(0)]], devic
   for (uint j = 0; j < 8u; ++j) { sa += pa[j]; sb += pb[j]; }
   const float sca = rsqrt(sa / WIDE_WIDTH + 1e-5f);
   const float scb = rsqrt(sb / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    oa4[q] = bfloat4(va[i] * sca * float4(na4[q]));
-    ob4[q] = bfloat4(vb[i] * scb * float4(nb4[q]));
-  }
+  oa4[q0] = bfloat4(va0 * sca * float4(na4[q0]));
+  ob4[q0] = bfloat4(vb0 * scb * float4(nb4[q0]));
+  oa4[q1] = bfloat4(va1 * sca * float4(na4[q1]));
+  ob4[q1] = bfloat4(vb1 * scb * float4(nb4[q1]));
+  oa4[q2] = bfloat4(va2 * sca * float4(na4[q2]));
+  ob4[q2] = bfloat4(vb2 * scb * float4(nb4[q2]));
 }
 
 // Fused wide-residual write + read + RMSNorm: updates the 3 FP32 streams and
@@ -1888,39 +1925,50 @@ kernel void wide_write_read_norm(device float *streams [[buffer(0)]], device con
                                  device bfloat *out [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(WIDE_WIDTH / 4u / 256u == 3u, "wide_write_read_norm assumes 3 float4s per thread");
   threadgroup float partial[8];
   const float w0 = 2.0f * text_sigmoid(float(write[0])), w1 = 2.0f * text_sigmoid(float(write[1])),
               w2 = 2.0f * text_sigmoid(float(write[2]));
   const float k0 = 1.0f - 0.1f * text_sigmoid(-float(retain[0])), k1 = 1.0f - 0.1f * text_sigmoid(-float(retain[1])),
               k2 = 1.0f - 0.1f * text_sigmoid(-float(retain[2]));
   const float r0 = text_sigmoid(float(read[0])), r1 = text_sigmoid(float(read[1])), r2 = text_sigmoid(float(read[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u;
   device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
   device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
   device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
   device const bfloat4 *u4 = reinterpret_cast<device const bfloat4 *>(update + ulong(row) * WIDE_WIDTH);
   device const bfloat4 *n4 = reinterpret_cast<device const bfloat4 *>(norm);
   device bfloat4 *o4 = reinterpret_cast<device bfloat4 *>(out + ulong(row) * WIDE_WIDTH);
-  float4 values[kQuads / 256u];
-  float square = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 y = float4(u4[q]);
-    const float4 st0 = fma(s0[q], float4(k0), y * w0);
-    const float4 st1 = fma(s1[q], float4(k1), y * w1);
-    const float4 st2 = fma(s2[q], float4(k2), y * w2);
-    s0[q] = st0; s1[q] = st1; s2[q] = st2;
-    const float4 v = float4(bfloat4(r0 * st0 + r1 * st1 + r2 * st2));
-    values[i] = v;
-    square += dot(v, v);
+  const uint q0 = tid, q1 = 256u + tid, q2 = 512u + tid;
+  float4 v0, v1, v2;
+  {
+    const float4 y = float4(u4[q0]);
+    const float4 st0 = fma(s0[q0], float4(k0), y * w0);
+    const float4 st1 = fma(s1[q0], float4(k1), y * w1);
+    const float4 st2 = fma(s2[q0], float4(k2), y * w2);
+    s0[q0] = st0; s1[q0] = st1; s2[q0] = st2;
+    v0 = float4(bfloat4(r0 * st0 + r1 * st1 + r2 * st2));
   }
+  {
+    const float4 y = float4(u4[q1]);
+    const float4 st0 = fma(s0[q1], float4(k0), y * w0);
+    const float4 st1 = fma(s1[q1], float4(k1), y * w1);
+    const float4 st2 = fma(s2[q1], float4(k2), y * w2);
+    s0[q1] = st0; s1[q1] = st1; s2[q1] = st2;
+    v1 = float4(bfloat4(r0 * st0 + r1 * st1 + r2 * st2));
+  }
+  {
+    const float4 y = float4(u4[q2]);
+    const float4 st0 = fma(s0[q2], float4(k0), y * w0);
+    const float4 st1 = fma(s1[q2], float4(k1), y * w1);
+    const float4 st2 = fma(s2[q2], float4(k2), y * w2);
+    s0[q2] = st0; s1[q2] = st1; s2[q2] = st2;
+    v2 = float4(bfloat4(r0 * st0 + r1 * st1 + r2 * st2));
+  }
+  const float square = (dot(v0, v0) + dot(v1, v1)) + dot(v2, v2);
   const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    o4[q] = bfloat4(values[i] * scale * float4(n4[q]));
-  }
+  o4[q0] = bfloat4(v0 * scale * float4(n4[q0]));
+  o4[q1] = bfloat4(v1 * scale * float4(n4[q1]));
+  o4[q2] = bfloat4(v2 * scale * float4(n4[q2]));
 }
 
 // Fused wide-residual write + dual read + RMSNorm: merges layer-end write with
@@ -1936,6 +1984,7 @@ kernel void wide_write_read_norm_pair(device float *streams [[buffer(0)]], devic
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(WIDE_WIDTH / 4u / 256u == 3u, "wide_write_read_norm_pair assumes 3 float4s per thread");
   threadgroup float pa[8], pb[8];
   const float w0 = 2.0f * text_sigmoid(float(write[0])), w1 = 2.0f * text_sigmoid(float(write[1])),
               w2 = 2.0f * text_sigmoid(float(write[2]));
@@ -1945,7 +1994,6 @@ kernel void wide_write_read_norm_pair(device float *streams [[buffer(0)]], devic
               ra2 = text_sigmoid(float(read_a[2]));
   const float rb0 = text_sigmoid(float(read_b[0])), rb1 = text_sigmoid(float(read_b[1])),
               rb2 = text_sigmoid(float(read_b[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u;
   device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
   device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
   device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
@@ -1954,21 +2002,37 @@ kernel void wide_write_read_norm_pair(device float *streams [[buffer(0)]], devic
   device const bfloat4 *nb4 = reinterpret_cast<device const bfloat4 *>(norm_b);
   device bfloat4 *oa4 = reinterpret_cast<device bfloat4 *>(out_a + ulong(row) * WIDE_WIDTH);
   device bfloat4 *ob4 = reinterpret_cast<device bfloat4 *>(out_b + ulong(row) * WIDE_WIDTH);
-  float4 va[kQuads / 256u], vb[kQuads / 256u];
-  float sqa = 0.0f, sqb = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 y = float4(u4[q]);
-    const float4 st0 = fma(s0[q], float4(k0), y * w0);
-    const float4 st1 = fma(s1[q], float4(k1), y * w1);
-    const float4 st2 = fma(s2[q], float4(k2), y * w2);
-    s0[q] = st0; s1[q] = st1; s2[q] = st2;
-    const float4 a = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
-    const float4 b = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
-    va[i] = a; sqa += dot(a, a);
-    vb[i] = b; sqb += dot(b, b);
+  const uint q0 = tid, q1 = 256u + tid, q2 = 512u + tid;
+  float4 va0, va1, va2, vb0, vb1, vb2;
+  {
+    const float4 y = float4(u4[q0]);
+    const float4 st0 = fma(s0[q0], float4(k0), y * w0);
+    const float4 st1 = fma(s1[q0], float4(k1), y * w1);
+    const float4 st2 = fma(s2[q0], float4(k2), y * w2);
+    s0[q0] = st0; s1[q0] = st1; s2[q0] = st2;
+    va0 = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
+    vb0 = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
   }
+  {
+    const float4 y = float4(u4[q1]);
+    const float4 st0 = fma(s0[q1], float4(k0), y * w0);
+    const float4 st1 = fma(s1[q1], float4(k1), y * w1);
+    const float4 st2 = fma(s2[q1], float4(k2), y * w2);
+    s0[q1] = st0; s1[q1] = st1; s2[q1] = st2;
+    va1 = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
+    vb1 = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
+  }
+  {
+    const float4 y = float4(u4[q2]);
+    const float4 st0 = fma(s0[q2], float4(k0), y * w0);
+    const float4 st1 = fma(s1[q2], float4(k1), y * w1);
+    const float4 st2 = fma(s2[q2], float4(k2), y * w2);
+    s0[q2] = st0; s1[q2] = st1; s2[q2] = st2;
+    va2 = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
+    vb2 = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
+  }
+  const float sqa = (dot(va0, va0) + dot(va1, va1)) + dot(va2, va2);
+  const float sqb = (dot(vb0, vb0) + dot(vb1, vb1)) + dot(vb2, vb2);
   const float la = simd_sum(sqa), lb = simd_sum(sqb);
   if (!lane) { pa[sg] = la; pb[sg] = lb; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1976,12 +2040,12 @@ kernel void wide_write_read_norm_pair(device float *streams [[buffer(0)]], devic
   for (uint j = 0; j < 8u; ++j) { sa += pa[j]; sb += pb[j]; }
   const float sca = rsqrt(sa / WIDE_WIDTH + 1e-5f);
   const float scb = rsqrt(sb / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    oa4[q] = bfloat4(va[i] * sca * float4(na4[q]));
-    ob4[q] = bfloat4(vb[i] * scb * float4(nb4[q]));
-  }
+  oa4[q0] = bfloat4(va0 * sca * float4(na4[q0]));
+  ob4[q0] = bfloat4(vb0 * scb * float4(nb4[q0]));
+  oa4[q1] = bfloat4(va1 * sca * float4(na4[q1]));
+  ob4[q1] = bfloat4(vb1 * scb * float4(nb4[q1]));
+  oa4[q2] = bfloat4(va2 * sca * float4(na4[q2]));
+  ob4[q2] = bfloat4(vb2 * scb * float4(nb4[q2]));
 }
 
 kernel void clamped_squared_relu(device bfloat *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -2104,8 +2168,9 @@ LATENT_AF2G64(latent_contract_af2g64, false)
 // (inputs=768 -> 96 chunks, 100% 32-lane SIMD utilization) and 128-bit uint4
 // full-block loads for Down (inputs=4096 -> 128 blocks, 4x fewer loads/scales).
 template<bool Up>
-inline void latent_project(device const bfloat *x, device const uchar *expert_packed, device const uchar *expert_scales,
-                           device bfloat *out, uint2 group, uint lane, uint sg) {
+__attribute__((always_inline)) inline void latent_project(device const bfloat *x, device const uchar *expert_packed,
+                                                          device const uchar *expert_scales, device bfloat *out,
+                                                          uint2 group, uint lane, uint sg) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
   const uint col0 = (group.x * 8u + sg) * 2u;
@@ -2202,9 +2267,10 @@ LATENT_PROJECT_STREAMED(latent_contract_streamed, false)
 // 32-bit chunks for Up (768 -> 96 chunks, 100% SIMD occupancy), 128-bit uint4
 // full-block loads for Down (4096 -> 128 blocks, factored e8m0 scale).
 template<bool Up, uint Live>
-inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert_packed,
-                              device const uchar *expert_scales, device const uint *grouped_routes, uint start,
-                              uint col0, device bfloat *out, uint lane) {
+__attribute__((always_inline)) inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert_packed,
+                                                             device const uchar *expert_scales,
+                                                             device const uint *grouped_routes, uint start, uint col0,
+                                                             device bfloat *out, uint lane) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
   const uint r0 = grouped_routes[start + 0u];
@@ -2335,7 +2401,7 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert
       if constexpr (Live > 3u) { a3 += da3 * sc0; b3 += db3 * sc1; }
     }
   }
-  auto store_pair = [&](uint r, float a, float b) {
+  auto store_pair = [lane, col0, out](uint r, float a, float b) __attribute__((always_inline)) {
     const float va = simd_sum(a), vb = simd_sum(b);
     if (!lane) {
       const ulong dst = ulong(r) * outputs + col0;
@@ -2394,21 +2460,25 @@ kernel void latent_combine_impl(device const T *values [[buffer(0)]], device con
                                 device const bfloat *norm [[buffer(2)]], device bfloat *out [[buffer(3)]],
                                 uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(LATENT_WIDTH / 256u == 3u, "latent_combine assumes 3 elements per thread");
   threadgroup float partial[8];
-  float result[LATENT_WIDTH / 256];
-  float square = 0;
-  for (uint i = 0; i < LATENT_WIDTH / 256; ++i) {
-    float sum = 0;
+  const auto combine_col = [values, weights, row](uint c) __attribute__((always_inline)) -> float {
+    float sum = 0.0f;
     for (uint j = 0; j < LATENT_ROUTES; ++j) {
       const uint route = row * LATENT_ROUTES + j;
-      sum += weights[route] * float(bfloat(values[route * LATENT_WIDTH + i * 256 + tid]));
+      sum += weights[route] * float(bfloat(values[route * LATENT_WIDTH + c]));
     }
-    result[i] = float(bfloat(sum));
-    square += result[i] * result[i];
-  }
+    return float(bfloat(sum));
+  };
+  const uint c0 = tid, c1 = 256u + tid, c2 = 512u + tid;
+  const float r0 = combine_col(c0);
+  const float r1 = combine_col(c1);
+  const float r2 = combine_col(c2);
+  const float square = (r0 * r0 + r1 * r1) + r2 * r2;
   const float scale = rsqrt(text_reduce(square, partial, lane, sg) / LATENT_WIDTH + 1e-5f);
-  for (uint i = 0; i < LATENT_WIDTH / 256; ++i)
-    out[row * LATENT_WIDTH + i * 256 + tid] = bfloat(result[i] * scale * float(norm[i * 256 + tid]));
+  out[row * LATENT_WIDTH + c0] = bfloat(r0 * scale * float(norm[c0]));
+  out[row * LATENT_WIDTH + c1] = bfloat(r1 * scale * float(norm[c1]));
+  out[row * LATENT_WIDTH + c2] = bfloat(r2 * scale * float(norm[c2]));
 }
 
 template<class T>
@@ -2929,32 +2999,33 @@ inline void prediction_pair_q8_impl(device const uint *tokens, device const char
                                     device const bfloat *hidden, device const bfloat *norm_e,
                                     device const bfloat *norm_h, device bfloat *pair, threadgroup float *partial,
                                     uint2 group, uint tid, uint lane, uint sg) {
+  static_assert(WIDE_WIDTH / 256u == 12u, "prediction_pair_q8 assumes 12 elements per thread");
   device const bfloat *norm = group.x ? norm_h : norm_e;
-  float vals[WIDE_WIDTH / 256];
-  float square = 0;
-  if (group.x) {
-    device const bfloat *x = hidden + ulong(group.y) * WIDE_WIDTH;
-    for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
-      const float v = float(x[i * 256u + tid]);
-      vals[i] = v;
-      square += v * v;
-    }
-  } else {
-    const ulong row = ulong(tokens[group.y]);
-    device const char *c_row = codes + row * WIDE_WIDTH;
-    device const ScaleT *s_row = scales + row * (WIDE_WIDTH / 32u);
-    for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
-      const uint c = i * 256u + tid;
-      const float v = float(bfloat(float(c_row[c]) * float(s_row[c >> 5])));
-      vals[i] = v;
-      square += v * v;
-    }
-  }
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-  for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
+  const bool use_hidden = group.x != 0u;
+  device const bfloat *x = hidden + ulong(group.y) * WIDE_WIDTH;
+  const ulong row = ulong(tokens[group.y]);
+  device const char *c_row = codes + row * WIDE_WIDTH;
+  device const ScaleT *s_row = scales + row * (WIDE_WIDTH / 32u);
+  const auto load_val = [use_hidden, x, c_row, s_row, tid](uint i) __attribute__((always_inline)) -> float {
     const uint c = i * 256u + tid;
-    pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(vals[i] * scale * float(norm[c]));
-  }
+    return use_hidden ? float(x[c]) : float(bfloat(float(c_row[c]) * float(s_row[c >> 5])));
+  };
+  const float4 v0(load_val(0u), load_val(1u), load_val(2u), load_val(3u));
+  const float4 v1(load_val(4u), load_val(5u), load_val(6u), load_val(7u));
+  const float4 v2(load_val(8u), load_val(9u), load_val(10u), load_val(11u));
+  const float square = (dot(v0, v0) + dot(v1, v1)) + dot(v2, v2);
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
+  const uint dst_base = (2u * group.y + group.x) * WIDE_WIDTH;
+  const auto store_quad = [pair, norm, dst_base, tid, scale](uint base_i, float4 v) __attribute__((always_inline)) {
+#pragma unroll
+    for (uint k = 0; k < 4u; ++k) {
+      const uint c = (base_i + k) * 256u + tid;
+      pair[dst_base + c] = bfloat(v[k] * scale * float(norm[c]));
+    }
+  };
+  store_quad(0u, v0);
+  store_quad(4u, v1);
+  store_quad(8u, v2);
 }
 
 kernel void prediction_pair_q8(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
@@ -3182,15 +3253,12 @@ kernel void text_proxy_prep_x(device const bfloat *x [[buffer(0)]],
   threadgroup float sg_max[kSgs];
   const uint row = g.y;
   device const uint4 *xq = reinterpret_cast<device const uint4 *>(x + ulong(row) * WIDE_WIDTH + ulong(tid) * 32u);
-  float vals[32];
   float bmax = 0.0f;
   float bsum = 0.0f;
   for (uint q = 0; q < 4u; ++q) {
     const uint4 xv = xq[q];
     const float4 a = float4(as_type<bfloat4>(xv.xy));
     const float4 c = float4(as_type<bfloat4>(xv.zw));
-    vals[q * 8u + 0u] = a.x; vals[q * 8u + 1u] = a.y; vals[q * 8u + 2u] = a.z; vals[q * 8u + 3u] = a.w;
-    vals[q * 8u + 4u] = c.x; vals[q * 8u + 5u] = c.y; vals[q * 8u + 6u] = c.z; vals[q * 8u + 7u] = c.w;
     bmax = max(bmax, max(max(fabs(a.x), fabs(a.y)), max(fabs(a.z), fabs(a.w))));
     bmax = max(bmax, max(max(fabs(c.x), fabs(c.y)), max(fabs(c.z), fabs(c.w))));
     bsum += (a.x + a.y + a.z + a.w) + (c.x + c.y + c.z + c.w);
@@ -3201,9 +3269,15 @@ kernel void text_proxy_prep_x(device const bfloat *x [[buffer(0)]],
   float row_max = 0.0f;
   for (uint s = 0; s < kSgs; ++s) row_max = max(row_max, sg_max[s]);
   const float inv = (row_max > 0.0f && isfinite(row_max)) ? (1.0f / row_max) : 1.0f;
+  // Re-read the 64-byte L1-hot block rather than holding a 32-float thread
+  // array live across the barrier under macOS 27 shader validation.
   device half4 *xh = x_half + ulong(row) * (WIDE_WIDTH / 4u) + ulong(tid) * 8u;
-  for (uint q = 0; q < 8u; ++q) {
-    xh[q] = half4(vals[q * 4u + 0u] * inv, vals[q * 4u + 1u] * inv, vals[q * 4u + 2u] * inv, vals[q * 4u + 3u] * inv);
+  for (uint q = 0; q < 4u; ++q) {
+    const uint4 xv = xq[q];
+    const float4 a = float4(as_type<bfloat4>(xv.xy)) * inv;
+    const float4 c = float4(as_type<bfloat4>(xv.zw)) * inv;
+    xh[q * 2u + 0u] = half4(a.x, a.y, a.z, a.w);
+    xh[q * 2u + 1u] = half4(c.x, c.y, c.z, c.w);
   }
   x_bias[ulong(row) * TEXT_PROXY_BLOCKS + tid] = -1.5f * bsum * inv;
 }
@@ -3220,6 +3294,30 @@ inline float text_proxy_dot16(uint word, device const half4 *xh) {
   return float(s.x + s.y) + float(s.z + s.w);
 }
 
+__attribute__((always_inline)) inline void text_proxy_emit_row(
+    float acc_val, uint r, uint tile, uint tok, uint vocab_size, uint n_tiles,
+    device const TextDraftRowParams *row_params, device float *cand_val, device uint *cand_row,
+    uint lane, uint sg, threadgroup float (&tg_acc)[4][32], bool trail_barrier) {
+  tg_acc[sg][lane] = acc_val;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg) {
+    const float raw = (tg_acc[0][lane] + tg_acc[1][lane]) + (tg_acc[2][lane] + tg_acc[3][lane]);
+    const bool ok = (tok < vocab_size) && text_token_allowed(tok, row_params[r].allow_mask) && isfinite(raw);
+    float v = ok ? raw : -INFINITY;
+    for (uint k = 0; k < 4u; ++k) {
+      const float best = simd_max(v);
+      const uint win = simd_min(v == best ? lane : 32u);
+      if (!lane) {
+        const ulong out_off = (ulong(r) * n_tiles + tile) * 4u + k;
+        cand_val[out_off] = best;
+        cand_row[out_off] = (best > -INFINITY && win < 32u) ? (tile * TEXT_PROXY_TILE_ROWS + win) : UINT_MAX;
+      }
+      if (lane == win) v = -INFINITY;
+    }
+  }
+  if (trail_barrier) threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 template<uint Live>
 inline void text_proxy_score_rows(device const half4 *x_half, device const float *x_bias,
                                   device const uint4 *proxy_codes, device const half2 *proxy_scales,
@@ -3228,9 +3326,7 @@ inline void text_proxy_score_rows(device const half4 *x_half, device const float
                                   constant TextProxyScoreParams &p, uint tile, uint lane, uint sg,
                                   threadgroup float (&tg_acc)[4][32]) {
   constexpr uint kRowHalf4 = WIDE_WIDTH / 4u;
-  float acc[Live];
-#pragma unroll
-  for (uint r = 0; r < Live; ++r) acc[r] = 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   const ulong tile_base = ulong(tile) * TEXT_PROXY_GPS * 32u + lane;
   for (uint gp = sg; gp < TEXT_PROXY_GPS; gp += 4u) {
     const ulong idx = tile_base + ulong(gp) * 32u;
@@ -3239,38 +3335,33 @@ inline void text_proxy_score_rows(device const half4 *x_half, device const float
     const float sc0 = float(sc.x), sc1 = float(sc.y);
     const uint h_off = gp * 16u;
     const uint b_off = gp * 2u;
-#pragma unroll
-    for (uint r = 0; r < Live; ++r) {
+    auto step = [x_half, x_bias, q, sc0, sc1, h_off, b_off](uint r, float cur) __attribute__((always_inline)) -> float {
       device const half4 *xh = x_half + ulong(r) * kRowHalf4 + h_off;
       const float d0 = (text_proxy_dot16(q.x, xh) + text_proxy_dot16(q.y, xh + 4u)) +
                        x_bias[ulong(r) * TEXT_PROXY_BLOCKS + b_off];
       const float d1 = (text_proxy_dot16(q.z, xh + 8u) + text_proxy_dot16(q.w, xh + 12u)) +
                        x_bias[ulong(r) * TEXT_PROXY_BLOCKS + b_off + 1u];
-      acc[r] = fma(sc0, d0, fma(sc1, d1, acc[r]));
-    }
+      return fma(sc0, d0, fma(sc1, d1, cur));
+    };
+    a0 = step(0u, a0);
+    if constexpr (Live > 1u) a1 = step(1u, a1);
+    if constexpr (Live > 2u) a2 = step(2u, a2);
+    if constexpr (Live > 3u) a3 = step(3u, a3);
   }
   const uint proxy_r = tile * TEXT_PROXY_TILE_ROWS + lane;
   const uint tok = dv2v[proxy_r];
-  for (uint r = 0; r < Live; ++r) {
-    tg_acc[sg][lane] = acc[r];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!sg) {
-      const float raw = (tg_acc[0][lane] + tg_acc[1][lane]) + (tg_acc[2][lane] + tg_acc[3][lane]);
-      const bool ok = (tok < p.vocab_size) && text_token_allowed(tok, row_params[r].allow_mask) && isfinite(raw);
-      float v = ok ? raw : -INFINITY;
-      for (uint k = 0; k < 4u; ++k) {
-        const float best = simd_max(v);
-        const uint win = simd_min(v == best ? lane : 32u);
-        if (!lane) {
-          const ulong out_off = (ulong(r) * p.n_tiles + tile) * 4u + k;
-          cand_val[out_off] = best;
-          cand_row[out_off] = (best > -INFINITY && win < 32u) ? (tile * TEXT_PROXY_TILE_ROWS + win) : UINT_MAX;
-        }
-        if (lane == win) v = -INFINITY;
-      }
-    }
-    if constexpr (Live > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  const uint vocab_size = p.vocab_size, n_tiles = p.n_tiles;
+  text_proxy_emit_row(a0, 0u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc,
+                      Live > 1u);
+  if constexpr (Live > 1u)
+    text_proxy_emit_row(a1, 1u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc,
+                        Live > 2u);
+  if constexpr (Live > 2u)
+    text_proxy_emit_row(a2, 2u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc,
+                        Live > 3u);
+  if constexpr (Live > 3u)
+    text_proxy_emit_row(a3, 3u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc,
+                        false);
 }
 
 kernel void text_proxy_score(device const half4 *x_half [[buffer(0)]],
@@ -3302,8 +3393,7 @@ kernel void text_proxy_score(device const half4 *x_half [[buffer(0)]],
                              lane, sg, tg_acc);
   } else {
     constexpr uint kRowHalf4 = WIDE_WIDTH / 4u;
-    float acc[8];
-    for (uint r = 0; r < live; ++r) acc[r] = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     const ulong tile_base = ulong(tile) * TEXT_PROXY_GPS * 32u + lane;
     for (uint gp = sg; gp < TEXT_PROXY_GPS; gp += 4u) {
       const ulong idx = tile_base + ulong(gp) * 32u;
@@ -3312,37 +3402,33 @@ kernel void text_proxy_score(device const half4 *x_half [[buffer(0)]],
       const float sc0 = float(sc.x), sc1 = float(sc.y);
       const uint h_off = gp * 16u;
       const uint b_off = gp * 2u;
-      for (uint r = 0; r < live; ++r) {
+      auto step = [x_half, x_bias, q, sc0, sc1, h_off, b_off](uint r, float cur) __attribute__((always_inline)) -> float {
         device const half4 *xh = x_half + ulong(r) * kRowHalf4 + h_off;
         const float d0 = (text_proxy_dot16(q.x, xh) + text_proxy_dot16(q.y, xh + 4u)) +
                          x_bias[ulong(r) * TEXT_PROXY_BLOCKS + b_off];
         const float d1 = (text_proxy_dot16(q.z, xh + 8u) + text_proxy_dot16(q.w, xh + 12u)) +
                          x_bias[ulong(r) * TEXT_PROXY_BLOCKS + b_off + 1u];
-        acc[r] = fma(sc0, d0, fma(sc1, d1, acc[r]));
-      }
+        return fma(sc0, d0, fma(sc1, d1, cur));
+      };
+      a0 = step(0u, a0); a1 = step(1u, a1); a2 = step(2u, a2); a3 = step(3u, a3); a4 = step(4u, a4);
+      if (live > 5u) a5 = step(5u, a5);
+      if (live > 6u) a6 = step(6u, a6);
+      if (live > 7u) a7 = step(7u, a7);
     }
     const uint proxy_r = tile * TEXT_PROXY_TILE_ROWS + lane;
     const uint tok = dv2v[proxy_r];
-    for (uint r = 0; r < live; ++r) {
-      tg_acc[sg][lane] = acc[r];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (!sg) {
-        const float raw = (tg_acc[0][lane] + tg_acc[1][lane]) + (tg_acc[2][lane] + tg_acc[3][lane]);
-        const bool ok = (tok < p.vocab_size) && text_token_allowed(tok, row_params[r].allow_mask) && isfinite(raw);
-        float v = ok ? raw : -INFINITY;
-        for (uint k = 0; k < 4u; ++k) {
-          const float best = simd_max(v);
-          const uint win = simd_min(v == best ? lane : 32u);
-          if (!lane) {
-            const ulong out_off = (ulong(r) * p.n_tiles + tile) * 4u + k;
-            cand_val[out_off] = best;
-            cand_row[out_off] = (best > -INFINITY && win < 32u) ? (tile * TEXT_PROXY_TILE_ROWS + win) : UINT_MAX;
-          }
-          if (lane == win) v = -INFINITY;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    const uint vocab_size = p.vocab_size, n_tiles = p.n_tiles;
+    text_proxy_emit_row(a0, 0u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, true);
+    text_proxy_emit_row(a1, 1u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, true);
+    text_proxy_emit_row(a2, 2u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, true);
+    text_proxy_emit_row(a3, 3u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, true);
+    text_proxy_emit_row(a4, 4u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, live > 5u);
+    if (live > 5u)
+      text_proxy_emit_row(a5, 5u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, live > 6u);
+    if (live > 6u)
+      text_proxy_emit_row(a6, 6u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, live > 7u);
+    if (live > 7u)
+      text_proxy_emit_row(a7, 7u, tile, tok, vocab_size, n_tiles, row_params, cand_val, cand_row, lane, sg, tg_acc, false);
   }
 }
 

@@ -45,22 +45,28 @@ kernel void delta_conv(device const bfloat *x [[buffer(0)]],
   out[ulong(group.y) * p.width + column] = value;
 }
 
-// A thread owns all taps of a column and stages the prior carry in registers
-// before overwriting snapshot slots.
+// A thread owns all taps of a column and stages the prior carry in named
+// registers before overwriting snapshot slots.
 kernel void delta_carry(device const bfloat *x [[buffer(0)]],
                         device bfloat *history [[buffer(1)]],
                         constant DeltaConvParams &p [[buffer(2)]],
                         uint column [[thread_position_in_grid]]) {
-  bfloat carry[GDP_TAPS - 1];
-  for (uint j = 0; j < GDP_TAPS - 1; ++j)
-    carry[j] = history[(p.read_slot * (GDP_TAPS - 1) + j) * p.width + column];
+  static_assert(GDP_TAPS == 4u, "delta carry assumes 4-tap convolution");
+  const uint carry_base = p.read_slot * (GDP_TAPS - 1u);
+  const bfloat c0 = history[(carry_base + 0u) * p.width + column];
+  const bfloat c1 = history[(carry_base + 1u) * p.width + column];
+  const bfloat c2 = history[(carry_base + 2u) * p.width + column];
   for (uint slot = 0; slot < p.snapshots; ++slot) {
-    const uint end = p.rows - p.snapshots + 1 + slot;
-    for (uint j = 0; j < GDP_TAPS - 1; ++j) {
+    const uint end = p.rows - p.snapshots + 1u + slot;
+    for (uint j = 0; j < GDP_TAPS - 1u; ++j) {
       const uint row = end + j;
-      history[(slot * (GDP_TAPS - 1) + j) * p.width + column] =
-          row < GDP_TAPS - 1 ? carry[row]
-                             : x[ulong(row - (GDP_TAPS - 1)) * p.input_stride + p.input_offset + column];
+      const bfloat val =
+          row == 0u ? c0
+                    : (row == 1u ? c1
+                                 : (row == 2u ? c2
+                                              : x[ulong(row - (GDP_TAPS - 1u)) * p.input_stride + p.input_offset +
+                                                  column]));
+      history[(slot * (GDP_TAPS - 1u) + j) * p.width + column] = val;
     }
   }
 }
@@ -115,9 +121,13 @@ kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
   const float w1 = float(weights[column * GDP_TAPS + 1]);
   const float w2 = float(weights[column * GDP_TAPS + 2]);
   const float w3 = float(weights[column * GDP_TAPS + 3]);
-  auto load_tap = [&](uint r) -> float {
+  // Capture constant parameters by value: under macOS 27 shader validation a
+  // load through the captured address of a constant struct can read as zero.
+  const uint read_slot = p.read_slot;
+  auto load_tap = [read_slot, history, packed, width, input_offset,
+                   column](uint r) __attribute__((always_inline)) -> float {
     return r < GDP_TAPS - 1u
-               ? float(history[(p.read_slot * (GDP_TAPS - 1u) + r) * width + column])
+               ? float(history[(read_slot * (GDP_TAPS - 1u) + r) * width + column])
                : float(packed[ulong(r - (GDP_TAPS - 1u)) * GDP_PACKED_WIDTH + input_offset + column]);
   };
   float t0 = load_tap(row0 + 0u);
@@ -135,6 +145,54 @@ kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
     t0 = t1;
     t1 = t2;
     t2 = t3;
+  }
+}
+
+// Shared core for short-batch fused conv + carry. Hold taps and weights in
+// named scalars rather than thread-local arrays, which macOS 27 shader
+// validation can lose across the barriers inside delta_normalize.
+__attribute__((always_inline)) inline void
+delta_conv_carry_core(device const bfloat *packed, device bfloat *history, device const bfloat *weights,
+                      device float *out, threadgroup float *partial, uint width, uint input_offset, uint column,
+                      float q_scale, uint row_offset, uint rows, uint snapshots, uint read_slot, uint lane, uint sg) {
+  static_assert(GDP_TAPS == 4u, "delta conv carry assumes 4-tap convolution");
+  const uint carry_base = read_slot * (GDP_TAPS - 1u);
+  const bfloat c0 = history[(carry_base + 0u) * width + column];
+  const bfloat c1 = history[(carry_base + 1u) * width + column];
+  const bfloat c2 = history[(carry_base + 2u) * width + column];
+  const float w0 = float(weights[column * GDP_TAPS + 0u]);
+  const float w1 = float(weights[column * GDP_TAPS + 1u]);
+  const float w2 = float(weights[column * GDP_TAPS + 2u]);
+  const float w3 = float(weights[column * GDP_TAPS + 3u]);
+
+  float t0 = float(c0);
+  float t1 = float(c1);
+  float t2 = float(c2);
+  for (uint t = 0; t < rows; ++t) {
+    const float t3 = float(packed[ulong(row_offset + t) * GDP_PACKED_WIDTH + input_offset + column]);
+    const float sum = t0 * w0 + t1 * w1 + t2 * w2 + t3 * w3;
+    float value = float(bfloat(sum / (1.0f + exp(-sum))));
+    if (q_scale != 0.0f) {
+      value = delta_normalize(value, q_scale, partial, lane, sg);
+    }
+    out[ulong(row_offset + t) * width + column] = value;
+    t0 = t1;
+    t1 = t2;
+    t2 = t3;
+  }
+  for (uint slot = 0; slot < snapshots; ++slot) {
+    const uint end = rows - snapshots + 1u + slot;
+    for (uint j = 0; j < GDP_TAPS - 1u; ++j) {
+      const uint row = end + j;
+      const bfloat val =
+          row == 0u
+              ? c0
+              : (row == 1u ? c1
+                           : (row == 2u ? c2
+                                        : packed[ulong(row_offset + row - (GDP_TAPS - 1u)) * GDP_PACKED_WIDTH +
+                                                 input_offset + column]));
+      history[(slot * (GDP_TAPS - 1u) + j) * width + column] = val;
+    }
   }
 }
 
@@ -180,37 +238,9 @@ kernel void delta_conv_carry_qkv(device const bfloat *packed [[buffer(0)]],
     column = (group - kQHeads - kKHeads) * GDP_VALUE + tid;
     q_scale = 0.0f;
   }
-  bfloat carry[GDP_TAPS - 1];
-  for (uint j = 0; j < GDP_TAPS - 1; ++j)
-    carry[j] = history[(p.read_slot * (GDP_TAPS - 1) + j) * width + column];
-  float w[GDP_TAPS];
-  for (uint j = 0; j < GDP_TAPS; ++j) w[j] = float(weights[column * GDP_TAPS + j]);
-  bfloat in_rows[8];
-  for (uint t = 0; t < p.rows; ++t)
-    in_rows[t] = packed[ulong(t) * GDP_PACKED_WIDTH + input_offset + column];
-
   threadgroup float partial[GDP_KEY / 32];
-  for (uint t = 0; t < p.rows; ++t) {
-    float sum = 0.0f;
-    for (uint j = 0; j < GDP_TAPS; ++j) {
-      const uint row = t + j;
-      const float val = row < GDP_TAPS - 1 ? float(carry[row]) : float(in_rows[row - (GDP_TAPS - 1)]);
-      sum += val * w[j];
-    }
-    float value = float(bfloat(sum / (1.0f + exp(-sum))));
-    if (q_scale != 0.0f) {
-      value = delta_normalize(value, q_scale, partial, lane, sg);
-    }
-    out[ulong(t) * width + column] = value;
-  }
-  for (uint slot = 0; slot < p.snapshots; ++slot) {
-    const uint end = p.rows - p.snapshots + 1 + slot;
-    for (uint j = 0; j < GDP_TAPS - 1; ++j) {
-      const uint row = end + j;
-      history[(slot * (GDP_TAPS - 1) + j) * width + column] =
-          row < GDP_TAPS - 1 ? carry[row] : in_rows[row - (GDP_TAPS - 1)];
-    }
-  }
+  delta_conv_carry_core(packed, history, weights, out, partial, width, input_offset, column, q_scale, 0u, p.rows,
+                        p.snapshots, p.read_slot, lane, sg);
 }
 
 // Fused Q/K/V carry update over the packed GDP input buffer (1 dispatch instead of 3).
@@ -220,6 +250,7 @@ kernel void delta_carry_qkv(device const bfloat *packed [[buffer(0)]],
                             device bfloat *hist_v [[buffer(3)]],
                             constant DeltaConvParams &p [[buffer(4)]],
                             uint gcol [[thread_position_in_grid]]) {
+  static_assert(GDP_TAPS == 4u, "delta carry assumes 4-tap convolution");
   device bfloat *history;
   uint width, input_offset, column;
   if (gcol < GDP_Q) {
@@ -229,16 +260,21 @@ kernel void delta_carry_qkv(device const bfloat *packed [[buffer(0)]],
   } else {
     history = hist_v; width = GDP_V; input_offset = GDP_PACKED_V_OFFSET; column = gcol - GDP_Q - GDP_K;
   }
-  bfloat carry[GDP_TAPS - 1];
-  for (uint j = 0; j < GDP_TAPS - 1; ++j)
-    carry[j] = history[(p.read_slot * (GDP_TAPS - 1) + j) * width + column];
+  const uint carry_base = p.read_slot * (GDP_TAPS - 1u);
+  const bfloat c0 = history[(carry_base + 0u) * width + column];
+  const bfloat c1 = history[(carry_base + 1u) * width + column];
+  const bfloat c2 = history[(carry_base + 2u) * width + column];
   for (uint slot = 0; slot < p.snapshots; ++slot) {
-    const uint end = p.rows - p.snapshots + 1 + slot;
-    for (uint j = 0; j < GDP_TAPS - 1; ++j) {
+    const uint end = p.rows - p.snapshots + 1u + slot;
+    for (uint j = 0; j < GDP_TAPS - 1u; ++j) {
       const uint row = end + j;
-      history[(slot * (GDP_TAPS - 1) + j) * width + column] =
-          row < GDP_TAPS - 1 ? carry[row]
-                             : packed[ulong(row - (GDP_TAPS - 1)) * GDP_PACKED_WIDTH + input_offset + column];
+      const bfloat val =
+          row == 0u ? c0
+                    : (row == 1u ? c1
+                                 : (row == 2u ? c2
+                                              : packed[ulong(row - (GDP_TAPS - 1u)) * GDP_PACKED_WIDTH + input_offset +
+                                                       column]));
+      history[(slot * (GDP_TAPS - 1u) + j) * width + column] = val;
     }
   }
 }
@@ -574,37 +610,9 @@ kernel void delta_conv_carry_qkv_batch(device const bfloat *packed [[buffer(0)]]
     column = (group.x - kQHeads - kKHeads) * GDP_VALUE + tid;
     q_scale = 0.0f;
   }
-  bfloat carry[GDP_TAPS - 1];
-  for (uint j = 0; j < GDP_TAPS - 1; ++j)
-    carry[j] = history[(lm.read_slot * (GDP_TAPS - 1) + j) * width + column];
-  float w[GDP_TAPS];
-  for (uint j = 0; j < GDP_TAPS; ++j) w[j] = float(weights[column * GDP_TAPS + j]);
-  bfloat in_rows[8];
-  for (uint t = 0; t < lm.rows; ++t)
-    in_rows[t] = packed[ulong(lm.row_offset + t) * GDP_PACKED_WIDTH + input_offset + column];
-
   threadgroup float partial[GDP_KEY / 32];
-  for (uint t = 0; t < lm.rows; ++t) {
-    float sum = 0.0f;
-    for (uint j = 0; j < GDP_TAPS; ++j) {
-      const uint row = t + j;
-      const float val = row < GDP_TAPS - 1 ? float(carry[row]) : float(in_rows[row - (GDP_TAPS - 1)]);
-      sum += val * w[j];
-    }
-    float value = float(bfloat(sum / (1.0f + exp(-sum))));
-    if (q_scale != 0.0f) {
-      value = delta_normalize(value, q_scale, partial, lane, sg);
-    }
-    out[ulong(lm.row_offset + t) * width + column] = value;
-  }
-  for (uint slot = 0; slot < lm.snapshots; ++slot) {
-    const uint end = lm.rows - lm.snapshots + 1 + slot;
-    for (uint j = 0; j < GDP_TAPS - 1; ++j) {
-      const uint row = end + j;
-      history[(slot * (GDP_TAPS - 1) + j) * width + column] =
-          row < GDP_TAPS - 1 ? carry[row] : in_rows[row - (GDP_TAPS - 1)];
-    }
-  }
+  delta_conv_carry_core(packed, history, weights, out, partial, width, input_offset, column, q_scale, lm.row_offset,
+                        lm.rows, lm.snapshots, lm.read_slot, lane, sg);
 }
 
 // Batched multi-lane fused GDP recurrence + SiLU gate + RMSNorm across all
