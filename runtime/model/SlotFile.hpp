@@ -383,12 +383,14 @@ private:
     std::function<void()> completion;
     // The writes ahead of a read hold back for no other reads.
     bool read = false;
+    // Only a read of an already written slot may run ahead of queued hole punches.
+    bool bypassPunches = false;
   };
   struct Free {
     void operator()(std::byte *memory) const noexcept;
   };
   [[nodiscard]] std::shared_ptr<Operation> submit(Run run, std::function<void()> completion,
-                                                  bool read = false);
+                                                  bool read = false, bool bypassPunches = false);
   // What both constructors share before the file opens. Each must start the worker last.
   void prepare(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, const Options &options);
   void uncache();

@@ -51,14 +51,18 @@ extern "C" ssize_t pwrite(int descriptor, const void *data, size_t bytes, off_t 
 static std::atomic<bool> refusingPunches{false};
 // While set, each punch takes this long first, as on slow storage.
 static std::atomic<int> punchMilliseconds{0};
+static std::atomic<uint64_t> punchCount{0};
 
 extern "C" int fcntl(int descriptor, int command, ...) {
-  if (command == F_PUNCHHOLE && refusingPunches.load()) {
-    errno = ENOTTY;
-    return -1;
+  if (command == F_PUNCHHOLE) {
+    ++punchCount;
+    if (refusingPunches.load()) {
+      errno = ENOTTY;
+      return -1;
+    }
+    if (const int delay = punchMilliseconds.load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(delay));
   }
-  if (command == F_PUNCHHOLE)
-    std::this_thread::sleep_for(std::chrono::milliseconds(punchMilliseconds.load()));
   va_list arguments;
   va_start(arguments, command);
   void *const argument = va_arg(arguments, void *);
@@ -779,7 +783,9 @@ static void testAFailedPunchOfAHoleLeavesItsBlocksCounted() {
           "a payload over a hole a failed punch left counted again");
   middle.reset();
   std::vector<std::byte> output(page);
-  require(file.read(lowest, {output}, {})->wait() && output == small && budget->fileBytes() == 2 * size,
+  // A synchronization completes behind the punch queued before it, unlike a read of a written slot.
+  require(file.synchronize()->wait() && file.read(lowest, {output}, {})->wait() && output == small &&
+              budget->fileBytes() == 2 * size,
           "a punch of a slot a hole a failed punch left lay in did not return it");
 }
 
@@ -1389,8 +1395,141 @@ static void testWritesDeferToReads() {
   require(hold->wait() && write->wait() && behind->wait() && output == later &&
               budget->writesDeferredMicroseconds() == deferred,
           "a write held back for other reads while a read of its file waited behind it");
+
+  // A read queued behind an in-flight write of a freshly acquired slot also stops write deferral.
+  std::promise<void> freshReached, freshRelease;
+  auto freshReleased = freshRelease.get_future().share();
+  auto freshHold = file.read(slot, {output}, [&] {
+    freshReached.set_value();
+    freshReleased.wait();
+  });
+  freshReached.get_future().wait();
+  auto fresh = file.acquire();
+  require(fresh != nullptr, "fresh slot for write deferral test could not be acquired");
+  auto freshWrite = file.write(fresh, {later}, {});
+  auto freshBehind = file.read(fresh, {output}, {});
+  freshRelease.set_value();
+  require(freshHold->wait() && freshWrite->wait() && freshBehind->wait() && output == later &&
+              budget->writesDeferredMicroseconds() == deferred,
+          "a write held back for other reads while a read of a freshly acquired slot waited behind it");
   require(file.write(slot, {payload}, {})->wait() && budget->writesDeferredMicroseconds() >= deferred + 3 * bound,
           "a write did not hold back again once the read behind the last one was taken");
+}
+
+// A read of an already written slot runs ahead of queued hole punches, which still drain before sync.
+static void testWrittenReadBypassesQueuedPunches() {
+  constexpr size_t size = kHostPageBytes;
+  constexpr uint32_t victims = 8;
+  auto budget = std::make_shared<DiskBudget>((victims + 1) * size);
+  SlotFile file(size, budget);
+  auto target = file.acquire();
+  const std::vector<std::byte> targetPayload = patterned(size, 7);
+  const std::vector<std::byte> victimPayload = patterned(size, 1);
+  require(target && file.write(target, {targetPayload}, {})->wait(), "target write failed");
+  std::vector<std::shared_ptr<SlotFile::Slot>> victimSlots;
+  victimSlots.reserve(victims);
+  for (uint32_t index = 0; index < victims; ++index) {
+    victimSlots.push_back(file.acquire());
+    require(victimSlots.back() && file.write(victimSlots.back(), {victimPayload}, {})->wait(),
+            "victim write failed");
+  }
+  require(budget->fileBytes() == (victims + 1) * size, "written slots were not counted on disk");
+
+  std::promise<void> reached, release;
+  auto released = release.get_future().share();
+  std::vector<std::byte> scratch(size), output(size);
+  auto hold = file.read(target, {scratch}, [&] {
+    reached.set_value();
+    released.wait();
+  });
+  reached.get_future().wait();
+
+  struct ResetPunchDelay {
+    ~ResetPunchDelay() { punchMilliseconds = 0; }
+  } resetDelay;
+  punchMilliseconds = 20;
+  const uint64_t punchesBefore = punchCount.load();
+  victimSlots.clear();
+  std::promise<std::pair<uint64_t, uint64_t>> readCompleted;
+  auto read = file.read(target, {output}, [&] {
+    readCompleted.set_value({budget->fileBytes(), punchCount.load()});
+  });
+  release.set_value();
+  const bool holdOk = hold->wait();
+  const bool readOk = read->wait();
+  const auto [fileBytesAtRead, punchesAtRead] = readCompleted.get_future().get();
+  require(holdOk && readOk && output == targetPayload,
+          "written read ahead of queued punches failed or returned wrong bytes");
+  require(fileBytesAtRead == (victims + 1) * size && punchesAtRead == punchesBefore,
+          "written read waited behind queued hole punches");
+  require(file.synchronize()->wait() && budget->fileBytes() == size &&
+              punchCount.load() == punchesBefore + victims,
+          "queued hole punches did not drain behind the read before synchronization");
+}
+
+// A recycled slot's punch must still run ahead of its next write and read, and ahead of an unwritten read.
+static void testRecycledSlotPunchesBeforeWriteAndRead() {
+  constexpr size_t size = 2 * kHostPageBytes;
+  auto budget = std::make_shared<DiskBudget>(2 * size);
+  SlotFile file(size, budget);
+  auto slot0 = file.acquire();
+  auto anchor = file.acquire();
+  const std::vector<std::byte> oldPayload = patterned(size, 1);
+  const std::vector<std::byte> anchorPayload = patterned(size, 2);
+  const std::vector<std::byte> newPayload = patterned(size, 3);
+  require(slot0 && anchor && file.write(slot0, {oldPayload}, {})->wait() &&
+              file.write(anchor, {anchorPayload}, {})->wait() && budget->fileBytes() == 2 * size,
+          "initial writes for recycle test failed");
+
+  std::vector<std::byte> scratch(size), output(size);
+  std::promise<void> reached, release;
+  auto released = release.get_future().share();
+  auto hold = file.read(anchor, {scratch}, [&] {
+    reached.set_value();
+    released.wait();
+  });
+  reached.get_future().wait();
+  const uint64_t punchesBefore = punchCount.load();
+  slot0.reset();
+  auto recycled = file.acquire();
+  require(recycled != nullptr, "freed slot index was not re-acquired");
+  std::promise<uint64_t> writeCompleted;
+  auto write = file.write(recycled, {newPayload}, [&] { writeCompleted.set_value(punchCount.load()); });
+  auto read = file.read(recycled, {output}, {});
+  release.set_value();
+  const bool holdOk = hold->wait();
+  const bool writeOk = write->wait();
+  const bool readOk = read->wait();
+  const uint64_t punchesAtWrite = writeCompleted.get_future().get();
+  require(holdOk && writeOk && readOk && output == newPayload,
+          "recycled slot write and read did not preserve the new payload");
+  require(punchesAtWrite == punchesBefore + 1,
+          "recycled slot punch did not run before its overwrite");
+  std::vector<std::byte> verify(size);
+  require(file.synchronize()->wait() && punchCount.load() == punchesBefore + 1 &&
+              file.read(recycled, {verify}, {})->wait() && verify == newPayload &&
+              budget->fileBytes() == 2 * size,
+          "a delayed punch damaged or dropped the recycled slot after overwrite");
+
+  // Re-acquiring and reading without a write must still wait for the punch first.
+  std::promise<void> reached2, release2;
+  auto released2 = release2.get_future().share();
+  auto hold2 = file.read(anchor, {scratch}, [&] {
+    reached2.set_value();
+    released2.wait();
+  });
+  reached2.get_future().wait();
+  recycled.reset();
+  auto unwritten = file.acquire();
+  require(unwritten != nullptr, "recycled slot was not re-acquired for unwritten read");
+  std::promise<uint64_t> badReadCompleted;
+  auto badRead = file.read(unwritten, {output}, [&] { badReadCompleted.set_value(punchCount.load()); });
+  release2.set_value();
+  const bool hold2Ok = hold2->wait();
+  const bool badReadOk = badRead->wait();
+  const uint64_t punchesAtBadRead = badReadCompleted.get_future().get();
+  require(hold2Ok && !badReadOk && punchesAtBadRead == punchesBefore + 2 && budget->fileBytes() == size,
+          "an unwritten read bypassed a queued punch for its recycled slot");
 }
 
 // A file's writes watch the readers without owning them, so a reader task holding the last slot
@@ -1456,6 +1595,8 @@ int main() {
     testCommitmentsDrawWithinTheActiveLimit();
     testSpillsWithinTheWriteBudget();
     testWritesDeferToReads();
+    testWrittenReadBypassesQueuedPunches();
+    testRecycledSlotPunchesBeforeWriteAndRead();
     testSlotsKeepNoReaders();
     constexpr size_t size = 4 * kHostPageBytes;
     auto budget = std::make_shared<DiskBudget>(size * 2 + 1);
