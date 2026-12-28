@@ -18,6 +18,10 @@ struct Qwen4Scratch final {
   metal::MetalBuffer streams;
   metal::MetalBuffer normalized;
   metal::MetalBuffer low;
+  // A decode step's low rows as the up projection's table with its sums, which the down projection writes while it
+  // reads its own from the linear scratch.
+  metal::MetalBuffer lowTable;
+  metal::MetalBuffer lowSums;
   metal::MetalBuffer gate;
   metal::MetalBuffer normPartials;
   metal::MetalBuffer normCounters;
