@@ -1469,6 +1469,12 @@ runs:
   its cost. A start measures the cost of each class of steps that run the same
   kernels, and later starts take it back. Serving only adds what a long history
   costs.
+- Each row of a MoE target reads experts of its own, so an unlikely row costs
+  more than it brings. Its step fills its class, eight rows at least, and once
+  the draft exists the GPU leaves out the rows whose estimate is under a floor:
+  what a row costs in the cycles served times their tokens per ms
+  (`StepCosts::floored`). Every 32nd cycle has no floor, so that the fit sees
+  full steps too. On an 80-core M3 Ultra, Flash-Next takes 3% less time a token.
 - Where experts stream, a row's cost depends on what the store holds, which no
   start can measure. `CostLine` fits the time of the cycles served to their rows
   instead, and the GPU verifies the rows whose chance is worth their time.
