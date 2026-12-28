@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,6 +40,8 @@ constexpr uint64_t kPrefillPieceBytes = 1 << 20;
 constexpr unsigned kAheadReaders = 4;
 // Rows of one staging round (Impl::cycleLoad).
 constexpr uint32_t kCycleRows = 32;
+// The most rows whose routes to the next block a load predicts: a prompt's chunk.
+constexpr uint32_t kPredictedRows = SPLASH_PREFILL_TOKEN_BUDGET;
 // Experts an idle store reads at once, of the block that lacks the most: a chunk that goes takes a few of every block.
 constexpr uint32_t kFillExperts = 8;
 // A load of at least this many routes per expert of a block routes nearly all of them.
@@ -193,7 +196,7 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
   // Charge each shared Metal buffer separately, as allocatedSize does.
   const auto buffer = [](uint64_t bytes) { return bytes <= kHostPageBytes ? bytes : alignUp(bytes); };
   const uint64_t experts = shape.experts;
-  const uint64_t scores = uint64_t{kCycleRows} * sizeof(float);
+  const uint64_t scores = uint64_t{kPredictedRows} * sizeof(float);
   return buffer(stagingOf(g, shape).bytes() + g.metadataBytes) +
          2 * buffer(blocks * experts * sizeof(uint32_t)) +
          buffer(scores * shape.routerWidth()) + 2 * buffer(scores * shape.routesPerToken()) +
@@ -341,8 +344,8 @@ struct ExpertStore::Impl {
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
                  uint64_t pieceBytes = kAheadPieceBytes);
   void startAhead();
-  // The host step after a long chunk's load.
-  void readBlockAhead(uint32_t block, LoadUse use);
+  // The host step after a long chunk's load: the experts its `rows` rows are predicted to route, else every one.
+  void readBlockAhead(uint32_t block, LoadUse use, uint32_t rows, bool predicted, const RoutedRows &routed);
   void countAhead(size_t group, size_t from, size_t to);
   void retireAhead();
   void evict(Size &size, uint32_t slot);
@@ -1104,7 +1107,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
       return;
     }
     // A long chunk's next block is read by readBlockAhead.
-    if (predicted) {
+    if (predicted && !longChunk(rows)) {
       std::vector<uint32_t> experts;
       for (const uint32_t expert : predictedExperts(rows, routed)) {
         if (blocks[index + 1].slot[expert] != kNoSlot) continue;
@@ -1123,13 +1126,18 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
   publish();
 }
 
-void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
+void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use, uint32_t rows, bool predicted,
+                                       const RoutedRows &routed) {
   std::lock_guard lock(mutex);
   requireWorking();
   std::ranges::fill(taken, uint8_t{0});
-  std::vector<uint32_t> experts;
-  for (uint32_t expert = 0; expert < shape.experts; ++expert)
-    if (blocks[index].slot[expert] == kNoSlot) experts.push_back(expert);
+  std::vector<uint32_t> experts(shape.experts);
+  std::iota(experts.begin(), experts.end(), 0);
+  if (predicted) {
+    const std::span<const uint32_t> likely = predictedExperts(rows, routed);
+    experts.assign(likely.begin(), likely.end());
+  }
+  std::erase_if(experts, [&](uint32_t expert) { return blocks[index].slot[expert] != kNoSlot; });
   planAhead(index, experts, counters.uses[static_cast<size_t>(use)],
             use == LoadUse::Prefill ? kPrefillPieceBytes : kAheadPieceBytes);
 }
@@ -1293,7 +1301,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
   std::memset(impl.loadTables.contents(), 0, tableBytes);
   const auto predictionBuffer = [&](uint64_t perRow, const char *label) {
-    return backend.allocateBuffer(uint64_t{kCycleRows} * perRow * sizeof(float),
+    return backend.allocateBuffer(uint64_t{kPredictedRows} * perRow * sizeof(float),
                                   metal::BufferStorage::Shared, label);
   };
   impl.predictionScores = predictionBuffer(shape.routerWidth(), "experts/prediction-scores");
@@ -1369,7 +1377,10 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   const uint64_t routable = impl.routable(rows);
   const uint32_t rounds = impl.rounds(rows);
   const bool cycle = Impl::cycleLoad(rows);
-  const bool predicted = cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  const bool nextStreams = block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  // A chunk of a prompt predicts too: with nothing read ahead, the SSD would idle while the GPU runs this block.
+  const bool predicted =
+      nextStreams && (cycle || (use == LoadUse::Prefill && parts.size() == 1 && rows <= kPredictedRows));
   Impl::RoutedRows routed;
   if (predicted) {
     // Only prompts of more than a chunk's rows take more than one step.
@@ -1404,10 +1415,11 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
                             metal::IndirectGrid{impl.grid, 0});
   }
-  // A long chunk routes nearly every expert of the next block too.
-  if (impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
-    graph.host([impl = impl_, block, use] { impl->readBlockAhead(block + 1, use); }, timed,
-               metal::HostStepGpu::Idle, startAhead);
+  // A long chunk routes nearly every expert of the next block too, which take the whole staging once it is free.
+  if (impl.longChunk(rows) && nextStreams)
+    graph.host([impl = impl_, block, use, rows, predicted,
+                routed] { impl->readBlockAhead(block + 1, use, rows, predicted, routed); },
+               timed, metal::HostStepGpu::Idle, startAhead);
 }
 
 bool ExpertStore::whole() const {
