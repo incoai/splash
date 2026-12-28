@@ -637,6 +637,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     result.readsLeft = reads.back();
   uint32_t passes = passesFor(lanes, group, result.readsLeft);
   std::vector<Lane> members{leader};
+  uint32_t pastLeader = 0;
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
     if (view->request->spec.priority != tier || lanes.size() == limits_.lanes)
       break;
@@ -645,17 +646,18 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     // The fewest rows that spare the lane one of its own commands.
     const uint32_t joins = std::min(
         view->remaining(), tilesUp((view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1));
-    // A first token waits for the whole command, so here a joiner takes several chunks only to end its own prompt.
-    if (joins > kChunk &&
-        (bounded(*view->request) || (lanes.front().rows == leader.remaining() && joins < view->remaining())))
+    // A first token waits for the whole command, so beside a leader that ends here joiners take several chunks only to
+    // end their own prompts, and past the leader's length at most a chunk together where they share no weight reads.
+    const bool several = joins > kChunk, ends = lanes.front().rows == leader.remaining();
+    const uint32_t past = several && ends && !group ? joins - std::min(joins, leader.remaining()) : 0;
+    if (several && (bounded(*view->request) || (ends && joins < view->remaining()) || pastLeader + past > kChunk))
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, joins});
     model::ChunkFill fill;
     for (const model::PrefillLane &lane : with)
       fill.add(lane.rows);
-    if (fill.rows > unitRows || fill.lanesPastChunk > 1 || !withinPairs(with) ||
-        (cut && predicted(with) > budget))
+    if (fill.rows > unitRows || !withinPairs(with) || (cut && predicted(with) > budget))
       continue;
     const std::vector<double> own = group ? readTimes(*view, joins, in) : std::vector<double>{};
     const double readsLeft = result.readsLeft + (own.empty() ? 0.0 : own.back());
@@ -669,6 +671,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
       continue;
     }
     members.push_back(*view);
+    pastLeader += past;
     lanes = std::move(with);
     passes = joined;
     result.readsLeft = readsLeft;

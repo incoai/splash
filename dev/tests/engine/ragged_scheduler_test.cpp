@@ -823,6 +823,37 @@ TEST(OverlappedChunksFillACommandAlone) {
     require(!alone || plan.items[0].tokenCount == alone, "a split of two chunks alone changed a cut");
     alone = plan.items[0].tokenCount;
   }
+  model::CommandLimits four = limits(4 * kChunk);
+  four.overlapRows = 4 * kChunk;
+  // A short prompt shares its command with at most a chunk of a long one, whose rest may be all it has left.
+  for (const uint32_t length : {30'100u, 14'000u}) {
+    Sim sim(test::k48GQwen4, four, 0.5);
+    sim.lane(1, 0, length);
+    sim.run(sim.plan());
+    sim.lane(2, 0, 45);
+    const BatchPlan plan = sim.plan();
+    require(plan.items[0].requestId == 2, "the short prompt did not lead");
+    for (const BatchItem &item : plan.items)
+      require(item.requestId == 2 || item.tokenCount <= kChunk,
+              "a short prompt waits for " + std::to_string(item.tokenCount) + " rows of a long one");
+  }
+  // So with several of them: their rows count together.
+  {
+    Sim sim(test::k48GQwen4, four, 0.5);
+    sim.lane(1, 0, 45);
+    for (const uint32_t id : {2u, 3u, 4u})
+      sim.lane(id, 0, 2093);
+    const BatchPlan plan = sim.plan();
+    require(plan.items[0].requestId == 1 && plan.width() == 2, "a short prompt waits for " +
+                                                                   std::to_string(plan.width() - 1) + " longer ones");
+  }
+  // Prompts of like lengths still share one.
+  {
+    Sim sim(test::k48GQwen4, four, 0.5);
+    for (const uint32_t rows : {2130u, 2200u, 2768u})
+      sim.lane(rows, 0, rows);
+    require(sim.plan().width() == 3, "three prompts of over a chunk did not share a command");
+  }
 }
 
 // Uncontended work runs whole; beside a decoder of its priority it is
@@ -1607,8 +1638,8 @@ TEST(UntimedUnitsSizeNothing) {
   require(cutRows(5000.0) == cutRows(0.0), "an image unit ahead of a prompt cut the next unit finer");
 }
 
-// One lane of a command may run past a chunk, and a command holds at most the model's command rows of its chunks.
-TEST(ACommandHoldsOneLanePastAChunk) {
+// A command holds at most the model's command rows of its chunks.
+TEST(ACommandHoldsItsRowsOfItsChunks) {
   for (const uint32_t depth : {0u, 70'000u, 150'000u, 300'000u})
     for (const uint32_t remaining : {300u, 3000u, 9000u, 20'000u})
       for (const uint32_t peer : {0u, 100'000u})
@@ -1622,9 +1653,7 @@ TEST(ACommandHoldsOneLanePastAChunk) {
           model::ChunkFill fill;
           for (const BatchItem &item : plan.items)
             fill.add(item.tokenCount);
-          require(fill.lanesPastChunk <= 1 && fill.rows <= 8192,
-                  "a command held " + std::to_string(fill.lanesPastChunk) + " lanes past a chunk or " +
-                      std::to_string(fill.rows) + " rows of its chunks");
+          require(fill.rows <= 8192, "a command held " + std::to_string(fill.rows) + " rows");
         }
 }
 

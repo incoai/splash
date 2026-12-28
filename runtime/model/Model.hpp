@@ -633,7 +633,6 @@ static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchW
 // How a prefill command's lanes fill its chunks one after another; `rows` includes those a chunk leaves empty.
 struct ChunkFill final {
   uint64_t rows = 0;
-  uint32_t lanesPastChunk = 0;  // one at most: a group has one scratch cell for the state between a lane's parts
   void add(uint32_t laneRows) noexcept {
     constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
     if (!laneRows)
@@ -641,7 +640,6 @@ struct ChunkFill final {
     const auto room = static_cast<uint32_t>(chunk - rows % chunk);
     if (laneRows > room)
       rows += room - chunkPartRows(room, laneRows);
-    lanesPastChunk += rows / chunk != (rows + laneRows - 1) / chunk;
     rows += laneRows;
   }
 };
@@ -671,8 +669,6 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
-  if (fill.lanesPastChunk > 1)
-    return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)
     return "a prefill command streams the history of more lanes than the runtime reads";
   return std::nullopt;
@@ -700,7 +696,7 @@ struct ModelMemoryPlan final {
   uint64_t joinedExpertBytes = 0;
   // The part of the plan's bytes for states and K/V that the scratch may take: one in this many.
   uint32_t joinedPart = 32;
-  // Whether two chunks may take turns beside the Neural Engine, and the prefill scratch for it.
+  // Whether a command's chunks may take turns beside the Neural Engine, and the prefill scratch for it.
   bool overlapsChunks = false;
   uint64_t overlapBytes = 0;
 

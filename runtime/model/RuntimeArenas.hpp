@@ -497,8 +497,13 @@ public:
         base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, geometry.target, prefillTargetRows(geometry, operators)),
         tensors_(backend, base_, layout_, geometry.prefillChunks, prefillGroupTensor) {
-    if (geometry.prefillChunks > 1)
-      groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
+    // Empty for a target whose lanes pass no such states on.
+    const uint64_t bytes = geometry.target.stateLayout.groupCellBytes();
+    for (uint32_t boundary = 0; boundary + 1 < geometry.prefillChunks; ++boundary)
+      groupCells_.push_back(groupCellBuffers(
+          backend,
+          bytes ? backend.view(get(PrefillTensor::GroupCell), boundary * alignUp(bytes), bytes) : metal::MetalBuffer{},
+          geometry.target.stateLayout));
     writeConstants(geometry);
   }
 
@@ -534,9 +539,10 @@ public:
       return {};
     return backend.view(base_, target.carriedBytes + slot * bytes, bytes);
   }
-  // Null without groups. It has no recurrent states: those lie in the lane's next cell.
-  [[nodiscard]] const GdnParityBuffers *groupCell() const noexcept {
-    return groupCell_ ? &*groupCell_ : nullptr;
+  // For the states a lane passes on from chunk `chunk` to the next; null without groups. It has no recurrent states:
+  // those lie in the lane's next cell.
+  [[nodiscard]] const GdnParityBuffers *groupCell(uint32_t chunk) const noexcept {
+    return chunk < groupCells_.size() ? &groupCells_[chunk] : nullptr;
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
   [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
@@ -546,7 +552,7 @@ private:
   metal::MetalBuffer base_;
   TargetArena target_;
   ArenaTensors<PrefillTensor> tensors_;
-  std::optional<GdnParityBuffers> groupCell_;
+  std::vector<GdnParityBuffers> groupCells_;
 };
 
 // A decode step's own tensors, beside the target step tensors: per row of the step (decodeRowTensor) or per lane.
