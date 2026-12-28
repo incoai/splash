@@ -16,10 +16,12 @@
 //                           back; it writes the lanes' states again, so give it one width a run
 // --experts on              the mean distinct routed experts of a MoE visit
 // --step-log on             a line a cycle
+// --compare-draft-prefix N  compare greedy B1 cycles before and after restoring N prompt tokens, in place of timing
 // --verify-rows auto|all, --step-rows T, --lane-rows R    the rows of a step, by cost, in all, or a lane
 // --warmups on              a start's warmups first; --warmup-widths N measures up to N widths, as a start short of
 //                           memory does. With --serving-check on, any command that then creates a pipeline fails
 
+#include "benchmarks/DraftRestore.hpp"
 #include "benchmarks/ExpertRouting.hpp"
 #include "benchmarks/Sweep.hpp"
 #include "engine/Types.hpp"
@@ -475,8 +477,8 @@ struct Answer final {
   uint32_t tokens = kAnswerTokens;
 };
 
-void prefill(model::Runtime &executor, Lane &lane,
-             std::span<const uint32_t> prompt, const Answer &answer) {
+void beginPrompt(model::Runtime &executor, Lane &lane,
+                 std::span<const uint32_t> prompt, const Answer &answer) {
   EngineRequest request;
   request.id = lane.id;
   request.prompt.assign(prompt.begin(), prompt.end());
@@ -495,7 +497,10 @@ void prefill(model::Runtime &executor, Lane &lane,
     lane.firstChanged = 0;
   }
   executor.beginColdRequest(request.modelView(), lane.stateLane);
-  uint32_t offset = 0;
+}
+
+// True when the first selection is already a stop token.
+bool prefillFrom(model::Runtime &executor, Lane &lane, std::span<const uint32_t> prompt, uint32_t offset) {
   while (offset < prompt.size()) {
     const uint32_t count = std::min<uint32_t>(
         model::ExecutionLimits::prefillTokenBudget,
@@ -517,8 +522,82 @@ void prefill(model::Runtime &executor, Lane &lane,
     if (!results[0].failure.empty())
       throw std::runtime_error(results[0].failure);
     offset += count;
+    lane.position = offset;
+    if (results[0].finished) return true;
   }
-  lane.position = prompt.size();
+  return false;
+}
+
+void prefill(model::Runtime &executor, Lane &lane,
+             std::span<const uint32_t> prompt, const Answer &answer) {
+  beginPrompt(executor, lane, prompt, answer);
+  prefillFrom(executor, lane, prompt, 0);
+}
+
+// Same lane, KV pages, prefix capture and suffix dispatches. Only the second
+// continuation reloads the resident state and rebuilds the draft rings.
+void compareDraftRestore(model::Runtime &executor, Lane &lane, std::span<const uint32_t> prompt,
+                         const Answer &answer, uint32_t prefix, uint32_t cycles) {
+  using Inspect = model::RuntimeInstrumentation;
+  const auto run = [&] {
+    benchmark::DraftTrace trace;
+    trace.stopped = prefillFrom(executor, lane, prompt, prefix);
+    for (uint32_t cycle = 0; !trace.stopped && cycle < cycles && trace.answer.size() < answer.tokens; ++cycle) {
+      cutWindow(lane);
+      ModelBatchItem item{lane.id, lane.position, 0, lane.pages, lane.pageTableRevision};
+      item.pageTableFirstChanged = lane.firstChanged;
+      item.windowTables = lane.windows;
+      BatchPlan plan{.kind = WorkKind::Decode, .items = {{lane.id, 0, 0}}, .decodeStage = DecodeStage::Regular};
+      const auto results = executor.decode(plan, {&item, 1});
+      const auto &step = results.at(0);
+      if (!step.failure.empty()) throw std::runtime_error(step.failure);
+      if (step.outputTokens.empty()) throw std::runtime_error("empty restore probe step");
+      auto &capture = trace.steps[trace.answer.size()];
+      // A lookup can skip the draft altogether, leaving an older lattice in the arena.
+      if (Inspect::lookupChain(executor, lane.id).empty()) {
+        auto lattice = Inspect::lastDraftLattice(executor, 0, 1);
+        capture = {Inspect::lastRetainedRows(executor, 0), lattice.first.size(),
+                   std::move(lattice.candidates), std::move(lattice.unary)};
+      }
+      trace.answer.insert(trace.answer.end(), step.outputTokens.begin(), step.outputTokens.end());
+      lane.position += step.outputTokens.size() - step.outputTokensWithoutKv;
+      trace.stopped = step.finished;
+    }
+    // Each regular cycle echoes its anchor. At the cycle cap the last
+    // selection is known too, but no next cycle has echoed it yet.
+    if (trace.steps.empty() || (!trace.stopped && trace.answer.size() < answer.tokens))
+      trace.answer.push_back(Inspect::pendingToken(executor, lane.id).value());
+    executor.end(lane.id);
+    return trace;
+  };
+  const uint32_t tokens = static_cast<uint32_t>(prompt.size());
+  beginPrompt(executor, lane, prompt, answer);
+  executor.setDraftContextPlan(lane.id, planDraftContext(0, tokens, {&prefix, 1}));
+  prefillFrom(executor, lane, prompt.first(prefix), 0);
+  const auto state = executor.snapshot(lane.id);
+  if (!state) throw std::runtime_error("could not snapshot the prefix");
+  const auto fresh = run();
+  beginPrompt(executor, lane, prompt, answer);
+  if (executor.beginRestore(lane.id, prefix, state, true, {}))
+    throw std::logic_error("resident prefix restore returned a read");
+  executor.setDraftContextPlan(lane.id, planDraftContext(prefix, tokens, {}));
+  const auto restored = run();
+  const auto report = benchmark::compareDrafts(fresh, restored);
+  std::printf("prefix %u, suffix %u, steps fresh/restored %zu/%zu, common answer tokens %zu, diverged %s, "
+              "lookup pairs skipped %zu, draft pairs %zu, shared scores %zu, max unary delta ",
+              prefix, tokens - prefix, fresh.steps.size(), restored.steps.size(), report.common,
+              report.diverged ? "yes" : "no", report.lookups, report.paired, report.sharedScores);
+  if (report.sharedScores)
+    std::printf("%.9g\n", report.maxUnaryDelta);
+  else
+    std::puts("n/a");
+  for (size_t index = 0; index < report.depths.size(); ++index) {
+    const auto &d = report.depths[index];
+    std::printf("depth %zu: changed support %zu, scored %zu, target in support fresh/restored %zu/%zu, "
+                "retained fresh/restored %zu/%zu, changed retention %zu\n",
+                index + 1, d.changedSupport, d.scored, d.freshSupport, d.restoredSupport,
+                d.freshRetained, d.restoredRetained, d.changedRetention);
+  }
 }
 
 struct CycleTiming final {
@@ -597,7 +676,7 @@ int main(int argc, char **argv) {
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
-                     "[--step-log on|off] "
+                     "[--step-log on|off] [--compare-draft-prefix N] "
                      "[--temperature T [--seed S]] [--thinking-budget TOKENS] [--answer-tokens N]\n"
                      "       decode-profile METALLIB MODEL_ROOT "
                      "--images HxW[,HxW...] [--cycles K]\n";
@@ -617,6 +696,7 @@ int main(int argc, char **argv) {
       std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
       std::optional<uint32_t> stepRows;
+      std::optional<uint32_t> comparePrefix;
       // Rows a lane every step takes at every width (--lane-rows), in place
       // of one count of rows for every width (--step-rows).
       std::optional<uint32_t> laneRows;
@@ -659,6 +739,8 @@ int main(int argc, char **argv) {
           *found->second = value == "on";
         } else if (option == "--prompt-tokens") {
           promptTokens = parseCount(value, 1, UINT32_MAX, option);
+        } else if (option == "--compare-draft-prefix") {
+          comparePrefix = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--cycles") {
           cycles = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--widths") {
@@ -735,6 +817,18 @@ int main(int argc, char **argv) {
         throw std::invalid_argument(*refusal);
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
+      if (comparePrefix) {
+        if (widths != 1 || prompts.size() != 1 || verifyRows != model::VerifyRows::All || stepRows || laneRows ||
+            answer.sampling.temperature || thinkingTokens || warmups || stepLog || census || routedExperts ||
+            !dispatchList.empty())
+          throw std::invalid_argument("--compare-draft-prefix takes one greedy prompt, --widths 1 and "
+                                      "--verify-rows all without profiling or forced rows");
+        const size_t size = prompts.front().size();
+        if (*comparePrefix % kv::kPageTokens || *comparePrefix >= size ||
+            !planDraftContext(*comparePrefix, static_cast<uint32_t>(size), {}).restoresDraftState)
+          throw std::invalid_argument("--compare-draft-prefix needs a page boundary with a nonempty suffix "
+                                      "shorter than the draft window");
+      }
       // Under a thinking budget a Qwen answer thinks: a prompt's empty
       // thinking block stays open, and the budget's end is "\n\n</think>".
       if (thinkingTokens) {
@@ -859,6 +953,10 @@ int main(int argc, char **argv) {
       // Lane `index`'s prompt.
       const auto promptOf = [&](uint32_t index) -> std::vector<uint32_t> & { return prompts[index % prompts.size()]; };
       const std::vector<uint32_t> &prompt = prompts.front();
+      if (comparePrefix) {
+        compareDraftRestore(executor, lanes[0], prompt, answer, *comparePrefix, cycles);
+        return 0;
+      }
 
       // Restart finished lanes outside decode timing, dispatch profiling and capture.
       const auto refill = [&](std::span<Lane> active) {

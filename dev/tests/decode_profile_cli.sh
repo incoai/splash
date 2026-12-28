@@ -54,6 +54,16 @@ refuses "--prompt token 201024 lies outside the model's vocabulary of 201024 tok
 # Tokens inside the vocabulary pass: the profile goes on to open the metallib.
 printf '1 2\n3\n4\n5 201023\n' >"$work/chat"
 refuses '--thinking-budget takes a Qwen target' --chat-tokens "$work/chat" --thinking-budget 8
+probe='--compare-draft-prefix takes one greedy prompt, --widths 1 and --verify-rows all without profiling or forced rows'
+boundary='--compare-draft-prefix needs a page boundary with a nonempty suffix shorter than the draft window'
+refuses "$probe" --chat-tokens "$work/chat" --compare-draft-prefix 32
+set -- --chat-tokens "$work/chat" --widths 1 --verify-rows all
+refuses "$probe" "$@" --compare-draft-prefix 32 --thinking-budget 1
+refuses "$probe" "$@" --compare-draft-prefix 32 --step-rows 8
+refuses "$probe" "$@" --compare-draft-prefix 32 --temperature 0.6
+refuses "$boundary" "$@" --compare-draft-prefix 31
+refuses "$boundary" "$@" --compare-draft-prefix 512
+refuses "$boundary" "$@" --compare-draft-prefix 32 --prompt-tokens 2080
 status=0
 "$binary" "$work/missing.metallib" "$model" --chat-tokens "$work/chat" >"$work/out" 2>"$work/err" || status=$?
 if [ "$status" -ne 1 ] || ! grep -Fq 'missing.metallib' "$work/err"; then
