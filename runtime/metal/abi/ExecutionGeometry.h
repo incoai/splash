@@ -10,8 +10,8 @@
 #define SPLASH_TARGET_VERIFY_ROWS 16u
 // Rows held by the narrow GDN decode kernels (kernels/decode/gdn.metal, those without _r16).
 #define SPLASH_GDN_NARROW_ROWS 8u
-// Four times the targets' native window, the most YaRN serves.
-#define SPLASH_MAXIMUM_CONTEXT_TOKENS 1048576u
+// Four times Qwen4's native 1M window, the most YaRN serves.
+#define SPLASH_MAXIMUM_CONTEXT_TOKENS 4194304u
 // The KV slots past the context that a block at its last position writes.
 #define SPLASH_SPECULATIVE_SCRATCH_TOKENS                                  \
   (SPLASH_TARGET_VERIFY_ROWS - 1u)

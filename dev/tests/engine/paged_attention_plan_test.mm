@@ -434,7 +434,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
        {std::vector{sequenceOf(0, 8), sequenceOf(0, 16)}, std::vector{sequenceOf(0, SPLASH_TARGET_VERIFY_ROWS + 1)}})
     rejects([&] { (void)planOf(caps, kDecode, queryHeads, layout, kBf16, stepSlots, row); },
             "a decode step's lanes share a lane cap", "a decode step of two caps or a prompt chunk's rows was planned");
-  rejects([&] { (void)ops::PagedAttention::chunkParams(kv::kMaximumPhysicalTokens - 7, 8, 1u << 16); },
+  rejects([&] { (void)ops::PagedAttention::chunkParams(kv::kMaximumPhysicalTokens - 7, 8, 1u << 18); },
           "context_out_of_range", "rows past the physical context were accepted");
   rejects([&] { (void)planOf(sequences[0], queryHeads + 1, layout); },
           selectsBlocks(layout) ? "no sparse attention kernel for layout" : "no paged-attention kernel for layout",

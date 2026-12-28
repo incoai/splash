@@ -61,7 +61,8 @@ std::optional<Part> resolve(const StreamedPart &part, std::string_view option, s
 // The page tables of the hot block cache and of `buffers` buffers of staged history.
 uint64_t readerTableBytes(const StreamedMemoryInputs &in, uint64_t hotTargetBytes, uint32_t buffers) {
   return model::KvBlockCache::tableBytes(in.kvLayout, *in.sparseKv, hotTargetBytes, in.lanes) +
-         buffers * model::KvHistoryStream::tableBytes(in.kvLayout);
+         buffers * model::KvHistoryStream::tableBytes(
+                       in.kvLayout, in.windowTokens ? in.windowTokens : kv::kMaximumLogicalTokens);
 }
 
 // The least a Spill request needs. Hot cache and staging share memory, so only the larger counts.

@@ -524,8 +524,9 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
                                    .readers = readers_,
                                    .format = kvFormat,
                                    .lanes = budget.maximumBatchWidth});
-    historyStream_ = std::make_unique<model::KvHistoryStream>(*backend_, admission, kvLayout, budget.kvExtentPages,
-                                                              readers_, kvFormat, spill.stagingBuffers);
+    historyStream_ = std::make_unique<model::KvHistoryStream>(
+        *backend_, admission, kvLayout, budget.kvExtentPages, readers_, kvFormat, spill.stagingBuffers,
+        config.model.capabilities.maximumContextTokens);
   }
 
   if (stateStorage_->actualAllocatedBytes() != 0)
