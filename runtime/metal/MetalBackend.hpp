@@ -145,6 +145,8 @@ struct ComputeDispatch {
   AddressTable addresses = {};
   // Function constants at indices 0 up; there is one pipeline per name and values.
   std::vector<uint32_t> constants = {};
+  // Runs beside the dispatches before it, back to the last without this mark; every other one waits for all before it.
+  bool beside = false;
 };
 
 // On the host clock: from the end of the GPU work before the step to its start, its work, and to the next GPU start.

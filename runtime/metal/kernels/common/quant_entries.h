@@ -24,8 +24,8 @@ inline void quant_signed_entry(uint4 g, uint signs, float s, thread half4 &lo, t
 // The same of entry l by its group's sign word.
 inline void quant_xxs_entry(uint4 g, uint word, ushort l, float s, thread half4 &lo, thread half4 &hi) {
   const uint n = quant_xxs_signs(word) >> l;
-  quant_signed_entry(g, bool4(n & 1, n & 1u << 16, n & 1u << 4, n & 1u << 20),
-                     bool4(n & 1u << 8, n & 1u << 24, n & 1u << 12, n & 1u << 28),
+  quant_signed_entry(g, bool4(n & 1, n & 1u << 16, n & 1u << 8, n & 1u << 24),
+                     bool4(n & 1u << 4, n & 1u << 20, n & 1u << 12, n & 1u << 28),
                      s * float(1 + 2 * (word & 0xF)), lo, hi);
 }
 template <class F> inline uint4 quant_grid8(uint i) { return uint4(F::halves(2 * i), F::halves(2 * i + 1)); }

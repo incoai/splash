@@ -96,7 +96,6 @@ std::vector<SectionSource> sources(const Names &names, const gguf::Section &sect
 
 SafetensorsTargetPlan safetensorsTargetPlan(const MuseGlimmerLayout &layout) {
   return {.layerImages = layout.layers,
-          .firstMoeLayer = 0,
           .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const Names names = checkpointNames(checkpoint);
             const auto plan = [&](const gguf::PlanOptions &planned) {

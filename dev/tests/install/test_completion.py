@@ -19,6 +19,8 @@ LOCAL_PATH_OPTIONS = (
     "--mmproj",
     "--lora",
     "--chat-template-file",
+    "--cache-dir",
+    "--loop-adapter",
 )
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
 LOCAL = ("community/custom-splash", "community/linked-splash")
@@ -135,8 +137,7 @@ class CompletionTests(unittest.TestCase):
             (models / model).parent.mkdir(parents=True, exist_ok=True)
             (models / model).unlink(missing_ok=True)
             (models / model).symlink_to(assembly, target_is_directory=True)
-        # A selection root (.selections/<sha256>) records model.json too, but
-        # it is a hidden installation, not a model id.
+        # A hidden installation (.selections/<sha256>), not a model id.
         selection = self.root / (name + " selection assembly")
         selection.mkdir()
         (selection / "model.json").write_text("{}")
@@ -213,8 +214,7 @@ class CompletionTests(unittest.TestCase):
         return result.stdout.decode().split("\0")[:-1]
 
     def fish_complete(self, script, line, *paths):
-        """The candidates fish offers for line after running script, which
-        reads line as $argv[1] and paths from $argv[2]."""
+        """What fish offers for line ($argv[1]), with paths from $argv[2]."""
         result = subprocess.run(
             [FISH, "--no-config", "-c", script, line, *map(str, paths)],
             env={
@@ -250,8 +250,7 @@ class CompletionTests(unittest.TestCase):
                 self.assertEqual(self.run_helper(directory, "["), [])
 
     def paths_data_directory(self, value, cwd):
-        """What install/paths.py makes of SPLASH_DATA_DIR `value`, run in `cwd`; None
-        where it refuses it."""
+        """What install/paths.py makes of SPLASH_DATA_DIR in `cwd`, or None."""
         result = subprocess.run(
             [
                 sys.executable,
@@ -321,7 +320,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 ["splash", ""],
-                ["serve", "claude", "codex", "opencode", "hermes", "pi"],
+                "serve list remove claude codex opencode hermes pi".split(),
             ),
             (["splash", "co"], ["codex"]),
             (
@@ -337,8 +336,7 @@ class CompletionTests(unittest.TestCase):
             ),
             (["splash", "serve", "--", "--model", ""], []),
             (["splash", "serve", "--max-context", ""], []),
-            # Bash 3.2 keeps owner/repo:VARIANT in one word, and readline
-            # replaces only the text after its ':'.
+            # Readline replaces only the text after owner/repo:VARIANT's ':'.
             (["splash", "serve", "--model", "unsloth/Model-GGUF:UD"], ["UD-Q4_K_M"]),
             (["splash", "serve", "--model=unsloth/Model-GGUF:UD"], ["UD-Q4_K_M"]),
             # Bash 4 and later also split the word at the ':'.
@@ -358,6 +356,11 @@ class CompletionTests(unittest.TestCase):
                 ["splash", "serve", "--max-context", "unsloth/Model-GGUF", ":", "UD"],
                 [],
             ),
+            (
+                ["splash", "serve", "--loop-adapter", "unsloth/Model-GGUF", ":", "UD"],
+                [],
+            ),
+            (["splash", "serve", "--loop-adapter", "unsloth/Model-GGUF:UD"], []),
             (["splash", "serve", "unsloth/Model-GGUF", ":"], []),
         )
         # Words as they are split once these characters leave COMP_WORDBREAKS.
@@ -442,13 +445,17 @@ class CompletionTests(unittest.TestCase):
         _, directory = self.layout()
         (self.root / "local target.gguf").touch()
         for flag in LOCAL_PATH_OPTIONS:
-            with self.subTest(flag=flag):
-                result = self.shell_tab(
-                    directory / "_splash", f"splash serve {flag} local\\ t"
-                )
-                self.assertEqual(
-                    shlex.split(result), ["splash", "serve", flag, "local target.gguf"]
-                )
+            for typed, expected in (
+                (f"{flag} local\\ t", [flag, "local target.gguf"]),
+                (f"{flag}=local\\ t", [f"{flag}=local target.gguf"]),
+            ):
+                with self.subTest(flag=flag, typed=typed):
+                    result = self.shell_tab(
+                        directory / "_splash", f"splash serve {typed}"
+                    )
+                    self.assertEqual(
+                        shlex.split(result), ["splash", "serve", *expected]
+                    )
 
     @unittest.skipUnless(FISH, "fish is not installed")
     def test_fish_completes_local_model_paths_with_spaces(self):
@@ -497,8 +504,7 @@ class CompletionTests(unittest.TestCase):
         zsh = shell == "/bin/zsh"
         capture = self.root / "shell captured result"
         capture.unlink(missing_ok=True)
-        # The capture is read as soon as it exists, so each writer renames
-        # its complete result into place.
+        # Read as soon as it exists: each writer renames its complete result into place.
         publish = '> "$CAPTURE.part" && mv "$CAPTURE.part" "$CAPTURE"'
         environment = {
             **self.env,
@@ -542,8 +548,7 @@ class CompletionTests(unittest.TestCase):
                     setup += f"COMP_WORDBREAKS=${{COMP_WORDBREAKS//[{unbroken}]/}}; "
                 setup += 'printf "COMPLETION_READY\\n"\n'
                 keys = b"\t\n"
-            # Typing waits for the prompt: keys that arrive before the line
-            # editor takes the terminal go through its line discipline instead.
+            # Earlier keys would go through the terminal's line discipline.
             os.write(master, b"PS1='[splash-test] '; " + setup.encode())
             deadline = time.monotonic() + 15
             ready = b"COMPLETION_READY\r\n"
@@ -683,7 +688,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 "splash ",
-                sorted(("serve", "claude", "codex", "opencode", "hermes", "pi")),
+                sorted("serve list remove claude codex opencode hermes pi".split()),
             ),
             ("splash co", ["codex"]),
             ("splash serve --model ", models),
@@ -700,8 +705,7 @@ class CompletionTests(unittest.TestCase):
             # Neither model IDs as arguments nor option names, as in Bash.
             ("splash serve ", []),
             ("splash serve -", []),
-            # A command only as the first word, and serve's --model only
-            # after serve as the first word.
+            # A command only as the first word, and serve's --model only after serve.
             ("splash --version s", []),
             ("splash opencode serve --model ", []),
             *(
@@ -751,8 +755,7 @@ class CompletionTests(unittest.TestCase):
         entry = self.root / "share/fish/vendor_completions.d/splash.fish"
         entry.parent.mkdir(parents=True)
         entry.symlink_to(opt / "install/completions/splash.fish")
-        # fish autoloads completions only for a command it finds: the blocked
-        # splash on PATH stands in for the launcher, which never runs.
+        # fish autoloads completions only for a command it finds on PATH.
         self.assertEqual(
             self.fish_complete(
                 "set -p fish_complete_path $argv[2]; complete -C $argv[1] >/dev/null; "

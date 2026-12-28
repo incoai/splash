@@ -109,6 +109,7 @@ struct KvTierSnapshot final {
   uint32_t diskBlocks = 0;
   uint64_t diskBytes = 0;
   std::string offReason;
+  uint64_t plainDeletedBytes = 0;
   // Rewrites: pages written again after their copy was given up while they stayed in RAM.
   uint64_t demotedBytes = 0;
   uint64_t copiedBytes = 0;
@@ -351,6 +352,7 @@ public:
     diskFullReportWaits_ = std::move(fullReportWaits);
   }
   void setDiskOff(std::string reason) { kvTier_.offReason = std::move(reason); }
+  void setPlainDeleted(uint64_t bytes) noexcept { kvTier_.plainDeletedBytes = bytes; }
   // Gives up copies while over the volume's limit, never one in transfer or the only copy of a state in use.
   void keepDiskLimit();
   // When a request may start to spill again, on the budget's clock; empty if it may now or there is no budget.

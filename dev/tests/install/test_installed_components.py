@@ -30,8 +30,7 @@ from install import assembly, components, hub, launcher, local, models, upstream
 
 
 def built_by_an_earlier_release(models_root, prepared):
-    """The assembly prepared as 1.8.2 built it, whose record also names each file's
-    change time."""
+    """The assembly as 1.8.2 built it, its record with change times."""
     record = assembly.verify(prepared)
     for entry in record["files"].values():
         entry["ctime_ns"] = Path(entry["path"]).stat().st_ctime_ns
@@ -42,6 +41,11 @@ def built_by_an_earlier_release(models_root, prepared):
             if link.resolve() == prepared:
                 models.link_selection(link, former)
     return former
+
+
+def whole_qwen4_gguf(root):
+    """For the engine's check in the installer's own process."""
+    qwen4_gguf(root, native=True)
 
 
 class InstalledComponentsTests(unittest.TestCase):
@@ -153,8 +157,7 @@ class InstalledComponentsTests(unittest.TestCase):
                     self.assertTrue(assembly.is_held(first))
                     second = self.serve(base, **b)
                     self.assertNotEqual(first, second)
-                    # A starts using its assembly only after B replaced the
-                    # component link and ran garbage collection.
+                    # A starts using its assembly only after B's update and collection.
                     path, held = assembly.hold(first)
                     active.enter_context(held)
                     self.assertEqual(path, first)
@@ -388,8 +391,7 @@ class InstalledComponentsTests(unittest.TestCase):
         os.utime(target, (1234567890, 1234567890))
         first = self.serve(base, draft=self.draft)
         assembly.verify(first, full=True)
-        # The cache blob still has its old digest as its name, but its
-        # contents changed, keeping its size.
+        # The cache blob's contents changed, keeping its size and its name.
         target.write_bytes(b"!" * target.stat().st_size)
         with self.assertRaisesRegex(launcher.LauncherError, "hash mismatch"):
             self.serve(base, draft=self.draft)
@@ -419,7 +421,7 @@ class InstalledComponentsTests(unittest.TestCase):
 
     def test_full_gguf_can_serve_text_only_and_the_held_view_survives_a_switch(self):
         repo = "someone/Qwen4-35B-A3B-GGUF"
-        self.fake.publish(repo, "c" * 40, qwen4_gguf)
+        self.fake.publish(repo, "c" * 40, whole_qwen4_gguf)
         base = self.install(repo + ":Q2_0", text=False)
         draft = draft_dir(self.root / "Qwen4", QWEN4)
         # As the record of an affine tower holds, and its text view must not.
@@ -446,8 +448,7 @@ class InstalledComponentsTests(unittest.TestCase):
         self.assertFalse(models.selection_links(base.models_root))
 
     def test_a_start_keeps_the_assembly_an_earlier_release_built(self):
-        # The persistent cache's namespace digests the model.json of the assembly a
-        # start serves.
+        # The persistent cache's namespace digests the served assembly's model.json.
         base = self.install()
         snapshot = Path(assembly.verify(base.link)["files"]["config.json"]["path"])
 
@@ -474,7 +475,7 @@ class InstalledComponentsTests(unittest.TestCase):
     def test_a_renamed_folder_serves_the_installed_commit_without_the_hub(self):
         repo, first, second = "someone/Qwen4-35B-A3B-GGUF", "b" * 40, "e" * 40
         for commit in (first, second):
-            self.fake.publish(repo, commit, qwen4_gguf)
+            self.fake.publish(repo, commit, whole_qwen4_gguf)
             self.fake.publish(MODEL, commit, lambda p: mlx_target(p, DENSE))
         gguf, lora = repo + ":Q2_0", {"lora": self.lora}
         draft = {"draft": draft_dir(self.root / "Qwen4", QWEN4)}
