@@ -221,10 +221,10 @@ void testLayoutFormulas() {
           "GDN recurrent layer formula is wrong");
   require(kTargetState.recurrentBytes() == 150'994'944,
           "GDN recurrent parity formula is wrong");
-  // 16 rows of convolution inputs, k and v in bf16, and the decays and betas; a cell holds every layer's after its
-  // state, in whole host pages.
-  require(kTargetState.tapeLayerBytes == 594'432 && kTargetState.tapeBytes() == 28'540'928 &&
-              kTargetState.runningCellBytes() == kTargetState.cellBytes() + 28'540'928,
+  // 16 rows of convolution inputs, k and v in bf16, the decays, the keys' lengths and the betas; a cell holds every
+  // layer's after its state, in whole host pages.
+  require(kTargetState.tapeLayerBytes == 597'504 && kTargetState.tapeBytes() == 28'688'384 &&
+              kTargetState.runningCellBytes() == kTargetState.cellBytes() + 28'688'384,
           "GDN decode tape formula is wrong");
   require(kDraftState.tensorBytes() == 4'194'304,
           "draft tensor formula is wrong");
@@ -233,9 +233,9 @@ void testLayoutFormulas() {
   // 2048 rows of 5120 4-bit codes and 80 fp16 scale-minimum pairs.
   require(kDraftState.windowBytes() == 5'898'240,
           "context window formula is wrong");
-  require(kStateLayout.laneBytes() == 413'204'480,
+  require(kStateLayout.laneBytes() == 413'499'392,
           "per-lane byte formula is wrong");
-  require(uint64_t{4} * kStateLayout.laneBytes() == 1'652'817'920,
+  require(uint64_t{4} * kStateLayout.laneBytes() == 1'653'997'568,
           "four-lane byte formula is wrong");
   // A byte of code per value and a bf16 scale per 32 of them.
   require(kTargetState.cachedRecurrentLayerBytes() == 835'584 &&
@@ -247,8 +247,8 @@ void testLayoutFormulas() {
   model::CompositeStateLayout bfloat = kStateLayout;
   bfloat.target.format = ops::GdnStateFormat::BFloat16;
   require(bfloat.target.recurrentLayerBytes() == 1'572'864 &&
-              bfloat.target.convolutionBytes() == 3'145'728 && bfloat.target.tapeBytes() == 28'540'928 &&
-              bfloat.laneBytes() == 262'209'536 && bfloat.cachedBytes() == 49'152'000,
+              bfloat.target.convolutionBytes() == 3'145'728 && bfloat.target.tapeBytes() == 28'688'384 &&
+              bfloat.laneBytes() == 262'504'448 && bfloat.cachedBytes() == 49'152'000,
           "bf16 state byte formula is wrong");
   constexpr model::GdnStateLayout auxiliaryOnly{.auxiliaryBytes = 1'916'928};
   static_assert(auxiliaryOnly.valid() && !auxiliaryOnly.tapeLayerBytes && !auxiliaryOnly.tapeBytes() &&

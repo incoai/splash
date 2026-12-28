@@ -1187,7 +1187,7 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'297'920, 120'406'016},
                               {464'764'928, 490'356'736, 490'356'736});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {108'920'832, 101'777'408},
-                              {299'270'144, 240'599'040, 240'599'040});
+                              {299'270'144, 240'861'184, 240'861'184});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'888'064, 101'744'640},
                               {320'536'576, 312'983'552, 312'983'552});
     // PLE and the mixer share their row buffers with the block scores.

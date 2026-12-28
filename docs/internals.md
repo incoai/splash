@@ -393,6 +393,13 @@ products on the neural accelerators, with each fp32 operand as two halves;
 Apple9 runs them on the ALUs. A block starts again after each state that is
 captured inside a chunk, so where states are captured changes the rounding.
 
+A query and a key are divided by the root of their squares' sum plus 1e-6, and
+the decay is `exp(-A softplus(a + dt))` in fp32, as in the publisher's code. The
+normed queries and keys count in fp32 too, though the products read bf16: each
+is a row of bf16 values times one number, so the kernels multiply the row, scaled
+by a power of two, which rounds nothing, and take the rest of the number together
+with the token's decay and write gate (`GdnLength`).
+
 The two scans round differently. The scan in blocks drifts less where a decay is
 just under one. On the other hand, a value that a block writes over stays in the
 state to about 2^-24 of its size until the next block. `gdn-metal` holds the

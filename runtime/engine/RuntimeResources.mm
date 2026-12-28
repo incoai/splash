@@ -38,7 +38,7 @@ uint8_t hexNibble(char value) {
 uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 
 // Bump on a change to the files, copies, labels or block identities, or a kernel fix of wrong values, not of rounding.
-constexpr uint32_t kPersistentCacheFormat = 5;
+constexpr uint32_t kPersistentCacheFormat = 6;
 constexpr auto kProbation = supervision::kProbation;
 
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,

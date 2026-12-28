@@ -6,8 +6,6 @@
 #define DELTA_PRODUCT_UPDATES 3u
 #define DELTA_PRODUCT_KEY 128u
 #define DELTA_PRODUCT_VALUE 64u
-// Added to the sum of a query's or key's squares.
-#define DELTA_PRODUCT_KEY_EPSILON 1e-6f
 // The tokens of a prompt's block, whose updates are its steps, and its bytes a head (kernels/common/delta_blocks.h).
 #define DELTA_PRODUCT_BLOCK_TOKENS 16u
 #define DELTA_PRODUCT_BLOCK_BYTES 35344u

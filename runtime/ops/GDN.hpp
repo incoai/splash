@@ -171,7 +171,7 @@ public:
     return {.packed = rows * shape.packedWidth * 2,
             .keyBlocks = blockRows * 2 * shape.keyHeads * shape.headDimension * 2,
             .solutions = blockRows * values * 2,
-            .decay = rows * shape.valueHeads * 4,
+            .decay = rows * gdn_gate_values(shape.keyHeads, shape.valueHeads) * 4,
             .beta = rows * shape.valueHeads * 2,
             .outputs = rows * values * 2,
             .hidden = rows * values * 2};

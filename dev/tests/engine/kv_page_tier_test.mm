@@ -802,7 +802,7 @@ void namespaceNamesTheSlotFormat() {
   }
   // A changed name orphans users' caches, so these are pinned.
   const std::string denseName = name(dense, model.stateLayout);
-  require(denseName == "1c32ead7c1ff8ac9b1106538aa035063",
+  require(denseName == "92ee674bad5c9fa9e29fae7f733620e9",
           "a dense layout's cache namespace changed to " + denseName + ": its caches would be emptied");
   require(name(flashNext, model.stateLayout) != "06d3cbb9e548c52d3d582ff9e5d16453" &&
               name(flashNextBf16, model.stateLayout) != "80a5feae1f55cd1b06749217aedfdae3",
