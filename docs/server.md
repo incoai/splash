@@ -927,9 +927,10 @@ expert, as a SIZE that holds them all does.
   hold its 104 GB.
 - While the GPU repacks a round or runs a layer, the next round's experts or
   the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after the
-  last repack of a load that routes nearly every expert of its block, one more
-  host step reads as many of the next block's as the staging holds. A load takes the read-ahead over without
+  router picks from this block's input, in a load of a cycle's rows or of one
+  chunk of a prompt; after the last repack of a load that routes nearly every
+  expert of its block, one more host step reads as many of those, or of all the
+  next block's where none were picked, as the staging holds. A load takes the read-ahead over without
   waiting for its reads of experts it does not route unless the round needs
   their staging places, and a read ahead of an
   expert no load routes may fail without failing anything. While no request is
