@@ -127,7 +127,7 @@
   .stats { color: var(--muted); font-size: 12px; line-height: 1.5 }
   .error { color: #d33 }
 
-  form { position: fixed; left: var(--content-center); bottom: calc(18px + var(--safe-bottom)); z-index: 10; display: flex; align-items: flex-end; gap: 8px; width: min(720px, calc(var(--content-width) - 28px)); min-height: 54px; transform: translateX(-50%); padding: 9px; border: 1px solid var(--border); border-radius: 28px; background: var(--composer); box-shadow: var(--shadow); transition: left var(--sidebar-duration) ease, width var(--sidebar-duration) ease }
+  form { position: fixed; left: var(--content-center); bottom: calc(18px + var(--safe-bottom)); z-index: 10; display: flex; align-items: flex-end; flex-wrap: wrap; gap: 4px 8px; width: min(720px, calc(var(--content-width) - 32px)); min-height: 54px; transform: translateX(-50%); padding: 9px; border: 1px solid var(--border); border-radius: 28px; background: var(--composer); box-shadow: var(--shadow); transition: left var(--sidebar-duration) ease, width var(--sidebar-duration) ease }
   #scroll-bottom { position: absolute; right: 8px; bottom: calc(100% + 12px); padding: 7px 13px; border: 1px solid var(--border); border-radius: 20px; background: var(--composer); box-shadow: var(--shadow); font-size: 13px }
   #scroll-bottom[hidden] { display: none }
   #scroll-bottom:hover { background: var(--hover) }
@@ -136,7 +136,9 @@
   body.empty .composer { align-self: stretch; display: flex; flex-direction: column }
   /* Reserve one button height for typing, even when attachments need to scroll. */
   body.empty #attachments { flex: none; max-height: calc(100% - 34px) }
-  .composer { min-width: 0; flex: 1 }
+  /* Keep the second row and an attachment strip inside the empty form's half-screen height. */
+  body.empty textarea { max-height: max(37px, min(180px, calc(50vh - 134px))) }
+  .composer { min-width: 0; flex: 1; order: 1; flex-basis: 100% }
   #attachments { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px }
   #attachments:empty { display: none }
   .attachment { position: relative; width: 58px; height: 58px; flex: none }
@@ -145,11 +147,11 @@
   .attachment img, .attachment-status { width: 100%; height: 100%; border: 1px solid var(--border); border-radius: 12px; object-fit: cover }
   .attachment-status { display: grid; place-items: center; padding: 4px; background: var(--bubble); text-align: center; font-size: 11px; line-height: 1.2 }
   .remove-attachment { position: absolute; top: -5px; right: -5px; display: grid; width: 20px; height: 20px; place-items: center; border-radius: 50%; color: #fff; background: #333; font-size: 15px; line-height: 1 }
-  textarea { display: block; width: 100%; max-height: 180px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent }
+  textarea { display: block; width: 100%; max-height: 180px; padding: 6px 8px; resize: none; border: 0; outline: 0; background: transparent }
   textarea::placeholder { color: var(--muted) }
-  .toolbar { display: flex; flex: none; align-items: center; gap: 5px }
+  .toolbar { display: flex; flex: none; align-items: center; gap: 5px; order: 3; margin-left: auto }
   #attach[hidden] { display: none }
-  #attach { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 50%; color: var(--muted) }
+  #attach { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 50%; color: var(--muted); order: 2 }
   #attach:hover { color: var(--text); background: var(--hover) }
   #thinking[hidden] { display: none }
   .effort { position: relative; display: flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 10px; color: var(--muted); font-size: 13px; line-height: 24px }
@@ -184,8 +186,9 @@
     #mobile-header .brand { padding: 0; font-size: 16px }
     #chat { padding: 66px 16px 140px }
     #empty { top: calc(50% - 58px); font-size: 23px }
-    form { bottom: calc(8px + var(--safe-bottom)); width: calc(var(--content-width) - 16px) }
+    form { bottom: calc(8px + var(--safe-bottom)) }
     textarea { max-height: 140px }
+    body.empty textarea { max-height: max(37px, min(140px, calc(50vh - 134px))) }
   }
   @media (max-width: 430px) {
     .effort { padding-left: 5px }
