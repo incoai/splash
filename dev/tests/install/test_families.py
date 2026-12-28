@@ -133,10 +133,15 @@ class OptionReportTests(unittest.TestCase):
             {name: family["activations"] for name, family in report.items()},
             {name: "bf16" if name == "Inkling-2-Mini" else "auto" for name in UNUSABLE},
         )
-        # The app offers each 4-bit KV format only to its own family.
+        # The app offers a 4-bit KV format only to the family trained for it,
+        # and the rotated formats to every family but Muse Glimmer and Mistral 5.
+        rotated = ["rot8", "rot-k8v4", "rot4"]
         formats = {name: ["int8", "bf16"] for name in UNUSABLE}
         formats["Qwen4-35B-A3B"].append("nvfp4")
         formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
+        for name, family_formats in formats.items():
+            if name not in ("Muse-Glimmer-1.5-30B", "NemoChonk-Nano-95B-A7B"):
+                family_formats.extend(rotated)
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             formats,

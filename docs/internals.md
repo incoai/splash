@@ -663,6 +663,16 @@ Attention sinks are added to the softmax in the reduce, as a key without a
 value. The reduce writes the input of the output projection itself, with the
 output gate applied and the register tile's table where that is read.
 
+A dense chunk over a rotated format's pages runs the same parts, and
+`attention_rotated_chunk_reduce…` turns its rows back. `rot8` pages are read as
+they lie. The 4-bit planes of `rot-k8v4` and `rot4` are first expanded to INT8's
+layout (`attention_rotated_expand`) into a stage at the end of the prefill
+partials (`PagedAttention::stageBytes`: 33 MB for the 27B), so a history longer
+than the stage takes passes. The expansion costs as much for one row as for
+2,048, so chunks too short to repay it stay in tiles (`repaysStage` in
+`runtime/ops/PagedAttention.cpp`), as every chunk through block lists does in
+these formats.
+
 `attention-variants` and `paged-attention-plan` test all of this; the second
 takes minutes for a geometry, and the name of a section after its library runs
 that alone. `make benchmark-attention-sweep` times layers over lengths of

@@ -1,7 +1,7 @@
 // Teacher-forced next-token logits of the production runtime, for parity checks against another engine's.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
-//                  [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--activations auto|bf16]
+//                  [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16|rot8|rot-k8v4|rot4] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
 //                  [--captures yes] [--draft yes] [--captured-rows FILE]
 //
@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
-                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] "
+                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16|rot8|rot-k8v4|rot4] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] "
                      "[--captures yes] "

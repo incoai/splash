@@ -38,6 +38,7 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
         const Layout physical = layout_.forLayer(layer);
         layers_.push_back(splash_kv_layer(layerExtentPages(), static_cast<uint32_t>(physical.dataBytesPerLayerPage()),
+                                          static_cast<uint32_t>(physical.valueBytesPerLayerPage()),
                                           static_cast<uint32_t>(physical.scaleBytesPerLayerPage()), layout_.slot(layer)));
         regionLayers_[layout_.region(layer)] = layer;
     }
@@ -272,7 +273,8 @@ std::array<std::span<std::byte>, 4> PageStorage::slotSpans(uint32_t page, uint32
     if (extent.form == PageForm::Index)
         throw std::logic_error("KV page " + std::to_string(page) + " holds only its index");
     auto *contents = static_cast<std::byte *>(extent.buffer.contents());
-    const auto data = static_cast<uint32_t>(layout.dataBytesPerLayerPage());
+    const auto keys = static_cast<uint32_t>(layout.dataBytesPerLayerPage());
+    const auto values = static_cast<uint32_t>(layout.valueBytesPerLayerPage());
     const auto scale = static_cast<uint32_t>(layout.scaleBytesPerLayerPage());
     uint32_t index = page % extentPages_;
     if (layout_.mixed()) {
@@ -281,8 +283,8 @@ std::array<std::span<std::byte>, 4> PageStorage::slotSpans(uint32_t page, uint32
     }
     std::array<std::span<std::byte>, 4> result;
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-        result[tensor] = {contents + splash_kv_offset(layerExtentPages(), data, scale, slot, tensor, index),
-                          splash_kv_page_bytes(data, scale, tensor)};
+        result[tensor] = {contents + splash_kv_offset(layerExtentPages(), keys, values, scale, slot, tensor, index),
+                          splash_kv_page_bytes(keys, values, scale, tensor)};
     }
     return result;
 }

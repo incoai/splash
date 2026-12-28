@@ -18,6 +18,9 @@ typedef uint64_t SplashKvPage;
 // The K/V entry of a page that holds only its blocks' index: reading through it faults on the null address.
 #define SPLASH_KV_PAGE_ABSENT ((SplashKvPage)0)
 
+// Whether a head takes a rotated format: the transform runs whole simdgroups of a power of two.
+#define SPLASH_KV_ROTATION_FITS(dimension) ((dimension) % 32u == 0u && ((dimension) & ((dimension) - 1u)) == 0u)
+
 // In the order of a layer's region of an extent; BF16's scales take zero bytes.
 #define SPLASH_KV_KEYS 0u
 #define SPLASH_KV_KEY_SCALES 1u
@@ -27,6 +30,12 @@ typedef uint64_t SplashKvPage;
 inline uint32_t splash_kv_page_bytes(uint32_t data_bytes, uint32_t scale_bytes,
                                      uint32_t tensor) {
   return tensor % 2 ? scale_bytes : data_bytes;
+}
+
+// The overloads with value_bytes are for formats whose keys and values differ in width.
+inline uint32_t splash_kv_page_bytes(uint32_t key_bytes, uint32_t value_bytes, uint32_t scale_bytes,
+                                     uint32_t tensor) {
+  return tensor % 2 ? scale_bytes : tensor ? value_bytes : key_bytes;
 }
 
 // In elements of a page's slab of the tensor: keys token-major, values dimension-major, one scale per (head, token).
@@ -68,6 +77,16 @@ inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t data_bytes,
          uint64_t(index) * splash_kv_page_bytes(data_bytes, scale_bytes, tensor);
 }
 
+inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t key_bytes, uint32_t value_bytes,
+                                 uint32_t scale_bytes, uint32_t layer, uint32_t tensor, uint32_t index) {
+  const uint64_t region =
+      uint64_t(layer) * extent_pages * (uint64_t(key_bytes) + value_bytes + 2 * uint64_t(scale_bytes));
+  const uint64_t before = (tensor > 0 ? uint64_t(key_bytes) : 0) + (tensor > 2 ? uint64_t(value_bytes) : 0) +
+                          tensor / 2 * uint64_t(scale_bytes);
+  return region + extent_pages * before +
+         uint64_t(index) * splash_kv_page_bytes(key_bytes, value_bytes, scale_bytes, tensor);
+}
+
 struct SplashKvLayer {
   uint32_t extent_pages;
   uint32_t offset;
@@ -79,6 +98,12 @@ inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t data_bytes,
                                      uint32_t scale_bytes, uint32_t layer) {
   return {extent_pages, uint32_t(splash_kv_offset(extent_pages, data_bytes, scale_bytes,
                                                   layer, SPLASH_KV_KEYS, 0))};
+}
+
+inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t key_bytes, uint32_t value_bytes,
+                                     uint32_t scale_bytes, uint32_t layer) {
+  return {extent_pages, uint32_t(splash_kv_offset(extent_pages, key_bytes, value_bytes, scale_bytes, layer,
+                                                  SPLASH_KV_KEYS, 0))};
 }
 
 inline SplashKvPage splash_kv_page_entry(uint64_t extent_address, uint32_t index) {

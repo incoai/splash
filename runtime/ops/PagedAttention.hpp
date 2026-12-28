@@ -224,6 +224,10 @@ public:
   [[nodiscard]] uint32_t passPages() const noexcept { return passPages_; }
   [[nodiscard]] Dispatch chunkShare(const Sequence &sequence) const noexcept;
   [[nodiscard]] metal::DispatchSize chunkReduceGroups(const Sequence &sequence) const noexcept;
+  // Whether a reduce writes a chunk's rows, not its split.
+  [[nodiscard]] bool reduces(const Sequence &sequence) const noexcept {
+    return sequence.splits > 1 || kv::rotated(layout.format);
+  }
 
 private:
   friend class PagedAttention;
@@ -245,6 +249,9 @@ private:
   std::string pairSplitPipeline_;
   std::string pairReducePipeline_;
   uint32_t passPages_ = 0;
+  // Of the stage at the partials' end that a rotated format's 4-bit pages are expanded into for a chunk's parts.
+  uint32_t stagePages_ = 0;
+  uint32_t windowTokens_ = 0;
   // A dense decode step's lanes run in a chunk's parts, not in tiles.
   bool laneParts_ = false;
   bool lastRows_ = false;
@@ -270,6 +277,8 @@ public:
   [[nodiscard]] static AttentionPlan lastTiles(const AttentionPlan &plan);
 
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
+  // What a prompt chunk's partials hold beside its slots, for a format whose pages its parts read expanded.
+  [[nodiscard]] static uint64_t stageBytes(kv::Layout layout, const AttentionCalibration &calibration);
   // The most tile splits that the lanes of a decode step take together.
   [[nodiscard]] static uint32_t stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes,
                                           const AttentionCalibration &calibration);
@@ -314,6 +323,9 @@ public:
 
 private:
   static void group(AttentionPlan &plan);
+  static void addStagePass(metal::CommandGraph &graph, const AttentionPlan &plan,
+                           const AttentionPlan::Sequence &sequence, uint32_t pass, SplashKvLayer layer,
+                           const metal::MetalBuffer &pageTable, const metal::MetalBuffer &stage);
 };
 
 } // namespace splash::ops

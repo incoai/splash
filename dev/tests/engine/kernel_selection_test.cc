@@ -1071,14 +1071,19 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
   model::forEachFamily([&](const auto &family) {
     if (!relativeAttention(family)) return;
     const std::string f(family.family);
-    Group &prefill = golden.group(name, "attention-prefill", f);
-    Group &verify = golden.group(name, "attention-verify", f);
-    Group &verifyWide = golden.group(name, "attention-verify-wide", f);
-    Group &workspace = golden.group(name, "attention-workspace", f);
-    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    // Formats beside INT8 and BF16 have groups of their own.
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      const kv::Format format = facts.format;
+      if (!(family.kvFormats & kv::formatBit(format))) continue;
+      const bool own = !(kv::kElementFormats & kv::formatBit(format));
+      const std::string group = own ? f + "-" + std::string(facts.name) : f;
+      Group &prefill = golden.group(name, "attention-prefill", group);
+      Group &verify = golden.group(name, "attention-verify", group);
+      Group &verifyWide = golden.group(name, "attention-verify-wide", group);
+      Group &workspace = golden.group(name, "attention-workspace", group);
       kv::Layout layout = family.kvLayout();
       layout.format = format;
-      const std::string fmt = format == kv::Format::Int8 ? "int8" : "bf16";
+      const std::string fmt(facts.name);
       for (const RelativeAttentionVariant &v : relativeVariants(family)) {
         const uint32_t window = v.windowTokens;
         const std::string variant = fmt + " relative window " + std::to_string(window);
@@ -1121,9 +1126,14 @@ bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan) {
   return plan.tile == LinearTile::GgufMatrix || plan == LinearConfig{.tile = LinearTile::GgufPrefill};
 }
 
-// The line with its INT8-query entries (q8q) as the INT8 pages' bf16-query ones (q8).
+// The line with its INT8-query entries (q8q, r8q) as the same pages' bf16-query ones (q8, r8).
 std::string bf16Queries(std::string line) {
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    const std::string int8 = "_" + std::string(facts.kernelPrefix) + "q_", bf16 = "_" + std::string(facts.kernelPrefix) + "_";
+    for (size_t at = line.find(int8); at != std::string::npos; at = line.find(int8, at)) line.replace(at, int8.size(), bf16);
+  }
   return line;
 }
 
@@ -1397,13 +1407,14 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                 return plan.splitPipeline(plan.dispatches().front());
               },
               family.nativeContextTokens);
-        // A chunk in parts reduces only several splits. A pair of rows' names the four rows' kernel too.
+        // A chunk in parts reduces only several splits, and a rotated format's one too, to turn its rows back. A pair of
+        // rows' names the four rows' kernel too.
         check(
             what + " reduce", kAttentionHistories,
             [&](uint32_t rows, uint32_t history) {
               const AttentionPlan plan = planned(rows, history);
-              std::string reduce =
-                  plan.chunk && plan.sequences()[0].splits == 1 ? "" : plan.reducePipeline(plan.dispatches().front());
+              const bool split = plan.chunk && !plan.reduces(plan.sequences()[0]);
+              std::string reduce = split ? "" : plan.reducePipeline(plan.dispatches().front());
               if (const size_t pairs = reduce.find("_pairs"); pairs != std::string::npos) reduce.erase(pairs, 6);
               return reduce;
             },

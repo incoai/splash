@@ -14,6 +14,7 @@
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
 #include "Nvfp4PageFormatReference.hpp"
+#include "RotatedKv.hpp"
 #include "StagedKvStore.hpp"
 #include "TestFamilies.hpp"
 #include "TestLanes.hpp"
@@ -75,6 +76,26 @@ using splash::test::require;
 using Geometry = splash::test::AttentionGeometry;
 const std::vector<Geometry> kGeometries = splash::test::familyAttentionGeometries();
 
+// The rotated formats' readers are INT8's loop over expanded codes, so by default rot8 and rot4, which have every code
+// width, run a sample of the cases on the first geometry of each reader. --all-formats runs every case of every format.
+bool allFormats = false;
+bool sampled(kv::Format format) { return kv::rotated(format) && !allFormats; }
+bool briefly(kv::Format format) {
+  return sampled(format) && test::keyBits(format) == 8 && test::valueBits(format) == 8;
+}
+std::vector<kv::Format> formatsOf(const Geometry &geometry) {
+  std::vector<kv::Format> formats = splash::test::familyKvFormats(geometry);
+  if (allFormats) return formats;
+  const auto reads = [](const Geometry &each) { return each.layout(kv::Format::Int8).reads; };
+  const auto first = std::find_if(kGeometries.begin(), kGeometries.end(),
+                                  [&](const Geometry &each) { return reads(each) == reads(geometry); });
+  std::erase_if(formats, [&](kv::Format format) {
+    return kv::rotated(format) &&
+           !(*first == geometry && (format == kv::Format::Rotated8 || format == kv::Format::Rotated4));
+  });
+  return formats;
+}
+
 constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
 static_assert(kLaneRows == kv::kAttentionTileRows);
 
@@ -92,9 +113,19 @@ ops::AttentionPlan planOf(std::span<const kv::ChunkedPrefillParams> sequences, o
                           kv::Layout layout, ops::Int8Activations int8 = kBf16,
                           uint32_t slots = 4 * ops::kAttentionSequenceSplits,
                           ops::AttentionCalibration calibration = kTileRow, uint32_t selectedBlocks = 0) {
-  return ops::PagedAttention::plan(sequences, queryHeads, layout, calibration, int8,
-                                   ops::PagedAttention::workspace(slots, queryHeads, layout), step,
+  ops::AttentionWorkspace capacity = ops::PagedAttention::workspace(slots, queryHeads, layout);
+  if (step == ops::StepKind::Prefill) capacity.partialsBytes += ops::PagedAttention::stageBytes(layout, calibration);
+  return ops::PagedAttention::plan(sequences, queryHeads, layout, calibration, int8, capacity, step,
                                    {.selectedBlocks = selectedBlocks});
+}
+// The pages a prompt chunk's parts read expanded: a dense rotated format's 4-bit ones.
+bool expands(kv::Layout layout) {
+  return kv::rotated(layout.format) && test::valueBits(layout.format) == 4 && !selectsBlocks(layout);
+}
+// A chunk's parts read a rotated format's pages as INT8's.
+kv::Layout chunkLayout(kv::Layout layout) {
+  if (kv::rotated(layout.format)) layout.format = kv::Format::Int8;
+  return layout;
 }
 // A decode step's one lane has the same plan (checkStepSplits).
 ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads, kv::Layout layout,
@@ -112,9 +143,9 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
                                                             std::to_string(queryHeads / layout.kvHeads) +
                                                             (sparse ? "_vt" : "");
   const std::string format = kernelPrefix(layout) + "_";
-  return "attention_" +
-         (split ? format + (sparse ? "sparse" : "split")
-                : std::string(sparse ? "sparse_reduce" : "reduce")) +
+  const std::string reduce =
+      std::string(sparse ? "sparse_" : "") + (kv::rotated(layout.format) ? "rotated_reduce" : "reduce");
+  return "attention_" + (split ? format + (sparse ? "sparse" : "split") : reduce) +
          suffix;
 }
 
@@ -125,7 +156,7 @@ std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
 
 std::string chunkPipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
-  std::string name = pipelineName(split, queryHeads, layout);
+  std::string name = pipelineName(split, queryHeads, split ? chunkLayout(layout) : layout);
   const std::string from = split ? sparse ? "_sparse" : "_split" : "_reduce";
   const std::string to = split ? sparse ? "_sparse_chunk" : "_chunk" : "_chunk_reduce";
   return name.replace(name.find(from), from.size(), to);
@@ -137,14 +168,33 @@ ops::AttentionPlan chunkPlanOf(std::span<const kv::ChunkedPrefillParams> sequenc
 }
 
 void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
-  const bool sparse = selectsBlocks(layout);
+  const bool sparse = selectsBlocks(layout), rotated = kv::rotated(layout.format);
+  // No parts read a rotated format through block lists.
+  if (rotated && sparse) {
+    for (const uint32_t rows : {1U, 64U, 2048U}) {
+      const std::array one{sequenceOf(32'768, rows)};
+      const auto plan = chunkPlanOf(one, queryHeads, layout);
+      require(!plan.chunk && plan.splitPipeline() == pipelineName(true, queryHeads, layout) &&
+                  plan.reducePipeline() == pipelineName(false, queryHeads, layout),
+              "a rotated format's prompt chunk ran in parts through block lists");
+    }
+    return;
+  }
   const uint32_t kvHeads = layout.kvHeads, group = queryHeads / kvHeads, partRows = sparse ? 4 * group : 32;
   // INT8 query codes take a quarter of a part's partials.
   const uint64_t codes = partRows * uint64_t{layout.headDimension};
   const std::string split = chunkPipelineName(true, queryHeads, layout),
                     reduce = chunkPipelineName(false, queryHeads, layout);
-  const ops::AttentionWorkspace arena =
-      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, queryHeads, layout);
+  ops::AttentionWorkspace arena = ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, queryHeads, layout);
+  // Two passes' pages, their table and a page index's alignment.
+  const uint32_t stage = expands(layout) ? 512 : 0;
+  const uint64_t stageBytes = ops::PagedAttention::stageBytes(layout, kApple10Row);
+  require(stageBytes == (stage ? stage * chunkLayout(layout).bytesPerLayerPage() + kv::kMaximumPhysicalTokens / 32 * 8 +
+                                     (1U << SPLASH_KV_PAGE_INDEX_BITS)
+                               : 0) &&
+              !ops::PagedAttention::stageBytes(layout, ops::kApple9Attention),
+          "a chunk's stage does not hold two passes' pages, or a format or a GPU that expands none has one");
+  arena.partialsBytes += stageBytes;
   for (const uint32_t cores : {10U, 12U, 16U, 32U, 40U, 60U, 64U, 80U})
     for (uint32_t rows = 1; rows <= 2048; ++rows)
       for (const uint32_t history : {0U, 2000U, 32'768U, 1'000'000U}) {
@@ -152,6 +202,13 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
         const auto plan = chunkPlanOf(one, queryHeads, layout, cores);
         const uint32_t parts = (rows * group + partRows - 1) / partRows, splits = plan.sequences()[0].splits,
                        pages = (history + rows + 31) / 32;
+        // Few parts do not repay the expansion of their pages, nor, past the stage, parts that leave the GPU idle.
+        if (stage && (parts < 8 || (pages > stage && 2 * parts * kvHeads * layout.headDimension < 3 * 256 * cores))) {
+          require(!plan.chunk && plan.splitPipeline() == pipelineName(true, queryHeads, layout) &&
+                      plan.reducePipeline() == pipelineName(false, queryHeads, layout),
+                  "a chunk that does not repay the expansion of its pages left the tiles");
+          continue;
+        }
         require(plan.chunk && plan.sparse == sparse && plan.partRows(plan.sequences()[0]) == partRows &&
                     plan.splitPipeline(plan.dispatches()[0]) == split &&
                     plan.reducePipeline(plan.dispatches()[0]) == reduce,
@@ -166,24 +223,49 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
                 "a chunk's grids are not its parts' splits and its fused rows");
         const uint64_t threadgroups = uint64_t{parts} * kvHeads * splits;
         // Parts that fill the GPU four times over read a long history in passes of 4 MiB.
-        const uint32_t pass = sparse ? 0 : (4 << 20) / (2 * 32 * layout.dataBytesPerTokenHead()),
-                       passes = sparse || parts * kvHeads < 8 * cores || pages < 2 * pass ? 1
-                                                                                          : std::min(pages / pass, 255U);
+        const uint32_t pass = sparse ? 0 : (4 << 20) / (2 * 32 * chunkLayout(layout).dataBytesPerTokenHead()),
+                       passes = (!stage || pages <= stage) &&
+                                        (sparse || parts * kvHeads < 8 * cores || pages < 2 * pass)
+                                    ? 1
+                                    : std::min(pages / pass, 255U);
         require(plan.passPages() == pass && plan.sequences()[0].passes == passes && (passes == 1 || splits == 1),
                 "a chunk does not read its history in passes of 4 MiB of a KV head");
         // From one and a half times on they take as many splits instead, or what the workspace holds.
         const uint32_t runs = !pass || passes > 1 || parts * kvHeads < 3 * cores || pages < 2 * pass ? 1 : pages / pass;
         require(splits >= std::min(runs, 64 * queryHeads / (parts * kvHeads)),
                 "a chunk's splits read more than 4 MiB of a KV head");
-        // Codes alone take whole slots of partials, and a part that pauses between passes leaves partials.
+        // Codes alone take whole slots of partials, and a part that pauses between passes leaves partials, as one of a
+        // rotated format does for the reduce that turns its rows back.
         const uint64_t alone = sparse ? 0 : (threadgroups + 3) / 4 * 4;
-        const uint64_t slots = splits == 1 && passes == 1 ? alone : threadgroups * 4;
+        const uint64_t slots = splits == 1 && passes == 1 && !rotated ? alone : threadgroups * 4;
         const auto written = plan.workspace();
-        require(written.partialsBytes == slots * codes && written.statisticsBytes == slots * partRows * 2,
+        require(written.partialsBytes == slots * codes + stageBytes && written.statisticsBytes == slots * partRows * 2,
                 "a chunk's workspace is not its parts' codes or partials");
         require(written.partialsBytes <= arena.partialsBytes && written.statisticsBytes <= arena.statisticsBytes,
                 "a chunk does not fit a prompt chunk's workspace");
       }
+  if (stage) {
+    // The stage holds one sequence's pages, and one that does not repay it keeps them all in tiles.
+    std::vector<kv::ChunkedPrefillParams> sequences{sequenceOf(4000, 130), sequenceOf(0, 512), sequenceOf(65'536, 400)};
+    const auto together = chunkPlanOf(sequences, queryHeads, layout), tails = ops::PagedAttention::lastTiles(together);
+    require(together.chunk && together.dispatches().size() == 3 && tails.dispatches().size() == 3 &&
+                tails.splitPipeline() == split && tails.reducePipeline() == reduce &&
+                tails.sequences()[2].passes == together.sequences()[2].passes && together.sequences()[2].passes > 1 &&
+                tails.chunkParts(tails.sequences()[2]) == 1,
+            "sequences that expand their pages share a dispatch, or their last rows depart from their passes");
+    sequences.push_back(sequenceOf(65'536, 5));
+    require(!chunkPlanOf(sequences, queryHeads, layout).chunk,
+            "a command of a chunk that does not repay its expansion left the tiles");
+    const std::array one{sequenceOf(4000, 60)};
+    const auto slots = static_cast<uint32_t>(stageBytes / ops::PagedAttention::workspace(1, queryHeads, layout).partialsBytes);
+    require(chunkPlanOf(one, queryHeads, layout).chunk &&
+                !ops::PagedAttention::plan(one, queryHeads, layout, kApple10Row, kBf16,
+                                           ops::PagedAttention::workspace(slots, queryHeads, layout),
+                                           ops::StepKind::Prefill)
+                     .chunk,
+            "a chunk expands its pages into a workspace that holds no stage");
+    return;
+  }
   const std::array sequences{sequenceOf(4000, 13), sequenceOf(0, 1), sequenceOf(65'536, 40), sequenceOf(300, 5),
                              sequenceOf(9000, 333)};
   const auto together = chunkPlanOf(sequences, queryHeads, layout);
@@ -540,21 +622,30 @@ void checkLaneParts(const Geometry &geometry) {
 
 // One choice a command, by the pages of its longest split.
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
-  const std::string split = chunkPipelineName(true, queryHeads, layout);
-  std::string int8Split = split;
-  if (layout.format == kv::Format::Int8 && !selectsBlocks(layout)) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+  const bool rotated = kv::rotated(layout.format), sparse = selectsBlocks(layout);
+  const auto named = [&](bool parts, bool int8) {
+    const std::string format = kernelPrefix(parts ? chunkLayout(layout) : layout);
+    std::string split = parts ? chunkPipelineName(true, queryHeads, layout) : pipelineName(true, queryHeads, layout);
+    if (int8 && (layout.format == kv::Format::Int8 || rotated) && !sparse)
+      split.replace(split.find(format + "_"), format.size(), format + "q");
+    return split;
+  };
+  // Chunks of 8 rows do not repay the expansion of 4-bit pages, and keep a command's others in tiles.
+  const bool parts = !(rotated && sparse);
+  const std::string split = named(parts, false), int8Split = named(parts, true),
+                    few = named(parts && !expands(layout), false), int8Few = named(parts && !expands(layout), true);
   constexpr ops::AttentionCalibration fromEight = test::onCores(attentionRow(8), 16);
   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
     return planOf(sequences, ops::StepKind::Prefill, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits,
                   fromEight)
         .splitPipeline();
   };
-  require(after({sequenceOf(7160, 8)}, kInt8) == split &&
-              after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Split &&
+  require(after({sequenceOf(7160, 8)}, kInt8) == few &&
+              after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Few &&
               after({sequenceOf(832, 64)}, kInt8) == split && after({sequenceOf(833, 64)}, kInt8) == int8Split &&
-              after({sequenceOf(832, 64), sequenceOf(7161, 8)}, kInt8) == int8Split,
+              after({sequenceOf(832, 64), sequenceOf(7161, 8)}, kInt8) == int8Few,
           "INT8 queries do not follow the pages the longest split reads");
-  require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == split && after({sequenceOf(833, 64)}, kBf16) == split,
+  require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == few && after({sequenceOf(833, 64)}, kBf16) == split,
           "INT8 queries ran with int8 activations off");
 }
 
@@ -633,6 +724,7 @@ struct Case final {
 
   uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / 32]; }
 
+  // In a rotated format, of the turned head.
   float key(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
     return stored(SPLASH_KV_KEYS, lane, head, token, dimension);
   }
@@ -653,6 +745,11 @@ struct Case final {
     case kv::Format::Nvfp4:
       return float(test::nvfp4::loadValue(pool.row<uint8_t>(kLayer, tensor, id, head, place),
                                           pool.row<uint8_t>(kLayer, tensor + 1, id, head, place), dimension));
+    case kv::Format::Rotated8:
+    case kv::Format::RotatedK8V4:
+    case kv::Format::Rotated4:
+      return float(test::storedValue(layout, tensor, pool.slab<std::byte>(kLayer, tensor, id),
+                                     pool.slab<float>(kLayer, tensor + 1, id), head, place, dimension));
     }
     throw std::logic_error("a page of no format");
   }
@@ -726,7 +823,7 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
       for (uint32_t head = 0; head < layout.kvHeads; ++head) {
         const uint64_t slot = splash_kv_scale_element(head, token % 32);
         // INT8 scales differ by token, so that one read at another token's place shows.
-        if (layout.format == kv::Format::Int8) {
+        if (test::quantized(layout.format)) {
           data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[slot] = 0.006f * (1 + float((token + head) % 9) / 16);
           data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[slot] =
               0.007f * (1 + float((token * 5 + head) % 11) / 16);
@@ -740,7 +837,22 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
           valueRow[dimension] = bf16ToFloat(floatToBf16(value * 0.007f));
           const uint64_t keyIndex = data.pool.keyElement(head, token % 32, dimension);
           const uint64_t valueIndex = data.pool.valueElement(head, token % 32, dimension);
-          if (layout.format == kv::Format::Int8) {
+          if (kv::rotated(layout.format)) {
+            // Factors differ by group and token.
+            for (const auto [tensor, code] : {std::pair{SPLASH_KV_KEYS, key}, std::pair{SPLASH_KV_VALUES, value}}) {
+              auto *slab = data.pool.slab<uint8_t>(kLayer, tensor, id);
+              auto *bytes = slab + test::elementByte(layout, tensor, head, token % 32, dimension);
+              if (test::tensorBits(layout.format, tensor) == 8) {
+                *bytes = uint8_t(int8_t(code));
+                continue;
+              }
+              *bytes = uint8_t(dimension % 2 ? (*bytes & 0x0f) | (uint32_t(code) & 0xf) << 4
+                                             : (*bytes & 0xf0) | (uint32_t(code) & 0xf));
+              if (dimension % test::kCodeGroup == 0)
+                slab[test::factorByte(layout, tensor, head, token % 32, dimension)] =
+                    uint8_t(int8_t(int((token * 13 + head * 7 + dimension * 3 + seed + tensor) % 255) - 127));
+            }
+          } else if (layout.format == kv::Format::Int8) {
             data.pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex] = key;
             data.pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[valueIndex] = value;
           }
@@ -867,11 +979,16 @@ void checkReference(const Case &data, const std::vector<uint16_t> &actual, bool 
           score = std::exp(score - maximum);
           denominator += score;
         }
+        std::vector<double> combined(256);
         for (uint32_t dimension = 0; dimension < 256; ++dimension) {
           float expected = 0;
           for (uint32_t token = 0; token < tokens; ++token)
             expected += scores[token] * data.value(lane, kvHead, token, dimension);
-          expected /= denominator;
+          combined[dimension] = expected / denominator;
+        }
+        if (kv::rotated(data.layout.format)) combined = test::unrotate(combined);
+        for (uint32_t dimension = 0; dimension < 256; ++dimension) {
+          const float expected = float(combined[dimension]);
           const float value = bf16ToFloat(actual[data.outputIndex(lane, head, row, dimension)]);
           require(std::isfinite(value), "attention output is nonfinite");
           maximumError = std::max(maximumError, std::abs(value - expected));
@@ -1015,7 +1132,7 @@ ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &
       if (*part) (*part)->reduceNs = 1'000'000'000;
   }
   if (how.passPages) {
-    row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * data.layout.dataBytesPerTokenHead();
+    row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * chunkLayout(data.layout).dataBytesPerTokenHead();
     if (row.int8QueriesFromPages != ops::kNever) row.int8QueriesFromPages = 1;
   }
   return row;
@@ -1108,6 +1225,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   // A dispatch runs once for each run of its sequences in one layer placement, on the planned partial slots.
   const auto &dispatches = graph.dispatches();
   size_t encoded = attention;
+  const bool staged = plan.chunk && expands(data.layout);
   const auto checkChunk = [&](uint32_t first, uint32_t past) {
     ops::AttentionPlan::Dispatch run{.first = first};
     for (uint32_t s = first; s < past; ++s) run.add(plan.chunkShare(plan.sequences()[s]));
@@ -1120,8 +1238,9 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       const kv::AttentionParams &attention = read.attention;
       require(attention.sequences == run.sequences && attention.first_sequence == first && attention.rows == command.rows &&
                   !attention.trees && attention.last_rows == (how.lastTiles ? 1U : 0U) &&
-                  attention.kv.offset == histories[first].kv.offset &&
-                  attention.kv.extent_pages == histories[first].kv.extent_pages &&
+                  (staged ? !attention.kv.offset && attention.kv.extent_pages == 2 * plan.passPages()
+                          : attention.kv.offset == histories[first].kv.offset &&
+                                attention.kv.extent_pages == histories[first].kv.extent_pages) &&
                   read.pass_pages == plan.passPages(),
               "a chunk's parameters do not hold its sequences");
       uint32_t place = 0, slot = 0;
@@ -1152,17 +1271,27 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
     uint32_t passes = 1;
     for (uint32_t s = first; s < past; ++s) passes = std::max(passes, plan.sequences()[s].passes);
     for (uint32_t pass = 0; pass < passes; ++pass) {
+      if (staged) {
+        const uint32_t pages = kv::pagesOf(data.stores[first].committed_tokens + data.stores[first].chunk_tokens),
+                       from = pass * plan.passPages(), end = pass + 1 < passes ? from + plan.passPages() : pages;
+        require(encoded < dispatches.size() && dispatches[encoded].pipelineName == "attention_rotated_expand" &&
+                    dispatches[encoded].threadgroups.x == data.layout.kvHeads &&
+                    dispatches[encoded].threadgroups.y == end - from && end - from <= 2 * plan.passPages(),
+                "a pass of a chunk's parts does not first expand its pages");
+        ++encoded;
+      }
       require(encoded < dispatches.size(), "a chunk runs fewer passes than its longest history takes");
       const metal::ComputeDispatch &split = dispatches[encoded++];
       require(split.pipelineName == plan.splitPipeline(run) && split.threadgroups.x == groups.x &&
                   split.threadgroups.y == groups.y && split.threadgroups.z == groups.z &&
-                  split.addresses.buffers == pageTables && params(split).pass == pass,
+                  (split.addresses.buffers == pageTables) == !staged && split.addresses.buffers->size() == data.lanes &&
+                  params(split).pass == pass && params(split).turns == (kv::rotated(data.layout.format) ? 1U : 0U),
               "a chunk's split departed from its plan");
     }
     for (uint32_t d = 0; d < run.sequences; ++d) {
       const ops::AttentionPlan::Sequence &sequence = plan.sequences()[first + d];
-      if (sequence.splits == 1) continue;
-      require(encoded < dispatches.size(), "a chunk's sequence of several splits has no reduce");
+      if (sequence.splits == 1 && !kv::rotated(data.layout.format)) continue;
+      require(encoded < dispatches.size(), "a chunk's sequence of several splits or turned rows has no reduce");
       const metal::DispatchSize reduced = plan.chunkReduceGroups(sequence);
       const metal::ComputeDispatch &reduce = dispatches[encoded++];
       require(reduce.pipelineName == plan.reducePipeline(run) && reduce.threadgroups.x == reduced.x &&
@@ -1368,12 +1497,15 @@ void checkPasses(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout
     return planOf(data.sequences(), ops::StepKind::Prefill, heads, layout, int8, how.slots, rowOf(backend, data, how));
   };
   // One core keeps two or three threadgroups resident, and reads in passes from eight or twelve on.
-  const Run passes{.int8 = int8, .cores = 1, .passPages = kPass}, one{.int8 = int8, .cores = 1, .passPages = 0};
+  // Without a bound there is no stage either, so 4-bit pages take one of more than any of these histories.
+  const bool stage = expands(layout);
+  const Run passes{.int8 = int8, .cores = 1, .passPages = kPass}, one{.int8 = int8, .cores = 1, .passPages = stage ? 64 : 0};
   uint64_t values = 0, apart = 0;
   for (const uint32_t rows : {24U, 77U, 2 * kTokens + 40})
     for (const uint32_t end : {2 * kTokens - 32, 2 * kTokens - 31, 2 * kTokens - 1, 2 * kTokens, 2 * kTokens + 1,
                                5 * kTokens / 2 + 3, 3 * kTokens - 1, 3 * kTokens, 3 * kTokens + 1}) {
-      if (end < rows) continue;
+      // Few rows do not repay the expansion of 4-bit pages.
+      if (end < rows || (stage && rows == 24)) continue;
       const std::array lane{Lane{rows, end - rows, 0}};
       auto data = makeCase(backend, heads, layout, lane);
       const ops::AttentionPlan plan = inPasses(data, passes);
@@ -1396,11 +1528,13 @@ void checkPasses(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout
       }
     }
   require(apart * 1000 < values, "a chunk's passes change more than the rounding of its sums");
-  const std::array lanes{Lane{40, 100, 0}, Lane{33, 700, 1}, Lane{1, 1500, 2}, Lane{300, 1000, 3}, Lane{24, 1500, 4}};
+  const std::array lanes{Lane{stage ? 60U : 40U, 100, 0}, Lane{stage ? 77U : 33U, 700, 1},
+                         Lane{stage ? 48U : 1U, 1500, 2}, Lane{300, 1000, 3}, Lane{stage ? 50U : 24U, 1500, 4}};
   auto data = makeCase(backend, heads, layout, lanes);
   std::vector<uint32_t> taken;
   for (const ops::AttentionPlan::Sequence &sequence : inPasses(data, passes).sequences()) taken.push_back(sequence.passes);
-  require(taken == std::vector<uint32_t>{1, 2, 1, 5, 6}, "a command's sequences do not take their own passes");
+  require(taken == (stage ? std::vector<uint32_t>{1, 3, 6, 5, 6} : std::vector<uint32_t>{1, 2, 1, 5, 6}),
+          "a command's sequences do not take their own passes");
   const std::vector<uint16_t> together = run(backend, data, passes);
   checkReference(data, together);
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
@@ -1735,7 +1869,8 @@ void checkPackedGate(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
             << (step == ops::StepKind::Decode ? ", Table16 PASS\n" : " (chunk) PASS\n");
 }
 
-// Against fp64: BF16 within an ulp of the rotation and one of the larger input, INT8 codes within one.
+// Against fp64: BF16 within an ulp of the rotation and one of the larger input, INT8 codes within one; a rotated
+// format's rows by test::checkRotatedRow.
 void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layout, bool float32,
                      std::span<const kv::ChunkedPrefillParams> sequences, std::span<const uint32_t> laneRows = {}) {
   constexpr uint32_t kDim = 256, kPairs = 32;
@@ -1831,6 +1966,12 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
   for (size_t index = 0; index < sequences.size(); ++index) {
     const kv::ChunkedPrefillParams &sequence = sequences[index];
     const uint32_t stride = sequence.chunk_stride;
+    // The slots before its rows on their first page, which hold its history's last tokens.
+    for (uint32_t token = sequence.committed_tokens / 32 * 32; token < sequence.committed_tokens; ++token)
+      for (uint32_t head = 0; head < kvHeads; ++head)
+        for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
+          for (const std::byte *byte : pool.tokenBytes(0, tensor, pageIds[index][token / 32], head, token % 32))
+            require(*byte == kPageFill, "the attention prepare stored a key, value or scale before its sequence's rows");
     for (uint32_t row = held[index]; row < sequence.chunk_tokens; ++row)
       for (uint32_t head = 0; head < kvHeads; ++head) {
         const uint32_t token = sequence.committed_tokens + row;
@@ -1867,6 +2008,13 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
           const double larger = ulpBf16(float(std::max(std::fabs(first), std::fabs(second))));
           bound[d] = ulpBf16(float(reference[d])) + larger;
           bound[d + kPairs] = ulpBf16(float(reference[d + kPairs])) + larger;
+        }
+        if (kv::rotated(layout.format)) {
+          test::checkRotatedRow(
+              layout, query, h, token, reference, bound, source + kvHeads * kDim,
+              queryData + (((stageRow + uint64_t{h / group} * stride + row) * group + h % group) * kDim),
+              [&](uint32_t tensor) { return pool.slab<std::byte>(0, tensor, pageIds[index][token / 32]); });
+          continue;
         }
         if (query) {
           const uint16_t *out =
@@ -2126,19 +2274,32 @@ void stageEncoding(metal::MetalBackend &backend) {
     ops::PagedAttention::addStageLayer(graph, pool, poolTable, staged, stagedTable, firstPage, pages, layout);
     require(graph.dispatches().size() == 1, "a stage encoded other than one dispatch");
     const metal::ComputeDispatch &stage = graph.dispatches()[0];
-    require(stage.pipelineName == "paged_kv_stage_layer" && stage.threadgroups.x == pages &&
-                stage.threadgroups.y == 1 && stage.threadgroups.z == 1 && stage.buffers.size() == 2 &&
-                stage.buffers[0].buffer.sameView(poolTable) && stage.buffers[1].buffer.sameView(stagedTable) &&
-                stage.bytes.size() == 1 && stage.bytes[0].index == 2 &&
-                stage.bytes[0].sizeBytes == sizeof(SplashKvStageParams),
+    const bool planes = layout.valueBytesPerLayerPage() != layout.dataBytesPerLayerPage();
+    require(stage.pipelineName == (planes ? "paged_kv_stage_layer_planes" : "paged_kv_stage_layer") &&
+                stage.threadgroups.x == pages && stage.threadgroups.y == 1 && stage.threadgroups.z == 1 &&
+                stage.buffers.size() == 2 && stage.buffers[0].buffer.sameView(poolTable) &&
+                stage.buffers[1].buffer.sameView(stagedTable) && stage.bytes.size() == 1 &&
+                stage.bytes[0].index == 2 &&
+                stage.bytes[0].sizeBytes == (planes ? sizeof(SplashKvPlanesStageParams) : sizeof(SplashKvStageParams)),
             "a stage's dispatch does not take a threadgroup a page and both tables before its parameters");
-    SplashKvStageParams params;
-    std::memcpy(&params, stage.bytes[0].data, sizeof(params));
-    require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
-                params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
-                params.first_page == firstPage && params.data_bytes == layout.dataBytesPerLayerPage() &&
-                params.scale_bytes == layout.scaleBytesPerLayerPage(),
-            "a stage's parameters do not place its layers, its first page and its tensors' bytes");
+    if (planes) {
+      SplashKvPlanesStageParams params;
+      std::memcpy(&params, stage.bytes[0].data, sizeof(params));
+      require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
+                  params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
+                  params.first_page == firstPage && params.key_bytes == layout.dataBytesPerLayerPage() &&
+                  params.value_bytes == layout.valueBytesPerLayerPage() &&
+                  params.scale_bytes == layout.scaleBytesPerLayerPage(),
+              "a stage's parameters do not place its layers, its first page and its tensors' bytes");
+    } else {
+      SplashKvStageParams params;
+      std::memcpy(&params, stage.bytes[0].data, sizeof(params));
+      require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
+                  params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
+                  params.first_page == firstPage && params.data_bytes == layout.dataBytesPerLayerPage() &&
+                  params.scale_bytes == layout.scaleBytesPerLayerPage(),
+              "a stage's parameters do not place its layers, its first page and its tensors' bytes");
+    }
     const uint64_t tableBytes = (firstPage + pages) * sizeof(SplashKvPage);
     test::requireExtents(backend,
                          std::initializer_list<test::BufferExtent>{
@@ -3126,8 +3287,9 @@ void checkKernels(metal::MetalBackend &backend) {
       ops::PagedAttention::chunkParams(500, 16, 17), ops::PagedAttention::chunkParams(1023, 16, 33)};
   constexpr std::array<uint32_t, capped.size()> cappedRows{1, 16, 9, 3, 12, 2, 16, 7};
   for (const Geometry geometry : kGeometries)
-    for (const kv::Format format : test::familyKvFormats(geometry))
+    for (const kv::Format format : formatsOf(geometry))
       for (bool float32 : splash::test::familyNorms(geometry)) {
+        if (!geometry.layout(format).valid()) continue;
         for (const std::span<const kv::ChunkedPrefillParams> sequences :
              {std::span<const kv::ChunkedPrefillParams>(lanes), std::span<const kv::ChunkedPrefillParams>(chunk),
               std::span<const kv::ChunkedPrefillParams>(mixed)})
@@ -3158,31 +3320,37 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
   for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 10>{
            {{0, 1}, {33, 7}, {255, 17}, {1023, 8}, {0, 2048}, {4093, 1057}, {16383, 257}, {100, 77}, {8064, 130},
             {6145, 2048}}})
-    checkPrefill(backend, heads, layout, history, rows);
+    if (!sampled(format) || history == 4093 || (history == 1023 && !briefly(format)))
+      checkPrefill(backend, heads, layout, history, rows);
+  // In tiles, chunks take no passes.
   if (!selectsBlocks(layout))
     for (const ops::Int8Activations int8 : {kInt8, kBf16})
-      if (int8 == kBf16 || format == kv::Format::Int8) checkPasses(backend, heads, layout, int8);
+      if (int8 == kBf16 || format == kv::Format::Int8 || kv::rotated(format)) checkPasses(backend, heads, layout, int8);
   if (!selectsBlocks(layout) && format == kv::Format::Int8) checkZeroValueScales(backend, heads, layout);
   for (const std::vector<Lane> &lanesOfTails :
        {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{1057, 4093, 0}},
         std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{2048, 6145, 0}},
         std::vector<Lane>{{13, 4093, 0}, {1, 0, 1}, {40, 1023, 2}, {77, 6145, 3}, {5, 300, 4}, {32, 31, 5},
                           {2, 2047, 6}, {9, 64, 7}}})
-    checkLastTiles(backend, heads, layout, lanesOfTails);
+    if (!sampled(format) || lanesOfTails.size() > 1)
+      checkLastTiles(backend, heads, layout, lanesOfTails);
   for (const uint32_t lanes : test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
-    checkLanes(backend, heads, layout, 0, lanes);
+    if (sampled(format) && lanes != SPLASH_MAXIMUM_BATCH_WIDTH) continue;
+    if (!sampled(format)) checkLanes(backend, heads, layout, 0, lanes);
     checkLanes(backend, heads, layout, 1023, lanes);
   }
-  checkLanes(backend, heads, layout, 16384, 2);
-  const std::array unevenLanes{Lane{kLaneRows, 16384, 0}, Lane{kLaneRows, 60, 1}, Lane{kLaneRows, 1023, 2}};
-  auto uneven = makeCase(backend, heads, layout, unevenLanes);
-  checkReference(uneven, run(backend, uneven, {.step = ops::StepKind::Decode, .testBounds = true}));
-  checkMixed(backend, heads, layout);
+  if (!briefly(format)) {
+    checkLanes(backend, heads, layout, 16384, 2);
+    const std::array unevenLanes{Lane{kLaneRows, 16384, 0}, Lane{kLaneRows, 60, 1}, Lane{kLaneRows, 1023, 2}};
+    auto uneven = makeCase(backend, heads, layout, unevenLanes);
+    checkReference(uneven, run(backend, uneven, {.step = ops::StepKind::Decode, .testBounds = true}));
+    checkMixed(backend, heads, layout);
+  }
   for (const ops::StepKind step : {ops::StepKind::Prefill, ops::StepKind::Decode}) {
-    checkPackedLanes(backend, heads, layout, step);
+    if (!sampled(format)) checkPackedLanes(backend, heads, layout, step);
     if (format == kv::Format::Int8) checkPackedGate(backend, heads, layout, step);
   }
-  if (!selectsBlocks(layout) && heads / layout.kvHeads % 8 == 0 &&
+  if (!selectsBlocks(layout) && !kv::rotated(format) && heads / layout.kvHeads % 8 == 0 &&
       backend.capabilities().gpuClass() != GpuClass::Apple9)
     checkPackedLanes(backend, heads, layout, ops::StepKind::Decode, true);
   if (selectsBlocks(layout)) {
@@ -3202,6 +3370,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     checkLocations(backend, heads, layout);
   }
   for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 2>{{{6145, 77}, {4096, 130}}}) {
+    if (sampled(format) && history != 6145) continue;
     checkStagedPrefill(backend, heads, layout, history, rows, false);
     if (selectsBlocks(layout)) checkStagedPrefill(backend, heads, layout, history, rows, true);
   }
@@ -3214,9 +3383,20 @@ std::string sectionOf(const Geometry &geometry, kv::Format format) {
 }
 
 // Without a library the plans alone; with one the kernels too, or one SECTION of them. --long: histories past 128K.
+// --all-formats: every rotated format on every geometry (formatsOf).
 int main(int argc, char **argv) {
   try {
-    require(argc >= 1 && argc <= 3, "usage: paged-attention-plan [METALLIB [--long | SECTION]]");
+    std::vector<std::string_view> options(argv + std::min(argc, 2), argv + argc);
+    const auto option = [&](std::string_view name) {
+      const auto at = std::find(options.begin(), options.end(), name);
+      if (at == options.end()) return false;
+      options.erase(at);
+      return true;
+    };
+    const bool long_ = option("--long");
+    allFormats = option("--all-formats");
+    require(options.size() <= 1 && !(long_ && !options.empty()),
+            "usage: paged-attention-plan [METALLIB [--long | SECTION] [--all-formats]]");
     for (const Geometry geometry : kGeometries)
       for (const kv::Format format : test::familyKvFormats(geometry)) {
         const kv::Layout layout = geometry.layout(format);
@@ -3235,7 +3415,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     metal::MetalBackend backend(argv[1]);
-    const std::string_view section = argc == 3 && argv[2] != std::string_view("--long") ? argv[2] : "";
+    const std::string_view section = options.empty() ? "" : options.front();
     bool ran = false;
     const auto runs = [&](std::string_view name) {
       const bool chosen = section.empty() || section == name;
@@ -3243,11 +3423,12 @@ int main(int argc, char **argv) {
       return chosen;
     };
     if (runs("kernels")) checkKernels(backend);
-    if (argc == 3 && std::string_view(argv[2]) == "--long") {
+    if (long_) {
       for (const Geometry geometry : kGeometries)
-        for (const kv::Format format : test::familyKvFormats(geometry))
+        for (const kv::Format format : formatsOf(geometry))
           for (uint32_t history : {131072U, 260096U}) {
             const kv::Layout layout = geometry.layout(format);
+            if (!layout.valid()) continue;
             const std::array lane{Lane{2048, history, 0}};
             auto chunkCase = makeCase(backend, geometry.queryHeads, layout, lane);
             checkReference(chunkCase, run(backend, chunkCase, {.testBounds = true}));
@@ -3261,8 +3442,8 @@ int main(int argc, char **argv) {
       return 0;
     }
     for (const Geometry geometry : kGeometries)
-      for (const kv::Format format : test::familyKvFormats(geometry))
-        if (runs(sectionOf(geometry, format))) checkGeometry(backend, geometry, format);
+      for (const kv::Format format : formatsOf(geometry))
+        if (geometry.layout(format).valid() && runs(sectionOf(geometry, format))) checkGeometry(backend, geometry, format);
     require(ran, "paged-attention-plan has no section " + std::string(section));
     std::cout << "paged attention plans: PASS\n";
   } catch (const std::exception &error) {

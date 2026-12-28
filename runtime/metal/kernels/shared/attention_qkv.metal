@@ -50,11 +50,20 @@
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
         reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
   }
-#define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ...)                      \
+#define ATTENTION_QKV_ROTATED(Format, CacheElement, Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ...) \
+  ATTENTION_QKV(attention_##Format##_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement,  \
+                __VA_ARGS__)
+#define ATTENTION_QKV_ELEMENT_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ...)                      \
   ATTENTION_QKV(attention_q8_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, int8_t,               \
                 __VA_ARGS__)                                                                                 \
   ATTENTION_QKV(attention_bf16_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, bfloat,             \
                 __VA_ARGS__)
+#define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ...)                      \
+  ATTENTION_QKV_ELEMENT_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, __VA_ARGS__)         \
+  SPLASH_KV_ROTATED_FORMATS(ATTENTION_QKV_ROTATED, Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W,      \
+                            __VA_ARGS__)
+#define ATTENTION_QKV_NOPE_ROTATED(Format, CacheElement, Suffix, QHeads, KHeads, HeadDim, Gated, W)             \
+  ATTENTION_QKV_NOPE(attention_##Format##_qkv##Suffix, QHeads, KHeads, HeadDim, Gated, W, CacheElement, false)
 ATTENTION_QKV_FORMATS(, 24, 4, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
@@ -67,7 +76,9 @@ ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, false, float, false)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, int8_t, false)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, bfloat, false)
-ATTENTION_QKV_FORMATS(_kv2_g16_d128_e5_f32, 32, 2, 128, 64, true, float, false, RmsEpsilonE5, true)
+SPLASH_KV_ROTATED_FORMATS(ATTENTION_QKV_NOPE_ROTATED, _kv4_g8_d128_nope_f32, 32, 4, 128, false, float)
+#undef ATTENTION_QKV_NOPE_ROTATED
+ATTENTION_QKV_ELEMENT_FORMATS(_kv2_g16_d128_e5_f32, 32, 2, 128, 64, true, float, false, RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, int8_t, false,
                    RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, bfloat, false,
@@ -75,5 +86,7 @@ ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true
 ATTENTION_QKV_NOPE(attention_q4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, SplashKvQ4, false,
                    RmsEpsilonE5, true)
 #undef ATTENTION_QKV_FORMATS
+#undef ATTENTION_QKV_ELEMENT_FORMATS
+#undef ATTENTION_QKV_ROTATED
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV

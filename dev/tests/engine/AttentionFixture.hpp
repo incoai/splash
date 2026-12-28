@@ -276,6 +276,35 @@ public:
             nvfp4::storeRow(values, row(SPLASH_KV_VALUES), row(SPLASH_KV_VALUE_SCALES));
             break;
           }
+          // Codes of any level, for the timing sweep; the attention tests fill these themselves (RotatedKv.hpp).
+          case kv::Format::Rotated8:
+          case kv::Format::RotatedK8V4:
+          case kv::Format::Rotated4: {
+            const kv::FormatFacts &facts = *kv::formatFacts(plan_.shape.format);
+            const uint32_t at = token % kv::kPageTokens, D = dimensions, N = kv::kPageTokens;
+            for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
+              const bool values = tensor == SPLASH_KV_VALUES;
+              *scale(lane, values ? SPLASH_KV_VALUE_SCALES : SPLASH_KV_KEY_SCALES, head, token) =
+                  (values ? 0.007f : 0.006f) * (1.0f + 0.01f * float(token % 13));
+              const bool eight = (values && facts.valueBits ? facts.valueBits : facts.dataBits) == 8;
+              auto *data = slab<uint8_t>(lane, tensor, token) + head * N * (eight ? D : D / 2 + D / 32);
+              for (uint32_t d = 0; d < D; ++d) {
+                const int level = values ? value(d) : key(d);
+                if (eight) {
+                  data[values ? d * N + at : at * D + d] = uint8_t(int8_t(level));
+                  continue;
+                }
+                uint8_t &byte = data[values ? d / 2 * N + at : at * (D / 2) + d / 2];
+                const uint8_t code = uint8_t((level >> 4) & 15);
+                byte = d % 2 ? uint8_t((byte & 0x0f) | code << 4) : uint8_t((byte & 0xf0) | code);
+              }
+              if (!eight)
+                for (uint32_t g = 0; g < D / 32; ++g)
+                  data[N * D / 2 + (values ? g * N + at : at * (D / 32) + g)] =
+                      uint8_t(int8_t((g + token) % 3 ? 100 + int(token % 28) : -90 - int(g)));
+            }
+            break;
+          }
           }
         }
       }
@@ -395,11 +424,20 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
   constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   for (uint32_t head = 0; head < layout.kvHeads; ++head)
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-      const uint64_t bytes = uint64_t{tokens} * (tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead());
-      if (!bytes) continue;
-      std::byte *moved = from.row<std::byte>(layer, tensor, fromPage, head, fromPlace * tokens);
-      std::copy_n(moved, bytes, to.row<std::byte>(layer, tensor, toPage, head, toPlace * tokens));
-      std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
+      const std::array<uint64_t, 2> parts = tensor % 2
+                                                ? std::array<uint64_t, 2>{layout.scaleBytesPerTokenHead(), 0}
+                                                : layout.tokenParts(tensor == SPLASH_KV_VALUES);
+      uint64_t headBytes = 0;
+      for (const uint64_t part : parts) headBytes += part * kv::kPageTokens;
+      for (uint64_t offset = head * headBytes; const uint64_t part : parts) {
+        const uint64_t bytes = uint64_t{tokens} * part;
+        if (bytes) {
+          std::byte *moved = from.slab<std::byte>(layer, tensor, fromPage) + offset + fromPlace * bytes;
+          std::copy_n(moved, bytes, to.slab<std::byte>(layer, tensor, toPage) + offset + toPlace * bytes);
+          std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
+        }
+        offset += part * kv::kPageTokens;
+      }
     }
 }
 

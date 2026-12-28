@@ -119,6 +119,7 @@ struct NemoChonkLayout final : QwenHybridLayout {
                           .indexerHeadDimension = TOKEN_INDEXER_DIMENSION,
                           .indexerTopBlocks = sizes.selectedTokens,
                           .indexerBlockTokens = 1,
+                          .kvFormats = kv::kElementFormats,
                           .streamsTokenTable = true},
                          sizes.family},
         sizes(sizes) {

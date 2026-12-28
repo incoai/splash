@@ -139,7 +139,7 @@ struct QwenTargetDimensions {
   // Where a start gives no --activations, and whether `auto` stands for the recipe of Int8Activations::EveryStep.
   ops::Int8Activations activations = ops::Int8Activations::On;
   bool int8EveryStep = false;
-  kv::Formats kvFormats = kv::kElementFormats;
+  kv::Formats kvFormats = kv::kElementFormats | kv::kRotatedFormats;
   // The token table may stay in its file, each step's rows staged.
   bool streamsTokenTable = false;
   // LoRA modules are the Qwen layers' projections; a family of other layers takes no adapter.

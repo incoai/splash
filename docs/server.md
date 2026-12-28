@@ -165,7 +165,7 @@ Completion suggests commands, installed and suggested models
 | `--max-memory` | Auto | The most memory Metal may take, e.g. `28G`. Set it to leave room for other applications or a second server. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | The context limit, e.g. `100K` or `1M`. Set it for a shorter context, or to go past a Qwen model's 256K window, which turns YaRN on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How BF16 and F16 projections, experts and heads load: `original` as stored, `auto` as Q8_0, in about half the memory. Pass `auto` where a 16-bit model does not fit; other models load the same under both. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | How the KV cache is stored: `int8`, or `bf16` for more precision at twice the memory; 4-bit is `nvfp4` on Qwen4-35B-A3B and `q4_gs32_zpf16` on Muse Glimmer. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8` | How the KV cache is stored: `int8`, or `bf16` for more precision at twice the memory; 4-bit is `nvfp4` on Qwen4-35B-A3B and `q4_gs32_zpf16` on Muse Glimmer; `rot8`, `rot-k8v4` and `rot4` rotate each head first. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | How running requests' recurrent states are stored: `bf16` takes half the memory, for [many requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | How cached recurrent states are stored: `exact` keeps them unrounded, in about three times the room. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for rows of the PLE table, which stays on the SSD, e.g. `2G`; `off` loads the whole table. The same for Mistral 5 Nano's token table. See [PLE table streaming](#ple-table-streaming). |
@@ -506,6 +506,26 @@ On M5 and later Macs, INT8 KV also rounds the attention's queries to INT8 over
 longer histories, except on Muse Glimmer and Mistral 5. First tokens at 32K to 64K
 come 4 to 7% sooner, at 1.37 times the KL of INT8 KV alone on Qwen3.8-27B.
 `--activations bf16` turns that off.
+
+The rotated formats, `rot8`, `rot-k8v4` and `rot4`, turn every attention head by one
+fixed rotation before storing it, and turn the output back. That spreads a head's few
+large dimensions over all of them, so that fewer bits hold it. `rot8` has INT8 codes,
+`rot-k8v4` INT8 keys and 4-bit values, `rot4` both at 4 bits. Every family but Muse
+Glimmer and Mistral 5 takes them. On Qwen3.8-27B a token's KV takes 32.5 KB with
+`int8` and `rot8`, 25 KB with `rot-k8v4` and 17.5 KB with `rot4`.
+
+Mean KL of the next token from BF16 KV, over 2,048 tokens after the first 8K:
+
+| Model | `int8` | `rot8` | `rot-k8v4` | `rot4` |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-27B | 0.0006 | 0.0005 | 0.0022 | 0.0058 |
+| Inkling-2-Mini | 0.0069 | 0.0049 | 0.0128 | 0.0181 |
+
+On M5 and later Macs a dense target reads prompts nearly as fast as with `int8`: on a
+64-core M5 Ultra, Qwen3.8-27B's prefill takes at most 1% longer at 8K and 32K tokens,
+and a decode step at most 3%. A block-sparse target reads them in tiles of 8 rows,
+which are slower. The queries are rounded to INT8 where they are over INT8 KV, but not
+in Inkling 2's relative attention.
 
 The [SSD cache](#ssd-cache) keeps every format as it is, and each has its own
 [persistent cache](#persistent-cache).
