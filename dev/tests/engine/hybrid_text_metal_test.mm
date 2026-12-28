@@ -876,7 +876,7 @@ void q8RowParity(MetalBackend &backend) {
         }
         static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
         auto *dst = static_cast<uint8_t *>(batched.contents());
-        for (uint32_t rows : {5u, 6u, 7u, 8u}) {
+        for (uint32_t rows : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
           std::memset(dst, 0xa5, 8u * stride + 16u);
           if (ep == TextEpilogue::Add)
             for (uint32_t row = 0; row < rows; ++row)
@@ -918,6 +918,65 @@ void q8RowParity(MetalBackend &backend) {
         }
       }
     }
+    }
+  }
+}
+
+// A single dispatch can miss a rare fused Add error under shader validation.
+// Compare every replay with the unfused projection plus the original residual.
+void q8AddReplay(MetalBackend &backend) {
+  constexpr uint32_t maxRows = 8, guard = 16;
+  splash::ops::HybridText text(backend, maxRows, 64);
+  std::mt19937 rng(171312);
+  std::uniform_real_distribution<float> value(-1.0f, 1.0f), scale(0.001f, 0.1f);
+  for (const auto &[inputs, outputs] :
+       {std::pair{3072u, 18560u}, std::pair{12288u, 3072u}, std::pair{1056u, 13u}}) {
+    const auto x = sharedBuffer(backend, maxRows * inputs * 2u);
+    const auto codes = sharedBuffer(backend, outputs * inputs);
+    const auto scales = sharedBuffer(backend, outputs * (inputs / 32u) * 2u);
+    for (uint32_t i = 0; i < maxRows * inputs; ++i) bits(x)[i] = roundBfloat16(value(rng));
+    for (uint32_t i = 0; i < outputs * inputs; ++i)
+      static_cast<int8_t *>(codes.contents())[i] = static_cast<int8_t>(int(rng() % 256) - 128);
+    for (uint32_t i = 0; i < outputs * (inputs / 32u); ++i) bits(scales)[i] = roundBfloat16(scale(rng));
+    const splash::ops::TextMatrix matrices[2] = {
+        {codes, outputs, inputs, scales, false},
+        {codes, outputs, inputs, halfScales(backend, scales), true},
+    };
+    std::vector<uint16_t> residual(maxRows * outputs);
+    for (auto &v : residual) v = roundBfloat16(value(rng));
+    for (const auto &m : matrices) {
+      const auto plain = sharedBuffer(backend, maxRows * outputs * 2u);
+      CommandGraph reference;
+      for (uint32_t row = 0; row < maxRows; ++row)
+        text.project(reference, m, backend.view(x, row * inputs * 2u, inputs * 2u),
+                     backend.view(plain, row * outputs * 2u, outputs * 2u), 1);
+      static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
+      const auto *projected = bits(plain);
+      std::vector<uint16_t> expected(maxRows * outputs);
+      for (uint32_t i = 0; i < expected.size(); ++i)
+        expected[i] = roundBfloat16(widenBfloat16(projected[i]) + widenBfloat16(residual[i]));
+      for (uint32_t rows : {4u, 5u, 6u, 7u, 8u}) {
+        const uint32_t bytes = rows * outputs * 2u;
+        // The eight-row case failed only once in some sets of 128 dispatches.
+        const uint32_t repeats = rows == 8 ? 128 : 16;
+        CommandGraph graph;
+        std::vector<MetalBuffer> copies;
+        for (uint32_t i = 0; i < repeats; ++i) {
+          copies.push_back(sharedBuffer(backend, bytes + 2u * guard));
+          auto *dst = static_cast<uint8_t *>(copies.back().contents());
+          std::memset(dst, 0xa5, bytes + 2u * guard);
+          std::memcpy(dst + guard, residual.data(), bytes);
+          text.project(graph, m, x, backend.view(copies.back(), guard, bytes), rows, false,
+                       splash::ops::TextEpilogue::Add);
+        }
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        for (const auto &copy : copies) {
+          const auto *dst = static_cast<const uint8_t *>(copy.contents());
+          require(!std::memcmp(dst + guard, expected.data(), bytes), "Q8 fused Add changed on replay");
+          for (uint32_t i = 0; i < guard; ++i)
+            require(dst[i] == 0xa5 && dst[guard + bytes + i] == 0xa5, "Q8 fused Add wrote outside the view");
+        }
+      }
     }
   }
 }
@@ -3995,6 +4054,7 @@ int main(int argc, char **argv) {
     ffnPrefill(backend);
     if (backend.capabilities().gpuClass() >= splash::GpuClass::Apple10) int8ExpertPrefill(backend);
     q8RowParity(backend);
+    q8AddReplay(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
     proxyDraftHeadAndFusedRoutes(backend);

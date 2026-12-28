@@ -257,11 +257,10 @@ TEXT_PROJECT_SPLIT3(text_project_bf16_split3_r8, 8)
 
 // ============================================================================
 // Opt-in Q8_0 trunk projections (--weights auto): symmetric block-32 int8 codes
-// with BF16 scales (1.0625 B/weight, <0.06% rel RMSE vs BF16).
-// Rows 1..4 pack 2 columns per simdgroup so each x quad is shared across both
-// columns. Rows 5..8 assign 1 column per threadgroup and 2 rows per simdgroup
-// so all simdgroups share weights in L1 while each lane keeps at most 2 row
-// sums live (avoiding register spills and macOS 27 shader-validation drops).
+// with BF16 or FP16 scales (1.0625 B/weight, <0.06% rel RMSE vs BF16).
+// Each SIMD group processes two columns and up to four rows. Rows 5..8 split
+// across two pairs of SIMD groups in a four-column threadgroup so each pair
+// scans its columns once without exceeding four live row accumulators.
 // ============================================================================
 
 __attribute__((always_inline)) inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
@@ -277,66 +276,35 @@ __attribute__((always_inline)) inline float q8_dot_block(device const uint4 *xq,
   return s;
 }
 
-// Non-unrolled 4-quad block dot for 1 or 2 rows: keeps live loads bounded so
-// LLVM does not hoist all 4 quads' uint4 fetches simultaneously.
-__attribute__((always_inline)) inline float q8_dot_block_one(device const uint4 *xq0, device const uint2 *w2) {
-  float d0 = 0.0f;
-#pragma clang loop unroll(disable)
-  for (uint q = 0u; q < 4u; ++q) {
-    const uint2 wq = w2[q];
-    const float4 wa = float4(as_type<char4>(wq.x)), wb = float4(as_type<char4>(wq.y));
-    const uint4 xv = xq0[q];
-    d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
-  }
-  return d0;
-}
-
-__attribute__((always_inline)) inline float2 q8_dot_block_pair(device const uint4 *xq0, uint row_quads,
-                                                               device const uint2 *w2) {
-  float d0 = 0.0f, d1 = 0.0f;
-#pragma clang loop unroll(disable)
-  for (uint q = 0u; q < 4u; ++q) {
-    const uint2 wq = w2[q];
-    const float4 wa = float4(as_type<char4>(wq.x)), wb = float4(as_type<char4>(wq.y));
-    {
-      const uint4 xv = xq0[q];
-      d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
-    }
-    {
-      const uint4 xv = xq0[row_quads + q];
-      d1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
-    }
-  }
-  return float2(d0, d1);
-}
-
 template<uint Rows, class ScaleT, class Store>
 __attribute__((always_inline)) inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *codes,
                                                                    device const ScaleT *scales, uint inputs,
-                                                                   uint outputs, uint group, uint lane, uint sg,
-                                                                   Store store) {
-  const uint col0 = (group * 4u + sg) * 2u;
+                                                                   uint outputs, uint col0, uint lane, Store store) {
+  static_assert(Rows >= 1u && Rows <= 4u);
   if (col0 >= outputs) return;
   const bool has1 = (col0 + 1u) < outputs;
   const uint blocks = inputs / 32u;
   const uint row_quads = blocks * 4u;
   device const uint4 *xb = reinterpret_cast<device const uint4 *>(x);
-  device const uint4 *w0 = reinterpret_cast<device const uint4 *>(codes + ulong(col0) * inputs);
-  device const uint4 *w1 = has1 ? reinterpret_cast<device const uint4 *>(codes + ulong(col0 + 1u) * inputs) : w0;
+  device const uint2 *w0 = reinterpret_cast<device const uint2 *>(codes + ulong(col0) * inputs);
+  device const uint2 *w1 = has1 ? reinterpret_cast<device const uint2 *>(codes + ulong(col0 + 1u) * inputs) : w0;
   device const ScaleT *s0 = scales + ulong(col0) * blocks;
   device const ScaleT *s1 = has1 ? (scales + ulong(col0 + 1u) * blocks) : s0;
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
   float b0 = 0, b1 = 0, b2 = 0, b3 = 0;
   for (uint j = lane; j < blocks; j += 32u) {
-    const uint4 w0_lo = w0[j * 2u + 0u], w0_hi = w0[j * 2u + 1u];
-    const uint4 w1_lo = w1[j * 2u + 0u], w1_hi = w1[j * 2u + 1u];
     const float sc0 = float(s0[j]), sc1 = float(s1[j]);
     float da0 = 0, da1 = 0, da2 = 0, da3 = 0;
     float db0 = 0, db1 = 0, db2 = 0, db3 = 0;
     const uint q0 = j * 4u;
-    auto quad = [&](uint q, uint w0x, uint w0y, uint w1x, uint w1y) __attribute__((always_inline)) {
-      const float4 w0a = float4(as_type<char4>(w0x)), w0b = float4(as_type<char4>(w0y));
-      const float4 w1a = float4(as_type<char4>(w1x)), w1b = float4(as_type<char4>(w1y));
+    // Keep the 4-quad block loop rolled so LLVM does not hoist all 4 quads'
+    // weight and activation loads at once and spill registers on 3..4 rows.
+#pragma clang loop unroll(disable)
+    for (uint q = 0u; q < 4u; ++q) {
+      const uint2 w0q = w0[q0 + q];
+      const uint2 w1q = w1[q0 + q];
+      const float4 w0a = float4(as_type<char4>(w0q.x)), w0b = float4(as_type<char4>(w0q.y));
+      const float4 w1a = float4(as_type<char4>(w1q.x)), w1b = float4(as_type<char4>(w1q.y));
       {
         const uint4 xv = xb[q0 + q];
         const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb_ = float4(as_type<bfloat4>(xv.zw));
@@ -361,56 +329,60 @@ __attribute__((always_inline)) inline void text_project_q8_dual_fn(device const 
         da3 += dot(xa, w0a) + dot(xb_, w0b);
         db3 += dot(xa, w1a) + dot(xb_, w1b);
       }
-    };
-    quad(0u, w0_lo.x, w0_lo.y, w1_lo.x, w1_lo.y);
-    quad(1u, w0_lo.z, w0_lo.w, w1_lo.z, w1_lo.w);
-    quad(2u, w0_hi.x, w0_hi.y, w1_hi.x, w1_hi.y);
-    quad(3u, w0_hi.z, w0_hi.w, w1_hi.z, w1_hi.w);
+    }
     a0 += da0 * sc0; b0 += db0 * sc1;
     if constexpr (Rows > 1u) { a1 += da1 * sc0; b1 += db1 * sc1; }
     if constexpr (Rows > 2u) { a2 += da2 * sc0; b2 += db2 * sc1; }
     if constexpr (Rows > 3u) { a3 += da3 * sc0; b3 += db3 * sc1; }
   }
-  { const float sa = simd_sum(a0), sb = simd_sum(b0); if (!lane) { store(0u, col0, sa); if (has1) store(0u, col0 + 1u, sb); } }
-  if constexpr (Rows > 1u) { const float sa = simd_sum(a1), sb = simd_sum(b1); if (!lane) { store(1u, col0, sa); if (has1) store(1u, col0 + 1u, sb); } }
-  if constexpr (Rows > 2u) { const float sa = simd_sum(a2), sb = simd_sum(b2); if (!lane) { store(2u, col0, sa); if (has1) store(2u, col0 + 1u, sb); } }
-  if constexpr (Rows > 3u) { const float sa = simd_sum(a3), sb = simd_sum(b3); if (!lane) { store(3u, col0, sa); if (has1) store(3u, col0 + 1u, sb); } }
+  // Finish every reduction before any fused Add/store read-modify-write
+  // (interleaving reductions and stores could lose a row sum under M5
+  // shader validation), then let one lane per row write the column pair.
+  float2 sums = simd_sum(float2(a0, b0));
+  if constexpr (Rows > 1u) {
+    const float2 v = simd_sum(float2(a1, b1));
+    if (lane == 1u) sums = v;
+  }
+  if constexpr (Rows > 2u) {
+    const float2 v = simd_sum(float2(a2, b2));
+    if (lane == 2u) sums = v;
+  }
+  if constexpr (Rows > 3u) {
+    const float2 v = simd_sum(float2(a3, b3));
+    if (lane == 3u) sums = v;
+  }
+  if (lane < Rows) {
+    store(lane, col0, sums.x);
+    if (has1) store(lane, col0 + 1u, sums.y);
+  }
 }
 
 template<uint Rows, class ScaleT, class Store>
-__attribute__((always_inline)) inline void text_project_q8_single_fn(device const bfloat *x, device const uchar *codes,
-                                                                     device const ScaleT *scales, uint inputs,
-                                                                     uint outputs, uint group, uint lane, uint sg,
-                                                                     Store store) {
-  const uint col = group;
-  const uint first = sg * 2u;
-  if (col >= outputs || first >= Rows) return;
-  const uint blocks = inputs / 32u;
-  const uint row_quads = blocks * 4u;
-  device const uint4 *xb0 = reinterpret_cast<device const uint4 *>(x) + ulong(first) * row_quads;
-  device const uint2 *w2 = reinterpret_cast<device const uint2 *>(codes + ulong(col) * inputs);
-  device const ScaleT *s = scales + ulong(col) * blocks;
-  if ((Rows & 1u) == 0u || first + 1u < Rows) {
-    float a0 = 0.0f, a1 = 0.0f;
-    for (uint j = lane; j < blocks; j += 32u) {
-      const float sc = float(s[j]);
-      const float2 d = q8_dot_block_pair(xb0 + 4u * j, row_quads, w2 + 4u * j);
-      a0 += d.x * sc;
-      a1 += d.y * sc;
-    }
-    const float v0 = simd_sum(a0), v1 = simd_sum(a1);
-    if (!lane) {
-      store(first, col, v0);
-      store(first + 1u, col, v1);
-    }
+__attribute__((always_inline)) inline void text_project_q8_rows(device const bfloat *x, device const uchar *codes,
+                                                                device const ScaleT *scales, uint inputs,
+                                                                uint outputs, uint group, uint lane, uint sg,
+                                                                Store store) {
+  static_assert(Rows >= 1u && Rows <= 8u);
+  if constexpr (Rows <= 4u) {
+    const uint col = group * 8u + sg * 2u;
+    text_project_q8_dual_fn<Rows>(x, codes, scales, inputs, outputs, col, lane, store);
   } else {
-    float a0 = 0.0f;
-    for (uint j = lane; j < blocks; j += 32u) {
-      const float sc = float(s[j]);
-      a0 += q8_dot_block_one(xb0 + 4u * j, w2 + 4u * j) * sc;
+    // Keep the four-column launch. SIMD groups 0/1 take the first half
+    // of the rows, 2/3 the rest. Each scans its column pair just once.
+    constexpr uint top = (Rows + 1u) / 2u;
+    const uint first = (sg >> 1u) * top;
+    const uint col = group * 4u + (sg & 1u) * 2u;
+    auto shifted = [store, first](uint r, uint c, float sum) __attribute__((always_inline)) {
+      store(first + r, c, sum);
+    };
+    if constexpr (top == Rows - top) {
+      text_project_q8_dual_fn<top>(x + ulong(first) * inputs, codes, scales, inputs, outputs, col, lane, shifted);
+    } else if (first == 0u) {
+      text_project_q8_dual_fn<top>(x, codes, scales, inputs, outputs, col, lane, shifted);
+    } else {
+      text_project_q8_dual_fn<Rows - top>(x + ulong(first) * inputs, codes, scales, inputs, outputs, col, lane,
+                                          shifted);
     }
-    const float v0 = simd_sum(a0);
-    if (!lane) store(first, col, v0);
   }
 }
 
@@ -423,10 +395,7 @@ __attribute__((always_inline)) inline void text_project_q8_ep(device const bfloa
   auto store = [y, outputs](uint r, uint c, float s) __attribute__((always_inline)) {
     text_store_ep<OutT, Ep>(y + ulong(r) * outputs + c, s);
   };
-  if constexpr (Rows <= 4u)
-    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, outputs, group, lane, sg, store);
-  else
-    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, outputs, group, lane, sg, store);
+  text_project_q8_rows<Rows>(x, codes, scales, p.inputs, outputs, group, lane, sg, store);
 }
 
 template<uint Rows, class ScaleT>
@@ -440,10 +409,7 @@ __attribute__((always_inline)) inline void text_project_q8_split3_impl(
     else if (c < split1) y1[ulong(r) * out1 + (c - out0)] = bfloat(s);
     else y2[ulong(r) * out2 + (c - split1)] = bfloat(s);
   };
-  if constexpr (Rows <= 4u)
-    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, split1 + out2, group, lane, sg, store);
-  else
-    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, split1 + out2, group, lane, sg, store);
+  text_project_q8_rows<Rows>(x, codes, scales, p.inputs, split1 + out2, group, lane, sg, store);
 }
 
 #define TEXT_PROJECT_Q8_T(name, R, ScaleT, OutT, Ep) \

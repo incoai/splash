@@ -272,9 +272,6 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     } else if (rows <= 8) {
       // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
       // scalar Q8 path so greedy decode stays bit-identical to rows 1..4.
-      // One threadgroup owns one output column and splits row pairs across
-      // simdgroups (2 rows/sg) so weights stay L1-hot without spilling
-      // registers under macOS 27 shader validation.
       static constexpr const char *kQ8Bf16[2][4] = {
           {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7", "text_project_q8_r8"},
           {"text_project_q8_r5_f16", "text_project_q8_r6_f16", "text_project_q8_r7_f16", "text_project_q8_r8_f16"}};
@@ -297,7 +294,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2[fi]
                                                          : (epilogue == TextEpilogue::Add ? kQ8Add[fi] : kQ8Bf16[fi]));
       graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {m.outputs, 1, 1}, {((rows + 1u) / 2u) * 32u, 1, 1});
+                {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
     } else {
       const char *name = floatOutput ? (m.fp16Scales ? "text_project_q8_f32_f16" : "text_project_q8_f32")
                                      : (m.fp16Scales ? "text_project_q8_bf16_f16" : "text_project_q8_bf16");
@@ -429,10 +426,8 @@ void HybridText::projectSplit3(CommandGraph &graph, const TextMatrix &m, const M
         {"text_project_q8_split3_r1_f16", "text_project_q8_split3_r2_f16", "text_project_q8_split3_r3_f16",
          "text_project_q8_split3_r4_f16", "text_project_q8_split3_r5_f16", "text_project_q8_split3_r6_f16",
          "text_project_q8_split3_r7_f16", "text_project_q8_split3_r8_f16"}};
-    const uint32_t q8GridX = rows <= 4 ? (m.outputs + 7u) / 8u : m.outputs;
-    const uint32_t q8TgX = rows <= 4 ? 128u : ((rows + 1u) / 2u) * 32u;
     graph.add(kQ8Names[m.fp16Scales ? 1u : 0u][rows - 1], {x, m.values, m.scales, out0Buf, out1Buf, out2Buf},
-              TextSplit3Params{m.inputs, out0, out1, out2, rows}, {q8GridX, 1, 1}, {q8TgX, 1, 1});
+              TextSplit3Params{m.inputs, out0, out1, out2, rows}, {gridX, 1, 1}, {128, 1, 1});
     return;
   }
   requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text split3 matrix");
