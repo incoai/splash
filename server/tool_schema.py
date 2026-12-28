@@ -933,7 +933,8 @@ def tool_argument_schema(root, budget):
 
 
 def _lark_regex(pattern):
-    return "/" + pattern.replace("/", r"\/") + "/"
+    # A Lark regex is one line, and re.escape leaves a newline after its backslash.
+    return "/" + pattern.replace("\\\n", r"\n").replace("/", r"\/") + "/"
 
 
 def _text_rule(*tags, terminal="TEXT"):
@@ -994,15 +995,13 @@ def _key_tags(syntax):
 
 
 def _alternate_value_ends(syntax):
-    """Plain-text boundaries not covered by the suffix or message token."""
-    if len(syntax.value_closes) == 1:
-        return ()
+    """A shortened close ends a value only before a following tag.
+    The call's own close is a separate token, outside the text grammar."""
     return tuple(
-        end
-        for end in syntax.value_ends
-        if end
-        and not end.startswith(syntax.value_close)
-        and not (syntax.call_close and end.endswith(syntax.call_close))
+        close + tag
+        for close in syntax.value_closes[1:]
+        for tag in syntax.argument_tags
+        if tag != syntax.call_close
     )
 
 
@@ -1016,7 +1015,8 @@ def _raw_value(syntax, rule):
 
 
 def _value_terminals(syntax):
-    """Exclude framing that the suffix alone cannot catch."""
+    """Keep raw text from spelling a closing token or a boundary that the
+    normal suffix misses when the model omits layout whitespace."""
     if not syntax.tags_are_tokens:
         ends = _alternate_value_ends(syntax)
         return [_text_rule(*ends, terminal="RAW_VALUE")] if ends else []
@@ -1055,7 +1055,8 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
                 f"{rule}: {prefix} {rule}_value",
                 *_raw_value(syntax, f"{rule}_value"),
             ]
-    if any(close in text for text in listed for close in syntax.value_closes):
+    ends = (syntax.value_close, *_alternate_value_ends(syntax))
+    if any(end in text for text in listed for end in ends):
         raise APIError(400, "tool parameter enum contains XML framing")
     # Lexing cannot back off from the text of a listed array into another's JSON.
     nested = {

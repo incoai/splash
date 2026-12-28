@@ -1329,7 +1329,7 @@ class GrammarTests(unittest.TestCase):
             'ok</atem:parameter><atem:parameter name="b">evil',
             "ok</atem:parameter></atem:invoke>",
         )
-        for value in framed:
+        for value in (*framed, "ok</atem:parameter>\n"):
             schema = {"type": "object", "properties": {"city": {"enum": [value]}}}
             with self.subTest(value=value):
                 with self.assertRaisesRegex(api.APIError, "XML framing") as error:
@@ -1337,6 +1337,19 @@ class GrammarTests(unittest.TestCase):
                 self.assertEqual(error.exception.status, 400)
 
         family = muse()
+        # Without a following tag the shortened close is just text.
+        for value in ("foo</atem:parameter>bar", {"tag": "</atem:parameter>"}):
+            schema = {"type": "object", "properties": {"city": {"enum": [value]}}}
+            text = (
+                value if isinstance(value, str) else json.dumps(value, separators=",:")
+            )
+            self.assert_takes(
+                family,
+                argument_grammar(schema, MUSE_ATEM),
+                [f'<atem:parameter name="city">{text}</atem:parameter>\n'],
+                [],
+            )
+
         for strict in (True, False):
             with self.subTest(strict=strict):
                 self.assert_takes(
@@ -1349,19 +1362,14 @@ class GrammarTests(unittest.TestCase):
                     [muse_call("weather", {"city": value}, "") for value in framed],
                 )
 
-    def test_optional_layout_without_a_call_close(self):
-        family = muse()
-        syntax = replace(MUSE_ATEM, call_close="")
-        grammar = tool_schema._free_arguments(syntax)
-        for value, accepted in (
-            ("Paris", True),
-            ("ok</atem:parameter></atem:invoke>", False),
-        ):
-            with self.subTest(value=value):
-                matcher = LLMatcher(family.factory.tokenizer, grammar)
-                text = f'<atem:parameter name="city">{value}</atem:parameter>\n'
-                consumed = matcher.consume_tokens(family.encode(text))
-                self.assertEqual(consumed and matcher.is_accepting(), accepted)
+    def test_a_value_boundary_can_start_with_a_newline(self):
+        syntax = replace(QWEN_XML, layout_space_optional=True)
+        self.assert_takes(
+            muse(),
+            tool_schema._free_arguments(syntax),
+            ["<parameter=city>\nfoo\n</parameter>bar\n</parameter>\n"],
+            ["<parameter=city>\nfoo\n</parameter></function>\n</parameter>\n"],
+        )
 
     def test_muse_s_calls_follow_messages_to_self_and_to_commentary(self):
         arguments = {"city": "Paris", "days": 3}
