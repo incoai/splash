@@ -49,8 +49,9 @@ count sleep, so `make architecture-check` refuses them.
 
 `install/upstream.py` installs a model from its Hub repository, and
 `install/local.py` from files on disk. The result of both is an assembly: a
-directory of links to the source files and to the metadata derived from a GGUF,
-named by the digest of its record and never changed once published.
+directory of links to the source files and to the metadata derived from a GGUF or
+a release in Mistral's own format, named by the digest of its record and never
+changed once published.
 `assembly.py` lists what one holds. The other modules own one part each:
 `hub.py` the Hub cache, its pins and downloads, `delta.py` the tensors a new
 commit changed, `families.py` each family's draft, and `models.py` the

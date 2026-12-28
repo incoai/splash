@@ -1,5 +1,6 @@
 """Model repositories, GGUF headers, selections and a stand-in of the Hub."""
 
+import base64
 import dataclasses
 import hashlib
 import json
@@ -20,7 +21,7 @@ from huggingface_hub.hf_api import RepoSibling
 from tokenizers import pre_tokenizers
 
 from dev.tests import fixture_files
-from install import assembly, families, hub, models, upstream
+from install import assembly, families, gguf, hub, models, upstream
 
 DENSE = families.named("Qwen3.8-27B")
 MOE = families.named("Qwen3.6-35B-A3B")
@@ -65,7 +66,7 @@ def family_config(family, name="config.json"):
     return json.loads((CONFIGS / family.name.lower() / name).read_text())
 
 
-def safetensors_tensors(family):
+def safetensors_tensors(family, name="mlx-tensors.json"):
     """The language model's tensors of a real MLX checkpoint of family's,
     name: (dtype, shape), as the fixture mlx-tensors.json keeps them: each
     tensor of every layer of one name, dtype and shape once, the layer
@@ -80,12 +81,21 @@ def safetensors_tensors(family):
     mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp (61c1d01de54b),
     and the releases whose config.json the family's fixture is:
     Inkling-2-Mini's, thinkingmachines/Inkling-2-Mini (fcd43a4241eb), and
-    Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e)."""
+    Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e).
+    release-tensors.json keeps every tensor of
+    mistralai/NemoChonk-Nano-95B-A7B-Preview (9cd610c3), an expert's number E with
+    runs of its own after the layers'."""
     tensors = {}
-    for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
-        layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
-        for layer in layers:
-            tensors[name.replace(".layers.N.", f".layers.{layer}.")] = (dtype, shape)
+
+    def numbers(runs):
+        return [n for run in runs for n in range(*run)] or [None]
+
+    for name, dtype, shape, *runs in family_config(family, name):
+        layers, experts = [*runs, [], []][:2]
+        for layer in numbers(layers):
+            numbered = name.replace("layers.N.", f"layers.{layer}.")
+            for expert in numbers(experts):
+                tensors[numbered.replace(".E.", f".{expert}.")] = (dtype, shape)
     return tensors
 
 
@@ -174,6 +184,78 @@ def mlx_shards(root, family, shards, rest, tower=None):
             root / shard,
             {n: tensors.get(n, ("BF16", [1])) for n, s in placed.items() if s == shard},
         )
+
+
+def tekken(words=()):
+    """A tekken.json of Mistral's special tokens that a chat takes and a vocabulary of
+    the bytes, then words, each a string of bytes."""
+    names = {
+        **{0: "<unk>", 1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]"},
+        **{5: "[AVAILABLE_TOOLS]", 6: "[/AVAILABLE_TOOLS]", 7: "[TOOL_RESULTS]"},
+        **{8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]", 10: "[IMG]", 11: "<pad>"},
+        **{12: "[IMG_BREAK]", 13: "[IMG_END]", 17: "[SYSTEM_PROMPT]"},
+        **{18: "[/SYSTEM_PROMPT]", 32: "[ARGS]", 34: "[THINK]", 35: "[/THINK]"},
+        **{36: "[MODEL_SETTINGS]", 37: "[/MODEL_SETTINGS]"},
+    }
+    vocabulary = [bytes([byte]) for byte in range(256)] + list(words)
+    return {
+        "config": {
+            "pattern": gguf.TEKKEN_NUM3_PATTERN,
+            "num_vocab_tokens": len(vocabulary),
+            "default_vocab_size": 1000 + len(vocabulary),
+            "default_num_special_tokens": 1000,
+            "version": "v15",
+        },
+        "vocab": [
+            {
+                "rank": rank,
+                "token_bytes": base64.b64encode(token).decode(),
+                "token_str": None,
+            }
+            for rank, token in enumerate(vocabulary)
+        ],
+        "special_tokens": [
+            {
+                "rank": rank,
+                "token_str": names.get(rank, f"<SPECIAL_{rank}>"),
+                "is_control": rank not in (34, 35),
+            }
+            for rank in range(1000)
+        ],
+    }
+
+
+# Mistral 5 Nano's shards in its own format: the last holds the head beside the
+# multi-token prediction's tensors, the third the tower beside text.
+RELEASE_SHARDS = [f"consolidated-0000{n}-of-00004.safetensors" for n in range(1, 5)]
+
+
+def mistral_release(root, *, tensors=None, params=None):
+    """Mistral 5 Nano as Mistral releases it, in headers alone; tensors changes some, None
+    for one left out, and params its params.json."""
+    root.mkdir(parents=True, exist_ok=True)
+    stated = family_config(NEMOCHONK, "release-params.json") | (params or {})
+    (root / "params.json").write_text(json.dumps(stated))
+    (root / "tekken.json").write_text(json.dumps(tekken()))
+    held = safetensors_tensors(NEMOCHONK, "release-tensors.json") | (tensors or {})
+    held = {name: tensor for name, tensor in held.items() if tensor}
+
+    def shard(name):
+        if name.startswith("mtp") or name in ("output.weight", "norm.weight"):
+            return RELEASE_SHARDS[3]
+        if not name.startswith("layers."):
+            return RELEASE_SHARDS[2]
+        return RELEASE_SHARDS[int(name.split(".")[1]) // 36]
+
+    placed = {name: shard(name) for name in held}
+    (root / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": placed})
+    )
+    for file in RELEASE_SHARDS:
+        fixture_files.write_safetensors_header(
+            root / file, {n: t for n, t in held.items() if placed[n] == file}
+        )
+    return root
 
 
 # A tokenizer release the tests give a family (families.TokenizerRelease).
