@@ -58,7 +58,9 @@ struct Outcome {
   std::vector<uint16_t> output;
 };
 
-// `duplicate` routes every row as row 0: the input of row 0 in every row.
+// `experts` are more than SPLASH_MOE_EXPERT_SLOTS, as the floored routing is compiled for the wide router alone; the
+// fourth and later ones score too low for a route. `duplicate` routes every row as row 0: the input of row 0 in every
+// row.
 Outcome run(Test test, uint32_t experts, uint32_t rows, bool duplicate = false) {
   constexpr uint32_t latent = 256, model = 512, intermediate = 256, k = 2;
   const ops::MoeShape shape{.hiddenSize = latent, .experts = experts, .expertsPerToken = k,
@@ -105,8 +107,8 @@ Outcome run(Test test, uint32_t experts, uint32_t rows, bool duplicate = false) 
   const bool fused = std::any_of(graph.dispatches().begin(), graph.dispatches().end(), [](const auto &d) {
     return d.pipelineName == "moe_route_group_f32_e512_sigmoid_floored_biased_s0";
   });
-  if (fused != (rows == 1 && experts == 512))
-    throw std::runtime_error("a one-row 512-expert step alone selects and groups in one dispatch");
+  if (fused != (rows == 1))
+    throw std::runtime_error("a one-row step alone selects and groups in one dispatch");
   static_cast<void>(test.backend.submitCommandAsync(graph.command()).wait());
   const auto *selected = static_cast<const uint32_t *>(scratch.selectedExperts.contents());
   const auto *routing = static_cast<const float *>(scratch.routingWeights.contents());
@@ -116,10 +118,8 @@ Outcome run(Test test, uint32_t experts, uint32_t rows, bool duplicate = false) 
     const uint32_t source = duplicate ? 0 : r;
     const auto prob = [&](uint32_t e) { return sigmoid(float(source & 1) * router[e * model + model - 1]); };
     std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return prob(a) + bias[a] > prob(b) + bias[b]; });
-    // Hy4's 512-expert kernels floor the sum at 2^-14 as its router does; the
-    // narrower biased selection (8 experts here) is 1.7.2's, sum + 1e-20.
-    const float sum = prob(order[0]) + prob(order[1]);
-    const float denominator = experts == 512 ? std::max(sum, 0x1p-14f) : sum + 1e-20f;
+    // Hy4's router floors the sum at 2^-14.
+    const float denominator = std::max(prob(order[0]) + prob(order[1]), 0x1p-14f);
     float expected = 0;
     for (uint32_t a = 0; a < k; ++a) {
       const uint32_t e = order[a];
@@ -198,7 +198,7 @@ int main(int argc, const char **argv) {
     try {
       if (argc != 2) throw std::invalid_argument("expected a metallib");
       metal::MetalBackend backend(argv[1]);
-      run({backend}, 8, 2);
+      run({backend}, SPLASH_MOE_EXPERT_SLOTS + 8, 2);
       run({backend}, 512, 33);
       oneRowFused({backend});
       runShared({backend}, 2);

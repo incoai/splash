@@ -86,7 +86,8 @@ static_assert(sizeof(MoeGroupParams) == 40,
 #define MOE_DOWN_PARTS 4u
 #define MOE_PARTED_DOWN_ROWS GGUF_FRAGMENT_ROWS
 
-// Of a one-row step's biased selection and grouping in one dispatch (moe_route_group_f32_e512_sigmoid_biased_s0).
+// Of a one-row step's biased selection and grouping in one dispatch
+// (moe_route_group_f32_e512_sigmoid_floored_biased_s0).
 struct MoeRouteGroupParams {
   MoeBiasedRouteParams route;
   MoeGroupParams group;
