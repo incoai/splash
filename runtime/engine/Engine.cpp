@@ -1453,7 +1453,10 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
                                  bool supersedes, double now) {
   const bool prefill = plan.kind == WorkKind::Prefill;
   const bool spill = config_.spill.capable;
-  const PlanContext context{.prefill = prefill, .supersedes = supersedes, .now = now};
+  uint32_t prefillRows = 0;
+  if (prefill)
+    for (const BatchItem &item : plan.items) prefillRows += item.tokenCount;
+  const PlanContext context{.prefill = prefill, .supersedes = supersedes, .now = now, .prefillRows = prefillRows};
   // What preparing the plan may change under it.
   std::vector<std::pair<KvMode, bool>> shapes;
   for (const BatchItem &item : plan.items)

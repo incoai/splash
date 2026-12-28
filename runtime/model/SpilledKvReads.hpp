@@ -26,6 +26,9 @@ public:
   // A decode command's: `lanes` by batch lane, null for one whose pages all hold their K/V.
   SpilledKvReads(KvBlockCache &cache, std::vector<std::shared_ptr<const KvPageSources>> lanes,
                  metal::MetalBuffer locations);
+  // A short prefill command's: resolves spilled blocks of `sequence` through the hot block cache.
+  SpilledKvReads(KvBlockCache &cache, uint32_t sequence, std::shared_ptr<const KvPageSources> sources,
+                 metal::MetalBuffer locations);
   // A prefill command's: streams the history of lane `sequence` up to page `pages`.
   SpilledKvReads(KvHistoryStream &stream, uint32_t sequence, std::shared_ptr<const KvPageSources> sources,
                  uint32_t pages, metal::MetalBuffer poolTable, std::span<const SplashKvLayer> poolLayers,
@@ -36,9 +39,14 @@ public:
 
   // Some lane of the command holds an Index page.
   [[nodiscard]] bool active() const noexcept;
+  // The prefill lane whose spilled blocks are resolved through the hot block cache, if any.
+  [[nodiscard]] std::optional<uint32_t> locatedSequence() const noexcept { return locatedSequence_; }
   // The lists with their entries' locations, between a layer's block lists and its attention.
   [[nodiscard]] ops::AttentionBlocks verify(metal::CommandGraph &graph, uint32_t layer,
                                             const ops::AttentionBlocks &blocks, uint32_t laneLists);
+  // Resolves a row window of the located prefill sequence's block lists through the hot block cache.
+  [[nodiscard]] ops::AttentionBlocks locatePrefill(metal::CommandGraph &graph, uint32_t layer,
+                                                   const ops::AttentionBlocks &blocks, uint32_t listCount);
   // The K/V a chunk's attention reads after its store: staged for Index pages, else `pool`.
   [[nodiscard]] PrefillKv prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
                                   uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool,
@@ -59,6 +67,7 @@ private:
   std::vector<std::shared_ptr<const KvPageSources>> sources_;
   metal::MetalBuffer locations_;
   std::shared_ptr<KvReadStats> stats_;
+  std::optional<uint32_t> locatedSequence_;
   uint32_t sequence_ = 0;
   uint32_t pages_ = 0;
   metal::MetalBuffer poolTable_;

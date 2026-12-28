@@ -16,19 +16,41 @@
         queries, partials, statistics, packed_qkv, hidden, layout, lists, counts, params, page_tables, scratch,      \
         group, lane, simd_group);                                                                                    \
   }
-#define SPARSE_CHUNK_LISTS(Name, Heads, Group, HeadDim, CacheElement)                                                 \
-  SPARSE_CHUNK(Name, Heads, Group, HeadDim, SPLASH_ATTENTION_LIST_ROWS, CacheElement,                                 \
-               SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * Group, HeadDim>)
-SPARSE_CHUNK_LISTS(attention_q8_sparse_chunk_kv2_g12_vt, 2, 12, 256, int8_t)
-SPARSE_CHUNK_LISTS(attention_bf16_sparse_chunk_kv2_g12_vt, 2, 12, 256, bfloat)
-SPARSE_CHUNK_LISTS(attention_q8_sparse_chunk_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_CHUNK_LISTS(attention_bf16_sparse_chunk_kv2_g8_vt, 2, 8, 256, bfloat)
-SPARSE_CHUNK_LISTS(attention_nvfp4_sparse_chunk_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+#define SPARSE_CHUNK_LOCATED(Name, Heads, Group, HeadDim, Rows, CacheElement, ...)                                     \
+  kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                         \
+                   device float *statistics [[buffer(2)]], device const bfloat *packed_qkv [[buffer(3)]],              \
+                   device bfloat *hidden [[buffer(4)]], device const SplashLaneRows *layout [[buffer(5)]],             \
+                   device const uint *lists [[buffer(6)]], device const uint *counts [[buffer(7)]],                    \
+                   device const uint *locations [[buffer(8)]], device const SplashKvPage *location_pages [[buffer(9)]],\
+                   constant SplashAttentionChunkParams &params [[buffer(10)]],                                         \
+                   constant ulong *page_tables [[buffer(11)]], uint group [[threadgroup_position_in_grid]],            \
+                   ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) {  \
+    threadgroup __VA_ARGS__ scratch;                                                                                   \
+    splash_sparse_chunk_phase<Heads, Group, HeadDim, Rows, CacheElement, __VA_ARGS__, true>(                           \
+        queries, partials, statistics, packed_qkv, hidden, layout, lists, counts, params, page_tables, scratch, group, \
+        lane, simd_group, locations, location_pages);                                                                  \
+  }
+#define SPARSE_CHUNK_LISTS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                                       \
+  SPARSE_CHUNK(attention_##Format##_sparse_chunk##Suffix, Heads, Group, HeadDim, SPLASH_ATTENTION_LIST_ROWS,          \
+               CacheElement, SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * Group, HeadDim>)     \
+  SPARSE_CHUNK_LOCATED(attention_##Format##_sparse_chunk_located##Suffix, Heads, Group, HeadDim,                      \
+                       SPLASH_ATTENTION_LIST_ROWS, CacheElement,                                                      \
+                       SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * Group, HeadDim>)
+SPARSE_CHUNK_LISTS(q8, _kv2_g12_vt, 2, 12, 256, int8_t)
+SPARSE_CHUNK_LISTS(bf16, _kv2_g12_vt, 2, 12, 256, bfloat)
+SPARSE_CHUNK_LISTS(q8, _kv2_g8_vt, 2, 8, 256, int8_t)
+SPARSE_CHUNK_LISTS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
+SPARSE_CHUNK_LISTS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 SPARSE_CHUNK(attention_q8_sparse_chunk_pairs_kv2_g8_vt, 2, 8, 256, SPLASH_ATTENTION_PAIR_ROWS, int8_t,
              SplashSparsePairScratch<8, 256, false>)
+SPARSE_CHUNK_LOCATED(attention_q8_sparse_chunk_pairs_located_kv2_g8_vt, 2, 8, 256, SPLASH_ATTENTION_PAIR_ROWS, int8_t,
+                     SplashSparsePairScratch<8, 256, false>)
 SPARSE_CHUNK(attention_q8q_sparse_chunk_pairs_kv2_g8_vt, 2, 8, 256, SPLASH_ATTENTION_PAIR_ROWS, int8_t,
              SplashSparsePairScratch<8, 256, true>)
+SPARSE_CHUNK_LOCATED(attention_q8q_sparse_chunk_pairs_located_kv2_g8_vt, 2, 8, 256, SPLASH_ATTENTION_PAIR_ROWS, int8_t,
+                     SplashSparsePairScratch<8, 256, true>)
 #undef SPARSE_CHUNK_LISTS
+#undef SPARSE_CHUNK_LOCATED
 #undef SPARSE_CHUNK
 
 // Binds as a dense chunk's reduce, then the lists' counts after the command's layout.

@@ -4034,4 +4034,31 @@ TEST(PlacementCountsTheChainItRestoresInMemory) {
   }
 }
 
+// Engine::reserveReads forwards prefill total rows so short spilled continuations can reserve the hot block cache.
+TEST(ShortSpilledContinuationPassesPrefillRowsToReserveSpilledReads) {
+  Spilling spill(256, true);
+  // Turn 1 spills 16 pages (512 tokens) to the tier.
+  spill.serve(Spilling::prompt(1, 1, 16, 1));
+  spill.model.spilledReadNeeds.clear();
+  // Turn 2 continues turn 1 with 12 new tokens (short continuation <= 64 rows).
+  std::vector<uint32_t> shortTurn(16 * KvCache::pageTokens + 12, 1);
+  spill.serve(request(2, std::move(shortTurn), {.output = 2, .deadline = 1e9}));
+  bool sawShortPrefill = false, sawDecode = false;
+  for (const auto &[id, need] : spill.model.spilledReadNeeds) {
+    if (id != 2) continue;
+    if (need.kind == WorkKind::Prefill && need.rows == 12) sawShortPrefill = true;
+    if (need.kind == WorkKind::Decode && need.rows == 0) sawDecode = true;
+  }
+  require(sawShortPrefill && sawDecode,
+          "short spilled continuation did not forward prefill row count (12) and decode row count (0)");
+  spill.model.spilledReadNeeds.clear();
+  // Turn 3 continues turn 1 with 96 new tokens (> 64 rows, long prefill).
+  std::vector<uint32_t> longTurn(16 * KvCache::pageTokens + 96, 1);
+  spill.serve(request(3, std::move(longTurn), {.output = 1, .deadline = 1e9}));
+  const bool sawLongPrefill = std::ranges::any_of(spill.model.spilledReadNeeds, [](const auto &entry) {
+    return entry.first == 3 && entry.second.kind == WorkKind::Prefill && entry.second.rows == 96;
+  });
+  require(sawLongPrefill, "long spilled continuation did not forward prefill row count (96)");
+}
+
 } // namespace

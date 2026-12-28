@@ -11,6 +11,12 @@ SpilledKvReads::SpilledKvReads(KvBlockCache &cache, std::vector<std::shared_ptr<
                                metal::MetalBuffer locations)
     : cache_(&cache), sources_(std::move(lanes)), locations_(std::move(locations)) {}
 
+SpilledKvReads::SpilledKvReads(KvBlockCache &cache, uint32_t sequence, std::shared_ptr<const KvPageSources> sources,
+                               metal::MetalBuffer locations)
+    : cache_(&cache), sources_{std::move(sources)}, locations_(std::move(locations)), locatedSequence_(sequence) {
+  if (!sources_.front()) throw std::invalid_argument("a located prefill has no page sources");
+}
+
 SpilledKvReads::SpilledKvReads(KvHistoryStream &stream, uint32_t sequence,
                                std::shared_ptr<const KvPageSources> sources, uint32_t pages,
                                metal::MetalBuffer poolTable, std::span<const SplashKvLayer> poolLayers,
@@ -32,12 +38,24 @@ bool SpilledKvReads::active() const noexcept { return cache_ || stream_; }
 
 ops::AttentionBlocks SpilledKvReads::verify(metal::CommandGraph &graph, uint32_t layer,
                                             const ops::AttentionBlocks &blocks, uint32_t laneLists) {
-  if (!cache_) throw std::logic_error("only a decode command's reads of spilled K/V resolve blocks");
+  if (!cache_ || locatedSequence_)
+    throw std::logic_error("only a decode command's reads of spilled K/V resolve blocks");
   if (!running_) {
     stats_ = std::make_shared<KvReadStats>();
     running_ = true;
   }
   return cache_->addResolve(graph, layer, sources_, blocks, laneLists, locations_, stats_);
+}
+
+ops::AttentionBlocks SpilledKvReads::locatePrefill(metal::CommandGraph &graph, uint32_t layer,
+                                                   const ops::AttentionBlocks &blocks, uint32_t listCount) {
+  if (!cache_ || !locatedSequence_)
+    throw std::logic_error("only a located prefill resolves spilled K/V blocks through the hot cache");
+  if (!running_) {
+    stats_ = std::make_shared<KvReadStats>();
+    running_ = true;
+  }
+  return cache_->addResolve(graph, layer, sources_, blocks, listCount, locations_, stats_);
 }
 
 PrefillKv SpilledKvReads::prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
@@ -67,7 +85,10 @@ void SpilledKvReads::end() {
   if (cache_) {
     readBytes_ += cache_->mergeStats(*stats_);
     const std::vector<KvReadFailure> failed = cache_->takeFailures();
-    failures_.insert(failures_.end(), failed.begin(), failed.end());
+    if (locatedSequence_)
+      for (const KvReadFailure &failure : failed) failures_.push_back({*locatedSequence_, failure.block});
+    else
+      failures_.insert(failures_.end(), failed.begin(), failed.end());
     return;
   }
   const KvStreamResult result = stream_->end();

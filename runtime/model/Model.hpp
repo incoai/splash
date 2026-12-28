@@ -554,10 +554,12 @@ struct ModelMemoryAdmission final {
   [[nodiscard]] bool granted() const noexcept { return allocationFailure == metal::AllocationFailure::None; }
 };
 
-// For its reads of spilled K/V a decode needs the hot block cache, a prefill staging for `pages` pages.
+// For its reads of spilled K/V a decode needs the hot block cache, a prefill staging for `pages` pages (or the hot
+// block cache when `rows` is at most ExecutionLimits::locatedPrefillRows).
 struct SpilledReadNeed final {
   WorkKind kind = WorkKind::Decode;
   uint32_t pages = 0;
+  uint32_t rows = 0;
 };
 
 // One bit per vocabulary token.
@@ -610,6 +612,8 @@ struct ExecutionLimits final {
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   static constexpr uint32_t targetVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  // Short spilled continuations up to this many rows read blocks through the hot block cache instead of staging pages.
+  static constexpr uint32_t locatedPrefillRows = 64;
   static constexpr uint32_t draftContextTokens = SPLASH_DRAFT_SLIDING_WINDOW;
   static constexpr uint32_t maximumDraftTargetLayers = 8;
   static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
