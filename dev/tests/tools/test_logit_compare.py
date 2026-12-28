@@ -39,6 +39,14 @@ class LogitCompareTest(unittest.TestCase):
         self.assertAlmostEqual(summary["kl_max"], 0.0)
         self.assertAlmostEqual(summary["nll_change_mean"], 0.0)
 
+    def test_next_token_must_index_the_logits_row(self):
+        for token in (-1, len(self.ROWS[0])):
+            with self.subTest(token=token), TemporaryDirectory() as directory:
+                bad = dump(Path(directory) / "bad", [(0, 1)], self.ROWS[:1])
+                (bad / "sequences.txt").write_text(f"0 {token}\n")
+                with self.assertRaisesRegex(ValueError, f"record 0.*token {token}"):
+                    logit_compare.compare(bad, bad)
+
     def test_masked_vocabulary_rows_contribute_zero_reference_mass(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
