@@ -1903,8 +1903,12 @@ class PromptTests(unittest.TestCase):
             systemone = scoring.prepare_systemone(
                 frontend, {"model": "test-model", "state": {}, **question}, **how
             )
+            score = frontend.prepare_score(
+                {"model": "test-model", "messages": [ASK], "labels": ["A", "B"]},
+                deadline=fixtures.FOREVER,
+            )
             tail = family.encode(tail)
-            for job in (judgment, systemone[0][2]):
+            for job in (judgment, systemone[0][2], score):
                 with self.subTest(tail=tail):
                     self.assertEqual(list(job.prompt_tokens[-len(tail) :]), tail)
                     self.assertEqual(len(job.score_tokens), 2)
@@ -2010,6 +2014,28 @@ class FlintPromptTests(unittest.TestCase):
             ),
             prompt,
         )
+
+    def test_score_labels_are_read_after_an_empty_think_block(self):
+        # As the judgments' slots, after the assistant prefix. One that opens the
+        # think block itself takes the empty block's place.
+        frontend = flint().frontend()
+        ids = frontend.tokenizer.convert_tokens_to_ids
+        body = {"model": "test-model", "messages": [ASK], "labels": ["A", "B"]}
+
+        def job(**fields):
+            return frontend.prepare_score(body | fields, deadline=fixtures.FOREVER)
+
+        bare, prefixed = job(), job(assistant_prefix="in")
+        prompt = list(bare.prompt_tokens)
+        self.assertEqual(
+            prompt[-3:], [ids("<|assistant|>"), ids("<think>"), ids("</think>")]
+        )
+        self.assertEqual(bare.score_tokens, tuple(map(ids, "AB")))
+        self.assertEqual(list(prefixed.prompt_tokens[: len(prompt)]), prompt)
+        self.assertGreater(len(prefixed.prompt_tokens), len(prompt))
+        own = list(job(assistant_prefix="<think>in</think>").prompt_tokens)
+        self.assertEqual(own[: len(prompt) - 1], prompt[:-1])
+        self.assertEqual(own.count(ids("<think>")), 1)
 
     def test_tokens_are_counted_without_an_image_placeholder(self):
         frontend = flint().frontend()

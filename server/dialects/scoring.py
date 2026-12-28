@@ -181,13 +181,7 @@ def encode_prompt(
             ),
         },
     )
-    # Past an empty reasoning block and the answer's opening frame, where the format has them, the model answers.
-    answer = ""
-    if chat_format.opens_own_reasoning:
-        answer += chat_format.think_open + chat_format.think_close
-    if chat_format.text_frames:
-        answer += chat_format.text_frames[0]
-    rendered += answer.removeprefix(chat_format.prompt_opens)
+    rendered += chat_format.answer_start
     head, tail = prompt_tokenizer.split(tokenizable(rendered))
     tail_ids = prompt_tokenizer.tokens(tail)
     ids = array("I", head + tail_ids)
