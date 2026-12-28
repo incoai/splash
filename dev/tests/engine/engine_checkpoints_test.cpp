@@ -6,6 +6,7 @@
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
+#include "TestWriteBudget.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
 
@@ -1595,6 +1596,163 @@ TEST(ReplannedPrefillClearsItsNewTail) {
   h.runUntilIdle();
   require(h.events.failedCount == 0 && !h.events.starts.empty() && h.events.starts.back() == 960,
           "the waiting request lost its shared prefix");
+}
+
+// A 64K prompt publishes SSD-only ordinary milestones at 16K/32K/48K with zero extra steady RAM, including across
+// multi-pass and windowed runs, so an edit at 49.5K resumes from 49,152 instead of 0.
+TEST(PeriodicSsdMilestonesServeMidPromptEditsWithoutRamGrowth) {
+  struct Case {
+    bool persistent;
+    uint32_t chunks;
+    bool windowed;
+  };
+  for (const Case run : {Case{false, 1, false}, Case{true, 1, false}, Case{false, 5, false}, Case{false, 1, true}}) {
+    test::EngineHarness h({.pages = 4096,
+                           .extentPages = 64,
+                           .engine = {.maxContext = 131072},
+                           .tier = test::TierOptions{.capacity = 8192,
+                                                     .transferLimit = 64,
+                                                     .bytesPerMillisecond = 1e6,
+                                                     .persistent = run.persistent},
+                           .lanes = 1,
+                           .shape = [chunks = run.chunks](Executor &e) {
+                             e.passes = chunks;
+                             e.groupRows = chunks * model::ExecutionLimits::prefillTokenBudget;
+                             e.streamedExperts = chunks > 1;
+                           },
+                           .window = run.windowed ? std::optional<CacheWindowPolicy>{{4, 2}} : std::nullopt});
+    h.model.offloadTier = OffloadControl::landing();
+    h.model.restoreControl->ready = true;
+    const std::vector<uint32_t> prompt = test::tokensFrom(1, 65537);
+    h.engine.submit(request(1, prompt));
+    uint64_t peakStateBytes = 0;
+    h.runUntil("64K prompt did not finish", [&] {
+      peakStateBytes = std::max(peakStateBytes, h.cache.snapshot().stateCache.bytes);
+      return idle(h.engine);
+    });
+    const StateCacheSnapshot after = h.cache.snapshot().stateCache;
+    require(after.bytes == 2 * State().bytes() && after.checkpointEntries == 1 && after.entries == 5 &&
+                after.offloads == 3 && after.diskBytes == 3 * State().bytes() &&
+                peakStateBytes <= (run.chunks > 1 ? 3 : 2) * State().bytes(),
+            "periodic SSD milestones grew steady RAM or published the wrong milestone count");
+    for (const uint32_t milestone : {16384U, 32768U, 49152U}) {
+      const std::vector<uint32_t> prefix(prompt.begin(), prompt.begin() + milestone + 1);
+      const CacheLookup hit = h.cache.lookup(prefix, {});
+      require(hit.resumeBoundary() == milestone && hit.state && hit.state->state()->residentBytes() == 0 &&
+                  !h.cache.stateResident(hit.state->kvBlock()) && !h.cache.checkpointState(hit.state->kvBlock()),
+              "milestone " + std::to_string(milestone) + " was not saved as an SSD-only ordinary state");
+      if (run.windowed) {
+        for (int step = 0; step < 64 && !h.cache.tailLanded(hit.state->kvBlock()); ++step) {
+          h.tier->complete();
+          static_cast<void>(h.cache.pollTransfers());
+        }
+        require(h.cache.tailLanded(hit.state->kvBlock()), "windowed milestone tail did not land");
+      }
+    }
+    require(h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 12289), {}).resumeBoundary() == 0 &&
+                h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 24577), {}).resumeBoundary() ==
+                    16384,
+            "milestones were published below 16K or closer than one milestone spacing");
+    if (run.persistent) {
+      for (int step = 0; step < 512 && !h.engine.flushRestorePoints(); ++step) {
+        h.tier->complete();
+        static_cast<void>(h.cache.pollTransfers());
+      }
+      require(h.engine.flushRestorePoints(), "persistent milestones did not flush durably");
+      for (const uint32_t milestone : {16384U, 32768U, 49152U}) {
+        const CacheLookup hit = h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + milestone + 1), {});
+        require(hit.state && h.cache.pointLanded(hit.state->kvBlock()), "persistent milestone chain did not land");
+      }
+    }
+    std::vector<uint32_t> edited(prompt.begin(), prompt.begin() + 49500);
+    edited.resize(50000, 999'999);
+    h.serve(request(2, edited));
+    require(h.events.starts.back() == 49152 && h.cache.snapshot().lookup.stateDiskHits >= 1 &&
+                h.events.completedCount == 2 && h.events.failedCount == 0,
+            "edit at 49.5K did not resume from the 48K SSD milestone");
+    h.cache.checkInvariants();
+  }
+}
+
+// Cancelling a 64K prefill while its 52K capture command is in flight keeps milestones up to 48K valid and leaves
+// everything past 48K absent.
+TEST(MidPrefillCancelAt52KLeaves48KMilestonesValidAndDeeperAbsent) {
+  test::EngineHarness h({.pages = 4096,
+                         .extentPages = 64,
+                         .engine = {.maxContext = 131072},
+                         .tier = test::TierOptions{.capacity = 8192, .transferLimit = 64},
+                         .lanes = 1});
+  h.model.offloadTier = OffloadControl::landing();
+  h.model.restoreControl->ready = true;
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 65537);
+  h.engine.submit(request(1, prompt));
+  h.runUntil("prefill did not commit 51200 tokens", [&] {
+    return h.model.requests.contains(1) && h.model.requests.at(1).position == 51200 && !h.engine.commandInFlight();
+  });
+  h.model.holdPrefillUntil = std::make_shared<std::atomic<bool>>(false);
+  require(h.tick() && h.engine.commandInFlight() && h.model.requests.at(1).position == 53248,
+          "52K capture command did not launch");
+  h.engine.cancel(1, h.now());
+  *h.model.holdPrefillUntil = true;
+  h.runUntilIdle();
+  require(h.engine.snapshot().cancelled == 1 && h.events.failedCount == 0, "mid-prefill cancel failed");
+  for (const uint32_t milestone : {16384U, 32768U}) {
+    const CacheLookup hit = h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + milestone + 1), {});
+    require(hit.resumeBoundary() == milestone && hit.state && !h.cache.stateResident(hit.state->kvBlock()),
+            "earlier SSD milestone was lost after cancel");
+  }
+  require(h.cache.lookup(prompt, {}).resumeBoundary() == 49152 &&
+              h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 53249), {}).resumeBoundary() ==
+                  49152,
+          "cancel at 52K exposed an uncommitted state past 48K or lost 48K");
+  h.model.holdPrefillUntil.reset();
+  std::vector<uint32_t> edited(prompt.begin(), prompt.begin() + 49500);
+  edited.resize(50000, 888'888);
+  h.serve(request(2, edited));
+  require(h.events.starts.back() == 49152 && h.engine.snapshot().completed == 1 &&
+              h.engine.snapshot().cancelled == 1 && h.events.reasons.at(1) == EngineFinishReason::Cancelled &&
+              h.events.failedCount == 0,
+          "follow-up after cancel did not resume from 48K");
+  h.cache.checkInvariants();
+}
+
+// A spent write budget or busy offload staging degrades milestone retirement cleanly to retireCheckpointState with zero
+// RAM or counter leak.
+TEST(MilestonesDegradeCleanlyWhenBudgetSpentOrStagingBusy) {
+  enum class Mode { SpentBudget, NoStaging, InFlightStaging };
+  for (const Mode mode : {Mode::SpentBudget, Mode::NoStaging, Mode::InFlightStaging}) {
+    test::WriteBudget budget;
+    if (mode == Mode::SpentBudget)
+      budget.spend();
+    test::EngineHarness h({.pages = 4096,
+                           .extentPages = 64,
+                           .engine = {.maxContext = 131072},
+                           .tier = test::TierOptions{.capacity = 8192, .transferLimit = 64},
+                           .lanes = 1,
+                           .writeBudget = mode == Mode::SpentBudget ? budget.budget : nullptr});
+    auto offload = std::make_shared<OffloadControl>(
+        OffloadControl{.ready = mode != Mode::InFlightStaging, .staging = mode != Mode::NoStaging});
+    h.model.offloadTier = offload;
+    const std::vector<uint32_t> prompt = test::tokensFrom(1, 65537);
+    h.serve(request(1, prompt));
+    const StateCacheSnapshot stats = h.cache.snapshot().stateCache;
+    const uint64_t expectedOffloads = mode == Mode::InFlightStaging ? 1 : 0;
+    require(stats.offloads == expectedOffloads && stats.evictions == 0 && stats.bytes == 2 * State().bytes() &&
+                stats.checkpointEntries == 1 && stats.checkpointBytes == State().bytes() &&
+                stats.entries == 2 + expectedOffloads && h.events.completedCount == 1 && h.events.failedCount == 0,
+            "milestone degradation leaked RAM or corrupted state counters");
+    if (mode == Mode::InFlightStaging) {
+      offload->ready = true;
+      require(h.cache.pollTransfers(), "in-flight milestone offload did not land");
+      require(h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 49500), {}).resumeBoundary() ==
+                  16384,
+              "busy staging did not keep only the 16K milestone while degrading 32K/48K");
+    } else {
+      require(h.cache.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 49500), {}).resumeBoundary() == 0,
+              "milestones were written despite spent budget or disabled staging");
+    }
+    h.cache.checkInvariants();
+  }
 }
 
 } // namespace

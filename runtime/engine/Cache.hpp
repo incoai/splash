@@ -552,6 +552,12 @@ public:
   [[nodiscard]] std::optional<CacheEvictionCandidate> cheaperIdlePoint(uint64_t requestId, uint64_t point) const;
   // False only while this publication is pinned.
   bool retireCheckpointState(StateCheckpoint checkpoint) noexcept { return states_.retireCheckpointState(checkpoint); }
+  // Offloads a disposable checkpoint as a disk-only ordinary milestone when spaced and staging is idle; else false.
+  [[nodiscard]] bool offloadCheckpoint(StateCheckpoint checkpoint);
+  // Whether `kvBlock` is spaced past any earlier ordinary state to save an SSD milestone.
+  [[nodiscard]] bool savesMilestone(uint64_t kvBlock) const;
+  // Token depth of the deepest ordinary state within one milestone spacing of the request's committed tip, else 0.
+  [[nodiscard]] uint32_t lastMilestoneTokens(uint64_t requestId) const;
   // Marks the request's published blocks from its `first` on as its reply's.
   void noteReply(uint64_t requestId, uint32_t first) {
     for (const std::vector<uint64_t> &chain = request(requestId).cachedBlocks; first < chain.size(); ++first)
@@ -581,6 +587,12 @@ public:
   // The least spacing allowed: closer, a claim waits on a write for nearly every history point it reaches.
   static constexpr uint32_t kSparseHistoryFloorTokens = 4096;
   void sparseHistory(uint32_t tokens) noexcept { sparseHistoryTokens_ = tokens; }
+  // Twice the sparse history spacing, at least 16,384 tokens.
+  [[nodiscard]] uint32_t milestoneSpacingTokens() const noexcept {
+    return static_cast<uint32_t>(std::clamp<uint64_t>(
+        2 * uint64_t{sparseHistoryTokens_}, 8 * model::ExecutionLimits::draftContextTokens,
+        std::numeric_limits<uint32_t>::max()));
+  }
 
   // Cheapest loss first, then what frees without a write. take() settles what lands once for all its steps.
   [[nodiscard]] std::string_view name() const noexcept override { return "cache"; }
@@ -1227,6 +1239,8 @@ private:
   mutable std::unordered_map<uint64_t, bool> history_;
   // The nearest point below the block, within the history spacing, whose copy stays; 0 for none.
   [[nodiscard]] uint64_t copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &gone = {}) const;
+  // Deepest ordinary state on `block`'s chain within `limit` pages of `block` (including `block` if `inclusive`).
+  [[nodiscard]] uint64_t ordinaryAbove(uint64_t block, uint32_t limit, bool inclusive) const;
   void dropKept() const;
   [[nodiscard]] bool keptHistory(uint64_t block) const;
   // A reply's end that no later prompt has rendered through.
@@ -1236,6 +1250,8 @@ private:
   bool quotaGaveUpState_ = false;
   // Points whose tail's window parts are still to be written; each is kept until they land or the tier refuses one.
   std::unordered_set<uint64_t> windowsAhead_;
+  // Milestone checkpoint currently offloading before its successor is published; priced as superseded history.
+  uint64_t retiringMilestone_ = 0;
   uint32_t sparseHistoryTokens_ = kSparseHistoryTokens;
   CacheAdoption adoption_;
   std::shared_ptr<model::DiskBudget> diskBudget_;

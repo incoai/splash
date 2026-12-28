@@ -682,15 +682,26 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     captures.push_back({tokens, taken.recycled});
     return true;
   };
+  const uint32_t milestoneSpacing = cache_.milestoneSpacingTokens();
+  const bool tracksMilestones = cache_.takesCacheWrites();
+  uint32_t lastSaved = tracksMilestones ? cache_.lastMilestoneTokens(active.request.id) : 0;
+  if (tracksMilestones && active.latestCheckpoint && !checkpointShared(active) &&
+      cache_.savesMilestone(active.latestCheckpoint.kvBlock))
+    lastSaved = std::max(lastSaved, cache_.stateDepth(active.latestCheckpoint.kvBlock));
   for (size_t index = active.stateBoundaryCursor;
        index < boundaries.size() && boundaries[index].tokens <= end; ++index) {
     const uint32_t tokens = boundaries[index].tokens;
-    // A checkpoint on the way to a state that retires it is not captured.
-    const bool passed = boundaries[index].disposable && index + 1 < boundaries.size() &&
+    const bool milestone =
+        tracksMilestones && boundaries[index].disposable && tokens >= lastSaved &&
+        tokens - lastSaved >= milestoneSpacing;
+    // A checkpoint on the way to a state that retires it is not captured, unless it saves a milestone.
+    const bool passed = boundaries[index].disposable && !milestone && index + 1 < boundaries.size() &&
                         boundaries[index + 1].tokens <= end &&
                         !keepsCheckpoint(active, boundaries[index + 1]);
     if (!passed && !reserve(index))
       return tokens - start;
+    if (!passed && (!boundaries[index].disposable || milestone))
+      lastSaved = tokens;
     if (tokens == end)
       break;
     // A refusal only ends the command here. The lane takes this KV anyway, so the host judges it as growth.

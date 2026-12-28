@@ -1272,10 +1272,17 @@ bool Engine::checkpointPinned(const Request &active) const {
   return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
 }
 
-bool Engine::retireCheckpoint(Request &active) {
+bool Engine::retireCheckpoint(Request &active, double now) {
   // A lane's own replacement must not retire the recovery point of a peer.
-  if (!checkpointShared(active) && !cache_.retireCheckpointState(active.latestCheckpoint))
-    return false;
+  if (!checkpointShared(active)) {
+    const StateCheckpoint point = active.latestCheckpoint;
+    if (cache_.offloadCheckpoint(point)) {
+      if (cache_.persistent())
+        writeBehind_.published(point.kvBlock, cache_.stateDepth(point.kvBlock), now, true);
+    } else if (!cache_.retireCheckpointState(point)) {
+      return false;
+    }
+  }
   active.latestCheckpoint = {};
   return true;
 }
@@ -1380,7 +1387,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       const uint64_t held = active.latestCheckpoint.kvBlock;
       const bool gives = cache_.stateResident(held) && !cache_.stateWriting(held);
       if (!keeps && gives)
-        static_cast<void>(retireCheckpoint(active));
+        static_cast<void>(retireCheckpoint(active, now));
       // A replay point first lets the ledger take a cheaper idle state.
       bool spared = false;
       const auto attempt = [&] {
@@ -1390,7 +1397,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
           const Need refusal = governor().need(active.claim.id);
           spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
                    cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
-          if (!spared && retireCheckpoint(active))
+          if (!spared && retireCheckpoint(active, now))
             state = model_.snapshot(active.request.id);
         }
         return StateBuffers{.ok = state != nullptr};
@@ -1427,7 +1434,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       cache_.checkpointState(passed.kvBlock) == passed && cache_.stateDepth(passed.kvBlock) <= active.callAt)
     cache_.markReply(passed, StateCache::Reply::Opportunistic, true);
   else if (!keeps)
-    static_cast<void>(retireCheckpoint(active));
+    static_cast<void>(retireCheckpoint(active, now));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
   if (objective.tokens == headBoundary(active))
