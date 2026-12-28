@@ -1642,6 +1642,53 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
   return true;
 }
 
+bool ExpertStore::loanReturned() const {
+  const std::lock_guard lock(impl_->mutex);
+  if (impl_->released || !impl_->failure.empty()) return false;
+  return std::ranges::any_of(impl_->sizes, [](const Impl::Size &size) {
+    return size.chunkLayout.loanChunks < size.withLoan.loanChunks;
+  });
+}
+
+bool ExpertStore::reclaimLoan(const metal::AllocationAdmission &admit) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!impl.mayShrink()) return false;
+  if (std::ranges::none_of(impl.sizes, [](const Impl::Size &size) {
+        return size.chunkLayout.loanChunks < size.withLoan.loanChunks;
+      }))
+    return true;
+  std::vector<metal::MetalBuffer> missing;
+  uint64_t restoredBytes = 0;
+  for (const Impl::Size &size : impl.sizes)
+    for (uint32_t chunk = size.chunks.liveChunks(); chunk < size.withLoan.floorChunks; ++chunk) {
+      missing.push_back(size.buffers[chunk]);
+      restoredBytes += size.buffers[chunk].sizeBytes();
+    }
+  // Restore every missing chunk before mutating any layout, so a refusal keeps the store valid without the loan.
+  if (!missing.empty()) {
+    try {
+      impl.backend.restoreMemory(missing, admit, "the expert loan");
+    } catch (const metal::MetalAllocationError &) {
+      return false;
+    }
+  }
+  for (Impl::Size &size : impl.sizes) {
+    size.chunkLayout = size.withLoan;
+    if (size.chunks.liveChunks() < size.chunkLayout.floorChunks) {
+      size.recycling.resize(size.chunkLayout.first(size.chunkLayout.floorChunks));
+      size.chunks.keep(size.chunkLayout.floorChunks);
+    }
+  }
+  impl.countBounds();
+  impl.countLive();
+  impl.publish();
+  logLine("Expert store reclaimed its loan of ", impl.counters.loanBytes >> 20, " MiB (", restoredBytes >> 20,
+          " MiB restored); ", impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ",
+          impl.counters.slots, " slots.");
+  return true;
+}
+
 metal::AllocationResult ExpertStore::growTowardCap(const metal::AllocationAdmission &admit) {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;

@@ -46,6 +46,14 @@ metal::AllocationResult WeightImages::loadDeferred(const metal::AllocationAdmiss
   return {};
 }
 
+uint64_t WeightImages::releaseDeferred() {
+  if (!deferredHeld()) return 0;
+  const uint64_t bytes = images_.back().buffer.allocatedBytes();
+  backend_->releaseMemory(images_.back().buffer);
+  deferral_ = Deferral::Waits;
+  return bytes;
+}
+
 WeightImages::~WeightImages() { static_cast<void>(endWrite()); }
 
 std::exception_ptr WeightImages::endWrite() {

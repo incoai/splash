@@ -4913,4 +4913,86 @@ TEST(KvChainAndItsCheckpointLeaveTogether) {
           "the next turn did not start where its chain and its state both reach");
 }
 
+// collectLandings tracks idle vision weights and runs reclaimIdleVision under a Floor scope both while fully idle
+// and between commands of text traffic, passing reclaimLoan=false only under Critical pressure and skipping released
+// weights.
+TEST(ControlPassReclaimsIdleVisionUnderFloorScope) {
+  struct StubWeights final : model::WeightMemory {
+    bool isReleased = false;
+    bool released() const noexcept override { return isReleased; }
+    void release() override { isReleased = true; }
+    bool restore(const metal::AllocationAdmission &) override {
+      isReleased = false;
+      return true;
+    }
+  } weights;
+  test::HarnessOptions options;
+  options.memory = test::FakeMemory::Config{};
+  options.limits = {.limitBytes = 1024 * 4096};
+  options.engine.weights = WeightResidencyConfig{.weights = &weights, .admit = test::admitAll};
+  test::EngineHarness harness(std::move(options));
+  std::optional<double> idleSince;
+  bool visionHeld = true, loanReturned = true;
+  uint32_t reclaimCalls = 0;
+  std::vector<bool> reclaimLoanArgs;
+  harness.model.wantsVisionReclaimHook = [&](double now) {
+    if (!visionHeld && !loanReturned) {
+      idleSince.reset();
+      return false;
+    }
+    if (!idleSince) idleSince = now;
+    return now - *idleSince >= model::Model::kVisionIdleMilliseconds;
+  };
+  harness.model.reclaimIdleVisionHook = [&](double, bool reclaimLoan) {
+    ++reclaimCalls;
+    reclaimLoanArgs.push_back(reclaimLoan);
+    // Must execute inside an active MemoryGovernor::Scope so unheldAdmission() does not throw.
+    const metal::AllocationAdmission admit = harness.governor->unheldAdmission();
+    if (visionHeld) visionHeld = false;
+    if (reclaimLoan && loanReturned) {
+      require(static_cast<bool>(admit(4096, [] {})), "unheldAdmission was refused inside Floor scope");
+      loanReturned = false;
+    }
+    return true;
+  };
+
+  // Fully idle server: timer starts on first collectLandings, fires at +60s; Critical defers loan, Warning reclaims.
+  harness.engine.collectLandings(1'000.0);
+  harness.engine.collectLandings(60'999.0);
+  require(reclaimCalls == 0 && visionHeld && loanReturned, "idle vision reclaimed before 60s elapsed");
+  harness.setPressure(MemoryPressure::Critical);
+  harness.engine.collectLandings(61'000.0);
+  require(reclaimCalls == 1 && reclaimLoanArgs.back() == false && !visionHeld && loanReturned,
+          "Critical control pass did not release vision while deferring loan reclaim");
+  harness.setPressure(MemoryPressure::Warning);
+  harness.engine.collectLandings(61'500.0);
+  require(reclaimCalls == 2 && reclaimLoanArgs.back() == true && !visionHeld && !loanReturned,
+          "Warning control pass did not reclaim the deferred expert loan under a Floor scope");
+
+  // Released weights skip vision reclaim entirely.
+  visionHeld = true;
+  loanReturned = true;
+  idleSince.reset();
+  require(harness.engine.releaseWeights() && !harness.engine.weightsHeld(), "weights did not release");
+  harness.engine.collectLandings(100'000.0);
+  harness.engine.collectLandings(200'000.0);
+  require(reclaimCalls == 2, "collectLandings invoked vision reclaim while weights were released");
+  weights.isReleased = false;
+
+  // Active text-only traffic between commands (!idle() && !commandInFlight()) also triggers vision reclaim at +60s.
+  harness.setPressure(MemoryPressure::Normal);
+  harness.model.decodeFinishes = false;
+  EngineRequest text = harness.request(1, {1, 2, 3});
+  text.maxNewTokens = 10;
+  text.deadlineMilliseconds = 1e9;
+  harness.engine.submit(std::move(text));
+  harness.advanceTo(300'000.0);
+  require(harness.tick() && harness.tick() && !harness.engine.idle() && !harness.engine.commandInFlight(),
+          "text request did not stay active between commands");
+  harness.engine.collectLandings(300'000.0);
+  harness.engine.collectLandings(360'000.0);
+  require(reclaimCalls == 3 && reclaimLoanArgs.back() == true && !visionHeld && !loanReturned,
+          "vision reclaim did not fire between commands during text-only serving");
+}
+
 } // namespace

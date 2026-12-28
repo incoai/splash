@@ -23,6 +23,8 @@ public:
   [[nodiscard]] uint64_t imageStartBytes(const ModelRequest &request) const override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] bool readIdle() override;
+  [[nodiscard]] bool wantsVisionReclaim(double nowMilliseconds) override;
+  [[nodiscard]] bool reclaimIdleVision(double nowMilliseconds, bool reclaimLoan = true) override;
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes) const override;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override;
   [[nodiscard]] WeightMemory *stepScratch() noexcept override;

@@ -900,6 +900,19 @@ public:
   }
   // Reads a little for later requests; false once nothing is left to read.
   [[nodiscard]] virtual bool readIdle() { return false; }
+  // Idle time after the last image encode before deferred vision weights return to the expert loan.
+  static constexpr double kVisionIdleMilliseconds = 60'000.0;
+  // Tracks idle vision weights on `nowMilliseconds` and returns whether they are ready to be reclaimed now.
+  [[nodiscard]] virtual bool wantsVisionReclaim(double nowMilliseconds) {
+    static_cast<void>(nowMilliseconds);
+    return false;
+  }
+  // Releases idle deferred vision weights and, when `reclaimLoan`, takes the expert loan back into the floor.
+  [[nodiscard]] virtual bool reclaimIdleVision(double nowMilliseconds, bool reclaimLoan = true) {
+    static_cast<void>(nowMilliseconds);
+    static_cast<void>(reclaimLoan);
+    return false;
+  }
   // Stable for the model's lifetime.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
   // Holds nothing between requests, so the engine may release it while idle. Null if the model keeps its own.

@@ -1176,6 +1176,13 @@ void Engine::collectLandings(double now) {
   spillLanded(true);
   if (idle() && now - idleSinceMilliseconds_ >= kIdleTrimMilliseconds)
     static_cast<void>(model_.releaseIdleBuffers(true));
+  if (weightsHeld() && model_.wantsVisionReclaim(now)) {
+    ClaimHandle claim;
+    claim.governor = &governor();
+    claim.id = governor().ledger().open({.cls = ClaimClass::Floor, .timing = NeedTiming::Immediate});
+    const MemoryGovernor::Scope scope(governor(), claim.id);
+    static_cast<void>(model_.reclaimIdleVision(now, governor().admits(ClaimClass::Floor)));
+  }
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
   governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
   // A host pass may spare the last paid reply until a request arrives.
