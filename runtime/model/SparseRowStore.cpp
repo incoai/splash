@@ -72,7 +72,7 @@ uint64_t nanosecondsSince(Clock::time_point start) {
 } // namespace
 
 uint64_t SparseRowStore::cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcept {
-  return rows * rowBytes + SlotIndex<uint32_t>::bytesFor(rows) + SlotLinks::bytesFor(rows);
+  return rows * rowBytes + SlotIndex<uint32_t>::bytesFor(rows) + SlotLinks::bytesFor(rows) + rows;
 }
 
 uint64_t SparseRowStore::workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept {
@@ -99,13 +99,16 @@ struct SparseRowStore::Impl {
   std::unique_ptr<RowReader> reader;
   SparseRowStoreOptions options;
 
-  // The cache: slots of rows, of which the first recency.count hold one.
+  // S3-FIFO: 10% small queue filters one-hit scans, 90% main queue keeps hot rows with 2-bit frequency.
+  static constexpr uint8_t kInMain = 4u, kPrefetched = 8u;
   mutable std::mutex cacheMutex;
   uint32_t capacity = 0;
+  uint32_t smallTarget = 1;
   std::unique_ptr<uint8_t[]> rows;
   SlotIndex<uint32_t> cache;
   SlotLinks links;
-  SlotOrder recency;
+  SlotOrder small, main;
+  std::vector<uint8_t> meta; // bits 0..1: 2-bit freq (0..3), bit 2: kInMain, bit 3: kPrefetched
   uint64_t evictions = 0;
 
   // The prefetches that have not ended, and their rows that no stage has asked for.
@@ -136,29 +139,65 @@ struct SparseRowStore::Impl {
     const uint64_t working = workingBytes(table.rowBytes, options.prefetchRows, options.stageRows);
     capacity = cacheBytes > working ? static_cast<uint32_t>(cacheRowsFor(cacheBytes - working, table.rowBytes)) : 0;
     if (!capacity) throw std::invalid_argument("the row cache holds no row of " + table.name);
+    smallTarget = std::max<uint32_t>(1u, capacity / 10u);
     rows = std::make_unique_for_overwrite<uint8_t[]>(uint64_t{capacity} * table.rowBytes);
     cache.resize(capacity);
     links.resize(capacity);
+    meta.assign(capacity, 0u);
   }
 
-  // Both need cacheMutex held.
-  void touch(uint32_t slot) noexcept {
-    links.unlink(recency, slot);
-    links.append(recency, slot);
+  // All need cacheMutex held.
+  void touch(uint32_t slot, uint8_t bump = 1u) noexcept {
+    if (meta[slot] & kPrefetched) {
+      meta[slot] &= static_cast<uint8_t>(~kPrefetched);
+      if (bump <= 1u) return;
+      --bump;
+    }
+    const uint8_t freq = meta[slot] & 3u;
+    const uint8_t next = static_cast<uint8_t>(std::min<uint32_t>(3u, freq + bump));
+    meta[slot] = static_cast<uint8_t>((meta[slot] & ~3u) | next);
   }
-  void insert(uint32_t id, const uint8_t *bytes) noexcept {
-    uint32_t slot = cache.find(id);
-    if (slot != kNoSlot) return touch(slot);
-    if (recency.count < capacity) {
-      slot = recency.count;
-    } else {
-      slot = recency.head;
-      links.unlink(recency, slot);
+  uint32_t evictSlot() noexcept {
+    for (;;) {
+      if (small.count > 0 && (small.count >= smallTarget || main.count == 0)) {
+        const uint32_t slot = small.head;
+        links.unlink(small, slot);
+        if ((meta[slot] & 3u) > 0u) {
+          meta[slot] = kInMain; // promote to main with freq 0
+          links.append(main, slot);
+          continue;
+        }
+        cache.erase(slot);
+        ++evictions;
+        return slot;
+      }
+      const uint32_t slot = main.head;
+      links.unlink(main, slot);
+      if ((meta[slot] & 3u) > 0u) {
+        --meta[slot];
+        links.append(main, slot);
+        continue;
+      }
       cache.erase(slot);
       ++evictions;
+      return slot;
+    }
+  }
+  void insert(uint32_t id, const uint8_t *bytes, uint8_t initialFreq = 0u, bool prefetched = false) noexcept {
+    uint32_t slot = cache.find(id);
+    if (slot != kNoSlot) {
+      touch(slot, static_cast<uint8_t>(1u + initialFreq));
+      return;
+    }
+    const uint32_t total = small.count + main.count;
+    if (total < capacity) {
+      slot = total;
+    } else {
+      slot = evictSlot();
     }
     cache.insert(id, slot);
-    links.append(recency, slot);
+    meta[slot] = static_cast<uint8_t>(std::min<uint8_t>(initialFreq, 3u) | (prefetched ? kPrefetched : 0u));
+    links.append(small, slot);
     std::memcpy(slotRow(slot), bytes, table.rowBytes);
   }
 
@@ -194,11 +233,13 @@ struct SparseRowStore::Impl {
 
   void readAhead(uint32_t id) {
     if (cached(id)) return;
-    std::vector<uint8_t> row(table.rowBytes);
-    static_cast<void>(readRow(id, row.data()));
+    alignas(16) std::array<uint8_t, 512> stackRow;
+    std::vector<uint8_t> heapRow;
+    uint8_t *dst = table.rowBytes <= stackRow.size() ? stackRow.data() : (heapRow.resize(table.rowBytes), heapRow.data());
+    static_cast<void>(readRow(id, dst));
     prefetchRead.fetch_add(1, std::memory_order_relaxed);
     const std::lock_guard lock(cacheMutex);
-    insert(id, row.data());
+    insert(id, dst, 0u, true);
   }
   // Runs on the thread that ended the last row. One that could not be read is dropped, as a prefetch is only a hint.
   void endPrefetch(std::span<const uint32_t> ids, const SsdReaders::Batch &batch) {
@@ -263,6 +304,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   if (s.poisoned.load(std::memory_order_acquire)) s.throwPoisoned();
 
   SlotIndex<uint32_t> distinct(static_cast<uint32_t>(ids.size()));
+  std::vector<uint8_t> repeats(ids.size(), 0u);
   uint32_t unique = 0;
   for (size_t i = 0; i < ids.size(); ++i) {
     const uint32_t id = ids[i];
@@ -270,6 +312,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
       throw SparseRowError("row " + std::to_string(id) + " is past the end of " + s.table.name);
     slots[i] = distinct.insert(id, unique);
     if (slots[i] == unique) ++unique;
+    else if (repeats[slots[i]] < 3u) ++repeats[slots[i]];
   }
 
   {
@@ -290,7 +333,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
         continue;
       }
       std::memcpy(staged(u), s.slotRow(slot), rowBytes);
-      s.touch(slot);
+      s.touch(slot, static_cast<uint8_t>(1u + repeats[u]));
     }
   }
 
@@ -316,7 +359,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   s.count(tally);
   {
     const std::lock_guard lock(s.cacheMutex);
-    for (const uint32_t u : missing) s.insert(distinct.key(u), staged(u));
+    for (const uint32_t u : missing) s.insert(distinct.key(u), staged(u), repeats[u]);
   }
 
   SparseRowStageResult result;
@@ -390,7 +433,7 @@ SparseRowStats SparseRowStore::stats() const {
   result.cacheCapacityRows = s.capacity;
   {
     const std::lock_guard lock(s.cacheMutex);
-    result.cachedRows = s.recency.count;
+    result.cachedRows = s.small.count + s.main.count;
     result.evictions = s.evictions;
   }
   for (uint32_t use = 0; use < kSparseRowUses; ++use) {

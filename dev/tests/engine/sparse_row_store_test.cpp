@@ -190,18 +190,34 @@ void stagesExactRowsOnce() {
   require(stats.uses[1].stages == 300 && !stats.poisoned, "stage statistics are wrong");
 }
 
-void evictsLeastRecentlyUsed() {
+void evictsScanAndColdRows() {
   Fixture f(1000, 100, 2);
-  std::vector<uint32_t> first(100), second(50), third(50);
-  for (uint32_t i = 0; i < 100; ++i) first[i] = i;
-  for (uint32_t i = 0; i < 50; ++i) second[i] = 100 + i, third[i] = 50 + i;
-  require(f.stage(first).readRows == 100, "a cold stage hit");
-  require(f.stage(first).hitRows == 100, "a warm stage missed");
-  require(f.stage(second).readRows == 50, "new rows hit");
-  // 0..49 were the least recently used, 50..99 stay.
-  require(f.stage(third).hitRows == 50, "recently used rows were evicted");
-  require(f.stage({0, 1, 2}).readRows == 3, "least recently used rows were kept");
-  require(f.store->stats().evictions == 53, "evictions are miscounted");
+  std::vector<uint32_t> hot(80), scan(200);
+  for (uint32_t i = 0; i < hot.size(); ++i) hot[i] = i;
+  for (uint32_t i = 0; i < scan.size(); ++i) scan[i] = 100 + i;
+  require(f.stage(hot).readRows == hot.size(), "a cold stage hit");
+  require(f.stage(hot).hitRows == hot.size(), "a warm stage missed");
+  require(f.stage(scan).readRows == scan.size(), "new scan rows hit");
+  // Hot rows (seen twice) survive the 200-row one-hit cold scan inside the 100-row cache.
+  const SparseRowStageResult after = f.stage(hot);
+  require(after.hitRows >= (hot.size() * 95) / 100,
+          "S3-FIFO evicted too many hot rows during cold scan: " + std::to_string(after.hitRows));
+  const SparseRowStats stats = f.store->stats();
+  require(stats.cachedRows == 100 && stats.evictions == 180 + after.readRows,
+          "S3-FIFO cache count or evictions are miscounted");
+}
+
+void s3FifoResistsPrefillScanOnZipf() {
+  Fixture f(2000, 100, 2);
+  std::vector<uint32_t> hot(60), prefill(500);
+  for (uint32_t i = 0; i < hot.size(); ++i) hot[i] = i;
+  for (uint32_t i = 0; i < prefill.size(); ++i) prefill[i] = 500 + i;
+  require(f.stage(hot).readRows == hot.size(), "initial hot load missed unexpectedly");
+  require(f.stage(hot).hitRows == hot.size(), "hot warm-up did not hit");
+  require(f.stage(prefill, SparseRowUse::Prefill).readRows == prefill.size(), "prefill scan unexpectedly hit");
+  const SparseRowStageResult retained = f.stage(hot);
+  require(retained.hitRows >= (hot.size() * 90) / 100,
+          "S3-FIFO lost hot working set during prefill scan: " + std::to_string(retained.hitRows));
 }
 
 void retriesOnceThenPoisons() {
@@ -619,7 +635,8 @@ int main() {
       const splash::test::TemporaryDirectory directory("sparse-row-store");
       cacheBytesHoldTheirRows();
       stagesExactRowsOnce();
-      evictsLeastRecentlyUsed();
+      evictsScanAndColdRows();
+      s3FifoResistsPrefillScanOnZipf();
       retriesOnceThenPoisons();
       aWrittenSourcePoisons();
       aWriteDuringReadsCachesNothing();
