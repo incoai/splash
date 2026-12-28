@@ -86,6 +86,43 @@ SsdReaders::~SsdReaders() {
 }
 
 void SsdReaders::run(size_t count, const Task &task, Tally *tally) {
+  if (count == 0) {
+    if (tally) *tally = {};
+    return;
+  }
+  if (count == 1) {
+    struct InlineGuard final {
+      SsdReaders &self;
+      explicit InlineGuard(SsdReaders &self) : self(self) {
+        self.running_->fetch_add(1, std::memory_order_acq_rel);
+      }
+      ~InlineGuard() {
+        bool background = false;
+        {
+          const std::lock_guard lock(self.mutex_);
+          self.running_->fetch_sub(1, std::memory_order_acq_rel);
+          background = !self.background_.empty();
+        }
+        if (background) self.wake_.notify_all();
+      }
+    } guard(*this);
+    Tally local{};
+    std::exception_ptr failure;
+    try {
+      task(0);
+    } catch (...) {
+      ++local.retries;
+      try {
+        task(0);
+      } catch (...) {
+        ++local.failures;
+        failure = std::current_exception();
+      }
+    }
+    if (tally) *tally = local;
+    if (failure) std::rethrow_exception(failure);
+    return;
+  }
   const std::shared_ptr<Batch> batch = runBatch(count, task);
   if (tally) *tally = batch->tally();
   if (const std::exception_ptr failure = batch->failure()) std::rethrow_exception(failure);
