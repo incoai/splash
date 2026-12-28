@@ -538,8 +538,11 @@ These tiles of `LinearTile` run every quantized projection:
   chunk runs one dispatch a format: macOS 27.3 compiles the kernel of several to
   code that takes 12 to 28% longer on an M6.
 
-Except for the bf16 prefill tile, a tile may split the inputs of a projection
-among threadgroups when its grid would leave cores idle. The last partition to
+A tile may split the inputs of a projection among threadgroups when its grid
+would leave cores idle. The bf16 prefill tile does so on Apple9 alone, for plain
+projections of few columns, in as many partitions at every row count, so that a
+row keeps its bits in every chunk (`ops::prefillSplits`): on an 80-core M3 Ultra
+a chunk of 256 tokens of Flash-Next took 13% less time. The last partition to
 finish adds the partial sums (`kernels/common/split_reduce.h`). Every thread
 fences before its threadgroup counts itself as arrived, and again before it
 reads: a barrier orders memory for its own threadgroup alone.
