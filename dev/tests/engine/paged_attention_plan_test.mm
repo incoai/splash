@@ -1006,8 +1006,9 @@ ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &
     if (how.laneParts) lanes.lanePartPages = 0, lanes.int8QueriesFromPages = 1;
     return lanes;
   }
+  const GpuClass gpuClass = backend.capabilities().gpuClass();
   ops::AttentionCalibration row = test::onCores(
-      backend.capabilities().gpuClass() == GpuClass::Apple9 ? ops::kApple9Attention : kApple10Row, how.cores);
+      gpuClass == GpuClass::Apple9 || gpuClass == GpuClass::Apple8 ? ops::kApple9Attention : kApple10Row, how.cores);
   if (how.whole) {
     row.cores = kManyCores;
     row.chunkPassBytes = 0;
@@ -2473,6 +2474,7 @@ void blockListsMatchMasks(metal::MetalBackend &backend) {
 // Each buffer at its extent, and refused one element short.
 void ropeExtents(metal::MetalBackend &backend) {
   constexpr RopeTableParams rows{37, 24, 1.0F};
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   test::requireExtents(backend,
                        std::initializer_list<test::BufferExtent>{
                            {0, rows.target_rows * 3 * 4, 4, "target RoPE position"},
@@ -2484,7 +2486,8 @@ void ropeExtents(metal::MetalBackend &backend) {
                            {6, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE cosine"},
                            {7, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE sine"}},
                        [&](metal::CommandGraph &graph, const std::vector<metal::MetalBuffer> &b) {
-                         ops::RoPE::addTables(graph, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], rows, 2048);
+                         ops::RoPE::addTables(graph, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], rows, 2048,
+                                              SPLASH_TARGET_ROPE_PAIRS, precise);
                        });
   test::requireExtents(backend,
                        std::initializer_list<test::BufferExtent>{
@@ -2492,7 +2495,7 @@ void ropeExtents(metal::MetalBackend &backend) {
                            {1, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE cosine"},
                            {2, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE sine"}},
                        [&](metal::CommandGraph &graph, const std::vector<metal::MetalBuffer> &b) {
-                         ops::RoPE::addDraftRangeTables(graph, b[0], b[1], b[2], rows.draft_rows, 6130, 2048);
+                         ops::RoPE::addDraftRangeTables(graph, b[0], b[1], b[2], rows.draft_rows, 6130, 2048, precise);
                        });
 }
 
@@ -2500,6 +2503,8 @@ void ropeExtents(metal::MetalBackend &backend) {
 void ropeRangeMatchesPositions(metal::MetalBackend &backend) {
   const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
   constexpr uint32_t kMaximumRows = 2048;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
+  const bool apple7Or8 = backend.capabilities().appleGpuFamily < 9;
   const metal::MetalBuffer inverse = buffer(SPLASH_DRAFT_ROPE_PAIRS * 4);
   auto *frequencies = static_cast<float *>(inverse.contents());
   for (uint32_t pair = 0; pair < SPLASH_DRAFT_ROPE_PAIRS; ++pair)
@@ -2516,8 +2521,15 @@ void ropeRangeMatchesPositions(metal::MetalBackend &backend) {
     metal::CommandGraph graph;
     ops::RoPE::addTables(graph, targetPositions, draftPositions,
                          buffer(SPLASH_TARGET_ROPE_PAIRS * 4), inverse, targetTable,
-                         buffer(SPLASH_TARGET_ROPE_PAIRS * 4), cosine, sine, {1, rows, 1.0F}, kMaximumRows);
-    ops::RoPE::addDraftRangeTables(graph, inverse, rangeCosine, rangeSine, rows, start, kMaximumRows);
+                         buffer(SPLASH_TARGET_ROPE_PAIRS * 4), cosine, sine, {1, rows, 1.0F}, kMaximumRows,
+                         SPLASH_TARGET_ROPE_PAIRS, precise);
+    ops::RoPE::addDraftRangeTables(graph, inverse, rangeCosine, rangeSine, rows, start, kMaximumRows, precise);
+    require(graph.dispatches().size() == 2 &&
+                graph.dispatches()[0].pipelineName ==
+                    (apple7Or8 ? "rope_build_tables_precise" : "rope_build_tables") &&
+                graph.dispatches()[1].pipelineName ==
+                    (apple7Or8 ? "rope_build_draft_range_tables_precise" : "rope_build_draft_range_tables"),
+            "draft RoPE capture and restore chose the wrong table pipelines");
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     require(std::memcmp(cosine.contents(), rangeCosine.contents(), tableBytes) == 0 &&
                 std::memcmp(sine.contents(), rangeSine.contents(), tableBytes) == 0,
@@ -2538,6 +2550,7 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
   const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
   constexpr uint32_t kPairs = SPLASH_TARGET_ROPE_PAIRS, kMaximumRows = 2048;
   constexpr uint32_t kLast = kv::kMaximumLogicalTokens - 1;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   const std::vector<std::array<uint32_t, 3>> positions{
       {0, 0, 0}, {1, 1, 1}, {4097, 4097, 4097}, {262143, 262143, 262143}, {262144, 262144, 262144},
       {700001, 699990, 699995}, {kLast - 7, kLast - 7, kLast - 7}, {kLast, kLast, kLast}};
@@ -2555,9 +2568,9 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
                                              buffer(tableBytes)};
     metal::CommandGraph graph;
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, tables[0], tables[1], draft, draft,
-                         {rows, 0, 1.0F}, kMaximumRows);
+                         {rows, 0, 1.0F}, kMaximumRows, SPLASH_TARGET_ROPE_PAIRS, precise);
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, tables[2], tables[3], draft, draft,
-                         {rows, 0, factor}, kMaximumRows);
+                         {rows, 0, factor}, kMaximumRows, SPLASH_TARGET_ROPE_PAIRS, precise);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const auto value = [&](uint32_t table, uint32_t element) {
       return static_cast<const float *>(tables[table].contents())[element];
@@ -3183,6 +3196,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     if (format == kv::Format::Int8) checkPackedGate(backend, heads, layout, step);
   }
   if (!selectsBlocks(layout) && heads / layout.kvHeads % 8 == 0 &&
+      backend.capabilities().gpuClass() != GpuClass::Apple8 &&
       backend.capabilities().gpuClass() != GpuClass::Apple9)
     checkPackedLanes(backend, heads, layout, ops::StepKind::Decode, true);
   if (selectsBlocks(layout)) {

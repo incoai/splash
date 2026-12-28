@@ -104,9 +104,13 @@ std::string at(const test::TimingProfile &profile) {
 class Sim {
 public:
   explicit Sim(const test::TimingProfile &profile, model::CommandLimits commandLimits = limits(),
-               double decodeShare = kDecodeShare, std::function<double()> residentShare = {}, double gap = kGap)
+               double decodeShare = kDecodeShare, std::function<double()> residentShare = {}, double gap = kGap,
+               double isolatedPrefillMilliseconds = std::numeric_limits<double>::infinity())
       : work(profile, std::move(residentShare)), commandLimits(reported(profile, commandLimits)),
-        scheduler({.decodeShare = decodeShare, .decodeGapMilliseconds = gap}, this->commandLimits, work) {}
+        scheduler({.decodeShare = decodeShare,
+                   .decodeGapMilliseconds = gap,
+                   .isolatedPrefillMilliseconds = isolatedPrefillMilliseconds},
+                  this->commandLimits, work) {}
 
   test::TimedWork work;
   model::CommandLimits commandLimits;
@@ -2744,6 +2748,18 @@ TEST(EqualPromptsFinishInArrivalOrder) {
   require(sim.scheduler.phase(1) == Phase::Decode, "the oldest prompt did not end in three commands");
   sim.scheduler.cancel(1);
   require(sim.plan().items[0].requestId == 2, "the next oldest equal prompt did not lead once the oldest's ended");
+}
+
+// A lane alone keeps its prefill commands inside isolatedPrefillMilliseconds.
+TEST(ALoneLaneKeepsItsCommandsInsideTheIsolatedBound) {
+  Sim sim(test::kDense27B, limits(), 0.0, {}, kGap, 1.0);
+  sim.lane(1, 0, 5000);
+  const BatchPlan first = sim.plan();
+  require(first.items[0].tokenCount <= 512, "the first command was not the bound's seed rows");
+  sim.run(first);
+  const BatchPlan second = sim.plan();
+  require(second.items[0].tokenCount < first.items[0].tokenCount,
+          "the isolated prefill bound did not shorten the next command");
 }
 
 // A higher priority's commands do not age a lower one: once they end, a later shorter lane of its priority still leads.

@@ -135,7 +135,7 @@ std::string embeddingDigest(const std::vector<float> &embeddings) {
 
 std::map<std::string, std::string> pinnedDigests(const std::string &fixture, uint32_t appleGpuFamily) {
   std::map<std::string, std::string> pinned;
-  std::ifstream file(fixture + (appleGpuFamily == 9 ? "/embedding_digests.apple9.txt" : "/embedding_digests.txt"));
+  std::ifstream file(fixture + (appleGpuFamily <= 9 ? "/embedding_digests.apple9.txt" : "/embedding_digests.txt"));
   std::string grid, digest;
   while (file >> grid >> digest) pinned[grid] = digest;
   return pinned;

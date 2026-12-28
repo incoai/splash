@@ -38,6 +38,8 @@ struct SchedulerConfig final {
   double decodeShare = 0.5;
   // --decode-gap: the longest prefill unit beside decode, and the longest decode cycle while a prefill waits.
   double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
+  // Longest prefill command for a lone lane (ms); avoids macOS ImpactingInteractivity aborts. Infinite leaves whole chunks.
+  double isolatedPrefillMilliseconds = std::numeric_limits<double>::infinity();
   // The share of prefill time that overdue long prompts may take from lanes that would lead them otherwise.
   double longPromptShare = 0.35;
 };
@@ -320,6 +322,8 @@ private:
   // The first rows that run ahead of the others' table reads.
   [[nodiscard]] model::PrefillLead leadBesideReads(const Lane &lane, uint32_t rows, uint32_t passes,
                                                    std::span<const double> read) const;
+  // Rows keeping a lone lane's command within isolatedPrefillMilliseconds.
+  [[nodiscard]] uint32_t isolatedRows(const Lane &leader, uint32_t most) const;
   // Without the lanes that the command between its passes holds.
   [[nodiscard]] std::vector<Lane> readyLanes(const PlanInputs &in) const;
   [[nodiscard]] std::optional<Planned> planPrefill(std::vector<Lane> ready, std::span<const Lane> waiting,

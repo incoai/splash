@@ -204,7 +204,8 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
             HostKvExtents(backend, layoutOf(format, kLayer + 1), spread.extentPages, spread.extents),
             {}, {}, {}, 0, kFamily.sinks ? zeroed(backend, kQueryHeads * sizeof(float)) : metal::MetalBuffer{}};
   data.layer = data.pool.layer(kLayer);
-  data.parts = backend.capabilities().gpuClass() != GpuClass::Apple9;
+  data.parts = backend.capabilities().gpuClass() != GpuClass::Apple9 &&
+               backend.capabilities().gpuClass() != GpuClass::Apple8;
   for (uint32_t head = 0; kFamily.sinks && head < kQueryHeads; ++head)
     contents<float>(data.sinks)[head] = sinkOf(head);
   const bool quantized = format == kv::Format::Int8;
@@ -1373,6 +1374,7 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
 
 // A row's position times each pair's inverse frequency, up to the KV ceiling.
 void checkRopeTables(metal::MetalBackend &backend) {
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   const std::vector<uint32_t> positions{0, 1, 511, 512, 4097, 262143, kv::kMaximumLogicalTokens - 1};
   const auto rows = uint32_t(positions.size());
   const metal::MetalBuffer targetPositions = zeroed(backend, rows * 3 * 4);
@@ -1384,8 +1386,10 @@ void checkRopeTables(metal::MetalBackend &backend) {
   const metal::MetalBuffer draft = zeroed(backend, SPLASH_DRAFT_ROPE_PAIRS * 4);
   metal::CommandGraph graph;
   ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, cosine, sine, draft, draft, {rows, 0, 1.0F},
-                       2048, kRotaryPairs);
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "rope_build_tables_p64",
+                       2048, kRotaryPairs, precise);
+  const char *pipeline = backend.capabilities().appleGpuFamily < 9 ? "rope_build_tables_p64_precise"
+                                                                  : "rope_build_tables_p64";
+  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == pipeline,
           "tables of 64 pairs run another kernel");
   rejects([&] {
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, cosine, sine, draft, draft, {rows, 0, 1.0F},
@@ -1596,7 +1600,9 @@ int main(int argc, char **argv) {
     for (const bool int8Queries : {false, true})
       for (const uint32_t cores : {1U, 16U}) checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Prefill, cores);
     for (const bool parts : {false, true}) {
-      if (parts && backend.capabilities().gpuClass() == GpuClass::Apple9) break;
+      if (parts && (backend.capabilities().gpuClass() == GpuClass::Apple8 ||
+                    backend.capabilities().gpuClass() == GpuClass::Apple9))
+        break;
       laneParts = parts;
       std::cout << "decode lanes in " << (parts ? "parts" : "tiles") << '\n';
       if (kKvHeads == 2) checkLanes(backend, kv::Format::Q4, false);

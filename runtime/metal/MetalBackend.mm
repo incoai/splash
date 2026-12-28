@@ -1386,9 +1386,18 @@ struct MetalBackend::Impl {
                     item.pipeline =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
         }
+        // Name every dispatch whose group outgrows its pipeline, so a GPU
+        // with less room per group shows all it must shrink at once.
+        std::string oversized;
         for (const PreparedDispatch &item : dispatches)
             if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
-                throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
+                oversized += (oversized.empty() ? "" : ", ") +
+                             item.source->pipelineName + " " +
+                             std::to_string(item.threadCount) + ">" +
+                             std::to_string(item.pipeline.maxTotalThreadsPerThreadgroup);
+        if (!oversized.empty())
+            throw MetalBackendError(
+                "threadsPerThreadgroup exceeds pipeline capability: " + oversized);
     }
 
     // None of `keys` may be cached. Caches each pipeline created, then throws the first failure.

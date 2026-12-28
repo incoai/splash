@@ -92,7 +92,8 @@ struct MessageGateTile {
   uint index;
 };
 inline MessageGateTile message_gate_tile(constant MessageGateParams &p, uint g, uint tile, uint tile_rows) {
-  const uint index = g * ((p.rows + tile_rows - 1) / tile_rows) + tile;
+  const uint batch = min(p.rows - p.row_offset, MESSAGE_GATE_SLICED_ROWS);
+  const uint index = g * ((batch + tile_rows - 1) / tile_rows) + tile;
   return {ulong(index) * tile_rows * p.hidden, index * tile_rows * MESSAGE_GATE_MAXIMUM_PIECES, index};
 }
 

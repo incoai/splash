@@ -126,10 +126,10 @@ kernel void block_indexer_project_keys(device const float *key [[buffer(0)]],
 inline void indexer_pool_store(float sum, BlockIndexerBlock block, device const float *key_norm,
                                device const float *inverse_frequencies, float rope_scale, device bfloat *out,
                                threadgroup float *scratch, threadgroup float *rotated, threadgroup float *cosine,
-                               threadgroup float *sine, uint tid, uint lane, uint sg) {
+                               threadgroup float *sine, uint tid, uint lane, uint sg, bool precise) {
   if (tid < kPairs) {
-    const float2 rope =
-        target_rope_pair(uint3(block.rope[0], block.rope[1], block.rope[2]), inverse_frequencies, tid, rope_scale);
+    const float2 rope = target_rope_pair_for(precise, uint3(block.rope[0], block.rope[1], block.rope[2]),
+                                             inverse_frequencies, tid, rope_scale);
     cosine[tid] = rope.x;
     sine[tid] = rope.y;
   }
@@ -164,7 +164,7 @@ kernel void block_indexer_pool(device const BlockIndexerBlock *blocks [[buffer(0
   }
   indexer_pool_store(sum, block, key_norm, inverse_frequencies, p.rope_scale,
                      indexer_block_key(index_table, p.index_offset, block.position / kBlock), scratch, rotated,
-                     cosine, sine, tid, lane, sg);
+                     cosine, sine, tid, lane, sg, p.precise != 0u);
 }
 
 // Only a row that ends a block pools it, along its own path; tokens before the anchor come from the lane's pending
@@ -176,7 +176,7 @@ inline void indexer_pool_tree_row(device const BlockIndexerBlock *blocks, device
                                   device const float *inverse_frequencies, device bfloat *block_keys,
                                   constant BlockIndexerTreeParams &p, uint row, uint batch, threadgroup float *scratch,
                                   threadgroup float *rotated, threadgroup float *cosine, threadgroup float *sine,
-                                  uint tid, uint lane, uint sg) {
+                                  uint tid, uint lane, uint sg, bool precise) {
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows rows = lane_rows[batch];
   if (row >= rows.rows) return;
@@ -198,7 +198,7 @@ inline void indexer_pool_tree_row(device const BlockIndexerBlock *blocks, device
                                               : pending[t * kDimension + tid]);
   indexer_pool_store(sum, block, key_norm, inverse_frequencies, p.rope_scale,
                      block_keys + (ulong(rows.first) + row) * kDimension, scratch, rotated, cosine, sine, tid, lane,
-                     sg);
+                     sg, precise);
 }
 
 kernel void block_indexer_pool_tree(device const BlockIndexerBlock *blocks [[buffer(0)]],
@@ -218,7 +218,7 @@ kernel void block_indexer_pool_tree(device const BlockIndexerBlock *blocks [[buf
   threadgroup float rotated[kDimension];
   threadgroup float cosine[kPairs], sine[kPairs];
   indexer_pool_tree_row(blocks, keys, tree, lane_rows, lanes, key_norm, inverse_frequencies, block_keys, p, group.x,
-                        group.y, scratch, rotated, cosine, sine, tid, lane, sg);
+                        group.y, scratch, rotated, cosine, sine, tid, lane, sg, p.precise != 0u);
 }
 
 // The pool rounds the fp32 keys itself, so it waits for no other threadgroup.
@@ -250,7 +250,7 @@ kernel void block_indexer_project_pool_tree(device const float *query [[buffer(0
     return;
   }
   indexer_pool_tree_row(blocks, key, tree, lane_rows, lanes, key_norm, inverse_frequencies, block_keys, p.tree,
-                        group.x, group.z, scratch, rotated, cosine, sine, tid, lane, sg);
+                        group.x, group.z, scratch, rotated, cosine, sine, tid, lane, sg, p.tree.precise != 0u);
 }
 
 // The keys of the block left open at `end`, zero from there on; rows[s] is the key row of the block's slot s.
@@ -656,6 +656,18 @@ INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS)
 #undef INDEXER_SCORE_TREE_KERNEL
 
 constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
+constant constexpr uint kSelectSmallThreads = BLOCK_INDEXER_SELECT_SMALL_THREADS;
+
+template <uint Threads>
+inline void indexer_select_sequence(device const float *scores, device uint *mask,
+                                    constant BlockIndexerSequenceParams &p, threadgroup RadixSelectScratch &scratch,
+                                    uint row, uint tid, uint lane, uint sg) {
+  if (row >= p.rows) return;
+  const uint complete = (p.first_position + p.row_offset + row + 1) / kBlock;
+  radix_select_row<Threads>(scores + ulong(row) * p.score_stride, complete,
+                            min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
+                            mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch, tid, lane, sg);
+}
 
 kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  device uint *mask [[buffer(1)]],
@@ -665,12 +677,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup RadixSelectScratch scratch;
-  if (row >= p.rows) return;
-  const uint complete = (p.first_position + p.row_offset + row + 1) / kBlock;
-  radix_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete,
-                                   min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
-                                   mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch, tid, lane,
-                                   sg);
+  indexer_select_sequence<kSelectThreads>(scores, mask, p, scratch, row, tid, lane, sg);
 }
 
 // Ranks blocks by the codes' scores and, where four deviations of their error reach the threshold, by bf16 ones.
@@ -787,6 +794,18 @@ kernel void block_indexer_select_codes(
   radix_select_candidates<Threads>(x.candidates, count, NearBits - 1, 0u, 0u,
                                    p.top_blocks - atomic_load_explicit(&certain, memory_order_relaxed), bits, x, tid,
                                    lane, sg);
+}
+
+// block_indexer_select with the threads Apple8's pipelines hold (kSelectSmallThreads).
+kernel void block_indexer_select_small(device const float *scores [[buffer(0)]],
+                                       device uint *mask [[buffer(1)]],
+                                       constant BlockIndexerSequenceParams &p [[buffer(2)]],
+                                       uint row [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup RadixSelectScratch scratch;
+  indexer_select_sequence<kSelectSmallThreads>(scores, mask, p, scratch, row, tid, lane, sg);
 }
 
 constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
@@ -970,20 +989,11 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
   }
 }
 
-// From the anchor's block on, a verify row's bitmap names the blocks of K/V slots that hold its path's attended rows,
-// which it also writes as its row mask.
-kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
-                                      device const SplashTreeRow *tree [[buffer(1)]],
-                                      device const SplashLaneRows *lane_rows [[buffer(2)]],
-                                      device uint *mask [[buffer(3)]],
-                                      device uint *row_masks [[buffer(4)]],
-                                      device uchar *select_scratch [[buffer(5)]],
-                                      constant BlockIndexerTreeParams &p [[buffer(6)]],
-                                      uint2 group [[threadgroup_position_in_grid]],
-                                      uint tid [[thread_index_in_threadgroup]],
-                                      uint lane [[thread_index_in_simdgroup]],
-                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup RadixSelectScratch scratch;
+template <uint Threads>
+inline void indexer_select_tree(device const float *scores, device const SplashTreeRow *tree,
+                                device const SplashLaneRows *lane_rows, device uint *mask, device uint *row_masks,
+                                device uchar *select_scratch, constant BlockIndexerTreeParams &p,
+                                threadgroup RadixSelectScratch &scratch, uint2 group, uint tid, uint lane, uint sg) {
   const uint batch = group.y;
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows rows = lane_rows[batch];
@@ -1016,8 +1026,8 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
       radix_select_row<kShardThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
                                       scratch, tid, lane, sg);
   } else {
-    radix_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
-                                     scratch, tid, lane, sg);
+    radix_select_row<Threads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks, scratch, tid,
+                              lane, sg);
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (tid) return;
@@ -1034,4 +1044,39 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     const uint block = (anchor + ctz(rest)) / kBlock;
     bits[block / 32] |= 1u << (block % 32);
   }
+}
+
+// From the anchor's block on, a verify row's bitmap names the blocks of K/V slots that hold its path's attended rows,
+// which it also writes as its row mask.
+kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
+                                      device const SplashTreeRow *tree [[buffer(1)]],
+                                      device const SplashLaneRows *lane_rows [[buffer(2)]],
+                                      device uint *mask [[buffer(3)]],
+                                      device uint *row_masks [[buffer(4)]],
+                                      device uchar *select_scratch [[buffer(5)]],
+                                      constant BlockIndexerTreeParams &p [[buffer(6)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup RadixSelectScratch scratch;
+  indexer_select_tree<kSelectThreads>(scores, tree, lane_rows, mask, row_masks, select_scratch, p, scratch, group, tid,
+                                      lane, sg);
+}
+
+// block_indexer_select_tree with the threads Apple8's pipelines hold (kSelectSmallThreads) in its unsharded path.
+kernel void block_indexer_select_tree_small(device const float *scores [[buffer(0)]],
+                                            device const SplashTreeRow *tree [[buffer(1)]],
+                                            device const SplashLaneRows *lane_rows [[buffer(2)]],
+                                            device uint *mask [[buffer(3)]],
+                                            device uint *row_masks [[buffer(4)]],
+                                            device uchar *select_scratch [[buffer(5)]],
+                                            constant BlockIndexerTreeParams &p [[buffer(6)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup RadixSelectScratch scratch;
+  indexer_select_tree<kSelectSmallThreads>(scores, tree, lane_rows, mask, row_masks, select_scratch, p, scratch, group,
+                                           tid, lane, sg);
 }

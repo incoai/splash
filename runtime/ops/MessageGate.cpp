@@ -67,7 +67,8 @@ MessageGatePlan MessageGate::plan(const KernelCalibration &calibration, uint32_t
   const uint64_t workers = law.workersPerCore * cores, downTiles = uint64_t{gates} * tiles(rows, kTileRows);
   plan.splits = static_cast<uint32_t>(std::clamp<uint64_t>((workers + downTiles - 1) / downTiles, 1,
                                                            rows > kSlicedRows ? kWideSplits : law.mostSplits));
-  if (plan.matrix || rows > kSlicedRows || gated >= law.wholeFromRows * cores) return plan;
+  const bool forceSliced = law.wholeFromRows == kNever;
+  if (plan.matrix || (!forceSliced && (rows > kSlicedRows || gated >= law.wholeFromRows * cores))) return plan;
   const uint64_t slicedTiles = uint64_t{gates} * tiles(rows, kSlicedTileRows);
   plan.slices = kFewerSlices * slicedTiles <= cores && kSlices * slicedTiles > cores ? kFewerSlices : kSlices;
   return plan;
@@ -102,6 +103,7 @@ void MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buff
   uint32_t slices = std::min(plan.slices, simdgroups);
   while (simdgroups % slices) --slices;
   const uint32_t splits = std::min(plan.splits, 2 * hidden / MESSAGE_GATE_PART_INPUTS);
+  static_assert(MessageGate::kSlicedRows == MESSAGE_GATE_SLICED_ROWS);
   MessageGateParams p{.rows = rows,
                       .hidden = hidden,
                       .gates = count,
@@ -109,6 +111,7 @@ void MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buff
                       .state_plane = buffers.planeRows * hidden,
                       .splits = splits,
                       .slices = slices,
+                      .row_offset = 0,
                       .inputs = {},
                       .messages = {}};
   const uint64_t weightBytes = format == GGUF_FMT_BF16 ? sizeof(uint16_t) : sizeof(float);
@@ -135,10 +138,11 @@ void MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buff
                "message gate rank sums");
   const uint32_t applyRows = sliced ? kSlicedTileRows : kTileRows, applyTiles = tiles(rows, applyRows);
   if (sliced) {
-    const uint64_t tiled = uint64_t{count} * applyTiles * kSlicedTileRows;
+    const uint32_t batchTiles = tiles(std::min(rows, kSlicedRows), kSlicedTileRows);
+    const uint64_t tiled = uint64_t{count} * batchTiles * kSlicedTileRows;
     requireBytes(buffers.gated, tiled * hidden * sizeof(float), "message gate gated rows");
     requireBytes(buffers.squares, tiled * MESSAGE_GATE_MAXIMUM_PIECES * sizeof(float), "message gate squares");
-    requireBytes(buffers.counters, uint64_t{count} * applyTiles * sizeof(uint32_t), "message gate counters");
+    requireBytes(buffers.counters, uint64_t{count} * batchTiles * sizeof(uint32_t), "message gate counters");
   }
   // Unused slots must still be bound; the kernels never read them.
   const auto slot = [&](uint32_t index) -> const MessageGateInput & { return gates[index < count ? index : 0]; };
@@ -166,10 +170,18 @@ void MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buff
   for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).weights.gain.plane0);
   for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).norm.buffer);
   for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).output);
-  if (sliced)
+  if (sliced) {
     for (const metal::MetalBuffer &scratch : {buffers.gated, buffers.squares, buffers.counters}) rest.push_back(scratch);
-  graph.add("message_gate_apply" + form(applyRows) + (sliced ? "_split" : ""), std::move(rest), p,
-            {count, applyTiles, slices}, {32 * (simdgroups / slices), 1, 1});
+    for (uint32_t first = 0; first < rows; first += kSlicedRows) {
+      p.row_offset = first;
+      const uint32_t batch = std::min(rows - first, kSlicedRows);
+      graph.add("message_gate_apply" + form(applyRows) + "_split", rest, p,
+                {count, tiles(batch, applyRows), slices}, {32 * (simdgroups / slices), 1, 1});
+    }
+  } else {
+    graph.add("message_gate_apply" + form(applyRows), std::move(rest), p,
+              {count, applyTiles, slices}, {32 * (simdgroups / slices), 1, 1});
+  }
 }
 
 } // namespace splash::ops

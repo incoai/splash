@@ -434,6 +434,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),
         .idleReleaseMilliseconds = 1000.0 * config.resources.idleReleaseSeconds};
+    // Keep lone prefill commands within 6 s on Apple8 so macOS does not abort them as ImpactingInteractivity.
+    if (resources->backend().capabilities().gpuClass() == GpuClass::Apple8 &&
+        !std::isfinite(config.nativeLoop.engine.scheduling.isolatedPrefillMilliseconds))
+      config.nativeLoop.engine.scheduling.isolatedPrefillMilliseconds = 6000.0;
     nativeLoop = std::make_unique<NativeRuntime>(
         config.nativeLoop, resources->cache(),
         *modelRuntime, std::move(output), limits);

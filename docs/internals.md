@@ -417,9 +417,10 @@ advance the state row by row.
 Three pieces choose every kernel, and nothing in the engine or the models
 branches on the GPU:
 
-- `DeviceCapabilities` names the device's class and its cores. Apple9 is M3 and
-  M4, Apple10 is M5, and Apple11 is M6. From Apple10 on each core has a neural
-  accelerator.
+- `DeviceCapabilities` names the device's class and its cores. Apple8 is M2
+  (which takes Apple9's rows but for its attention row, which scores INT8
+  queries from eight pages), Apple9 is M3 and M4, Apple10 is M5, and Apple11 is
+  M6. From Apple10 on each core has a neural accelerator.
 - `KernelCalibration` holds every measured constant as data, a row for each
   class and sometimes for a range of cores, with the reason beside it.
 - `KernelSelection` holds one rule for each family of operators over that row.
