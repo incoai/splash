@@ -3247,7 +3247,8 @@ class ServedFamilyTests(unittest.TestCase):
     def main(self, family):
         runtime = mock.Mock()
         runtime.capabilities = fixtures.engine_ready(131072)
-        tokenizer = object()
+        tokenizer = mock.Mock()
+        tokenizer.get_vocab.return_value = {}
         with (
             mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
             fixtures.unprepared_hold(family),

@@ -227,11 +227,12 @@ struct ImageRun final {
   return runs;
 }
 
-// The first rule the spans break, or none. `videoPool` is 0 for a tower that takes no video; `rowBreaks` is its
-// layout's.
+// The first rule the spans break, or none. `videoPool` is 0 for a tower that takes no video; `rowBreaks` and
+// `rowNewlines` are its layout's.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint32_t patchPixels, uint32_t videoPool, bool rowBreaks) noexcept {
+                          uint32_t patchPixels, uint32_t videoPool, bool rowBreaks,
+                          bool rowNewlines = false) noexcept {
   uint64_t previousEnd = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
@@ -241,7 +242,7 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
       return "an image span of one frame is not pooled";
     if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
       return "image grid must span whole merged tokens a side and stay within the patch limit";
-    if (span.tokens != grid.promptTokens(rowBreaks))
+    if (span.tokens != grid.promptTokens(rowBreaks, rowNewlines))
       return "image span tokens must equal the merged grid size";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
@@ -491,6 +492,8 @@ struct ModelCapabilities final {
   uint32_t videoPool = 0;
   // Whether a text token stands between two rows of an image's.
   bool imageRowBreaks = false;
+  // Whether the tower ends each row of an image's with a row of its own.
+  bool imageRowNewlines = false;
 };
 
 // A disk copy of one block's page. Reads may come from any thread.
@@ -671,6 +674,9 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
+  const LayerRange pass = passLayers(plan.layer, plan.passes - plan.pass, limits.layers);
+  if (pass.end - pass.first > limits.layersPerPass(static_cast<uint32_t>(fill.rows)))
+    return "a prefill pass exceeds its operator tile budget";
   if (fill.lanesPastChunk > 1)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)

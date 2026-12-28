@@ -377,7 +377,7 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
           .field("quantization", facts ? facts->quantization : "none")
           .field("scale_type", facts ? facts->scaleType : "none")
           .field("key_layout", "token_major")
-          .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
+          .field("value_layout", cacheIdentity.kvLayout.valueLayoutName());
     });
   });
 }

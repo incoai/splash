@@ -15,7 +15,7 @@ namespace splash::ops {
 
 inline constexpr uint64_t kBf16Bytes = 2, kFloatBytes = 4;
 
-enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer, Pixtral };
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer, Pixtral, Hy4 };
 
 // A vision tower's geometry; the defaults are Qwen3.5's.
 struct VisionLayout final {
@@ -42,6 +42,8 @@ struct VisionLayout final {
   uint32_t videoPool = 0;
   // Whether a token of the text model's stands between two rows of an image's.
   bool rowBreaks = false;
+  // Whether the tower ends each row of an image's merged tokens with a row of its own.
+  bool rowNewlines = false;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -60,6 +62,14 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .positionGridSide = 32,
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
+
+// The tower of clip.vision.projector_type hy_v4_flash: Qwen3.5's blocks without RoPE, over patches of one frame.
+inline constexpr VisionLayout kHy4VisionLayout{.tower = VisionTower::Hy4,
+                                               .patchDimension = 768,
+                                               .paddedPatchDimension = 768,
+                                               .outputHiddenSize = 3072,
+                                               .positionGridSide = 128,
+                                               .rowNewlines = true};
 
 // The tower of clip.vision.projector_type muse-glimmer-1.5.
 inline constexpr VisionLayout kMuseGlimmerVisionLayout{.tower = VisionTower::MuseGlimmer,
@@ -104,6 +114,7 @@ inline constexpr VisionLayout kPixtralVisionLayout{.tower = VisionTower::Pixtral
   VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
                         : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
                         : tower == VisionTower::Pixtral     ? kPixtralVisionLayout
+                        : tower == VisionTower::Hy4         ? kHy4VisionLayout
                                                             : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
@@ -139,6 +150,7 @@ struct VisionWeights final {
   DenseWeights patchEmbedding;
   metal::MetalBuffer positionTable;
   std::vector<VisionBlock> blocks;
+  // Hy4's merger norm is an RMSNorm, whose bias the image holds as zeros.
   LayerNormWeights mergerNorm;
   DenseWeights mergerUpProjection;
   DenseWeights mergerDownProjection;
@@ -146,6 +158,8 @@ struct VisionWeights final {
   metal::MetalBuffer classToken{};
   // Norms the embeddings before the blocks.
   LayerNormWeights inputNorm{};
+  // Hy4's, after each row of merged tokens.
+  metal::MetalBuffer newline{};
   DenseWeights mergerHiddenProjection{};
 };
 
@@ -190,9 +204,11 @@ struct ImageGrid final {
   [[nodiscard]] uint32_t mergedTokens() const noexcept {
     return (height / (2 * pool)) * mergedWidth();
   }
-  // The tokens of the prompt it fills: with `rowBreaks` one more stands between two rows of merged tokens.
-  [[nodiscard]] uint32_t promptTokens(bool rowBreaks) const noexcept {
-    return mergedTokens() + (rowBreaks ? height / (2 * pool) - 1 : 0);
+  // The tokens of the prompt it fills: with `rowBreaks` one more stands between two rows of merged tokens, with
+  // `rowNewlines` one after each row.
+  [[nodiscard]] uint32_t promptTokens(bool rowBreaks, bool rowNewlines = false) const noexcept {
+    const uint32_t lines = height / (2 * pool);
+    return mergedTokens() + (rowBreaks ? lines - 1 : rowNewlines ? lines : 0);
   }
   // Over all frames, in patches of `patchPixels` a side.
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
@@ -228,12 +244,16 @@ struct EncoderBlocks final {
 };
 
 // encode() appends one image's dispatches, from uint8 RGB pixels to a bf16 row of layout.outputHiddenSize per merged
-// token, on one scratch arena for up to maximumPatches. An image may take several commands, each a run of blocks, while
-// no other image is encoded: the arena holds its rows between them.
+// token (embeddingRows), on one scratch arena for up to maximumPatches. An image may take several commands, each a run
+// of blocks, while no other image is encoded: the arena holds its rows between them.
 class ImageEncoder {
 public:
   virtual ~ImageEncoder() = default;
 
+  // The rows encode() writes.
+  [[nodiscard]] static uint32_t embeddingRows(const VisionLayout &layout, ImageGrid grid) noexcept {
+    return grid.promptTokens(false, layout.rowNewlines);
+  }
   [[nodiscard]] static uint64_t scratchBytes(const VisionLayout &layout, uint32_t maximumPatches);
   // Throws unless the weights are complete for the tower their layout names.
   [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,

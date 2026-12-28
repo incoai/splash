@@ -117,6 +117,8 @@ struct ProtocolLimits {
   uint32_t videoPool = 0;
   // Whether a span holds a text token between two rows of an image's.
   bool imageRowBreaks = false;
+  // Whether a span holds a newline token after each merged row.
+  bool imageRowNewlines = false;
 };
 
 [[nodiscard]] std::optional<ProtocolIssue>

@@ -301,6 +301,11 @@ TEST(ImageRunsLeaveOutTheRowBreaks) {
                 imageSpansValidationError({&span, 1}, 20, 14, 0, !rowBreaks),
             "a span's tokens are not its grid's with the tower's row breaks");
   }
+  // A newline token of the tower's own ends each row, the last too.
+  const ImageSpan lines{.offset = 5, .tokens = 8, .gridHeight = 4, .gridWidth = 6};
+  require(!imageSpansValidationError({&lines, 1}, 20, 16, 0, false, true) &&
+              imageSpansValidationError({&whole, 1}, 20, 16, 0, false, true),
+          "a span's tokens are not its grid's with the tower's newlines");
 }
 
 } // namespace

@@ -121,6 +121,7 @@ protocol::ProtocolLimits protocolLimitsFor(
   limits.imagePatchPixels = capabilities.imagePatchPixels;
   limits.videoPool = capabilities.videoPool;
   limits.imageRowBreaks = capabilities.imageRowBreaks;
+  limits.imageRowNewlines = capabilities.imageRowNewlines;
   return limits;
 }
 

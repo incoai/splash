@@ -2,6 +2,7 @@
 #include "TestChecks.hpp"
 #include "TestRegistry.hpp"
 #include "model/Flint.hpp"
+#include "model/Hy4.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -156,6 +157,31 @@ TEST(LimitsAreTheRuntimes) {
                                                   std::to_string(split.minimumUnitRows));
     }
   }
+}
+
+TEST(StreamedHy4BoundsItsPrefillPasses) {
+  auto geometry = geometryOf<model::Hy4Layout>(true);
+  geometry.streamedExperts = true;
+  auto limits = model::commandLimits(geometry, 0);
+  // As a runtime sets them from its expert store.
+  limits.passTileRows = kChunk / 16;
+  limits.maximumPassTiles = 12 * 16;
+  require(limits.commandRows == 4 * kChunk && limits.layersPerPass(kChunk) == 12 &&
+              limits.layersPerPass(4 * kChunk) == 3,
+          "streamed Hy4 did not bound per-layer expert load tiles");
+  const std::array<ModelBatchItem, 1> items{{{.tokenCount = 4 * kChunk}}};
+  BatchPlan plan{.kind = WorkKind::Prefill, .passes = 13};
+  for (uint32_t pass = 0; pass < 12; ++pass) plan = followingPass(std::move(plan), limits.layers);
+  require(model::commandViolation(limits, plan, items).has_value(),
+          "a streamed Hy4 pass that exceeds its tile budget was accepted");
+  plan = {.kind = WorkKind::Prefill, .passes = 14};
+  for (uint32_t pass = 0; pass < 14; ++pass) {
+    require(!model::commandViolation(limits, plan, items), "a bounded streamed Hy4 pass was refused");
+    if (pass + 1 < plan.passes) plan = followingPass(std::move(plan), limits.layers);
+  }
+  geometry.streamedExperts = false;
+  require(model::commandLimits(geometry, 0).layersPerPass(kChunk) >= geometry.target.layers,
+          "resident Hy4 unexpectedly bounds the layers of a pass");
 }
 
 TEST(PassesCountTheirOwnLayers) {

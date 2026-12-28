@@ -884,6 +884,7 @@ class Frontend:
                     **{name: quote(value) for name, value in options.items()},
                 },
                 self.chat_format.efforts,
+                self.chat_format.template_names,
             )
             # A template's context and macros hold each other, and these, until a collection.
             for message in quoted:
@@ -1218,8 +1219,7 @@ class Frontend:
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.first_call_opening(name),
                 ),
                 f"tool {name} has too many parameters to constrain",
             )

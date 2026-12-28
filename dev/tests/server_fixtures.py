@@ -1080,7 +1080,7 @@ def main_args(**overrides):
             "expert_file_cache": "off",
             "sparse_kv_memory": None,
             "weights": "original",
-            "kv_format": "int8",
+            "kv_format": None,
             "state_format": "fp32",
             "cached_states": "int8",
             "serve_record": None,
@@ -1131,7 +1131,7 @@ def make_frontend(
     # The sampling the Qwen families publish, but Qwen3.5-122B-A10B.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
-        chat_templates = ChatTemplates(tokenizer)
+        chat_templates = ChatTemplates(tokenizer, names=chat_format.template_names)
     return request_frontend.Frontend(
         tokenizer,
         backend,

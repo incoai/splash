@@ -572,15 +572,19 @@ void precisionLineNamesWhatThePlansSelect() {
             off(gpu, Int8Activations::Off);
         // At the context's end; a layout no kernel attends over in this format is no target's.
         bool queries = false;
+        // Of INT8 pages (q8q), or of a rotated format's in its own tiles (r8q, rk8v4q, r4q).
+        const auto scoresInt8 = [](const std::string &pipeline) {
+          return pipeline.find("q_split") != std::string::npos || pipeline.find("q_chunk") != std::string::npos;
+        };
         try {
         for (const uint32_t rows : {8U, 64U}) {
           const std::array sequence{sequenceOf(context - rows, rows)};
           for (const AttentionVariant &variant : paged)
-            queries |= plans.attention(sequence, model.attentionQueryHeads, layout,
-                                       plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout),
-                                       StepKind::Prefill, variant)
-                           .splitPipeline()
-                           .find("q8q") != std::string::npos;
+            queries |= model.kvLayout().reads != kv::Reads::SelectedBlocks &&
+                       scoresInt8(plans.attention(sequence, model.attentionQueryHeads, layout,
+                                                  plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout),
+                                                  StepKind::Prefill, variant)
+                                      .splitPipeline());
           for (const RelativeAttentionVariant &variant : relative)
             queries |= RelativeAttention::plan(sequence, layout, plans.calibration().attention,
                                                Int8Activations::On, RelativeAttention::sequenceWorkspace(layout),
@@ -592,7 +596,7 @@ void precisionLineNamesWhatThePlansSelect() {
           std::cerr << where << facts.name << " pages: " << error.what() << '\n';
           continue;
         }
-        require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
+        require(!queries || (family >= 10 && (format == kv::Format::Int8 || kv::rotated(format))),
                 where + "a plan scored INT8 queries where none may");
         const bool pairs = family >= 10 && format == kv::Format::Int8 && where.starts_with("Qwen4-35B-A3B");
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
@@ -602,6 +606,9 @@ void precisionLineNamesWhatThePlansSelect() {
                     (queries || pairs || before == "auto, bf16 throughout for this model on this GPU") &&
                     off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line named what no plan selected: " + before);
+        // Hy4-flash projects no packed attention input (its latent attention's
+        // projections are per head).
+        if (!model.packedFullWidth) continue;
         const Projection af4(model.packedFullWidth, model.hiddenSize,
                              BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, model.packedFullWidth,
                                                                     model.hiddenSize, {}, {}, {})}});

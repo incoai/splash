@@ -44,8 +44,9 @@ ATTENTION_CHUNK_GATES_AFTER_QUERIES(attention_q4_chunk_kv2_g16_d128, 2, 16, 128,
 #undef ATTENTION_CHUNK_GATED
 #undef ATTENTION_CHUNK_GATE
 
-#define ATTENTION_CHUNK_REDUCE_GATE(Suffix, Heads, Group, HeadDim, Window, GatesAfterQueries)                       \
-  kernel void attention_chunk_reduce##Suffix(                                                                        \
+// attention_rotated_chunk_reduce: of the rotated formats, whose pages run the q8 and q8q splits (rotated_expand.metal).
+#define ATTENTION_CHUNK_REDUCE_GATE(Name, Heads, Group, HeadDim, Window, GatesAfterQueries, Rotated)                 \
+  kernel void Name(                                                                                                  \
       device const float *partials [[buffer(0)]], device const float *statistics [[buffer(1)]],                      \
       device const bfloat *packed_qkv [[buffer(2)]], device bfloat *hidden [[buffer(3)]],                            \
       device const SplashLaneRows *layout [[buffer(4)]],                                                             \
@@ -53,15 +54,16 @@ ATTENTION_CHUNK_GATES_AFTER_QUERIES(attention_q4_chunk_kv2_g16_d128, 2, 16, 128,
       uint3 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {             \
     threadgroup float2 weights[SplashAttentionMaximumSplits];                                                        \
     threadgroup float group_values[HeadDim / 32];                                                                    \
-    splash_attention_chunk_reduce_phase<Heads, Group, HeadDim, Window, true, GatesAfterQueries>(                     \
+    splash_attention_chunk_reduce_phase<Heads, Group, HeadDim, Window, true, GatesAfterQueries, Rotated>(            \
         partials, statistics, packed_qkv, hidden, layout, params, group, thread_index, weights, group_values);       \
   }
 #define ATTENTION_CHUNK_REDUCE_GATED(Suffix, Heads, Group, HeadDim, Window)                                          \
-  ATTENTION_CHUNK_REDUCE_GATE(Suffix, Heads, Group, HeadDim, Window, false)
+  ATTENTION_CHUNK_REDUCE_GATE(attention_chunk_reduce##Suffix, Heads, Group, HeadDim, Window, false, false)           \
+  ATTENTION_CHUNK_REDUCE_GATE(attention_rotated_chunk_reduce##Suffix, Heads, Group, HeadDim, Window, false, true)
 #define ATTENTION_CHUNK_REDUCE_GATES_AFTER_QUERIES(Suffix, Heads, Group, HeadDim, Window)                            \
-  ATTENTION_CHUNK_REDUCE_GATE(Suffix, Heads, Group, HeadDim, Window, true)
-#define ATTENTION_CHUNK_REDUCE_SINKS(Suffix, Heads, Group, HeadDim, Window)                                          \
-  kernel void attention_chunk_reduce##Suffix##_sinks(                                                                \
+  ATTENTION_CHUNK_REDUCE_GATE(attention_chunk_reduce##Suffix, Heads, Group, HeadDim, Window, true, false)
+#define ATTENTION_CHUNK_SINK_REDUCE(Name, Heads, Group, HeadDim, Window, Rotated)                                    \
+  kernel void Name(                                                                                                  \
       device const float *partials [[buffer(0)]], device const float *statistics [[buffer(1)]],                      \
       device const bfloat *packed_qkv [[buffer(2)]], device bfloat *hidden [[buffer(3)]],                            \
       device const SplashLaneRows *layout [[buffer(4)]], device const float *sinks [[buffer(5)]],                    \
@@ -69,15 +71,19 @@ ATTENTION_CHUNK_GATES_AFTER_QUERIES(attention_q4_chunk_kv2_g16_d128, 2, 16, 128,
       uint3 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {             \
     threadgroup float2 weights[SplashAttentionMaximumSplits];                                                        \
     threadgroup float group_values[HeadDim / 32];                                                                    \
-    splash_attention_chunk_reduce_phase<Heads, Group, HeadDim, Window, false>(                                       \
+    splash_attention_chunk_reduce_phase<Heads, Group, HeadDim, Window, false, false, Rotated>(                       \
         partials, statistics, packed_qkv, hidden, layout, params, group, thread_index, weights, group_values,        \
         sinks);                                                                                                      \
   }
+#define ATTENTION_CHUNK_REDUCE_SINKS(Suffix, Heads, Group, HeadDim, Window)                                          \
+  ATTENTION_CHUNK_SINK_REDUCE(attention_chunk_reduce##Suffix##_sinks, Heads, Group, HeadDim, Window, false)          \
+  ATTENTION_CHUNK_SINK_REDUCE(attention_rotated_chunk_reduce##Suffix##_sinks, Heads, Group, HeadDim, Window, true)
 #define ATTENTION_CHUNK_REDUCES(Suffix, Heads, Group, HeadDim, Window, Output)                                       \
   ATTENTION_CHUNK_REDUCE_##Output(Suffix, Heads, Group, HeadDim, Window)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(ATTENTION_CHUNK_REDUCES)
 #undef ATTENTION_CHUNK_REDUCES
 #undef ATTENTION_CHUNK_REDUCE_SINKS
+#undef ATTENTION_CHUNK_SINK_REDUCE
 #undef ATTENTION_CHUNK_REDUCE_GATES_AFTER_QUERIES
 #undef ATTENTION_CHUNK_REDUCE_GATED
 #undef ATTENTION_CHUNK_REDUCE_GATE

@@ -40,6 +40,8 @@ struct CompiledMoeRouting final {
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
   ExpertActivation activation = ExpertActivation::SwiGlu;
+  uint32_t swigluLimit = 0;
+  bool floored = false;
 };
 inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::Softmax, 1, true, SPLASH_MOE_WIDE_EXPERT_SLOTS, "", ""},
@@ -49,6 +51,10 @@ inline constexpr std::array kCompiledMoeRoutings{
                        true, 4, 25, "_softcap4_25"},
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s0",
                        "_s0", true, 0, 0, "_relu2c16", ExpertActivation::ClampedSquare},
+    // Hy4's, whose shared expert runs beside the routed ones.
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                       "_sigmoid_floored_biased_s0", "_s0", true, 0, 0, "_clamp10", ExpertActivation::SwiGlu, 10,
+                       true},
 };
 
 static_assert(std::ranges::all_of(kCompiledMoeRoutings,
@@ -82,6 +88,10 @@ struct MoeShape final {
   // Of the SwiGLU's gate factor and up value; 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // Clamps up to [-limit, limit] and gate to at most limit before silu(gate) * up; 0 for no clamp.
+  uint32_t swigluLimit = 0;
+  // Divides a biased selection's weights by max(sum, 2^-14), and selects and groups a one-row step in one threadgroup.
+  bool flooredRouting = false;
   // In at least one layer.
   bool trellisExperts = false;
   // Zero for hiddenSize.
@@ -99,6 +109,7 @@ struct MoeShape final {
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
           compiled.upSoftcap == upSoftcap && compiled.activation == activation &&
+          compiled.swigluLimit == swigluLimit && compiled.floored == flooredRouting &&
           experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
@@ -432,6 +443,8 @@ struct MoeCombine final {
 struct MoE final {
   // 1 to SPLASH_PREFILL_EXPERT_ROWS rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
+  // `tile`'s configuration over `rows`, its passes chained only where `scratch` holds the counters of all their tiles.
+  [[nodiscard]] static MoePlan plan(const MoePlan &tile, uint32_t rows, const MoeScratch &scratch);
   // A step is addRouting, a streamed block's load with addResident beside it, then addRouted. Steps that share a load
   // route first, then run in turn.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,

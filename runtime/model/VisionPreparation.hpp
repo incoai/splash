@@ -84,6 +84,9 @@ struct Section {
   uint64_t offset = 0;
   std::vector<Input> inputs{};
   bool stacked = false;
+  // The side of a merger convolution, whose [channel, row, column] rows the writer reorders to [row, column, channel];
+  // 0 for a matrix.
+  uint32_t kernel = 0;
   // A matrix that the tower can also read as quantized planes. planeFormat is GGUF_FMT_COUNT for BF16 values.
   bool projection = false;
   uint32_t planeFormat = GGUF_FMT_COUNT;

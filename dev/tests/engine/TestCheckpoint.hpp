@@ -391,7 +391,8 @@ template <class Layout>
 void writeSyntheticCheckpoints(const std::filesystem::path &root, const Layout &target,
                                const model::DFlashDraftLayout &draft, SyntheticFill fill = SyntheticFill::Zeros) {
   writeSyntheticShard(root / "target" / "model.safetensors", mlxTargetTensors(target, releaseBits), fill);
-  writeSyntheticShard(root / "draft" / "model.safetensors", draftTensors(draft), fill);
+  // A model installed without a draft has no draft/.
+  if (draft.present()) writeSyntheticShard(root / "draft" / "model.safetensors", draftTensors(draft), fill);
 }
 
 // Writes an installed MLX model of these layouts under root: its checkpoints
@@ -410,7 +411,8 @@ SyntheticAccounting writeSyntheticModel(const std::filesystem::path &root, const
          return model::safetensors::planImages(checkpoint, target, model::safetensors::normStorage(checkpoint, target));
        }())
     targetBytes += image.bytes;
-  return {targetBytes, model::draftImageBytes(root / "draft", draft), model::VisionLoader(root / "vision", model::VisionSource::Safetensors, vision).image().bytes};
+  return {targetBytes, draft.present() ? model::draftImageBytes(root / "draft", draft) : 0,
+          model::VisionLoader(root / "vision", model::VisionSource::Safetensors, vision).image().bytes};
 }
 
 } // namespace splash::test

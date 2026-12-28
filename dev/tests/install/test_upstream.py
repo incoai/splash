@@ -558,6 +558,9 @@ class UpstreamTest(unittest.TestCase):
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's model-check, with and without the draft.
         for family in families.FAMILIES:
+            # Hy4's split, load-only GGUF is checked by test_gguf_hy4.
+            if family.name == "Hy4-flash":
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
@@ -1223,6 +1226,66 @@ class UpstreamTest(unittest.TestCase):
             "draft/" + upstream.DRAFT_MASK_EMBEDDING,
             assembly.verify(chosen.link)["files"],
         )
+
+    def test_draft_model_none_is_refused_where_a_draft_is_needed(self):
+        # Only Hy4-flash starts without a draft (test_gguf_hy4); every other
+        # family is refused before any download.
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        chosen = selection(
+            self.root, "someone/my-favourite-model", draft_model=models.NO_DRAFT
+        )
+        with self.assertRaisesRegex(
+            models.ModelError, "starts only with a DFlash2 draft"
+        ):
+            self.prepare(chosen)
+        # The target's configuration alone, no weights.
+        self.assertEqual(fake.downloads, ["someone/my-favourite-model/config.json"])
+        self.assertNotIn(MOE.draft_repo, [repo for repo, _ in fake.requests])
+        self.assertFalse(chosen.link.exists())
+
+    def test_a_family_without_a_released_draft_is_refused_without_one_named(self):
+        unreleased = dataclasses.replace(MOE, draft_repo=None)
+        with self.assertRaisesRegex(
+            models.ModelError, "starts only with a DFlash2 draft"
+        ):
+            upstream.refuse_draft_selection(unreleased, ())
+        upstream.refuse_draft_selection(unreleased, ("owner/draft",))
+
+    def test_a_context_past_the_familys_is_refused_before_downloads(self):
+        # --max-context takes the most of any family's.
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        model = "someone/my-favourite-model"
+        chosen = selection(self.root, model, max_context=1010001)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"--max-context 1010001: a {MOE.name} model serves at most 1010000",
+        ):
+            self.prepare(chosen)
+        self.assertEqual(fake.downloads, [f"{model}/config.json"])
+        self.assertFalse(chosen.link.exists())
+        # Up to its most, it installs, at the selection of auto.
+        within = selection(self.root, model, max_context=1010000)
+        self.assertEqual(within, selection(self.root, model))
+        self.prepare(within)
+        assembly.verify(within.link)
+        # Installed, the start is refused too.
+        with self.assertRaisesRegex(models.ModelError, "serves at most 1010000"):
+            self.prepare(selection(self.root, model, max_context=1048576))
+
+    def test_a_family_the_engine_reports_no_most_for_refuses_a_context(self):
+        with mock.patch.object(upstream, "_family_facts", return_value={}):
+            with self.assertRaisesRegex(
+                models.ModelError, f"reports no most context for {MOE.name}"
+            ):
+                upstream.refuse_context(MOE, 1000)
+            upstream.refuse_context(MOE, None)
 
     def test_mlx_vision_links_only_the_shards_holding_the_tower(self):
         shards = {

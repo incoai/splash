@@ -663,6 +663,16 @@ Attention sinks are added to the softmax in the reduce, as a key without a
 value. The reduce writes the input of the output projection itself, with the
 output gate applied and the register tile's table where that is read.
 
+A dense chunk over a rotated format's pages runs the same parts, and
+`attention_rotated_chunk_reduce…` turns its rows back. `rot8` pages are read as
+they lie. The 4-bit planes of `rot-k8v4` and `rot4` are first expanded to INT8's
+layout (`attention_rotated_expand`) into a stage at the end of the prefill
+partials (`PagedAttention::stageBytes`: 33 MB for the 27B), so a history longer
+than the stage takes passes. The expansion costs as much for one row as for
+2,048, so chunks too short to repay it stay in tiles (`repaysStage` in
+`runtime/ops/PagedAttention.cpp`), as every chunk through block lists does in
+these formats.
+
 `attention-variants` and `paged-attention-plan` test all of this; the second
 takes minutes for a geometry, and the name of a section after its library runs
 that alone. `make benchmark-attention-sweep` times layers over lengths of
@@ -906,6 +916,37 @@ a prompt's FFN takes int8 rows (`LinearPlan::int8Input`), the pass before it cod
 it norms them and leaves out the bf16 ones. A prompt's streams are stored in bf16, as
 Mistral keeps its own; a decode step keeps fp32, with which it is no slower. Over 52,000
 positions of IQ3_XXS the bf16 did not move the loss by 0.001.
+
+## Latent attention
+
+Hy4-flash's layers share the rows of keys and values, an absorbed MLA: a token keeps 512
+latent values and 64 rotated ones a layer (`kernels/shared/hy4_*.metal`). Thirty sliding
+layers keep the last 512 tokens in a ring of the sequence's state. Twelve sparse layers
+read pages, in bf16, or with `--kv-format int8` as INT8 codes with an fp32 scale for each
+128 latent values, the 64 others staying bf16, 656 bytes in place of 1,152. Every pass
+reads such a key as codes times scale, rounded to bf16, so all read the same values.
+
+`rot8` keeps the same row of the latent turned by the rotated formats' rotation, at 512
+dimensions, and `rot4` a row of 416 bytes: 4-bit codes with an INT8 factor for each 32
+(`kernels/common/kv_latent.h`). The absorbed queries turn alike before the attention, and
+its output turns back before `v_b`; DFly2's block turns its own latents too. A row is key
+and value at once, so `rot-k8v4`, of two widths, is refused.
+
+A sparse layer pools four tokens into one index key, by a gated softmax, and a row
+attends the best 511 earlier groups of its sixteen index heads and its own group's causal
+part, at most 2,048 keys. A group's key lies in the index plane of its page; the values
+of an unfinished group belong to the sequence's state, with the rings.
+
+On M5 and later a decode step of three or more rows attends on the accelerators, each row
+in a threadgroup of its own, as each reads keys of its own. Smaller steps, and every step
+on other Macs, divide a row's keys into parts. On a 64-core M5 Ultra after 2K tokens an
+MTP cycle of one request took 35.8 ms so against 41.4 in parts, of two 42.4 against 56.5.
+
+The MTP block is a layer of the same kind behind the output norm. It reads the next
+token's embedding and the row before it, and proposes on the GPU; the target's step takes
+the proposals from the device and reads their Engram rows from the SSD while its first
+layer runs. After acceptance the block runs once more over the accepted tokens, for its
+own keys and index. The last row it reads is part of the state and of the SSD cache.
 
 ## Neural Engine prefill
 

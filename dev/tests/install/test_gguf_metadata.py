@@ -15,6 +15,7 @@ from dev.tests import fixture_files
 from dev.tests.fixture_files import GGUF_TYPE_ARRAY, GGUF_TYPE_STRING
 from dev.tests.install import (
     test_gguf_flint,
+    test_gguf_hy4,
     test_gguf_inkling2,
     test_gguf_muse_glimmer,
     test_gguf_muse_glimmer_vision,
@@ -495,6 +496,7 @@ class GgufMetadataTests(unittest.TestCase):
             (muse.header_values(), muse_vision.metadata(), muse_vision.tensors()),
             (muse.changed("tokenizer.ggml.pre", "llama4"),),
             (test_gguf_nemochonk.header_values(),),
+            (test_gguf_hy4.header_values(), *test_gguf_hy4.projector_header()),
         )
         for key, known in (
             ("general.architecture", gguf.ARCHITECTURES),
@@ -513,7 +515,7 @@ class GgufMetadataTests(unittest.TestCase):
             (gguf.ADAPTER[:8], derived.hexdigest()),
             (
                 "5a8c1411",
-                "dd100cfd39ca63d73e09c43531393ad743f3c81d69fc969223c52be086f1b77a",
+                "1da0c370ed36d9051bd52f2371c43aa7ed8716c7b87cf7cb2122bda752efb057",
             ),
         )
 

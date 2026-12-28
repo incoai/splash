@@ -80,7 +80,8 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Mistral-5-Nano | [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/main) | [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
-[More models](docs/models.md#more-models): Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B and Flint.
+[More models](docs/models.md#more-models): Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Flint
+and [Hy4-flash](docs/models.md#hy4-flash).
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant. `splash list` shows the
 installed models, and `splash remove MODEL` deletes one. For Mistral 5 Nano on a Mac with less
@@ -123,7 +124,7 @@ Nano support up to 1,048,576 tokens when memory permits. To override a setting, 
 | `--max-context 100K` | Set the context limit. |
 | `--max-concurrent-requests 16` | Answer up to 16 requests at once. Default: 4, at most 64. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format` | INT8 (default), BF16, or [4-bit](docs/server.md#kv-cache-precision). |
+| `--kv-format` | INT8 (default), BF16, [4-bit](docs/server.md#kv-cache-precision), or a [rotated format](docs/server.md#kv-cache-precision): `rot8` at INT8's size, `rot-k8v4` and `rot4` in 77% or 54% of INT8's memory, at more loss. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |

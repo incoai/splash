@@ -12,7 +12,7 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
-	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
+	expert-chunk-layout expert-routing verify-budget engram-image-rows lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
@@ -86,6 +86,15 @@ $T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target bitwise
 $(METAL_TEST_ENV) $T/stream-mix $(LIB)
 $(METAL_TEST_ENV) $T/convolution-mix-kernels $T/production-and-test.metallib
 $T/convolution-mix-kernels $T/production-and-test.metallib bitwise
+$(METAL_TEST_ENV) $T/latent-kernels $(LIB)
+$(METAL_TEST_ENV) $T/hy4-hyper-connection $(LIB)
+$(METAL_TEST_ENV) $T/hy4-runtime-rms $(LIB)
+$(METAL_TEST_ENV) $T/hy4-latent-attention $(LIB)
+$(METAL_TEST_ENV) $T/hy4-kv-latent $(LIB)
+$(METAL_TEST_ENV) $T/hy4-per-head $(LIB)
+$(METAL_TEST_ENV) $T/hy4-dfly $(LIB)
+$(METAL_TEST_ENV) $T/hy4-moe $(LIB)
+$(METAL_TEST_ENV) $T/hy4-indexer $(LIB)
 $(METAL_TEST_ENV) $T/paged-attention-plan $T/production-and-test.metallib
 $T/paged-attention-plan $T/production-and-test.metallib 16x2-sparse-int8
 $(METAL_TEST_ENV) $T/attention-variants $T/production-and-test.metallib
@@ -121,6 +130,7 @@ $(METAL_TEST_ENV) $T/dense-attention $(LIB)
 $(METAL_TEST_ENV) $T/dense-linear $(LIB)
 $T/dense-linear $(LIB) unjudged
 $(METAL_TEST_ENV) $T/inkling-vision-metal $(LIB)
+$(METAL_TEST_ENV) $T/hy4-vision-kernels $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/pixtral-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-image-rows $(LIB)
@@ -193,6 +203,7 @@ $T/engine-sim: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.
 	dev/tests/engine/engine_sim_test.cpp
 $T/weight-source: dev/tests/engine/weight_source_test.cpp
 $T/verify-budget: dev/tests/engine/verify_budget_test.cpp
+$T/engram-image-rows: dev/tests/engine/engram_image_rows_test.cpp
 $T/lookup-proposals: dev/tests/engine/lookup_proposals_test.cpp
 $T/thinking: dev/tests/engine/thinking_test.cpp
 $T/expert-chunk-layout: dev/tests/engine/expert_chunk_layout_test.cpp
@@ -269,6 +280,18 @@ $T/stream-mix: dev/tests/engine/stream_mix_metal_test.mm $(LIB)
 $T/muse-glimmer-image-rows: dev/tests/engine/muse_glimmer_image_rows_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(LIB)
 $T/convolution-mix-kernels: dev/tests/engine/convolution_mix_kernels_test.mm $T/production-and-test.metallib
+$T/latent-kernels: dev/tests/engine/latent_kernels_test.mm $(LIB)
+# One test a case of Hy4's forward kernels.
+$T/hy4-hyper-connection $T/hy4-runtime-rms $T/hy4-latent-attention $T/hy4-kv-latent $T/hy4-per-head $T/hy4-dfly: \
+	dev/tests/engine/hy4_forward_kernels_test.mm $(LIB)
+$T/hy4-hyper-connection: ENGINE_TEST_CXXFLAGS += -DHY4_CASE=checkHyper -DHY4_CHECK_FUSED
+$T/hy4-runtime-rms: ENGINE_TEST_CXXFLAGS += -DHY4_CASE=checkNorm -DHY4_CHECK_MTP
+$T/hy4-latent-attention: ENGINE_TEST_CXXFLAGS += -DHY4_CASE=checkCachedAttention
+$T/hy4-kv-latent: ENGINE_TEST_CXXFLAGS += -DHY4_CASE=checkKv -DHY4_CHECK_QUERY_KV
+$T/hy4-per-head: ENGINE_TEST_CXXFLAGS += -DHY4_CASE=checkHead -DHY4_CHECK_HEAD_ROPE
+$T/hy4-dfly: ENGINE_TEST_CXXFLAGS += -DHY4_CASE=checkDfly
+$T/hy4-moe: dev/tests/engine/hy4_moe_test.mm $(LIB)
+$T/hy4-indexer: dev/tests/engine/hy4_indexer_test.mm $(LIB)
 $T/paged-attention-plan: dev/tests/engine/paged_attention_plan_test.mm $T/production-and-test.metallib
 $T/attention-variants $T/attention-variants-kv2: dev/tests/engine/attention_variants_metal_test.mm \
 	$T/production-and-test.metallib
@@ -303,6 +326,7 @@ $T/vision-metal: dev/tests/engine/vision_metal_test.cpp $(LIB)
 $T/dense-attention: dev/tests/engine/dense_attention_metal_test.mm $(LIB)
 $T/dense-linear: dev/tests/engine/dense_linear_metal_test.mm $(LIB)
 $T/inkling-vision-metal: dev/tests/engine/inkling_vision_metal_test.mm $(LIB)
+$T/hy4-vision-kernels: dev/tests/engine/hy4_vision_kernels_test.mm $(LIB)
 $T/muse-glimmer-vision-metal: dev/tests/engine/muse_glimmer_vision_metal_test.mm $(LIB)
 $T/pixtral-vision-metal: dev/tests/engine/pixtral_vision_metal_test.mm $(LIB)
 $T/metal-backend: dev/tests/engine/metal_backend_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT)
@@ -428,7 +452,7 @@ benchmark-gguf-projection: $T/gguf-projection-benchmark $(LIB)
 	$T/gguf-projection-benchmark $(LIB) $(GGUF_PROJECTION_ARGS)
 
 # One MoE layer in GGUF formats, on the device's plans (ops/MoE.cpp);
-# GGUF_MOE_ARGS passes [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format]
+# GGUF_MOE_ARGS passes [35b|flash-next|flint|hy4|HxIxExK] [rounds] [gate/up format]
 # [down format] [shared format] (35b, q4k q5k q80 by default), or repack
 # [rounds] for the expert repack.
 benchmark-gguf-moe: $T/gguf-moe-benchmark $(LIB)

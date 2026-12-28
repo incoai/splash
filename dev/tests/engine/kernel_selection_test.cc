@@ -49,6 +49,13 @@ using namespace splash;
 using namespace splash::ops;
 using splash::test::checkedLanes;
 
+// The families whose steps the shared plans choose; hy4-* tests cover Hy4-flash's own kernels.
+template <class Use> void forEachKernelFamily(Use use) {
+  model::forEachFamily([&](const auto &family) {
+    if (!family.hy4.present()) use(family);
+  });
+}
+
 // Each class at the core counts the plans tell apart; zero cores is a device that reports none.
 constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
@@ -275,7 +282,7 @@ std::vector<ProjectionCase> projectionCases() {
       {"narrow-1024x1024", 1024, 1024, 1},   {"flash-next-hyper-down", 320, 10240, 1},
       {"inkling-key", 1024, 2304, 1},
   };
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t h = family.hiddenSize;
     const auto add = [&](const char *name, uint32_t n, uint32_t k, uint32_t segments) {
@@ -837,7 +844,7 @@ std::string describe(const MoeWorkspace &workspace) {
 
 void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
   const std::vector<MoeFormatSet> sets = moeFormatSets();
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     for (const MoeFormatSet &set : sets) {
       const std::string f = std::string(family.family) + set.groups;
@@ -991,7 +998,7 @@ std::vector<uint32_t> verifyHistories(uint32_t lanes, uint32_t history) {
 }
 
 void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (!test::attendsPages(family)) return;
     const std::string f(family.family);
     const std::vector<AttentionVariant> variants = attentionVariants(family);
@@ -1071,14 +1078,19 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
   model::forEachFamily([&](const auto &family) {
     if (!relativeAttention(family)) return;
     const std::string f(family.family);
-    Group &prefill = golden.group(name, "attention-prefill", f);
-    Group &verify = golden.group(name, "attention-verify", f);
-    Group &verifyWide = golden.group(name, "attention-verify-wide", f);
-    Group &workspace = golden.group(name, "attention-workspace", f);
-    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    // Formats beside INT8 and BF16 have groups of their own.
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      const kv::Format format = facts.format;
+      if (!(family.kvFormats & kv::formatBit(format))) continue;
+      const bool own = !(kv::kElementFormats & kv::formatBit(format));
+      const std::string group = own ? f + "-" + std::string(facts.name) : f;
+      Group &prefill = golden.group(name, "attention-prefill", group);
+      Group &verify = golden.group(name, "attention-verify", group);
+      Group &verifyWide = golden.group(name, "attention-verify-wide", group);
+      Group &workspace = golden.group(name, "attention-workspace", group);
       kv::Layout layout = family.kvLayout();
       layout.format = format;
-      const std::string fmt = format == kv::Format::Int8 ? "int8" : "bf16";
+      const std::string fmt(facts.name);
       for (const RelativeAttentionVariant &v : relativeVariants(family)) {
         const uint32_t window = v.windowTokens;
         const std::string variant = fmt + " relative window " + std::to_string(window);
@@ -1121,9 +1133,14 @@ bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan) {
   return plan.tile == LinearTile::GgufMatrix || plan == LinearConfig{.tile = LinearTile::GgufPrefill};
 }
 
-// The line with its INT8-query entries (q8q) as the INT8 pages' bf16-query ones (q8).
+// The line with its INT8-query entries (q8q, r8q) as the same pages' bf16-query ones (q8, r8).
 std::string bf16Queries(std::string line) {
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    const std::string int8 = "_" + std::string(facts.kernelPrefix) + "q_", bf16 = "_" + std::string(facts.kernelPrefix) + "_";
+    for (size_t at = line.find(int8); at != std::string::npos; at = line.find(int8, at)) line.replace(at, int8.size(), bf16);
+  }
   return line;
 }
 
@@ -1215,7 +1232,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
              label + "'s prefill bound " + bound + " is not its bound with them on less the int8 codes and scales");
     }
   }
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t heads = family.attentionQueryHeads;
     // Counts on's INT8 queries. A prompt chunk's pair lists read with INT8 weights choose their splits in steps of
@@ -1397,13 +1414,14 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                 return plan.splitPipeline(plan.dispatches().front());
               },
               family.nativeContextTokens);
-        // A chunk in parts reduces only several splits. A pair of rows' names the four rows' kernel too.
+        // A chunk in parts reduces only several splits, and a rotated format's one too, to turn its rows back. A pair of
+        // rows' names the four rows' kernel too.
         check(
             what + " reduce", kAttentionHistories,
             [&](uint32_t rows, uint32_t history) {
               const AttentionPlan plan = planned(rows, history);
-              std::string reduce =
-                  plan.chunk && plan.sequences()[0].splits == 1 ? "" : plan.reducePipeline(plan.dispatches().front());
+              const bool split = plan.chunk && !plan.reduces(plan.sequences()[0]);
+              std::string reduce = split ? "" : plan.reducePipeline(plan.dispatches().front());
               if (const size_t pairs = reduce.find("_pairs"); pairs != std::string::npos) reduce.erase(pairs, 6);
               return reduce;
             },
@@ -1623,7 +1641,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   check("message gates", plans.decodeRowClasses(most, std::nullopt, {.messageGates = true}), gateKernels);
   const auto normGroup = [&](uint32_t rows) { return plans.hyperNormGroupRows(rows); };
   check("hyper norms", plans.decodeRowClasses(most, std::nullopt, {.hyperNorms = true}), normGroup);
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     const std::string f(family.family);
     for (const MoeFormatSet &set : moeFormatSets()) {

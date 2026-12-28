@@ -86,6 +86,16 @@ static_assert(sizeof(MoeGroupParams) == 40,
 #define MOE_DOWN_PARTS 4u
 #define MOE_PARTED_DOWN_ROWS GGUF_FRAGMENT_ROWS
 
+// Of a one-row step's biased selection and grouping in one dispatch
+// (moe_route_group_f32_e512_sigmoid_floored_biased_s0).
+struct MoeRouteGroupParams {
+  MoeBiasedRouteParams route;
+  MoeGroupParams group;
+};
+
+static_assert(sizeof(MoeRouteGroupParams) == 60,
+              "MoE routing and grouping parameters are 60 bytes on both sides");
+
 // Tiles [0, resident) need no load; [resident, tiles) are of experts marked MOE_SLOT_ABSENT. The
 // grids are indirect dispatch arguments; the chained passes' counters follow this in its buffer.
 struct MoeTileCount {

@@ -921,9 +921,10 @@ void checkGdnWidths() {
   withoutGates.packedGdnWidth = shipped.convolutionDimension + shipped.attentionWidth;
   rejects([&] { sizeArenas(withoutGates); }, "invalid model runtime geometry",
           "packed GDN rows without the gates reached arena sizing");
-  // A layer's decode tape is sized as its operator reads it, and is none without recurrent layers.
+  // A layer's decode tape is sized as its operator reads it, and is none without recurrent layers. Hy4-flash's config
+  // gives its layers' kinds.
   model::forEachFamily([](const auto &family) {
-    model::requireQwenLayout(family);
+    if constexpr (!std::is_same_v<std::decay_t<decltype(family)>, model::Hy4Layout>) model::requireQwenLayout(family);
     const model::GdnStateLayout state = family.gdnStateLayout();
     require(family.deltaProduct.heads ? state.tapeLayerBytes == ops::DeltaProduct::tapeLayerBytes(family.deltaProduct)
             : family.gdnLayerCount()  ? state.tapeLayerBytes == ops::gdnTapeLayerBytes(test::gdnShape(family))

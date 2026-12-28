@@ -71,6 +71,8 @@ struct StreamedPart final {
   uint64_t minimumBytes = 0;
   StreamedSetting setting;
   uint64_t storeBytes = allBytes;
+  // It never loads whole (Hy4's Engram table).
+  bool streamsOnly = false;
 };
 
 // What a model takes, as its files give it before it loads or as it loaded.
@@ -132,6 +134,8 @@ struct ModelMemoryProfile final {
   // The most pages one lane's prefill command writes; zero for a chunk's.
   uint32_t commandPages = 0;
   uint32_t requestedContextTokens = 0;
+  // Whether it loads a draft's weights.
+  bool draftWeights = true;
 
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;
