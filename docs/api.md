@@ -329,6 +329,9 @@ turn. Keep it so:
   reorder them. Otherwise the prompt is read again from there.
 - Send the same `tools` in the same order, the keys of their schemas too: the model
   reads them as sent, before the conversation, so another order reads all of it again.
+  Compare the short hashes after `tools` on the server's `Done` lines. Reordering
+  schema keys can change the hash even when the tool count stays the same.
+  [`prefix_tokens`](#usage-and-timings) shows how far the prompt matched.
 - The model's template decides whether earlier reasoning stays: Qwen3.6 drops it
   after the next user message, unless `preserve_thinking` is true.
 - Prompt token counts may differ by a few from the text's own, as the reply counts
