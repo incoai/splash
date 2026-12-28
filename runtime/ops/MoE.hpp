@@ -258,6 +258,8 @@ public:
                        std::span<const std::function<void()>> beside = {}) const = 0;
   // Every block's experts are resident, until memory goes back between commands: one encoded now takes no loads.
   [[nodiscard]] virtual bool whole() const = 0;
+  // Score margin for decode routing to prefer resident experts past the top half of top-k; zero disables it.
+  [[nodiscard]] virtual float routeMargin() const noexcept { return 0.0f; }
 };
 
 inline bool BlockMoeWeights::loads() const { return stream && !stream->whole(); }
@@ -456,7 +458,8 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatPlan routerPlan);
+                        MoeShape shape, FloatPlan routerPlan, const metal::MetalBuffer &slots = {},
+                        float residentMargin = 0.0f);
   // Repacks job j's projection z, whose plane s is at byte sources[(3j + z) * params.source_planes + s] of
   // `staging`, into slot slots[j]. The host step before it writes sources, slots and grid.
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,

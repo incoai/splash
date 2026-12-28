@@ -40,6 +40,8 @@ struct ExpertStoreOptions final {
   uint64_t loanBytes = 0;
   // Keep demand reads of small decode steps as reclaimable system file pages, outside memoryBytes.
   bool fileCache = false;
+  // Score margin for decode routing to prefer resident experts past the top half of top-k; zero disables it.
+  float routeMargin = 0.0f;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -60,6 +62,7 @@ public:
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                std::span<const std::function<void()>> beside = {}) const override;
   [[nodiscard]] bool whole() const override;
+  [[nodiscard]] float routeMargin() const noexcept override;
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a
   // load that routes the expert repeats and reports.
   [[nodiscard]] bool fillFree();

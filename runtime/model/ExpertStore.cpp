@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <iomanip>
@@ -431,6 +432,7 @@ struct ExpertStore::Impl {
   const ops::MoeShape shape;
   const Geometry geometry;
   const std::shared_ptr<SsdReaders> readers;
+  float routeMargin = 0.0f;
   // Keeps the sources open (StreamedBlocks).
   std::shared_ptr<const void> files;
   // The same sources opened for cached reads; a failed or changed reopen keeps the original.
@@ -1214,6 +1216,9 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
+  if (!std::isfinite(options.routeMargin) || options.routeMargin < 0.0f || options.routeMargin > 2.0f)
+    throw std::invalid_argument("expert route margin must be in [0, 2]");
+  impl.routeMargin = options.routeMargin;
   impl.files = std::move(streamed.sources);
   impl.checks = std::move(streamed.checks);
   for (uint32_t block = 0; block < streamed.blocks.size(); ++block)
@@ -1467,10 +1472,13 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {rows, step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
+    const metal::MetalBuffer nextTable =
+        impl.backend.view(impl.tables, uint64_t{block + 1} * shape.experts * sizeof(uint32_t),
+                          uint64_t{shape.experts} * sizeof(uint32_t));
     ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
                         next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights, rows,
-                        shape,
-                        parts.front().plan->configuration().router);
+                        shape, parts.front().plan->configuration().router, nextTable,
+                        use == LoadUse::Decode ? impl.routeMargin : 0.0f);
   }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
   const metal::HostStepGpu gpu = Impl::cycleLoad(rows) ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
@@ -1505,6 +1513,8 @@ bool ExpertStore::whole() const {
   const std::lock_guard lock(impl_->statsMutex);
   return impl_->published.resident == impl_->published.experts && impl_->published.failure.empty();
 }
+
+float ExpertStore::routeMargin() const noexcept { return impl_->routeMargin; }
 
 bool ExpertStore::fillFree() {
   std::lock_guard lock(impl_->mutex);

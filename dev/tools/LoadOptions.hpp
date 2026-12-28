@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -84,6 +85,15 @@ struct StreamedSettings final {
     options.tableFileCache = value == "on"     ? model::TableFileCache::On
                              : value == "auto" ? model::TableFileCache::Auto
                                                : model::TableFileCache::Off;
+    return true;
+  }
+  if (option == "--expert-route-margin") {
+    double margin = 0.0;
+    const char *end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, margin);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(margin) || margin < 0.0 || margin > 2.0)
+      throw std::invalid_argument("--expert-route-margin takes a number in [0, 2]");
+    options.expertRouteMargin = static_cast<float>(margin);
     return true;
   }
   const bool experts = option == "--expert-memory";

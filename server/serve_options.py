@@ -300,6 +300,16 @@ def parse_decode_share(value):
     return share
 
 
+def parse_expert_route_margin(value):
+    try:
+        margin = float(value)
+    except ValueError:
+        margin = math.nan
+    if not math.isfinite(margin) or not 0.0 <= margin <= 2.0:
+        raise argparse.ArgumentTypeError("must be a number in [0, 2] such as 0.25")
+    return 0.0 if margin == 0.0 else margin
+
+
 # Must equal the engine's own value.
 DEFAULT_DECODE_GAP_MS = 500
 # Past its loop-stall budget the server takes a silent engine for hung.
@@ -632,6 +642,21 @@ SERVE_OPTIONS = (
             "no page can take longer; see streamed experts",
         ),
         engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-route-margin",
+        "memory",
+        dict(
+            type=parse_expert_route_margin,
+            default=0.0,
+            metavar="MARGIN",
+            help="score margin in [0, 2] for decode routing to prefer a "
+            "resident streamed expert over a non-resident one in the lower "
+            "half of top-k while keeping unbiased router weights; prefill is "
+            "unchanged (default: 0, disabled)",
+        ),
+        engine=EngineArgument("--expert-route-margin"),
         needs="experts",
     ),
     ServeOption(

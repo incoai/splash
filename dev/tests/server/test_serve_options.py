@@ -202,6 +202,11 @@ OPTIONS = {
         {"off": "off", "on": "on"},
         ("", "auto", "ON", "true"),
     ),
+    "--expert-route-margin": values(
+        "--expert-route-margin",
+        {"0": 0.0, "0.25": 0.25, "2": 2.0},
+        ("", "-0.1", "2.1", "nan", "inf", "bad"),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

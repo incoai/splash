@@ -2363,6 +2363,256 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   return ok ? 0 : 1;
 }
 
+// Decode route margin: protects the top half of top-k, swaps resident experts within margin (0.25x on biased sigmoid),
+// leaves prefill and margin=0 untouched, and computes weights from raw router scores.
+int streamedRouteMargin(MetalBackend &backend, const std::filesystem::path &directory) {
+  int failures = 0;
+  const auto fail = [&](const std::string &what) {
+    printf("  streamed route margin: %s FAIL\n", what.c_str());
+    ++failures;
+  };
+  const auto checkRouting = [&](const BlockMoeWeights &weights, Buffers &b, const StepPlan &step) {
+    allocate(backend, b, step.plan);
+    verifyLanes(backend, b, step);
+    CommandGraph graph;
+    MoE::addRouting(graph, b.moe, weights, step.plan);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  };
+
+  // Part 1: Softmax gated routing (256 experts, top-8, protected_k = 4).
+  {
+    std::mt19937 rng(251);
+    const MoeShape shape{256, 256, 8, 256};
+    Model m = makeModel(backend, shape, modelFormats(shape, Q40, false, true), rng);
+    const ExpertFile file(m, directory / "route-margin-softmax.bin");
+    const uint64_t slots = shape.experts + 16;
+    const auto makeStore = [&](float margin) {
+      ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
+      options.routeMargin = margin;
+      return std::make_unique<ExpertStore>(backend, file.blocks, shape, options);
+    };
+    for (const float bad : {-0.01f, 2.01f, std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity()}) {
+      bool threw = false;
+      try {
+        static_cast<void>(makeStore(bad));
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      if (!threw) fail("ExpertStore accepted invalid routeMargin " + std::to_string(bad));
+    }
+    auto store0 = makeStore(0.0f);
+    auto storeHalf = makeStore(0.5f);
+    auto storeMax = makeStore(2.0f);
+    growToCap(*store0);
+    growToCap(*storeHalf);
+    growToCap(*storeMax);
+    while (store0->fillFree()) {}
+    while (storeHalf->fillFree()) {}
+    while (storeMax->fillFree()) {}
+    std::array<BlockMoeWeights, 2> w0{m.weights, m.weights};
+    std::array<BlockMoeWeights, 2> wHalf{m.weights, m.weights};
+    std::array<BlockMoeWeights, 2> wMax{m.weights, m.weights};
+    for (uint32_t block = 0; block < 2; ++block) {
+      store0->bind(block, w0[block]);
+      storeHalf->bind(block, wHalf[block]);
+      storeMax->bind(block, wMax[block]);
+    }
+    const auto *table = static_cast<const uint32_t *>(wHalf[0].slotTable.contents());
+    std::vector<uint32_t> res, abs;
+    for (uint32_t e = 0; e < shape.experts; ++e) (table[e] == MOE_SLOT_ABSENT ? abs : res).push_back(e);
+    require(res.size() >= 8 && abs.size() >= 8, "route-margin fixture needs >= 8 resident and >= 8 absent experts");
+
+    // Columns 0..2 select exact crafted scores when input[row, col] = 1.
+    std::vector<float> router(uint64_t{shape.experts} * shape.hiddenSize, -100.0f);
+    const auto setScore = [&](uint32_t col, uint32_t expert, float score) {
+      router[uint64_t{expert} * shape.hiddenSize + col] = score;
+    };
+    const std::array<float, 7> highScores{10.0f, 9.5f, 9.0f, 8.5f, 7.0f, 6.5f, 6.0f};
+    // Col 0: gap 4.0 - 3.7 = 0.3 < 0.5 -> res[0] swaps in for abs[7].
+    for (uint32_t i = 0; i < 7; ++i) setScore(0, abs[i], highScores[i]);
+    setScore(0, abs[7], 4.0f);
+    setScore(0, res[0], 3.7f);
+    // Col 1: gap 4.0 - 3.2 = 0.8 > 0.5 -> abs[7] stays, no swap.
+    for (uint32_t i = 0; i < 7; ++i) setScore(1, abs[i], highScores[i]);
+    setScore(1, abs[7], 4.0f);
+    setScore(1, res[0], 3.2f);
+    // Col 2: top-4 absent (10.0..9.7) vs resident (9.6..9.3) -> top-4 protected even at margin=2.0.
+    for (uint32_t i = 0; i < 4; ++i) {
+      setScore(2, abs[i], 10.0f - 0.1f * float(i));
+      setScore(2, res[i], 9.6f - 0.1f * float(i));
+      setScore(2, abs[4 + i], 9.2f - 0.1f * float(i));
+    }
+    m.router.values = router;
+    m.router.segment = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+    m.weights.router = m.router.segment;
+    for (uint32_t block = 0; block < 2; ++block) {
+      w0[block].router = m.router.segment;
+      wHalf[block].router = m.router.segment;
+      wMax[block].router = m.router.segment;
+      store0->bind(block, w0[block]);
+      storeHalf->bind(block, wHalf[block]);
+      storeMax->bind(block, wMax[block]);
+    }
+
+    Buffers b;
+    freshRows(backend, b, shape, rng);
+    const StepPlan decode = decodeStep(shape, 1, 3);
+    const StepPlan prefill = prefillStep(shape, 3);
+    std::fill_n(b.input.data(), uint64_t{3} * shape.hiddenSize, 0.0f);
+    for (uint32_t row = 0; row < 3; ++row) b.input[uint64_t{row} * shape.hiddenSize + row] = 1.0f;
+    b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+
+    // 1. margin == 0.0 decode is bitwise identical to resident.
+    const std::vector<uint16_t> wantDecode = runWeights(backend, m.weights, b, decode);
+    const std::vector<uint16_t> gotZero = runWeights(backend, w0[0], b, decode);
+    if (gotZero != wantDecode) fail("margin=0 decode differs from resident");
+
+    // 2. margin == 0.5 decode: row 0 swaps abs[7]->res[0] with unbiased weights; row 1 does not swap.
+    checkRouting(wHalf[0], b, decode);
+    const auto *sel = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    const auto *wt = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    const uint32_t stride = shape.routesPerToken();
+    const std::array<uint32_t, 8> wantRow0{abs[0], abs[1], abs[2], abs[3], abs[4], abs[5], abs[6], res[0]};
+    const std::array<uint32_t, 8> wantRow1{abs[0], abs[1], abs[2], abs[3], abs[4], abs[5], abs[6], abs[7]};
+    for (uint32_t r = 0; r < 8; ++r) {
+      if (sel[r] != wantRow0[r]) fail("margin=0.5 row 0 rank " + std::to_string(r) + " did not swap as expected");
+      if (sel[stride + r] != wantRow1[r])
+        fail("margin=0.5 row 1 rank " + std::to_string(r) + " swapped past margin");
+    }
+    const std::array<float, 8> rawRow0{10.0f, 9.5f, 9.0f, 8.5f, 7.0f, 6.5f, 6.0f, 3.7f};
+    double denom = 0.0;
+    for (float z : rawRow0) denom += std::exp(double(z) - double(rawRow0[0]));
+    for (uint32_t r = 0; r < 8; ++r) {
+      const float expected = static_cast<float>(std::exp(double(rawRow0[r]) - double(rawRow0[0])) / denom);
+      if (std::fabs(wt[r] - expected) > 1e-4f)
+        fail("margin=0.5 row 0 rank " + std::to_string(r) + " weight biased: got " + std::to_string(wt[r]) +
+             " want " + std::to_string(expected));
+    }
+
+    // 3. margin == 2.0 decode: row 2 protects top-4 absent experts even though res[0..3] are within 0.1.
+    checkRouting(wMax[0], b, decode);
+    sel = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    wt = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    for (uint32_t r = 0; r < 4; ++r) {
+      if (sel[2 * stride + r] != abs[r]) fail("margin=2.0 displaced protected rank " + std::to_string(r));
+      if (sel[2 * stride + 4 + r] != res[r])
+        fail("margin=2.0 did not pick resident expert at rank " + std::to_string(4 + r));
+    }
+    const std::array<float, 8> rawRow2{10.0f, 9.9f, 9.8f, 9.7f, 9.6f, 9.5f, 9.4f, 9.3f};
+    double denom2 = 0.0;
+    for (float z : rawRow2) denom2 += std::exp(double(z) - double(rawRow2[0]));
+    for (uint32_t r = 0; r < 8; ++r) {
+      const float expected = static_cast<float>(std::exp(double(rawRow2[r]) - double(rawRow2[0])) / denom2);
+      if (std::fabs(wt[2 * stride + r] - expected) > 1e-4f)
+        fail("margin=2.0 row 2 rank " + std::to_string(r) + " weight biased: got " +
+             std::to_string(wt[2 * stride + r]) + " want " + std::to_string(expected));
+    }
+
+    // 4. Prefill (lanes == 0) is untouched even at margin == 2.0 (bitwise resident parity).
+    const std::vector<uint16_t> wantPrefill = runWeights(backend, m.weights, b, prefill);
+    const std::vector<uint16_t> gotPrefill = runWeights(backend, wMax[0], b, prefill);
+    if (gotPrefill != wantPrefill) fail("prefill output changed under margin=2.0");
+
+    // 5. End-to-end decode step with margin=0.5 on row 0 alone saves 1 SSD miss and loads slots cleanly.
+    const StepPlan oneRow = decodeStep(shape, 1, 1);
+    const uint64_t missesBefore = storeHalf->stats().uses[1].read;
+    static_cast<void>(runWeights(backend, wHalf[0], b, oneRow));
+    const uint64_t missesAfter = storeHalf->stats().uses[1].read;
+    if (missesAfter - missesBefore != 7 || !slotsHoldTheirExperts(m, wHalf[0], b, oneRow.plan) ||
+        !storeHalf->stats().failure.empty())
+      fail("margin=0.5 end-to-end decode read " + std::to_string(missesAfter - missesBefore) +
+           " experts instead of 7, or slots mismatched");
+  }
+
+  // Part 2: Biased SigmoidNormalized routing (512 experts, top-8, protected_k = 4, 0.25x margin scaling).
+  {
+    std::mt19937 rng(253);
+    const MoeShape shape = kUngatedExperts;
+    Model m = makeModel(backend, shape, modelFormats(shape, IQ3XXS, false, true), rng);
+    const ExpertFile file(m, directory / "route-margin-biased.bin");
+    const uint64_t slots = shape.experts + 16;
+    ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
+    options.routeMargin = 0.8f; // 0.25 * 0.8 = 0.20 in sigmoid + bias space.
+    ExpertStore store(backend, file.blocks, shape, options);
+    growToCap(store);
+    while (store.fillFree()) {}
+    std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+    for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+    const auto *table = static_cast<const uint32_t *>(streamed[0].slotTable.contents());
+    std::vector<uint32_t> res, abs;
+    for (uint32_t e = 0; e < shape.experts; ++e) (table[e] == MOE_SLOT_ABSENT ? abs : res).push_back(e);
+    require(res.size() >= 2 && abs.size() >= 8, "biased route-margin fixture needs resident and absent experts");
+
+    std::vector<float> bias(shape.experts, 0.0f);
+    for (uint32_t i = 0; i < 4; ++i) bias[abs[i]] = 1.0f - 0.1f * float(i);
+    for (uint32_t i = 0; i < 3; ++i) bias[abs[4 + i]] = 0.5f - 0.1f * float(i);
+    bias[abs[7]] = 0.20f;
+    // Row 0 uses res[0] (gap 0.70 - 0.55 = 0.15 < 0.20 -> swaps);
+    // Row 1 uses res[1] (gap 0.70 - 0.40 = 0.30 in (0.20, 0.80) -> must NOT swap).
+    bias[res[0]] = 0.05f;
+    bias[res[1]] = -0.10f;
+    m.bias = bias;
+    m.weights.selectionBias = upload(backend, bias.data(), bias.size() * sizeof(float), "moe-bias");
+
+    const uint32_t rIn = shape.routerInputs();
+    std::vector<float> router(uint64_t{shape.experts} * rIn, -20.0f);
+    const auto setLogit = [&](uint32_t col, uint32_t expert, float logit) {
+      router[uint64_t{expert} * rIn + col] = logit;
+    };
+    for (uint32_t col = 0; col < 2; ++col) {
+      for (uint32_t i = 0; i < 4; ++i) setLogit(col, abs[i], 10.0f);
+      for (uint32_t i = 0; i < 3; ++i) setLogit(col, abs[4 + i], 4.0f);
+      setLogit(col, abs[7], 0.0f);
+      setLogit(col, col == 0 ? res[0] : res[1], 0.0f);
+    }
+    m.router.values = router;
+    m.router.segment = floatSegment(backend, router, shape.experts, rIn);
+    m.weights.router = m.router.segment;
+    for (uint32_t block = 0; block < 2; ++block) {
+      streamed[block].router = m.router.segment;
+      streamed[block].selectionBias = m.weights.selectionBias;
+      store.bind(block, streamed[block]);
+    }
+
+    Buffers b;
+    freshRows(backend, b, shape, rng);
+    std::vector<float> rInput(uint64_t{2} * rIn, 0.0f);
+    rInput[0] = 1.0f;
+    rInput[rIn + 1] = 1.0f;
+    b.moe.routerInput = bfloatBuffer(backend, rInput, "moe-router-input");
+    const StepPlan decode = decodeStep(shape, 1, 2);
+    checkRouting(streamed[0], b, decode);
+
+    const auto *sel = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    const auto *wt = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    const uint32_t stride = shape.routesPerToken();
+    const std::array<uint32_t, 8> wantRow0{abs[0], abs[1], abs[2], abs[3], abs[4], abs[5], abs[6], res[0]};
+    const std::array<uint32_t, 8> wantRow1{abs[0], abs[1], abs[2], abs[3], abs[4], abs[5], abs[6], abs[7]};
+    for (uint32_t r = 0; r < 8; ++r) {
+      if (sel[r] != wantRow0[r]) fail("biased row 0 rank " + std::to_string(r) + " did not swap within 0.25*margin");
+      if (sel[stride + r] != wantRow1[r])
+        fail("biased row 1 rank " + std::to_string(r) + " swapped past 0.25*margin (scaling bug)");
+    }
+    const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    const std::array<double, 8> sigs{sigmoid(10.0), sigmoid(10.0), sigmoid(10.0), sigmoid(10.0),
+                                     sigmoid(4.0),  sigmoid(4.0),  sigmoid(4.0),  sigmoid(0.0)};
+    double sum = 0.0;
+    for (double s : sigs) sum += s;
+    for (uint32_t r = 0; r < 8; ++r) {
+      const float expected = static_cast<float>(sigs[r] / sum * double(shape.routedScale));
+      if (std::fabs(wt[r] - expected) > 1e-4f)
+        fail("biased row 0 rank " + std::to_string(r) + " weight biased: got " + std::to_string(wt[r]) +
+             " want " + std::to_string(expected));
+    }
+  }
+
+  printf("streamed experts: decode route margin (softmax + biased sigmoid, top-P protection, unbiased weights, "
+         "prefill immunity) %s\n",
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2377,6 +2627,7 @@ int main(int argc, const char *argv[]) {
       int failures = 0;
       splitFloorFileCache(backend, directory.path());
       checkStoreAllocation(backend, directory.path());
+      failures += streamedRouteMargin(backend, directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);
