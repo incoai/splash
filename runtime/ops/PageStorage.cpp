@@ -65,6 +65,15 @@ uint64_t PageStorage::actualAllocatedBytes() const noexcept {
     return bytes;
 }
 
+std::vector<metal::MetalBuffer> PageStorage::extentBuffers() const {
+    const std::lock_guard lock(records_);
+    std::vector<metal::MetalBuffer> buffers;
+    buffers.reserve(extents_.size());
+    for (const Extent &extent : extents_)
+        if (extent.buffer) buffers.push_back(extent.buffer);
+    return buffers;
+}
+
 bool PageStorage::isAllocated(uint32_t page) const {
     return static_cast<bool>(extents_[extentIndex(page)].buffer);
 }

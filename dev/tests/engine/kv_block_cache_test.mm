@@ -625,6 +625,92 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
             << " paged PASS\n";
 }
 
+void besideResolvesConcurrently(MetalBackend &backend) {
+  const kv::Layout layout = layoutOf(kv::Format::Int8);
+  KvBlockCache cache = makeCache(backend, layout, 2);
+  require(cache.reserveLane(0).granted(), "the floor was refused");
+  const uint32_t pages = 6, stride = pages * kPlaces + 4, words = pages * kPlaces / 32 + 1;
+  constexpr uint32_t kRows = kv::kAttentionListRows, kLaneLists = SPLASH_SPARSE_PARTS;
+  const uint64_t entries = uint64_t{stride} * kLaneLists;
+  const MetalBuffer masks = test::sharedBuffer(backend, kRows * words * sizeof(uint32_t)),
+                    lists = test::sharedBuffer(backend, entries * sizeof(uint32_t)),
+                    counts = test::sharedBuffer(backend, kLaneLists * sizeof(uint32_t)),
+                    besideLists = test::sharedBuffer(backend, entries * sizeof(uint32_t)),
+                    besideCounts = test::sharedBuffer(backend, kLaneLists * sizeof(uint32_t)),
+                    locationsSync = test::sharedBuffer(backend, entries * sizeof(uint32_t)),
+                    locationsBeside = test::sharedBuffer(backend, entries * sizeof(uint32_t)),
+                    layoutBuffer = test::sharedBuffer(backend, sizeof(SplashLaneRows));
+  std::memset(masks.contents(), 0, masks.sizeBytes());
+  std::memset(besideLists.contents(), 0xee, besideLists.sizeBytes());
+  std::memset(besideCounts.contents(), 0xee, besideCounts.sizeBytes());
+  std::memset(locationsSync.contents(), 0xfe, locationsSync.sizeBytes());
+  std::memset(locationsBeside.contents(), 0xfe, locationsBeside.sizeBytes());
+  for (uint32_t row = 0; row < kRows; ++row)
+    for (uint32_t block = 0; block < pages * kPlaces; block += 2)
+      static_cast<uint32_t *>(masks.contents())[row * words + block / 32] |= 1u << (block % 32);
+  static_cast<SplashLaneRows *>(layoutBuffer.contents())[0] = {0, kRows};
+  const std::array sequences{ops::BlockListRows{0, kRows, pages * kv::kPageTokens, 0}};
+  std::vector<KvPageSource> sourcePages(pages);
+  for (uint32_t page = 0; page < pages; ++page) sourcePages[page] = {100 + page, copyOf(layout)};
+  const Lanes lanes{sourcesOf(sourcePages)};
+  const ops::AttentionBlocks blocks{lists, counts, stride, 0};
+  const ops::AttentionBlocks besideBlocks{besideLists, besideCounts, stride, 0};
+  const auto runOnce = [&](const MetalBuffer &locations, const std::function<void()> &beside) {
+    metal::CommandGraph graph;
+    ops::PagedAttention::addBlockLists(graph, masks, words, sequences, {layoutBuffer, kRows}, blocks);
+    auto stats = std::make_shared<KvReadStats>();
+    static_cast<void>(cache.addResolve(graph, 0, lanes, blocks, kLaneLists, locations, stats, beside));
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    return stats;
+  };
+  const auto syncStats = runOnce(locationsSync, {});
+  // Re-run with a real GPU dispatch in `beside` writing disjoint buffers on a fresh copy key set.
+  std::vector<KvPageSource> freshPages(pages);
+  for (uint32_t page = 0; page < pages; ++page) freshPages[page] = {200 + page, copyOf(layout)};
+  const Lanes freshLanes{sourcesOf(freshPages)};
+  metal::CommandGraph graph;
+  ops::PagedAttention::addBlockLists(graph, masks, words, sequences, {layoutBuffer, kRows}, blocks);
+  auto stats = std::make_shared<KvReadStats>();
+  const ops::AttentionBlocks located =
+      cache.addResolve(graph, 0, freshLanes, blocks, kLaneLists, locationsBeside, stats, [&] {
+        ops::PagedAttention::addBlockLists(graph, masks, words, sequences, {layoutBuffer, kRows}, besideBlocks);
+      });
+  require(located.locations.sameView(locationsBeside), "beside resolve lost its locations buffer");
+  static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  require(stats->misses == syncStats->misses && cache.takeFailures().empty(),
+          "beside resolve did not read every missed block cleanly");
+  require(std::memcmp(besideCounts.contents(), counts.contents(), counts.sizeBytes()) == 0,
+          "beside GPU dispatch did not produce matching block list counts");
+  const auto *syncCounts = static_cast<const uint32_t *>(counts.contents());
+  const auto *syncLists = static_cast<const uint32_t *>(lists.contents());
+  const auto *concLists = static_cast<const uint32_t *>(besideLists.contents());
+  const auto *concLocs = static_cast<const uint32_t *>(locationsBeside.contents());
+  require(syncCounts[0] > 0, "beside resolve produced an empty first block list");
+  for (uint32_t l = 0; l < kLaneLists; ++l) {
+    const uint32_t count = syncCounts[l];
+    require(count <= stride, "beside resolve produced an invalid block list count");
+    require(std::memcmp(concLists + uint64_t{l} * stride, syncLists + uint64_t{l} * stride,
+                        count * sizeof(uint32_t)) == 0,
+            "beside GPU dispatch did not produce matching block lists");
+    for (uint32_t i = 0; i < count; ++i)
+      require(concLocs[uint64_t{l} * stride + i] != 0xfefefefeu, "beside resolve left an entry location unwritten");
+  }
+  // A beside dispatch sharing a cache line with `locations` (a host `writes` buffer) must be refused.
+  rejects(
+      [&] {
+        metal::CommandGraph bad;
+        ops::PagedAttention::addBlockLists(bad, masks, words, sequences, {layoutBuffer, kRows}, blocks);
+        auto badStats = std::make_shared<KvReadStats>();
+        static_cast<void>(cache.addResolve(bad, 0, freshLanes, blocks, kLaneLists, locationsBeside, badStats, [&] {
+          ops::PagedAttention::addBlockLists(bad, masks, words, sequences, {layoutBuffer, kRows},
+                                             {locationsBeside, besideCounts, stride, 0});
+        }));
+        static_cast<void>(backend.submitCommandAsync(bad.command()).wait());
+      },
+      "host step", "a beside dispatch binding locations was not rejected");
+  std::cout << "kv_block_cache_test: beside resolve runs concurrently and rejects overlapping buffers PASS\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -641,6 +727,7 @@ int main(int argc, const char *argv[]) {
       growsAsAPool(backend);
       aTargetAtTheFloorsIsRebuildOnly(backend);
       failsTheLanesOfUnreadBlocks(backend);
+      besideResolvesConcurrently(backend);
       attendsThroughLocations<int8_t>(backend, kv::Format::Int8, 8, 8);
       attendsThroughLocations<int8_t>(backend, kv::Format::Int8, 12, 16);
       attendsThroughLocations<uint16_t>(backend, kv::Format::BFloat16, 12, 16);
