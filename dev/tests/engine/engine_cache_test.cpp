@@ -4273,6 +4273,27 @@ TEST(ARoomMadeForAWriteKeepsTheUnitsTheNewTailPins) {
   w.cache.endRequest(1);
 }
 
+// Beside the next point's copies the quota holds one of this point's two window parts. The room for the other takes the
+// point's own state, as it is history, and with it the unit the write would read.
+TEST(APointGivenUpForItsOwnCopyIsNotWritten) {
+  Windowed w({.ssd = true, .persistent = true, .slots = 16, .transfers = 1, .quota = 1500, .states = 3});
+  const std::vector<uint32_t> prompt = promptOf(8300, 12);
+  std::vector<uint64_t> points;
+  w.cache.beginRequest(1);
+  for (const uint32_t pages : {4u, 8u, 12u}) {
+    w.run(1, prompt, pages);
+    points.push_back(w.publishAt(1, pages, w.tiered()));
+    w.stateToDisk();
+  }
+  w.cache.endRequest(1);
+  require(w.copyAhead(points[1]) && w.budget->usedBytes() == 1200 && !w.cache.newestPoint(points[0]),
+          "fixture: the point is not history before one that was copied whole");
+  require(w.cache.persist(points[0]) == PersistStatus::Started && w.land(), "fixture: the first part was not written");
+  require(w.cache.persist(points[0]) == PersistStatus::Unneeded && !w.tier.inFlight(),
+          "a block was written for a point given up to make room for it");
+  w.cache.checkInvariants();
+}
+
 // The blocks take the writer's pages, as K/V another command computed can differ in its last bits.
 TEST(WritersKeepTheirPages) {
   Windowed w;

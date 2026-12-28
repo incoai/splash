@@ -615,6 +615,25 @@ public:
       submitObserver();
     return ticket;
   }
+  // The units left of the image ahead of a request's rows, each in commandTimes' time.
+  std::map<uint64_t, uint32_t> imageUnits;
+  uint64_t lastEncoded = 0;
+  bool awaitsImages(const BatchItem &item) const override {
+    return imageUnits.contains(item.requestId) && imageUnits.at(item.requestId);
+  }
+  bool encodesImage(uint64_t id) const override { return id == lastEncoded && imageUnits.at(id); }
+  std::unique_ptr<ModelBatchTicket> encodeImages(std::span<const BatchItem> items, double,
+                                                 std::function<void()> completion) override {
+    const auto item = std::ranges::find_if(items, [&](const BatchItem &item) { return awaitsImages(item); });
+    if (item == items.end())
+      return nullptr;
+    lastEncoded = item->requestId;
+    --imageUnits[lastEncoded];
+    const BatchPlan plan{.kind = WorkKind::Prefill, .items = {items.begin(), items.end()}, .images = true};
+    std::vector<ModelStepResult> results(items.size());
+    for (size_t lane = 0; lane < items.size(); ++lane) results[lane].requestId = items[lane].requestId;
+    return timedTicket(std::move(results), plan, {}, completion);
+  }
   // A command holds groupRows rows in up to `passes` passes, and streams the history of one lane at most.
   model::CommandLimits commandLimits() const noexcept override {
     return {.commandRows = groupRows,
@@ -1012,7 +1031,7 @@ public:
   bool firstTokens = false;
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
-  // Set, each prefill command is two: the first runs until the flag is
+  // Set, each prefill command is in two parts: the first runs until the flag is
   // true, and the engine's advance() then runs the second (StagedTicket).
   std::shared_ptr<std::atomic<bool>> stagePrefillUntil;
   // The completion of the latest held command, for the test to call as

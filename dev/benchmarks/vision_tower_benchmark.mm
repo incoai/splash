@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
             zeros((uint64_t{grid.mergedTokens()} + 31) / 32 * 32 * layout.outputHiddenSize);
         const auto encode = [&] {
           CommandGraph graph;
-          encoder.encode(graph, grid, pixels, embeddings);
+          encoder.encode(graph, grid, pixels, embeddings, {0, layout.depth});
           return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds * 1e3;
         };
         static_cast<void>(encode());

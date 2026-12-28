@@ -283,6 +283,26 @@ TEST(ForcedTokensFollowTheSelectionThatBeginsThem) {
   require(model::forcedAfter({}, 0, 7).empty(), "a mask without forced tokens kept a token");
 }
 
+// An image of 2 x 3 merged tokens at token 5, whose rows a text token parts or not, in chunks that cut it anywhere: the
+// runs cover each row of its embeddings once, in order, and never the token between two rows.
+TEST(ImageRunsLeaveOutTheRowBreaks) {
+  const ImageSpan whole{.offset = 5, .tokens = 6, .gridHeight = 4, .gridWidth = 6},
+      broken{.offset = 5, .tokens = 7, .gridHeight = 4, .gridWidth = 6};
+  using Runs = std::vector<ImageRun>;
+  require(imageRuns(whole, false, 0, 20) == Runs{{5, 0, 6}} && imageRuns(whole, false, 7, 9) == Runs{{7, 2, 2}},
+          "an image without row breaks is not one run");
+  require(imageRuns(broken, true, 0, 20) == Runs{{5, 0, 3}, {9, 3, 3}} &&
+              imageRuns(broken, true, 7, 10) == Runs{{7, 2, 1}, {9, 3, 1}} && imageRuns(broken, true, 8, 9).empty() &&
+              imageRuns(broken, true, 12, 20).empty(),
+          "an image's runs do not stop at its row breaks and the chunk's ends");
+  for (const bool rowBreaks : {false, true}) {
+    const ImageSpan &span = rowBreaks ? broken : whole;
+    require(!imageSpansValidationError({&span, 1}, 20, 14, 0, rowBreaks) &&
+                imageSpansValidationError({&span, 1}, 20, 14, 0, !rowBreaks),
+            "a span's tokens are not its grid's with the tower's row breaks");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) { return splash::test::runTests("model-boundary", argc, argv); }

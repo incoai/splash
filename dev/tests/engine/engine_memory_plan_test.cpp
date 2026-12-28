@@ -1675,6 +1675,27 @@ TEST(APlanWithMoreScratchRunsAsManyOrFewer) {
           "a plan was not counted beside its own whole context");
 }
 
+// The spilled context follows the room the planner found, so more scratch may not take what its floors need.
+TEST(MoreScratchLeavesTheSpillFloors) {
+  constexpr uint64_t kScratch = 173'817'856, kLimit = 18 * kGiB + kGiB / 4;
+  StreamedMemoryInputs in = kFlashNext.inputs(kStudio);
+  in.hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(kStudio.workingSet, kLimit, kStudio.memory);
+  for (const uint64_t experts : {8 * kGiB, 10 * kGiB}) {
+    in.experts.setting = {StreamedSetting::Mode::Size, experts};
+    const StreamedMemoryPlan stores = requirePlan(in);
+    ModelMemoryProfile profile = kFlashNext.profile(stores.expertBytes, stores.tableBytes, stores.spill);
+    const EngineMemoryPlan apart = test::requireMemoryPlan(deviceOf(kStudio), profile, kLimit);
+    profile.footprint.runtime.sharedPrefillPlannedAllocatedBytes += kScratch;
+    const EngineMemoryPlan joined = test::requireMemoryPlan(deviceOf(kStudio), profile, kLimit);
+    const uint64_t floors = joined.breakdown().minimumRequiredBytes + stores.spill.floorBytes;
+    const bool holds = floors <= in.hardBudgetBytes;
+    require(stores.spill.enabled && joined.maximumContextTokens() == apart.maximumContextTokens() &&
+                holds == (experts == 8 * kGiB) && joined.runsAsMany(apart) == holds,
+            "beside experts of " + std::to_string(experts >> 30) + " GiB more scratch was judged without the floors, " +
+                std::to_string(floors) + " bytes of " + std::to_string(in.hardBudgetBytes));
+  }
+}
+
 // In whole extents beside the state and what a spilling target holds from its start (KvSpillPlan::heldBytes).
 TEST(ResidentContextIsWhatALoneStartTakes) {
   const kv::Layout layout = test::sparseKvLayout();

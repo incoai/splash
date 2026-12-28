@@ -149,6 +149,168 @@ TEST(TicketAdvancesOnTheEngineWakes) {
           "a prefill command of two did not complete its request");
 }
 
+// A prompt's image units run before its rows with a decoding lane's steps between them; a cancel among them ends the
+// request at once.
+TEST(ImageUnitsInterleaveDecodeAndEndAtACancel) {
+  for (const bool cancel : {false, true}) {
+    test::BareEngine bare(64, kDefaultLanes, {.scheduling = {.decodeShare = 0.5}});
+    auto &[storage, pool, cache, model, events, engine] = bare;
+    model.decodeFinishes = false;
+    // Each command in order: the decoding lane's (d), an image unit (i) or the prompt's rows (p).
+    std::string commands;
+    model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+      commands += plan.kind == WorkKind::Decode ? 'd' : plan.images ? 'i' : 'p';
+      return test::CommandTimes{.wallMilliseconds = plan.kind == WorkKind::Decode ? 150.0 : 250.0};
+    };
+    engine.submit(request(1, std::vector<uint32_t>(100, 3), {.output = 10'000}));
+    double now = 1;
+    tickUntil(engine, now, "the short request did not decode", [&] { return events.outputs.contains(1); });
+    model.imageUnits[2] = 3;
+    commands.clear();
+    engine.submit(request(2, std::vector<uint32_t>(300, 7)));
+    if (cancel) {
+      tickUntil(engine, now, "the prompt's images did not run two units",
+                [&] { return model.imageUnits[2] == 1 && !engine.commandInFlight(); });
+      engine.cancel(2, 0.0);
+      require(engine.snapshot().cancelled == 1 && !model.prefillChunks.contains(2),
+              "a cancel between image units did not end the request at once");
+    } else {
+      tickUntil(engine, now, "the prompt with images did not end", [&] { return model.prefillChunks.contains(2); });
+      const size_t first = commands.find('i');
+      const std::string ran = commands.substr(first, commands.find('p') + 1 - first);
+      require(ran == "idididp",
+              "image units ran " + ran + ", not each followed by the decoding lane and then the rows");
+      require(model.prefillRows == 100 + 300, "a prompt's rows ran other than once after its images");
+    }
+    engine.cancel(1, 0.0);
+    if (!cancel) engine.cancel(2, 0.0);
+    runUntilIdle(engine);
+  }
+}
+
+// A request that ends during its image unit leaves before the next admission, so that one it held back starts without
+// another event.
+TEST(AStartFollowsARequestEndedDuringItsImageUnit) {
+  const std::vector<uint32_t> prompt(300, 7);
+  for (const RequestPriority priority : {RequestPriority::Foreground, RequestPriority::Background}) {
+    test::EngineHarness h;
+    h.model.imageUnits[1] = 3;
+    h.engine.submit(h.request(1, prompt));
+    h.runUntil("no image unit ran", [&] { return h.engine.commandInFlight(); });
+    h.engine.cancel(1, h.now());
+    EngineRequest second = h.request(2, prompt);
+    second.priority = priority;
+    h.engine.submit(std::move(second));
+    h.runUntilIdle();
+    require(h.events.outputs.contains(2), "a start stood behind a request that had ended");
+  }
+}
+
+// A prompt that arrives while another one's image is encoded runs between two of its units, whether or not a lane
+// decodes and its rows fit beside the other's; one with an image of its own, though shorter, waits for the image's last
+// unit.
+TEST(PromptsRunBetweenImageUnits) {
+  for (const auto &[decodes, tokens] : {std::pair{false, 300}, {true, 300}, {false, 3'000}, {true, 3'000}}) {
+    test::BareEngine bare(256, kDefaultLanes, {.scheduling = {.decodeShare = 0.5}});
+    auto &[storage, pool, cache, model, events, engine] = bare;
+    model.decodeFinishes = false;
+    // Each prefill unit in order: an image unit (i), or the first of the lanes whose rows ran.
+    std::string units;
+    model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+      if (plan.kind == WorkKind::Prefill)
+        units += (plan.images ? " i" : " ") + std::to_string(plan.items.front().requestId);
+      return test::CommandTimes{.wallMilliseconds = 100.0};
+    };
+    double now = 1;
+    if (decodes) {
+      engine.submit(request(1, std::vector<uint32_t>(100, 3), {.output = 10'000}));
+      tickUntil(engine, now, "the short request did not decode", [&] { return events.outputs.contains(1); });
+    }
+    model.imageUnits = {{2, 4}, {4, 1}};
+    units.clear();
+    engine.submit(request(2, std::vector<uint32_t>(tokens, 7)));
+    tickUntil(engine, now, "no image unit ran", [&] { return model.imageUnits[2] == 3; });
+    engine.submit(request(3, std::vector<uint32_t>(50, 8)));
+    engine.submit(request(4, std::vector<uint32_t>(20, 9)));
+    tickUntil(engine, now, "the prompts with images did not end", [&] { return model.prefillChunks.contains(4); });
+    const std::string_view order = tokens == 300 ? " i2 3 i2 i2 i2 2 i4 4" : " i2 3 i2 i2 i2 i4 4";
+    require(units == order, "prompts beside images ran in the order" + units);
+    for (const uint64_t id : {1, 2, 3, 4})
+      if (id > 1 || decodes) engine.cancel(id, 0.0);
+    runUntilIdle(engine);
+  }
+}
+
+// However many prompts wait, those that run between an image's units take as much time as the units do, to within one
+// command: here one of 1,900 tokens takes longer than six units.
+TEST(PromptsAndImageUnitsShareTheTime) {
+  constexpr double kUnit = 500.0, kPrompt = 1'900 * 1.7;
+  test::BareEngine bare(1024);
+  auto &[storage, pool, cache, model, events, engine] = bare;
+  double units = 0.0, prompts = 0.0;
+  model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+    if (plan.kind == WorkKind::Prefill && model.encodesImage(1))
+      (plan.images ? units : prompts) += plan.images ? kUnit : kPrompt;
+    return test::CommandTimes{.wallMilliseconds = plan.images ? kUnit : kPrompt};
+  };
+  model.imageUnits[1] = 20;
+  engine.submit(request(1, std::vector<uint32_t>(600, 7)));
+  for (uint32_t id = 2; id < 30; ++id) engine.submit(request(id, std::vector<uint32_t>(1'900, id)));
+  tickUntilIdle(engine, 1.0);
+  require(std::abs(prompts - units) <= kPrompt, "prompts took " + std::to_string(prompts) + " ms between " +
+                                                    std::to_string(units) + " ms of an image's units");
+}
+
+// A prompt with an image starts only once one encoded in part has ended, as a larger one would make that begin anew,
+// unless its priority is higher.
+TEST(AnImageStartsAfterTheOneEncodedInPart) {
+  for (const RequestPriority priority : {RequestPriority::Normal, RequestPriority::Foreground}) {
+    test::BareEngine bare(256);
+    auto &[storage, pool, cache, model, events, engine] = bare;
+    double now = 1;
+    model.imageUnits = {{1, 3}};
+    engine.submit(request(1, std::vector<uint32_t>(300, 7), {.priority = RequestPriority::Normal}));
+    tickUntil(engine, now, "no image unit ran", [&] { return model.imageUnits[1] == 2; });
+    auto value = request(2, std::vector<uint32_t>(40, 8), {.priority = priority});
+    value.images = {{8, 16, 8, 8, 1, 1}};
+    value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    engine.submit(std::move(value));
+    uint32_t left = 0;
+    tickUntil(engine, now, "the later image did not start", [&] {
+      const bool started = model.requests.contains(2);
+      if (!started) left = model.imageUnits[1];
+      return started;
+    });
+    require(left == (priority == RequestPriority::Normal ? 0u : 2u),
+            "an image started with " + std::to_string(left) + " units left of the one encoded in part");
+    runUntilIdle(engine);
+  }
+}
+
+// A prompt under way waits for the image of a later one that leads it, of a higher priority or shorter, as it waits for
+// its rows.
+TEST(APromptWaitsForEveryImageUnitOfOneThatLeadsIt) {
+  for (const RequestPriority priority : {RequestPriority::Background, RequestPriority::Foreground}) {
+    test::BareEngine bare(2048);
+    auto &[storage, pool, cache, model, events, engine] = bare;
+    std::string units;
+    model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+      if (plan.kind == WorkKind::Prefill)
+        units += (plan.images ? " i" : " ") + std::to_string(plan.items.front().requestId);
+      return test::CommandTimes{.wallMilliseconds = 100.0};
+    };
+    double now = 1;
+    engine.submit(request(1, std::vector<uint32_t>(20'000, 8), {.priority = priority}));
+    tickUntil(engine, now, "the first prompt did not start", [&] { return !units.empty(); });
+    model.imageUnits = {{2, 3}};
+    engine.submit(request(2, std::vector<uint32_t>(300, 7), {.priority = RequestPriority::Foreground}));
+    tickUntil(engine, now, "the prompt with an image did not end", [&] { return model.prefillChunks.contains(2); });
+    require(units == " 1 i2 i2 i2 2", "a prompt that another leads ran among its image units:" + units);
+    for (const uint64_t id : {1, 2}) engine.cancel(id, 0.0);
+    runUntilIdle(engine);
+  }
+}
+
 // A long prompt's commands run in passes with a decoding lane's steps between them, each pass with its own page table,
 // and only the last commits the rows; a cancel between passes ends the request at once.
 TEST(PrefillPassesInterleaveDecodeAndEndAtACancel) {

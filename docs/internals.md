@@ -556,7 +556,8 @@ shared expert, which run as experts of the same width
 into tiles and writes the grid of the two expert passes, gate/up and down, which
 are dispatched indirectly. The passes find an expert through the block's slot
 table, in the weights' image or, where experts stream, in the chunks of the
-[expert store](server.md#streamed-experts).
+[expert store](server.md#streamed-experts). A streamed block's passes run over the
+experts in memory beside the load of the others, then over those it brought.
 
 On Apple10 and Apple11 the passes run on the matrix tile and read the step's
 rows in place, each row through its route. That needs no copy of the routed
@@ -946,9 +947,14 @@ keep a bad calibration from staying:
 
 - "No split gains" is never remembered, as another client of the ANE can cause
   it.
-- A record carries the time of the GPU's mixer. If it is more than a tenth
-  longer than this start's, the Mac was busy then, and the start calibrates
-  again.
+- A record carries what it rests on: what a full chunk's FFN took the GPU alone,
+  what the prefill took beside it (the mixer), and what the check below took the
+  ANE. If one is more than a tenth longer than this start's, the Mac was busy
+  then, and the start calibrates again. None of them tells alone: load on the
+  FFN's timing shortens the mixer. An M6 that is warm takes a tenth longer than
+  a cool one, for the prefill and the FFN alike, so the FFN may be longer by as
+  much as the prefill was. A start on a busier Mac keeps the record. All this
+  adds one command of four FFN layers to a start.
 - `--recalibrate-ane` ignores the record.
 
 Before it serves, every function is checked against the GPU alone over two
@@ -1029,9 +1035,9 @@ it, at 120 s without progress. Where macOS never returns a read, the failure
 names the oldest read that is out (`runtime/ReadsInFlight.hpp`).
 
 The wait for the Neural Engine is such a Metal wait, and Metal counts its 5 s
-from when the queue reaches it. So the GPU work before it must be short. That is
-why a prompt's images are encoded in a command of their own, which completes
-before the prompt's is submitted ([vision](models.md#vision)).
+from when the queue reaches it. So the GPU work before it must be short. That is one
+reason why a prompt's images are encoded in [commands of their own](#units-and-passes),
+which complete before the prompt's is submitted.
 
 A buffer that waits for the CPU starts 100 to 170 us after it could. For short
 steps one GPU thread therefore spins until the CPU has finished, which keeps the
@@ -1263,6 +1269,10 @@ of `--max-context`), all floors and the PLE table's share; otherwise they stream
 through what these leave. A larger budget therefore never serves a shorter
 context.
 
+A store of four or more expert sizes may hold fewer slots of a size than a layer has
+experts: what a long chunk lacks passes through the staging as guests, slots that only
+that load names.
+
 The expert store's floor is 85% of its slots, or all of them where the KV can
 spill instead, as each chunk it gives up costs SSD reads for the rest of the
 run. Meanwhile the store borrows memory that waits for another use: the floors
@@ -1449,8 +1459,8 @@ keep long prompts from waiting forever, a request that later arrivals have
 overtaken for long enough becomes overdue and leads, the oldest first. "Long
 enough" is the larger of two times, for each of up to seven other lanes: a unit
 of G with the decode it owes, or the rest of the request's own prefill, and at
-most two minutes. The time of turns counts, with their decode cycles, not their
-number.
+most two minutes. The time of turns counts, with their decode cycles and image
+units, not their number.
 
 Overdue long prompts may take at most 35% of prefill time from prompts that
 would lead otherwise (`SchedulerConfig::longPromptShare`). With one lane,
@@ -1470,9 +1480,23 @@ While others decode, a prompt runs in units that each take at most G:
 - Where a command must read much from the SSD whatever its rows, as with
   streamed experts or a spilled history, up to four chunks run as a group, which
   reads everything once. The group runs in passes over the layers, each about G
-  long, and decode cycles run between them. Only the last pass commits rows.
+  long at most and of no more layers than have command buffers for their experts'
+  loads, and decode cycles run between them. Only the last pass commits rows.
   Where rows of a streamed PLE table are still on the SSD, the first passes
   leave room for their reads.
+
+The images whose rows a unit would read are encoded before it, in image units
+(`BatchPlan::images`, `Model::encodeImages`) of as many of a tower's blocks as fit in G.
+A unit consumes no rows and owes the decoding lanes their share as any other. The
+prefill is planned anew after each, first without the lanes that await images: a prompt
+that ends in one command or has fewer rows left runs then, also one that arrives meanwhile,
+unless its priority is lower. One such command runs between two units. Where it takes longer
+than the units before it, further units make that up first, so that prompts delay an image
+by its own time and one command at most. A longer prompt waits, as it does for the image
+prompt's rows. A prompt whose image is encoded in part leads its priority until the image
+ends, and others with images start after it, as another image would take its place in the
+encoder's scratch and it would begin anew. The blocks give the same bits in one unit or in
+several.
 
 A lone prompt whose PLE rows are on the SSD may also lead with its first rows:
 they run the next layers alone while the others' rows are read (`PrefillLead`).

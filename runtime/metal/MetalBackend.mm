@@ -151,15 +151,15 @@ constexpr uint64_t kCacheLineBytes = 128;
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
 // The most loads one awake step's spin makes, longer than nearly every step's work.
 constexpr uint32_t kHostStepWaitLoads = 1u << 18;
-// The fastest load host_step_wait makes at any GPU clock.
-constexpr std::chrono::nanoseconds kHostStepFastestLoad{220};
+// About the fastest load of host_step_wait seen, on an M6.
+constexpr std::chrono::nanoseconds kHostStepLoad{200};
 // When after its commit the spin check releases each spin; the later ones wait out a GPU busy with other work.
 constexpr std::chrono::milliseconds kHostStepCheckDelays[] = {std::chrono::milliseconds(2),
                                                               std::chrono::milliseconds(20),
                                                               std::chrono::milliseconds(100)};
-// Four times the delay at the fastest load, so a spin begun before its release still spins at it, at any clock.
+// Four delays of such loads, so a spin begun before its release still spins at it even with loads twice as fast.
 constexpr uint32_t hostStepCheckLoads(std::chrono::milliseconds delay) noexcept {
-    return static_cast<uint32_t>(4 * delay / kHostStepFastestLoad);
+    return static_cast<uint32_t>(4 * delay / kHostStepLoad);
 }
 // Byte offset where host_step_wait writes the release it saw and its loads: a cache line past the CPU's counter.
 constexpr NSUInteger kHostStepSeenOffset = 128;

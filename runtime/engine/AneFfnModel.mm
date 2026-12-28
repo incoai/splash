@@ -49,6 +49,11 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timings = measurement.timeWithin(most); });
     return timings;
   };
+  model.timeAlone = [measured] {
+    double milliseconds = 0.0;
+    measured([&](ops::ane_ffn::Measurement &measurement) { milliseconds = measurement.alone(); });
+    return milliseconds;
+  };
   model.timeAt = [measured](uint32_t aneUnits) {
     ops::ane_ffn::Timing timing;
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
@@ -63,7 +68,7 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
         prepared.chunks = ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
       prepared.split =
           std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end);
-      prepared.error = prepared.split->verify(*layers, ffn, hidden);
+      prepared.verified = prepared.split->verify(*layers, ffn, hidden);
     });
     return prepared;
   };

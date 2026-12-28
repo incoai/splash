@@ -252,10 +252,10 @@ median first token from about 1.0 s to 0.6 at the same speed, for some
 
 ### Prompts beside running requests
 
-While other requests generate, a long prompt is read in pieces of at most
-`--decode-gap`, so that their answers go on in between. A shorter gap keeps the
-answers smoother and slows the prompt. The least piece is 512 tokens, which a 27B
-may read more slowly than the gap; there a lower value only shortens the writing
+While other requests generate, a long prompt is read, and its images are encoded, in
+pieces of about `--decode-gap`, so that their answers go on in between. A shorter gap
+keeps the answers smoother and slows the prompt. The least piece is 512 tokens, which a
+27B may read more slowly than the gap; there a lower value only shortens the writing
 steps. `--decode-share` sets how the time is shared.
 
 A prompt may wait behind later, shorter ones for 2.25 s at the defaults, or up to

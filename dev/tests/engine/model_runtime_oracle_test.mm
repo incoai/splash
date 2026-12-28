@@ -609,8 +609,13 @@ struct ImageEncodes final {
   bool encodes = false;
 };
 
-// Captures states at `capturedAt` in buffers reserved before the submission. An image's encode is a command of its own,
-// whose time is reported apart.
+// Encodes the images that a prefill's items reach, as the engine does ahead of it.
+void encodeImages(model::Runtime &executor, std::span<const BatchItem> items) {
+  while (const std::unique_ptr<ModelBatchTicket> unit = executor.encodeImages(items, 250.0, {}))
+    static_cast<void>(unit->wait());
+}
+
+// Captures states at `capturedAt` in buffers reserved before the submission. A chunk's images encode ahead of it.
 ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
                              uint32_t logicalPosition,
                              std::span<const uint32_t> inputTokens,
@@ -623,6 +628,8 @@ ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
                  .decodeStage = DecodeStage::Regular};
   std::unique_ptr<ModelBatchTicket> ticket;
   const uint64_t commands = images ? BackendInstrumentation::submittedCommands(images->backend) : 0;
+  const BatchItem rows{requestId, tokenCount, logicalPosition};
+  encodeImages(executor, {&rows, 1});
   {
     // The items go once the command is submitted, as the engine's do.
     ModelBatchItem item =
@@ -639,10 +646,9 @@ ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
   }
   auto result = ticket->wait();
   if (images) {
-    require(BackendInstrumentation::submittedCommands(images->backend) - commands == (images->encodes ? 2u : 1u) &&
-                (ticket->sample().imageEncodeMilliseconds > 0.0) == images->encodes &&
+    require((BackendInstrumentation::submittedCommands(images->backend) - commands > 1) == images->encodes &&
                 ticket->sample().representative,
-            "a chunk's image encodes did not run as a command of their own ahead of it");
+            "a chunk's images did not encode in commands of their own ahead of it");
   }
   require(result.size() == 1 && result[0].consumedPromptTokens == tokenCount,
           "prefill result mismatch");
@@ -1824,6 +1830,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
       }
       BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, rows}}, .decodeStage = DecodeStage::Regular,
                      .passes = split, .lead = lead};
+      encodeImages(executor, plan.items);
       for (; plan.pass < split; plan = followingPass(plan, executor.commandLimits().layers)) {
         const uint32_t pass = plan.pass;
         std::vector<ModelStepResult> results = executor.submit(plan, std::span(&item, 1), {})->wait();
@@ -3500,6 +3507,7 @@ void requireConcurrentRequestsShareOneEncode(model::Runtime &executor,
     items[lane].inputTokens = request.prompt;
   }
   const uint64_t encodes = executor.telemetry().imageEncodes;
+  encodeImages(executor, plan.items);
   static_cast<void>(executor.prefill(plan, items));
   require(executor.telemetry().imageEncodes == encodes + 1,
           "two requests with the same image encoded it twice");
@@ -3554,7 +3562,7 @@ void requireNonFiniteChunkLeavesItsImageToEncode(model::Runtime &executor,
     prefillChunk(executor, 133, 0, std::span(finite.prompt).first(16), tableB);
     poisonLane(backend, states, pages, 0, tableA);
     BatchPlan plan{.kind = WorkKind::Prefill,
-                   .items = {{132, 48}, {133, 48}},
+                   .items = {{132, 48, 16}, {133, 48, 16}},
                    .decodeStage = DecodeStage::Regular};
     std::array items{
         withRevision({.requestId = 132, .logicalPosition = 16, .tokenCount = 48,
@@ -3564,6 +3572,7 @@ void requireNonFiniteChunkLeavesItsImageToEncode(model::Runtime &executor,
     items[0].inputTokens = std::span(failing.prompt).subspan(16);
     items[1].inputTokens = std::span(finite.prompt).subspan(16);
     const uint64_t encodes = executor.telemetry().imageEncodes;
+    encodeImages(executor, plan.items);
     const std::vector<ModelStepResult> results = executor.prefill(plan, items);
     require(results.size() == 2 && !results[0].failure.empty() && results[1].failure.empty() &&
                 executor.telemetry().imageEncodes == encodes + 1,

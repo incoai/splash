@@ -113,7 +113,7 @@ ChunkTimings timedChunks(double most, uint32_t top = AneFfn::kMaximumRows) {
 AneFfnPrepared preparedSplit(bool timed, double most, uint32_t top = AneFfn::kMaximumRows) {
   AneFfnPrepared prepared;
   if (timed) prepared.chunks = timedChunks(most, top);
-  prepared.error = 0.025;
+  prepared.verified = {0.025, 100.0};
   return prepared;
 }
 // Seven units split chunks from 603 rows, not six's 553.
@@ -146,13 +146,15 @@ struct Fake {
   uint32_t units = 34, layers = 64;
   double mixer = 2.0;
   std::function<Timings()> time = measured;
+  // The full chunk on the GPU alone, as timedChunks() has it.
+  double alone = 20.0;
   // The full chunk at the units calibration first chooses.
   std::function<double(uint32_t)> timeAt = [](uint32_t) { return 15.5; };
   // One share's program holds functions to 2048 rows, both shares' to 1024.
   std::function<AneFfnPrepared(AneFfn::Shares, bool)> prepare = [](AneFfn::Shares shares, bool timed) {
     AneFfnPrepared prepared;
     if (timed) prepared.chunks = shares.twoSteps ? timedChunks(8.0, AneFfn::kTwoStepRows) : timedChunks(15.5);
-    prepared.error = 0.025;
+    prepared.verified = {0.025, 100.0};
     return prepared;
   };
   // This Mac's calibration as the model keeps it, and what the start recalled and remembered.
@@ -196,6 +198,7 @@ struct Fake {
       timed.mixer = 0.0;
       return timed;
     };
+    result.timeAlone = [this] { return alone; };
     result.timeAt = [this](uint32_t aneUnits) {
       timedUnits.push_back(aneUnits);
       return Timing{aneUnits / 34.0, 0.0, timeAt(aneUnits), time().gpuAlone};
@@ -941,7 +944,7 @@ TEST(TwoStepsStandAlone) {
     else
       fake.prepare = [&](AneFfn::Shares shares, bool timed) {
         AneFfnPrepared prepared = from1024(shares, timed);
-        prepared.error = 0.025;
+        prepared.verified = {0.025, 100.0};
         return prepared;
       };
     const std::string form = none ? "none of whose one-step chunks splits" : "whose one step splits from 1024 rows";
@@ -963,8 +966,8 @@ TEST(TwoStepsStandAlone) {
             "a start did not set up the remembered two steps alone: " + text(fake.preparations) + ran.log);
     fake.mixer = 5.0;
     ran = run(fake);
-    require(fake.timings == 2 && has(ran.log, "taken on a busier Mac (its mixer 9.0 ms a full chunk's layer, 5.0 "
-                                              "now); the start calibrates it again."),
+    require(fake.timings == 2 && has(ran.log, "taken on a busier Mac (its mixer 10.0 ms, 6.0 now); the start "
+                                              "calibrates it again."),
             "a busier record of two steps alone was not calibrated again: " + ran.log);
   }
   // Where one step's fit chooses no units, two steps' name the program.
@@ -1074,7 +1077,7 @@ TEST(TheRefitKeepsBothShares) {
         // Splits chunks from 603 rows, not 553.
         if (slower && shares.oneStep == 7) prepared.chunks.functions[3].split = 6.0;
       }
-      prepared.error = 0.025;
+      prepared.verified = {0.025, 100.0};
       return prepared;
     };
     const Ran ran = run(fake);
@@ -1391,7 +1394,7 @@ TEST(GivenShare) {
 // A calibration whose mixer reads more than a tenth longer than this start's was taken on a busier Mac, and is taken
 // again.
 TEST(ABusierCalibrationIsTakenAgain) {
-  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789};
+  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789, 36.9545938};
   const auto prefill = [&](const Fake &fake, double mixer) { return (underLoad.gpu[1].milliseconds + mixer) * fake.layers; };
   const auto recalled = [&](double mixer) {
     struct Result {
@@ -1401,6 +1404,7 @@ TEST(ABusierCalibrationIsTakenAgain) {
     };
     auto result = std::make_unique<Result>();
     result->fake.stored = underLoad;
+    result->fake.alone = underLoad.alone;
     result->started = start(result->fake);
     require(pending(result->fake, result->started, result->fake.largestUnits()) && result->started.start.calibration &&
                 result->started.start.calibration->minimumRows == 1798,
@@ -1411,7 +1415,7 @@ TEST(ABusierCalibrationIsTakenAgain) {
   // Idle, the mixer reads 19.33 ms beside the record's 36.95.
   const auto idle = recalled(36.9225625 + 19.3630671 - underLoad.gpu[1].milliseconds);
   require(has(idle->finished.log, "The Neural Engine FFN split's calibration was taken on a busier Mac (its mixer 23.8 "
-                                  "ms a full chunk's layer, 19.3 now); the start calibrates it again.") &&
+                                  "ms, 19.3 now); the start calibrates it again.") &&
               idle->fake.timings == 1 && idle->fake.remembered && idle->fake.remembered->minimumRows != 1798 &&
               idle->finished.finished.outcome.kind == Kind::Split && has(idle->finished.log, "(calibrated in"),
           "a calibration taken on a busier Mac was not calibrated again: " + idle->finished.log);
@@ -1419,7 +1423,8 @@ TEST(ABusierCalibrationIsTakenAgain) {
   const auto within = recalled(21.7), past = recalled(21.6);
   require(!within->fake.timings && !within->fake.remembered &&
               within->fake.preparations == std::vector<Preparation>{{13, 0, 1798, 0, false}} &&
-              has(within->finished.log, "set up as calibrated before, its mixer 23.8 ms a full chunk's layer, 21.7 now") &&
+              has(within->finished.log, "set up as calibrated before, its FFN on the GPU alone 37.0 ms, 37.0 now, its "
+                                        "mixer 23.8 ms, 21.7 now") &&
               past->fake.timings == 1 && has(past->finished.log, "busier Mac"),
           "a calibration within a tenth of the start's mixer was not set up, or one past it was");
   // The record's mixer is beside its own GPU alone, or the same prefill would calibrate again at every start.
@@ -1430,13 +1435,86 @@ TEST(ABusierCalibrationIsTakenAgain) {
   Started second = start(same);
   Finished again = finish(same, second, samePrefill);
   require(same.timings == 1 && again.finished.outcome.kind == Kind::Split &&
-              has(again.log, "set up as calibrated before, its mixer 1.0 ms a full chunk's layer, 1.0 now"),
+              has(again.log, "its mixer 2.0 ms, 2.0 now"),
           "a start whose prefill read as its calibration's calibrated again: " + again.log);
   // A busier start sets the quiet calibration up.
   const auto busier = recalled(30.0);
   require(!busier->fake.timings && !busier->fake.remembered && busier->finished.finished.outcome.kind == Kind::Split &&
-              has(busier->finished.log, "its mixer 23.8 ms a full chunk's layer, 30.0 now"),
+              has(busier->finished.log, "its mixer 23.8 ms, 30.0 now"),
           "a busier start dropped a quiet calibration: " + busier->finished.log);
+}
+
+// Load on a calibration's FFN that spared its prefill shortens the mixer in between, so a start reads the FFN again,
+// and what the check takes the Neural Engine (issue 1531).
+TEST(ACalibrationTimedBesideLoadIsTakenAgain) {
+  struct Load {
+    const char *what;
+    double prefill, low, high, chunks, evaluations;
+    const char *reading;
+  };
+  const auto loaded = [](Fake &fake, const Load &load) {
+    fake.time = [load] {
+      Timings timings = measured();
+      timings.low.alone = load.low * 20.0;
+      timings.high.alone = timings.gpuAlone = load.high * 20.0;
+      return timings;
+    };
+    fake.alone = load.chunks * 20.0;
+    fake.prepare = [load](AneFfn::Shares, bool timed) {
+      AneFfnPrepared prepared = preparedSplit(timed, 15.5);
+      for (ChunkTimings::Gpu &gpu : prepared.chunks.gpu) gpu.milliseconds *= load.chunks;
+      prepared.verified.milliseconds *= load.evaluations;
+      return prepared;
+    };
+  };
+  const Load quiet{"none", 1.0, 1.0, 1.0, 1.0, 1.0, ""};
+  const auto start = [&](Fake &fake, const Load &load) {
+    loaded(fake, load);
+    fake.timings = 0;
+    fake.remembered.reset();
+    return finish(fake, ::start(fake), load.prefill * (20.0 + 10.0) * fake.layers);
+  };
+  const Load loads[] = {
+      {"on the GPU once it had prefilled", 1.0, 1.3, 1.3, 1.3, 1.0, "its FFN on the GPU alone 26.0 ms, 20.0 now"},
+      {"while the low share was timed", 1.0, 1.3, 1.0, 1.0, 1.0, "its FFN on the GPU alone 26.0 ms, 20.0 now"},
+      {"while the high share was timed", 1.0, 1.0, 1.3, 1.0, 1.0, "its FFN on the GPU alone 26.0 ms, 20.0 now"},
+      {"on the GPU all along", 1.3, 1.3, 1.3, 1.3, 1.0, "its mixer 13.0 ms, 10.0 now"},
+      {"while it prefilled", 1.3, 1.0, 1.0, 1.0, 1.0, "its mixer 19.0 ms, 10.0 now"},
+      {"on the Neural Engine", 1.0, 1.0, 1.0, 1.0, 1.3, "its check on the Neural Engine 130.0 ms, 100.0 now"},
+  };
+  for (const Load &load : loads) {
+    const std::string what = std::string("load ") + load.what + ": ";
+    Fake fake;
+    static_cast<void>(start(fake, load));
+    require(fake.timings == 1 && fake.stored, what + "the first start did not calibrate");
+    const Finished next = start(fake, quiet);
+    require(fake.timings == 1 && next.finished.outcome.kind == Kind::Split && has(next.log, "(calibrated in") &&
+                has(next.log, std::string("calibration was taken on a busier Mac (") + load.reading +
+                                  "); the start calibrates it again."),
+            what + "a quiet start kept the record: " + next.log);
+    // The quiet record stays, also through a start beside the load.
+    const Finished again = start(fake, quiet);
+    require(!fake.timings && !fake.remembered && again.finished.outcome.kind == Kind::Split,
+            what + "a quiet start did not keep a quiet record: " + again.log);
+    const Finished beside = start(fake, load);
+    require(!fake.timings && !fake.remembered && beside.finished.outcome.kind == Kind::Split,
+            what + "a start beside it dropped a quiet record: " + beside.log);
+  }
+  // The GPU of a warm M6 takes a tenth longer than that of a cool one, for the prefill and the FFN alike.
+  {
+    Fake cool;
+    cool.stored = Calibration{9, 512, {{{512, 11.217}, {2048, 44.041}}}, 0, 13, 19.088, 51.413, 100.0};
+    cool.alone = 45.931;
+    const Finished kept = finish(cool, ::start(cool), 57.44 * cool.layers);
+    require(!cool.timings && !cool.remembered && kept.finished.outcome.kind == Kind::Split,
+            "a start on a cooler Mac dropped a quiet record: " + kept.log);
+  }
+  // The timings of a quiet Mac spread within a tenth.
+  Fake fake;
+  static_cast<void>(start(fake, quiet));
+  const Finished spread = start(fake, {"", 0.92, 0.92, 0.92, 0.92, 0.92, ""});
+  require(!fake.timings && spread.finished.outcome.kind == Kind::Split,
+          "a record within a tenth of the start's timings was dropped: " + spread.log);
 }
 
 // --recalibrate-ane reads no record, and counts refusals from none.
@@ -1507,9 +1585,10 @@ TEST(ASplitPastTheLimitTakesTheUnitsWithin) {
               ran.log.find(kLimited) == ran.log.rfind(kLimited) &&
               has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.94 in two steps from 1024 rows: "),
           "a split refused past the limit did not serve the units within it: " + text(limited.preparations) + ran.log);
-  // A later start whose prefill reads the record's mixer.
+  // A later start as quiet as the record.
   limited.preparations.clear();
   limited.mixer = limited.remembered->mixer;
+  limited.alone = limited.remembered->alone;
   ran = run(limited);
   require(ran.outcome().kind == Kind::Split && limited.timings == 1 &&
               limited.preparations == std::vector<Preparation>{{26, 32, 553, 1024, false}} && !has(ran.log, "refused"),

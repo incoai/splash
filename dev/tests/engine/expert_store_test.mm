@@ -109,6 +109,20 @@ constexpr MoeShape kShapes[] = {{1024, 16, 4, 512},
 
 // Flash-Next's expert itself: its rows' 80 and 20 groups are not whole spans of the load (MOE_EXPERT_LOAD_SPAN).
 constexpr MoeShape kFlashNextExperts{2560, 16, 4, 640};
+// Experts without a gate, whose router reads rows of its own.
+constexpr MoeShape kUngatedExperts{.hiddenSize = 256,
+                                   .experts = 512,
+                                   .expertsPerToken = 8,
+                                   .expertIntermediateSize = 512,
+                                   .router = splash::ops::MoeRouter::SigmoidNormalized,
+                                   .sharedSlices = 0,
+                                   .sharedGate = false,
+                                   .selectionBias = true,
+                                   .routedScale = 3.16f,
+                                   .routerInputSize = 512,
+                                   .activation = splash::ops::ExpertActivation::ClampedSquare};
+// The projections of a shape's experts: gate, up, down, or up and down.
+size_t firstProjection(const MoeShape &shape) { return shape.gated() ? 0 : 1; }
 
 // Less than any slot takes, so a store takes exactly the slots a test asks for.
 constexpr uint64_t kSpareBytes = 4096;
@@ -201,7 +215,7 @@ struct ExpertFile {
     std::array<std::array<uint64_t, 3>, 3> planeOffsets{};
     std::array<std::array<std::vector<uint8_t>, 3>, 3> planes;
     const uint64_t count = m.shape.experts;
-    for (size_t p = 0; p < 3; ++p) {
+    for (size_t p = firstProjection(m.shape); p < 3; ++p) {
       offsets[p] = bytes.size();
       if (fused && p < 2) {
         offsets[p] = offsets[0];
@@ -228,7 +242,7 @@ struct ExpertFile {
     source = std::make_shared<splash::model::WeightSource>(path);
     source->setDataOffset(dataOffset);
     splash::model::gguf::StreamedExperts experts;
-    for (size_t p = 0; p < 3; ++p) {
+    for (size_t p = firstProjection(m.shape); p < 3; ++p) {
       const Tensor &t = m.routed[p];
       const Fmt f = m.formats[p];
       splash::model::gguf::Repack &repack = experts.projections[p];
@@ -272,7 +286,7 @@ struct ExpertFile {
 // Of `slots` experts in one chunk, each plane in a region of its own.
 uint64_t arenaBytes(const Model &m, uint64_t slots) {
   uint64_t bytes = 0;
-  for (size_t p = 0; p < 3; ++p) {
+  for (size_t p = firstProjection(m.shape); p < 3; ++p) {
     const splash::model::GgufPlaneBytes planes = splash::model::ggufPlaneBytes(
         kQuantFormats[m.formats[p]], m.routed[p].rows / m.shape.experts, m.routed[p].columns);
     for (const uint64_t plane : {planes.plane0, planes.plane1, planes.meta})
@@ -395,6 +409,9 @@ void freshRows(MetalBackend &backend, Buffers &b, const MoeShape &shape, std::mt
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * shape.hiddenSize * 2, "moe-output");
+  if (shape.routerInputSize)
+    b.moe.routerInput = bfloatBuffer(backend, activations(uint64_t{kMaximumRows} * shape.routerInputSize, rng),
+                                     "moe-router-input");
 }
 
 // A step's buffers routing its decode lanes' rows, or none.
@@ -427,11 +444,13 @@ std::pair<uint32_t, uint32_t> chunkOf(const splash::ops::ExpertChunks &chunks, u
   return {1 + elastic / chunks.chunkSlots(), elastic % chunks.chunkSlots()};
 }
 
-// Every expert the last dispatch routed holds the reference's planes in its slot; a row of no lane routes none.
+// Every expert the last dispatch routed holds the reference's planes in its slot, a guest in the one its load gave it; a
+// row of no lane routes none.
 bool slotsHoldTheirExperts(const Model &m, const BlockMoeWeights &streamed, const Buffers &b, const MoePlan &plan) {
   const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
   const auto *table = static_cast<const uint32_t *>(streamed.slotTable.contents());
-  const std::vector<MetalBuffer> &chunks = *streamed.chunks.planes();
+  const auto *loadTable = static_cast<const uint32_t *>(streamed.loadSlotTable.contents());
+  const std::vector<MetalBuffer> &chunks = *streamed.chunks.loadPlanes();
   const BlockExpertProjection *resident[] = {&m.weights.gate, &m.weights.up, &m.weights.down};
   const auto *lanes = b.moe.lanes ? static_cast<const SplashLaneRows *>(b.moe.laneRows.contents()) : nullptr;
   const auto routed = [&](uint64_t row) {
@@ -443,8 +462,9 @@ bool slotsHoldTheirExperts(const Model &m, const BlockMoeWeights &streamed, cons
   for (uint64_t route = 0; route < uint64_t{plan.rows()} * m.shape.routesPerToken(); ++route) {
     const uint32_t expert = selected[route];
     if (expert >= m.shape.experts || !routed(route / m.shape.routesPerToken())) continue;
-    const auto [chunk, local] = chunkOf(streamed.chunks, table[expert]);
-    for (size_t p = 0; p < 3; ++p) {
+    const auto [chunk, local] =
+        chunkOf(streamed.chunks, table[expert] == MOE_SLOT_ABSENT ? loadTable[expert] : table[expert]);
+    for (size_t p = firstProjection(m.shape); p < 3; ++p) {
       const QuantizedSegment &experts = resident[p]->routed;
       const uint64_t rows = experts.outputSize / m.shape.experts;
       const splash::model::GgufPlaneBytes planes =
@@ -490,12 +510,13 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
     Buffers b;
     const int before = failures;
-    // The two blocks take turns, so each load evicts the other's experts. Loads of more rows than a cycle's read the
-    // next block ahead, short steps predict it: a decode step's exactly, as both blocks read the same rows by the same
+    // The two blocks take turns, so each load evicts the other's experts. Every load reads the next block ahead, one of
+    // no more rows than experts by a prediction: a decode step's exactly, as both blocks read the same rows by the same
     // router.
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
                               prefillStep(shape, kRaggedChunkRows), decodeStep(shape, 3), prefillStep(shape, 9),
-                              shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64)};
+                              shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64),
+                              prefillStep(shape, std::max(ExpertStore::cycleRows(), shape.experts))};
     uint32_t index = 0;
     std::array<uint64_t, 2> rounds{};
     for (const StepPlan &step : plans)
@@ -536,7 +557,8 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // Every projection is read as stored; none is built on the CPU.
     for (const splash::model::gguf::StreamedExperts &experts : file.blocks.blocks)
       for (const splash::model::gguf::Repack &repack : experts.projections)
-        if (!splash::model::storedPlanes(repack) && !splash::model::storedRepackRows(repack, 0, repack.rows)) {
+        if (repack.rows && !splash::model::storedPlanes(repack) &&
+            !splash::model::storedRepackRows(repack, 0, repack.rows)) {
           printf("  %s: a projection's experts are not read as the file stores them FAIL\n", formats.c_str());
           ++failures;
         }
@@ -690,8 +712,10 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
       CommandGraph graph;
       for (size_t step = 0; step < steps.size(); ++step)
         MoE::addRouting(graph, steps[step].moe, streamed[block], plans[step].plan);
-      store.addLoad(graph, parts, block,
-                    [&] { MoE::addResident(graph, steps[0].moe, streamed[block], plans[0].plan); });
+      const std::function<void()> resident = [&] {
+        MoE::addResident(graph, steps[0].moe, streamed[block], plans[0].plan);
+      };
+      store.addLoad(graph, parts, block, {&resident, 1});
       for (size_t step = 0; step < steps.size(); ++step) {
         if (step) MoE::addResident(graph, steps[step].moe, streamed[block], plans[step].plan);
         MoE::addRouted(graph, steps[step].moe, streamed[block], plans[step].plan);
@@ -1902,6 +1926,125 @@ int streamedElasticSizes(MetalBackend &backend, const MoeShape &shape, const std
   return failures;
 }
 
+// Four sizes have guests: once each block holds its share, long chunks that lack no more than those read it without
+// giving up a slot. Decode steps between them, of the same block or another, find no guest resident.
+int streamedGuests(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  std::mt19937 rng(251);
+  std::vector<Model> models;
+  for (const int format : {int(Q80), int(Q5K), int(IQ3S), int(IQ2S)})
+    models.push_back(makeModel(backend, shape, format, true, rng));
+  std::vector<std::unique_ptr<ExpertFile>> files;
+  StreamedBlocks blocks;
+  for (const Model &m : models) {
+    const ExpertFile &file =
+        *files.emplace_back(std::make_unique<ExpertFile>(m, directory / ("guests-" + std::to_string(files.size()))));
+    blocks.blocks.insert(blocks.blocks.end(), file.blocks.blocks.begin(), file.blocks.blocks.end());
+    blocks.checks.push_back(file.blocks.checks.front());
+  }
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows), few = prefillStep(shape, 64),
+                 decode = decodeStep(shape, 2);
+  int failures = 0;
+  Buffers b;
+  for (const bool fits : {true, false}) {
+    const uint64_t slots = fits ? 2 * shape.experts - shape.experts / 4 : shape.experts + 3;
+    uint64_t arena = kSpareBytes;
+    for (const Model &m : models) arena += arenaBytes(m, slots);
+    ExpertStoreOptions options = storeOptions(arena, blocks, shape);
+    options.elasticChunkBytes = arenaBytes(models[0], shape.experts / 8);
+    ExpertStore store(backend, blocks, shape, options);
+    growToCap(store);
+    std::vector<BlockMoeWeights> streamed;
+    for (uint32_t block = 0; block < blocks.blocks.size(); ++block) {
+      streamed.push_back(models[block / 2].weights);
+      store.bind(block, streamed.back());
+    }
+    const auto run = [&](uint32_t block, const StepPlan &step) {
+      freshRows(backend, b, shape, rng);
+      const Model &m = models[block / 2];
+      if (runWeights(backend, streamed[block], b, step) != runWeights(backend, m.weights, b, step) ||
+          !slotsHoldTheirExperts(m, streamed[block], b, step.plan)) {
+        printf("  guests, block %u, %u rows: output or slots differ from the resident experts' FAIL\n", block,
+               step.plan.rows());
+        ++failures;
+      }
+    };
+    const auto table = [&] {
+      const auto *slot = static_cast<const uint32_t *>(streamed.front().slotTable.contents());
+      return std::vector(slot, slot + blocks.blocks.size() * shape.experts);
+    };
+    for (uint32_t block = 0; block < streamed.size(); ++block) run(block, chunk);
+    const std::vector<uint32_t> held = table();
+    const uint64_t read = store.stats().uses[0].read;
+    for (int turn = 0; turn < 2; ++turn)
+      for (uint32_t block = 0; block < streamed.size(); ++block) run(block, chunk);
+    if (store.stats().uses[0].read == read || (fits && table() != held)) {
+      printf("  guests in a store of %llu slots a size: long chunks read %llu experts or changed its slots FAIL\n",
+             (unsigned long long)slots, (unsigned long long)(store.stats().uses[0].read - read));
+      ++failures;
+    }
+    for (const uint32_t block : {0u, 1u, 4u}) {
+      run(block, chunk);
+      run(block, decode);
+      run(block + 1, decode);
+      run(block, chunk);
+      // Reads the next block ahead into places that then take its guests.
+      run(block, few);
+      run(block + 1, chunk);
+    }
+  }
+  printf("long chunks of four sizes in turn, with guests, among decode steps: bitwise the resident experts' %s\n",
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
+// The smallest store of sizes many enough for guests holds of each, one of a single block among them, fewer slots than a
+// block has experts, whatever a loan too small for a chunk adds: a chunk of any length and a decode step of a cycle's
+// rows run on it bitwise as on every expert.
+int streamedFewerSlotsThanExperts(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{256, 256, 4, 256};
+  constexpr uint32_t least = 256 - 32 * 4 / 2;
+  std::mt19937 rng(257);
+  std::vector<Model> models;
+  StreamedBlocks blocks;
+  std::vector<std::unique_ptr<ExpertFile>> files;
+  std::vector<uint32_t> modelOf;
+  for (const int format : {int(Q80), int(Q5K), int(IQ3S), int(IQ2S), int(Q4K)}) {
+    const Model &m = models.emplace_back(makeModel(backend, shape, format, true, rng));
+    const ExpertFile &file =
+        *files.emplace_back(std::make_unique<ExpertFile>(m, directory / ("fewer-" + std::to_string(files.size()))));
+    for (uint32_t block = 0; block < (format == Q4K ? 1 : 2); ++block) {
+      blocks.blocks.push_back(file.blocks.blocks[block]);
+      modelOf.push_back(static_cast<uint32_t>(models.size()) - 1);
+    }
+    blocks.checks.push_back(file.blocks.checks.front());
+  }
+  ExpertStoreOptions options{
+      .memoryBytes = ExpertStore::minimumBytes(blocks, shape), .readers = readers(), .loanBytes = 4 << 20};
+  ExpertStore store(backend, blocks, shape, options);
+  int failures = store.stats().slots != models.size() * least;
+  std::vector<BlockMoeWeights> streamed;
+  for (const uint32_t model : modelOf) streamed.push_back(models[model].weights);
+  for (uint32_t block = 0; block < streamed.size(); ++block) {
+    store.bind(block, streamed[block]);
+    failures += !streamed[block].stream;
+  }
+  Buffers b;
+  const StepPlan steps[] = {prefillStep(shape, kRaggedChunkRows), prefillStep(shape, 60), decodeStep(shape, 2),
+                            prefillStep(shape, 9)};
+  for (int turn = 0; turn < 2; ++turn)
+    for (const StepPlan &step : steps)
+      for (uint32_t block = 0; block < streamed.size(); ++block) {
+        freshRows(backend, b, shape, rng);
+        const Model &m = models[modelOf[block]];
+        failures += runWeights(backend, streamed[block], b, step) != runWeights(backend, m.weights, b, step) ||
+                    !slotsHoldTheirExperts(m, streamed[block], b, step.plan);
+      }
+  printf("five sizes of %u slots for blocks of %u experts, chunks and decode steps in turn: bitwise the resident "
+         "experts' %s\n",
+         least, shape.experts, failures ? "FAIL" : "ok");
+  return failures;
+}
+
 // After a shrink, a load whose host steps did not run repacks nothing: its last jobs named slots since given back.
 int streamedSkippedLoadAfterShrink(const std::string &metallibPath, const MoeShape &shape,
                                    const std::filesystem::path &directory) {
@@ -2134,10 +2277,11 @@ int integerExpertsReadOnce(MetalBackend &backend, const std::filesystem::path &d
 }
 
 // A round takes back the places of unrouted experts a read-ahead still reads, and keeps what it read of routed ones:
-// past a cycle's rows, first those the block's prompts routed.
+// past as many rows as experts, first those the block's prompts routed.
 int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &directory, uint32_t rows, bool decode) {
   std::mt19937 rng(247);
-  const MoeShape shape{256, 512, 8, 256};
+  const bool counted = rows > 256;
+  const MoeShape shape{256, counted ? 256u : 512u, 8, 256};
   const uint32_t hidden = shape.hiddenSize;
   Model m = makeModel(backend, shape, modelFormats(shape, Q40, false, true), rng);
   // Input column g < 64 routes experts 8g to 8g + 7, and column 64 expert 0
@@ -2154,10 +2298,9 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   growToCap(store);
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
-  const bool counted = rows > ExpertStore::cycleRows();
   const StepPlan step = decode ? decodeStep(shape, 4, rows / 4) : prefillStep(shape, rows);
-  // More rows than a cycle's, whose load predicts nothing.
-  const StepPlan warm = prefillStep(shape, 33);
+  // A counted step's rows are more than experts, whose load predicts nothing.
+  const StepPlan warm = prefillStep(shape, counted ? rows : 33);
   // Fresh rows whose input in the router's columns is column(row)'s alone,
   // over the chunk's rows, which hold the step's.
   const auto rowsRouting = [&](Buffers &b, const auto &column) {
@@ -2249,6 +2392,8 @@ int main(int argc, const char *argv[]) {
                     streamedElastic(backend, shape, directory.path()) +
                     streamedPool(backend, shape, directory.path()) +
                     streamedElasticSizes(backend, shape, directory.path()) +
+                    streamedGuests(backend, shape, directory.path()) +
+                    streamedFewerSlotsThanExperts(backend, directory.path()) +
                     streamedMlxLayouts(backend, shape, directory.path()) +
                     streamedFusedExperts(backend, shape, directory.path()) +
                     streamedStartsAtItsFloor(backend, shape, directory.path(), shape.experts / 8) +
@@ -2261,8 +2406,11 @@ int main(int argc, const char *argv[]) {
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
+      failures += streamedExperts(backend, kUngatedExperts, directory.path(),
+                                  {{IQ3XXS, false}, {IQ2S, false}, {MXFP4, true}});
+      failures += streamedUnionLoads(backend, kUngatedExperts, directory.path());
       failures += integerExpertsReadOnce(backend, directory.path());
-      for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}})
+      for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}, {257u, false}})
         failures += streamedLateReadAhead(backend, directory.path(), rows, decode);
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";

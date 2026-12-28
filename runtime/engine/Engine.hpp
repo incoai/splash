@@ -743,6 +743,9 @@ private:
   [[nodiscard]] bool belowRunnable(const Request &request) const;
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
+  // How much longer image units took than the prompts between them. Above zero, one command of prompts that await no
+  // image may run, which spends such a lead whole. Prompts owe nothing while no image is encoded in part.
+  double imagesAheadMilliseconds_ = 0.0;
   std::optional<Cache::IdleReply> idleReply_;
   // Since the last request ended, or Ready or the weights' last restore if later.
   double idleSinceMilliseconds_ = 0.0;

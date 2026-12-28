@@ -3304,7 +3304,7 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
     } catch (const std::exception &error) {
       refused = error.what();
     }
-    check(refused == "safetensors data range is invalid",
+    check(refused == "safetensors data range is invalid: " + (headers / "model.safetensors").string(),
           "a checkpoint of headers alone opened as files was not refused: " + name);
     const std::string dropped = tensors[tensors.size() / 2].name;
     std::erase_if(tensors, [&](const splash::test::SyntheticTensor &tensor) { return tensor.name == dropped; });

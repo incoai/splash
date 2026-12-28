@@ -396,7 +396,7 @@ void profileImages(metal::MetalBackend &backend,
         metal::BufferStorage::Private, "image embeddings");
     const auto encode = [&] {
       metal::CommandGraph graph;
-      encoder->encode(graph, grid, pixels, embeddings);
+      encoder->encode(graph, grid, pixels, embeddings, {0, descriptor.vision.depth});
       return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds;
     };
 

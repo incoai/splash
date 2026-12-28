@@ -2360,21 +2360,18 @@ TEST(PipelinesCreatedWhileServingAreCounted) {
             "a spin check after one that decided nothing created the spin's pipeline again");
 }
 
-// The fastest load host_step_wait makes: 0.23 us on the M5 Max, 0.226 us on
-// the 20-core M5 Pro, at the high clocks of a GPU busy with other work.
-constexpr double kFastestSpinLoadSeconds = 0.22e-6;
-
-// A spin check's spins: each bound in loads, and its seconds from GPU start to end.
-std::atomic<std::thread::id> checker;
-std::vector<uint32_t> spinBounds;
+// The seconds after which the spin check releases each of its spins, and those each ran from GPU start to end.
+constexpr std::array kSpinCheckDelays{0.002, 0.02, 0.1};
 std::vector<double> spinRuns;
-IMP originalSetBytes = nullptr, originalGPUStartTime = nullptr, originalGPUEndTime = nullptr;
+std::atomic<std::thread::id> checker;
+// A release counter that stays at zero.
+id<MTLBuffer> unreleased = nil;
+IMP originalSetBuffer = nullptr, originalGPUStartTime = nullptr, originalGPUEndTime = nullptr;
 
-void recordSpinBound(id encoder, SEL selector, const void *bytes, NSUInteger length, NSUInteger index) {
-    if (std::this_thread::get_id() == checker && index == 1 && length == 2 * sizeof(uint32_t))
-        spinBounds.push_back(static_cast<const uint32_t *>(bytes)[1]);
-    reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(originalSetBytes)(encoder, selector,
-                                                                                               bytes, length, index);
+void bindUnreleased(id encoder, SEL selector, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (std::this_thread::get_id() == checker && index == 0) buffer = unreleased;
+    reinterpret_cast<void (*)(id, SEL, id, NSUInteger, NSUInteger)>(originalSetBuffer)(encoder, selector, buffer,
+                                                                                       offset, index);
 }
 
 // The check reads a spin's start once it completed, so its end is known.
@@ -2386,37 +2383,33 @@ CFTimeInterval recordSpinRun(id command, SEL selector) {
     return start;
 }
 
-// At any clock: the bound at the fastest load outlasts the spin. Each is reported to end at once, so all of them run.
-TEST(HostStepCheckSpinsOutlastTheirRelease) {
+// Spins that never see their release run to their bounds, however late the CPU wakes. Each is reported to end at once,
+// so all of them run.
+TEST(HostStepCheckBoundsOutlastItsDelays) {
     MetalBackend backend(metallib);
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    unreleased = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
     checker = std::this_thread::get_id();
-    spinBounds.clear();
     spinRuns.clear();
     {
-        id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
+        id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [encoder endEncoding];
-        MethodReplacement bytes(encoder, @selector(setBytes:length:atIndex:), reinterpret_cast<IMP>(recordSpinBound));
+        MethodReplacement buffer(encoder, @selector(setBuffer:offset:atIndex:), reinterpret_cast<IMP>(bindUnreleased));
         MethodReplacement start(command, @selector(GPUStartTime), reinterpret_cast<IMP>(recordSpinRun));
         MethodReplacement end(command, @selector(GPUEndTime), reinterpret_cast<IMP>(endedEarly));
-        originalSetBytes = bytes.original;
+        originalSetBuffer = buffer.original;
         originalGPUStartTime = start.original;
         originalGPUEndTime = end.original;
         require(!BackendInstrumentation::awakeHostStepsSpin(backend).has_value(),
                 "a check whose spins all ended at once decided");
     }
     checker = std::thread::id{};
-    require(!spinBounds.empty() && spinBounds.size() == spinRuns.size(),
-            "a spin check's spins were not recorded: " + std::to_string(spinBounds.size()) + " bounds, " +
-                std::to_string(spinRuns.size()) + " runs");
-    for (size_t spin = 0; spin < spinBounds.size(); ++spin) {
-        const double bound = spinBounds[spin] * kFastestSpinLoadSeconds;
-        require(bound > spinRuns[spin],
-                "the bound of spin " + std::to_string(spin) + " of a check, " + std::to_string(spinBounds[spin]) +
-                    " loads, ends " + std::to_string(bound * 1e3) +
-                    " ms after its start at the fastest load, within the " + std::to_string(spinRuns[spin] * 1e3) +
-                    " ms it ran");
-    }
+    require(spinRuns.size() == kSpinCheckDelays.size(), "a spin check does not run a spin a delay");
+    for (size_t spin = 0; spin < spinRuns.size(); ++spin)
+        require(spinRuns[spin] > kSpinCheckDelays[spin],
+                "a spin check's bound ended after " + std::to_string(spinRuns[spin] * 1e3) +
+                    " ms, before its release after " + std::to_string(kSpinCheckDelays[spin] * 1e3) + " ms");
 }
 
 // The first host step runs before submission returns.

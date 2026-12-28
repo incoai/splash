@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -248,8 +249,14 @@ void completePrefill(Sim &sim, const BatchPlan &plan, const model::CommandSample
   std::vector<StepResult> results;
   for (const BatchItem &item : plan.items)
     results.push_back(
-        {item.requestId, plan.pass + 1 == plan.passes ? item.tokenCount : 0, false, DecodeStage::Regular});
+        {item.requestId, plan.commitsRows() ? item.tokenCount : 0, false, DecodeStage::Regular});
   sim.scheduler.complete(plan, results, sample, sim.now);
+}
+
+// An image unit in the place of the next prefill.
+void completeImages(Sim &sim, double milliseconds) {
+  completePrefill(sim, {.kind = WorkKind::Prefill, .items = sim.plan().items, .images = true},
+                  {.wallMilliseconds = milliseconds});
 }
 
 // Rounds that measure turns' commands: an 8K prefix, then a 300-row turn on
@@ -1531,16 +1538,17 @@ TEST(UntimedUnitsSizeNothing) {
   require(nextPasses([](model::CommandSample &sample, const BatchPlan &) { sample.representative = false; }) == 48,
           "a command whose completion added work sized the next group");
   require(nextPasses({}, true) == 48, "a command abandoned after its first pass sized the next group");
-  // The rows of a unit cut beside a decoder, whose own prompt took half a millisecond a row and an image's encode.
+  // The rows of a unit cut beside a decoder, whose own prompt took half a millisecond a row and an image unit.
   const auto cutRows = [](double image) {
     DenseSim sim;
     sim.lane(1, 0, kChunk);
-    completePrefill(sim, sim.plan(), {.wallMilliseconds = 0.5 * kChunk + image, .imageEncodeMilliseconds = image});
+    if (image > 0.0) completeImages(sim, image);
+    completePrefill(sim, sim.plan(), {.wallMilliseconds = 0.5 * kChunk});
     sim.lane(2, 0, 20'000);
     completeDecode(sim);
     return sim.plan().items.front().tokenCount;
   };
-  require(cutRows(5000.0) == cutRows(0.0), "an image encode ahead of a prompt cut the next unit finer");
+  require(cutRows(5000.0) == cutRows(0.0), "an image unit ahead of a prompt cut the next unit finer");
 }
 
 // One lane of a command may run past a chunk, and a command holds at most the model's command rows of its chunks.
@@ -1590,6 +1598,26 @@ TEST(ALoneStreamedRequestRunsPassesWithinG) {
     require(shortest >= kGap / 2, at(profile) + ": the next turn ran in " + std::to_string(again.passes) +
                                       " passes, the shortest " + std::to_string(shortest) + " ms");
   }
+}
+
+// However long the decode gap, a pass holds no more layers than have command buffers for their experts' loads.
+TEST(APassHoldsItsLayersExpertLoads) {
+  model::CommandLimits loading = limits(8192, 48);
+  loading.expertLoads = 40;
+  Sim sim(test::kM6FlashNextQ2, loading, kDecodeShare, {}, kLongGap);
+  sim.lane(1, 0, 300);
+  sim.runCommand(sim.plan());
+  sim.leave(1);
+  sim.lane(2, 0, 8192);
+  uint32_t most = 0;
+  do {
+    const BatchPlan plan = sim.passes ? sim.passes->plan : sim.plan();
+    const model::LayerRange layers = model::passLayers(plan.layer, plan.passes - plan.pass, loading.layers);
+    most = std::max(most, layers.end - layers.first);
+    sim.run(plan);
+  } while (sim.passes);
+  require(most > 1 && 2 * most <= loading.expertLoads,
+          "a pass held the loads of " + std::to_string(most) + " layers' experts");
 }
 
 // One attention layer's pairs stay within the cap only by fewer rows or lanes; a block-sparse layer keeps its rows.
@@ -1902,6 +1930,10 @@ TEST(FewestRemainingRowsLead) {
   sim.lane(2, 0, 13'000);
   sim.lane(3, 0, 11'000);
   require(sim.plan().items[0].requestId == 3, "the fewest remaining rows did not lead");
+  sim.shapes = {{.requestId = 1, .encodesImage = true}};
+  require(sim.plan().items[0].requestId == 1, "a shorter prompt took the place of an image encoded in part");
+  sim.lane(4, 0, 40'000, RequestPriority::Foreground);
+  require(sim.plan().items[0].requestId == 4, "an image encoded in part held back a higher priority");
 }
 
 // Of two near-equal long Spill prompts, the older prefills to its end before the younger starts, and the shorter starts
@@ -2077,6 +2109,50 @@ TEST(AgingBoundsALongLaneUnderArrivals) {
                              overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kGap, cost) + 7 * longest,
           "the long lane's prompt ended after " + std::to_string(sim.now) + " ms, past its " + std::to_string(cost) +
               " ms over the long-prompt share");
+}
+
+// Image units count as time later arrivals took: beside three clients that each send a 3 s image with 300 rows, one
+// request after another, a long prompt keeps the bound above.
+TEST(ImageUnitsAgeALongLane) {
+  constexpr double kImage = 3000.0;
+  DenseSim sim;
+  sim.lane(1, 0, 20'000);
+  double cost = 0.0;
+  for (uint32_t at = 0; at < 20'000; at += kChunk) {
+    const std::array item{BatchItem{1, std::min(kChunk, 20'000 - at), at}};
+    cost += sim.work.times(sim.lanes(item), 0, 1).wallMilliseconds;
+  }
+  uint64_t arrival = 100;
+  std::set<uint64_t> awaitImages;
+  const auto arrive = [&] {
+    sim.lane(++arrival, 0, 300);
+    awaitImages.insert(arrival);
+    return arrival;
+  };
+  std::array<uint64_t, 3> clients{arrive(), arrive(), arrive()};
+  double longest = 0.0;
+  while (sim.scheduler.phase(1) == Phase::Prefill && arrival < 1000) {
+    const BatchPlan plan = sim.plan();
+    const auto unseen = std::ranges::find_if(
+        plan.items, [&](const BatchItem &item) { return awaitImages.contains(item.requestId); });
+    if (unseen != plan.items.end()) {
+      awaitImages.erase(unseen->requestId);
+      sim.now += kImage;
+      completeImages(sim, kImage);
+      continue;
+    }
+    longest = std::max(longest, sim.step());
+    for (uint64_t &client : clients)
+      if (sim.scheduler.phase(client) != Phase::Prefill) {
+        sim.leave(client);
+        client = arrive();
+      }
+  }
+  const double bound = cost / SchedulerConfig{}.longPromptShare +
+                       overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kGap, cost) + 7 * (kImage + longest);
+  require(sim.scheduler.phase(1) != Phase::Prefill && sim.now <= bound,
+          "the long prompt beside images ended after " + std::to_string(sim.now) + " ms, not within " +
+              std::to_string(bound));
 }
 
 // A prompt waits for later arrivals by its own length and depth: it leads once they took from it what its own prefill

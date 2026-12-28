@@ -1092,7 +1092,8 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(target.vision_format, "gguf")
         paths = repo.download(set(target.files.values()))
         with self.assertRaisesRegex(
-            models.VisionError, "^its vision tower: GGUF data section is truncated$"
+            models.VisionError,
+            "^its vision tower: GGUF data section is truncated: mmproj-F32.gguf$",
         ):
             CHECK_VISION(target, paths, scratch)
         self.assertIn(f"{GGUF_REPO}/mmproj-F32.gguf", fake.downloads)

@@ -582,13 +582,31 @@ protected:
         ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         parts.push_back({&runs[run].ffn, &*runs[run].moe});
       }
-      if (steps.front().attentionLayer != attentionLayer)
-        steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
+      const auto endMixers = [&] {
+        if (steps.front().attentionLayer != attentionLayer)
+          steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
+      };
+      std::vector<std::function<void()>> beside;
+      if constexpr (requires { layers.addPrefillBeside(steps.front(), index); })
+        for (Step &step : steps)
+          beside.push_back([&] {
+            layers.addPrefillBeside(step, index);
+            if (&step == &steps.back()) endMixers();
+          });
+      else endMixers();
       const bool streams = ffn && ffn->loads();
       if (streams)
-        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
-          ops::MoE::addResident(runs.front().graph, runs.front().ffn, *ffn, *runs.front().moe);
-        });
+        beside.push_back(
+            [&] { ops::MoE::addResident(runs.front().graph, runs.front().ffn, *ffn, *runs.front().moe); });
+      const std::function<void()> together = [&] {
+        for (const auto &add : beside) add();
+      };
+      // One chunk's load mostly reads all it lacks in its first round.
+      if (streams)
+        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock,
+                             steps.size() > 1 ? std::span<const std::function<void()>>(beside)
+                                              : std::span(&together, 1));
+      else together();
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
         if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         if (ffn) layers.addPrefillExperts(runs[run], index);

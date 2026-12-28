@@ -585,9 +585,10 @@ TEST(AHostPassForItsMarginAloneKeepsCertainReuse) {
   }
 }
 
-// Certain reuse too, as fast as its writes land; the next turn restores it from the SSD cache, or prefills again.
+// Certain reuse too, as fast as its writes land, also while other programs hold the host short of its margin; the next
+// turn restores it from the SSD cache, or prefills again.
 TEST(AReleasedEngineGivesBackItsCache) {
-  for (const bool tiered : {true, false}) {
+  for (const auto &[tiered, shortHost] : {std::pair{true, false}, {true, true}, {false, false}, {false, true}}) {
     test::Weights weights;
     HarnessOptions options{.pages = 256, .extentPages = 16, .memory = test::FakeMemory::Config{}};
     options.engine.weights = WeightResidencyConfig{
@@ -633,9 +634,15 @@ TEST(AReleasedEngineGivesBackItsCache) {
     require(kept != 0 && (!tiered || harness.tier->writes.empty()),
             "with its weights held, the idle engine's passes did not keep its cache in RAM: " + std::to_string(kept) +
                 " pages cached");
+    const uint64_t others = memory.otherBytes();
+    if (shortHost)
+      memory.setHost(memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes -
+                         kHostMarginBytes / 2,
+                     MemoryPressure::Normal);
     require(harness.engine.releaseWeights(), "the idle engine's weights were not released");
     for (const double end = harness.now() + kHostSettleMilliseconds; harness.now() < end;)
       step();
+    memory.setHost(others, MemoryPressure::Normal);
     // What stays is no cache: the empty extent the next request starts from, and the model's pooled lane buffers.
     const KvPoolSnapshot pool = harness.pool.snapshot();
     require(pool.pagesPrefix == 0 && memory.held("kv") <= 16 * 4096 && (!tiered || !harness.tier->writes.empty()),
@@ -1736,6 +1743,31 @@ TEST(ALoneWindowedLaneReachesItsPlanBesideTheTier) {
     require(!h.events.failedCount && h.events.outputs.at(1).size() == reply && h.tier->demotions,
             "a lane alone failed within its plan beside a tier that takes writes");
   }
+}
+
+// Paused for another request, it comes back in those pages too: its whole history in whole blocks would not fit them.
+TEST(APausedWindowedLaneComesBackWithinItsPlan) {
+  constexpr uint32_t total = 20'000, unit = 3, window = 64, chunk = 2048 / 32;
+  constexpr uint64_t pages = kv::pagesOf(total + 32) + unit * (window + chunk + 1);
+  test::EngineHarness h({.pages = 2048,
+                         .pageBytes = 1000,
+                         .extentPages = 1,
+                         .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = pages * 1000 + 6 * 64},
+                         .timing = &test::kDense27B,
+                         .shape = [](auto &model) { model.maximumLanes = model.lanes = 1; },
+                         .window = CacheWindowPolicy{window, unit}});
+  decodeOn(h, 4);
+  h.engine.submit(waitRequest(1, total - 200, 1, 200));
+  h.runUntil("the long request did not decode", [&] { return h.events.outputs[1].size() >= 20; });
+  EngineRequest first = waitRequest(2, 6000, 2, 40);
+  first.priority = RequestPriority::Foreground;
+  h.engine.submit(first);
+  h.runUntilIdle();
+  require(h.model.suspensions && !h.events.failedCount && h.events.outputs.at(1).size() == 200 &&
+              h.events.outputs.at(2).size() == 40,
+          "a paused lane failed within its plan: " +
+              (h.events.failureDetails.empty() ? std::string("no error") : h.events.failureDetails.front().first));
 }
 
 // The tier has every cold block's base but no window parts; its short points are copied directly.

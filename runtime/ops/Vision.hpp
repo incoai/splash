@@ -39,6 +39,8 @@ struct VisionLayout final {
   uint32_t projectorHiddenSize = 0;
   // The side of the average pool over a video's patch grids; 0 for a tower of images alone.
   uint32_t videoPool = 0;
+  // Whether a token of the text model's stands between two rows of an image's.
+  bool rowBreaks = false;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -164,8 +166,13 @@ struct ImageGrid final {
   [[nodiscard]] uint64_t patches() const noexcept {
     return uint64_t{height} * width;
   }
+  [[nodiscard]] uint32_t mergedWidth() const noexcept { return width / (2 * pool); }
   [[nodiscard]] uint32_t mergedTokens() const noexcept {
-    return (height / (2 * pool)) * (width / (2 * pool));
+    return (height / (2 * pool)) * mergedWidth();
+  }
+  // The tokens of the prompt it fills: with `rowBreaks` one more stands between two rows of merged tokens.
+  [[nodiscard]] uint32_t promptTokens(bool rowBreaks) const noexcept {
+    return mergedTokens() + (rowBreaks ? height / (2 * pool) - 1 : 0);
   }
   // Over all frames, in patches of `patchPixels` a side.
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
@@ -194,8 +201,15 @@ private:
   std::vector<metal::MetalBuffer> views_;
 };
 
+// A run of a tower's blocks. The first run embeds the patches before its blocks, the last projects the rows after them.
+struct EncoderBlocks final {
+  uint32_t first = 0;
+  uint32_t end = 0;
+};
+
 // encode() appends one image's dispatches, from uint8 RGB pixels to a bf16 row of layout.outputHiddenSize per merged
-// token, on one scratch arena for up to maximumPatches.
+// token, on one scratch arena for up to maximumPatches. An image may take several commands, each a run of blocks, while
+// no other image is encoded: the arena holds its rows between them.
 class ImageEncoder {
 public:
   virtual ~ImageEncoder() = default;
@@ -210,8 +224,11 @@ public:
   [[nodiscard]] virtual uint64_t arenaBytes() const noexcept = 0;
   [[nodiscard]] virtual uint32_t maximumPatches() const noexcept = 0;
   virtual void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
-                      const metal::MetalBuffer &embeddings) const = 0;
+                      const metal::MetalBuffer &embeddings, EncoderBlocks blocks) const = 0;
 };
+
+// The products of one block's matrices and attention, which an image's time goes by.
+[[nodiscard]] double blockProducts(const VisionLayout &layout, ImageGrid grid) noexcept;
 
 class Vision final : public ImageEncoder {
 public:
@@ -232,7 +249,7 @@ public:
 
   void encode(metal::CommandGraph &graph, ImageGrid grid,
               const metal::MetalBuffer &pixels,
-              const metal::MetalBuffer &embeddings) const override;
+              const metal::MetalBuffer &embeddings, EncoderBlocks blocks) const override;
 
 private:
   enum class Scratch : uint32_t {

@@ -450,8 +450,9 @@ What a model makes of an image, under `--max-image-pixels` (4,194,304):
 | Muse Glimmer | Resized to whole tokens of 28 × 28 pixels, at most limit / 1,024. One too narrow for a row of tokens returns 400 | 4,096 tokens |
 
 Inkling 2 sees a transparent image over a checkerboard. The largest image takes
-1.3 s on a 32-core M5 Max and 4.6 s on a 12-core M6 with Qwen4-35B-A3B; replies
-being written wait for it.
+1.3 s on a 32-core M5 Max and 4.6 s on a 12-core M6 with Qwen4-35B-A3B. It is encoded
+in parts of about [`--decode-gap`](server.md#prompts-beside-running-requests), between
+which replies being written go on and shorter prompts without new images are read.
 
 **Video** (Muse Glimmer, [Chat only](api.md#images-and-pdfs)). Splash takes two
 frames a second, at most 600, spread over a longer video, and joins them in pairs.

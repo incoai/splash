@@ -226,6 +226,22 @@ TEST(Loans) {
           "a loan of every slot above the floor leaves some of them outside it");
 }
 
+// Beside few slots above the floor or a small loan, chunks are still of the smallest size asked for.
+TEST(SmallestChunks) {
+  for (const auto &[planes, name] : kLayouts)
+    for (const uint32_t above : {4u, 24u, 100u})
+      for (const uint32_t loan : {0u, 8u, 60u}) {
+        const uint32_t slots = 512 + above;
+        const std::string what =
+            std::string(name) + ", " + std::to_string(above) + " slots and a loan of " + std::to_string(loan);
+        const ExpertChunkLayout layout = streamedExpertChunkLayout(planes, slots, 512, 512, UINT64_MAX,
+                                                                   kExpertElasticChunkBytes, loan, 2048, 20);
+        checked(layout, planes, slots + layout.loanSlots(), UINT64_MAX, what);
+        require(layout.floorSlots == 512 && layout.chunkSlots >= 20 && layout.loanSlots() <= loan,
+                what + ": a chunk of " + std::to_string(layout.chunkSlots) + " slots, or more lent than the loan");
+      }
+}
+
 // Slots that would take more than 47 elastic chunks take 47 larger ones.
 TEST(LargerElasticChunks) {
   const uint32_t slots = 200000;

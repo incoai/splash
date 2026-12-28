@@ -135,16 +135,24 @@ class ExpertChunks final {
 public:
   ExpertChunks() = default;
   // Throws unless the planes, MOE_EXPERT_CHUNK_ADDRESSES views a chunk, hold `slots` slots of the
-  // segments. A format without plane1 has its meta view in plane1's entry.
+  // segments. A format without plane1 has its meta view in plane1's entry. The last planes hold `guests` slots more,
+  // in chunks of chunkSlots, for experts that one load's passes alone read.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down);
+                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0);
+  static constexpr uint32_t kMostGuestChunks = 8;
 
   // The live chunks' alone; null for a default value.
   [[nodiscard]] const std::shared_ptr<const std::vector<metal::MetalBuffer>> &planes() const noexcept {
     static const std::shared_ptr<const std::vector<metal::MetalBuffer>> none;
-    return live_ ? live_->planes[live_->count.load(std::memory_order_acquire) - 1] : none;
+    return live_ ? live_->planes[liveChunks() - 1] : none;
   }
+  // The live chunks' and then the guests', whose first slot is firstGuest() while these chunks live: what a load writes
+  // and the passes over what it brought read.
+  [[nodiscard]] const std::shared_ptr<const std::vector<metal::MetalBuffer>> &loadPlanes() const noexcept {
+    return live_ ? live_->loadPlanes[liveChunks() - 1] : planes();
+  }
+  [[nodiscard]] uint32_t firstGuest() const noexcept { return floorSlots_ + (liveChunks() - 1) * chunkSlots_; }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
@@ -174,7 +182,7 @@ private:
 
   // Shared by every copy; planes[k - 1] holds the first k chunks' views.
   struct Live final {
-    std::vector<std::shared_ptr<const std::vector<metal::MetalBuffer>>> planes;
+    std::vector<std::shared_ptr<const std::vector<metal::MetalBuffer>>> planes, loadPlanes;
     std::atomic<uint32_t> count = 0;
   };
   std::shared_ptr<Live> live_;
@@ -240,12 +248,13 @@ struct MoeLoadPart final {
 };
 
 // addLoad runs between the grouping and the expert passes: it makes the parts' experts resident and
-// writes their slots. `beside` adds dispatches that run meanwhile, on experts resident before it.
+// writes their slots. `beside` adds dispatches that run meanwhile, on experts resident before it: a function for each
+// round of reads, as a round's staging empties only after its dispatches, and any others for the last.
 class MoeExpertStream {
 public:
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
-                       const std::function<void()> &beside = {}) const = 0;
+                       std::span<const std::function<void()>> beside = {}) const = 0;
   // Every block's experts are resident, until memory goes back between commands: one encoded now takes no loads.
   [[nodiscard]] virtual bool whole() const = 0;
 };
