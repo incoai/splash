@@ -218,6 +218,8 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
+      {"expert_spec_drop_weight", [](NativeArguments &read) { read.resources.expertSpecDropWeight = 0.1f; }},
+      {"expert_spec_drop_weight_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -240,6 +242,7 @@ void testServerCommandLines(const char *path) {
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
+           a.expertSpecDropWeight == b.expertSpecDropWeight &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
@@ -302,6 +305,11 @@ void testPleFileCacheDefault() {
               !parse(model, {"auto", "auto", "--expert-file-cache", "off"}).resources.expertFileCache &&
               !engine::RuntimeResourcesConfig{}.expertFileCache && !model::ModelLoadOptions{}.expertFileCache,
           "--expert-file-cache must default to off");
+  require(parse(model, {"auto", "auto"}).resources.expertSpecDropWeight == 0.0f &&
+              parse(model, {"auto", "auto", "--expert-spec-drop-weight", "0"}).resources.expertSpecDropWeight == 0.0f &&
+              engine::RuntimeResourcesConfig{}.expertSpecDropWeight == 0.0f &&
+              model::ModelLoadOptions{}.expertSpecDropWeight == 0.0f,
+          "--expert-spec-drop-weight must default to 0");
   const model::TableFileCache asked = parse(model, {"auto", "auto"}).resources.pleFileCache;
   require(asked == Auto && engine::RuntimeResourcesConfig{}.pleFileCache == Auto &&
               model::ModelLoadOptions{}.tableFileCache == Auto,
@@ -386,6 +394,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *value : {"auto", "ON", "true", ""})
     refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
+  for (const char *value : {"-0.1", "0.51", "nan", "inf", "half", ""})
+    refuses({"auto", "auto", "--expert-spec-drop-weight", value},
+            "--expert-spec-drop-weight requires a number in [0, 0.5]");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

@@ -181,6 +181,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
+    } else if (option == "--expert-spec-drop-weight") {
+      double weight = 0.0;
+      if (!parseFinite(value, weight) || weight < 0.0 || weight > 0.5)
+        throw UsageError("--expert-spec-drop-weight requires a number in [0, 0.5]");
+      resources.expertSpecDropWeight = static_cast<float>(weight);
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
