@@ -46,7 +46,7 @@ struct SlotFile::Backing {
   std::condition_variable wake;
   uint32_t allocated = 0;
   std::vector<uint32_t> free;
-  // Freed slots whose blocks go back before the next operation runs.
+  // Freed slots whose blocks go back before the next write, sync or unwritten read runs.
   std::vector<uint32_t> punches;
   std::deque<Work> work;
   // Reads that wait behind a write: while there are any, the write defers to no other reads.
@@ -783,7 +783,7 @@ void SlotFile::seal(AwakeClock::time_point punchesEnd) noexcept {
 }
 
 std::shared_ptr<SlotFile::Operation> SlotFile::submit(Run run, std::function<void()> completion,
-                                                     bool read) {
+                                                     bool read, bool bypassPunches) {
   auto operation = std::make_shared<Operation>();
   {
     std::lock_guard lock(backing_->mutex);
@@ -791,7 +791,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::submit(Run run, std::function<voi
       throw std::logic_error("slot file is shutting down");
     if (backing_->adopting)
       throw std::logic_error("a persistent slot file takes operations only after adoption");
-    backing_->work.push_back({operation, std::move(run), std::move(completion), read});
+    backing_->work.push_back({operation, std::move(run), std::move(completion), read, bypassPunches});
     if (read)
       backing_->queuedReads.fetch_add(1, std::memory_order_relaxed);
   }
@@ -809,7 +809,9 @@ void SlotFile::run() {
         return backing.stopping || !backing.work.empty() ||
                (!backing.punches.empty() && !backing.adopting);
       });
-      if (!backing.stopping && !backing.adopting && !backing.punches.empty()) {
+      // A read of a written slot holds its index live, so queued punches belong to other slots and can wait behind it.
+      const bool readWaiting = !backing.work.empty() && backing.work.front().bypassPunches;
+      if (!backing.stopping && !backing.adopting && !backing.punches.empty() && !readWaiting) {
         if (AwakeClock::now() >= backing.punchesEnd) {
           backing.punches.clear();
           continue;
@@ -948,6 +950,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
     std::function<void()> completion) {
   if (!slot || slot->backing_ != backing_ || totalBytes(destination) > backing_->slotBytes)
     throw std::invalid_argument("slot read does not match this file's slots");
+  const bool bypassPunches = slot->written_.load(std::memory_order_acquire);
   return submit([slot, destination = std::move(destination)](std::span<std::byte> buffer,
                                                              const std::atomic<bool> &cancelled) {
     if (!slot->written_.load(std::memory_order_acquire)) return false;
@@ -995,7 +998,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
       slot->verify_.store(false, std::memory_order_relaxed);
     }
     return true;
-  }, std::move(completion), true);
+  }, std::move(completion), true, bypassPunches);
 }
 
 // Runs beside the worker. Aligned units let an uncached file read at the drive's full rate.
