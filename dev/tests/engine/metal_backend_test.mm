@@ -1981,10 +1981,15 @@ TEST(MalformedEventStepsRefused) {
     rejects([&] { (void)submit({{3, event, 1, Signal}}); },
             "more dispatches than its command has",
             "an event step past the command's dispatches was submitted");
-    std::vector<EventStep> signals;
-    for (uint64_t signal = 1; signal <= 512; ++signal)
-        signals.push_back({2, event, signal, Signal});
-    rejects([&] { (void)submit(signals); }, "more command buffers than its queue holds",
+    // Signals with no work between them end one buffer.
+    std::vector<EventStep> together, signals;
+    for (uint64_t signal = 1; signal <= 512; ++signal) {
+        together.push_back({2, event, signal, Signal});
+        signals.push_back({signal, event, 512 + signal, Signal});
+    }
+    const std::vector<ComputeDispatch> many(512, addition(buffer, count, one));
+    rejects([&] { (void)backend.submitCommandAsync(Command{many, signals}).wait(); },
+            "more command buffers than its queue holds",
             "a command of 512 signals was submitted");
     // A host step takes a command buffer, and one more when it keeps the GPU
     // awake.
@@ -2023,13 +2028,16 @@ TEST(MalformedEventStepsRefused) {
             "a refused event step marked the backend unhealthy or submitted work");
     // 511 signals take 512 command buffers, as many as the queue holds.
     signals.pop_back();
-    auto submitted = std::async(std::launch::async, [&] { return submit(signals); });
+    auto submitted = std::async(std::launch::async,
+                                [&] { return backend.submitCommandAsync(Command{many, signals}).wait(); });
     require(submitted.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
             "a command of as many command buffers as its queue holds did not finish");
     (void)submitted.get();
     id<MTLSharedEvent> native = (__bridge id<MTLSharedEvent>)event.nativeHandle();
-    require(*value == 2 && native.signaledValue == 511,
-            "a command of 511 signals did not run");
+    require(*value == 512 && native.signaledValue == 1023, "a command of 511 signals did not run");
+    for (EventStep &step : together) step.value += 1023;
+    (void)submit(together);
+    require(*value == 514 && native.signaledValue == 1535, "a command of 512 signals at one place did not run");
 }
 
 // 100 pairs, more command buffers than a queue holds by default.

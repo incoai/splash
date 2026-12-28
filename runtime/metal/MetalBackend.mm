@@ -206,7 +206,11 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
                 "event step follows more dispatches than its command has");
         before = step.before;
         joined = step.before + step.beside;
-        buffers += addedBuffers(step);
+        // Signals with no work between them end one buffer.
+        const EventStep *const next = &step + 1;
+        if (step.kind != EventStep::Kind::Signal || next == events.data() + events.size() ||
+            next->kind != EventStep::Kind::Signal || next->before != step.before)
+            buffers += addedBuffers(step);
     }
     if (buffers > MetalBackend::kMaximumCommandBuffers)
         throw MetalBackendError("Metal command's event steps take more command "
@@ -1726,8 +1730,12 @@ struct MetalBackend::Impl {
             EncoderResidency encoderResidency(impl.encoderStamps, part.tables);
             const bool overlaps = std::ranges::any_of(
                 part.dispatches, [](const PreparedDispatch &item) { return item.source->beside; });
+            bool apart = false;
             for (size_t index = 0; index < part.dispatches.size(); ++index) {
                 encodeSteps(events, index);
+                const bool own = part.dispatches[index].source->apart;
+                if (encoder && own != apart) endEncoding();
+                apart = own;
                 if (!encoder) {
                     encoder = newEncoder(command, overlaps);
                     encoderResidency.begin(encoder);
