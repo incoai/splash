@@ -1,10 +1,12 @@
-// vision-preparation [inkling-|muse-](safetensors|gguf)|hy4 DIRECTORY EXPECTED: prepares run_vision_preparation.py's source
-// and compares the image. vision-preparation padding DIRECTORY: checkPadding.
+// vision-preparation [qwen-|inkling-|muse-|pixtral-|hy4-](safetensors|gguf) DIRECTORY EXPECTED: prepares
+// run_vision_preparation.py's source and compares the image. vision-preparation padding DIRECTORY: checkPadding and
+// checkKernelBatches.
 
 #include "TestFiles.hpp"
 #include "model/VisionLoader.hpp"
 #include "model/VisionPreparation.hpp"
 #include "model/WeightLayout.hpp"
+#include "model/WeightImages.hpp"
 #include "model/WeightStore.hpp"
 
 #include <algorithm>
@@ -43,24 +45,54 @@ void checkPadding(const std::filesystem::path &directory) {
     throw std::runtime_error("the bytes between the header and the first section are not zero");
 }
 
+// A merger convolution of several staged batches reorders every row in place.
+void checkKernelBatches(const std::filesystem::path &directory) {
+  constexpr uint32_t rows = 2048, channels = 256, columns = 4 * channels;
+  static_assert(uint64_t{rows} * columns * 2 * sizeof(uint16_t) > model::kLoadStepBytes);
+  const auto value = [](uint32_t row, uint32_t channel, uint32_t pixel) {
+    return uint16_t(0x3F80 + (row * 31 + channel * 5 + pixel) % 97);
+  };
+  std::vector<uint16_t> stored, expected;
+  for (uint32_t row = 0; row < rows; ++row) {
+    for (uint32_t c = 0; c < columns; ++c) stored.push_back(value(row, c / 4, c % 4));
+    for (uint32_t c = 0; c < columns; ++c) expected.push_back(value(row, c % channels, c / channels));
+  }
+  const uint64_t bytes = stored.size() * sizeof(uint16_t);
+  test::writeFile(directory / "kernel.bin", {reinterpret_cast<const uint8_t *>(stored.data()), bytes});
+  const model::WeightSource source(directory / "kernel.bin");
+  model::vision::Plan plan{.patchSize = 2, .bytes = model::kWeightFileAlignment + bytes};
+  plan.sections.push_back({.rows = rows, .columns = columns, .storedRows = rows, .storedColumns = columns,
+                           .offset = model::kWeightFileAlignment,
+                           .inputs = {{"kernel", {&source, "BF16", {rows, columns}, 0, bytes}}}, .kernel = 2});
+  std::vector<uint8_t> image(plan.bytes);
+  model::vision::writeVision(image, plan);
+  if (std::memcmp(image.data() + plan.sections[0].offset, expected.data(), bytes))
+    throw std::runtime_error("a merger convolution's rows are not in the merged patches' order");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string_view(argv[1]) == "padding") {
       checkPadding(argv[2]);
-      std::cout << "padding zero\n";
+      checkKernelBatches(argv[2]);
+      std::cout << "padding zero, merger batches in order\n";
       return 0;
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-|muse-](safetensors|gguf)|hy4 DIRECTORY EXPECTED | padding "
-          "DIRECTORY");
+          "usage: vision-preparation [qwen-|inkling-|muse-|pixtral-|hy4-](safetensors|gguf) DIRECTORY EXPECTED | "
+          "padding DIRECTORY");
     std::string_view format = argv[1];
-    const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-");
-    if (inkling) format.remove_prefix(std::string_view("inkling-").size());
-    if (muse) format.remove_prefix(std::string_view("muse-").size());
-    if (format != "safetensors" && format != "gguf" && format != "hy4")
+    const auto taken = [&](std::string_view prefix) {
+      const bool begins = format.starts_with(prefix);
+      if (begins) format.remove_prefix(prefix.size());
+      return begins;
+    };
+    const bool qwen = taken("qwen-"), inkling = taken("inkling-"), muse = taken("muse-"), pixtral = taken("pixtral-"),
+               hy4 = taken("hy4-");
+    if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
                                         : model::VisionSource::Gguf;
@@ -78,7 +110,7 @@ int main(int argc, char **argv) {
     layout.headDimension = 4;
     layout.positionGridSide = 2;
     // One frame of 2x2 patches.
-    if (format == "hy4") {
+    if (hy4) {
       layout.tower = ops::VisionTower::Hy4;
       layout.patchDimension = layout.paddedPatchDimension = 12;
     }
@@ -98,6 +130,14 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    // 64 wide, so that the matrices but the MLP down are whole plane tiles, the MLP up once padded.
+    if (qwen) {
+      layout.hiddenSize = layout.outputHiddenSize = 64;
+      layout.intermediateSize = 100;
+      layout.paddedIntermediateSize = 128;
+      layout.mergedHiddenSize = 256;
+      layout.headDimension = 32;
+    }
     // 64 wide, so that q, k and MLP rows are whole plane tiles.
     if (muse)
       layout = {.tower = ops::VisionTower::MuseGlimmer,
@@ -115,6 +155,23 @@ int main(int argc, char **argv) {
                 .patchSize = 2,
                 .spatialMerge = 2,
                 .projectorHiddenSize = 64};
+    if (pixtral)
+      layout = {.tower = ops::VisionTower::Pixtral,
+                .depth = 2,
+                .hiddenSize = 64,
+                .patchDimension = 12,
+                .paddedPatchDimension = 32,
+                .intermediateSize = 128,
+                .paddedIntermediateSize = 128,
+                .mergedHiddenSize = 256,
+                .outputHiddenSize = 64,
+                .heads = 2,
+                .headDimension = 32,
+                .positionGridSide = 0,
+                .patchSize = 2,
+                .spatialMerge = 2,
+                .projectorHiddenSize = 64,
+                .rowBreaks = true};
     // The installer's check before any download refuses what a start refuses, in the same words.
     const model::VisionLoader headers(argv[2], source, layout, model::SourceContents::Headers);
     const model::VisionLoader loader(argv[2], source, layout);

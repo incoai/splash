@@ -11,7 +11,7 @@ using namespace mpp::tensor_ops;
 
 template <ushort TileM, ushort TileN, ushort Simdgroups,
           DenseEpilogue Epilogue, typename Output>
-inline void dense_linear_tile(
+__attribute__((always_inline)) inline void dense_linear_tile(
     device bfloat *input,
     device bfloat *weights,
     device bfloat *bias,
@@ -23,36 +23,38 @@ inline void dense_linear_tile(
     const uint row_origin = group.x * TileM;
     const uint output_origin = group.y * TileN;
     const uint input_size = params.input_size;
-    device bfloat *rows = input + ulong(row_origin) * input_size;
-    device bfloat *tile_weights = weights + ulong(output_origin) * input_size;
-    auto a = tensor(rows,
-                    dextents<int, 2>{int(input_size), TileM},
-                    array<int, 2>{1, int(input_size)});
-    auto b = tensor(tile_weights,
-                    dextents<int, 2>{int(input_size), TileN},
-                    array<int, 2>{1, int(input_size)});
     constexpr ushort BK = 128;
+    // Extents and a count of sums that the compiler does not know, or a call, cost the tile up to a tenth of its speed.
+    constexpr ushort Sums = TileM * TileN / (Simdgroups * 32);
+    const auto rows_from = [&](uint first) __attribute__((always_inline)) {
+        return tensor(input + ulong(row_origin) * input_size + first,
+                      extents<int, BK, TileM>(),
+                      array<int, 2>{1, int(input_size)});
+    };
+    const auto weights_from = [&](uint first) __attribute__((always_inline)) {
+        return tensor(weights + ulong(output_origin) * input_size + first,
+                      extents<int, BK, TileN>(),
+                      array<int, 2>{1, int(input_size)});
+    };
     constexpr auto descriptor = matmul2d_descriptor(
         TileM, TileN, BK, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroups<Simdgroups>> operation;
-    auto a0 = a.template slice<BK, TileM>(0, 0);
-    auto b0 = b.template slice<BK, TileN>(0, 0);
     auto accumulated = operation.template get_destination_cooperative_tensor<
-        decltype(a0), decltype(b0), float>();
+        decltype(rows_from(0)), decltype(weights_from(0)), float>();
     #pragma unroll
-    for (ushort i = 0; i < accumulated.get_capacity(); ++i) {
+    for (ushort i = 0; i < Sums; ++i) {
         accumulated[i] = 0.0f;
     }
-    for (uint chunk = 0; chunk < input_size / BK; ++chunk) {
-        auto a_slice = a.template slice<BK, TileM>(chunk * BK, 0);
-        auto b_slice = b.template slice<BK, TileN>(chunk * BK, 0);
-        operation.run(a_slice, b_slice, accumulated);
+    for (uint first = 0; first < input_size; first += BK) {
+        auto tile_rows = rows_from(first);
+        auto tile_weights = weights_from(first);
+        operation.run(tile_rows, tile_weights, accumulated);
         threadgroup_barrier(mem_flags::mem_none);
     }
 
     #pragma unroll
-    for (ushort i = 0; i < accumulated.get_capacity(); ++i) {
+    for (ushort i = 0; i < Sums; ++i) {
         if (!accumulated.is_valid_element(i)) continue;
         auto index = accumulated.get_multidimensional_index(i);
         const uint row = row_origin + index[1];
@@ -100,6 +102,8 @@ DENSE_LINEAR_KERNEL(dense_linear_##tile##_gelu_tanh, tile_m, tile_n,          \
                     simdgroups, DenseGeluTanh, bfloat)                        \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_gelu_erf, tile_m, tile_n,           \
                     simdgroups, DenseGeluErf, bfloat)                         \
+DENSE_LINEAR_KERNEL(dense_linear_##tile##_silu_gated, tile_m, tile_n,         \
+                    simdgroups, DenseSiluGated, bfloat)                       \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_residual, tile_m, tile_n,           \
                     simdgroups, DenseResidual, float)                         \
 DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
@@ -107,4 +111,4 @@ DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
 
 DENSE_LINEAR_TILE(m64n64s8, 64, 64, 8)
 DENSE_LINEAR_TILE(m64n64s4, 64, 64, 4)
-DENSE_LINEAR_TILE(m64n128s4, 64, 128, 4)
+DENSE_LINEAR_TILE(m64n64s2, 64, 64, 2)

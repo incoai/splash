@@ -17,15 +17,11 @@ if __name__ == "__main__" and not __package__:
 
 from . import models, paths
 
-SUGGESTED = Path(__file__).with_name("suggested-models.tsv")
-
 
 def suggested():
     by_repository = {}
-    for line in SUGGESTED.read_text().splitlines():
-        if line and not line.startswith("#"):
-            model = line.split("\t", 1)[0]
-            by_repository.setdefault(model.split(":")[0], []).append(model)
+    for model, *_ in models.suggested():
+        by_repository.setdefault(model.split(":")[0], []).append(model)
     return by_repository
 
 

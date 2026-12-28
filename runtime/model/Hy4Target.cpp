@@ -174,7 +174,7 @@ struct Hy4Target::Scratch {
     indexGate = allocate(rows * HY4_INDEX_WIDTH * sizeof(float), "hy4/index-gate");
     indexScores = allocate(rows * groups * sizeof(float), "hy4/index-scores");
     indexMask = allocate(rows * (groups / 32 + 1) * sizeof(uint32_t), "hy4/index-mask");
-    const uint64_t latent = ffnRows * layout.hy4.expertLatentSize * sizeof(uint16_t);
+    const uint64_t latent = ffnRows * layout.expertInputSize * sizeof(uint16_t);
     routedInput = allocate(latent, "hy4/routed-input");
     routedOutput = allocate(latent, "hy4/routed-output");
     sharedOutput = allocate(ffnRows * hidden * sizeof(uint16_t), "hy4/shared-output");
@@ -708,8 +708,8 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
     ops::MoE::addRouting(graph, buffers, weights.block, plan);
     if (weights.block.stream) {
       const ops::MoeLoadPart part{&buffers, &plan};
-      weights.block.stream->addLoad(graph, std::span(&part, 1), weights.block.streamBlock,
-                                    [&] { ops::MoE::addResident(graph, buffers, weights.block, plan); });
+      const std::function<void()> resident = [&] { ops::MoE::addResident(graph, buffers, weights.block, plan); };
+      weights.block.stream->addLoad(graph, std::span(&part, 1), weights.block.streamBlock, std::span(&resident, 1));
     }
     ops::MoE::addRouted(graph, buffers, weights.block, plan);
     // The shared expert, then the routed up projection over its output.
@@ -735,7 +735,7 @@ void Hy4Target::addMtpInput(metal::CommandGraph &graph, uint32_t rows, metal::Me
   const uint32_t width = weights_.layout.hiddenSize;
   const float epsilon = weights_.layout.hy4.normEpsilon;
   const auto &s = *scratch_;
-  addEmbedding(graph, tokens, s.mtpEmbedding, rows);
+  addEmbedding(graph, tokens, s.mtpEmbedding, rows, ops::StepKind::Decode);
   // An image's rows in place of their placeholder tokens' embeddings.
   if (request && request->addEmbeddedRows) request->addEmbeddedRows(graph, s.mtpEmbedding, first, rows, 0);
   ops::Hy4MtpOps::addInput(graph, s.mtpEmbedding, mtp.embeddingNorm, hidden, mtp.hiddenNorm,
@@ -884,7 +884,7 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
   }
   dflyLanes_ = count;
   ops::Hy4DflyOps::addBlock(graph, anchors, dflyTokens_, dflyPositions_, p);
-  addEmbedding(graph, dflyTokens_, s.mtpEmbedding, rows);
+  addEmbedding(graph, dflyTokens_, s.mtpEmbedding, rows, ops::StepKind::Decode);
   // The block's first fusionSlots slots add the MTP fusion of each lane's
   // anchor's embedding (slot 0's) and the trunk's hidden before it, each
   // through its own gate.
@@ -946,7 +946,7 @@ void Hy4Target::addDflyLogits(metal::CommandGraph &graph, uint32_t lanes, uint32
   const auto &linear = operators_.linear();
   const uint32_t width = layout.hiddenSize, slot = dfly.draftSlot(draft);
   const auto row = rowsOf<uint16_t>(dflyHidden_, slot * lanes, lanes, width);
-  addEmbedding(graph, previous, s.mtpEmbedding, lanes);
+  addEmbedding(graph, previous, s.mtpEmbedding, lanes, ops::StepKind::Decode);
   // [hidden_norm(h_slot) :: embed_norm(embedding of the token before it)]
   ops::Hy4MtpOps::addInput(graph, row, dfly.correctionHiddenNorm, s.mtpEmbedding, dfly.correctionEmbeddingNorm,
                            s.mtpInput, width, lanes, layout.hy4.normEpsilon);

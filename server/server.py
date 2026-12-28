@@ -3,6 +3,7 @@
 import argparse
 import atexit
 import errno
+import io
 import ipaddress
 import json
 import math
@@ -66,7 +67,6 @@ from .http_security import (
 from .images import (
     MAX_ASPECT,
     MAX_IMAGE_BYTES,
-    MAX_JPEG_SOURCE_PIXELS,
     MAX_SOURCE_PIXELS,
 )
 from .latency import RequestLatency
@@ -184,6 +184,26 @@ class Collected:
     called: bool = False
 
 
+class _ClientWriter(io.BufferedIOBase):
+    """What a handler writes to its client. Any error but a timeout, such as EHOSTDOWN, means
+    that the client has left: a reset, not a fault of the server."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        try:
+            self.connection.sendall(data)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            raise ConnectionResetError from error
+        return len(data)
+
+
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
@@ -199,6 +219,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
         super().setup()
         self.connection.settimeout(HTTP_IO_TIMEOUT)
+        self.wfile = _ClientWriter(self.connection)
 
     def _set_tcp_options(self, options):
         # macOS refuses TCP options on a UNIX socket.
@@ -245,6 +266,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if self.request_version not in {"HTTP/1.0", "HTTP/1.1"}:
             self.close_connection = True
             self.send_error(505, "HTTP version not supported")
+            return False
+        # Its slot may have gone to another connection while its head was still being read.
+        if not self.server.connections.arrived(self.connection):
+            self.close_connection = True
             return False
         # finish() drains the body if no handler reads it; without a valid length, up to
         # the most that the server accepts.
@@ -371,7 +396,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if len(encodings) > 1 or (
             encodings and encodings[0].strip().lower() != "identity"
         ):
-            raise APIError(415, "content encoding is not supported")
+            raise APIError(
+                415,
+                "compressed request bodies are not supported; turn compression off in "
+                "the client (in TypeSafe's SDKs, set compression to false)",
+            )
         content_types = self.headers.get_all("Content-Type", [])
         content_type = self.headers.get_content_type().lower()
         if len(content_types) != 1 or not (
@@ -533,7 +562,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "images": MAX_IMAGE_SPANS,
             "image_bytes": MAX_IMAGE_BYTES,
             "image_source_pixels": MAX_SOURCE_PIXELS,
-            "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
+            "image_jpeg_source_pixels": MAX_SOURCE_PIXELS,
             "image_aspect": MAX_ASPECT,
             "pdf_bytes": MAX_PDF_BYTES,
             "pdf_pages": MAX_PAGES,
@@ -735,8 +764,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
         except BlockingIOError:
             return False
-        except (ConnectionError, TimeoutError):
-            # ETIMEDOUT: keepalive dropped the connection.
+        except OSError:
+            # A reset, keepalive's ETIMEDOUT, or a host or network out of reach.
             return True
 
     def collect(
@@ -759,7 +788,6 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.tool_policy,
                 job.public_id,
                 job.thinking,
-                job.answering,
                 structured=job.response_validator is not None,
                 streaming=streaming,
             )
@@ -770,8 +798,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 if kind == "tool":
                     if on_tool_delta is not None:
                         on_tool_delta(value)
-                # The request turned reasoning off, so none of it is sent.
-                elif kind == "content" or not job.reasoning_withheld:
+                else:
                     read[kind].append(value)
                     if on_text is not None:
                         on_text(kind, value)
@@ -805,15 +832,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if at_length and reader.reasoning and not reader.in_call:
             self.app.backend.thinking_counts.add(("thinking_open_at_length",))
             self._report(job, "Thinking", "open at the output limit")
-        # The client receives neither a call that was still held nor reasoning it turned off.
-        unseen = job.reasoning_withheld and reader.reasoning
+        # The client does not receive a call that was still held.
         return Collected(
             "".join(read["reasoning_content"]),
             content,
             calls,
             result,
             reader.reasoning,
-            cut=reader.call_streams if reader.in_call else at_length and not unseen,
+            cut=reader.call_streams if reader.in_call else at_length,
             called=bool(calls) and not (at_length or reader.in_call),
         )
 
@@ -1350,7 +1376,7 @@ def main():
                 f"runs; it admits {admitted}",
                 error=True,
             )
-        thinking_codec = ThinkingCodec(load_thinking_key())
+        thinking_key = load_thinking_key()
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
         # `held` is never read: it keeps an installation from collecting the assembly,
@@ -1422,9 +1448,10 @@ def main():
         thinking_end = _thinking_end(tokenizer, args.thinking_end_text, chat_format)
         chat_templates = ChatTemplates(
             tokenizer,
-            override=custom,
+            override=custom or chat_format.template,
             opens_own_message=chat_format.opens_own_message,
-            chat_format=chat_format,
+            efforts=chat_format.efforts,
+            names=chat_format.template_names,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # By default a budget ends thinking as the template closes it, so that the next
@@ -1471,7 +1498,7 @@ def main():
             image_format=family.image_format,
             video_format=video_format,
             engine_binary=args.binary,
-            thinking_codec=thinking_codec,
+            thinking_codec=ThinkingCodec(thinking_key),
             response_store=dialects.responses.ResponseStore(),
             served_model_names=args.served_model_name,
             announce_served_name=args.announce_served_name,
@@ -1482,7 +1509,9 @@ def main():
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.
-        app.prompt_tokenizer.turns.persist(lambda: runtime.capabilities.replies_file)
+        app.prompt_tokenizer.turns.persist(
+            lambda: runtime.capabilities.replies_file, thinking_key
+        )
         server.app = app
         # The app takes the server as ready from this record alone.
         serve_record.ready(args.serve_record)

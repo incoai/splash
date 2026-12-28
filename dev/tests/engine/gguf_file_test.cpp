@@ -79,8 +79,12 @@ void checkSplit(const std::filesystem::path &directory) {
       }
   }
   splash::test::rejects([&] { splash::model::OpenGguf reversed({paths[1], paths[0]}); },
-                        "GGUF split file " + paths[0].string() + " is out of order",
+                        "GGUF split file is out of order: " + paths[0].string(),
                         "accepted a split GGUF's parts out of order");
+  // A damaged part is named.
+  splash::test::writeFile(paths[1], std::string_view("GGUF"));
+  splash::test::rejects([&] { splash::model::OpenGguf split(paths); },
+                        "GGUF header is truncated: " + paths[1].string(), "a split GGUF's cut part was not named");
   write(3, {first[0]});
   splash::test::rejects([&] { splash::model::OpenGguf split(paths); }, "duplicate GGUF tensor: a",
                         "accepted a tensor in two split parts");

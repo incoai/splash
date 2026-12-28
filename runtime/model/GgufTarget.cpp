@@ -54,7 +54,7 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    const std::vector<std::filesystem::path> &paths,
                                    const std::function<std::vector<gguf::Image>(const GgufFile &, gguf::PlanOptions)> &plan,
                                    uint32_t layers, gguf::Float16Weights weights, std::string directory)
-    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), GgufTargetPlan{layers, 0, plan}, {}, {},
+    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), GgufTargetPlan{layers, plan}, {}, {},
                        weights, std::move(directory)) {
   if (planned_->images.size() < uint64_t{layers} + 2)
     throw GgufError("a GGUF's plan holds no head or embedding past its layers");
@@ -65,8 +65,8 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
                                    gguf::Float16Weights weights, std::string directory)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
-                   [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
-                   std::move(table), experts, weights, std::move(directory)),
+                   [planned] { planned->source.checkUnchanged(); }, plan.layerImages, std::move(table),
+                   experts, weights, std::move(directory)),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
   planned_->images = plan.images(planned_->source.file(), options);
@@ -74,7 +74,7 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
 
 std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const {
   const gguf::Image *plan = tablePlan();
-  if (!plan || !plan->streamedRows) return std::nullopt;
+  if (!plan) return std::nullopt;
   const gguf::StreamedRows &rows = *plan->streamedRows;
   const WeightSource &source = file().source(rows.file);
   source.checkUnchanged();

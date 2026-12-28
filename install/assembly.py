@@ -31,13 +31,10 @@ The paths an assembly links, and what reads each:
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
   draft/hy4-dfly.gguf    a Hy4-flash target's DFly2 draft (GgufImage.cpp),
-                         where it has one; a Hy4-flash target drafts with its
-                         own MTP block otherwise
+                         where it has one
   mtp/<name>.gguf        the Hy4-flash GGUF, or the parts of a split one,
                          whose MTP block a Hy4-flash target without one
-                         drafts with, found by the record's paths here
-                         (ModelDescriptor.mm inspectModelRoot, Hy4.hpp
-                         Hy4MtpSource); the engine reads that block alone
+                         borrows (ModelDescriptor.mm inspectModelRoot)
   vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
@@ -52,9 +49,10 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import secrets
 import shutil
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import families, gguf, hub, models
@@ -279,14 +277,23 @@ def _well_formed(record):
     )
 
 
-def _source_files(record):
-    """Local components never become Hub-owned just because they are in
-    a subdirectory of a source's snapshot."""
+def source_files(record):
+    """The records of record's files but for local components, which never become
+    Hub-owned just because they are in a subdirectory of a source's snapshot."""
     local_draft = record["sources"]["draft"]["revision"] is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
         yield entry
+
+
+def lacks_files(record):
+    """Whether a file the assembly was made of is gone, as the app looks for them
+    (installedModels in Runtime.swift): a start derives a GGUF's metadata again."""
+    return any(
+        "/.metadata/" not in file["path"] and not os.path.exists(file["path"])
+        for file in record["files"].values()
+    )
 
 
 def _snapshots(record):
@@ -301,7 +308,7 @@ def _snapshots(record):
         if source["revision"] is not None
     }
     snapshots = {}
-    for entry in _source_files(record):
+    for entry in source_files(record):
         path = hub.snapshot_of(entry["path"])
         key = path and (path.parent.parent.name, path.name)
         if key in sources:
@@ -521,8 +528,33 @@ def hold(path: Path):
     return assembly, record
 
 
+@contextmanager
+def keeping(models_root: Path, paths):
+    """Keep paths, there yet or not, from collect_garbage during the block, in which an
+    installation downloads what it links beside them: an entry held as a server's names
+    them. One a killed installer left goes as an assembly no server holds."""
+    names = {str(n): {"path": str(path)} for n, path in enumerate(sorted(paths))}
+    entry = models_root / ".resolved" / f"installing-{secrets.token_hex(8)}"
+    models_root.mkdir(parents=True, exist_ok=True)
+    with models.installation_lock(models_root):
+        _reuse_or_write(
+            entry,
+            lambda stage: _write_durably(
+                stage / "model.json", models.json_bytes({"files": names})
+            ),
+            lambda entry: None,
+        )
+        held = hold_locked(entry)
+    try:
+        yield
+    finally:
+        with models.installation_lock(models_root):
+            held.close()
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 def is_held(assembly: Path) -> bool:
-    """Whether a server holds the assembly (hold)."""
+    """Whether a server holds the assembly (hold), or an installation (keeping)."""
     try:
         with (assembly / "model.json").open("rb") as record:
             fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -649,7 +681,7 @@ def _hub_entries(record):
     snapshots = set(_snapshots(record).values())
     return {
         Path(entry["path"])
-        for entry in _source_files(record)
+        for entry in source_files(record)
         if hub.snapshot_of(entry["path"]) in snapshots
         and _stays_in_its_snapshot(entry["path"])
     }

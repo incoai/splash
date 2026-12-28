@@ -161,6 +161,21 @@ inline void placeTiles(kv::AttentionParams &params, uint32_t d, uint32_t first, 
   std::fill_n(params.tile_sequence + first, tiles, static_cast<uint8_t>(d));
 }
 
+// Of every row of a command.
+inline kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences, const CommandRows &command,
+                                    const AttentionRows &rows, SplashKvLayer layer = {}) {
+  kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
+                             .first_sequence = 0,
+                             .rows = rows.rows,
+                             .trees = rows.tree ? 1U : 0U,
+                             .last_rows = 0,
+                             .kv = layer,
+                             .sequence = {},
+                             .tile_sequence = {}};
+  for (size_t s = 0; s < sequences.size(); ++s) params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
+  return params;
+}
+
 // `first` and `end` are places, of which place_sequence holds one entry per 1 << entry_shift.
 inline void placeParts(SplashAttentionChunkParams &params, uint32_t d, uint32_t first, uint32_t end) {
   params.attention.sequence[d].first_tile = first;

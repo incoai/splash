@@ -90,8 +90,8 @@ void requireMetadata(const GgufFile &file, const QwenTargetDimensions &g) {
   check.expect("expert_count", g.experts);
   check.expect("expert_used_count", g.expertsPerToken);
   check.expect("expert_feed_forward_length", g.expertIntermediateSize);
-  check.expect("expert_latent_length", d.expertLatentSize);
-  check.expect("expert_shared_count", g.sharedExpertSlices);
+  check.expect("expert_latent_length", g.expertInputSize);
+  check.expect("expert_shared_count", 1);
   check.expect("expert_gating_func", kSigmoidGating);
   check.expect("expert_weights_norm", 1);
   check.expect("hyper_connection.count", d.hcStreams);
@@ -143,7 +143,7 @@ void addAttention(std::vector<gguf::Section> &sections, const QwenTargetDimensio
 // block's input fusion or a trunk layer's attention mix, the attention, an
 // indexer layer's or the MTP block's indexer (its projections run in fp32 as
 // stored, as a router does), a trunk layer's FFN mix, and the FFN: a MoE's
-// latent projections, router, bias, routed experts and shared expert, or
+// latent projections, router, routed experts, bias and shared expert, or
 // the leading dense layer's. The MTP block's routed experts, BF16 in
 // AngelSlim's IQ2_AH (6.75 GB), load as Q8_0 rows (3.59 GB; Kind::DraftExperts):
 // they only draft, so they move acceptance, never the target's outputs, and
@@ -188,15 +188,11 @@ std::vector<gguf::Section> layerSections(const QwenTargetDimensions &g, uint32_t
   if (!mtp) addMix(sections, p + "hc_ffn", streams * hidden, 2 * streams, 2);
   add(Kind::Norm, "ffn_norm.weight", hidden);
   if (g.isMoeLayer(index)) {
-    add(Kind::Quantized, "ffn_routed_down.weight", d.expertLatentSize, hidden);
-    add(Kind::Quantized, "ffn_routed_up.weight", hidden, d.expertLatentSize);
+    add(Kind::Quantized, "ffn_routed_down.weight", g.expertInputSize, hidden);
+    add(Kind::Quantized, "ffn_routed_up.weight", hidden, g.expertInputSize);
     add(Kind::Router, "ffn_gate_inp.weight", g.experts, hidden);
+    add(mtp ? Kind::DraftExperts : Kind::RoutedExperts, "", g.experts, g.expertIntermediateSize);
     add(Kind::Norm, "exp_probs_b.bias", g.experts);
-    sections.push_back({.kind = mtp ? Kind::DraftExperts : Kind::RoutedExperts,
-                        .name = p,
-                        .rows = g.experts,
-                        .columns = g.expertIntermediateSize,
-                        .inputs = d.expertLatentSize});
     add(Kind::Quantized, "ffn_gate_shexp.weight", g.expertIntermediateSize, hidden);
     add(Kind::Quantized, "ffn_up_shexp.weight", g.expertIntermediateSize, hidden);
     add(Kind::Quantized, "ffn_down_shexp.weight", hidden, g.expertIntermediateSize);
@@ -222,10 +218,8 @@ std::vector<gguf::Section> headSections(const QwenTargetDimensions &g) {
 
 GgufTargetPlan ggufTargetPlan(const Hy4Layout &layout) {
   return {.layerImages = layout.layers,
-          .firstMoeLayer = layout.leadingDenseLayers,
           .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
             requireMetadata(file, layout);
-            if (file.rotation()) throw GgufError("rotated weights are supported for dense targets only");
             // The Engram tables, which only stream through their store
             // (hy4EngramTable), are no image's.
             static_cast<void>(hy4EngramTable(file, layout.hy4));
@@ -341,6 +335,7 @@ void addGgufParts(StreamableWeights &weights, const std::filesystem::path &root,
                   const Hy4Layout &layout, gguf::PlanOptions streams) {
   if (streams.streamTable) weights.loadedBytes += hy4EngramHashBytes(layout);
   weights.tableStreamsOnly = true;
+  weights.tableName = "Engram table";
   const SparseRowTable table = hy4EngramTable(target, layout.hy4).table;
   if (streams.streamTable) {
     weights.tableBytes = table.rows * table.rowBytes;

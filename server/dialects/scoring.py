@@ -180,7 +180,8 @@ def encode_prompt(
                 add_generation_prompt=True,
             ),
         },
-        chat_format=chat_format,
+        chat_format.efforts,
+        chat_format.template_names,
     )
     # Past an empty reasoning block and the answer's opening frame, where the format has them, the model answers.
     answer = ""

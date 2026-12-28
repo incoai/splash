@@ -69,8 +69,8 @@ Hy4LayerWeights readLayer(WeightFile &file, const Hy4Layout &layout, const MoeEx
   layer.ffnNorm = format.norm(file, hidden, "ffn-norm");
   if (layout.isMoeLayer(index)) {
     layer.ffn = Hy4MoeWeights{
-        format.projection(file, d.expertLatentSize, hidden, "ffn-routed-down"),
-        format.projection(file, hidden, d.expertLatentSize, "ffn-routed-up"),
+        format.projection(file, layout.expertInputSize, hidden, "ffn-routed-down"),
+        format.projection(file, hidden, layout.expertInputSize, "ffn-routed-up"),
         readMoeBlock(file, layout, *experts, mtp ? 0 : layout.moeBlock(index)),
         {format.projection(file, layout.expertIntermediateSize, hidden, "ffn-shared-gate"),
          format.projection(file, layout.expertIntermediateSize, hidden, "ffn-shared-up"),
@@ -122,8 +122,8 @@ void requireHy4Layout(const Hy4Layout &layout) {
       !layout.leadingDenseLayers || layout.leadingDenseLayers >= layout.layers ||
       layout.ffnKind != QwenFfnKind::SparseMoe || layout.moeRouter != ops::MoeRouter::SigmoidNormalized ||
       !layout.expertSelectionBias || !(layout.expertRoutedScale > 0.0F) ||
-      !d.expertLatentSize || !layout.expertIntermediateSize || !layout.expertsPerToken ||
-      layout.expertsPerToken > layout.experts || layout.sharedExpertSlices != 1 || layout.sharedExpertGate ||
+      !layout.expertInputSize || !layout.expertIntermediateSize || !layout.expertsPerToken ||
+      layout.expertsPerToken > layout.experts || layout.sharedExpertSlices || layout.sharedExpertGate ||
       !d.engramLayers || d.engramLayers & ~trunk || !d.engramHeads || d.engramNgram < 2 ||
       !d.engramHeadDimension || !layout.slidingLayers || !d.indexerLayers ||
       (layout.slidingLayers & d.indexerLayers) || (layout.slidingLayers | d.indexerLayers) != trunk ||

@@ -54,18 +54,22 @@ std::vector<float> encodeOnce(MetalBackend &backend,
                               const ImageEncoder &encoder,
                               const splash::ops::VisionLayout &layout,
                               ImageGrid grid, const MetalBuffer &pixels,
-                              double *gpuSeconds) {
+                              double *gpuSeconds, uint32_t blocksACommand = UINT32_MAX) {
   const uint32_t hiddenSize = layout.outputHiddenSize;
   const uint64_t rows = ImageEncoder::embeddingRows(layout, grid);
   MetalBuffer embeddings = backend.allocateBuffer(
       rows * hiddenSize * sizeof(uint16_t), BufferStorage::Shared,
       "embeddings");
   std::memset(embeddings.contents(), 0, embeddings.sizeBytes());
-  CommandGraph graph;
-  encoder.encode(graph, grid, pixels, embeddings);
-  const auto timing = backend.submitCommandAsync(graph.dispatches()).wait();
+  double seconds = 0.0;
+  for (uint32_t first = 0, end = 0; first < layout.depth; first = end) {
+    end = first + std::min(blocksACommand, layout.depth - first);
+    CommandGraph graph;
+    encoder.encode(graph, grid, pixels, embeddings, {first, end});
+    seconds += backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds;
+  }
   if (gpuSeconds)
-    *gpuSeconds = timing.gpuSeconds;
+    *gpuSeconds = seconds;
   const auto *words = static_cast<const uint16_t *>(embeddings.contents());
   std::vector<float> result(rows * hiddenSize);
   for (uint64_t index = 0; index < result.size(); ++index)
@@ -260,10 +264,11 @@ int main(int argc, char **argv) {
       }
       if (!digestsMatch(digests, pinned, validation)) pass = false;
 
+      // As an image unit runs it, a few blocks a command.
       const std::vector<float> second =
-          encodeOnce(backend, *encoder, layout, grid, pixels, nullptr);
+          encodeOnce(backend, *encoder, layout, grid, pixels, nullptr, 7);
       if (first != second) {
-        std::printf("FAIL: encoding is not deterministic\n");
+        std::printf("FAIL: encoding again in several commands changed it\n");
         pass = false;
       }
 

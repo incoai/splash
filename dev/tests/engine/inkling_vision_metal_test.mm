@@ -272,7 +272,7 @@ void checkEncoderExtents(MetalBackend &backend) {
   const auto encode = [&](CommandGraph &graph, const VisionWeights &weights, const MetalBuffer &image,
                           const MetalBuffer &output) {
     const ops::InklingVision vision(backend, weights, kGrid.patches());
-    vision.encode(graph, kGrid, image, output);
+    vision.encode(graph, kGrid, image, output, {0, kLayout.depth});
   };
   const auto requireWeight = [&](const MetalBuffer &buffer, uint64_t elements, const std::string &name,
                                  const auto &with) {
@@ -407,7 +407,7 @@ void checkQuantizedTower(MetalBackend &backend, const std::string &format, const
     const ops::InklingVision vision(backend, weights, grid.patches());
     const MetalBuffer embeddings = bf16Buffer(backend, count);
     CommandGraph graph;
-    vision.encode(graph, grid, pixels, embeddings);
+    vision.encode(graph, grid, pixels, embeddings, {0, kLayout.depth});
     run(backend, graph);
     std::vector<double> values(count);
     for (uint64_t i = 0; i < count; ++i) values[i] = bf16ToFloat(words(embeddings)[i]);

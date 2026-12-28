@@ -84,7 +84,6 @@ std::vector<gguf::Section> muse_glimmer::headSections(const MuseGlimmerLayout &l
 
 GgufTargetPlan ggufTargetPlan(const MuseGlimmerLayout &layout) {
   return {.layerImages = layout.layers,
-          .firstMoeLayer = 0,
           .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
             requireMetadata(file, layout);
             const gguf::RowOrder paired{.pairedHeadRows = layout.attentionHeadDimension};

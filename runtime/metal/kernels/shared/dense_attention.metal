@@ -9,7 +9,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// Grid {ceil(rows / 32), heads} of 128 threads.
+// Grid {ceil(rows / 32), heads} of splash_dense_attention_threads(D) threads.
 template <ushort D>
 kernel void dense_attention(
     device bfloat *queries [[buffer(0)]],
@@ -23,14 +23,13 @@ kernel void dense_attention(
     constexpr ushort M = SPLASH_DENSE_ATTENTION_ROWS,
                      N = SPLASH_DENSE_ATTENTION_KEYS;
     constexpr ushort DQ = splash_dense_attention_padded(D);
-    constexpr ushort Simdgroups = SPLASH_DENSE_ATTENTION_THREADS / 32;
-    // Four lanes own one row, four consecutive keys of every 16.
+    constexpr ushort Simdgroups = splash_dense_attention_threads(D) / 32;
+    // Four or eight lanes own one row, each four consecutive keys of every 16 or 32.
     constexpr ushort LanesPerRow = Simdgroups * 32 / M;
     constexpr ushort Runs = N / (LanesPerRow * 4);
-    static_assert(Simdgroups * 32 == SPLASH_DENSE_ATTENTION_THREADS &&
-                      LanesPerRow * M == Simdgroups * 32,
-                  "whole simdgroups whose lanes own whole rows");
-    static_assert(LanesPerRow == 4, "two xor shuffles reduce a row");
+    static_assert(LanesPerRow * M == Simdgroups * 32 &&
+                      (LanesPerRow == 4 || LanesPerRow == 8),
+                  "whole rows, which two or three xor shuffles reduce");
     alignas(16) threadgroup float score_storage[M * N];
     alignas(16) threadgroup bfloat probabilities[M * N];
     threadgroup float row_sum[M];
@@ -109,6 +108,8 @@ kernel void dense_attention(
         }
         tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
         tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+        if (LanesPerRow == 8)
+            tile_max = max(tile_max, simd_shuffle_xor(tile_max, 4));
         // Key 0 of every tile lies below `limit`, so each row's maximum is finite from the first tile on.
         const float next_max = max(running_max, tile_max);
         const float scale = fast::exp(running_max - next_max);
@@ -123,6 +124,8 @@ kernel void dense_attention(
         }
         tile_sum += simd_shuffle_xor(tile_sum, 1);
         tile_sum += simd_shuffle_xor(tile_sum, 2);
+        if (LanesPerRow == 8)
+            tile_sum += simd_shuffle_xor(tile_sum, 4);
         running_sum = running_sum * scale + tile_sum;
         running_max = next_max;
         if (part == 0) {
@@ -159,7 +162,7 @@ kernel void dense_attention(
 }
 
 // The softmax in the lanes where matmul2d leaves the scores (MatmulLaneQuads: Apple10 and Apple11). Grid
-// {ceil(rows / 128), heads} of 256 threads, 16 rows a simdgroup.
+// {ceil(rows / 64), heads} of 128 threads, 16 rows a simdgroup.
 template <ushort D>
 kernel void dense_attention_lanes(
     device bfloat *queries [[buffer(0)]],
@@ -332,7 +335,8 @@ dense_attention_lanes<dimensions>(device bfloat *, device bfloat *,           \
                                   constant DenseAttentionParams &, uint2,     \
                                   ushort, ushort);
 
-// The vision towers of Qwen3.5 (72), Inkling 2 (64) and Muse Glimmer 1.5 (96).
+// The vision towers of Qwen3.5 (72), Inkling 2 (64), Muse Glimmer 1.5 (96) and Pixtral (128).
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
 DENSE_ATTENTION_KERNEL(96)
+DENSE_ATTENTION_KERNEL(128)

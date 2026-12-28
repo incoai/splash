@@ -20,7 +20,7 @@ from pathlib import Path
 
 from server import serve_options
 
-from . import models
+from . import families, models
 from .clients import LOOPBACK_HOSTS, PROXY_VARIABLES
 from .paths import PIN_OWNERS
 
@@ -89,6 +89,21 @@ def _no_proxy_entry(entry):
     return entry
 
 
+# What Splash reads of a snapshot without linking it, a borrowed tokenizer's own among
+# it (upstream.borrowed_tokenizer), and what Finder leaves there (_holds_others).
+UNLINKED_FILES = {
+    "manifest.json",
+    "model.safetensors.index.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    ".DS_Store",
+    *(
+        name
+        for family in families.FAMILIES
+        if family.tokenizer_release
+        for name, _ in family.tokenizer_release.files
+    ),
+}
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
 # Seconds after which a log gets a download's progress line even short of
@@ -573,12 +588,11 @@ def _pinned_elsewhere(snapshot, owners):
 
 def _holds_others(snapshot, entries, kept):
     """Whether another tool has downloaded into snapshot: it holds a file no assembly
-    links, beyond the JSON metadata Splash reads and .DS_Store."""
+    links, beyond those of UNLINKED_FILES."""
     files = (
         path
         for path in snapshot.rglob("*")
-        if path.suffix != ".json"
-        and path.name != ".DS_Store"
+        if path.name not in UNLINKED_FILES
         and not (path.is_dir() and not path.is_symlink())
     )
     return bool(_identities(files, os.lstat) - _identities(entries, os.lstat) - kept)
@@ -729,8 +743,7 @@ class Repository:
 
     @classmethod
     def local_draft(cls, path):
-        """A local draft: a DFlash2 draft's directory, or a DFly2 draft's
-        GGUF file (Hy4-flash's), the one file of its source."""
+        """A local draft: a DFlash2 draft's directory, or Hy4-flash's DFly2 GGUF file."""
         path = Path(path)
         if models.is_gguf_file(path):
             return cls.local_files(str(path), {path.name: path})
@@ -934,6 +947,12 @@ class Repository:
                 self, name, sum(size for size, _ in self.missing(others)) + reserve
             )
         return self.missing(names)
+
+    def located(self, names):
+        """The local path of each of names, there or not yet downloaded."""
+        if self.paths is not None:
+            return {self.paths[name] for name in names}
+        return {snapshot(self.name, self.revision) / name for name in names}
 
     def identity(self):
         return {"repo": self.name, "revision": self.revision}

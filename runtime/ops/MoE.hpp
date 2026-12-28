@@ -23,6 +23,8 @@ namespace splash::ops {
 // Both select by score, the lower expert id among equals. SigmoidNormalized weighs by sigmoid(score)
 // over the selected experts' sum plus 1e-20, in fp32.
 enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
+// SwiGlu: down(silu(gate x) * up x). ClampedSquare: down(relu(16 tanh(up x / 16))^2), an expert without a gate.
+enum class ExpertActivation : uint8_t { SwiGlu, ClampedSquare };
 
 // The routings the MoE kernels compile (kernels/shared/moe.metal, moe_gguf.metal). slicesSuffix names
 // the grouping's and the expert passes' kernels, activationSuffix the gate/up pass's.
@@ -37,6 +39,7 @@ struct CompiledMoeRouting final {
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
+  ExpertActivation activation = ExpertActivation::SwiGlu;
   uint32_t swigluLimit = 0;
   bool floored = false;
 };
@@ -46,9 +49,12 @@ inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 2, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_s2", "_s2"},
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
-    // Hy4's, whose shared expert runs beside the routed ones.
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s0",
-                       "_s0", true, 0, 0, "_clamp10", 10, true},
+                       "_s0", true, 0, 0, "_relu2c16", ExpertActivation::ClampedSquare},
+    // Hy4's, whose shared expert runs beside the routed ones.
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                       "_sigmoid_floored_biased_s0", "_s0", true, 0, 0, "_clamp10", ExpertActivation::SwiGlu, 10,
+                       true},
 };
 
 static_assert(std::ranges::all_of(kCompiledMoeRoutings,
@@ -62,7 +68,7 @@ static_assert(std::ranges::all_of(kCompiledMoeRoutings,
 // Shared slice s is expert id experts + s, which every row visits; the shared expert is the slices'
 // sum. With sharedGate a slice's weight is the sigmoid of the row times the scalar gate, else 1.
 struct MoeShape final {
-  uint32_t hiddenSize = 0;
+  uint32_t hiddenSize = 0;  // the experts' width
   uint32_t experts = 0;
   uint32_t expertsPerToken = 0;
   uint32_t expertIntermediateSize = 0;
@@ -71,6 +77,9 @@ struct MoeShape final {
   bool sharedGate = true;
   // The average routes an expert from which a chunk's int8 passes pay, 0 where none may run (moeInt8Routes).
   uint32_t int8Routes = 0;
+  // Every block's experts are ungated and their down pass takes int8 rows, so that a chunk's int8 passes keep codes
+  // between them.
+  bool codedIntermediate = false;
   // Most routed expert tensors decode by grid lookups (moeGridLookupExperts).
   bool gridLookupExperts = false;
   // Ranks by sigmoid(score) plus the expert's bias and scales the weights by routedScale, else 1.
@@ -81,32 +90,27 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // Clamps up to [-limit, limit] and gate to at most limit before silu(gate) * up; 0 for no clamp.
   uint32_t swigluLimit = 0;
-  // The width of MoeBuffers::routerInput; 0 where the router reads the experts' input.
-  uint32_t routerInputSize = 0;
   // Divides a biased selection's weights by max(sum, 2^-14), and selects and groups a one-row step in one threadgroup.
   bool flooredRouting = false;
   // In at least one layer.
   bool trellisExperts = false;
+  // Zero for hiddenSize.
+  uint32_t routerInputSize = 0;
+  ExpertActivation activation = ExpertActivation::SwiGlu;
 
-  [[nodiscard]] constexpr uint32_t routerInputWidth() const noexcept {
-    return routerInputSize ? routerInputSize : hiddenSize;
-  }
-  // The dimensions a store reserves, apart from the routing.
-  [[nodiscard]] constexpr bool validExpertDimensions() const noexcept {
+  [[nodiscard]] constexpr bool valid() const noexcept {
     // The intermediate width fills 64-column tiles.
     return hiddenSize && hiddenSize % 256 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
-           expertIntermediateSize && expertIntermediateSize % 64 == 0;
-  }
-  [[nodiscard]] constexpr bool valid() const noexcept {
-    return validExpertDimensions() && compiledRouting() && (selectionBias || routedScale == 1.0f) &&
-           (!sharedGate || routerInputWidth() == hiddenSize);
+           expertIntermediateSize && expertIntermediateSize % 64 == 0 && compiledRouting() &&
+           (selectionBias || routedScale == 1.0f);
   }
   [[nodiscard]] constexpr const CompiledMoeRouting *compiledRouting() const noexcept {
     for (const CompiledMoeRouting &compiled : kCompiledMoeRoutings)
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
-          compiled.upSoftcap == upSoftcap && compiled.swigluLimit == swigluLimit &&
-          compiled.floored == flooredRouting && experts <= compiled.maximumExperts)
+          compiled.upSoftcap == upSoftcap && compiled.activation == activation &&
+          compiled.swigluLimit == swigluLimit && compiled.floored == flooredRouting &&
+          experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
   }
@@ -116,6 +120,16 @@ struct MoeShape final {
   }
   [[nodiscard]] constexpr uint32_t routesPerToken() const noexcept {
     return expertsPerToken + sharedSlices;
+  }
+  [[nodiscard]] constexpr uint32_t routerInputs() const noexcept {
+    return routerInputSize ? routerInputSize : hiddenSize;
+  }
+  // An ungated block's BlockMoeWeights::gate is empty.
+  [[nodiscard]] constexpr bool gated() const noexcept { return activation == ExpertActivation::SwiGlu; }
+  // Its passes' rows are whole blocks of the int8 passes without a gate, and no more than those hold.
+  [[nodiscard]] constexpr bool wholeInt8Blocks() const noexcept {
+    return hiddenSize % MOE_INT8_BLOCK == 0 && expertIntermediateSize % MOE_INT8_BLOCK == 0 &&
+           hiddenSize <= MOE_INT8_MOST_INPUTS && expertIntermediateSize <= MOE_INT8_MOST_INPUTS;
   }
   bool operator==(const MoeShape &) const = default;
 };
@@ -133,16 +147,24 @@ class ExpertChunks final {
 public:
   ExpertChunks() = default;
   // Throws unless the planes, MOE_EXPERT_CHUNK_ADDRESSES views a chunk, hold `slots` slots of the
-  // segments. A format without plane1 has its meta view in plane1's entry.
+  // segments. A format without plane1 has its meta view in plane1's entry. The last planes hold `guests` slots more,
+  // in chunks of chunkSlots, for experts that one load's passes alone read.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down);
+                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0);
+  static constexpr uint32_t kMostGuestChunks = 8;
 
   // The live chunks' alone; null for a default value.
   [[nodiscard]] const std::shared_ptr<const std::vector<metal::MetalBuffer>> &planes() const noexcept {
     static const std::shared_ptr<const std::vector<metal::MetalBuffer>> none;
-    return live_ ? live_->planes[live_->count.load(std::memory_order_acquire) - 1] : none;
+    return live_ ? live_->planes[liveChunks() - 1] : none;
   }
+  // The live chunks' and then the guests', whose first slot is firstGuest() while these chunks live: what a load writes
+  // and the passes over what it brought read.
+  [[nodiscard]] const std::shared_ptr<const std::vector<metal::MetalBuffer>> &loadPlanes() const noexcept {
+    return live_ ? live_->loadPlanes[liveChunks() - 1] : planes();
+  }
+  [[nodiscard]] uint32_t firstGuest() const noexcept { return floorSlots_ + (liveChunks() - 1) * chunkSlots_; }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
@@ -172,7 +194,7 @@ private:
 
   // Shared by every copy; planes[k - 1] holds the first k chunks' views.
   struct Live final {
-    std::vector<std::shared_ptr<const std::vector<metal::MetalBuffer>>> planes;
+    std::vector<std::shared_ptr<const std::vector<metal::MetalBuffer>>> planes, loadPlanes;
     std::atomic<uint32_t> count = 0;
   };
   std::shared_ptr<Live> live_;
@@ -213,16 +235,19 @@ struct BlockMoeWeights final {
   bool fusedTrellisGateUp = false;
   [[nodiscard]] bool loads() const;
 };
-// Whether a block's passes take int8 rows, the down pass only after the gate/up pass.
+// Whether a block's passes take int8 rows: a gated one's down pass only after its gate/up pass, an ungated one's each by
+// its own format.
 [[nodiscard]] inline bool moeInt8Projection(const BlockExpertProjection &p) noexcept {
   return quant_moe_int8_format(p.routed.formatId) &&
          (!p.shared.outputSize || quant_moe_int8_format(p.shared.formatId));
 }
 [[nodiscard]] inline bool moeInt8GateUp(const BlockMoeWeights &block) noexcept {
+  if (!block.gate.routed.outputSize) return quant_moe_int8_block_format(block.up.routed.formatId);
   return moeInt8Projection(block.gate) && moeInt8Projection(block.up);
 }
 [[nodiscard]] inline bool moeInt8Down(const BlockMoeWeights &block) noexcept {
   const BlockExpertProjection &p = block.down;
+  if (!block.gate.routed.outputSize) return quant_moe_int8_block_format(p.routed.formatId);
   return moeInt8GateUp(block) && quant_moe_int8_down_format(p.routed.formatId) &&
          (!p.shared.outputSize || quant_moe_int8_down_format(p.shared.formatId));
 }
@@ -235,12 +260,13 @@ struct MoeLoadPart final {
 };
 
 // addLoad runs between the grouping and the expert passes: it makes the parts' experts resident and
-// writes their slots. `beside` adds dispatches that run meanwhile, on experts resident before it.
+// writes their slots. `beside` adds dispatches that run meanwhile, on experts resident before it: a function for each
+// round of reads, as a round's staging empties only after its dispatches, and any others for the last.
 class MoeExpertStream {
 public:
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
-                       const std::function<void()> &beside = {}) const = 0;
+                       std::span<const std::function<void()>> beside = {}) const = 0;
   // Every block's experts are resident, until memory goes back between commands: one encoded now takes no loads.
   [[nodiscard]] virtual bool whole() const = 0;
 };
@@ -331,7 +357,8 @@ inline constexpr auto kMoeWorkspaceFields = [] {
   return fields;
 }();
 
-// Rows of a grouped tile. A row's bits are the same on every tile, but for the grid lookup formats on the matrix tile.
+// Rows of a grouped tile. A row's bits are the same on every tile, but on the matrix tile for the grid lookup formats
+// and for a parted down pass.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32 };
 
 // Column tiles a down threadgroup on the matrix tile runs in turn on a wide grid.
@@ -354,6 +381,8 @@ struct MoeConfig final {
   bool matrixTile = false;
   // Per threadgroup, each GGUF_TILE_COLUMNS wide; divides the hidden size's, 1 where the passes chain.
   uint8_t downColumnTiles = 1;
+  // MOE_DOWN_PARTS simdgroups share the inputs of the down pass's columns, on the matrix tile of an ungated block.
+  bool partedDown = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -366,9 +395,9 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // The GGUF staged passes read a step of at most MOE_NARROW_ROWS rows in place.
+  // The gated GGUF staged passes read a step of at most MOE_NARROW_ROWS rows in place.
   [[nodiscard]] bool narrow() const noexcept {
-    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !shape_.trellisExperts;
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !shape_.trellisExperts && shape_.gated();
   }
   // The gate/up pass reads the rows through the grouped routes, and no gather runs.
   [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile; }
@@ -399,8 +428,7 @@ struct MoeBuffers final {
   // A decode step's lanes, a SplashLaneRows each; 0 for a prompt chunk, whose every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
-  // The router's rows where they are not `input` (MoeShape::routerInputSize).
-  metal::MetalBuffer routerInput{};
+  metal::MetalBuffer routerInput{}; // none: input
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).

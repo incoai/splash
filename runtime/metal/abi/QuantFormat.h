@@ -10,9 +10,9 @@
 // e0 = 16 (p >> 1) + 4c + 2 (p & 1) and e1 = e0 + 1. Element e is at slot quant_slot(e) = 8c + 2p + (e & 1).
 //   4-bit linear codes (Q4_K, Q4_0, Q4_1, the low bits of Q5_K, Q5_0, Q5_1 and Q6_K)
 //                     word c holds slots 8c..8c+7, pair p's e0 at bits 4p and e1 at bits 16 + 4p
-//   IQ3_S             word c: bits 0..7 and 8..15 the low grid index bits of elements 4c..4c+3 and 16+4c..16+4c+3,
-//                     16..23 the signs of slots 8c..8c+7, 24 and 25 the ninth index bits, 26..29 the group's scale
-//   IQ3_XXS, IQ2_XXS  a byte per grid index, a chunk's two side by side, then the word of the signs and scale
+//   IQ3_S             a byte per grid index, a chunk's two side by side, then the signs, slot i's at bit i; plane1 the
+//                     ninth index bits in the bytes' order, then a byte of the group's scale
+//   IQ3_XXS, IQ2_XXS  the index bytes as IQ3_S's, then the word of the signs and scale
 //   IQ2_XS, IQ2_S, IQ1  the group's native bytes, whose grid entries span several chunks
 //   any other field   a little-endian bit string of the 32 slots
 //
@@ -141,7 +141,7 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {14, 256, 210, 16, 8, 20, 8, "q6k"},  // plane1: high 2 bits; meta: 16 int8 scales, d, 0, 0
     {11, 256, 110, 8, 4, 16, 8, "q3k"},   // plane1: hmask bits; meta: d, 0, 0, 12 scale bytes
     {8, 32, 34, 32, 0, 2, 1, "q80"},      // meta: d
-    {21, 256, 110, 16, 0, 2, 8, "iq3s"},  // plane0 also holds signs, qh and the scale; meta: d
+    {21, 256, 110, 12, 2, 2, 8, "iq3s"},  // plane0: qs by chunk, then signs; plane1: qh, then the scale; meta: d
     {10, 256, 84, 8, 0, 20, 8, "q2k"},    // meta: d, dmin, the 16 scale bytes
     {18, 256, 98, 12, 0, 2, 8, "iq3xxs"}, // plane0: qs by chunk, then the signs and scale; meta: d
     {16, 256, 66, 8, 0, 2, 8, "iq2xxs"},  // plane0: qs by chunk, then the signs and scale; meta: d
@@ -280,6 +280,8 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 #define QUANT_PREFILL_INT8_INPUTS(F, f, inputs) format == (F) ? inputs##u :
 // Those whose tiles simdgroups of a threadgroup share (GGUF_CONSTANT_PREFILL_INT8_PARTS).
 inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return format == GGUF_FMT_Q4K_UNIFORM; }
+// Whether halves hold a format's scales of 16 inputs, less a factor of the whole tensor.
+inline constexpr bool quant_prefill_int8_half_scales(uint32_t format) { return format == GGUF_FMT_NVFP4; }
 inline constexpr bool quant_prefill_int8_plane_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_PLANE_FORMATS(QUANT_PREFILL_INT8_IS);
 }
@@ -307,6 +309,20 @@ inline constexpr bool quant_moe_int8_format(uint32_t format) {
          format == GGUF_FMT_Q80 || format == GGUF_FMT_IQ4XS || format == GGUF_FMT_IQ4NL || format == GGUF_FMT_IQ3XXS ||
          format == GGUF_FMT_IQ2XXS;
 }
+// X(format, name token) of the ungated experts whose passes take int8 rows: a weight and its group's scale are a whole
+// byte together, so that they round nothing and scale their sums once in 256 inputs.
+#define QUANT_MOE_INT8_BLOCK_FORMATS(X) X(GGUF_FMT_IQ1S, iq1s) X(GGUF_FMT_IQ1M, iq1m)
+// And of those whose grids alone are whole bytes, with a scale for 32 inputs, by which they scale their sums.
+#define QUANT_MOE_INT8_GROUP_FORMATS(X)                                                                              \
+  X(GGUF_FMT_IQ3S, iq3s) X(GGUF_FMT_IQ3XXS, iq3xxs) X(GGUF_FMT_IQ2XXS, iq2xxs)
+#define QUANT_MOE_INT8_BLOCK_IS(F, f) || format == (F)
+inline constexpr bool quant_moe_int8_group_format(uint32_t format) {
+  return false QUANT_MOE_INT8_GROUP_FORMATS(QUANT_MOE_INT8_BLOCK_IS);
+}
+inline constexpr bool quant_moe_int8_block_format(uint32_t format) {
+  return quant_moe_int8_group_format(format) QUANT_MOE_INT8_BLOCK_FORMATS(QUANT_MOE_INT8_BLOCK_IS);
+}
+#undef QUANT_MOE_INT8_BLOCK_IS
 // The formats a vision tower's matrices come in; must match the dense kernels' QUANT_DENSE_FORMATS.
 inline constexpr bool quant_dense_format(uint32_t format) {
   return format == GGUF_FMT_Q80 || format == GGUF_FMT_Q41 || quant_affine_format(format);
@@ -347,9 +363,6 @@ inline constexpr uint32_t quant_plane_bytes(uint32_t id) {
                                : kQuantFormats[format].plane0_bytes + kQuantFormats[format].plane1_bytes;
 }
 inline constexpr bool quant_wide_format(uint32_t format) { return quant_plane_bytes(format) >= 32u; }
-inline constexpr bool quant_four_bits(uint32_t format) {
-  return 2 * kQuantFormats[format].block_bytes >= kQuantFormats[format].block_elements;
-}
 
 // Index of (row, block) in a tiled plane; `blocks` counts a row's groups, or its meta units in the meta plane.
 inline constexpr uint64_t quant_tile_index(uint32_t row, uint32_t block, uint32_t blocks) {

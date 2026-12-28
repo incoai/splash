@@ -64,7 +64,7 @@ Outcome run(Test test, uint32_t experts, uint32_t rows, bool duplicate = false) 
   const ops::MoeShape shape{.hiddenSize = latent, .experts = experts, .expertsPerToken = k,
                            .expertIntermediateSize = intermediate, .router = ops::MoeRouter::SigmoidNormalized,
                            .sharedSlices = 0, .sharedGate = false, .selectionBias = true, .routedScale = 3.998f,
-                           .swigluLimit = 10, .routerInputSize = model, .flooredRouting = true};
+                           .swigluLimit = 10, .flooredRouting = true, .routerInputSize = model};
   std::vector<float> router(experts * model), bias(experts, -2.f);
   for (uint32_t e = 0; e < experts; ++e) router[e * model + model - 1] = -24.f - float(e % 4);
   bias[0] = bias[1] = 0.f;
@@ -103,7 +103,7 @@ Outcome run(Test test, uint32_t experts, uint32_t rows, bool duplicate = false) 
   ops::MoE::addRouting(graph, buffers, weights, plan);
   ops::MoE::addRouted(graph, buffers, weights, plan);
   const bool fused = std::any_of(graph.dispatches().begin(), graph.dispatches().end(), [](const auto &d) {
-    return d.pipelineName == "moe_route_group_f32_e512_sigmoid_biased_s0";
+    return d.pipelineName == "moe_route_group_f32_e512_sigmoid_floored_biased_s0";
   });
   if (fused != (rows == 1 && experts == 512))
     throw std::runtime_error("a one-row 512-expert step alone selects and groups in one dispatch");
@@ -138,7 +138,7 @@ Outcome run(Test test, uint32_t experts, uint32_t rows, bool duplicate = false) 
 }
 
 // A one-row step of Hy4's 512-expert routing selects and groups in one dispatch
-// (moe_route_group_f32_e512_sigmoid_biased_s0): its routes, weights and output
+// (moe_route_group_f32_e512_sigmoid_floored_biased_s0): its routes, weights and output
 // row bit for bit row 0 of a two-row step of the same row, which runs the
 // selection and grouping kernels apart (each row's sums alone).
 void oneRowFused(Test test) {

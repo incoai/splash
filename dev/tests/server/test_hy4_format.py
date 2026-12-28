@@ -72,7 +72,9 @@ class Hy4FormatTests(unittest.TestCase):
             public.chat_template = public.chat_template.replace(
                 "['max', 'high', 'low', 'no_think']", "['max', 'high', 'no_think']"
             )
-            templates = ChatTemplates(public, chat_format=fmt)
+            templates = ChatTemplates(
+                public, efforts=fmt.efforts, names=fmt.template_names
+            )
             self.assertEqual(templates.select(None).reasoning["default"], "high")
             self.assertEqual(
                 templates.select(None).reasoning["efforts"], ["high", "max"]
@@ -90,7 +92,8 @@ class Hy4FormatTests(unittest.TestCase):
                             add_generation_prompt=True,
                         ),
                     },
-                    chat_format=fmt,
+                    efforts=fmt.efforts,
+                    names=fmt.template_names,
                 )
                 self.assertIn("reasoning_effort:high", prompt)
             prompt, _ = render_chat_template(
@@ -103,12 +106,15 @@ class Hy4FormatTests(unittest.TestCase):
                     add_generation_prompt=True,
                 )
                 | {"tokenize": False},
-                chat_format=fmt,
+                efforts=fmt.efforts,
+                names=fmt.template_names,
             )
             self.assertTrue(prompt.endswith("<think:opensource></think:opensource>"))
 
     def test_embedded_template_reasoning_effort_aliases(self):
-        templates = ChatTemplates(self.tokenizer, chat_format=HY4)
+        templates = ChatTemplates(
+            self.tokenizer, efforts=HY4.efforts, names=HY4.template_names
+        )
         self.assertEqual(
             templates.select(None).reasoning["efforts"], ["low", "high", "max"]
         )
@@ -133,7 +139,8 @@ class Hy4FormatTests(unittest.TestCase):
                     self.tokenizer,
                     MESSAGES,
                     options | {"tokenize": False},
-                    chat_format=HY4,
+                    HY4.efforts,
+                    HY4.template_names,
                 )
                 self.assertIn(f"reasoning_effort:{native}", prompt)
                 close = HY4.think_close if effort == "none" else ""
@@ -159,7 +166,8 @@ class Hy4FormatTests(unittest.TestCase):
             self.tokenizer,
             messages,
             {"tokenize": False, "tools": TOOLS},
-            chat_format=HY4,
+            HY4.efforts,
+            HY4.template_names,
         )
         self.assertIn(CALL, rendered)
         for choice, text in (("required", CALL), ("auto", "Checking." + CALL)):
