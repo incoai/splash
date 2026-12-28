@@ -12,8 +12,7 @@ from server import serve_options
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# The options of `splash serve` the models of each family cannot use, as the
-# engine's facts of its layout and the family's release give them.
+# The options of `splash serve` the models of each family cannot use.
 UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
@@ -81,8 +80,7 @@ UNUSABLE = {
         "--loop-adapter",
     },
 }
-# The native window, and the most past it, with YaRN. Inkling 2's own window is served
-# up to what it was validated at.
+# The native window, and the most past it, with YaRN or as validated.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
@@ -93,8 +91,7 @@ CONTEXT = {
 
 class OptionReportTests(unittest.TestCase):
     def test_each_family_is_offered_the_options_its_models_can_use(self):
-        # The engine's own facts (its families command), as the app reads
-        # them through the script.
+        # The engine's own facts, as the app reads them through the script.
         engine_facts = json.loads(models.run_engine(["families"], "family report"))
         report = families.option_report(engine_facts)
         self.assertEqual(
@@ -108,8 +105,7 @@ class OptionReportTests(unittest.TestCase):
             },
             {name: CONTEXT.get(name, (262144, 1010000)) for name in UNUSABLE},
         )
-        # The drafts each family named before its own, which the app offers
-        # an installation of the update from.
+        # The drafts each family named before, whose installations the app updates.
         self.assertEqual(
             {name: family["former_drafts"] for name, family in report.items()},
             {
@@ -136,8 +132,7 @@ class OptionReportTests(unittest.TestCase):
             {name: family["kv_formats"] for name, family in report.items()},
             formats,
         )
-        # The sampling a request gets unless it names its own, which the
-        # app's sampling fields show.
+        # The sampling a request gets, which the app's fields show.
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
             {"temperature": 1.0, "top_p": 1.0, "top_k": 0},

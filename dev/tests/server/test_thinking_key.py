@@ -1,5 +1,4 @@
 import io
-import json
 import os
 import stat
 import subprocess
@@ -34,8 +33,7 @@ class ThinkingKeyTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
         self.path = self.home / "state/thinking.key"
-        # A home of the test's own, and no data directory the tests run with:
-        # whatever reads the key, never this account's.
+        # A home of the test's own: whatever reads the key, never this account's.
         self.enterContext(
             mock.patch.dict(os.environ, {"HOME": str(self.home / "user")})
         )
@@ -54,8 +52,7 @@ class ThinkingKeyTests(unittest.TestCase):
         self.assertEqual(path.stat().st_uid, os.getuid())
 
     def test_the_key_is_in_the_data_directory(self):
-        # As a server started with the test's HOME and SPLASH_DATA_DIR loads it; a
-        # relative one is refused.
+        # As a server loads it; a relative directory is refused.
         load = (
             "import sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
@@ -176,9 +173,7 @@ class ThinkingKeyTests(unittest.TestCase):
             "max_tokens": 16,
             "thinking": {"type": "adaptive", "display": "omitted"},
         }
-        status, _, payload = first.request("POST", "/v1/messages", body)
-        self.assertEqual(status, 200, payload)
-        response = json.loads(payload)
+        response = first.post("/v1/messages", body)
         signature = response["content"][0]["signature"]
         first.close()
         second = Harness(
@@ -193,8 +188,7 @@ class ThinkingKeyTests(unittest.TestCase):
             {"role": "user", "content": "continue"},
         ]
         for path in ("/v1/messages/count_tokens", "/v1/messages"):
-            status, _, payload = second.request("POST", path, body)
-            self.assertEqual(status, 200, payload)
+            second.post(path, body)
             self.assertEqual(
                 second.tokenizer.templates[-1][0][1]["reasoning_content"],
                 "because ",

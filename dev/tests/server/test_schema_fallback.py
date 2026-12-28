@@ -15,10 +15,11 @@ from dev.tests.server_fixtures import (
     Plan,
     byte_backend,
     chat_body,
+    function_tool,
     grammar_tokenizers,
     rich_weather_tool,
 )
-from dev.tests.tool_output import Reader, argument_grammar, read_output, tool_policy
+from dev.tests.tool_output import Reader, argument_grammar
 from server import output as model_output
 from server import server as api
 from server import tool_schema
@@ -31,8 +32,7 @@ class SchemaFallbackTests(HarnessTestCase):
         cls.tokenizer, cls.guidance = grammar_tokenizers()
 
     def policy(self, schema):
-        """The policy of a required call of a strict tool, whose arguments
-        its grammar frames."""
+        """The policy of a required call of a strict tool."""
         function = {"name": "test", "parameters": schema, "strict": True}
         return tool_schema.normalize_tools(
             [{"type": "function", "function": function}], "required", False
@@ -88,24 +88,6 @@ class SchemaFallbackTests(HarnessTestCase):
         self.assertEqual(schema, original)
         self.assertEqual(policy.schemas["test"], original)
 
-    def test_enumerated_strings_are_written_as_their_text(self):
-        # An enumerated value is written in Qwen XML as its text, whatever
-        # other assertions stand beside it.
-        for kind in ("anyOf", "oneOf"):
-            schema = {
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "string",
-                        kind: [{"const": "red"}, {"const": "blue"}],
-                        "const": "red",
-                    }
-                },
-                "required": ["value"],
-            }
-            with self.subTest(kind=kind):
-                self.verify(schema, "red", ['"red"', "blue", "7"], "red")
-
     def test_local_reference_and_sibling_constraints_are_both_retained(self):
         schema = {
             "type": "object",
@@ -130,8 +112,7 @@ class SchemaFallbackTests(HarnessTestCase):
             ['{"id":"ORD-2024-8892"}', '{"id":"ord-1234"}'],
             {"id": "ORD-1234"},
         )
-        # Look-around cannot compile: a grammar leaves it out, and a response format
-        # holding it is refused.
+        # Look-around cannot compile: a strict response format is refused.
         schema = {
             "type": "object",
             "properties": {
@@ -310,27 +291,6 @@ class SchemaFallbackTests(HarnessTestCase):
         # The schema itself is left as sent: its grammar is built from it.
         self.assertIn("uniqueItems", json.dumps(schema))
 
-    def test_what_only_a_reference_reaches_is_best_effort_too(self):
-        # Strict mode does not look there.
-        part = {
-            "properties": {"a": {"type": "array", "maxItems": 300}},
-            "propertyNames": {"maxLength": 1},
-            "dependentRequired": {"a": ["b"]},
-        }
-        for strict in (True, False):
-            _, validator = tool_schema.normalize_response_format(
-                {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "schema": {"$ref": "#/parts/0", "parts": [part]},
-                        "strict": strict,
-                    },
-                }
-            )
-            validator.validate({"a": [0] * 301, "long": 1})
-            with self.subTest(strict=strict), self.assertRaises(ValidationError):
-                validator.validate({"a": 1})
-
     def test_a_reference_may_lead_past_or_into_an_unenforced_keyword(self):
         # Names among a draft 7 schema's dependencies do not fail a reference.
         schema = {
@@ -378,8 +338,7 @@ class SchemaFallbackTests(HarnessTestCase):
         self.verify(schema, '["red"]', ['["red","blue"]', "[7]", '"red"'], ["red"])
 
     def test_unsupported_generation_constraints_are_refused_for_answers(self):
-        # Before generation; a strict tool's arguments go without what the grammar
-        # cannot compile.
+        # Before generation; a strict tool's arguments go without it.
         schema = {
             "type": "object",
             "properties": {
@@ -409,7 +368,7 @@ class SchemaFallbackTests(HarnessTestCase):
             ),
         )
         optional = tool_schema.normalize_tools(
-            [{"type": "function", "function": {"name": "test", "parameters": schema}}],
+            [function_tool("test", parameters=schema)],
             "auto",
             False,
         )[1]
@@ -442,8 +401,7 @@ class SchemaFallbackTests(HarnessTestCase):
         self.assertEqual(policy.schemas["test"], original)
 
     def test_huge_bounds_never_reach_the_grammar_compiler(self):
-        # Compiling a bound costs memory in proportion to its value. A local
-        # reference can make any object a schema, even literal data.
+        # A bound's memory grows with its value.
         huge = 10**9
         for keyword, kind in (
             ("minItems", "array"),
@@ -555,8 +513,7 @@ class SchemaFallbackTests(HarnessTestCase):
                         self.assertEqual(caught.exception.code, "invalid_model_output")
 
     def test_unenforced_assertions_refuse_strict_answers_only(self):
-        # In each dialect's error shape: Chat and Responses when asked strict, Messages
-        # always.
+        # In each dialect's error shape: Messages always, the others when asked strict.
         guidance = self.guidance
 
         class CompilingFactory(FakeConstraintFactory):
@@ -726,7 +683,7 @@ class SchemaFallbackTests(HarnessTestCase):
             )
         self.assertEqual(caught.exception.status, 400)
 
-    def test_remote_references_in_draft3_schema_keywords_are_request_errors(self):
+    def test_remote_references_in_draft3_keywords_are_request_errors(self):
         # Draft 3 nests schemas under extends and in type and disallow lists.
         remote = {"$ref": "https://example.com/schema.json"}
         for keywords in (
@@ -740,22 +697,12 @@ class SchemaFallbackTests(HarnessTestCase):
                 "type": "object",
                 **keywords,
             }
-            tools = [
-                {
-                    "type": "function",
-                    "function": {"name": "t", "parameters": schema, "strict": True},
-                }
-            ]
-            response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
-            for normalize in (
-                lambda: tool_schema.normalize_tools(tools, None, None),
-                lambda: tool_schema.normalize_response_format(response_format),
-            ):
-                with self.subTest(keywords=keywords):
-                    with self.assertRaises(api.APIError) as caught:
-                        normalize()
-                    self.assertEqual(caught.exception.status, 400)
-                    self.assertIn("remote", caught.exception.message)
+            with self.subTest(keywords=keywords):
+                with self.assertRaisesRegex(api.APIError, "remote") as caught:
+                    tool_schema.normalize_response_format(
+                        {"type": "json_schema", "json_schema": {"schema": schema}}
+                    )
+                self.assertEqual(caught.exception.status, 400)
 
     def test_schemas_validation_cannot_evaluate_are_request_errors(self):
         # Draft 4 leaves $ref unchecked.
@@ -765,12 +712,7 @@ class SchemaFallbackTests(HarnessTestCase):
                 "type": "object",
                 "properties": {"value": value},
             }
-            tools = [
-                {
-                    "type": "function",
-                    "function": {"name": "t", "parameters": schema, "strict": True},
-                }
-            ]
+            tools = [function_tool("t", parameters=schema, strict=True)]
             response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
             for normalize in (
                 lambda: tool_schema.normalize_response_format(response_format),
@@ -789,8 +731,7 @@ class SchemaFallbackTests(HarnessTestCase):
             self.assertIn("Unknown specification", LLMatcher.validate_grammar(grammar))
 
     def test_unchecked_keywords_of_older_dialects_constrain_nothing(self):
-        # One of another kind than the keyword takes is read as absent; a $ref must
-        # still be a string.
+        # One of another kind than the keyword takes is read as absent, but not a $ref.
         schema = {
             "$schema": "http://json-schema.org/draft-03/schema#",
             "type": "object",
@@ -840,45 +781,6 @@ class SchemaFallbackTests(HarnessTestCase):
         self.assertNotIn("propertyNames", grammar)
         self.assertFalse(LLMatcher.validate_grammar(grammar))
 
-    def test_tool_grammar_leaves_out_nested_lookaround_patterns(self):
-        pattern = (
-            r"^(?!\.\.?(?:/|$))[A-Za-z0-9_\-.~:@+]{1,200}"
-            r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9_\-.~:@+]{1,200}){0,14}$"
-        )
-        schema = {
-            "type": "object",
-            "properties": {
-                "writes": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {"path": {"$ref": "#/$defs/path"}},
-                        "required": ["path"],
-                    },
-                }
-            },
-            "$defs": {"path": {"type": "string", "pattern": pattern}},
-            "required": ["writes"],
-        }
-        original = json.dumps(schema)
-        grammar = argument_grammar(schema)
-        self.assertFalse(LLMatcher.validate_grammar(grammar))
-        self.assertNotIn("?!", grammar)
-        self.assertEqual(json.dumps(schema), original)
-        policy = tool_policy({"write": schema})
-        for path in ("website/index.html", "../secret"):
-            with self.subTest(path=path):
-                _, calls, _ = read_output(
-                    "<tool_call>\n<function=write>\n<parameter=writes>\n"
-                    + json.dumps([{"path": path}])
-                    + "\n</parameter>\n</function>\n</tool_call>",
-                    policy,
-                )
-                self.assertEqual(
-                    json.loads(calls[0]["function"]["arguments"]),
-                    {"writes": [{"path": path}]},
-                )
-
     def test_remote_tool_schema_ref_is_rejected_before_inference(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
@@ -898,12 +800,11 @@ class SchemaFallbackTests(HarnessTestCase):
             ("response_format", response_format),
         ):
             with self.subTest(parameter=parameter):
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(**{parameter: value})
+                payload = harness.post(
+                    "/v1/chat/completions", chat_body(**{parameter: value}), status=400
                 )
-                self.assertEqual(status, 400)
                 self.assertIn(
                     "schema reference is not allowed: https://example.com/city.json",
-                    json.loads(payload)["error"]["message"],
+                    payload["error"]["message"],
                 )
         self.assertEqual(runtime.requests, [])

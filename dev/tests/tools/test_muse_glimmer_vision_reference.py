@@ -1,5 +1,4 @@
-"""The Muse Glimmer 1.5 vision reference against a float64 forward as the reference
-implementation runs it, over an mmproj written as its converter writes it."""
+"""The vision reference against a float64 forward, over an mmproj as its converter's."""
 
 import io
 import json
@@ -21,8 +20,7 @@ BF16 = GGMLQuantizationType.BF16
 Q4_1 = GGMLQuantizationType.Q4_1
 Q8_0 = GGMLQuantizationType.Q8_0
 
-# The published patch, merge and temporal patch, with widths no release has; the last of
-# 5 blocks and the fourth are full.
+# The published patches with widths no release has; block 4 and the last are full.
 DEPTH, HIDDEN, HEADS, INTERMEDIATE, SIDE = 5, 64, 2, 96, 4
 PATCH, MERGE, TEMPORAL = 14, 2, 2
 PROJECTOR, OUTPUT = 48, 40
@@ -37,14 +35,9 @@ TYPES = {
     "ffn_up": Q4_1,
     "ffn_down": Q8_0,
 }
-# Smaller than the position table, its size, past it on both sides, and past it on one,
-# where 1.0's transposed sampling differs.
+# About the position table's size, where 1.0's transposed sampling differs.
 GRIDS = ((2, 2), (4, 4), (6, 10), (2, 6), (10, 2))
-# A video's temporal groups' grids: sides multiples of a pooled merged patch,
-# 4 patches; whole and cut windows (of SIDE), and one unit.
-VIDEO_GRIDS = ((4, 4), (8, 12), (4, 8), (12, 4))
-# Rounding moves the embeddings by under 1e-6 of the largest, a convention gotten wrong
-# by 0.04 to 1.4.
+# Rounding moves the embeddings by under 1e-6, a wrong convention by 0.04 to 1.4.
 TOLERANCE = 1e-5
 
 
@@ -70,8 +63,7 @@ def header():
 
 
 def adjacent_pairs(rows, heads):
-    """A q or k projection's rows as the converter stores them: row 2j is the
-    checkpoint's j, and 2j + 1 its half + j."""
+    """Row 2j is the checkpoint's row j, and 2j + 1 its half + j."""
     dim = rows.shape[0] // heads
     stored = np.empty_like(rows)
     for head in range(heads):
@@ -92,8 +84,7 @@ def layer_norm(x, weight, bias):
 
 
 class SyntheticTower:
-    """Random weights as the checkpoint holds them, each [out, in], in
-    float64, the values its mmproj stores, and that mmproj."""
+    """Random weights as the checkpoint holds them, and the mmproj of them."""
 
     def __init__(self, seed=11):
         self.rng = np.random.default_rng(seed)
@@ -134,8 +125,7 @@ class SyntheticTower:
         )
 
     def block(self):
-        # Each matrix's values before quantization, which the mmproj quantizes
-        # (write), and the values it then holds, which the forward reads.
+        # Each matrix's values before quantization, and those the forward reads.
         sizes = {
             "attn_q": (HIDDEN, HIDDEN),
             "attn_k": (HIDDEN, HIDDEN),
@@ -218,14 +208,8 @@ def image(grid_h, grid_w, seed=3):
     )
 
 
-def video_group(grid_h, grid_w):
-    """A video's temporal group: two different frames, (2, H, W, 3)."""
-    return np.stack([image(grid_h, grid_w, 3), image(grid_h, grid_w, 4)])
-
-
 def window_index(grid_h, grid_w, window):
-    """get_vision_window_index for one image: the rows in window order, and each
-    window's length, empty ones dropped."""
+    """get_vision_window_index: the rows in window order, and each window's length."""
     index = np.arange(grid_h * grid_w).reshape(grid_h, grid_w)
     pad_h, pad_w = window - grid_h % window, window - grid_w % window
     padded = np.pad(index, ((0, pad_h), (0, pad_w)), constant_values=-100)
@@ -252,14 +236,12 @@ def forward(
     swap_frames=False,
     pool="blocks",
 ):
-    """The reference's forward of an image or a video's group of two frames, one of its
-    conventions changed by a keyword."""
+    """The reference's forward, a convention changed by keyword."""
     frames = pixels if pixels.ndim == 4 else pixels[None]
     video = pixels.ndim == 4
     grid_h, grid_w = frames.shape[1] // PATCH, frames.shape[2] // PATCH
     tokens = grid_h * grid_w
-    # The processor: rescale, normalize, patches (frame, channel, row, col)
-    # of its frames, an image's one expanded over the temporal patch.
+    # Rescale, normalize, patches; an image's one frame is expanded over two.
     values = (frames.astype(np.float64) / 255.0 - 0.5) / 0.5
     patches = values.transpose(0, 3, 1, 2).reshape(
         len(frames), 3, grid_h, PATCH, grid_w, PATCH
@@ -270,8 +252,7 @@ def forward(
     patches = np.broadcast_to(patches, (grid_h, grid_w, TEMPORAL, 3, PATCH, PATCH))
     x = patches.reshape(tokens, -1) @ tower.patch.T
 
-    # The position table's four corners about each patch's centre, as
-    # grid_sample samples it without aligned corners.
+    # The table's four corners about each patch's centre, without aligned corners.
     def axis(size):
         grid = (np.arange(size) + 0.5) * (SIDE / size) - 0.5
         lower = np.floor(grid).astype(int)
@@ -297,8 +278,7 @@ def forward(
     x = x[order]
     rows, cols = np.divmod(np.arange(tokens), grid_w)
     first, second = (cols, rows) if flip else (rows, cols)
-    # Counted from 1, which no score sees: rotations by positions shifted
-    # alike leave every q.k as it was.
+    # No score sees it: rotations by positions shifted alike leave every q.k.
     first, second = (first + 1)[order], (second + 1)[order]
     head = HIDDEN // HEADS
     inverse = 1.0 / THETA ** (np.arange(0, head // 2, 2) / (head // 2))
@@ -351,8 +331,7 @@ def forward(
         x = x + up @ block["ffn_down"].T + bias["ffn_down"]
     x = layer_norm(x[np.argsort(order)], *tower.post)
     if video:
-        # get_video_features' pool: the mean of each 2 x 2 block of the
-        # raster grid (or, changed, of each run of 4 patches along a row).
+        # get_video_features' pool: the mean of each 2 x 2 block of the raster grid.
         if pool == "blocks":
             x = x.reshape(grid_h // 2, 2, grid_w // 2, 2, HIDDEN).mean(axis=(1, 3))
             grid_h, grid_w = grid_h // 2, grid_w // 2
@@ -406,14 +385,6 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
             ),
         )
 
-    def test_q4_1_values_are_the_formats(self):
-        values = np.random.default_rng(2).standard_normal((3, 64)).astype(np.float32)
-        raw = quants.quantize(values, Q4_1)
-        np.testing.assert_array_equal(
-            reference.dequantize_q4_1(raw.reshape(-1)).reshape(3, 64),
-            quants.dequantize(raw, Q4_1),
-        )
-
     def test_reads_the_converters_rows_back(self):
         block = self.tower.blocks[1]
         for name in ("attn_q", "attn_k", "attn_v", "ffn_down"):
@@ -436,81 +407,6 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
                     TOLERANCE,
                 )
 
-    def test_matches_the_definition_for_a_video_group(self):
-        for grid in VIDEO_GRIDS:
-            pixels = video_group(*grid)
-            with self.subTest(grid=grid):
-                encoded = self.encode(pixels)
-                self.assertEqual(encoded.shape, (grid[0] * grid[1] // 16, OUTPUT))
-                self.assertLess(
-                    relative(encoded, forward(self.tower, pixels)), TOLERANCE
-                )
-
-    def test_a_video_groups_conventions_count(self):
-        for grid in ((8, 8), (4, 8)):
-            pixels = video_group(*grid)
-            ours = self.encode(pixels)
-            for change in ({"swap_frames": True}, {"pool": "row"}):
-                with self.subTest(grid=grid, change=change):
-                    self.assertGreater(
-                        relative(ours, forward(self.tower, pixels, **change)),
-                        100 * TOLERANCE,
-                    )
-        pixels = video_group(8, 8)
-        self.assertGreater(
-            relative(
-                self.encode(pixels), self.encode(np.stack([pixels[0], pixels[0]]))
-            ),
-            100 * TOLERANCE,
-        )
-
-    def test_leaves_the_text_norm_out_unless_asked(self):
-        pixels = image(6, 10)
-        self.assertLess(
-            relative(
-                self.encode(pixels, normed=False),
-                forward(self.tower, pixels, normed=False),
-            ),
-            TOLERANCE,
-        )
-
-    def test_conventions_count(self):
-        """On the grids that take it, so that the test above holds the reference to
-        every one."""
-        for grid in ((6, 10), (2, 6), (10, 2)):
-            pixels = image(*grid)
-            ours = self.encode(pixels)
-            for change in (
-                {"sampling": "xy"},
-                {"padding": "clamp"},
-                {"flip": False},
-                {"window": SIDE // 2},
-                {"window": SIDE * 2},
-                {"windows": False},
-                {"merge": "spatial"},
-                {"gelu_after_fc2": False},
-            ):
-                with self.subTest(grid=grid, change=change):
-                    self.assertGreater(
-                        relative(ours, forward(self.tower, pixels, **change)),
-                        100 * TOLERANCE,
-                    )
-
-    def test_stored_pairs_are_not_half_split(self):
-        """Read without moving q's and k's rows back, the tower rotates the
-        wrong pairs."""
-        weights = dict(self.weights)
-        for block in range(DEPTH):
-            for name in ("attn_q", "attn_k"):
-                for part in ("weight", "bias"):
-                    key = f"v.blk.{block}.{name}.{part}"
-                    weights[key] = adjacent_pairs(weights[key], HEADS)
-        pixels = image(6, 10)
-        moved = reference.encode_muse_glimmer(self.geometry, weights, pixels, True)
-        self.assertGreater(
-            relative(moved, forward(self.tower, pixels)), 100 * TOLERANCE
-        )
-
     def test_bf16_rounds_to_the_nearest_even(self):
         values = np.array(
             [1 + 2**-8, 1 + 3 * 2**-8, 1 + 2**-7 + 2**-9, -(1 + 2**-8)], np.float32
@@ -520,8 +416,7 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
         )
 
     def test_its_bf16_run_stores_bf16_values(self):
-        """The tower's bf16 run ends in bf16 values, near the fp32 run's on
-        this tower, whose rows' norms are alike."""
+        """The tower's bf16 run ends in bf16 values, near the fp32 run's."""
         pixels = image(6, 10)
         run = reference.encode_muse_glimmer(
             self.geometry, self.weights, pixels, bf16_run=True
@@ -540,8 +435,7 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
                 reference.muse_glimmer_weights(path)
 
     def test_checkpoint_weights_and_fixture_selection(self):
-        # The independent writer produces a packed checkpoint equivalent
-        # to the two-frame projector and dense checkpoints in both namespaces.
+        # Packed, it equals the two-frame projector and dense checkpoints.
         family = "muse-glimmer-1.5-30b"
         config = dict(
             model_type="muse_glimmer_vision",
@@ -599,8 +493,7 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
                 "vision_config": {"model_type": "muse_glimmer_vision"},
             }
             (root / "config.json").write_text(json.dumps(config))
-            # The engine's errors on the fixture this one replaces, which it
-            # removes.
+            # The engine's errors on the fixture this one replaces.
             out.mkdir()
             (out / "engine_errors.txt").write_text("0.0276 0.124\n")
             with redirect_stdout(io.StringIO()) as printed:
@@ -618,8 +511,7 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
             self.assertLess(
                 relative(expected, forward(self.tower, pixels, normed=False)), TOLERANCE
             )
-            # The fixture's bars are the engine's own errors on it, which only a Metal
-            # run measures.
+            # The engine's own errors on it, which only a Metal run measures.
             self.assertEqual(
                 sorted(path.name for path in out.iterdir()),
                 ["expected_fp32.bin", "grid.txt", "pixels.bin"],

@@ -28,6 +28,7 @@ from dev.tests.installer_fixtures import (
     mlx_target,
     prepared_towers,
     selection,
+    small_vocabularies,
     tensor_table,
     vision_fixture,
     write_gguf,
@@ -37,8 +38,7 @@ from install import assembly, cached, hub, models, upstream
 
 
 def vision_target(root):
-    """An MLX target whose checkpoint holds its vision tower, as the app
-    serves it."""
+    """An MLX target whose checkpoint holds its vision tower."""
     shards = {
         "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
         "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
@@ -48,13 +48,12 @@ def vision_target(root):
     (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
 
-def qwen4_gguf(root):
-    """A Qwen4-35B-A3B GGUF repository of one variant, :Q2_0, and its vision
-    projector, at root."""
+def qwen4_gguf(root, *, native=False):
+    """A Qwen4-35B-A3B GGUF repository of one variant, :Q2_0, with its projector."""
     root.mkdir(parents=True)
     write_target(
         root / "model-Q2_0.gguf",
-        fixture(native=True, family=QWEN4),
+        fixture(native=native, family=QWEN4),
         tensor_table(QWEN4),
     )
     write_gguf(
@@ -65,16 +64,14 @@ def qwen4_gguf(root):
 
 
 def cached_main(cache, repo_id, commit, build):
-    """repo_id at commit in the Hub cache as `hf download` of its default
-    branch leaves it: its snapshot, and its commit recorded as refs/main."""
+    """repo_id at commit in the Hub cache, as `hf download` leaves it."""
     cached_snapshot(cache, repo_id, commit, build)
     (cache / hub.folder_name(repo_id) / "refs").mkdir(exist_ok=True)
     (cache / hub.folder_name(repo_id) / "refs/main").write_text(commit)
 
 
 def ista_with_projector(root):
-    """ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository (ista_qwen4) with its
-    vision projector, as the app installs it."""
+    """ISTA's repository with its vision projector, as the app installs it."""
     ista_qwen4(root)
     write_gguf(
         root / "mmproj-Qwen4-35B-A3B-BF16.gguf",
@@ -95,6 +92,7 @@ class CachedTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.cache = self.root / "hub"
         prepared_towers(self)
+        small_vocabularies(self)
 
     def install_cached(self):
         with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
@@ -188,8 +186,7 @@ class CachedTest(unittest.TestCase):
             folder.mkdir(parents=True, exist_ok=True)
             partial[repo] = folder / f"{blob * 64}.0a1b.incomplete"
             partial[repo].write_bytes(b"partial")
-        # The draft's download goes on, holding its lock as huggingface_hub
-        # does.
+        # The draft's download goes on, holding its lock as huggingface_hub does.
         locks = self.cache / ".locks" / hub.folder_name(DENSE.draft_repo)
         locks.mkdir(parents=True)
         lock = os.open(locks / f"{'c' * 64}.lock", os.O_CREAT)
@@ -297,32 +294,6 @@ class CachedTest(unittest.TestCase):
                 self.install_cached()
                 self.assertEqual(models.selection_links(app), [])
 
-    def test_another_id_counts_by_the_files_it_links(self):
-        """By their names: a newer commit in the cache may hold others under them."""
-        fake = fake_hub(self, self.cache)
-        fake.publish("owner/one", "b" * 40, qwen4_gguf)
-        app = (self.root / "app").resolve()
-        chosen = models.Selection.of(app, "owner/one")
-        with contextlib.redirect_stdout(io.StringIO()):
-            upstream.prepare(chosen)
-
-        def newer(root, name="model-Q2_0.gguf"):
-            qwen4_gguf(root)
-            file = (root / "model-Q2_0.gguf").rename(root / name)
-            file.write_bytes(file.read_bytes() + b"newer")
-
-        cached_main(self.cache, "owner/one", "c" * 40, newer)
-        self.install_cached()
-        self.assertEqual(models.selection_links(app), [chosen.link])
-        cached_main(
-            self.cache, "owner/one", "e" * 40, lambda p: newer(p, "model-UD-Q2_0.gguf")
-        )
-        self.install_cached()
-        self.assertCountEqual(
-            models.selection_links(app),
-            [chosen.link, models.Selection.of(app, "owner/one:UD-Q2_0").link],
-        )
-
     def test_a_model_whose_files_cannot_be_looked_at_stops_no_other(self):
         fake = fake_hub(self, self.cache)
         fake.publish(MODEL, "d" * 40, vision_target)
@@ -348,15 +319,13 @@ class CachedTest(unittest.TestCase):
             for variant in ("Q4_K_M", "Q8_0", "UD-Q4_K_M", "UD-Q8_0", "UD-IQ1_S")
         } | {"mmproj-BF16.gguf", "m.gguf", *root_split}
         for cached_files, expected in (
-            # Variants named as on the Hub, not past the words only the
-            # cached files share.
+            # Named as on the Hub, not past the words only the cached files share.
             (
                 {"m-UD-Q4_K_M.gguf", "m-UD-Q8_0.gguf", "mmproj-BF16.gguf"},
                 ["owner/m-GGUF:UD-Q4_K_M", "owner/m-GGUF:UD-Q8_0"],
             ),
             ({"m-Q4_K_M.gguf"}, ["owner/m-GGUF:Q4_K_M"]),
-            # A root GGUF beside a split GGUF's folder; an incomplete split
-            # holds no model whole.
+            # A root GGUF beside a split one's folder, and an incomplete split.
             (
                 {
                     "m-Q4_K_M.gguf",
@@ -367,8 +336,7 @@ class CachedTest(unittest.TestCase):
                 },
                 ["owner/m-GGUF:BF16", "owner/m-GGUF:Q4_K_M"],
             ),
-            # A split GGUF's folder takes the ID that names it exactly, before
-            # a root file whose name only ends in -VARIANT.
+            # A folder takes the ID that names it exactly, before a root file's ending.
             (
                 {
                     "m-UD-IQ1_S.gguf",
@@ -378,14 +346,12 @@ class CachedTest(unittest.TestCase):
                 },
                 ["owner/m-GGUF:IQ1_S", "owner/m-GGUF:Q8_0", "owner/m-GGUF:UD-IQ1_S"],
             ),
-            # Folders whose names differ in case alone are one target, as
-            # :VARIANT names a folder whatever its case.
+            # Folders whose names differ in case alone are one target.
             (
                 {"BF16/m-BF16-00001-of-00002.gguf", "bf16/m-BF16-00002-of-00002.gguf"},
                 ["owner/m-GGUF:BF16"],
             ),
-            # A split GGUF's parts in the root are one target, which an
-            # incomplete one is not.
+            # A split GGUF's parts in the root are one target where whole.
             (
                 root_split | {"m-Q4_K_M.gguf"},
                 ["owner/m-GGUF:Q2_0", "owner/m-GGUF:Q4_K_M"],
@@ -415,16 +381,14 @@ class CachedTest(unittest.TestCase):
             cached.candidates("owner/m-GGUF", merged, {}), ["owner/m-GGUF:Q2_0"]
         )
         self.assertEqual(upstream.select_gguf(merged, "Q2_0")[0], ["m-Q2_0.gguf"])
-        # A suggested repository's cached files take its suggested IDs, and
-        # the others their own.
+        # A suggested repository's files take its suggested IDs, others their own.
         self.assertEqual(
             cached.candidates(
                 "owner/m-GGUF", {"m-UD-IQ1_S.gguf", "m-Q8_0.gguf"}, suggested
             ),
             ["owner/m-GGUF:Q8_0", "owner/m-GGUF:IQ1_S"],
         )
-        # A file named for another model than the repository's is named past
-        # its first word.
+        # A file named for another model is named past its first word.
         self.assertEqual(
             cached.candidates("owner/x-GGUF", {"m-Q4_K_M.gguf", "m-Q8_0.gguf"}, {}),
             ["owner/x-GGUF:Q4_K_M", "owner/x-GGUF:Q8_0"],

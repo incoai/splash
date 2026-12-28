@@ -23,11 +23,11 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using test::rejects;
-using test::require;
+constexpr std::string_view testArea = "scheduler";
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 constexpr uint32_t kPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
@@ -320,7 +320,7 @@ void awaitFirstMask(Sim &sim, uint64_t id) {
 // --- Phases, decode and debt -------------------------------------------------------------------------------
 
 // A decode command of the ready lanes, whose cycle nothing bounds where no prefill waits.
-void testRealDecodeWidths() {
+TEST(RealDecodeWidths) {
   for (uint32_t width = 1; width <= 4; ++width) {
     DenseSim sim;
     for (uint32_t lane = 0; lane < width; ++lane)
@@ -335,7 +335,7 @@ void testRealDecodeWidths() {
   }
 }
 
-void testRejectedCommitCountsNothing() {
+TEST(RejectedCommitCountsNothing) {
   DenseSim sim;
   sim.decoder(1);
   sim.decoder(2);
@@ -349,7 +349,7 @@ void testRejectedCommitCountsNothing() {
 }
 
 // A decode takes the runtime's lanes, and the next takes the requests the last left out first.
-void testDecodeLanesRotate() {
+TEST(DecodeLanesRotate) {
   for (const uint32_t lanes : {2U, model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth}) {
     Sim sim(test::k48GQwen4, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), lanes), 0.0);
     for (uint64_t id = 1; id <= lanes + 2; ++id)
@@ -365,7 +365,7 @@ void testDecodeLanesRotate() {
   }
 }
 
-void testMaskStagesNeverMix() {
+TEST(MaskStagesNeverMix) {
   DenseSim sim;
   endInMaskWaits(sim);
   for (const uint64_t id : {1, 2}) {
@@ -378,7 +378,7 @@ void testMaskStagesNeverMix() {
 }
 
 // Decode and prefill of one priority alternate, and a unit of 500 ms at a share of 0.5 owes five decodes of 50.
-void testDecodeRepaysItsShareOfContendedPrefill() {
+TEST(DecodeRepaysItsShareOfContendedPrefill) {
   for (const auto [share, decodes] : {std::pair{0.0, 1U}, {0.5, 5U}}) {
     DenseSim sim(share);
     runContendedPrefill(sim);
@@ -389,7 +389,7 @@ void testDecodeRepaysItsShareOfContendedPrefill() {
 }
 
 // Lanes left out of a plan are not planned; a prefill owes nothing to the decoders it was planned without.
-void testExcludedLanesAreNotPlanned() {
+TEST(ExcludedLanesAreNotPlanned) {
   DenseSim sim(0.5);
   sim.decoder(1);
   sim.decoder(2);
@@ -421,7 +421,7 @@ void awaitMemoryAfterAUnit(Sim &sim, double unit, double end) {
 
 // The next unit waits for a decoder whose memory lands for as long as the last unit took, to the very time the
 // scheduler gives, and the time waited works the debt off. A decoder that decoded since holds nothing.
-void testADecoderWhoseMemoryLandsHoldsTheNextUnitForAUnit() {
+TEST(ADecoderWhoseMemoryLandsHoldsTheNextUnitForAUnit) {
   {
     DenseSim sim(0.5);
     awaitMemoryAfterAUnit(sim, 500.0, 1'000.0);
@@ -464,7 +464,7 @@ void testADecoderWhoseMemoryLandsHoldsTheNextUnitForAUnit() {
 
 // The wait ends with its reason: with both lanes gone, or with the wait run out and its unit left out in turn, the
 // scheduler gives no time to wake at.
-void testAUnitsWaitEndsWithItsReason() {
+TEST(AUnitsWaitEndsWithItsReason) {
   {
     DenseSim sim(0.5);
     awaitMemoryAfterAUnit(sim, 500.0, 1'000.0);
@@ -491,7 +491,7 @@ void testAUnitsWaitEndsWithItsReason() {
 
 // The wait lasts one unit's time, at most G, whatever commits meanwhile, until the debt is waited off. A unit that ran
 // while the decoder was left out owes it nothing more, and the next one waits from that unit's end.
-void testAUnitsWaitLastsOneUnitsTime() {
+TEST(AUnitsWaitLastsOneUnitsTime) {
   {
     DenseSim sim(0.5);
     sim.decoder(3);
@@ -566,7 +566,7 @@ void testAUnitsWaitLastsOneUnitsTime() {
   }
 }
 
-void testACommandHoldsOnePriorityTier() {
+TEST(ACommandHoldsOnePriorityTier) {
   for (const bool prefill : {true, false}) {
     DenseSim sim;
     for (const auto [id, priority] : {std::pair{1, RequestPriority::Foreground}, {2, RequestPriority::Background}})
@@ -581,7 +581,7 @@ void testACommandHoldsOnePriorityTier() {
 
 // The tier admission can select is set by the lanes that prefill or decode,
 // not by those waiting for a mask or for admission.
-void testHighestRunnablePriority() {
+TEST(HighestRunnablePriority) {
   DenseSim sim;
   require(!sim.scheduler.highestRunnablePriority(), "an idle scheduler had a runnable tier");
   sim.lane(1, 0, 1, RequestPriority::Foreground);
@@ -593,7 +593,7 @@ void testHighestRunnablePriority() {
           "a mask wait or a queued request set the runnable tier");
 }
 
-void testResourceSuspensionReplaysFromCache() {
+TEST(ResourceSuspensionReplaysFromCache) {
   DenseSim sim;
   sim.lane(1, 0, 4096);
   sim.step();
@@ -607,7 +607,7 @@ void testResourceSuspensionReplaysFromCache() {
 }
 
 // Admission starts only the candidates the next command serves.
-void testAdmissionStartsTheLanesOfTheNextCommand() {
+TEST(AdmissionStartsTheLanesOfTheNextCommand) {
   DenseSim sim;
   sim.lane(1, 0, 41'000);
   sim.scheduler.submit(request(2, 38'000));
@@ -618,7 +618,7 @@ void testAdmissionStartsTheLanesOfTheNextCommand() {
 }
 
 // Admission starts at most a full batch: of eight measured turns that share a command, the first four.
-void testAdmissionStartsAtMostAFullBatch() {
+TEST(AdmissionStartsAtMostAFullBatch) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   measureTurns(sim);
   std::vector<PrefillAdmission> turns;
@@ -632,7 +632,7 @@ void testAdmissionStartsAtMostAFullBatch() {
 
 // Admission ranks candidates against every decoder: a higher priority's
 // decode holds a lower priority's prompts back until it leaves.
-void testAdmissionWaitsForAHigherPrioritysDecode() {
+TEST(AdmissionWaitsForAHigherPrioritysDecode) {
   DenseSim sim;
   std::vector<PrefillAdmission> candidates;
   for (uint64_t id = 1; id <= 2; ++id) {
@@ -650,7 +650,7 @@ void testAdmissionWaitsForAHigherPrioritysDecode() {
 
 // Two constrained prompts' first selections share a plan of their stage, and once selected they decode with the other
 // lanes.
-void testMaskedLanesShareDecode() {
+TEST(MaskedLanesShareDecode) {
   DenseSim sim;
   endInMaskWaits(sim);
   sim.scheduler.maskReady(1);
@@ -667,7 +667,7 @@ void testMaskedLanesShareDecode() {
 }
 
 // A prefill beside a lane waiting for its mask owes decode nothing: the lane could not have decoded meanwhile.
-void testMaskWaitAccruesNoDecodeDebt() {
+TEST(MaskWaitAccruesNoDecodeDebt) {
   DenseSim sim(0.5);
   sim.lane(1, 0, 1);
   awaitFirstMask(sim, 1);
@@ -681,7 +681,7 @@ void testMaskWaitAccruesNoDecodeDebt() {
 
 // Debt is owed only to lanes that decode: once the last leaves, by its
 // decode command's end or a cancel, a later decoder starts without it.
-void testDecodeDebtLeavesWithTheLastDecoder() {
+TEST(DecodeDebtLeavesWithTheLastDecoder) {
   for (const bool finished : {true, false}) {
     DenseSim sim(0.5);
     runContendedPrefill(sim);
@@ -695,7 +695,7 @@ void testDecodeDebtLeavesWithTheLastDecoder() {
 
 // A decode cycle takes no step predicted past G while a prefill of its priority waits, whether the alternation or the
 // debt runs it; beside a lower priority's prefill alone nothing bounds it.
-void testADecodeCycleIsBoundedBesideItsPrioritysPrefill() {
+TEST(ADecodeCycleIsBoundedBesideItsPrioritysPrefill) {
   for (const double gap : {kGap, kGap / 2}) {
     DenseSim sim(0.5, model::ExecutionLimits::defaultLanes, gap);
     sim.decoder(1);
@@ -715,7 +715,7 @@ void testADecodeCycleIsBoundedBesideItsPrioritysPrefill() {
   }
 }
 
-void testHigherPriorityPrefillPrecedesDecodeDebt() {
+TEST(HigherPriorityPrefillPrecedesDecodeDebt) {
   DenseSim sim(0.5);
   runContendedPrefill(sim);
   sim.lane(3, 0, 20'000, RequestPriority::Foreground);
@@ -726,7 +726,7 @@ void testHigherPriorityPrefillPrecedesDecodeDebt() {
 
 // A request suspended while it holds its first mask replays its history and
 // selects its first token under that mask, without asking for another.
-void testReplayKeepsHeldInitialMask() {
+TEST(ReplayKeepsHeldInitialMask) {
   DenseSim sim;
   sim.lane(2, 0, 1);
   awaitFirstMask(sim, 2);
@@ -745,7 +745,7 @@ void testReplayKeepsHeldInitialMask() {
 
 // A lane waiting for its mask, of the prefill's priority or a higher one, bounds the prefill beside it as a decoder
 // does. A mask that arrives during the unit gets the next command.
-void testWaitingMaskBoundsPeerPrefill() {
+TEST(WaitingMaskBoundsPeerPrefill) {
   for (const RequestPriority priority :
        {RequestPriority::Foreground, RequestPriority::Normal, RequestPriority::Background}) {
     DenseSim sim;
@@ -773,7 +773,7 @@ void testWaitingMaskBoundsPeerPrefill() {
 
 // Uncontended work runs whole; beside a decoder of its priority it is
 // bounded, and once the decoder ends it runs whole again.
-void testOnlyContendedUnitsAreBounded() {
+TEST(OnlyContendedUnitsAreBounded) {
   DenseSim sim;
   sim.lane(1, 0, 20'000);
   require(sim.plan().items[0].tokenCount == kChunk, "uncontended work lost its rows");
@@ -805,7 +805,7 @@ PrefillCost costOf(std::span<const Command> commands) {
 
 // PrefillCost: none before a command, then one command's time a row, then the line that priced commands of different
 // rows; commands of one size leave the fixed part to the prior.
-void testAPrefillCostFitsItsCommandsLine() {
+TEST(APrefillCostFitsItsCommandsLine) {
   require(!PrefillCost{}.line(), "a cost line without a command priced one");
   const Command one{0, 512};
   const PrefillCost::Line alone = *costOf({&one, 1}).line();
@@ -832,7 +832,7 @@ void testAPrefillCostFitsItsCommandsLine() {
 
 // While the SSD reads a lone prompt's table rows, its first rows lead through as many layers as the reads take, where
 // that costs less than the wait.
-void testAPromptLeadsBesideItsReads() {
+TEST(APromptLeadsBesideItsReads) {
   DenseSim sim;
   sim.commandLimits.layers = 40;
   sim.commandLimits.tableLayer = 1;
@@ -915,7 +915,7 @@ void testAPromptLeadsBesideItsReads() {
 }
 
 // A command that stalled, ten times its price, counts as one that took twice it, its price above the commands' mean.
-void testAPrefillCostCountsAStallAtTwiceItsPrice() {
+TEST(APrefillCostCountsAStallAtTwiceItsPrice) {
   std::vector<Command> commands;
   for (uint64_t depth = 0, index = 0; depth < 32'768; depth += commands.back().second, ++index)
     commands.push_back({depth, std::array{128U, 512U, 2048U}[index % 3]});
@@ -931,7 +931,7 @@ void testAPrefillCostCountsAStallAtTwiceItsPrice() {
 
 // Dense and resident-expert commands never run in passes. A contended unit holds the floor's rows before any command
 // ran, then the whole tiles the cost line puts within G, never fewer than the floor's, and its prompt's rest in halves.
-void testContendedCutsApproachG() {
+TEST(ContendedCutsApproachG) {
   for (const test::TimingProfile *profile : {&test::kDense27B, &test::kStoreLessSpillFlashNext}) {
     Sim sim(*profile, limits(kChunk, profile->layers), 0.5);
     const std::string of = std::string(profile->name) + ": ";
@@ -960,7 +960,7 @@ void testContendedCutsApproachG() {
 
 // A cut sizes a deep lane by the pairs its layers reach: on Flint, whose rows cost only their pairs, fewer rows than a
 // cut blind to its depth would take.
-void testACutFollowsItsLanesDepth() {
+TEST(ACutFollowsItsLanesDepth) {
   for (const uint32_t depth : {32'768u, 65'536u}) {
     Sim sim(test::kFlint, limits(kChunk, test::kFlint.layers));
     sim.decoder(1);
@@ -987,7 +987,7 @@ void testACutFollowsItsLanesDepth() {
 
 // The 48 GB M5 Pro's 27B beside a decoder with its split off: every unit holds the floor's 512 rows or its prompt's
 // rest, whole or half, and takes at most a tenth past what those rows take where it starts.
-void testA48GUnitsHoldTheFloorWithoutItsSplit() {
+TEST(A48GUnitsHoldTheFloorWithoutItsSplit) {
   const test::TimingProfile gpu = withoutSplit(test::k48G27B);
   Sim sim(gpu, limits(kChunk, gpu.layers));
   sim.decoder(1);
@@ -1024,7 +1024,7 @@ void testA48GUnitsHoldTheFloorWithoutItsSplit() {
 
 // The same with its split, from 517 rows: no command a prompt leads holds fewer of its rows than that but the prompt's
 // last.
-void testA48GUnitsTakeTheSplit() {
+TEST(A48GUnitsTakeTheSplit) {
   Sim sim(test::k48G27B, limits(kChunk, test::k48G27B.layers));
   sim.decoder(1);
   sim.lane(2, 0, 16'384);
@@ -1058,7 +1058,7 @@ void testA48GUnitsTakeTheSplit() {
 
 // The M6's 35B beside a decoder and 300-row chats: a 16K prompt's units take most of G, where a cut scaled from the
 // last command alone would hold them at the floor.
-void testADeepPromptsUnitsTakeAboutG() {
+TEST(ADeepPromptsUnitsTakeAboutG) {
   Sim sim(test::kM635B, limits(kChunk, test::kM635B.layers));
   sim.decoder(1);
   sim.lane(2, 0, 16'384);
@@ -1093,7 +1093,7 @@ void measure(Sim &sim) {
 
 // A paused split leaves even a full chunk on the GPU. The two prices
 // survive the pause, including its last GPU command before a probe.
-void testSplitPauseUsesGpuPrice() {
+TEST(SplitPauseUsesGpuPrice) {
   test::TimingProfile profile = test::k48G27B;
   profile.splitRows = 1024;
   profile.turnaroundMilliseconds = profile.megapairMilliseconds = 0;
@@ -1126,7 +1126,7 @@ void testSplitPauseUsesGpuPrice() {
 
 // A contended rest within a tenth past a unit's rows runs whole, and a longer one ends in two even halves of whole
 // tiles, neither below the split's least rows.
-void testARestRunsInTwoEvenHalves() {
+TEST(ARestRunsInTwoEvenHalves) {
   const auto rests = [](const std::string &of, const test::TimingProfile &profile,
                         std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> cases) {
     Sim sim(profile);
@@ -1164,7 +1164,7 @@ void testARestRunsInTwoEvenHalves() {
 }
 
 // G sizes contended units (--decode-gap) down to the floor.
-void testAGapSizesUnitsDownToTheFloor() {
+TEST(AGapSizesUnitsDownToTheFloor) {
   const test::TimingProfile gpu = withoutSplit(test::k48G27B);
   std::vector<uint32_t> first;
   for (const double gap : {4 * kGap, 2 * kGap, kGap, kGap / 2}) {
@@ -1192,7 +1192,7 @@ void testAGapSizesUnitsDownToTheFloor() {
 }
 
 // A state that others wait for ends a unit, a prompt's last too, and sizes none: the rows up to it run in one command.
-void testAUnitRunsToTheStateThatEndsIt() {
+TEST(AUnitRunsToTheStateThatEndsIt) {
   Sim sim(test::kM635B);
   measure(sim);
   sim.decoder(1);
@@ -1212,7 +1212,7 @@ void testAUnitRunsToTheStateThatEndsIt() {
 }
 
 // Where the floor's rows take longer than G, a rest is judged by them, not by the rows that G holds.
-void testARestIsJudgedByItsUnitsRows() {
+TEST(ARestIsJudgedByItsUnitsRows) {
   Sim sim(test::kDense27B);
   measure(sim);
   sim.decoder(1);
@@ -1247,7 +1247,7 @@ void testARestIsJudgedByItsUnitsRows() {
 }
 
 // The units by what sized them: a chunk alone, the floor, a rest, a cut, two halves and a streamed group's passes.
-void testUnitsCountByWhatSizedThem() {
+TEST(UnitsCountByWhatSizedThem) {
   const test::TimingProfile gpu = withoutSplit(test::k48G27B);
   Sim sim(gpu);
   const auto of = [&](UnitCause cause) { return sim.scheduler.snapshot().units[static_cast<size_t>(cause)]; };
@@ -1305,7 +1305,7 @@ void testUnitsCountByWhatSizedThem() {
 }
 
 // A group sizes its passes by its rows and pairs over the command it was sized from, so a deep one stays within G.
-void testADeeperGroupRunsMorePasses() {
+TEST(ADeeperGroupRunsMorePasses) {
   for (const uint32_t rows : {300u, 8192u}) {
     Sim sim(test::k35BStudio18G, limits(8192, test::k35BStudio18G.layers));
     sim.lane(1, 0, rows);
@@ -1322,7 +1322,7 @@ void testADeeperGroupRunsMorePasses() {
 }
 
 // A group sized for more work than it has runs in about its time over G passes.
-void testAGroupRunsItsTimeOverGPasses() {
+TEST(AGroupRunsItsTimeOverGPasses) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, test::kM6FlashNextQ2.layers));
   const auto runTurn = [&sim](uint64_t id, uint32_t rows) {
     sim.lane(id, 0, rows);
@@ -1343,7 +1343,7 @@ void testAGroupRunsItsTimeOverGPasses() {
 }
 
 // Of long prompts in succession, only the sixth read before, the pass that waits for table rows ends within G too.
-void testAGroupHoldsItsReadsWithinG() {
+TEST(AGroupHoldsItsReadsWithinG) {
   test::TimingProfile profile = test::kStudioQwen4;
   profile.rowMilliseconds = 0.4;
   for (const uint32_t table : {0U, 1U}) {
@@ -1377,7 +1377,7 @@ void testAGroupHoldsItsReadsWithinG() {
 }
 
 // A joiner's few rows take only their share of G for their reads.
-void testAJoinersReadsFollowItsRows() {
+TEST(AJoinersReadsFollowItsRows) {
   test::TimingProfile profile = test::kStudioQwen4;
   Sim sim(profile, limits(4096, profile.layers));
   std::vector<uint32_t> passes;
@@ -1398,7 +1398,7 @@ void testAJoinersReadsFollowItsRows() {
 }
 
 // No lane joins a contended unit past G: a 300-row turn joins a 200-row one, and a prompt of 1500 waits.
-void testJoinersStayWithinACutUnit() {
+TEST(JoinersStayWithinACutUnit) {
   Sim sim(test::kStoreLessSpillFlashNext, limits(kChunk, test::kStoreLessSpillFlashNext.layers));
   sim.lane(1, 0, 4096);
   while (sim.scheduler.phase(1) == Phase::Prefill)
@@ -1417,7 +1417,7 @@ void testJoinersStayWithinACutUnit() {
 }
 
 // A lower priority's decode does not bound a prefill; one of its priority does.
-void testALowerPrioritysDecodeDoesNotBoundAPrefill() {
+TEST(ALowerPrioritysDecodeDoesNotBoundAPrefill) {
   DenseSim sim;
   sim.lane(1, 0, 20'000, RequestPriority::Foreground);
   sim.decoder(2, RequestPriority::Background);
@@ -1429,7 +1429,7 @@ void testALowerPrioritysDecodeDoesNotBoundAPrefill() {
 
 // Neither lanes waiting for admission or memory nor lanes that only prefill
 // bound a prefill: nothing of theirs waits for its units.
-void testWaitingOrPrefillingPeersDoNotBoundAPrefill() {
+TEST(WaitingOrPrefillingPeersDoNotBoundAPrefill) {
   DenseSim sim;
   sim.lane(1, 0, 20'000);
   sim.scheduler.submit(request(2, 20'000));
@@ -1445,7 +1445,7 @@ void testWaitingOrPrefillingPeersDoNotBoundAPrefill() {
 }
 
 // contended_prefill_ms counts the units committed while a lane of their priority decoded.
-void testContendedPrefillCountsTheUnitsPlanningBounds() {
+TEST(ContendedPrefillCountsTheUnitsPlanningBounds) {
   DenseSim sim;
   sim.lane(1, 0, 3000);
   while (sim.scheduler.phase(1) == Phase::Prefill)
@@ -1461,7 +1461,7 @@ void testContendedPrefillCountsTheUnitsPlanningBounds() {
 
 // contended_prefill_ms' quantiles are the units' own times to within a millisecond, not a bucket's upper edge, and past
 // its buckets (4.094 s) the longest unit's.
-void testContendedPrefillQuantilesAreTheUnitsTimes() {
+TEST(ContendedPrefillQuantilesAreTheUnitsTimes) {
   const auto quantiles = [](const std::vector<double> &walls) {
     DenseSim sim;
     sim.decoder(1);
@@ -1486,7 +1486,7 @@ void testContendedPrefillQuantilesAreTheUnitsTimes() {
 }
 
 // A ready peer of its priority, with no decoder, does not bound a lane that streams its history.
-void testAReadyPeerDoesNotBoundAStreamingLeader() {
+TEST(AReadyPeerDoesNotBoundAStreamingLeader) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 45056, 40'000);
   sim.shape(1, 45056 / kPageTokens, true);
@@ -1501,7 +1501,7 @@ void testAReadyPeerDoesNotBoundAStreamingLeader() {
 
 // A command whose time is not positive or not finite, whose completion added work, or that was abandoned sizes nothing,
 // and an image encode ahead of its first pass adds nothing.
-void testUntimedUnitsSizeNothing() {
+TEST(UntimedUnitsSizeNothing) {
   using Sampled = std::function<void(model::CommandSample &, const BatchPlan &)>;
   // The passes of the group after a 300-row turn whose samples `sampled`
   // changes, or that a Foreground turn abandons after its first pass.
@@ -1544,7 +1544,7 @@ void testUntimedUnitsSizeNothing() {
 }
 
 // One lane of a command may run past a chunk, and a command holds at most the model's command rows of its chunks.
-void testACommandHoldsOneLanePastAChunk() {
+TEST(ACommandHoldsOneLanePastAChunk) {
   for (const uint32_t depth : {0u, 70'000u, 150'000u, 300'000u})
     for (const uint32_t remaining : {300u, 3000u, 9000u, 20'000u})
       for (const uint32_t peer : {0u, 100'000u})
@@ -1568,7 +1568,7 @@ void testACommandHoldsOneLanePastAChunk() {
 
 // A lone streamed request: a long prompt takes a group of the model's command
 // rows, and a turn runs in passes each within G once a command was measured.
-void testALoneStreamedRequestRunsPassesWithinG() {
+TEST(ALoneStreamedRequestRunsPassesWithinG) {
   for (const test::TimingProfile &profile : atEveryTurnaround({&test::kM6FlashNextQ2})) {
     Sim sim(profile, limits(8192, 48));
     sim.lane(1, 0, 20'000);
@@ -1593,7 +1593,7 @@ void testALoneStreamedRequestRunsPassesWithinG() {
 }
 
 // One attention layer's pairs stay within the cap only by fewer rows or lanes; a block-sparse layer keeps its rows.
-void testThePairBoundIsPerLayerAndOnlyRowsMeetIt() {
+TEST(ThePairBoundIsPerLayerAndOnlyRowsMeetIt) {
   {
     Sim sim(test::kDense27B, limits(kChunk, test::kDense27B.layers, 1,
                                     model::denseAttentionPairs(131072 - kChunk, kChunk)));
@@ -1619,7 +1619,7 @@ void testThePairBoundIsPerLayerAndOnlyRowsMeetIt() {
 
 // Every contended unit past the first commands takes at most G and its
 // work's growth since the command it was sized from.
-void testEveryContendedUnitWithinItsBound() {
+TEST(EveryContendedUnitWithinItsBound) {
   for (const test::TimingProfile &tuned :
        atEveryTurnaround({&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2})) {
     const test::TimingProfile *profile = &tuned;
@@ -1640,7 +1640,7 @@ void testEveryContendedUnitWithinItsBound() {
 }
 
 // A contended Spill lane leads commands of its group's rows, bounded by passes, never cut.
-void testAContendedSpillLaneKeepsItsGroupRows() {
+TEST(AContendedSpillLaneKeepsItsGroupRows) {
   for (const test::TimingProfile *profile : {&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2}) {
     Sim sim(*profile, limits(8192, 48));
     sim.decoder(1);
@@ -1660,7 +1660,7 @@ void testAContendedSpillLaneKeepsItsGroupRows() {
 }
 
 // Beside a Spill lane streaming its history, a decoder's gaps stay within a unit's bound and one decode command.
-void testDecodeGapsBesideAStreamingLaneStayWithinTheBound() {
+TEST(DecodeGapsBesideAStreamingLaneStayWithinTheBound) {
   for (const test::TimingProfile *base : {&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2}) {
     for (const double turnaround : kTurnarounds) {
       const test::TimingProfile profile = withTurnaround(*base, turnaround);
@@ -1731,7 +1731,7 @@ std::vector<double> runTurns(std::span<const double> arrivals, std::optional<Bat
 
 // Turns together share one command, the worst TTFT within 1.25 times it; turns apart wait at most for the command in
 // flight and one command of all of them.
-void testTurnsTtftAloneTogetherAndApart() {
+TEST(TurnsTtftAloneTogetherAndApart) {
   const test::TimingProfile &profile = test::kM6FlashNextQ2;
   test::TimedWork work(profile);
   const auto whole = [&](uint32_t turns) {
@@ -1772,7 +1772,7 @@ void testTurnsTtftAloneTogetherAndApart() {
 
 // A command cuts a prompt where an attention tile's rows end, but at its end, so a score's bits do not follow the
 // requests that shared its commands.
-void testCutsEndOnAnAttentionTile() {
+TEST(CutsEndOnAnAttentionTile) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 8192, 300);
   sim.lane(2, 0, 8192 + 851);
@@ -1791,7 +1791,7 @@ void testCutsEndOnAnAttentionTile() {
 
 // A chunk ends after the whole tiles of a lane's rows that run past it, and the rows it leaves empty count against the
 // command's.
-void testAChunkEndsAfterALanesWholeTiles() {
+TEST(AChunkEndsAfterALanesWholeTiles) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 8192, 300);
   sim.lane(2, 0, 8192 + 2000);
@@ -1809,7 +1809,7 @@ void testAChunkEndsAfterALanesWholeTiles() {
 }
 
 // A long lane's sparing rows are those past its whole commands, however evenly its own commands would split them.
-void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
+TEST(ALongLaneSparesACommandWithTheRowsPastItsWholeCommands) {
   for (const uint32_t sparing : {300u, 116u}) {
     const uint32_t remaining = (sparing == 300 ? 8192 : 16384) + sparing;
     Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
@@ -1825,7 +1825,7 @@ void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
 
 // A turn does not carry several chunks for a prompt that will still be waiting. The older prompt still leads once
 // overdue, at most two minutes on.
-void testATurnDoesNotWaitForAPartialGroup() {
+TEST(ATurnDoesNotWaitForAPartialGroup) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 0, 8192 + 7000);
   double took = 0.0;
@@ -1842,7 +1842,7 @@ void testATurnDoesNotWaitForAPartialGroup() {
 
 // Prompts that both finish, on a tile or off one, still share a group, as does a leader that a capture boundary leaves
 // short. A joiner's boundary bounds its rows too.
-void testFinishingPeersAndACutStillShareAGroup() {
+TEST(FinishingPeersAndACutStillShareAGroup) {
   for (auto [first, second] : {std::pair{24u, 7000u}, std::pair{25u, 7000u}, std::pair{kChunk, kChunk + 1}}) {
     Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
     sim.lane(1, 0, first);
@@ -1862,7 +1862,7 @@ void testFinishingPeersAndACutStillShareAGroup() {
 
 // A lane that streams its history shares a command: a Spill lane's last
 // rows join a short turn's command, which runs in passes.
-void testAStreamingLaneSharesACommand() {
+TEST(AStreamingLaneSharesACommand) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 8192, 300);
   sim.lane(2, 45056, 200);
@@ -1875,7 +1875,7 @@ void testAStreamingLaneSharesACommand() {
 
 // One lane whose history holds or may gain Index pages a command in passes. Commit counts the conflicts of the plan
 // next() made, not of one with the lane that prepare refused, which would lead and leave none.
-void testTheCountersAreThoseOfThePlanCommitted() {
+TEST(TheCountersAreThoseOfThePlanCommitted) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.decoder(9);
   sim.lane(1, 45056, 300);
@@ -1896,7 +1896,7 @@ void testTheCountersAreThoseOfThePlanCommitted() {
 
 // --- Order and aging ----------------------------------------------------------------------------------------
 
-void testFewestRemainingRowsLead() {
+TEST(FewestRemainingRowsLead) {
   DenseSim sim;
   sim.lane(1, 0, 35'000);
   sim.lane(2, 0, 13'000);
@@ -1906,7 +1906,7 @@ void testFewestRemainingRowsLead() {
 
 // Of two near-equal long Spill prompts, the older prefills to its end before the younger starts, and the shorter starts
 // first when both wait. The older waits out a younger one, but no longer than overdueAfter().
-void testNearEqualLongPromptsAgeByTime() {
+TEST(NearEqualLongPromptsAgeByTime) {
   Sim alone(test::kM6FlashNextQ2, limits(8192, 48));
   alone.lane(1, 0, 71'254);
   alone.shapes.push_back({.requestId = 1, .spill = true});
@@ -1980,7 +1980,7 @@ void testNearEqualLongPromptsAgeByTime() {
 
 // A queued prompt starts only when the next command serves it and leaves it waiting for no other prompt: the command
 // ends it, it leads, it is overdue, or every lane before it ends there and none is a Spill lane.
-void testALongPromptStartsOnlyToLead() {
+TEST(ALongPromptStartsOnlyToLead) {
   const auto spill = [](Sim &sim, uint64_t id) { sim.shapes.push_back({.requestId = id, .spill = true}); };
   const auto round = [&](Sim &sim, uint32_t second, uint32_t third) {
     sim.lane(3, 0, 59'043);
@@ -2022,7 +2022,7 @@ void testALongPromptStartsOnlyToLead() {
 
 // A start restoring its prefix runs in no command before its read lands, and holds back only a prompt that it would
 // then lead.
-void testARestoringStartHoldsBackWhatItWouldLead() {
+TEST(ARestoringStartHoldsBackWhatItWouldLead) {
   // Whether a cold prompt of `prompt` rows starts beside a start of
   // `priority` restoring to `cached` with `restoring` rows to go.
   const auto starts = [](Sim &sim, uint32_t cached, uint32_t restoring, uint32_t prompt,
@@ -2052,7 +2052,7 @@ void testARestoringStartHoldsBackWhatItWouldLead() {
 
 // A long lane under a stream of short arrivals waits until their commands took overdueAfter() from it, then leads the
 // long-prompt share of the prefill time to its prompt's end.
-void testAgingBoundsALongLaneUnderArrivals() {
+TEST(AgingBoundsALongLaneUnderArrivals) {
   DenseSim sim;
   sim.lane(1, 0, 6 * kChunk);
   double cost = 0.0;
@@ -2081,7 +2081,7 @@ void testAgingBoundsALongLaneUnderArrivals() {
 
 // A prompt waits for later arrivals by its own length and depth: it leads once they took from it what its own prefill
 // takes for each other lane, two minutes at most.
-void testAPromptWaitsByItsOwnLength() {
+TEST(APromptWaitsByItsOwnLength) {
   for (const uint32_t lanes : {model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth})
     for (const auto &[position, rows] :
          {std::pair{0u, 1900u}, {28 * kChunk, 1900u}, {0u, 3 * kChunk}, {0u, 8 * kChunk}}) {
@@ -2112,7 +2112,7 @@ void testAPromptWaitsByItsOwnLength() {
 
 // A prompt's wait is priced by commands of its own kind: one whose history has Index pages by groups, another by whole
 // commands.
-void testAPromptWaitsByItsOwnCommandsCost() {
+TEST(APromptWaitsByItsOwnCommandsCost) {
   constexpr uint32_t kHistory = 22 * kChunk, kGroupRows = 8192;
   const model::CommandLimits two = limits(kGroupRows, 48, 1, std::numeric_limits<uint64_t>::max(), 2);
   const auto lane = [](Sim &sim, uint64_t id, uint32_t position, uint32_t rows) {
@@ -2160,7 +2160,7 @@ void testAPromptWaitsByItsOwnCommandsCost() {
 
 // A prompt waiting for a lane is overtaken as a lane is, by commands whose completion added work too, but not by one
 // whose time is not finite or is below none. Once overdue it starts and leads the next command.
-void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
+TEST(AWaitingPromptIsOverdueAfterAFullBatchsUnits) {
   for (const auto &[lanes, representative] :
        {std::pair{2U, true}, std::pair{model::ExecutionLimits::defaultLanes, true}, std::pair{8U, true},
         std::pair{32U, true}, std::pair{model::ExecutionLimits::maximumBatchWidth, true},
@@ -2220,7 +2220,7 @@ void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
 }
 
 // A join pays back its rows' share of its command's time, not the wait.
-void testAJoinPaysBackItsRowsShareOfTheWait() {
+TEST(AJoinPaysBackItsRowsShareOfTheWait) {
   constexpr uint32_t kLanes = 8;
   constexpr double kOverdue = overdueAfter(kLanes, 0.0, kLongGap);
   DenseSim sim(0.0, kLanes, kLongGap);
@@ -2264,7 +2264,7 @@ void testAJoinPaysBackItsRowsShareOfTheWait() {
 
 // A turn is a prefill command and the decode cycles before it. Cycles that ended before the prompt was sent, and those
 // before an earlier arrival's command, take nothing from it.
-void testATurnCountsTheDecodeBeforeIt() {
+TEST(ATurnCountsTheDecodeBeforeIt) {
   constexpr uint32_t kLanes = model::ExecutionLimits::maximumBatchWidth;
   constexpr double kOverdue = overdueAfter(kLanes, kDecodeShare);
   Sim sim(test::kM635B, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), kLanes));
@@ -2315,7 +2315,7 @@ void testATurnCountsTheDecodeBeforeIt() {
 }
 
 // A turn holds the decode cycles of its priority alone.
-void testATurnCountsItsPrioritysDecodeAlone() {
+TEST(ATurnCountsItsPrioritysDecodeAlone) {
   constexpr double kOverdue = overdueAfter(model::ExecutionLimits::defaultLanes, kDecodeShare);
   for (const RequestPriority priority : {RequestPriority::Normal, RequestPriority::Foreground}) {
     Sim sim(test::kM635B);
@@ -2337,7 +2337,7 @@ void testATurnCountsItsPrioritysDecodeAlone() {
 }
 
 // A promotion starts a prompt's wait behind later arrivals over, the decode it waited out before it too.
-void testAPromotionStartsTheWaitOver() {
+TEST(APromotionStartsTheWaitOver) {
   Sim sim(test::kM635B);
   sim.decoder(1);
   sim.scheduler.submit(request(2, 327));
@@ -2359,7 +2359,7 @@ void testAPromotionStartsTheWaitOver() {
 }
 
 // A promoted prompt waits out units of G alone among its new priority, whatever its length.
-void testAPromotedPromptWaitsOutUnitsOfGAlone() {
+TEST(APromotedPromptWaitsOutUnitsOfGAlone) {
   DenseSim sim;
   measureTurns(sim);
   sim.lane(1, 0, 8 * kChunk);
@@ -2397,7 +2397,7 @@ BatchPlan nextPrefill(Sim &sim) {
 }
 
 // A command that serves a prompt pays back its rows' share of its turn, the decode before it too.
-void testAJoinPaysBackItsShareOfTheDecodeToo() {
+TEST(AJoinPaysBackItsShareOfTheDecodeToo) {
   constexpr uint32_t kLanes = 8;
   constexpr double kOverdue = overdueAfter(kLanes, kDecodeShare, 2 * kGap);
   Sim sim(test::kM635B, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), kLanes), kDecodeShare, {},
@@ -2447,7 +2447,7 @@ std::pair<uint64_t, double> stepBesideArrivals(Sim &sim, uint64_t &arrival) {
 
 // Time no long prompt took is not kept for later: after a minute of short prompts alone, a long one leads no more than
 // the long-prompt share.
-void testTimeNoLongPromptTookIsNotKept() {
+TEST(TimeNoLongPromptTookIsNotKept) {
   DenseSim sim(0.0, 2);
   uint64_t arrival = 100;
   sim.lane(arrival, 0, 1500);
@@ -2471,7 +2471,7 @@ void testTimeNoLongPromptTookIsNotKept() {
 
 // However many long prompts wait, they share the long-prompt share, to the older's end first, and commands whose
 // completion added work add their share as others do.
-void testLongPromptsShareTheLongPromptShare() {
+TEST(LongPromptsShareTheLongPromptShare) {
   for (const bool representative : {true, false}) {
     DenseSim sim;
     sim.sampled = [representative](model::CommandSample &sample, const BatchPlan &) {
@@ -2504,7 +2504,7 @@ void testLongPromptsShareTheLongPromptShare() {
 
 // The long-prompt share holds long prompts alone, by the rows they have left: one that a command of its own ends leads
 // once overdue, with the share spent too.
-void testAShortPromptIsOverdueWhateverTheShare() {
+TEST(AShortPromptIsOverdueWhateverTheShare) {
   for (const auto &[position, rows] : {std::pair{0u, 1900u}, std::pair{5 * kChunk, kChunk}}) {
     const std::string prompt = position ? "the long prompt at its last chunk" : "the 1900-row prompt";
     DenseSim sim(0.0, 2);
@@ -2554,7 +2554,7 @@ double longPromptTaken(const Sim &sim) {
 }
 
 // Decode cycles count toward a long prompt's wait and add nothing to the long-prompt share.
-void testDecodeAddsNothingToTheLongPromptShare() {
+TEST(DecodeAddsNothingToTheLongPromptShare) {
   DenseSim sim(kDecodeShare);
   sim.decoder(2);
   uint64_t arrival = 100;
@@ -2573,7 +2573,7 @@ void testDecodeAddsNothingToTheLongPromptShare() {
 }
 
 // An overdue long prompt that leads alone takes nothing from the long-prompt share.
-void testAnOverdueLongPromptAloneTakesNoShare() {
+TEST(AnOverdueLongPromptAloneTakesNoShare) {
   DenseSim sim(0.0, model::ExecutionLimits::defaultLanes, kLongGap);
   sim.lane(1, 0, 6 * kChunk);
   uint64_t id = 10;
@@ -2610,7 +2610,7 @@ void testAnOverdueLongPromptAloneTakesNoShare() {
 }
 
 // A start admission left waiting with a lane free for it is passed over as a ready lane is.
-void testAnOverdueLongPromptTakesTheShareFromAWaitingStart() {
+TEST(AnOverdueLongPromptTakesTheShareFromAWaitingStart) {
   constexpr double kOverdue = overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kLongGap);
   DenseSim sim(0.0, model::ExecutionLimits::defaultLanes, kLongGap);
   sim.scheduler.submit(request(1, 6 * kChunk));
@@ -2636,7 +2636,7 @@ void testAnOverdueLongPromptTakesTheShareFromAWaitingStart() {
 }
 
 // At one lane an overdue long prompt takes nothing from the long-prompt share, and prompts start in arrival order.
-void testOneLaneStartsPromptsInArrivalOrder() {
+TEST(OneLaneStartsPromptsInArrivalOrder) {
   for (const uint32_t first : {2 * kChunk + 100, 4 * kChunk + 100}) {
     DenseSim sim(0.0, 1);
     sim.lane(1, 0, first);
@@ -2654,7 +2654,7 @@ void testOneLaneStartsPromptsInArrivalOrder() {
 }
 
 // Equal prompts are served oldest first, the oldest leading to its prompt's end.
-void testEqualPromptsFinishInArrivalOrder() {
+TEST(EqualPromptsFinishInArrivalOrder) {
   DenseSim sim;
   for (uint64_t id = 1; id <= 3; ++id)
     sim.lane(id, 0, 5000);
@@ -2671,7 +2671,7 @@ void testEqualPromptsFinishInArrivalOrder() {
 }
 
 // A higher priority's commands do not age a lower one: once they end, a later shorter lane of its priority still leads.
-void testHigherTierCommandsDoNotAgeALowerTier() {
+TEST(HigherTierCommandsDoNotAgeALowerTier) {
   DenseSim sim;
   sim.lane(1, 0, 4096, RequestPriority::Background);
   for (uint64_t id = 10; id < 30; ++id) {
@@ -2688,7 +2688,7 @@ void testHigherTierCommandsDoNotAgeALowerTier() {
 
 // A same-priority arrival neither cuts nor drops the rows a command between its passes started: it leads the next plan,
 // with the long lane's remaining rows.
-void testASameTierArrivalLeavesTheRowsACommandStarted() {
+TEST(ASameTierArrivalLeavesTheRowsACommandStarted) {
   for (const double elapsed : {1000.0, 3000.0}) {
     {
       Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
@@ -2723,7 +2723,7 @@ void testASameTierArrivalLeavesTheRowsACommandStarted() {
 }
 
 // Admission plans the next command without a lane that ended between its command's passes, as planning does.
-void testAdmissionPlansWithoutALaneThatEnded() {
+TEST(AdmissionPlansWithoutALaneThatEnded) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 0, 8000);
   sim.lane(2, 20'000, 192);
@@ -2739,7 +2739,7 @@ void testAdmissionPlansWithoutALaneThatEnded() {
 
 // A pass before the last consumes no rows. A command is not abandoned while a pass of it runs; abandoned, it leaves its
 // lanes their rows, a lane suspended meanwhile too once it resumes.
-void testCommandBetweenPassesHoldsItsLanes() {
+TEST(CommandBetweenPassesHoldsItsLanes) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 20'000, 300);
   sim.lane(2, 20'000, 300);
@@ -2769,7 +2769,7 @@ void testCommandBetweenPassesHoldsItsLanes() {
 
 // prefill_rows counts a command's rows once, with its first pass, and again only when a resumed lane replays rows that
 // ran before its suspension.
-void testAnAbandonedCommandsRowsCountOnce() {
+TEST(AnAbandonedCommandsRowsCountOnce) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 0, 3 * 8192);
   sim.run(sim.plan());
@@ -2864,7 +2864,7 @@ void testAnAbandonedCommandsRowsCountOnce() {
 
 // A higher priority's decode runs between a command's passes without abandoning it; its prompt supersedes the command
 // and runs once it is abandoned, the lanes rerunning from a first pass.
-void testPassesYieldToAHigherPriority() {
+TEST(PassesYieldToAHigherPriority) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(3, 0, 100, RequestPriority::Foreground);
   awaitFirstMask(sim, 3);
@@ -2902,7 +2902,7 @@ void testPassesYieldToAHigherPriority() {
 
 // A lane that no command served for 10 s while a higher priority decoded is scheduled at that priority until a command
 // commits for it: its command in passes keeps it to the last pass, or a prompt would abandon it.
-void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
+TEST(APromotedCommandKeepsItsPriorityThroughItsPasses) {
   {
     Sim joined(test::kM6FlashNextQ2, limits(8192, 48));
     joined.lane(1, 0, kChunk / 2, RequestPriority::Foreground);
@@ -2944,7 +2944,7 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
 
 // A promotion runs at most a chunk while a request of a higher own priority waits to prefill, and beside a decoder
 // alone the group an unpromoted turn runs. A group interrupted between passes retries at the same rows.
-void testPromotionBoundsLongGroups() {
+TEST(PromotionBoundsLongGroups) {
   for (const bool waiting : {false, true}) {
     for (const auto &[rows, interrupted] :
          {std::pair{kChunk, false}, {kChunk + 1, false}, {8 * kChunk, false}, {8 * kChunk, true}}) {
@@ -2982,7 +2982,7 @@ void testPromotionBoundsLongGroups() {
 
 // A command keeps the priority it was planned at through its lanes' promotion: a prompt of the higher priority still
 // abandons it. A prompt of that priority waits for the command it starts at it.
-void testAPromotionBetweenPassesYieldsToAHigherPriority() {
+TEST(APromotionBetweenPassesYieldsToAHigherPriority) {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   const auto tick = [&] { sim.scheduler.promoteStarved(sim.now, sim.in().passes); };
   sim.lane(1, 0, 8192);
@@ -3029,7 +3029,7 @@ void testAPromotionBetweenPassesYieldsToAHigherPriority() {
 }
 
 // A pass before the last does not end a prompt's wait for promotion.
-void testAFirstPassDoesNotEndStarvation() {
+TEST(AFirstPassDoesNotEndStarvation) {
   for (bool preempt : {false, true}) {
     Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
     const auto tick = [&] { sim.scheduler.promoteStarved(sim.now, sim.in().passes); };
@@ -3068,107 +3068,8 @@ void testAFirstPassDoesNotEndStarvation() {
   }
 }
 
-constexpr test::TestCase kTests[] = {
-    {"testRealDecodeWidths", testRealDecodeWidths},
-    {"testRejectedCommitCountsNothing", testRejectedCommitCountsNothing},
-    {"testDecodeLanesRotate", testDecodeLanesRotate},
-    {"testMaskStagesNeverMix", testMaskStagesNeverMix},
-    {"testDecodeRepaysItsShareOfContendedPrefill", testDecodeRepaysItsShareOfContendedPrefill},
-    {"testExcludedLanesAreNotPlanned", testExcludedLanesAreNotPlanned},
-    {"testADecoderWhoseMemoryLandsHoldsTheNextUnitForAUnit", testADecoderWhoseMemoryLandsHoldsTheNextUnitForAUnit},
-    {"testAUnitsWaitEndsWithItsReason", testAUnitsWaitEndsWithItsReason},
-    {"testAUnitsWaitLastsOneUnitsTime", testAUnitsWaitLastsOneUnitsTime},
-    {"testACommandHoldsOnePriorityTier", testACommandHoldsOnePriorityTier},
-    {"testHighestRunnablePriority", testHighestRunnablePriority},
-    {"testResourceSuspensionReplaysFromCache", testResourceSuspensionReplaysFromCache},
-    {"testAdmissionStartsTheLanesOfTheNextCommand", testAdmissionStartsTheLanesOfTheNextCommand},
-    {"testAdmissionStartsAtMostAFullBatch", testAdmissionStartsAtMostAFullBatch},
-    {"testAdmissionWaitsForAHigherPrioritysDecode", testAdmissionWaitsForAHigherPrioritysDecode},
-    {"testMaskedLanesShareDecode", testMaskedLanesShareDecode},
-    {"testMaskWaitAccruesNoDecodeDebt", testMaskWaitAccruesNoDecodeDebt},
-    {"testDecodeDebtLeavesWithTheLastDecoder", testDecodeDebtLeavesWithTheLastDecoder},
-    {"testADecodeCycleIsBoundedBesideItsPrioritysPrefill", testADecodeCycleIsBoundedBesideItsPrioritysPrefill},
-    {"testHigherPriorityPrefillPrecedesDecodeDebt", testHigherPriorityPrefillPrecedesDecodeDebt},
-    {"testReplayKeepsHeldInitialMask", testReplayKeepsHeldInitialMask},
-    {"testWaitingMaskBoundsPeerPrefill", testWaitingMaskBoundsPeerPrefill},
-    {"testOnlyContendedUnitsAreBounded", testOnlyContendedUnitsAreBounded},
-    {"testAPrefillCostFitsItsCommandsLine", testAPrefillCostFitsItsCommandsLine},
-    {"testAPrefillCostCountsAStallAtTwiceItsPrice", testAPrefillCostCountsAStallAtTwiceItsPrice},
-    {"testAPromptLeadsBesideItsReads", testAPromptLeadsBesideItsReads},
-    {"testContendedCutsApproachG", testContendedCutsApproachG},
-    {"testACutFollowsItsLanesDepth", testACutFollowsItsLanesDepth},
-    {"testA48GUnitsHoldTheFloorWithoutItsSplit", testA48GUnitsHoldTheFloorWithoutItsSplit},
-    {"testA48GUnitsTakeTheSplit", testA48GUnitsTakeTheSplit},
-    {"testADeepPromptsUnitsTakeAboutG", testADeepPromptsUnitsTakeAboutG},
-    {"testSplitPauseUsesGpuPrice", testSplitPauseUsesGpuPrice},
-    {"testARestRunsInTwoEvenHalves", testARestRunsInTwoEvenHalves},
-    {"testAGapSizesUnitsDownToTheFloor", testAGapSizesUnitsDownToTheFloor},
-    {"testAUnitRunsToTheStateThatEndsIt", testAUnitRunsToTheStateThatEndsIt},
-    {"testARestIsJudgedByItsUnitsRows", testARestIsJudgedByItsUnitsRows},
-    {"testUnitsCountByWhatSizedThem", testUnitsCountByWhatSizedThem},
-    {"testADeeperGroupRunsMorePasses", testADeeperGroupRunsMorePasses},
-    {"testAGroupRunsItsTimeOverGPasses", testAGroupRunsItsTimeOverGPasses},
-    {"testAGroupHoldsItsReadsWithinG", testAGroupHoldsItsReadsWithinG},
-    {"testAJoinersReadsFollowItsRows", testAJoinersReadsFollowItsRows},
-    {"testJoinersStayWithinACutUnit", testJoinersStayWithinACutUnit},
-    {"testALowerPrioritysDecodeDoesNotBoundAPrefill", testALowerPrioritysDecodeDoesNotBoundAPrefill},
-    {"testWaitingOrPrefillingPeersDoNotBoundAPrefill", testWaitingOrPrefillingPeersDoNotBoundAPrefill},
-    {"testContendedPrefillCountsTheUnitsPlanningBounds", testContendedPrefillCountsTheUnitsPlanningBounds},
-    {"testContendedPrefillQuantilesAreTheUnitsTimes", testContendedPrefillQuantilesAreTheUnitsTimes},
-    {"testAReadyPeerDoesNotBoundAStreamingLeader", testAReadyPeerDoesNotBoundAStreamingLeader},
-    {"testUntimedUnitsSizeNothing", testUntimedUnitsSizeNothing},
-    {"testACommandHoldsOneLanePastAChunk", testACommandHoldsOneLanePastAChunk},
-    {"testALoneStreamedRequestRunsPassesWithinG", testALoneStreamedRequestRunsPassesWithinG},
-    {"testThePairBoundIsPerLayerAndOnlyRowsMeetIt", testThePairBoundIsPerLayerAndOnlyRowsMeetIt},
-    {"testEveryContendedUnitWithinItsBound", testEveryContendedUnitWithinItsBound},
-    {"testAContendedSpillLaneKeepsItsGroupRows", testAContendedSpillLaneKeepsItsGroupRows},
-    {"testDecodeGapsBesideAStreamingLaneStayWithinTheBound", testDecodeGapsBesideAStreamingLaneStayWithinTheBound},
-    {"testTurnsTtftAloneTogetherAndApart", testTurnsTtftAloneTogetherAndApart},
-    {"testALongLaneSparesACommandWithTheRowsPastItsWholeCommands",
-     testALongLaneSparesACommandWithTheRowsPastItsWholeCommands},
-    {"testCutsEndOnAnAttentionTile", testCutsEndOnAnAttentionTile},
-    {"testAChunkEndsAfterALanesWholeTiles", testAChunkEndsAfterALanesWholeTiles},
-    {"testATurnDoesNotWaitForAPartialGroup", testATurnDoesNotWaitForAPartialGroup},
-    {"testFinishingPeersAndACutStillShareAGroup", testFinishingPeersAndACutStillShareAGroup},
-    {"testAStreamingLaneSharesACommand", testAStreamingLaneSharesACommand},
-    {"testTheCountersAreThoseOfThePlanCommitted", testTheCountersAreThoseOfThePlanCommitted},
-    {"testFewestRemainingRowsLead", testFewestRemainingRowsLead},
-    {"testNearEqualLongPromptsAgeByTime", testNearEqualLongPromptsAgeByTime},
-    {"testALongPromptStartsOnlyToLead", testALongPromptStartsOnlyToLead},
-    {"testARestoringStartHoldsBackWhatItWouldLead", testARestoringStartHoldsBackWhatItWouldLead},
-    {"testAgingBoundsALongLaneUnderArrivals", testAgingBoundsALongLaneUnderArrivals},
-    {"testAPromptWaitsByItsOwnLength", testAPromptWaitsByItsOwnLength},
-    {"testAPromptWaitsByItsOwnCommandsCost", testAPromptWaitsByItsOwnCommandsCost},
-    {"testAWaitingPromptIsOverdueAfterAFullBatchsUnits", testAWaitingPromptIsOverdueAfterAFullBatchsUnits},
-    {"testAJoinPaysBackItsRowsShareOfTheWait", testAJoinPaysBackItsRowsShareOfTheWait},
-    {"testATurnCountsTheDecodeBeforeIt", testATurnCountsTheDecodeBeforeIt},
-    {"testATurnCountsItsPrioritysDecodeAlone", testATurnCountsItsPrioritysDecodeAlone},
-    {"testAPromotionStartsTheWaitOver", testAPromotionStartsTheWaitOver},
-    {"testAPromotedPromptWaitsOutUnitsOfGAlone", testAPromotedPromptWaitsOutUnitsOfGAlone},
-    {"testAJoinPaysBackItsShareOfTheDecodeToo", testAJoinPaysBackItsShareOfTheDecodeToo},
-    {"testTimeNoLongPromptTookIsNotKept", testTimeNoLongPromptTookIsNotKept},
-    {"testLongPromptsShareTheLongPromptShare", testLongPromptsShareTheLongPromptShare},
-    {"testDecodeAddsNothingToTheLongPromptShare", testDecodeAddsNothingToTheLongPromptShare},
-    {"testAShortPromptIsOverdueWhateverTheShare", testAShortPromptIsOverdueWhateverTheShare},
-    {"testAnOverdueLongPromptAloneTakesNoShare", testAnOverdueLongPromptAloneTakesNoShare},
-    {"testAnOverdueLongPromptTakesTheShareFromAWaitingStart", testAnOverdueLongPromptTakesTheShareFromAWaitingStart},
-    {"testOneLaneStartsPromptsInArrivalOrder", testOneLaneStartsPromptsInArrivalOrder},
-    {"testEqualPromptsFinishInArrivalOrder", testEqualPromptsFinishInArrivalOrder},
-    {"testHigherTierCommandsDoNotAgeALowerTier", testHigherTierCommandsDoNotAgeALowerTier},
-    {"testASameTierArrivalLeavesTheRowsACommandStarted", testASameTierArrivalLeavesTheRowsACommandStarted},
-    {"testAdmissionPlansWithoutALaneThatEnded", testAdmissionPlansWithoutALaneThatEnded},
-    {"testCommandBetweenPassesHoldsItsLanes", testCommandBetweenPassesHoldsItsLanes},
-    {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
-    {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
-    {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
-    {"testPromotionBoundsLongGroups", testPromotionBoundsLongGroups},
-    {"testAPromotionBetweenPassesYieldsToAHigherPriority", testAPromotionBetweenPassesYieldsToAHigherPriority},
-    {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
-};
-
 } // namespace
 
 int main(int argc, char **argv) {
-  const test::TestGroup groups[] = {{"scheduler", kTests}};
-  return test::runTests("ragged-scheduler", groups, argc, argv);
+  return test::runTests("ragged-scheduler", argc, argv);
 }

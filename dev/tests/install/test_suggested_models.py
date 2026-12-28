@@ -1,5 +1,4 @@
-"""install/suggested-models.tsv: its rows' format, and README.md's Models table, which
-must list only its IDs."""
+"""install/suggested-models.tsv, and README.md's Models table, of its IDs alone."""
 
 import collections
 import json
@@ -21,8 +20,7 @@ def suggested_rows():
 
 
 def readme_table():
-    """The rows of the table under README.md's ## Models, header and rule
-    left out, each split into its cells."""
+    """The rows of the table under README.md's ## Models, split into cells."""
     section = (REPO / "README.md").read_text().split("\n## Models\n", 1)[1]
     lines = [
         line
@@ -70,8 +68,7 @@ class SuggestedModelsTests(unittest.TestCase):
         self.assertEqual([model for model in models if model not in suggested], [])
 
     def test_the_app_suggests_qwen4_as_a_gguf_on_every_mac(self):
-        # The MLX 4-bit one leaves its thinking open more often; its row only names an
-        # installed copy.
+        # It leaves its thinking open more often; its row names an installed copy.
         qwen4 = [row for row in suggested_rows() if row[1] == "Qwen4-35B-A3B"]
         self.assertTrue(qwen4)
         for memory in sorted({int(row[2]) for row in qwen4}):
@@ -82,8 +79,7 @@ class SuggestedModelsTests(unittest.TestCase):
                 self.assertIsNotNone(serve_options.split_model_id(offered)[1])
 
     def test_the_unsupported_model_error_names_each_model_the_readme_lists(self):
-        # A user who read a model's name in the README finds it in the
-        # engine's refusal of a model it does not serve.
+        # A model's name in the README is found in the engine's refusal.
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"hidden_size": 5120}))
@@ -91,8 +87,7 @@ class SuggestedModelsTests(unittest.TestCase):
                 upstream.check_model("mlx-affine", "none", config)
         supported = str(refused.exception).partition("; supported: ")[2]
         self.assertTrue(supported, refused.exception)
-        # Each name the refusal or a README row gives, such as a family and
-        # its fine-tune in "Qwen3.5-122B-A10B (including Ornith-1.5-122B)".
+        # Each name such a text gives, a family's and its fine-tune's.
         name = re.compile(r"[^,() ][^,()]*[^,() ]")
         names = set(name.findall(supported))
         listed = [

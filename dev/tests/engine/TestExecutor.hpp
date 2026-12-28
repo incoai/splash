@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -67,11 +68,20 @@ private:
 };
 
 struct OffloadControl {
+  // Writes that land at once.
+  static std::shared_ptr<OffloadControl> landing() {
+    auto control = std::make_shared<OffloadControl>();
+    control->ready = true;
+    return control;
+  }
   bool ready = false;
   bool released = false;
   // Without it a state writes in place alone, as while claims keep the staging buffer from growing back.
   bool staging = true;
 };
+
+// Executor::statesLacked of a model that cannot count them.
+inline std::optional<uint32_t> uncounted() { return std::nullopt; }
 
 // A state write in flight; its disk copy is a DiskState.
 class OffloadTicket final : public StateOffload {
@@ -227,6 +237,30 @@ public:
   explicit Executor(
       uint32_t maximumLanes = model::ExecutionLimits::defaultLanes)
       : maximumLanes(maximumLanes) {}
+  // States go to an SSD that takes each at once and gives it back at once.
+  void tierStates() {
+    stateTier = OffloadControl::landing();
+    restoreControl->ready = true;
+  }
+  // While `full`, a state's buffers come only from a state the cache let go.
+  void recycleBuffersWhile(const bool &full) {
+    reservationRoom = [this, &full] {
+      if (*evictedStateBytes >= 64) {
+        *evictedStateBytes -= 64;
+        return true;
+      }
+      return !full;
+    };
+  }
+  // Request `start` is refused memory while `lane` is resident.
+  void refuseBeside(uint64_t start, uint64_t lane) {
+    beginGrowthBlocked = [this, start, lane] { return lastBeginId == start && requests.at(lane).resident; };
+  }
+  // No state stays in memory.
+  void statesOnlyOnDisk() {
+    deniedReservations = std::numeric_limits<uint32_t>::max();
+    tierStates();
+  }
 
   void checkHealth() override {
     if (healthCheck)

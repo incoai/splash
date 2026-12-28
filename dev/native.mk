@@ -459,9 +459,9 @@ $(CACHE_PROPERTY_PARTS): cache-property-%: $T/cache-property
 
 # engine-sim's longest scenario, and the rest but those that take minutes under ThreadSanitizer, which test-engine-cpu
 # alone runs. A renamed scenario fails the run of the old name, which then runs none.
-ENGINE_SIM_APART := sim/testRandomSchedulesWithReleasesEndAsWithoutThem
-ENGINE_SIM_SKIPPED := sim/testRegrowthAfterABurstTakesOnlyCacheThatFreesNow \
-	sim/testChurnKeepsItsBoundsWhereLanesConvert
+ENGINE_SIM_APART := sim/RandomSchedulesWithReleasesEndAsWithoutThem
+ENGINE_SIM_SKIPPED := sim/RegrowthAfterABurstTakesOnlyCacheThatFreesNow \
+	sim/ChurnKeepsItsBoundsWhereLanesConvert
 engine-sim-parts: engine-sim-apart engine-sim-rest
 engine-sim-apart: $T/engine-sim
 	$(SANITIZER_ENV) $< --filter $(ENGINE_SIM_APART)

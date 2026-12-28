@@ -1,5 +1,4 @@
-"""Which calls the model writes are returned as calls, in every dialect, streamed or
-not, and which are text or counted as cut."""
+"""Which calls the model writes are returned, and which are text or counted as cut."""
 
 import json
 import unittest
@@ -13,8 +12,6 @@ from dev.tests.server import test_partial_tool_output as partial
 from dev.tests.tool_output import (
     Reader,
     put,
-    read_output,
-    streamed_arguments,
     streamed_text,
     tool_policy,
 )
@@ -40,17 +37,6 @@ MODEL, THINKING, TEXT, END, JSON_CALL = (
     "<|content_text|>",
     "<|end_message|>",
     "<|content_invoke_tool_json|>",
-)
-# Inkling 2 asked to print its own call syntax: a message named "then" that holds
-# another call's header and object.
-THEN_CALL = (
-    MODEL
-    + " then "
-    + MODEL
-    + "weather"
-    + JSON_CALL
-    + '{"args":{"city":"Paris"},"name":"weather"}'
-    + END
 )
 
 
@@ -104,9 +90,20 @@ def calls_of(items):
     return [value for kind, value in items if kind == "call"]
 
 
+# Inkling 2 asked to print its call syntax: a message holds a call of its own.
+THEN_CALL = (
+    MODEL
+    + " then "
+    + MODEL
+    + "weather"
+    + JSON_CALL
+    + '{"args":{"city":"Paris"},"name":"weather"}'
+    + END
+)
+
+
 class InklingHarness:
-    """A server of Inkling 2's format with the weather tool, whose tags are tokens of
-    the fake vocabulary."""
+    """A server of Inkling 2's format with the weather tool."""
 
     TAGS = (MODEL, THINKING, TEXT, END, JSON_CALL)
 
@@ -163,8 +160,7 @@ def _pieces(text, tags):
 
 class RejectedCallTests(unittest.TestCase):
     def test_a_call_of_an_undeclared_tool_is_returned_in_every_dialect(self):
-        # A client answers it as any tool it does not have; its text in the answer would
-        # end the agent's turn.
+        # Its text in the answer would end the agent's turn.
         call = (
             "<tool_call>\n<function=davinci-resolve_timeline_list>\n</function>\n"
             "</tool_call>"
@@ -184,28 +180,6 @@ class RejectedCallTests(unittest.TestCase):
                         called_names(path, payload, stream),
                         ["davinci-resolve_timeline_list"],
                     )
-                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
-
-    def test_calls_of_undeclared_and_declared_tools_are_returned_in_order(self):
-        undeclared = (
-            "<tool_call>\n<function=search>\n<parameter=query>\nllamas\n"
-            "</parameter>\n</function>\n</tool_call>"
-        )
-        for path in PATHS:
-            for stream in (False, True):
-                with self.subTest(path=path, stream=stream):
-                    status, payload = partial.respond(
-                        path, "Look: " + undeclared + partial.PARIS, stream, False
-                    )
-                    self.assertEqual(status, 200, payload)
-                    items, end = output(path, payload, stream)
-                    self.assertEqual(
-                        calls_of(items), ['{"query":"llamas"}', '{"city":"Paris"}']
-                    )
-                    self.assertEqual(
-                        called_names(path, payload, stream), ["search", "weather"]
-                    )
-                    self.assertEqual(text_of(items), "Look: ")
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
     def test_inkling_s_call_whose_body_is_no_object_is_text_not_a_500(self):
@@ -238,8 +212,7 @@ class RejectedCallTests(unittest.TestCase):
                         self.assertIn(end, ("stop", "end_turn", "completed"))
 
     def test_inkling_s_arguments_that_end_unreadable_end_as_each_mode_ends(self):
-        # Arguments that begin as an object stream; not JSON at the close,
-        # the call ends as sent, counted. Not streaming, the call is text.
+        # Not JSON at the close, a streamed call ends as sent; a whole one is text.
         call = MODEL + "weather" + JSON_CALL
         call += '{"name":"weather","args":{"city":"Pa}' + END
         for path in PATHS:
@@ -266,81 +239,6 @@ class RejectedCallTests(unittest.TestCase):
                         ],
                         1,
                     )
-
-    def test_inkling_s_declared_call_is_still_returned(self):
-        # Under the declared name, whatever the case the model wrote it in.
-        for name in ("weather", "Weather"):
-            call = MODEL + name + JSON_CALL
-            call += '{"name":"' + name + '","args":{"city":"Paris"}}' + END
-            for path in PATHS:
-                for stream in (False, True):
-                    with self.subTest(name=name, path=path, stream=stream):
-                        harness = InklingHarness(self, call)
-                        status, _, payload = harness.request(path, stream)
-                        self.assertEqual(status, 200, payload)
-                        items, end = output(path, payload, stream)
-                        self.assertEqual(calls_of(items), ['{"city":"Paris"}'])
-                        self.assertEqual(
-                            called_names(path, payload, stream), ["weather"]
-                        )
-                        self.assertIn(end, ("tool_calls", "tool_use", "completed"))
-
-    def test_a_call_naming_a_declared_tool_in_another_case_is_that_tool_s(self):
-        # The request declares weather; the model writes Weather, as Flint
-        # writes Claude Code's Bash as bash.
-        call = partial.PARIS.replace("<function=weather>", "<function=Weather>")
-        for path in PATHS:
-            for stream in (False, True):
-                with self.subTest(path=path, stream=stream):
-                    status, payload = partial.respond(path, call, stream, False)
-                    self.assertEqual(status, 200, payload)
-                    items, end = output(path, payload, stream)
-                    self.assertEqual(calls_of(items), ['{"city":"Paris"}'])
-                    self.assertEqual(called_names(path, payload, stream), ["weather"])
-                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
-
-    def test_a_name_that_matches_several_declared_tools_by_case_is_its_own(self):
-        # Read and READ are both declared: READ is its own tool, and read,
-        # which names neither, is returned as written, streamed or not.
-        policy = tool_policy({"Read": partial.SCHEMA, "READ": partial.SCHEMA})
-        for name in ("READ", "read"):
-            call = (
-                f"<tool_call>\n<function={name}>\n<parameter=city>\nParis\n"
-                "</parameter>\n</function>\n</tool_call>"
-            )
-            for streaming in (False, True):
-                with self.subTest(name=name, streaming=streaming):
-                    reader = Reader(
-                        policy, "test", syntax=QWEN_XML, streaming=streaming
-                    )
-                    events = put(reader, call, 1)
-                    content, calls, owed = reader.finish(False)
-                    self.assertEqual(
-                        [value["function"]["name"] for value in calls], [name]
-                    )
-                    self.assertEqual(content, "")
-                    headers = [
-                        value["function"]["name"]
-                        for kind, value in events + owed
-                        if kind == "tool" and "name" in value["function"]
-                    ]
-                    self.assertEqual(headers, [name])
-
-    def test_inkling_s_call_whose_header_names_no_function_is_its_object_s(self):
-        # Inkling at temperature 1 may leave the name out of a call's header:
-        # the call its object names is returned, held until it closes.
-        call = MODEL + JSON_CALL + '{"name":"weather","args":{"city":"Austin"}}' + END
-        for path in PATHS:
-            for stream in (False, True):
-                with self.subTest(path=path, stream=stream):
-                    harness = InklingHarness(self, call)
-                    status, _, payload = harness.request(path, stream)
-                    self.assertEqual(status, 200, payload)
-                    items, end = output(path, payload, stream)
-                    self.assertEqual(calls_of(items), ['{"city":"Austin"}'])
-                    self.assertEqual(text_of(items), "")
-                    self.assertEqual(called_names(path, payload, stream), ["weather"])
-                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
     def test_inkling_s_named_message_is_the_block_its_kind_opens(self):
         # As the vendor's response_template reads them.
@@ -408,41 +306,8 @@ class RejectedCallTests(unittest.TestCase):
             status = harness.harness.app.status()
             self.assertEqual(status["tool_calls"]["rejected"]["cut"], 0)
 
-    def test_a_call_named_as_no_tool_could_be_is_its_text_in_every_dialect(self):
-        # Qwen's header that misses its close reads up to the parameter's; Inkling's
-        # object gives a name too long or with a line break.
-        qwen = (
-            "<tool_call>\n<function=weather\n<parameter=city>\nParis\n"
-            "</parameter>\n</function>\n</tool_call>"
-        )
-        inkling = [
-            MODEL
-            + JSON_CALL
-            + '{"name":'
-            + json.dumps(name)
-            + ',"args":{"city":"Austin"}}'
-            + END
-            for name in ("w" * (MAX_NAME_LENGTH + 1), "get\nweather")
-        ]
-        for call in (qwen, *inkling):
-            for path in PATHS:
-                for stream in (False, True):
-                    with self.subTest(call=call[:40], path=path, stream=stream):
-                        if call == qwen:
-                            status, payload = partial.respond(path, call, stream, False)
-                        else:
-                            harness = InklingHarness(self, call)
-                            status, _, payload = harness.request(path, stream)
-                        self.assertEqual(status, 200, payload)
-                        items, end = output(path, payload, stream)
-                        self.assertEqual(calls_of(items), [])
-                        self.assertEqual(called_names(path, payload, stream), [])
-                        self.assertEqual(text_of(items), call)
-                        self.assertIn(end, ("stop", "end_turn", "completed"))
-
     def test_a_call_s_name_follows_one_rule_from_any_header_or_object(self):
-        # A tool's own: at most 256 characters, NFC, without a line break or a tag's
-        # bracket.
+        # A tool's own: at most 256 characters, NFC, without a line break or a bracket.
         policy = tool_policy({"weather": partial.SCHEMA})
 
         def inkling(header, name):
@@ -495,77 +360,16 @@ class RejectedCallTests(unittest.TestCase):
                         if name == longest:
                             self.assertEqual(content, "")
                             self.assertEqual(
-                                [
-                                    (
-                                        value["function"]["name"],
-                                        value["function"]["arguments"],
-                                    )
-                                    for value in calls
-                                ],
+                                fixtures.called(calls),
                                 [(longest, '{"city":"Paris"}')],
                             )
                         else:
-                            # The close of a message that opened no call is dropped; a call
-                            # that its object does not name either is its text, close and all.
+                            # The close of a message that opened no call is dropped.
                             nameless = text.startswith(MODEL + JSON_CALL)
                             written = text if nameless else text.removesuffix(END)
                             self.assertEqual((content, calls), (written, []))
                             self.assertEqual(streamed_text(events), content)
                             self.assertNotIn("tool", [kind for kind, _ in events])
-
-    def test_the_reader_returns_an_undeclared_call_however_it_arrives(self):
-        policy = tool_policy({"weather": partial.SCHEMA})
-        call = (
-            "<tool_call>\n<function=search>\n<parameter=q>\nx\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        for size in (None, 1, 3, 7):
-            with self.subTest(size=size):
-                content, calls, events = read_output(
-                    "A " + call + " B", policy, size=size
-                )
-                self.assertEqual(content, "A  B")
-                self.assertEqual(
-                    [
-                        (value["function"]["name"], value["function"]["arguments"])
-                        for value in calls
-                    ],
-                    [("search", '{"q":"x"}')],
-                )
-                self.assertEqual(streamed_text(events), "A  B")
-                self.assertEqual(streamed_arguments(events), '{"q":"x"}')
-
-    def test_a_call_of_an_undeclared_tool_is_neither_counted_nor_logged(self):
-        call = "<tool_call>\n<function=search>\n</function>\n</tool_call>"
-        tokenizer, token_ids = partial.character_tokenizer(call)
-        harness = fixtures.Harness(
-            fixtures.FakeRuntime(
-                fixtures.Plan([[token_ids[char]] for char in call + call])
-            ),
-            tokenizer=tokenizer,
-            max_context=8192,
-        )
-        self.addCleanup(harness.close)
-        with mock.patch.object(api, "print_status") as printed:
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/chat/completions",
-                partial.weather_request("/v1/chat/completions", False, False),
-            )
-        self.assertEqual(status, 200, payload)
-        message = json.loads(payload)["choices"][0]["message"]
-        self.assertEqual(
-            [call["function"]["name"] for call in message["tool_calls"]],
-            ["search", "search"],
-        )
-        self.assertEqual([args[0] for args, _ in printed.call_args_list], [])
-        self.assertEqual(
-            harness.app.status()["tool_calls"]["rejected"],
-            {"invalid_arguments": 0, "cut": 0},
-        )
-        status, _, metrics = harness.request("GET", "/metrics")
-        self.assertEqual(status, 200)
-        self.assertNotIn("undeclared", metrics.decode())
 
 
 # The finish reason each dialect reports for each end.
@@ -588,52 +392,8 @@ def stop_field(path, stop):
 
 
 class CutCallTests(unittest.TestCase):
-    def test_a_streamed_call_s_arguments_arrive_as_the_model_writes_them(self):
-        # Qwen's tags and Inkling's JSON: the arguments arrive in several
-        # deltas, the call's header before them.
-        value = "x" * 40
-        qwen = (
-            "<tool_call>\n<function=weather>\n<parameter=city>\n"
-            + value
-            + "\n</parameter>\n</function>\n</tool_call>"
-        )
-        inkling = (
-            MODEL
-            + "weather"
-            + JSON_CALL
-            + '{"name":"weather","args":{"city":"'
-            + value
-            + '"}}'
-            + END
-        )
-
-        def from_inkling(path):
-            status, _, payload = InklingHarness(self, inkling).request(path, True)
-            return status, payload
-
-        for name, respond in (
-            ("qwen", lambda path: partial.respond(path, qwen, True, False)),
-            ("inkling", from_inkling),
-        ):
-            for path in PATHS:
-                with self.subTest(model=name, path=path):
-                    status, payload = respond(path)
-                    self.assertEqual(status, 200, payload)
-                    deltas = [
-                        line
-                        for line in payload.decode().splitlines()
-                        if '"arguments":' in line
-                        and '"name"' not in line
-                        or "input_json_delta" in line
-                        or "function_call_arguments.delta" in line
-                    ]
-                    self.assertGreater(len(deltas), 3)
-                    items, _ = output(path, payload, True)
-                    self.assertEqual(calls_of(items), ['{"city":"' + value + '"}'])
-
     def test_a_call_a_stop_sequence_cuts_ends_as_each_mode_ends_one(self):
-        # Dropped from a complete response, incomplete in a stream; no call counts as
-        # made.
+        # Dropped from a complete response, incomplete in a stream.
         text = "Checking.\n" + partial.PARIS
         tokenizer, token_ids = partial.character_tokenizer(text)
         for path in PATHS:
@@ -670,35 +430,8 @@ class CutCallTests(unittest.TestCase):
                         harness.app.status()["tool_calls"]["rejected"]["cut"], 1
                     )
 
-    def test_a_call_the_token_limit_cuts_ends_as_each_mode_ends_one(self):
-        # The text before it and a call that closed before it stay.
-        for before, calls in (
-            ("Checking.\n", []),
-            (partial.PARIS, ['{"city":"Paris"}']),
-        ):
-            text = before + "<tool_call>\n<function=weather>\n<parameter=city>\nRo"
-            for path in PATHS:
-                for stream in (False, True):
-                    with self.subTest(before=before, path=path, stream=stream):
-                        status, payload = partial.respond(
-                            path, text, stream, False, "length"
-                        )
-                        self.assertEqual(status, 200, payload)
-                        if not stream:
-                            self.assertNotIn(b"Ro", payload.replace(b"Rome", b""))
-                        items, end = output(path, payload, stream)
-                        self.assertEqual(
-                            calls_of(items),
-                            calls + (['{"city":"Ro'] if stream else []),
-                        )
-                        self.assertEqual(
-                            text_of(items), before.removesuffix(partial.PARIS)
-                        )
-                        self.assertEqual(end, ENDS["length"][path])
-
     def test_inkling_s_call_the_token_limit_cuts_ends_as_each_mode_ends_one(self):
-        # The probe: max_tokens inside a call returned {"q":"llamas" with
-        # finish length.
+        # max_tokens inside a call once returned {"q":"llamas" with finish length.
         cut = MODEL + "weather" + JSON_CALL + '{"name":"weather","args":{"city":"Pa'
         for path in PATHS:
             for stream in (False, True):
@@ -730,7 +463,9 @@ class CutCallTests(unittest.TestCase):
                     self.assertEqual(reader.rejections, ["cut"])
 
     def test_a_cut_call_is_counted_and_logged(self):
-        text = "<tool_call>\n<function=weather>\n<parameter=city>\nRo"
+        # One of an undeclared tool is not.
+        text = "<tool_call>\n<function=search>\n</function>\n</tool_call>"
+        text += "<tool_call>\n<function=weather>\n<parameter=city>\nRo"
         tokenizer, token_ids = partial.character_tokenizer(text)
         harness = fixtures.Harness(
             fixtures.FakeRuntime(

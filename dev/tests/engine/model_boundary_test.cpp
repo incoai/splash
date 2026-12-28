@@ -1,4 +1,5 @@
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/Model.hpp"
 #include "model/WorkFormulas.hpp"
 
@@ -8,7 +9,6 @@
 #include <cstdlib>
 #include <exception>
 #include <functional>
-#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +19,8 @@
 using namespace splash;
 
 namespace {
+
+constexpr std::string_view testArea = "model-boundary";
 
 using splash::test::require;
 
@@ -77,7 +79,7 @@ void requireKeeps(const Command &command, std::string_view message,
   require(!model::commandViolation(limits, command.plan, command.items), message);
 }
 
-void testCommandsWithinTheLimitsBreakNoRule() {
+TEST(CommandsWithinTheLimitsBreakNoRule) {
   requireKeeps(command(WorkKind::Decode, {0, 0, 0, 0}), "a decode of four lanes broke a rule");
   requireKeeps(prefill({500, 500, 500, 548}), "four lanes within a chunk broke a rule");
   requireKeeps(prefill({1000, 4 * kChunk - 1000}, 1),
@@ -85,12 +87,12 @@ void testCommandsWithinTheLimitsBreakNoRule() {
   requireKeeps(inPasses(47, 48, 47), "the last of the most passes broke a rule");
 }
 
-void testAWideCommandBreaksTheWidth() {
+TEST(AWideCommandBreaksTheWidth) {
   requireBreaks(command(WorkKind::Decode, {0, 0, 0, 0, 0}), "batch width", "a decode of five lanes broke no rule");
   requireBreaks(prefill({1, 1, 1, 1, 1}), "batch width", "a prefill of five lanes broke no rule");
 }
 
-void testPassesTheModelDoesNotRunBreakThePassRule() {
+TEST(PassesTheModelDoesNotRunBreakThePassRule) {
   requireBreaks(inPasses(0, 0, 0), "passes", "a prefill of no passes broke no rule");
   requireBreaks(inPasses(1, 1, 1), "passes", "a pass past a prefill's passes broke no rule");
   requireBreaks(inPasses(0, 49, 0), "passes", "more passes than the model runs broke no rule");
@@ -102,7 +104,7 @@ void testPassesTheModelDoesNotRunBreakThePassRule() {
 }
 
 // A lead: whole pages of one lane's first chunk, each part past the few rows of a small command, within the first pass.
-void testALeadOutsideTheFirstPassOrChunkBreaksTheLeadRule() {
+TEST(ALeadOutsideTheFirstPassOrChunkBreaksTheLeadRule) {
   model::CommandLimits limits = kLimits;
   limits.tableLayer = 1;
   const auto led = [](std::vector<uint32_t> rows, uint32_t passes, model::PrefillLead lead) {
@@ -121,14 +123,14 @@ void testALeadOutsideTheFirstPassOrChunkBreaksTheLeadRule() {
   require(!followingPass(led({kChunk}, 2, {512, 9}).plan, 48).lead, "a second pass kept its command's lead");
 }
 
-void testRowsPastTheCommandsBreakTheRowRule() {
+TEST(RowsPastTheCommandsBreakTheRowRule) {
   requireBreaks(prefill({kChunk, kChunk, 2 * kChunk + 1}), "rows exceed", "a row past a command's broke no rule");
   requireKeeps(prefill({kChunk, kChunk, 2 * kChunk}), "a command's rows broke a rule");
   requireBreaks(prefill({kChunk + 1}), "rows exceed", "a row past a chunk broke no rule where a command holds one",
                 {.commandRows = kChunk});
 }
 
-void testTwoLanesPastAChunkBreakTheChunkRule() {
+TEST(TwoLanesPastAChunkBreakTheChunkRule) {
   requireBreaks(prefill({3000, 2000}), "run past", "two lanes past a chunk broke no rule");
   requireBreaks(prefill({kChunk - 8, 16, kChunk}), "run past",
                 "a lane of two tiles across a chunk's end and one past the next broke no rule");
@@ -136,7 +138,7 @@ void testTwoLanesPastAChunkBreakTheChunkRule() {
 
 // A chunk ends after the whole attention tiles of a lane's rows that run past it (model::chunkPartRows), and the rows
 // it leaves empty count against the command's.
-void testAChunkEndsAfterALanesWholeTiles() {
+TEST(AChunkEndsAfterALanesWholeTiles) {
   require(model::chunkPartRows(kChunk - 25, 7000) == kChunk - 32 && model::chunkPartRows(4, 8) == 0 &&
               model::chunkPartRows(100, 100) == 100,
           "a chunk did not hold a lane's whole tiles, or all its rows where they fit");
@@ -146,13 +148,13 @@ void testAChunkEndsAfterALanesWholeTiles() {
   requireKeeps(prefill({kChunk - 4, 8, kChunk}), "a lane of a tile behind 2044 rows ran past the first chunk");
 }
 
-void testALaneEndingAtAChunkDoesNotRunPastIt() {
+TEST(ALaneEndingAtAChunkDoesNotRunPastIt) {
   requireKeeps(prefill({kChunk, 3000}), "a lane ending at a chunk's end ran past it");
   requireKeeps(prefill({1000, kChunk - 1000, kChunk + 1}), "lanes ending at a chunk's end ran past it");
   requireKeeps(prefill({kChunk, kChunk, kChunk, kChunk}), "lanes of a chunk each ran past one");
 }
 
-void testStreamingLanesPastTheModelsBreakTheIndexRule() {
+TEST(StreamingLanesPastTheModelsBreakTheIndexRule) {
   requireBreaks(prefill({100, 100}, 2), "streams", "a prefill of two lanes over Index pages broke no rule");
   requireBreaks(prefill({100}, 1), "streams", "a streaming lane broke no rule where the model streams none",
                 {.commandRows = 4 * kChunk, .layers = 48, .indexPageLanes = 0});
@@ -160,7 +162,7 @@ void testStreamingLanesPastTheModelsBreakTheIndexRule() {
   requireKeeps(command(WorkKind::Decode, {0, 0, 0, 0}, 4), "a decode of four lanes over Index pages broke a rule");
 }
 
-void testTheFirstRuleBrokenIsNamed() {
+TEST(TheFirstRuleBrokenIsNamed) {
   requireBreaks(prefill({kChunk, kChunk, kChunk, kChunk, kChunk}), "batch width",
                 "a wide command of too many rows did not break the width first");
   Command rows = prefill({3000, 6000});
@@ -189,7 +191,7 @@ uint64_t pairsByRow(const model::AttentionReach &reach, uint64_t position, uint3
 constexpr std::array<uint64_t, 9> kPositions{0, 1, 127, 128, 2047, 2048, 2111, 2112, 64000};
 constexpr std::array<uint32_t, 6> kRows{1, 63, 64, 129, 500, kChunk};
 
-void testDenseAttentionPairsAreEveryRowsKeys() {
+TEST(DenseAttentionPairsAreEveryRowsKeys) {
   for (const uint64_t position : kPositions)
     for (const uint32_t rows : kRows)
       require(model::denseAttentionPairs(position, rows) == rows * position + uint64_t{rows} * (rows + 1) / 2 &&
@@ -197,7 +199,7 @@ void testDenseAttentionPairsAreEveryRowsKeys() {
               "dense attention pairs are not every row's keys");
 }
 
-void testAWindowedLayerSaturatesAtItsWindow() {
+TEST(AWindowedLayerSaturatesAtItsWindow) {
   const model::AttentionReach window{.windowTokens = 128};
   require(model::attentionPairs(window, 0, 128) == 128 * 129 / 2,
           "rows within the window did not attend every key");
@@ -210,7 +212,7 @@ void testAWindowedLayerSaturatesAtItsWindow() {
               "windowed attention pairs are not each row's window");
 }
 
-void testABlockSparseLayerSaturatesAtTheSelectionAndTail() {
+TEST(ABlockSparseLayerSaturatesAtTheSelectionAndTail) {
   const model::AttentionReach sparse{.denseHistoryTokens = 2048, .selectedTokens = 512, .blockTokens = 64};
   require(model::attentionPairs(sparse, 0, kChunk) == model::denseAttentionPairs(0, kChunk),
           "rows within the dense history did not attend every key");
@@ -256,7 +258,7 @@ public:
 };
 
 // The default work has no layers: its one layer's pairs are every lane's dense pairs.
-void testTheDefaultLayerPairsAreDense() {
+TEST(TheDefaultLayerPairsAreDense) {
   DefaultModel target;
   const std::array<model::PrefillLane, 2> lanes{{{.position = 70'000, .rows = 1000}, {.position = 300, .rows = 1048}}};
   const uint64_t whole = target.prefillWork(lanes).layerAttentionPairs;
@@ -271,7 +273,7 @@ void testTheDefaultLayerPairsAreDense() {
 
 // The tokens forced after a row are its pairs' in order, past the selection that begins them: none where another token
 // was selected or nothing more is forced.
-void testForcedTokensFollowTheSelectionThatBeginsThem() {
+TEST(ForcedTokensFollowTheSelectionThatBeginsThem) {
   const std::vector<uint32_t> forced{0, 7, 2, 40, 2, 41, 2, 42, 3, 50};
   require(model::forcedAfter(forced, 2, 40) == std::vector<uint32_t>{41, 42},
           "a row's forced tokens past its selection are not its pairs' in order");
@@ -283,27 +285,4 @@ void testForcedTokensFollowTheSelectionThatBeginsThem() {
 
 } // namespace
 
-int main() {
-  try {
-    testCommandsWithinTheLimitsBreakNoRule();
-    testAWideCommandBreaksTheWidth();
-    testPassesTheModelDoesNotRunBreakThePassRule();
-    testALeadOutsideTheFirstPassOrChunkBreaksTheLeadRule();
-    testRowsPastTheCommandsBreakTheRowRule();
-    testTwoLanesPastAChunkBreakTheChunkRule();
-    testAChunkEndsAfterALanesWholeTiles();
-    testALaneEndingAtAChunkDoesNotRunPastIt();
-    testStreamingLanesPastTheModelsBreakTheIndexRule();
-    testTheFirstRuleBrokenIsNamed();
-    testDenseAttentionPairsAreEveryRowsKeys();
-    testAWindowedLayerSaturatesAtItsWindow();
-    testABlockSparseLayerSaturatesAtTheSelectionAndTail();
-    testTheDefaultLayerPairsAreDense();
-    testForcedTokensFollowTheSelectionThatBeginsThem();
-    std::cout << "model boundary tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "model boundary tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("model-boundary", argc, argv); }

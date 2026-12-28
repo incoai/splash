@@ -12,6 +12,7 @@ from dev.tests.server_fixtures import (
     Plan,
     anthropic_body,
     chat_body,
+    function_tool,
     next_sse_data,
     responses_body,
 )
@@ -84,8 +85,7 @@ class StreamKeepaliveTests(HarnessTestCase):
                 with mock.patch.object(api, "SSE_KEEPALIVE_SECONDS", 0.02):
                     connection, response = harness.open_stream(path, body)
                     try:
-                        # A comment until the request starts, then a chunk
-                        # that adds nothing.
+                        # A comment until the start, then a chunk that adds nothing.
                         self.assertEqual(response.readline(), b": splash-keepalive\n")
                         plan.start_release.set()
                         chunk = json.loads(next_sse_data(response))
@@ -234,7 +234,7 @@ class StreamKeepaliveTests(HarnessTestCase):
             "required": ["questions"],
         }
         _, policy = tool_schema.normalize_tools(
-            [{"type": "function", "function": {"name": "ask", "parameters": schema}}],
+            [function_tool("ask", parameters=schema)],
             "required",
             False,
         )
@@ -281,8 +281,7 @@ class StreamKeepaliveTests(HarnessTestCase):
                 on_tool_delta=handler.sse,
                 on_idle=handler.sse_keepalive,
             ).tool_calls
-        # All native events were immediately available, but the JSON array
-        # remained buffered across several heartbeat periods.
+        # The JSON array stays buffered across several heartbeat periods.
         self.assertGreaterEqual(snapshots[-3].count(b": splash-keepalive"), 3)
         self.assertNotIn(b"questions", snapshots[-3])
         self.assertEqual(

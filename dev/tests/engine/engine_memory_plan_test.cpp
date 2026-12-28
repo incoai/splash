@@ -4,10 +4,10 @@
 #include "engine/MemoryPlan.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
 #include "TestModel.hpp"
+#include "TestRegistry.hpp"
 
 #include <array>
 #include <cstdlib>
-#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -15,10 +15,11 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::require;
+constexpr std::string_view testArea = "memory-plan";
 
 DeviceCapabilities device(uint64_t workingSet = 12 * kGiB) {
   DeviceCapabilities result;
@@ -46,7 +47,7 @@ uint64_t budgetPages(const EngineMemoryBreakdown &budget) {
          (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
 }
 
-void testUnifiedElasticBudget() {
+TEST(UnifiedElasticBudget) {
   EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
   const auto &budget = plan.breakdown();
   require(budget.kvPageTokens == 32 && budget.maximumBatchWidth == 4 &&
@@ -84,7 +85,7 @@ void testUnifiedElasticBudget() {
           "memory status did not name the working-set margin");
 }
 
-void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
+TEST(AContextCappedForTheScratchItLacksIsBoundByMemory) {
   ModelMemoryProfile profile = model();
   const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
   require(whole.maximumContextTokens() > 131'072, "the profile's plan does not hold more than 128K of its window");
@@ -103,7 +104,7 @@ void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
           "the memory plan in /status does not name memory as the bound of a context capped for the scratch: " + json);
 }
 
-void testAnAskedContextBoundsThePlan() {
+TEST(AnAskedContextBoundsThePlan) {
   ModelMemoryProfile profile = model();
   const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
   profile.requestedContextTokens = 65'536;
@@ -127,7 +128,7 @@ void testAnAskedContextBoundsThePlan() {
           "a plan asked for more than memory holds was not bound by memory");
 }
 
-void testTheContextBesideMoreIsTheCapacityLessWhatItTakes() {
+TEST(TheContextBesideMoreIsTheCapacityLessWhatItTakes) {
   ModelMemoryProfile windowed = model();
   windowed.targetKvLayout = {49, 4, 128, kv::Format::Int8, 0, false, 512, 0xffffull};
   for (const ModelMemoryProfile &profile : {model(), windowed}) {
@@ -146,7 +147,7 @@ void testTheContextBesideMoreIsTheCapacityLessWhatItTakes() {
   }
 }
 
-void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
+TEST(TheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne) {
   const EngineMemoryPlan roomy = test::requireMemoryPlan(device(), model());
   const EngineMemoryBreakdown &automatic = roomy.breakdown();
   EngineMemoryPlan tight = test::requireMemoryPlan(
@@ -177,7 +178,7 @@ void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
   }
 }
 
-void testTypicalContextsRunTheRequestsThatFit() {
+TEST(TypicalContextsRunTheRequestsThatFit) {
   EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
   const EngineMemoryBreakdown &budget = plan.breakdown();
   const uint32_t width = budget.maximumBatchWidth;
@@ -206,7 +207,7 @@ void testTypicalContextsRunTheRequestsThatFit() {
   typicalHold(16384);
 }
 
-void testBf16BudgetAndStatus() {
+TEST(Bf16BudgetAndStatus) {
   auto profile = model();
   profile.targetKvLayout.format = kv::Format::BFloat16;
   const auto bf16 = test::requireMemoryPlan(device(), profile);
@@ -233,7 +234,7 @@ void testBf16BudgetAndStatus() {
 
 // The memory status names the recurrent state's format, and a profile without
 // one is refused.
-void testStateFormatStatus() {
+TEST(StateFormatStatus) {
   auto profile = model();
   profile.stateFormat = ops::GdnStateFormat::BFloat16;
   require(test::jsonOf(test::requireMemoryPlan(device(), profile)).find("\"state_format\":\"bf16\"") !=
@@ -247,7 +248,7 @@ void testStateFormatStatus() {
 
 // The minimum holds the KV runway, the whole smallest extents that hold the
 // pages startup warmup runs on: two of the 27B's 32-page BF16 extents.
-void testMinimumHoldsTheWarmupRunway() {
+TEST(MinimumHoldsTheWarmupRunway) {
   auto profile = model();
   profile.targetKvLayout.format = kv::Format::BFloat16;
   require(profile.targetKvLayout.minimumExtentPages() == 32,
@@ -265,7 +266,7 @@ void testMinimumHoldsTheWarmupRunway() {
 
 // The pre-load fit check and the plan share one minimum: the fixed bytes,
 // one lane's state and the KV runway.
-void testMinimumRequiredBytesIsThePlans() {
+TEST(MinimumRequiredBytesIsThePlans) {
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
     ModelMemoryProfile profile = model();
     profile.targetKvLayout.format = format;
@@ -280,7 +281,7 @@ void testMinimumRequiredBytesIsThePlans() {
           "an overflowing minimum was not refused");
 }
 
-void testUserCeilingAndFailure() {
+TEST(UserCeilingAndFailure) {
   EngineMemoryPlan automatic = test::requireMemoryPlan(device(), model());
   const uint64_t ceiling =
       automatic.breakdown().minimumRequiredBytes + 64 * kMiB;
@@ -301,7 +302,7 @@ void testUserCeilingAndFailure() {
 }
 
 // So that a lone request still reaches the advertised context.
-void testDiskTierStateStagingIsBudgeted() {
+TEST(DiskTierStateStagingIsBudgeted) {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
   ModelMemoryProfile tiered = model();
   // One Qwen3.8-27B state (docs/server.md, SSD cache).
@@ -341,7 +342,7 @@ void testDiskTierStateStagingIsBudgeted() {
           "a plan without the disk tier reported state staging");
 }
 
-void testNeuralEngineSplitIsBudgeted() {
+TEST(NeuralEngineSplitIsBudgeted) {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
   ModelMemoryProfile split = model();
   // Qwen3.8-27B's split at the M6's share (docs/internals.md, Neural Engine prefill).
@@ -362,7 +363,7 @@ void testNeuralEngineSplitIsBudgeted() {
 }
 
 // Host memory, which the KV cache gives up.
-void testStreamedTableIsBudgeted() {
+TEST(StreamedTableIsBudgeted) {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
   ModelMemoryProfile streamed = model();
   const uint64_t cache = 2 * kGiB;
@@ -381,7 +382,7 @@ void testStreamedTableIsBudgeted() {
 
 // The pipeline and runtime reserves are the model constants rather than part
 // of a model's plan, and a model's plan without one of its arenas is refused.
-void testReservesAreTheModelConstants() {
+TEST(ReservesAreTheModelConstants) {
   const EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
   require(plan.breakdown().pipelineReserveBytes == model::kPipelineReserveBytes &&
               plan.breakdown().runtimeOverheadReserveBytes ==
@@ -397,7 +398,7 @@ void testReservesAreTheModelConstants() {
           "a model plan without its decode arena was accepted");
 }
 
-void testHardBudgetBoundaries() {
+TEST(HardBudgetBoundaries) {
   require(EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 0, 16 * kGiB) == 11 * kGiB &&
               EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 8 * kGiB, 16 * kGiB) ==
                   8 * kGiB &&
@@ -414,7 +415,7 @@ void testHardBudgetBoundaries() {
 }
 
 // iogpu.wired_limit_mb can raise the recommendation past 90% of the Mac's memory; an explicit --max-memory may use it.
-void testTheAutomaticBudgetLeavesATenthUnwired() {
+TEST(TheAutomaticBudgetLeavesATenthUnwired) {
   constexpr uint64_t memory = 128 * kGiB, raised = 124'518ULL << 20;
   const uint64_t recommended = raised - EngineMemoryPolicy::workingSetMarginBytes(raised);
   require(EngineMemoryPolicy::hardBudgetBytes(raised, 0, memory) == memory - memory / 100 * 10,
@@ -438,7 +439,7 @@ void testTheAutomaticBudgetLeavesATenthUnwired() {
             std::string("the unwired floor changed the budget of the ") + each.mac);
 }
 
-void testModelProvidedKvGeometry() {
+TEST(ModelProvidedKvGeometry) {
   ModelMemoryProfile compact = model();
   compact.name = "compact-test-model";
   compact.targetKvLayout = {10, 2, 256};
@@ -457,7 +458,7 @@ void testModelProvidedKvGeometry() {
 }
 
 // Flint: 81 blocks whole (a window of 16, a chunk of 64 and one), then base pages alone of its 14 unwindowed layers.
-void testWindowedKvCostsItsFloorWhole() {
+TEST(WindowedKvCostsItsFloorWhole) {
   constexpr uint64_t windowedLayers = [] {
     uint64_t layers = (uint64_t{1} << 48) - 4;
     for (uint32_t layer = 5; layer < 48; layer += 4)
@@ -512,7 +513,7 @@ void testWindowedKvCostsItsFloorWhole() {
 }
 
 // The size that leaves the fewest pages over, the nearest to 128 MiB on a tie, never a multiple of a smaller one.
-void testExtentSizeFollowsThePool() {
+TEST(ExtentSizeFollowsThePool) {
   ModelMemoryProfile compact = model();
   compact.targetKvLayout = {10, 2, 256};
   compact.footprint.visionWeightsBytes = 0;
@@ -678,7 +679,7 @@ StreamedMemoryPlan requirePlan(const StreamedMemoryInputs &inputs) {
 }
 
 // A verify block's 16 rows x 512 blocks and 8 rows' spare a layer, in whole extents: 585 MiB.
-void testHotBlockCacheIsDefinedOnce() {
+TEST(HotBlockCacheIsDefinedOnce) {
   const model::SparseKvShape shape = test::sparseKvShape();
   require(shape.laneSlots() == 8'192 && shape.requiredSlots(0) == 0 && shape.requiredSlots(1) == 12'288 &&
               shape.requiredSlots(4) == 36'864,
@@ -700,7 +701,7 @@ void testHotBlockCacheIsDefinedOnce() {
 
 // The floors first, then the table's share and the KV of 64K tokens; the experts take the rest. Only the M5 Pro, whose
 // experts load whole, has room for a second staging buffer.
-void testFlashNextOnTheThreeMacs() {
+TEST(FlashNextOnTheThreeMacs) {
   const uint64_t page = test::sparseKvLayout().bytesPerModelPage();
   for (const Mac &mac : kMacs) {
     const StreamedMemoryInputs inputs = kFlashNext.inputs(mac);
@@ -744,7 +745,7 @@ void testFlashNextOnTheThreeMacs() {
 }
 
 // The rows of a table that streams leave the room of one cached state, where they hold it above the smallest store.
-void testARowCacheLeavesOneCachedStatesRoom() {
+TEST(ARowCacheLeavesOneCachedStatesRoom) {
   StreamedMemoryInputs in = kFlashNext.inputs(kM5Pro);
   in.tierWritable = false;
   in.requestedContextTokens = 8'000;
@@ -763,8 +764,8 @@ void testARowCacheLeavesOneCachedStatesRoom() {
   }
 }
 
-// testArenasFollowWhatStreams has a table no larger than its share, which loads whole.
-void testAutoStreamsTheTableWhereMemoryHoldsIt() {
+// ArenasFollowWhatStreams has a table no larger than its share, which loads whole.
+TEST(AutoStreamsTheTableWhereMemoryHoldsIt) {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kM5Pro);
   inputs.hardBudgetBytes = 192 * kGiB;
   const StreamedMemoryPlan automatic = requirePlan(inputs);
@@ -774,7 +775,7 @@ void testAutoStreamsTheTableWhereMemoryHoldsIt() {
   require(!requirePlan(inputs).tableBytes, "--ple-memory off streamed Flash-Next's table");
 }
 
-void testSpillAllowanceFollowsASmallerRequestedContext() {
+TEST(SpillAllowanceFollowsASmallerRequestedContext) {
   const uint64_t page = test::sparseKvLayout().bytesPerModelPage();
   StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
   inputs.requestedContextTokens = 16'384;
@@ -787,7 +788,7 @@ void testSpillAllowanceFollowsASmallerRequestedContext() {
           "Flash-Next with a 16K context kept more than 16K tokens resident beside its experts");
 }
 
-void testDense35BKeepsMainsPlan() {
+TEST(Dense35BKeepsMainsPlan) {
   const std::tuple<Mac, Target, uint32_t, uint64_t> pinned[] = {
       {kM6, k35BQ2, 237'553, 237'568}, {kStudio, k35BQ4, 262'144, 352'256}, {kM5Pro, k35BQ4, 262'144, 2'785'280}};
   for (const auto &[mac, target, context, capacityTokens] : pinned) {
@@ -803,7 +804,7 @@ void testDense35BKeepsMainsPlan() {
 }
 
 // From 1,023 to 1,024 pages, 256 and 512 give the same capacity: the first allocation must not double.
-void testVisionRetainsTheSmallerAllocationAtATie() {
+TEST(VisionRetainsTheSmallerAllocationAtATie) {
   ModelMemoryProfile profile = model();
   profile.targetKvLayout = {10, 2, 256};
   const auto page = profile.targetKvLayout.bytesPerModelPage() + 32 * model::kLookupIndexTokenBytes;
@@ -818,7 +819,7 @@ void testVisionRetainsTheSmallerAllocationAtATie() {
 }
 
 // A larger budget's pool may take extents that leave more over beside an image, yet no request may hold less for it.
-void testCapacityBesideImagesNeverFallsWithMoreMemory() {
+TEST(CapacityBesideImagesNeverFallsWithMoreMemory) {
   kv::Layout indexed = test::sparseKvLayout();
   indexed.attentionLayers = 10;
   const uint64_t scratch = model::ExecutionLimits::speculativeScratchTokens;
@@ -892,7 +893,7 @@ void testCapacityBesideImagesNeverFallsWithMoreMemory() {
 }
 
 // Not in those a pool of the smaller room would take, which would admit an image prompt whose KV then fails.
-void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
+TEST(WhatARequestHoldsBesideMoreIsCountedInThePoolsExtents) {
   const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
   const EngineMemoryBreakdown &budget = plan.breakdown();
   auto text = k35BQ2.profile();
@@ -941,7 +942,7 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
 }
 
 // Where memory bounds the context, the plan also names what four lanes would leave.
-void testEightLanesArePlannedAsEight() {
+TEST(EightLanesArePlannedAsEight) {
   constexpr uint64_t kDecode = k35BFourLanesDecode, kPrefill = 1'015'808;
   for (const auto &[mac, target, costs] : {std::tuple{kM6, k35BQ2, true}, {kStudio, k35BQ4, false}}) {
     const EngineMemoryPlan four = test::requireMemoryPlan(deviceOf(mac), target.profile());
@@ -974,7 +975,7 @@ void testEightLanesArePlannedAsEight() {
 }
 
 // Against a plan that charges the GDN decode tape in the arena, two slots a lane, none may serve less.
-void testRunningCellsHoldWhatTheArenaHeld() {
+TEST(RunningCellsHoldWhatTheArenaHeld) {
   constexpr uint64_t kSlot = 30 * 461'824;
   for (const auto &[mac, target] : {std::pair{kM6, k35BQ2}, {kStudio, k35BQ4}})
     for (const uint32_t lanes : {4U, 8U, 16U, 32U, 64U}) {
@@ -1006,7 +1007,7 @@ void testRunningCellsHoldWhatTheArenaHeld() {
 }
 
 // Up to the context at which the experts just load whole; a token more streams them.
-void testDenseExplicitContextKeepsMainsExperts() {
+TEST(DenseExplicitContextKeepsMainsExperts) {
   ModelMemoryProfile withoutStaging = k35BQ2.profile();
   withoutStaging.footprint.stateStagingBytes = 0;
   const uint32_t beside = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile()).maximumContextTokens(),
@@ -1027,7 +1028,7 @@ void testDenseExplicitContextKeepsMainsExperts() {
 
 // A dense target's explicit context is its KV allowance: where the experts
 // loaded whole leave less, they stream, and the plan then holds the context.
-void testDenseExplicitContextStreamsExperts() {
+TEST(DenseExplicitContextStreamsExperts) {
   StreamedMemoryInputs inputs = k35BQ2.inputs(kM6);
   inputs.requestedContextTokens = 262'144;
   const StreamedMemoryPlan plan = requirePlan(inputs);
@@ -1053,7 +1054,7 @@ void testDenseExplicitContextStreamsExperts() {
           "streaming experts did not keep exactly the first 64K tokens resident");
 }
 
-void testAWindowedRequestGetsItsKvAndTheExpertsTheRest() {
+TEST(AWindowedRequestGetsItsKvAndTheExpertsTheRest) {
   constexpr uint64_t windowedLayers = [] {
     uint64_t layers = (uint64_t{1} << 48) - 4;
     for (uint32_t layer = 5; layer < 48; layer += 4)
@@ -1138,7 +1139,7 @@ const CappedTarget kInkling2Mini{
     19'222, 8'192, 4'571'136, 5'016'907};
 
 // Else the K/V reaches its capacity only with no cached state held. The experts give the room.
-void testCachedStatesKeepTheirRoomBesideAnExactKv() {
+TEST(CachedStatesKeepTheirRoomBesideAnExactKv) {
   for (const auto &[capped, states, capacityPages] : {std::tuple{kFlint, 16u, 768u}, {kInkling2Mini, 10u, 1'600u}}) {
     const Target &target = capped.target;
     std::string refusal;
@@ -1165,7 +1166,7 @@ void testCachedStatesKeepTheirRoomBesideAnExactKv() {
 }
 
 // At caps a slot of the store apart, 300 MiB either way.
-void testAStreamedRequestIsServedTheContextItAsked() {
+TEST(AStreamedRequestIsServedTheContextItAsked) {
   for (const CappedTarget &capped : {kFlint, kInkling2Mini}) {
     const uint64_t setting = capped.capMiB * kMiB;
     uint32_t served = 0, refused = 0;
@@ -1189,7 +1190,7 @@ void testAStreamedRequestIsServedTheContextItAsked() {
 }
 
 // Across the budgets where the experts turn from streamed to whole.
-void testDense35BContextGrowsWithTheBudget() {
+TEST(Dense35BContextGrowsWithTheBudget) {
   const std::tuple<Mac, Target, uint64_t> sweeps[] = {{kM6, k35BQ2, 12 * kGiB}, {kStudio, k35BQ4, 20 * kGiB}};
   for (const auto &[mac, target, lowest] : sweeps) {
     uint32_t previous = 0;
@@ -1212,7 +1213,7 @@ void testDense35BContextGrowsWithTheBudget() {
 }
 
 // Each plan is the one made with the arenas of what it streams.
-void testArenasFollowWhatStreams() {
+TEST(ArenasFollowWhatStreams) {
   const auto same = [](const StreamedMemoryPlan &plan, const StreamedMemoryPlan &other) {
     return plan.expertBytes == other.expertBytes && plan.tableBytes == other.tableBytes &&
            plan.spill.floorBytes == other.spill.floorBytes;
@@ -1245,7 +1246,7 @@ void testArenasFollowWhatStreams() {
 }
 
 // An explicit size is the store's cap and floor both; the hot cache's target comes out of the experts.
-void testOverridesAndRefusals() {
+TEST(OverridesAndRefusals) {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   const StreamedMemoryPlan automaticExperts = requirePlan(inputs);
   require(automaticExperts.expertBytes > 12 * kGiB, "Flash-Next's automatic store on the Studio is not above 12 GiB");
@@ -1330,7 +1331,7 @@ void testOverridesAndRefusals() {
           "floors beyond the budget were planned");
 }
 
-void testSpillNeedsATierAndRoom() {
+TEST(SpillNeedsATierAndRoom) {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   inputs.tierWritable = false;
   require(!requirePlan(inputs).spill.enabled, "a target spilled without an SSD cache that takes writes");
@@ -1350,7 +1351,7 @@ void testSpillNeedsATierAndRoom() {
 }
 
 // The added arenas come out of the experts; where the floors no longer fit beside them, the plan does not spill.
-void testSpillHoldsTheArenasOfASpillingRuntime() {
+TEST(SpillHoldsTheArenasOfASpillingRuntime) {
   constexpr uint64_t kExtra = 256 * kMiB;
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   const StreamedMemoryPlan resident = requirePlan(inputs);
@@ -1380,7 +1381,7 @@ void testSpillHoldsTheArenasOfASpillingRuntime() {
 }
 
 // A relaunch keeps its first engine's context.
-void testDiskBoundsTheSpilledContext() {
+TEST(DiskBoundsTheSpilledContext) {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   inputs.activeLimitBytes = 4 * inputs.stateSlotBytes + 1'000 * inputs.kvSlotBytes;
   const StreamedMemoryPlan plan = requirePlan(inputs);
@@ -1405,7 +1406,7 @@ void testDiskBoundsTheSpilledContext() {
 }
 
 // Where the hot cache's floor or target holds it already, or no store binds, and it comes out of resident KV.
-void testSecondStagingBufferOnlyWhereFree() {
+TEST(SecondStagingBufferOnlyWhereFree) {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
   inputs.hardBudgetBytes = 14 * kGiB;
   const StreamedMemoryPlan tight = requirePlan(inputs);
@@ -1438,7 +1439,7 @@ void testSecondStagingBufferOnlyWhereFree() {
           "Flash-Next on the M5 Pro under --max-memory 44G, its experts whole, did not stage in two buffers");
 }
 
-void testServedPlanStagesAsTheSizedPlan() {
+TEST(ServedPlanStagesAsTheSizedPlan) {
   const auto servedOf = [](const StreamedMemoryInputs &inputs, const StreamedMemoryPlan &sized) {
     StreamedMemoryInputs served = inputs;
     served.experts.setting = sized.expertBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, sized.expertBytes}
@@ -1456,7 +1457,7 @@ void testServedPlanStagesAsTheSizedPlan() {
 }
 
 // The chunks above the floor are among the fixed bytes, so that context and KV are the limit's.
-void testPlanSetsTheStoresFloor() {
+TEST(PlanSetsTheStoresFloor) {
   const StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
   const StreamedMemoryPlan spilling = requirePlan(inputs);
   require(spilling.spill.enabled && spilling.expertBytes && spilling.expertFloorShare == 1.0 &&
@@ -1501,7 +1502,7 @@ void testPlanSetsTheStoresFloor() {
           "the store's chunks above its floor moved the context or the KV the plan holds");
 }
 
-void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
+TEST(ASpilledContextCappedForTheScratchItLacksIsBoundByMemory) {
   const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(kM6));
   ModelMemoryProfile profile = kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
   profile.footprint.runtime.shardedSelection = false;
@@ -1517,7 +1518,7 @@ void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
               ", disk " + std::to_string(bounds.disk) + ", window " + std::to_string(bounds.window) + ")");
 }
 
-void testEnginePlanServesTheSpilledContext() {
+TEST(EnginePlanServesTheSpilledContext) {
   for (const Mac &mac : kMacs) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
     const EngineMemoryPlan plan = test::requireMemoryPlan(
@@ -1547,7 +1548,7 @@ void testEnginePlanServesTheSpilledContext() {
 
 // Resident while its KV fits, else spilled where that takes less memory, else it waits. Flash-Next's readers take more
 // than spilling saves; with rows that select 64 blocks a third request runs.
-void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
+TEST(SpillingTypicalRequestsArePlacedAsAdmissionPlacesThem) {
   for (const Mac &mac : kMacs) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
     EngineMemoryPlan plan = test::requireMemoryPlan(
@@ -1599,7 +1600,7 @@ void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
 
 // No start holds such a KV in memory, so beside its floor, index and readers the lanes whose states fit run. The
 // context and the bytes named for one more each just hold it.
-void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
+TEST(ASpillingTargetRunsItsLanesBesideTheServedContextsFloor) {
   const auto profileOn = [](const Mac &mac) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
     return kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
@@ -1642,7 +1643,7 @@ void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
 }
 
 // Each plan counts beside its own whole context.
-void testAPlanWithMoreScratchRunsAsManyOrFewer() {
+TEST(APlanWithMoreScratchRunsAsManyOrFewer) {
   Target target = kFlashNext;
   target.window = 262'144;
   target.stagingBytes = 35'586'048;
@@ -1675,7 +1676,7 @@ void testAPlanWithMoreScratchRunsAsManyOrFewer() {
 }
 
 // In whole extents beside the state and what a spilling target holds from its start (KvSpillPlan::heldBytes).
-void testResidentContextIsWhatALoneStartTakes() {
+TEST(ResidentContextIsWhatALoneStartTakes) {
   const kv::Layout layout = test::sparseKvLayout();
   for (const Mac &mac : {kStudio, kM5Pro}) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
@@ -1699,7 +1700,7 @@ void testResidentContextIsWhatALoneStartTakes() {
 }
 
 // "asked" only for a context that the plan holds.
-void testContextBoundNames() {
+TEST(ContextBoundNames) {
   const ContextBounds asked{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 1'010'000,
                             .asked = 262'144};
   require(ContextBounds{.window = 262'144, .resident = 300'000}.bound() == std::string_view("model") &&
@@ -1720,7 +1721,7 @@ void testContextBoundNames() {
 
 } // namespace
 
-void testDeviceValidationNamesTheMacosFloor() {
+TEST(DeviceValidationNamesTheMacosFloor) {
   require(!device().validationError(),
           "the reference device reported a validation error");
   DeviceCapabilities older = device();
@@ -1745,7 +1746,7 @@ void testDeviceValidationNamesTheMacosFloor() {
 }
 
 // The widest kernels dispatch threadgroups of 1024 threads.
-void testDeviceValidationNamesTheThreadgroupWidth() {
+TEST(DeviceValidationNamesTheThreadgroupWidth) {
   DeviceCapabilities narrow = device();
   narrow.maxThreadgroupWidth = 512;
   require(narrow.validationError().value_or("") ==
@@ -1753,7 +1754,7 @@ void testDeviceValidationNamesTheThreadgroupWidth() {
           "512-thread threadgroups were not refused for their width");
 }
 
-void testDeviceValidationMessageNamesWhatTheMacHas() {
+TEST(DeviceValidationMessageNamesWhatTheMacHas) {
   require(!device().validationMessage(),
           "the reference device has a validation message");
   const std::string needs =
@@ -1775,67 +1776,4 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
-int main() {
-  try {
-    testUnifiedElasticBudget();
-    testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
-    testAContextCappedForTheScratchItLacksIsBoundByMemory();
-    testAnAskedContextBoundsThePlan();
-    testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
-    testTypicalContextsRunTheRequestsThatFit();
-    testBf16BudgetAndStatus();
-    testStateFormatStatus();
-    testMinimumHoldsTheWarmupRunway();
-    testMinimumRequiredBytesIsThePlans();
-    testUserCeilingAndFailure();
-    testDiskTierStateStagingIsBudgeted();
-    testNeuralEngineSplitIsBudgeted();
-    testStreamedTableIsBudgeted();
-    testReservesAreTheModelConstants();
-    testHardBudgetBoundaries();
-    testTheAutomaticBudgetLeavesATenthUnwired();
-    testModelProvidedKvGeometry();
-    testWindowedKvCostsItsFloorWhole();
-    testVisionRetainsTheSmallerAllocationAtATie();
-    testCapacityBesideImagesNeverFallsWithMoreMemory();
-    testExtentSizeFollowsThePool();
-    testHotBlockCacheIsDefinedOnce();
-    testFlashNextOnTheThreeMacs();
-    testARowCacheLeavesOneCachedStatesRoom();
-    testAutoStreamsTheTableWhereMemoryHoldsIt();
-    testSpillAllowanceFollowsASmallerRequestedContext();
-    testDense35BKeepsMainsPlan();
-    testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents();
-    testEightLanesArePlannedAsEight();
-    testRunningCellsHoldWhatTheArenaHeld();
-    testDenseExplicitContextKeepsMainsExperts();
-    testDenseExplicitContextStreamsExperts();
-    testAWindowedRequestGetsItsKvAndTheExpertsTheRest();
-    testCachedStatesKeepTheirRoomBesideAnExactKv();
-    testAStreamedRequestIsServedTheContextItAsked();
-    testDense35BContextGrowsWithTheBudget();
-    testArenasFollowWhatStreams();
-    testOverridesAndRefusals();
-    testSpillNeedsATierAndRoom();
-    testSpillHoldsTheArenasOfASpillingRuntime();
-    testDiskBoundsTheSpilledContext();
-    testSecondStagingBufferOnlyWhereFree();
-    testServedPlanStagesAsTheSizedPlan();
-    testPlanSetsTheStoresFloor();
-    testEnginePlanServesTheSpilledContext();
-    testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem();
-    testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
-    testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
-    testAPlanWithMoreScratchRunsAsManyOrFewer();
-    testResidentContextIsWhatALoneStartTakes();
-    testContextBoundNames();
-    testDeviceValidationNamesTheMacosFloor();
-    testDeviceValidationNamesTheThreadgroupWidth();
-    testDeviceValidationMessageNamesWhatTheMacHas();
-    std::cout << "elastic memory plan tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "elastic memory plan tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("memory-plan", argc, argv); }

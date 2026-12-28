@@ -1,5 +1,4 @@
-"""A conversation's next prompt holds the tokens the model generated for its
-replies (replies.GeneratedTurns), so that it extends the cached KV."""
+"""A next prompt holds the tokens the model generated."""
 
 import json
 import tempfile
@@ -30,8 +29,7 @@ CALL_IN_REASONING = CALL | {"content": ""}
 
 
 class Conversation:
-    """With a model that splits its replies otherwise than the tokenizer and ends its
-    thinking with a space and a line break."""
+    """A model that splits its replies otherwise than the tokenizer does."""
 
     def __init__(self, case, family, path=None, messages=HEAD, **request):
         self.family, self.path, self.messages = family, path, list(messages)
@@ -80,8 +78,7 @@ class Conversation:
         return tokens
 
     def turn(self, message=ANSWER, **changes):
-        """The model says `message`, which the client sends back with its
-        `changes`: the turn's prompt, and the tokens the model then holds."""
+        """The model says `message`, which the client sends back with its `changes`."""
         tokens = self.generated(message)
         self.runtime.plans.append(Plan([tokens]))
         status, _, body = self.harness.request(
@@ -252,12 +249,10 @@ class GeneratedTurnsTests(HarnessTestCase):
             with self.subTest(self.family.name):
                 conversation = Conversation(self, self.family, messages=LONG)
                 _, held = conversation.turn(CALL)
-                status, _, body = conversation.harness.request(
-                    "POST",
+                conversation.harness.post(
                     "/v1/chat/completions/count_tokens",
                     conversation.request | {"messages": conversation.messages[:-1]},
                 )
-                self.assertEqual(status, 200, body)
                 self.assert_extends(conversation, held)
 
     def test_a_file_a_power_cut_or_another_version_left_starts_again(self):

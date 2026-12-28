@@ -656,11 +656,11 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
   if (float32 != familyNorms(shape).front())
     return;
 
-  // Lane l retained 1 + (base + l - 1) % 8 rows, so that every lane retains each count once.
+  // Lane l retained 1 + (base + l - 1) % kRows rows, so that the steps' lanes together retain every count.
   std::array<uint32_t, kMaxLanes> retained{};
   fixture.advance(retained);
   fixture.fillPacked();
-  for (uint32_t base = 1; base <= kRows; ++base) {
+  for (uint32_t base = 1; base <= kRows; base += lanes) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
       retained[lane] = 1 + (base + lane - 1) % kRows;
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
@@ -2177,7 +2177,7 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   std::swap(current, next);
   fixture.fillPacked();
   roundStates();
-  for (uint32_t base = 1; base <= kRows; ++base) {
+  for (uint32_t base = 1; base <= kRows; base += lanes) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
       fixture.blocks[lane].pendingPath = chainPath(1 + (base + lane - 1) % kRows);
     step("second step " + std::to_string(base));

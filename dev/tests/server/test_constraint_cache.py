@@ -11,8 +11,7 @@ from server import constraints
 from server import server as api
 from server.chat_format import QWEN
 
-# A grammars' table of READY's vocabulary, for factories whose matchers the
-# tests replace.
+# READY's grammars' table, for factories whose matchers the tests replace.
 TABLE = SimpleNamespace(vocab_size=READY.vocabulary_size)
 
 
@@ -51,8 +50,7 @@ class ConstraintCacheTests(unittest.TestCase):
         return constraints.ConstraintFactory(TABLE, READY)
 
     def test_table_takes_the_installations_vocabulary_and_the_formats_stops(self):
-        """The table is built before Ready, of the installation's vocabulary
-        and the chat format's stop texts."""
+        """Before Ready, of the installation's vocabulary and stop texts."""
         tokenizer, _ = grammar_tokenizers()
         fast = SimpleNamespace(
             encode=lambda text, add_special_tokens: [tokenizer.token_to_id(text)]
@@ -196,8 +194,7 @@ class ConstraintCacheTests(unittest.TestCase):
         _, guidance = grammar_tokenizers()
         factory = constraints.ConstraintFactory(guidance, ready_for(guidance))
         unsatisfiable = {"type": "array", "minItems": 5, "maxItems": 2}
-        # More grammar symbols than the compiler can index make it panic, or
-        # refuse the grammar's size.
+        # More symbols than the compiler can index make it panic, or refuse the size.
         array = {"type": "array", "maxItems": tool_schema.MAX_GRAMMAR_BOUND}
         oversized = {"properties": {f"p{i}": array for i in range(4000)}}
         for schema, reason in (

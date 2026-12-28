@@ -286,8 +286,7 @@ extension ServerScreenTests {
         return Data(bytes: try #require(picture.bitmapData), count: rows * picture.bytesPerRow)
     }
 
-    /// An app with enough models that the screen is taller than the window, two of them speech models the
-    /// runtime does not serve; `families` is the runtime's report, as JSON.
+    /// Enough models that the screen is taller than the window, two of them speech models.
     static func launchedWithModels(
         _ fake: FakeRuntime,
         families: String = #"{"Qwen3.8-27B": {"unusable": []}, "Qwen3.6-35B-A3B": {"unusable": []}, "Flint": {"unusable": []}}"#
@@ -406,8 +405,7 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// Pictures before `change`, ten times after it, `interval` seconds apart, and once two in a row
-    /// compare the `same`, for which it holds the main thread at most 10 s.
+    /// Pictures before `change` and ten after it; two in a row compare the `same`.
     static func pictures(of window: NSWindow, every interval: TimeInterval = 0.03,
                          same: ((NSBitmapImageRep, NSBitmapImageRep) -> Bool)? = nil,
                          through change: () -> Void) async throws
@@ -462,8 +460,7 @@ extension ServerScreenTests {
         return window
     }
 
-    /// Flint without Text only and the thinking options, serving at most its window; the Qwen families
-    /// stretch theirs with YaRN.
+    /// Flint serves at most its window; the Qwen families stretch theirs with YaRN.
     static let realisticFamilies = {
         let flint = ServeSettingsTests.flint.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let moe = ServeSettingsTests.moe.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
@@ -997,8 +994,7 @@ struct ServerPictures {
     }
 }
 
-/// A switch of models drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`, at 0 to 100% and 200% of
-/// `settle`, for people to review.
+/// A switch of models drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`, for people to review.
 @MainActor
 @Suite(.serialized, .enabled(if: Snapshot.directory != nil))
 struct ServerSwitchPictures {

@@ -1,5 +1,4 @@
-"""Muse Glimmer 1.5's vision config, derived from its publisher's projector's header
-(revision 916bf4e) and held to the release's config.json (revision 4bc2b40)."""
+"""Its vision config, derived from its projector's header and held to the release's."""
 
 import json
 import tempfile
@@ -28,8 +27,7 @@ PROCESSOR = {
     "rescale_factor": 0.00392156862745098,
     "temporal_patch_size": 2,
 }
-# What the installer reads of it (upstream._validate_processor), which the
-# projector's header derives (gguf.processor_config).
+# What the installer reads of it, which the projector's header derives.
 READ = {
     key: PROCESSOR[key]
     for key in (
@@ -144,8 +142,7 @@ class MuseGlimmerVisionConfigTests(unittest.TestCase):
         )
 
     def test_a_header_without_clip_use_gelu_derives_the_same(self):
-        """Some converters leave clip.use_gelu out; the projector type fixes
-        the activation, so the header derives the same configs."""
+        """The projector type fixes the activation where clip.use_gelu is left out."""
         values = metadata()
         del values["clip.use_gelu"]
         header = self.projector(values)
@@ -178,8 +175,7 @@ class MuseGlimmerVisionConfigTests(unittest.TestCase):
 
     def test_a_projector_of_another_type_or_header_is_refused(self):
         for values, table, message in (
-            # A projector of type muse-glimmer, the converter's for 1.0's
-            # tower and 1.5's alike, whose header tells neither apart.
+            # The converter's type for 1.0's tower and 1.5's alike.
             (
                 metadata(**{"clip.vision.projector_type": "muse-glimmer"}),
                 None,

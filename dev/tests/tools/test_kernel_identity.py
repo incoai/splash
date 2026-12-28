@@ -23,8 +23,7 @@ MODULE = 'source_filename = "{0}"\n\ndefine void @{0}() {{\n  ret void\n}}\n'
 
 class KernelIdentityTests(unittest.TestCase):
     def run_main(self, baseline: dict, candidate: dict, *options: str):
-        """main on two metallibs of these functions: its exit status and
-        output."""
+        """main on two metallibs of these functions: its exit status and output."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             listings = {}
@@ -64,8 +63,7 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("kernel identity: 4 of 4 identical"))
 
     def test_the_symbols_a_module_defines_are_compared_in_order(self):
-        # A helper and its threadgroup variable, which C++ names for the
-        # helper's template values, and an external declaration.
+        # C++ names a helper's threadgroup variable for its template values.
         module = (
             'source_filename = "verify_split"\n\n'
             "@{1} = internal addrspace(3) global [8 x float] undef\n\n"

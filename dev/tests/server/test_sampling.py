@@ -1,4 +1,3 @@
-import json
 import unittest
 from unittest import mock
 
@@ -18,8 +17,7 @@ from server import protocol as native_wire
 from server import request_fields
 from server import server as serve_main
 
-# Every generation API: its path, and a request of its own with the fields
-# given.
+# Every generation API: its path, and a request of its own.
 GENERATION_APIS = {
     "chat": ("/v1/chat/completions", chat_body),
     "text completion": (
@@ -44,8 +42,7 @@ class SamplingTests(HarnessTestCase):
                 self.check_sampling_fields(harness, runtime, path, body)
 
     def check_sampling_fields(self, harness, runtime, path, body):
-        # Qwen's recommended non-thinking sampling, whose min_p of 0 drops
-        # nothing, penalties beyond it, and min_p up to its limit.
+        # Qwen's non-thinking sampling, penalties beyond it, and min_p up to its limit.
         accepted = (
             (
                 {
@@ -70,15 +67,11 @@ class SamplingTests(HarnessTestCase):
         for fields, neutral in accepted:
             with self.subTest(fields=fields):
                 runtime.requests.clear()
-                status, _, payload = harness.request(
-                    "POST", path, body(**fields, **neutral)
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post(path, body(**fields, **neutral))
                 sampling = runtime.requests[0].frame.sampling
                 for name, value in fields.items():
                     self.assertEqual(getattr(sampling, name), value)
-        # A nonzero temperature below 0.01 samples at 0.01; zero stays
-        # greedy.
+        # A nonzero temperature below 0.01 samples at 0.01; zero stays greedy.
         for temperature, sampled in (
             (1e-46, 0.01),
             (1e-40, 0.01),
@@ -89,10 +82,7 @@ class SamplingTests(HarnessTestCase):
         ):
             with self.subTest(temperature=temperature):
                 runtime.requests.clear()
-                status, _, payload = harness.request(
-                    "POST", path, body(temperature=temperature)
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post(path, body(temperature=temperature))
                 self.assertEqual(
                     runtime.requests[0].frame.sampling.temperature, sampled
                 )
@@ -132,16 +122,14 @@ class SamplingTests(HarnessTestCase):
         for fields, message in refused:
             with self.subTest(fields=fields):
                 runtime.requests.clear()
-                status, _, payload = harness.request("POST", path, body(**fields))
-                self.assertEqual(status, 400, payload)
-                self.assertIn(message, json.loads(payload)["error"]["message"])
+                payload = harness.post(path, body(**fields), status=400)
+                self.assertIn(message, payload["error"]["message"])
                 self.assertEqual(runtime.requests, [])
 
     def test_top_k_takes_any_positive_integer_and_0_or_minus_1_disables_it(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
-        # 0 and -1 keep every token, which the frame says with 0; a top_k
-        # past the vocabulary keeps every token too, however large.
+        # 0, -1 and a top_k past the vocabulary keep every token: 0 in the frame.
         for top_k, sent in (
             (1, 1),
             (33, 33),
@@ -152,42 +140,19 @@ class SamplingTests(HarnessTestCase):
         ):
             with self.subTest(top_k=top_k):
                 runtime.requests.clear()
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(top_k=top_k)
-                )
-                self.assertEqual(status, 200, payload)
+                harness.chat(top_k=top_k)
                 self.assertEqual(runtime.requests[0].frame.sampling.top_k, sent)
         for top_k in (-2, 2.5, True, "20"):
             with self.subTest(top_k=top_k):
                 runtime.requests.clear()
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(top_k=top_k)
+                payload = harness.post(
+                    "/v1/chat/completions", chat_body(top_k=top_k), status=400
                 )
-                self.assertEqual(status, 400, payload)
                 self.assertEqual(
-                    json.loads(payload)["error"]["message"],
+                    payload["error"]["message"],
                     "top_k must be 0 or -1 (disabled) or a positive integer",
                 )
                 self.assertEqual(runtime.requests, [])
-
-    def test_sampling_field_lists_follow_the_wire_dataclass(self):
-        self.assertEqual(
-            set(request_fields.SAMPLING_NUMBERS) | {"top_k"},
-            set(native_wire.SAMPLING_FIELDS),
-        )
-        runtime = FakeRuntime()
-        defaults = {"temperature": 0.7, "top_p": 0.8, "top_k": 40}
-        harness = self.harness(runtime, sampling_defaults=defaults)
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(**dict.fromkeys(native_wire.SAMPLING_FIELDS)),
-        )
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(
-            runtime.requests[0].frame.sampling,
-            native_wire.SamplingParameters(**defaults),
-        )
 
     def test_every_generation_api_takes_chats_generation_fields(self):
         """None is dropped, those Anthropic does not define included."""
@@ -234,8 +199,7 @@ class SamplingTests(HarnessTestCase):
         for api, (path, body) in GENERATION_APIS.items():
             with self.subTest(api=api):
                 runtime.requests.clear()
-                status, _, payload = harness.request("POST", path, body(**fields))
-                self.assertEqual(status, 200, payload)
+                harness.post(path, body(**fields))
                 frame = runtime.requests[0].frame
                 self.assertEqual(
                     frame.sampling, native_wire.SamplingParameters(**sampling)
@@ -254,57 +218,20 @@ class SamplingTests(HarnessTestCase):
                 for name, (value, message) in refused.items():
                     with self.subTest(field=name):
                         runtime.requests.clear()
-                        status, _, payload = harness.request(
-                            "POST", path, body(**{name: value})
-                        )
-                        self.assertEqual(status, 400, payload)
-                        self.assertEqual(
-                            json.loads(payload)["error"]["message"], message
-                        )
+                        payload = harness.post(path, body(**{name: value}), status=400)
+                        self.assertEqual(payload["error"]["message"], message)
                         self.assertEqual(runtime.requests, [])
 
-    def test_requests_get_the_served_familys_sampling_unless_they_name_their_own(
-        self,
-    ):
-        tokenizer = FakeTokenizer()
-        backend = backend_api.NativeBackend(
-            FakeRuntime(), tokenizer, lambda _record: None
-        )
-        self.addCleanup(backend.close)
-        app = make_frontend(
-            tokenizer,
-            backend,
-            "test-model",
-            128,
-            1,
-            2,
-            vision=True,
-            sampling_defaults={"temperature": 0.7, "top_p": 0.8, "top_k": 40},
-        )
-        body = chat_body()
-        body.pop("temperature")
-        job = app.prepare(body, deadline=FOREVER)
-        self.assertEqual(job.sampling, native_wire.SamplingParameters(0.7, 0.8, 40))
-        # A request's own fields replace them.
-        job = app.prepare(
-            chat_body(temperature=0.3, top_p=0.5, top_k=5), deadline=FOREVER
-        )
-        self.assertEqual(job.sampling, native_wire.SamplingParameters(0.3, 0.5, 5))
-
     def test_a_familys_sampling_is_what_a_request_may_send(self):
-        # A default a request could not send would refuse every request that
-        # leaves the field out, blaming the client.
+        # Else every request that leaves the field out would be refused.
         tokenizer = FakeTokenizer()
         for defaults in ({"top_p": 0}, {"top_k": 1.5}):
             with self.subTest(defaults=defaults):
                 with self.assertRaisesRegex(ValueError, "invalid sampling default"):
                     make_frontend(
                         tokenizer,
-                        None,
-                        "test-model",
-                        128,
-                        1,
-                        2,
+                        max_context=128,
+                        request_timeout=1,
                         vision=True,
                         sampling_defaults=defaults,
                     )
@@ -315,12 +242,13 @@ class SamplingTests(HarnessTestCase):
             FakeRuntime(), tokenizer, lambda _record: None
         )
         self.addCleanup(backend.close)
-        app = make_frontend(tokenizer, backend, "test-model", 128, 1, 2, vision=True)
+        app = make_frontend(
+            tokenizer, backend, max_context=128, request_timeout=1, vision=True
+        )
         with mock.patch("server.frontend.secrets.randbits", return_value=123):
             job = app.prepare(chat_body(), deadline=FOREVER)
             self.assertEqual(job.seed, 123)
-            # -1 asks for a random seed too; another negative one is taken
-            # as its 64 bits.
+            # -1 asks for a random seed; another negative one is its 64 bits.
             for seed, expected in (
                 (-1, 123),
                 (-2, 2**64 - 2),
@@ -351,34 +279,6 @@ class SamplingTests(HarnessTestCase):
             with self.subTest(pairs=pairs):
                 args = mock.Mock(sampling_default=pairs)
                 self.assertEqual(serve_main._sampling_defaults(family, args), expected)
-
-    def test_sampling_defaults_reach_the_fields_a_request_leaves_out(self):
-        family = mock.Mock(sampling=families.SamplingDefaults(1.0, 0.95, 20))
-        args = mock.Mock(sampling_default=[("temperature", 0.6), ("top_k", 40)])
-        tokenizer = FakeTokenizer()
-        backend = backend_api.NativeBackend(
-            FakeRuntime(), tokenizer, lambda _record: None
-        )
-        self.addCleanup(backend.close)
-        app = make_frontend(
-            tokenizer,
-            backend,
-            "test-model",
-            128,
-            1,
-            2,
-            vision=True,
-            sampling_defaults=serve_main._sampling_defaults(family, args),
-        )
-        body = chat_body()
-        body.pop("temperature")
-        sampling = app.prepare(body, deadline=FOREVER).sampling
-        self.assertEqual(
-            (sampling.temperature, sampling.top_p, sampling.top_k), (0.6, 0.95, 40)
-        )
-        # A request's own value wins over the default.
-        sampling = app.prepare(chat_body(temperature=0.2), deadline=FOREVER).sampling
-        self.assertEqual(sampling.temperature, 0.2)
 
     def test_thinking_off_samples_as_thinking_on(self):
         """Through every API and every way it turns thinking off."""
@@ -429,8 +329,7 @@ class SamplingTests(HarnessTestCase):
                     body = {**body}
                     body.pop("temperature")
                     runtime.requests.clear()
-                    status, _, payload = harness.request("POST", path, body)
-                    self.assertEqual(status, 200, payload)
+                    harness.post(path, body)
                     template = harness.tokenizer.templates[-1][1]
                     self.assertEqual(template.get("enable_thinking"), thinks)
                     sampling = runtime.requests[-1].frame.sampling

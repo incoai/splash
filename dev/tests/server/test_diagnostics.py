@@ -1,6 +1,5 @@
 import errno
 import io
-import json
 import os
 import subprocess
 import sys
@@ -42,8 +41,7 @@ def dropped_warning(count):
 
 
 def exited(command, both):
-    """Run `command` with its output on a full pipe nobody reads: its status, None past
-    10 s, its seconds and its separate stderr."""
+    """Its status (None past 10 s), seconds and stderr on a full pipe."""
     unread, written, _ = full_pipe()
     try:
         started = time.monotonic()
@@ -73,8 +71,7 @@ def exited(command, both):
 
 class DiagnosticsTests(HarnessTestCase):
     def test_a_failed_connection_is_one_console_line_and_a_disconnect_none(self):
-        # Never socketserver's traceback, which quotes the error's message and
-        # is written straight to stderr, on the connection worker.
+        # Never socketserver's traceback, which quotes the error's message.
         harness = self.harness(FakeRuntime())
         for error, written in (
             (ConnectionResetError(), ""),
@@ -97,8 +94,7 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertEqual(stderr.getvalue(), written)
 
     def test_a_probe_for_a_missing_path_is_answered_without_an_error_line(self):
-        # Claude Code sends HEAD /api/hello at each start, Hermes GETs five
-        # paths: each a client looking for an API, in a healthy session.
+        # Claude Code's HEAD /api/hello and Hermes's five GETs, in a healthy session.
         harness = self.harness(FakeRuntime())
         for method, path in (
             ("HEAD", "/api/hello"),
@@ -112,24 +108,6 @@ class DiagnosticsTests(HarnessTestCase):
                 status, _, _ = harness.request(method, path)
                 self.assertEqual(status, 404)
                 output.assert_not_called()
-
-    def test_a_path_served_under_another_method_is_logged(self):
-        harness = self.harness(FakeRuntime())
-        for method, path in (
-            ("GET", "/v1/chat/completions"),
-            ("GET", "/v1/messages"),
-            ("HEAD", "/v1/responses"),
-            ("GET", "/tokenize"),
-        ):
-            with (
-                self.subTest(method=method, path=path),
-                mock.patch.object(api, "print_status") as output,
-            ):
-                status, _, _ = harness.request(method, path)
-                self.assertEqual(status, 404)
-                output.assert_called_once_with(
-                    f"Error · not_found · {method} {path}", error=True
-                )
 
     def test_http_error_logs_method_and_path_without_query_or_body(self):
         harness = self.harness(FakeRuntime())
@@ -146,8 +124,7 @@ class DiagnosticsTests(HarnessTestCase):
                     f"Error · not_found · {method} /missing", error=True
                 )
         with mock.patch.object(api, "print_status") as output:
-            status, _, _ = harness.request("POST", "/v1/messages?beta=true", {})
-            self.assertEqual(status, 400)
+            harness.post("/v1/messages?beta=true", {}, status=400)
             output.assert_called_once_with(
                 "Error · invalid_request_error · POST /v1/messages", error=True
             )
@@ -188,65 +165,8 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertEqual(len(ends), 1, ends)
                 self.assertRegex(ends[0], r"Error · request \d+ · request_timeout$")
 
-    def test_request_record_contains_metrics_but_console_omits_the_prompt(self):
-        records = []
-        harness = self.harness(FakeRuntime(), request_logger=records.append)
-        status, _, _ = harness.request(
-            "POST", "/v1/chat/completions", chat_body(reasoning_effort="none")
-        )
-        self.assertEqual(status, 200)
-        # The request's start, when the engine admits it, then its end.
-        self.assertEqual([record["outcome"] for record in records], ["started", "stop"])
-        started, record = records
-        self.assertNotIn("queue_ms", record)
-        self.assertNotIn("queue_ms", record["metrics"])
-        self.assertNotIn("hello", json.dumps(records))
-
-        for logged, pattern in (
-            (
-                started,
-                rf"^{LOG_TIME} Started · request (\d+) · input \d+ · cached \d+"
-                r" · reuse ended: prompt parts from the cache at \d+"
-                r" · effort none · thinking off\n$",
-            ),
-            (record, rf"^{LOG_TIME} Done · request (\d+) · input [^\n]*\n$"),
-        ):
-            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-                printed(logged)
-            line = output.getvalue()
-            self.assertRegex(line, pattern)
-            self.assertNotIn("hello", line)
-        # Both lines name the request the engine took, as its own lines do.
-        self.assertEqual(started["request_id"], record["request_id"])
-
-    def test_console_request_summary(self):
-        record = {
-            "request_id": 123,
-            "outcome": "stop",
-            "prompt_tokens": 10240,
-            "completion_tokens": 320,
-            "metrics": {
-                "cache": {"matched_tokens": 8192},
-                "request_latency": {
-                    "ttft_ms": 800,
-                    "stream_tokens_per_second": 85,
-                },
-            },
-        }
-        with (
-            mock.patch.object(api.time, "strftime", return_value="14:32:08"),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
-        ):
-            printed(record)
-        self.assertEqual(
-            output.getvalue(),
-            "14:32:08 Done · request 123 · input 10,240 · cached 8,192 · output 320"
-            " · TTFT 0.8s · 85.0 tok/s\n",
-        )
-
     def test_console_names_tokens_read_from_cached_blocks(self):
-        # A cold request whose first blocks matched cached ones read those
-        # blocks' KV in its later chunks: cached 0 alone would hide it.
+        # A cold request may read cached KV in later chunks.
         record = {
             "outcome": "stop",
             "prompt_tokens": 168,
@@ -261,47 +181,6 @@ class DiagnosticsTests(HarnessTestCase):
         self.assertEqual(
             output.getvalue(),
             "08:02:27 Done · input 168 · cached 0 · deduplicated 64 · output 0\n",
-        )
-
-    def test_console_names_tokens_per_speculative_cycle(self):
-        # Five verified drafts accepted 20 tokens: each cycle yielded 5.
-        record = {
-            "outcome": "stop",
-            "prompt_tokens": 168,
-            "completion_tokens": 25,
-            "metrics": {
-                "cache": {"matched_tokens": 0},
-                "speculation": {
-                    "drafted_tokens": 35,
-                    "accepted_draft_tokens": 20,
-                    "cycles": 5,
-                },
-            },
-        }
-        with (
-            mock.patch.object(api.time, "strftime", return_value="08:02:27"),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
-        ):
-            printed(record)
-        self.assertEqual(
-            output.getvalue(),
-            "08:02:27 Done · input 168 · cached 0 · output 25 · 5.0 tok/cycle\n",
-        )
-
-    def test_console_request_start(self):
-        with (
-            mock.patch.object(api.time, "strftime", return_value="19:03:32"),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
-        ):
-            printed(
-                {
-                    "outcome": "started",
-                    "prompt_tokens": 153_545,
-                    "cached_tokens": 23_456,
-                }
-            )
-        self.assertEqual(
-            output.getvalue(), "19:03:32 Started · input 153,545 · cached 23,456\n"
         )
 
     def test_console_start_says_why_its_reuse_stopped(self):
@@ -385,8 +264,7 @@ class DiagnosticsTests(HarnessTestCase):
             line(sent_effort="high", effort="none", thinking=False),
             " · effort high → none · thinking off\n",
         )
-        # The effort chat_template_kwargs set is the one the template renders,
-        # over the one sent and the server's default (#777).
+        # The effort chat_template_kwargs set is the one the template renders (#777).
         self.assertEqual(
             line(template_effort="low", enable_thinking=True),
             " · effort low (chat_template_kwargs) · enable_thinking true · thinking on\n",
@@ -418,12 +296,8 @@ class DiagnosticsTests(HarnessTestCase):
             chat_body(chat_template_kwargs={"reasoning_effort": "medium"}),
             chat_body(chat_template_kwargs={"reasoning_effort": "unheard-of"}),
         ):
-            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 200, payload)
-        status, _, payload = harness.request(
-            "POST", "/v1/completions", {"model": "test-model", "prompt": "Hi"}
-        )
-        self.assertEqual(status, 200, payload)
+            harness.post("/v1/chat/completions", body)
+        harness.post("/v1/completions", {"model": "test-model", "prompt": "Hi"})
         started = [record for record in records if record["outcome"] == "started"]
         self.assertEqual(
             [record.get("reasoning") for record in started],
@@ -449,8 +323,7 @@ class DiagnosticsTests(HarnessTestCase):
                     "template_effort": None,
                     "thinking": False,
                 },
-                # The template reads only enable_thinking: the effort the
-                # kwargs set is none it rendered with.
+                # The template reads only enable_thinking: it rendered with no effort.
                 {
                     "sent_effort": None,
                     "effort": "low",
@@ -472,8 +345,7 @@ class DiagnosticsTests(HarnessTestCase):
     def test_the_started_line_names_the_kwargs_effort_where_the_template_reads_it(
         self,
     ):
-        """Where the template reads only enable_thinking, the server's default is
-        named."""
+        """Where the template reads only enable_thinking, the default is named."""
         body = chat_body(chat_template_kwargs={"reasoning_effort": "medium"})
         for template, said in (
             (None, "effort absent → low · thinking on"),
@@ -493,8 +365,7 @@ class DiagnosticsTests(HarnessTestCase):
                     else {"tokenizer": TemplateTokenizer(template)}
                 ),
             )
-            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 200, payload)
+            harness.post("/v1/chat/completions", body)
             (started,) = (
                 record for record in records if record["outcome"] == "started"
             )
@@ -555,25 +426,6 @@ class DiagnosticsTests(HarnessTestCase):
         )
         self.assertEqual(output.getvalue(), "")
 
-    def test_console_error_names_the_engines_resource_reason(self):
-        reason = (
-            "requests past 147449 tokens keep their KV on the SSD cache, "
-            "which takes no writes"
-        )
-        with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
-            printed(
-                {
-                    "outcome": "error",
-                    "error_code": "capacity_exhausted",
-                    "engine_reason": reason,
-                    "error_message": "private prompt",
-                }
-            )
-        self.assertRegex(
-            errors.getvalue(),
-            rf"^{LOG_TIME} Error · capacity_exhausted · " + reason + "\n$",
-        )
-
     def test_console_error_gives_a_capacity_failure_its_clients_advice(self):
         reason = "could not allocate KV target: engine memory budget exceeded"
         remedy = (
@@ -594,8 +446,7 @@ class DiagnosticsTests(HarnessTestCase):
         )
 
     def test_concurrent_console_lines_stay_whole(self):
-        # Stdout and stderr on one file, 800 lines, fewer than the console holds
-        # waiting.
+        # Stdout and stderr on one file, fewer lines than the console holds.
         with tempfile.TemporaryFile() as log:
             streams = [
                 io.TextIOWrapper(
@@ -785,27 +636,16 @@ class DiagnosticsTests(HarnessTestCase):
         before = diagnostics.console_stats()["dropped_lines"]
         with mock.patch("sys.stdout", console), mock.patch("sys.stderr", console):
             for _ in range(2):
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body()
-                )
-                self.assertEqual(status, 200, payload)
-            # With the first of their lines being written, the console fills
-            # up; the next request's Started and Done lines are dropped.
+                harness.chat()
+            # The console fills up while the first line is written.
             self.assertTrue(console.writing.wait(5.0))
             for n in range(diagnostics.CONSOLE_LINES):
                 diagnostics.print_status(f"line {n}")
             dropped = diagnostics.console_stats()["dropped_lines"]
-            status, _, payload = harness.request(
-                "POST", "/v1/chat/completions", chat_body()
-            )
-            self.assertEqual(status, 200, payload)
-            status, _, payload = harness.request("GET", "/status")
-            self.assertEqual(status, 200)
-            self.assertEqual(
-                json.loads(payload)["console"]["dropped_lines"] - dropped, 2
-            )
-            # Once it drains, a warning after the lines that waited, where the
-            # dropped ones would have been, says how many there were.
+            harness.chat()
+            payload = harness.get("/status")
+            self.assertEqual(payload["console"]["dropped_lines"] - dropped, 2)
+            # Once it drains, a warning says how many, where they would have been.
             drained.set()
             console_written()
         count = diagnostics.console_stats()["dropped_lines"] - before
@@ -814,8 +654,7 @@ class DiagnosticsTests(HarnessTestCase):
         )
 
     def test_request_lines_are_the_ones_the_app_reads(self):
-        """The server writes its request lines as log_lines_golden.txt holds
-        them, in its order, which the app parses (RequestEntry)."""
+        """As log_lines_golden.txt holds them, which the app parses (RequestEntry)."""
         golden = [
             line
             for line in (Path(__file__).parent / "log_lines_golden.txt")

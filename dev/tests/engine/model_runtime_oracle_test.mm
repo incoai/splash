@@ -4294,10 +4294,12 @@ void requireCycleEndsWithoutItsMask(model::Runtime &executor, std::span<const ui
   constexpr uint32_t kPromptTokens = 64;
   constexpr std::array<uint64_t, 2> ids{950, 951};
   const std::array pages{pageRange(40, 8), pageRange(48, 8)};
-  std::vector<uint32_t> beside;
+  std::vector<uint32_t> prompt(kPromptTokens), beside;
+  for (uint32_t index = 0; index < kPromptTokens; ++index)
+    prompt[index] = seed[index % seed.size()];
   for (const std::string_view given : {"early", "held", "dropped"}) {
     for (uint32_t lane = 0; lane < 2; ++lane) {
-      EngineRequest request = makeRequest(ids[lane], {seed.begin(), seed.begin() + kPromptTokens}, 64);
+      EngineRequest request = makeRequest(ids[lane], prompt, 64);
       request.flags = RequestIgnoreEndOfSequence;
       if (!lane)
         request.constraint = ConstraintMode::TokenMask;
@@ -8367,6 +8369,11 @@ int main(int argc, char **argv) {
     productionPrompt.push_back(
         productionSeedTokens[productionPrefix.size() %
                              productionSeedTokens.size()]);
+    const auto productionRequest = [&](uint64_t id) {
+      EngineRequest request = makeRequest(id, productionPrompt, 16);
+      request.flags = RequestIgnoreEndOfSequence;
+      return request;
+    };
     beginCold(executor, makeRequest(70, productionPrefix, 16), 0);
     const std::vector<uint32_t> productionPages{48, 49, 50, 51};
     prefillChunk(executor, 70, 0, productionPrefix, productionPages);
@@ -8504,8 +8511,7 @@ int main(int argc, char **argv) {
         std::vector<uint32_t>{48, 49, 50, 51, 74},
         std::vector<uint32_t>{48, 49, 50, 51, 75}};
     for (uint32_t lane = 0; lane < productionB4Ids.size(); ++lane) {
-      beginCold(executor,
-          makeRequest(productionB4Ids[lane], productionPrompt, 16), lane);
+      beginCold(executor, productionRequest(productionB4Ids[lane]), lane);
       restoreActivePrefix(executor, productionB4Ids[lane],
                           productionPrompt.size(), productionPrefix.size(),
                           productionSnapshot);
@@ -8588,9 +8594,8 @@ int main(int argc, char **argv) {
         std::vector<uint32_t>{48, 49, 50, 51, 76},
         std::vector<uint32_t>{48, 49, 50, 51, 77}};
     for (uint32_t lane = 0; lane < productionB2Ids.size(); ++lane) {
-      beginCold(executor,
-          makeRequest(productionB2Ids[lane], productionPrompt, 16),
-          productionB2StateLanes[lane]);
+      beginCold(executor, productionRequest(productionB2Ids[lane]),
+                productionB2StateLanes[lane]);
       restoreActivePrefix(executor, productionB2Ids[lane],
                           productionPrompt.size(), productionPrefix.size(),
                           productionSnapshot);
@@ -8664,7 +8669,7 @@ int main(int argc, char **argv) {
     for (uint64_t id : productionB2Ids)
       executor.end(id);
 
-    beginCold(executor, makeRequest(75, productionPrompt, 16), 0);
+    beginCold(executor, productionRequest(75), 0);
     const std::vector<uint32_t> productionB1Pages{48, 49, 50, 51, 78};
     restoreActivePrefix(executor, 75, productionPrompt.size(),
                         productionPrefix.size(), productionSnapshot);

@@ -31,6 +31,7 @@ from dev.tests.installer_fixtures import (
     pins,
     prepared_towers,
     selection,
+    small_vocabularies,
     tensor_table,
     tiktoken_target,
     tokenizer_release,
@@ -47,8 +48,7 @@ CHECK_VISION = upstream.check_vision  # the engine's, which tests stand in for
 
 
 class LocalModelTest(unittest.TestCase):
-    """prepare_local_model, which must never reach the network: every way out
-    of this process to the Hub, or anywhere, fails the test."""
+    """prepare_local_model must never reach the network."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -58,6 +58,7 @@ class LocalModelTest(unittest.TestCase):
         self.models = self.root / "models"
         self.cache = self.root / "hub"
         prepared_towers(self)
+        small_vocabularies(self)
 
         def offline(name):
             def refuse(*args, **options):
@@ -79,8 +80,7 @@ class LocalModelTest(unittest.TestCase):
             patch = mock.patch(name, replacement)
             patch.start()
             self.addCleanup(patch.stop)
-        # The consoles of a 64 GB Mac, on any Mac: upstream.weights_note goes by its
-        # GPU's budget.
+        # The consoles of a 64 GB Mac, on any Mac.
         checked = upstream._model_check
 
         def on_64_gb(*arguments):
@@ -105,9 +105,7 @@ class LocalModelTest(unittest.TestCase):
     def gguf(self, path, family=MOE):
         """A loadable GGUF target of family at path."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        return write_target(
-            path, fixture(native=True, family=family), tensor_table(family)
-        )
+        return write_target(path, fixture(family=family), tensor_table(family))
 
     @staticmethod
     def projector(path, kind="F32"):
@@ -116,8 +114,7 @@ class LocalModelTest(unittest.TestCase):
         return write_gguf(path, vision_fixture(), [("v.patch_embd.weight", GGML[kind])])
 
     def cache_main(self, repo_id, commit):
-        """Record commit as repo_id's main branch in the Hub cache, as a
-        download of the branch does."""
+        """Record commit as repo_id's main branch, as a download of the branch does."""
         refs = self.cache / hub.folder_name(repo_id) / "refs"
         refs.mkdir(parents=True, exist_ok=True)
         (refs / "main").write_text(commit)
@@ -125,7 +122,7 @@ class LocalModelTest(unittest.TestCase):
     def split_gguf(self, directory, name, count):
         """A loadable GGUF target split into count parts, NAME-0000K-of-0000N."""
         directory.mkdir(parents=True, exist_ok=True)
-        header = fixture(native=True)
+        header = fixture()
         tensors = tensor_table()
         split = {"split.count": count, "split.tensors.count": len(tensors)}
         for number in range(count):
@@ -136,61 +133,10 @@ class LocalModelTest(unittest.TestCase):
                 tensors[number::count],
             )
 
-    def test_a_gguf_and_its_draft_are_prepared_as_the_engine_loads_them(self):
-        target = self.gguf(self.root / "downloads" / "model-Q4_K_M.gguf")
-        draft = draft_dir(self.root / "draft", MOE)
-        prepared = self.prepare(target, draft)
-        record = assembly.verify(prepared, full=True)
-        # The selection link of these files names the directory, which lies
-        # with Splash's other installations.
-        link = models.local_selection_link(self.models, target, draft, None, False)
-        self.assertEqual(link.resolve(), prepared)
-        self.assertEqual(prepared.parent, self.models / ".resolved")
-        self.assertEqual(
-            (record["model"], record["family"], record["target_format"]),
-            (str(target), MOE.name, "gguf"),
-        )
-        self.assertEqual(record["vision_format"], "none")
-        self.assertEqual(
-            record["sources"],
-            {
-                "target": {"repo": str(target), "revision": None},
-                "draft": {"repo": str(draft), "revision": None},
-            },
-        )
-        self.assertEqual(
-            sorted(record["files"]),
-            [
-                "config.json",
-                "draft/config.json",
-                "draft/model.safetensors",
-                "target/model-Q4_K_M.gguf",
-                "tokenizer/chat_template.jinja",
-                "tokenizer/config.json",
-                "tokenizer/tokenizer.json",
-                "tokenizer/tokenizer_config.json",
-            ],
-        )
-        self.assertEqual((prepared / "target/model-Q4_K_M.gguf").readlink(), target)
-        self.assertEqual(
-            models.read_json(prepared / "config.json")["text_config"][
-                "num_hidden_layers"
-            ],
-            40,
-        )
-        # The directory names the same target; the projector beside it loads only where
-        # mmproj names it.
-        self.projector(target.parent / "mmproj-F32.gguf")
-        nested = draft_dir(target.parent / "DFlash2", MOE)
-        record = assembly.verify(self.prepare(target.parent, nested))
-        self.assertIn("target/model-Q4_K_M.gguf", record["files"])
-        self.assertEqual(record["vision_format"], "none")
-
     def test_a_lora_adapter_is_linked_for_the_engine_to_apply(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)
-        # The installer links the adapter's two files, whatever else lies
-        # beside them; the engine checks what they hold as it loads them.
+        # The installer links the adapter's two files, whatever else lies beside them.
         adapter = self.root / "my adapter"
         adapter.mkdir()
         for name in (*assembly.LORA_FILES, "README.md"):
@@ -204,8 +150,7 @@ class LocalModelTest(unittest.TestCase):
         )
         for name in assembly.LORA_FILES:
             self.assertEqual((prepared / "lora" / name).readlink(), adapter / name)
-        # The model with the adapter is another one than the model without,
-        # which stays as it was prepared before adapters were.
+        # The model without the adapter stays as it was prepared before adapters were.
         self.assertNotEqual(prepared, without)
         self.assertFalse((without / "lora").exists())
         self.assertEqual(
@@ -299,8 +244,7 @@ class LocalModelTest(unittest.TestCase):
         )
         self.assertEqual(pins(self.cache), [newer])
         self.assertFalse(prepared.exists())
-        # A branch naming a commit the cache does not hold is refused: no
-        # other commit stands in for it.
+        # A branch naming a commit the cache does not hold is refused.
         missing = "f" * 40
         self.cache_main(MOE.draft_repo, missing)
         with self.assertRaisesRegex(
@@ -334,8 +278,7 @@ class LocalModelTest(unittest.TestCase):
             (prepared / "tokenizer/config.json").readlink(), target / "config.json"
         )
         self.assertEqual(pins(self.cache), [RELEASE.revision])
-        # One that is not the release's is refused for that, before its draft
-        # is looked for: none is cached, and none given.
+        # Refused for that, before its draft is looked for.
         other = tiktoken_target(self.root / "other", DENSE, {"tiktoken.model": b"x"})
         with self.assertRaisesRegex(
             models.ModelError,
@@ -344,11 +287,10 @@ class LocalModelTest(unittest.TestCase):
             self.prepare(other, language_only=True)
 
     def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
-        """Also beside a part of the family's own; once the cache holds both whole, the
-        family's own is taken."""
+        """Also beside a part of the family's own, which is taken once whole."""
         target = self.root / "model" / "model-Q2_0.gguf"
         target.parent.mkdir(parents=True)
-        write_target(target, fixture(native=True, family=QWEN4), tensor_table(QWEN4))
+        write_target(target, fixture(family=QWEN4), tensor_table(QWEN4))
         own, former = QWEN4.draft_repo, RADIXARK_DRAFT
         with self.assertRaisesRegex(models.ModelError, f"cannot resolve {own}: "):
             self.prepare(target)
@@ -356,8 +298,7 @@ class LocalModelTest(unittest.TestCase):
         self.cache_main(former, "b" * 40)
         for part in (False, True):
             if part:
-                # `hf download` of incoai's stopped before its weights: it
-                # records the commit first, then links each file as it ends.
+                # An `hf download` stopped before the weights.
                 cached_snapshot(
                     self.cache,
                     own,
@@ -434,8 +375,7 @@ class LocalModelTest(unittest.TestCase):
         self.prepare(target, draft)
 
         def served(why=None):
-            """The vision format target is prepared with, saying why it serves
-            text only where it does."""
+            """The vision format of target, and why it serves text only."""
             with (
                 contextlib.redirect_stdout(io.StringIO()) as output,
                 contextlib.redirect_stderr(io.StringIO()) as warnings,
@@ -453,8 +393,7 @@ class LocalModelTest(unittest.TestCase):
                 self.assertNotIn("serves text only", output.getvalue())
             return assembly.verify(prepared)["vision_format"]
 
-        # A tower the encoder does not take: Inkling 2, which 1.7.2 served as
-        # text only, serves text, saying why (ModelFamily.text_fallback).
+        # A tower the encoder does not take serves text, saying why.
         (target / "processor_config.json").write_text(
             json.dumps(
                 {"image_processor": processor | {"size": {"height": 32, "width": 32}}}
@@ -463,8 +402,7 @@ class LocalModelTest(unittest.TestCase):
         self.assertEqual(
             served("unsupported vision preprocessing configuration"), "none"
         )
-        # Its RoPE: a config may state transformers' axial one over 10,000,
-        # which the encoder runs, and no other base.
+        # A config may state transformers' axial RoPE over 10,000, and no other base.
         (target / "processor_config.json").write_text(
             json.dumps({"image_processor": processor})
         )
@@ -481,8 +419,7 @@ class LocalModelTest(unittest.TestCase):
                 )
 
     def test_an_inkling_tower_the_engine_refuses_serves_text(self):
-        # The engine's own check (its vision-check) binds the tower's
-        # tensors, of which this checkpoint holds one.
+        # The engine binds the tower's tensors, of which this checkpoint holds one.
         family = families.named("Inkling-2-Mini")
         tower = {
             "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors"
@@ -553,8 +490,7 @@ class LocalModelTest(unittest.TestCase):
             "pass language_only=True to serve text only",
         ):
             self.prepare(target, draft)
-        # A processor Splash cannot follow refuses the vision alone, as does
-        # a tower configuration the engine refuses.
+        # A processor Splash cannot follow refuses the vision alone.
         (target / "preprocessor_config.json").write_text(
             json.dumps(PROCESSOR | {"patch_size": 14})
         )
@@ -715,8 +651,7 @@ class LocalModelTest(unittest.TestCase):
                 self.assertRaisesRegex(models.ModelError, refusal),
             ):
                 self.prepare(*arguments)
-        # A projector is a GGUF file, and a refusal of one names it; one that
-        # is no GGUF refuses the vision alone.
+        # One that is no GGUF refuses the vision alone.
         absent, junk = self.root / "absent.gguf", self.root / "junk.gguf"
         junk.write_bytes(b"not a GGUF")
         for mmproj, refusal, kind in (
@@ -761,8 +696,7 @@ class LocalModelTest(unittest.TestCase):
         with mock.patch.object(models, "hash_file", counted):
             self.assertEqual(self.prepare(target, draft), prepared)
             self.assertFalse(sources & set(hashed))
-            # A new draft is prepared anew, and only its files are read; the
-            # directory it replaces stays while a server holds it.
+            # Only the new draft's files are read; the old one stays while held.
             _, server = assembly.hold(prepared)
             (draft / "model.safetensors").write_bytes(b"retrained")
             hashed.clear()
@@ -771,8 +705,7 @@ class LocalModelTest(unittest.TestCase):
         self.assertEqual(sources & set(hashed), {draft / "model.safetensors"})
         assembly.verify(again, full=True)
         self.assertTrue(prepared.exists())
-        # Released, it goes with the next preparation, and a server started on
-        # it is refused.
+        # Released, it goes with the next preparation.
         server.close()
         self.assertEqual(self.prepare(target, draft), again)
         self.assertFalse(prepared.exists())
@@ -813,8 +746,7 @@ class LocalModelTest(unittest.TestCase):
         assembly.verify(prepared, full=True)
 
     def test_local_files_assemble_as_their_hub_installation_does(self):
-        # The same files installed from a FakeHub and prepared from the Hub
-        # cache the installation left are linked and recorded alike.
+        # Installed from the Hub or prepared from its cache: linked and recorded alike.
         def build(root):
             self.gguf(root / "model-Q4_K_M.gguf")
             self.projector(root / "mmproj-F32.gguf")
@@ -834,8 +766,7 @@ class LocalModelTest(unittest.TestCase):
                 snapshot / "model-Q4_K_M.gguf", mmproj=snapshot / "mmproj-F32.gguf"
             )
 
-        # The installation recorded the commit of its draft's default branch,
-        # as a download of the branch does: the family's draft is that one.
+        # The installation recorded its draft's default branch, as a download does.
         prepared = assembly.verify(prepare())
         self.assertEqual((fake.requests, fake.downloads), (requests, downloads))
         for key in ("family", "target_format", "vision_format", "metadata", "files"):

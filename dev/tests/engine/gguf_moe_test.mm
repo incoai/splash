@@ -670,8 +670,6 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
       pass.pipelineName = "gguf_moe_test_m" + rows + (up ? "_up" : "_gate") +
                           std::string(kShape.compiledRouting()->slicesSuffix) +
                           std::string(kShape.compiledRouting()->activationSuffix);
-      // The reference decodes every format, of no function constants.
-      pass.constants.clear();
       pass.buffers.resize(3);
       if (both.input_rows) pass.buffers[0].buffer = grouped;
       for (uint32_t plane = 0; plane < 3; ++plane)
@@ -684,6 +682,7 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
           both.input_size, both.output_size, both.experts, up ? both.up_routed_format : both.gate_routed_format,
           up ? both.up_shared_format : both.gate_shared_format, both.floor_slots, both.chunk_slots, both.tiles});
       pass.bytes[0] = {10, &params, sizeof(params)};
+      pass.constants = {params.routed_format, params.shared_format};
       pass.addresses.index = 11;
       pass.threadgroups.x = dispatch.threadgroups.x * GGUF_STAGED_COLUMNS / GGUF_TILE_COLUMNS;
       dispatches.push_back(std::move(pass));

@@ -1,5 +1,4 @@
-"""What the installer knows of each family against its publishers' files in the Hub
-cache; a test whose files it lacks is skipped."""
+"""What the installer knows of each family against its publishers' cached files."""
 
 import json
 import random
@@ -11,8 +10,7 @@ from tokenizers import Tokenizer
 from install import families, gguf, hub, upstream
 
 REPO = Path(__file__).resolve().parents[3]
-# Repositories whose generation_config.json is the family's publisher's, as
-# the publisher or a conversion that keeps its file releases it.
+# Repositories whose generation_config.json is the family's publisher's.
 GENERATION_CONFIGS = {
     "Qwen3.8-27B": ("Qwen/Qwen3.8-27B", "nvidia/Qwen3.8-27B-NVFP4"),
     "Qwen3.6-35B-A3B": ("Qwen/Qwen3.6-35B-A3B", "mlx-community/Qwen3.6-35B-A3B-4bit"),
@@ -29,8 +27,7 @@ GENERATION_CONFIGS = {
     ),
     "Muse-Glimmer-1.5-30B": ("meta-models/Muse-Glimmer-1.5-30B",),
 }
-# A GGUF repository of each family, and one with the publisher's tokenizer.json, at its
-# root or in tokenizer-compat/.
+# A GGUF repository of each family, and one with the publisher's tokenizer.json.
 TOKENIZERS = (
     ("unsloth/Qwen3.8-27B-GGUF", "Qwen/Qwen3.8-27B"),
     ("unsloth/Qwen3.6-35B-A3B-GGUF", "Qwen/Qwen3.6-35B-A3B"),
@@ -43,8 +40,7 @@ TOKENIZERS = (
 
 
 def cached_file(repo_id, *patterns):
-    """The newest cached file of repo_id that matches one of patterns and is a model's
-    own; None without one."""
+    """The newest cached file of repo_id that matches one of patterns; None without."""
     for commit in hub.cached_snapshots(repo_id):
         for pattern in patterns:
             for path in sorted(hub.snapshot(repo_id, commit).glob(pattern)):
@@ -58,8 +54,7 @@ def cached_file(repo_id, *patterns):
 
 
 def corpus():
-    """This repository's docs and code, pieces of scripts, spacing, numbers and
-    control-token spellings, and seeded random strings."""
+    """This repository's docs and code, scripts, spacing, numbers and random strings."""
     pieces = []
     for pattern in ("README.md", "docs/*.md", "server/*.py", "install/*.py"):
         for path in sorted(REPO.glob(pattern))[:20]:
@@ -108,8 +103,7 @@ def corpus():
 
 class PublishedTests(unittest.TestCase):
     def test_sampling_defaults_are_the_publishers(self):
-        # Each value the publisher's file sets; one it leaves out is the
-        # GGUF release's to state (Inkling 2's sets temperature alone).
+        # One the publisher's file leaves out is the GGUF release's to state.
         compared = 0
         for name, repositories in GENERATION_CONFIGS.items():
             sampling = families.named(name).sampling

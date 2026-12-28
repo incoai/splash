@@ -1,5 +1,4 @@
-"""An installation's tokenizer as the server loads it: with the folder's own
-pre-tokenizer."""
+"""An installation's tokenizer, with the folder's own pre-tokenizer."""
 
 import json
 import tempfile
@@ -23,8 +22,7 @@ def pre_tokenizer(tokenizer):
 class TokenizerLoadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """A GGUF installation's folder, whose configuration states no
-        transformers_version."""
+        """A GGUF installation's folder, which states no transformers_version."""
         cls.scratch = tempfile.TemporaryDirectory(prefix="splash-test-tokenizer-")
         cls.addClassCleanup(cls.scratch.cleanup)
         root = Path(cls.scratch.name)
@@ -49,8 +47,7 @@ class TokenizerLoadingTests(unittest.TestCase):
         self.assertEqual(self.derived["pretokenizers"][0]["type"], "Split")
 
     def test_the_load_keeps_transformers_from_repairing_the_folder_s_pattern(self):
-        # transformers takes it for a Mistral tokenizer's: asked, it sets Mistral's
-        # pattern.
+        # transformers takes it for Mistral's, and would set its pattern.
         options = {"local_files_only": True, "trust_remote_code": False}
         with self.assertLogs("transformers", level="WARNING") as logs:
             unsaid = AutoTokenizer.from_pretrained(self.folder, **options)
@@ -65,15 +62,13 @@ class TokenizerLoadingTests(unittest.TestCase):
             pieces = tokenizer.backend_tokenizer.pre_tokenizer.pre_tokenize_str
             return [piece for piece, _ in pieces("camelCase")]
 
-        # Qwen's pattern keeps a word whole, and Mistral's splits it where
-        # its case changes.
+        # Qwen's pattern keeps a word whole, Mistral's splits it where its case changes.
         self.assertEqual(split(load_tokenizer(self.folder)), ["camelCase"])
         self.assertEqual(split(unsaid), ["camelCase"])
         self.assertEqual(split(repaired), ["camel", "Case"])
 
     def test_the_reasoning_report_loads_the_folder_the_same_way(self):
-        # Its stand-in for the vocabulary holds no token: the load says the
-        # same of a tokenizer transformers would not look at.
+        # Its stand-in vocabulary holds no token.
         with self.assertNoLogs("transformers", level="WARNING"):
             report = chat_templates.tokenizer_reasoning(self.folder, QWEN)
         self.assertEqual(set(report), {"thinks", "efforts", "default"})

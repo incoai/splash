@@ -207,8 +207,7 @@ class CompileConfigurationTests(unittest.TestCase):
         ]
 
     def build_files(self, root):
-        """Copy the build's own files into root, a checkout of only the
-        sources a test writes."""
+        """Copy the build's own files into root, which holds only a test's sources."""
         for relative in (
             "Makefile",
             "dev/Makefile",
@@ -256,8 +255,7 @@ class CompileConfigurationTests(unittest.TestCase):
                     self.assertEqual(self.query(build_arg, target), 0)
 
     def test_partial_builds_and_links_with_one_output_timestamp(self):
-        # The actual Make graph, with a tool that records invocations and pins every
-        # output to one time.
+        # The actual Make graph, with a tool that pins every output to one time.
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             build = directory / "build"
@@ -299,8 +297,7 @@ class CompileConfigurationTests(unittest.TestCase):
                 targets[3],
                 str(build / "engine-tests/metal_backend_test.air"),
             )
-            # A C++ flag leaves the kernels' recorded configuration current,
-            # and a Metal flag the engine's.
+            # A C++ flag leaves the kernels current, a Metal flag the engine.
             for flags, target, rebuilds, keeps in (
                 (
                     "ENGINE_LINKFLAGS=-Wl,-dead_strip",
@@ -325,8 +322,7 @@ class CompileConfigurationTests(unittest.TestCase):
                         self.assertEqual(len(calls()), start)
 
     def test_an_engine_change_recompiles_the_startup_object_with_its_identity(self):
-        # The identity covers every engine source; runtime/main.mm alone
-        # includes the header that carries it into the binary.
+        # runtime/main.mm alone includes the header of the identity.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.build_files(root)
@@ -347,8 +343,7 @@ class CompileConfigurationTests(unittest.TestCase):
                 return set(log.read_text().splitlines()[len(before) :])
 
             self.assertEqual(rebuild(), {startup, status})
-            # The recording compiler dates its outputs in the future. Date
-            # every file alike, so that only a rewritten header is newer.
+            # Date every file alike, so that only a rewritten header is newer.
             for path in (*build.rglob("*"), *(root / "runtime").rglob("*")):
                 os.utime(path, (1_000_000_000, 1_000_000_000))
             self.assertEqual(rebuild(), set())
@@ -435,8 +430,7 @@ class CompileConfigurationTests(unittest.TestCase):
 
             removed_header.unlink()
             self.assertEqual(rebuild(test_library), {*airs, *tests})
-            # Updating the test library must not mark the production library
-            # current, even with identical output timestamps.
+            # Even with identical output timestamps.
             self.assertEqual(rebuild(*targets), {library})
             removed_header.write_text("// fixture\n")
             self.assertEqual(rebuild(library), {*airs, library})
@@ -489,8 +483,7 @@ class CompileConfigurationTests(unittest.TestCase):
             self.assertEqual(build_config.run_configured(output, "A", command), 0)
             self.assertTrue(build_config.matches(output, "A"))
 
-    # Every configuration group the Makefile checks for stale outputs: its
-    # configuration and its outputs.
+    # Every group the Makefile checks for stale outputs: its configuration and outputs.
     CONFIG_GROUPS = (
         ("CONFIG_DIGEST", "PRODUCTION_CONFIG_TARGETS"),
         ("METAL_CONFIG_DIGEST", "HOST_STEP_LIB"),

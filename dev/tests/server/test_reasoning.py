@@ -1,5 +1,4 @@
-"""Reasoning effort and thinking mode as a request sets them; the server's default
-effort is in test_default_reasoning.py."""
+"""Reasoning effort and thinking mode as a request sets them."""
 
 import json
 import unittest
@@ -34,7 +33,9 @@ class ReasoningTests(HarnessTestCase):
             FakeRuntime(), tokenizer, lambda _record: None
         )
         self.addCleanup(backend.close)
-        app = make_frontend(tokenizer, backend, "test-model", 128, 1, 2, vision=True)
+        app = make_frontend(
+            tokenizer, backend, max_context=128, request_timeout=1, vision=True
+        )
         for effort in ("xhigh", "medium", "low"):
             app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
             template = tokenizer.templates[-1][1]
@@ -93,11 +94,8 @@ class ReasoningTests(HarnessTestCase):
         factory = FakeConstraintFactory()
         app = make_frontend(
             tokenizer,
-            None,
-            "test-model",
-            128,
-            1,
-            2,
+            max_context=128,
+            request_timeout=1,
             constraint_factory=factory,
             vision=True,
         )
@@ -124,11 +122,7 @@ class ReasoningTests(HarnessTestCase):
         )
         for extra in ({}, {"reasoning": None}, {"reasoning": {"effort": None}}):
             with self.subTest(extra=extra):
-                status, _, payload = harness.request(
-                    "POST", "/v1/responses", responses_body(**extra)
-                )
-                self.assertEqual(status, 200, payload)
-                response = json.loads(payload)
+                response = harness.responses(**extra)
                 self.assertEqual(response["status"], "completed")
                 self.assertEqual(
                     [item["type"] for item in response["output"]], ["message"]
@@ -149,7 +143,9 @@ class ReasoningTests(HarnessTestCase):
             ),
         ):
             tokenizer = TemplateTokenizer(reasoning_template(efforts=accepted))
-            app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
+            app = make_frontend(
+                tokenizer, max_context=128, request_timeout=1, vision=True
+            )
             for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
                 with self.subTest(accepted=accepted, effort=effort):
                     tokenizer.templates.clear()
@@ -157,8 +153,7 @@ class ReasoningTests(HarnessTestCase):
                         chat_body(reasoning_effort=effort), deadline=FOREVER
                     )
                     self.assertTrue(job.thinking)
-                    # The startup probe met each rejection: a request renders
-                    # the alias at once.
+                    # The startup probe met each rejection.
                     self.assertEqual(
                         [
                             kwargs["reasoning_effort"]
@@ -169,7 +164,7 @@ class ReasoningTests(HarnessTestCase):
 
     def test_reasoning_template_errors_do_not_silently_drop_effort(self):
         tokenizer = TemplateTokenizer(reasoning_template(efforts=("medium",)))
-        app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
+        app = make_frontend(tokenizer, max_context=128, request_timeout=1, vision=True)
         tokenizer.templates.clear()
         with self.assertRaises(api.APIError):
             app.prepare(chat_body(reasoning_effort="high"), deadline=FOREVER)
@@ -187,7 +182,7 @@ class ReasoningTests(HarnessTestCase):
 
     def test_reasoning_effort_accepts_only_standard_protocol_values(self):
         tokenizer = FakeTokenizer()
-        app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
+        app = make_frontend(tokenizer, max_context=128, request_timeout=1, vision=True)
         tokenizer.templates.clear()
         for effort in ("", "on", "OFF", "ultra", True, 1, [], {}):
             with (
@@ -246,8 +241,7 @@ class ReasoningTests(HarnessTestCase):
             self.assertEqual(off.reasoning.sent, "none")
 
     def test_a_template_gives_the_thinking_mode_it_can(self):
-        # A template that always thinks, or never does, renders as it can,
-        # and the request reasons as its prompt does.
+        # A template that always thinks, or never does, renders as it can.
         for prefix, effort, thinking in (
             ("<think>\\n", "none", True),
             ("<think>\\n\\n</think>\\n\\n", "low", False),
@@ -256,7 +250,9 @@ class ReasoningTests(HarnessTestCase):
                 "{% if add_generation_prompt %}"
                 "{{ '<|im_start|>assistant\\n" + prefix + "' }}{% endif %}"
             )
-            app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
+            app = make_frontend(
+                tokenizer, max_context=128, request_timeout=1, vision=True
+            )
             with self.subTest(effort=effort):
                 job = app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
                 self.assertEqual(job.thinking, thinking)
@@ -269,8 +265,7 @@ class ReasoningTests(HarnessTestCase):
             ("<think>\n\n</think>\n\n", False),
         ):
             text = "<|im_start|>assistant\n" + suffix
-            # Tokens that end otherwise, or are the generation prompt alone,
-            # are not counted.
+            # Tokens that end otherwise, or the generation prompt alone, do not count.
             for tokens, count in (
                 ([1, 2, 7, 8, 9], 3),
                 ([1, 2, 7, 8, 8], 0),
@@ -294,8 +289,7 @@ class ReasoningTests(HarnessTestCase):
                 request_frontend._generation_prompt(
                     probed, rendered, [1, 2, 7, 8], QWEN
                 )
-        # Where the model opens its own message, the prompt ends where its
-        # last message does.
+        # Where the model opens its message, the prompt ends with the last one.
         self.assertEqual(
             request_frontend._generation_prompt(
                 ("", ()), history, [1, 2, 7, 8], INKLING2
