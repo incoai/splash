@@ -88,8 +88,10 @@ class Handler(BaseHTTPRequestHandler):
             }
             if (root / "cache-off").exists():
                 body["disk"] = {"capacity_bytes": 0, "off_reason": (root / "cache-off").read_text()}
-        overloaded = root / "overload-status"
-        refused = self.path == "/status" and overloaded.exists()
+            if (root / "plain-deleted").exists():
+                body.setdefault("disk", {})["plain_deleted_bytes"] = 12_400_000_000
+        overloaded = root / f"overload-{Path(self.path).name}"
+        refused = overloaded.exists()
         if refused:
             overloaded.unlink()
             body = {"error": {"code": "frontend_overloaded"}}
@@ -125,12 +127,12 @@ def stop():
 def answer():
     after("answering")
     print(
-        time.strftime("%H:%M:%S") + " Started · request 1 · input 13 · cached 0",
+        time.strftime("%F %T") + " Started · request 1 · input 13 · cached 0",
         flush=True,
     )
     after("finished")
     print(
-        time.strftime("%H:%M:%S")
+        time.strftime("%F %T")
         + " Done · request 1 · input 13 · cached 0 · output 1 · TTFT 0.4s · 2.5 tok/s",
         flush=True,
     )

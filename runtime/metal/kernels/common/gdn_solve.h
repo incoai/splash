@@ -14,11 +14,14 @@ constant constexpr uint kGdnBlockRows = SPLASH_GDN_BLOCK_ROWS;
 constant constexpr ushort kGdnTileRows = 8, kGdnPrepareSimdgroups = 4;
 static_assert(kGdnBlockRows == 2 * kGdnTileRows, "a block's coefficients are solved in two tiles of rows");
 
-// A block's products: [0][t][s] is k_t . k_s, [1][t][s] q_t . k_s.
+// A block's products: [0][t][s] is k_t . k_s, [1][t][s] q_t . k_s, of the keys and queries as they are held.
 using GdnBlockProducts = float4[2][kGdnBlockRows][kGdnBlockRows / 4];
 
+// What the held keys, [0], and queries, [1], leave of their lengths.
+using GdnBlockLengths = float4[2][kGdnBlockRows / 4];
+
 // Of a value head: the products weighted by the decays between their tokens, the inverses of the triangle's two
-// diagonal tiles, a column a row, and each token's decay to the block's end.
+// diagonal tiles, a column a row, and each token's decay to the block's end times its key's length.
 struct GdnSolveScratch {
   float4 weighted[2][kGdnBlockRows][kGdnBlockRows / 4];
   float4 inverse[2][kGdnTileRows][kGdnTileRows / 4];
@@ -34,10 +37,13 @@ struct GdnTiles {
 // The updates are U r, U = [U11 0; -U22 W21 U11  U22] the inverse of 1 / beta + W, W the decayed k_t . k_s, s < t: by
 // substitution U11 and U22, which divides by no beta. C is U decayed to the block's end, Y the decayed q_t . k_s by U.
 template <class Path>
-inline void gdn_solve_head(threadgroup const GdnBlockProducts &products, float2 gates,
-                           threadgroup GdnSolveScratch &scratch, device typename Path::Solution &solution,
-                           ushort lane) {
+inline void gdn_solve_head(threadgroup const GdnBlockProducts &products, threadgroup const GdnBlockLengths &lengths,
+                           float2 gates, threadgroup GdnSolveScratch &scratch,
+                           device typename Path::Solution &solution, ushort lane) {
   constexpr ushort Block = kGdnBlockRows, Tile = kGdnTileRows;
+  const auto length = [&](ushort part, ushort t) {
+    return reinterpret_cast<threadgroup const float *>(lengths[part])[t];
+  };
   float reached = 1.0f, rest = 0.0f;
 #pragma clang loop unroll(full)
   for (ushort t = 0; t < Block; ++t) {
@@ -45,15 +51,22 @@ inline void gdn_solve_head(threadgroup const GdnBlockProducts &products, float2 
     const float product = reached * d, error = fma(rest, d, fma(reached, d, -product));
     reached = product + error;
     rest = error - (reached - product);
-    if (lane == t) solution.decay[t] = reached;
+    if (lane == t) {
+      device float *decays = solution.decays + t / 4 * 8 + t % 4;
+      decays[0] = reached * length(0, t);
+      decays[4] = reached * length(1, t);
+    }
   }
-  if (lane == 0) solution.decay_rest = rest;
+  if (lane == 0) {
+    solution.decay = reached;
+    solution.decay_rest = rest;
+  }
 
   const ushort part = lane / Block, row = lane % Block;
   float since = 1.0f, end = 1.0f;
 #pragma clang loop unroll(full)
   for (short quad = Block / 4 - 1; quad >= 0; --quad) {
-    float4 weights = products[part][row][quad], ends;
+    float4 weights = products[part][row][quad] * (length(part, row) * lengths[0][quad]), ends;
 #pragma clang loop unroll(full)
     for (short i = 3; i >= 0; --i) {
       const ushort s = 4 * quad + i;
@@ -64,7 +77,7 @@ inline void gdn_solve_head(threadgroup const GdnBlockProducts &products, float2 
       end *= d;
     }
     scratch.weighted[part][row][quad] = weights;
-    if (lane == 0) *reinterpret_cast<threadgroup float4 *>(scratch.ends + 4 * quad) = ends;
+    if (lane == 0) *reinterpret_cast<threadgroup float4 *>(scratch.ends + 4 * quad) = ends * lengths[0][quad];
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -125,8 +138,8 @@ template <uint KeyHeads, uint ValueHeads, class Path>
 inline void gdn_prepare_block(GdnConvRows rows, device const bfloat *conv_weights, device bfloat *conv_out,
                               device bfloat *blocks, device const float *a_scale, device const bfloat *dt_bias,
                               device typename Path::Solution *solutions, threadgroup bfloat *keys,
-                              threadgroup GdnBlockProducts &products, threadgroup GdnSolveScratch *scratch,
-                              uint2 group, ushort simd_group, ushort lane) {
+                              threadgroup GdnBlockProducts &products, threadgroup GdnBlockLengths &lengths,
+                              threadgroup GdnSolveScratch *scratch, uint2 group, ushort simd_group, ushort lane) {
   constexpr uint HeadDim = 128, HeadsPerKey = ValueHeads / KeyHeads, KeyWidth = KeyHeads * HeadDim;
   constexpr uint ConvDim = 2 * KeyWidth + ValueHeads * HeadDim, BOffset = ConvDim + ValueHeads * HeadDim;
   constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS, Tokens = kGdnBlockRows / kGdnPrepareSimdgroups;
@@ -158,18 +171,20 @@ inline void gdn_prepare_block(GdnConvRows rows, device const bfloat *conv_weight
 #pragma clang loop unroll(full)
     for (uint t = 0; t < Tokens; ++t) {
       const float4 value(values[0][t], values[1][t], values[2][t], values[3][t]), sums = simd_sum(value * value);
-      const float inverse = rsqrt((sums.x + sums.y + sums.z + sums.w) / HeadDim + kRmsEpsilon);
-      bfloat4 normalized = bfloat4(float4(bfloat4(value * inverse)) * (part ? 0.0078125f : 0.08838834765f));
-      if (first + start + t >= rows.tokens) normalized = bfloat4(bfloat(0.0f));
+      const GdnLength length = gdn_qk_scale(sums.x + sums.y + sums.z + sums.w, part);
+      bfloat4 held = bfloat4(value * length.power);
+      if (first + start + t >= rows.tokens) held = bfloat4(bfloat(0.0f));
+      if (lane == 0) reinterpret_cast<threadgroup float *>(lengths[part])[start + t] = length.rest;
       const uint at = (part * kGdnBlockRows + start + t) * HeadDim + lane;
 #pragma clang loop unroll(full)
-      for (uint i = 0; i < 4; ++i) block[at + 32 * i] = keys[at + 32 * i] = normalized[i];
+      for (uint i = 0; i < 4; ++i) block[at + 32 * i] = keys[at + 32 * i] = held[i];
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   Path::products(keys, products, simd_group, lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (solves) gdn_solve_head<Path>(products, gates, scratch[simd_group], solutions[group.y * ValueHeads + head], lane);
+  if (solves)
+    gdn_solve_head<Path>(products, lengths, gates, scratch[simd_group], solutions[group.y * ValueHeads + head], lane);
   if (group.y) return;
   for (uint row = 0; row < Taps - 1; ++row) {
     device const bfloat *left = rows.at(rows.tokens + row);
@@ -192,10 +207,11 @@ inline void gdn_prepare_block(GdnConvRows rows, device const bfloat *conv_weight
                    ushort simd_group [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
     alignas(16) threadgroup bfloat keys[SPLASH_GDN_KEY_BLOCK_BYTES / 2];                                           \
     threadgroup GdnBlockProducts products;                                                                         \
+    threadgroup GdnBlockLengths lengths;                                                                           \
     threadgroup GdnSolveScratch scratch[ValueHeads / KeyHeads];                                                    \
     gdn_prepare_block<KeyHeads, ValueHeads, Path>(                                                                 \
         gdn_conv_rows<KeyHeads, ValueHeads>(conv_in, packed, params), conv_weights, conv_out, blocks, a_scale,     \
-        dt_bias, solutions, keys, products, scratch, group, simd_group, lane);                                     \
+        dt_bias, solutions, keys, products, lengths, scratch, group, simd_group, lane);                            \
   }
 
 // The decay to a block's end, with what it and the blocks before it (`carry`) rounded off, and what it leaves for the
@@ -204,6 +220,6 @@ struct GdnBlockDecay {
   float decay, carry;
 };
 template <class Solution> inline GdnBlockDecay gdn_block_decay(device const Solution &solution, float carry) {
-  const float end = solution.decay[kGdnBlockRows - 1], rest = solution.decay_rest + carry * end, decayed = end + rest;
+  const float end = solution.decay, rest = solution.decay_rest + carry * end, decayed = end + rest;
   return {decayed, decayed > 0.0f ? (rest - (decayed - end)) / decayed : 0.0f};
 }

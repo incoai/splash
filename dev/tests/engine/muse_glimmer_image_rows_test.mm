@@ -202,6 +202,8 @@ public:
           .kind = WorkKind::Prefill, .items = {{request.id, count, offset}}, .decodeStage = DecodeStage::Regular};
       ModelBatchItem item = windowed(ModelBatchItem{request.id, offset, count, pageTable_, 1});
       item.inputTokens = prompt.subspan(offset, count);
+      while (const std::unique_ptr<ModelBatchTicket> unit = executor.encodeImages(plan.items, 250.0, {}))
+        static_cast<void>(unit->wait());
       const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
       require(results.size() == 1 && results[0].failure.empty(),
               "a prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
@@ -257,7 +259,7 @@ int main(int argc, char **argv) {
       metal::MetalBuffer embeddings =
           backend.allocateBuffer(uint64_t{kImage.tokens} * hidden * 2, metal::BufferStorage::Shared, "embeddings");
       metal::CommandGraph graph;
-      encoder->encode(graph, kImage.grid(), pixelBuffer, embeddings);
+      encoder->encode(graph, kImage.grid(), pixelBuffer, embeddings, {0, descriptor.vision.depth});
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       // The group's pixels and embeddings are whole, so only the pool can refuse it.
       const ops::ImageGrid otherPool{kImage.gridHeight, kImage.gridWidth, 0, 0, 2, 1};
@@ -266,7 +268,7 @@ int main(int argc, char **argv) {
       test::rejects(
           [&] {
             metal::CommandGraph other;
-            encoder->encode(other, otherPool, groupPixels, embeddings);
+            encoder->encode(other, otherPool, groupPixels, embeddings, {0, descriptor.vision.depth});
           },
           "takes an image or a video's group of two frames",
           "the encoder took a video's group of a pool not its tower's");

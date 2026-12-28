@@ -13,8 +13,7 @@ STREAMED = ("--expert-memory", "7G", "--ple-memory", "2G")
 
 
 def digest_tool(build: Path, images: dict, status: int = 0):
-    """A weight-digests in build that prints images, {component: sha256},
-    and logs the model root and options it was given."""
+    """A weight-digests in build that prints images, {component: sha256}."""
     tool = build / weights.WEIGHT_DIGESTS
     tool.parent.mkdir(parents=True, exist_ok=True)
     document = [

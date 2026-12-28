@@ -16,13 +16,12 @@ namespace {
 
 // Each command takes all but the last, which gives the one before it weights to stage.
 constexpr uint32_t kSampledLayers = 5;
-constexpr uint32_t kRuns = 3;
 
-double median(const std::function<double()> &run) {
-  std::array<double, kRuns> runs{};
-  for (double &milliseconds : runs) milliseconds = run();
-  std::ranges::nth_element(runs, runs.begin() + kRuns / 2);
-  return runs[kRuns / 2];
+double median(uint32_t runs, const std::function<double()> &run) {
+  std::vector<double> milliseconds(runs);
+  for (double &taken : milliseconds) taken = run();
+  std::ranges::nth_element(milliseconds, milliseconds.begin() + runs / 2);
+  return milliseconds[runs / 2];
 }
 
 } // namespace
@@ -40,10 +39,10 @@ Measurement::Measurement(metal::MetalBackend &backend, const Linear &linear, std
     if (void *data = buffer.contents()) std::memset(data, 0, buffer.sizeBytes());
 }
 
-// Milliseconds a layer over `count` layers, the median of kRuns. With `split`, the GPU's FFN runs before each split
+// Milliseconds a layer over `count` layers, the median of `runs`. With `split`, the GPU's FFN runs before each split
 // layer in place of a prefill's mixer, and `standIn`, its time alone, is taken away.
 double Measurement::layer(std::span<const SwiGluProjections> layers, uint32_t count, uint32_t rows, AneFfn *split,
-                          std::optional<double> standIn) {
+                          std::optional<double> standIn, uint32_t runs) {
   if (!count || count >= layers.size()) throw std::invalid_argument("ANE FFN layers timed without one to stage");
   const auto command = [&] {
     metal::CommandGraph graph;
@@ -70,13 +69,13 @@ double Measurement::layer(std::span<const SwiGluProjections> layers, uint32_t co
     }
     return millisecondsSince(start) / count;
   };
-  return usable(median(command) - standIn.value_or(0.0));
+  return usable(median(runs, command) - standIn.value_or(0.0));
 }
 
 // The difference of a command of all but the last layer and one of the first cancels a command's fixed costs.
 double Measurement::gpuPart(std::span<const SwiGluProjections> layers, AneFfn &split) {
   const auto command = [&](uint32_t count) {
-    return median([&] {
+    return median(kRuns, [&] {
       metal::CommandGraph graph;
       if (!split.begin(split.steps_)) throw std::runtime_error("ANE FFN split stopped (" + split.reason() + ")");
       for (uint32_t index = 0; index < count; ++index) {
@@ -123,6 +122,10 @@ Timings Measurement::timeWithin(uint32_t most) {
   const uint32_t units = AneFfn::units(layers_);
   return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split),
                        std::min(most, AneFfn::limitedUnits(units, programs_)));
+}
+
+double Measurement::alone() {
+  return layer(sampled(), kSampledLayers - 1, AneFfn::kMaximumRows, nullptr, 0.0, 1);
 }
 
 Timing Measurement::time(uint32_t aneUnits) {

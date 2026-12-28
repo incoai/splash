@@ -4,10 +4,16 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <string>
 
 namespace splash::ops {
 namespace {
+
+// About as many threadgroups of dense_attention_lanes as a core runs side by side. A dispatch takes the heads that run
+// at once: they read the same keys and values together, where a later wave's threadgroups would read others.
+constexpr uint32_t kWaveThreadgroups = 20;
 
 uint32_t roundUp(uint32_t value, uint32_t multiple) noexcept { return (value + multiple - 1) / multiple * multiple; }
 
@@ -19,7 +25,8 @@ void requireTensor(const HeadTensor &tensor, uint32_t heads, uint32_t rows, uint
 } // namespace
 
 DenseAttention::DenseAttention(const DeviceCapabilities &device) noexcept
-    : lanes_(KernelCalibration::of(device).matmulLanes == MatmulLanes::Quads) {}
+    : lanes_(KernelCalibration::of(device).matmulLanes == MatmulLanes::Quads),
+      cores_(KernelCalibration::of(device).cores) {}
 
 uint32_t DenseAttention::paddedQueries(uint32_t rows) noexcept { return roundUp(rows, SPLASH_DENSE_ATTENTION_ROWS); }
 
@@ -43,10 +50,15 @@ void DenseAttention::add(metal::CommandGraph &graph, const DenseAttentionTensors
                                     tensors.values.rowStride,
                                     tensors.output.rowStride};
   const uint32_t tile = lanes_ ? SPLASH_DENSE_ATTENTION_LANE_ROWS : SPLASH_DENSE_ATTENTION_ROWS;
-  graph.add((lanes_ ? "dense_attention_lanes_" : "dense_attention_") + std::to_string(dimensions),
-            {tensors.queries.buffer, tensors.keys.buffer, tensors.values.buffer, tensors.output.buffer}, params,
-            {roundUp(rows, tile) / tile, heads, 1},
-            {lanes_ ? SPLASH_DENSE_ATTENTION_LANE_THREADS : SPLASH_DENSE_ATTENTION_THREADS, 1, 1});
+  const uint32_t groups = roundUp(rows, tile) / tile;
+  const uint32_t run = lanes_ ? std::bit_floor(std::clamp(kWaveThreadgroups * cores_ / groups, 1U, heads)) : heads;
+  for (uint32_t first = 0; first < heads; first += run) {
+    const auto from = [&](const HeadTensor &tensor) { return tensor.buffer.from(uint64_t{first} * tensor.headStride * 2); };
+    graph.add((lanes_ ? "dense_attention_lanes_" : "dense_attention_") + std::to_string(dimensions),
+              {from(tensors.queries), from(tensors.keys), from(tensors.values), from(tensors.output)}, params,
+              {groups, std::min(run, heads - first), 1},
+              {lanes_ ? SPLASH_DENSE_ATTENTION_LANE_THREADS : splash_dense_attention_threads(dimensions), 1, 1});
+  }
 }
 
 } // namespace splash::ops

@@ -1,10 +1,8 @@
-"""Inkling 2's image preparation against its reference processor, transcribed below in
-numpy, and its images through the server."""
+"""Inkling 2's image preparation against its reference processor, in numpy below."""
 
 import base64
 import hashlib
 import io
-import json
 import math
 import struct
 import unittest
@@ -12,7 +10,7 @@ import unittest
 import numpy as np
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.server.test_chat_formats import inkling2_format, inkling2_tokenizer
+from dev.tests.server.test_chat_formats import inkling2
 from server import images
 
 
@@ -34,8 +32,7 @@ def pattern(width, height, mode="RGB", seed=0):
 
 
 def reference_rgb(image):
-    """Inkling2ImageProcessor's convert_to_rgb: transparency over an 8-pixel
-    checkerboard of 204 and 153."""
+    """Inkling2ImageProcessor's convert_to_rgb: transparency over a checkerboard."""
     if not image.has_transparency_data:
         return np.asarray(image.convert("RGB"), dtype=np.int64)
     rgba = np.asarray(image.convert("RGBA"), dtype=np.int64)
@@ -48,8 +45,7 @@ def reference_rgb(image):
 
 
 def reference_pixel_values(image):
-    """Its _preprocess: padded to whole 40-pixel tokens with -1 on the 0-255 scale, then
-    (x - 127.5) / 127.5, one patch a token."""
+    """Its _preprocess: whole 40-pixel tokens padded with -1, (x - 127.5) / 127.5."""
     rgb = reference_rgb(image).astype(np.float32)
     height, width = rgb.shape[:2]
     rows, columns = math.ceil(height / 40), math.ceil(width / 40)
@@ -61,8 +57,7 @@ def reference_pixel_values(image):
 
 
 def splash_pixel_values(prepared):
-    """Splash's prepared pixels as shared/inkling_vision.metal normalizes them, padding
-    -1, cut into the reference's patches."""
+    """Splash's pixels as shared/inkling_vision.metal normalizes them, in patches."""
     height, width = prepared.grid_height * 20, prepared.grid_width * 20
     pixels = np.frombuffer(prepared.pixels, np.uint8).reshape(height, width, 3)
     values = pixels.astype(np.float32)
@@ -85,8 +80,7 @@ class InklingPreparationTest(unittest.TestCase):
             (prepared.grid_height, prepared.grid_width), (2 * grid[1], 2 * grid[2])
         )
         self.assertEqual(prepared.patch, images.INKLING_PATCH)
-        # The frame holds padding as zero; the encoder takes it as -1 from the span's
-        # content size.
+        # The frame's padding is zero, which the encoder takes as -1.
         self.assertEqual(
             (prepared.content_height, prepared.content_width), image.size[::-1]
         )
@@ -156,8 +150,7 @@ class InklingPreparationTest(unittest.TestCase):
                 resized_height, resized_width = images.inkling_size(height, width, cap)
                 used = math.ceil(resized_height / 40) * math.ceil(resized_width / 40)
                 self.assertLessEqual(used, tokens)
-                # Its sides scaled alike: the shorter one rounded to a pixel,
-                # and no pixel more on the longer one fits.
+                # Scaled alike: no pixel more on the longer side fits.
                 self.assertLess(resized_width, width + 1)
                 self.assertLessEqual(
                     abs(resized_width * height - resized_height * width),
@@ -172,8 +165,7 @@ class InklingPreparationTest(unittest.TestCase):
                 self.assertGreater(
                     math.ceil(longer / 40) * math.ceil(shorter / 40), tokens
                 )
-        # The thinnest keep a pixel: a 1-pixel row of 200,000 takes the
-        # budget's 4,096 tokens of width and one of height, its padding.
+        # A 1-pixel row of 200,000 takes 4,096 tokens of width and one of height.
         self.assertEqual(
             images.inkling_size(1, 200_000, images.MAX_PIXELS), (1, 163_840)
         )
@@ -195,8 +187,7 @@ class InklingPreparationTest(unittest.TestCase):
     def test_a_resized_transparent_image_keeps_its_checkerboard_squares(self):
         from PIL import Image
 
-        # Past the budget, resized first: the checkerboard is composited at
-        # the size the encoder sees, its squares 8 pixels as ever.
+        # Past the budget it is resized before the checkerboard.
         clear = Image.new("RGBA", (900, 700), (10, 20, 30, 0))
         prepared = images.prepare_inkling(encoded(clear), images.MIN_PIXELS)
         height, width = images.inkling_size(700, 900, images.MIN_PIXELS)
@@ -237,8 +228,7 @@ class InklingPreparationTest(unittest.TestCase):
             encoded(pattern(50, 30, seed=9)), images.MAX_PIXELS
         )
         self.assertNotEqual(other.digest_lo, prepared.digest_lo)
-        # Black images 40 and 39 pixels wide hold the same padded pixels, and
-        # the encoder pads the narrower one's last column: they differ.
+        # 40 and 39 pixels wide hold the same pixels, of which one's last is padding.
         from PIL import Image
 
         wide, narrow = (
@@ -264,7 +254,7 @@ def data_url(image):
 class InklingImageRequestTest(fixtures.HarnessTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tokenizer = inkling2_tokenizer()
+        cls.tokenizer = inkling2().tokenizer
         ids = cls.tokenizer.convert_tokens_to_ids
         cls.image_token = ids("<|unused_200054|>")
         cls.content_image = ids("<|content_image|>")
@@ -275,15 +265,14 @@ class InklingImageRequestTest(fixtures.HarnessTestCase):
         return super().harness(
             fixtures.FakeRuntime(*plans),
             tokenizer=self.tokenizer,
-            chat_format=inkling2_format(self.tokenizer),
+            chat_format=inkling2().chat_format,
             image_format=images.INKLING_IMAGES,
             max_context=4096,
             **options,
         )
 
     def check_image_blocks(self, request, prepared_images):
-        """Each image is <|content_image|>, its placeholders and <|end_message|>, with
-        its span and pixels."""
+        """<|content_image|>, its placeholders and <|end_message|>."""
         frame = request.frame
         prompt = list(frame.prompt_tokens)
         self.assertEqual(len(frame.image_spans), len(prepared_images))
@@ -333,10 +322,7 @@ class InklingImageRequestTest(fixtures.HarnessTestCase):
                 {"type": "image_url", "image_url": {"url": data_url(second)}},
             ],
         }
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", fixtures.chat_body(messages=[message])
-        )
-        self.assertEqual(status, 200, payload)
+        harness.chat(messages=[message])
         prepared = [
             images.prepare_inkling(encoded(image), images.MAX_PIXELS)
             for image in (first, second)
@@ -368,29 +354,20 @@ class InklingImageRequestTest(fixtures.HarnessTestCase):
                 }
             ]
         )
-        status, _, payload = harness.request("POST", "/v1/messages", body)
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/messages", body)
         prepared = images.prepare_inkling(encoded(image), images.MAX_PIXELS)
         self.check_image_blocks(harness.backend.runtime.requests[0], [prepared])
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            fixtures.chat_body(
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": data_url(image)},
-                            },
-                            {"type": "text", "text": "the"},
-                        ],
-                    }
-                ]
-            ),
+        harness.chat(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_url(image)}},
+                        {"type": "text", "text": "the"},
+                    ],
+                }
+            ]
         )
-        self.assertEqual(status, 200, payload)
         self.check_image_blocks(harness.backend.runtime.requests[1], [prepared])
 
     def test_a_model_serving_text_only_refuses_images_before_decoding(self):
@@ -404,11 +381,10 @@ class InklingImageRequestTest(fixtures.HarnessTestCase):
                 }
             ],
         }
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", fixtures.chat_body(messages=[message])
+        payload = harness.post(
+            "/v1/chat/completions", fixtures.chat_body(messages=[message]), status=400
         )
-        self.assertEqual(status, 400, payload)
-        self.assertIn("image", json.loads(payload)["error"]["message"])
+        self.assertIn("image", payload["error"]["message"])
         self.assertEqual(harness.backend.runtime.requests, [])
 
 

@@ -1,0 +1,93 @@
+{
+  "fixture_sha256": "ac92083dceaa3bb70265af589d0d03bcfbf699407c9b6820a689944fef2e1104",
+  "reference": "dev/tools/nemochonk_reference.py, fp32",
+  "blocks": 6,
+  "rows": [
+    0,
+    1,
+    4,
+    5,
+    15,
+    16,
+    62,
+    63,
+    64,
+    65,
+    255,
+    256,
+    299
+  ],
+  "tree": [
+    [
+      804,
+      4294967295
+    ],
+    [
+      751,
+      0
+    ],
+    [
+      887,
+      1
+    ],
+    [
+      172,
+      2
+    ],
+    [
+      866,
+      3
+    ],
+    [
+      1700,
+      4
+    ],
+    [
+      1056,
+      5
+    ],
+    [
+      533,
+      6
+    ],
+    [
+      569,
+      7
+    ],
+    [
+      554,
+      2
+    ],
+    [
+      1969,
+      9
+    ],
+    [
+      211,
+      10
+    ],
+    [
+      1924,
+      0
+    ],
+    [
+      132,
+      12
+    ],
+    [
+      1113,
+      0
+    ],
+    [
+      1251,
+      14
+    ]
+  ],
+  "hidden": 768,
+  "tokens": 2048,
+  "layout": "fp32 [blocks + 1][rows][hidden] rows each block's mixer reads and then the head, fp32 [rows][tokens] logits, then fp32 [tree rows][hidden] rows the head reads",
+  "regenerate": [
+    "build/engine-tests/nemochonk-target build/splash.metallib --write-fixture DIR",
+    "python -m dev.tools.nemochonk_target_fixture DIR dev/tests/fixtures/nemochonk-target"
+  ]
+}
