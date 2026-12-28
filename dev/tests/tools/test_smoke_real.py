@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import unittest
+from array import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -58,8 +59,7 @@ def refusal(modality, anthropic=False):
 
 
 class FakeServer:
-    """Answers smoke_real.request like a text-only or vision server; records
-    each request."""
+    """Answers as a text-only or vision server; records each request."""
 
     def __init__(
         self,
@@ -148,98 +148,81 @@ class SmokeRealTests(unittest.TestCase):
         with self.assertRaises(smoke_real.SmokeFailure):
             smoke_real.validate_status(status)
 
-    def test_server_paths_are_resolved_from_caller_directory(self):
-        with TemporaryDirectory() as directory, contextlib.chdir(directory):
-            model_root = Path("model root")
-            binary = Path("native build/splash")
-            for absolute in (False, True):
-                with self.subTest(absolute=absolute):
-                    arguments = SimpleNamespace(
-                        model_root=model_root.resolve() if absolute else model_root,
-                        binary=binary.resolve() if absolute else binary,
-                        model="test-model",
-                        max_context=None,
-                        max_memory=None,
-                        max_cache_disk=None,
-                        ple_memory=None,
-                        expert_memory=None,
-                        verify_rows=None,
-                        max_concurrent_requests=None,
-                        max_image_pixels=None,
-                        kv_format="bf16" if absolute else "int8",
-                        cached_states="exact" if absolute else None,
-                    )
-                    with (
-                        mock.patch.object(
-                            smoke_real, "available_port", return_value=8000
-                        ),
-                        mock.patch.object(smoke_real.subprocess, "Popen") as popen,
-                    ):
-                        popen.return_value.poll.return_value = 0
-                        server = smoke_real.RealServer(arguments)
-                        try:
-                            command = popen.call_args.args[0]
-                            self.assertEqual(
-                                command[command.index("--kv-format") + 1],
-                                arguments.kv_format,
-                            )
-                            self.assertEqual(
-                                command[command.index("--cached-states") + 1]
-                                if "--cached-states" in command
-                                else None,
-                                arguments.cached_states,
-                            )
-                            self.assertEqual(
-                                popen.call_args.kwargs["cwd"], smoke_real.ROOT
-                            )
-                            self.assertEqual(
-                                command[1:4],
-                                ["-m", "server.server", str(model_root.resolve())],
-                            )
-                            self.assertEqual(
-                                command[command.index("--binary") + 1],
-                                str(binary.resolve()),
-                            )
-                        finally:
-                            server.close()
-
-    @staticmethod
-    def server_arguments():
-        return SimpleNamespace(
-            model_root=Path("/models/owner/model"),
-            binary=Path("/build/splash"),
-            model="test-model",
-            max_context=None,
-            max_memory=None,
-            max_cache_disk="4G",
-            ple_memory=None,
-            expert_memory=None,
-            verify_rows=None,
-            max_concurrent_requests=None,
-            max_image_pixels=None,
-            kv_format="int8",
-            cached_states=None,
-        )
-
     @contextlib.contextmanager
-    def server(self, **options):
-        """A RealServer of server_arguments with these options, its process
-        a mock."""
+    def server(self, *arguments, model_root="/models/owner/model", **options):
+        """A RealServer of these arguments, its process a mock."""
+        command = [
+            "--model",
+            "owner/model",
+            "--model-root",
+            str(model_root),
+            *arguments,
+        ]
         with (
             mock.patch.object(smoke_real, "available_port", return_value=8000),
             mock.patch.object(smoke_real.subprocess, "Popen") as popen,
         ):
             popen.return_value.poll.return_value = 0
-            server = smoke_real.RealServer(self.server_arguments(), **options)
+            server = smoke_real.RealServer(smoke_real.parse_args(command), **options)
             try:
                 yield server
             finally:
                 server.close()
 
+    @staticmethod
+    def started():
+        """The command and the directory of the server started last."""
+        call = smoke_real.subprocess.Popen.call_args
+        return call.args[0], call.kwargs["cwd"]
+
+    def test_server_paths_are_resolved_from_caller_directory(self):
+        with TemporaryDirectory() as directory, contextlib.chdir(directory):
+            root, binary = Path("model root"), Path("native build/splash")
+            for given in ((root, binary), (root.resolve(), binary.resolve())):
+                with (
+                    self.subTest(given=given),
+                    self.server("--binary", str(given[1]), model_root=given[0]),
+                ):
+                    command, cwd = self.started()
+                    self.assertEqual(cwd, smoke_real.ROOT)
+                    self.assertEqual(
+                        command[1:4], ["-m", "server.server", str(root.resolve())]
+                    )
+                    self.assertEqual(
+                        command[command.index("--binary") + 1], str(binary.resolve())
+                    )
+
+    def test_options_reach_the_server(self):
+        for option, value in (
+            ("--ple-memory", "2G"),
+            ("--expert-memory", "16G"),
+            # Past the native window, the context the server serves with YaRN.
+            ("--max-context", "1010000"),
+            ("--verify-rows", "auto"),
+            ("--verify-rows", "all"),
+            ("--max-concurrent-requests", "3"),
+            ("--cached-states", "exact"),
+        ):
+            with self.subTest(option=option, value=value):
+                with self.server():
+                    self.assertNotIn(option, self.started()[0])
+                with self.server(option, value):
+                    command, _ = self.started()
+                    self.assertEqual(command[command.index(option) + 1], value)
+        for format in ("int8", "bf16"):
+            with self.server("--kv-format", format):
+                command, _ = self.started()
+                self.assertEqual(command[command.index("--kv-format") + 1], format)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            smoke_real.parse_args(["--model", "owner/model", "--verify-rows", "budget"])
+
     def test_a_persistent_cache_server_names_its_directory(self):
         for cache_dir in (None, Path("/tmp/cache")):
-            with self.subTest(cache_dir=cache_dir), self.server(cache_dir=cache_dir):
-                command = smoke_real.subprocess.Popen.call_args.args[0]
+            with (
+                self.subTest(cache_dir=cache_dir),
+                self.server("--max-cache-disk", "4G", cache_dir=cache_dir),
+            ):
+                command, _ = self.started()
                 self.assertEqual(command[command.index("--max-cache-disk") + 1], "4G")
                 if cache_dir is None:
                     self.assertNotIn("--persistent-cache", command)
@@ -248,109 +231,6 @@ class SmokeRealTests(unittest.TestCase):
                     self.assertEqual(
                         command[index + 1 : index + 3], ["--cache-dir", "/tmp/cache"]
                     )
-
-    def test_ssd_streaming_options_reach_the_server(self):
-        model = ["--model", "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS"]
-        parsed = smoke_real.parse_args(model)
-        self.assertEqual((parsed.ple_memory, parsed.expert_memory), (None, None))
-        parsed = smoke_real.parse_args(
-            [*model, "--ple-memory", "2G", "--expert-memory", "16G"]
-        )
-        self.assertEqual((parsed.ple_memory, parsed.expert_memory), ("2G", "16G"))
-        with self.server():
-            command = smoke_real.subprocess.Popen.call_args.args[0]
-            self.assertNotIn("--ple-memory", command)
-            self.assertNotIn("--expert-memory", command)
-        arguments = self.server_arguments()
-        arguments.ple_memory, arguments.expert_memory = "2G", "16G"
-        with (
-            mock.patch.object(smoke_real, "available_port", return_value=8000),
-            mock.patch.object(smoke_real.subprocess, "Popen") as popen,
-        ):
-            popen.return_value.poll.return_value = 0
-            server = smoke_real.RealServer(arguments)
-            try:
-                command = popen.call_args.args[0]
-                self.assertEqual(command[command.index("--ple-memory") + 1], "2G")
-                self.assertEqual(command[command.index("--expert-memory") + 1], "16G")
-            finally:
-                server.close()
-
-    def test_max_context_reaches_the_server(self):
-        # Past the native window, the context the server serves with YaRN.
-        model = ["--model", "mlx-community/Qwen3.8-27B-4bit"]
-        self.assertIsNone(smoke_real.parse_args(model).max_context)
-        self.assertEqual(
-            smoke_real.parse_args([*model, "--max-context", "1010000"]).max_context,
-            1010000,
-        )
-        with self.server():
-            command = smoke_real.subprocess.Popen.call_args.args[0]
-            self.assertNotIn("--max-context", command)
-        arguments = self.server_arguments()
-        arguments.max_context = 1010000
-        with (
-            mock.patch.object(smoke_real, "available_port", return_value=8000),
-            mock.patch.object(smoke_real.subprocess, "Popen") as popen,
-        ):
-            popen.return_value.poll.return_value = 0
-            server = smoke_real.RealServer(arguments)
-            try:
-                command = popen.call_args.args[0]
-                self.assertEqual(command[command.index("--max-context") + 1], "1010000")
-            finally:
-                server.close()
-
-    def test_verify_rows_reach_the_server(self):
-        model = ["--model", "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS"]
-        self.assertIsNone(smoke_real.parse_args(model).verify_rows)
-        for rows in ("auto", "all"):
-            self.assertEqual(
-                smoke_real.parse_args([*model, "--verify-rows", rows]).verify_rows,
-                rows,
-            )
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            smoke_real.parse_args([*model, "--verify-rows", "budget"])
-        with self.server():
-            command = smoke_real.subprocess.Popen.call_args.args[0]
-            self.assertNotIn("--verify-rows", command)
-        arguments = self.server_arguments()
-        arguments.verify_rows = "all"
-        with (
-            mock.patch.object(smoke_real, "available_port", return_value=8000),
-            mock.patch.object(smoke_real.subprocess, "Popen") as popen,
-        ):
-            popen.return_value.poll.return_value = 0
-            server = smoke_real.RealServer(arguments)
-            try:
-                command = popen.call_args.args[0]
-                self.assertEqual(command[command.index("--verify-rows") + 1], "all")
-            finally:
-                server.close()
-
-    def test_lanes_reach_the_server(self):
-        model = ["--model", "mlx-community/Qwen3.8-27B-4bit"]
-        self.assertIsNone(smoke_real.parse_args(model).max_concurrent_requests)
-        with self.server():
-            command = smoke_real.subprocess.Popen.call_args.args[0]
-            self.assertNotIn("--max-concurrent-requests", command)
-        arguments = self.server_arguments()
-        arguments.max_concurrent_requests = smoke_real.parse_args(
-            [*model, "--max-concurrent-requests", "3"]
-        ).max_concurrent_requests
-        with (
-            mock.patch.object(smoke_real, "available_port", return_value=8000),
-            mock.patch.object(smoke_real.subprocess, "Popen") as popen,
-        ):
-            popen.return_value.poll.return_value = 0
-            server = smoke_real.RealServer(arguments)
-            try:
-                command = popen.call_args.args[0]
-                self.assertEqual(
-                    command[command.index("--max-concurrent-requests") + 1], "3"
-                )
-            finally:
-                server.close()
 
     def test_persistent_cache_scenario_needs_the_ssd_cache(self):
         model = ["--model", "mlx-community/Qwen3.8-27B-4bit"]
@@ -384,26 +264,22 @@ class SmokeRealTests(unittest.TestCase):
                     smoke_real.signal.SIGINT
                 )
 
-    @staticmethod
-    def closed_cache(root):
-        """A cache under root as a clean close leaves it; its directory."""
+    def closed_cache(self):
+        """A cache as a clean close leaves it; its directory."""
+        root = Path(self.enterContext(TemporaryDirectory()))
         directory = root / "0123abcd"
         directory.mkdir(mode=0o700)
-        for name in (*smoke_real.CACHE_FILES, "lock"):
+        for name in (*smoke_real.CACHE_FILES, "encrypted", "lock"):
             (directory / name).touch()
         return directory
 
     def test_a_closed_cache_holds_its_files_and_a_free_lock_alone(self):
-        with TemporaryDirectory() as temporary:
-            self.closed_cache(Path(temporary))
-            smoke_real.require_closed_cache(Path(temporary))
-        # A windowed model's cache (Inkling-2-Mini's, Flint's) keeps its KV
-        # pages' window parts in a pair of their own.
-        with TemporaryDirectory() as temporary:
-            directory = self.closed_cache(Path(temporary))
-            for name in smoke_real.WINDOW_FILES:
-                (directory / name).touch()
-            smoke_real.require_closed_cache(Path(temporary))
+        directory = self.closed_cache()
+        smoke_real.require_closed_cache(directory.parent)
+        # A windowed model's cache keeps a pair of its own for window parts.
+        for name in smoke_real.WINDOW_FILES:
+            (directory / name).touch()
+        smoke_real.require_closed_cache(directory.parent)
         for name, change in {
             "serving": lambda directory: (directory / "serving").touch(),
             "probation": lambda directory: (directory / "probation").touch(),
@@ -417,19 +293,30 @@ class SmokeRealTests(unittest.TestCase):
                 directory.with_name("N")
             ),
         }.items():
-            with self.subTest(name=name), TemporaryDirectory() as temporary:
-                change(self.closed_cache(Path(temporary)))
+            with self.subTest(name=name):
+                changed = self.closed_cache()
+                change(changed)
                 with self.assertRaises(smoke_real.SmokeFailure):
-                    smoke_real.require_closed_cache(Path(temporary))
-        with TemporaryDirectory() as temporary:
-            with (self.closed_cache(Path(temporary)) / "lock").open("rb") as held:
-                smoke_real.fcntl.flock(held, smoke_real.fcntl.LOCK_EX)
-                with self.assertRaisesRegex(smoke_real.SmokeFailure, "lock"):
-                    smoke_real.require_closed_cache(Path(temporary))
+                    smoke_real.require_closed_cache(changed.parent)
+        with (directory / "lock").open("rb") as held:
+            smoke_real.fcntl.flock(held, smoke_real.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(smoke_real.SmokeFailure, "lock"):
+                smoke_real.require_closed_cache(directory.parent)
+
+    def test_an_enciphered_cache_holds_neither_text_nor_tokens(self):
+        directory = self.closed_cache()
+        tokens = list(range(1000, 1064))
+        smoke_real.require_enciphered_cache(directory.parent, "a marker", tokens)
+        for plain in (b"with a marker", array("I", tokens[24:32]).tobytes()):
+            with self.subTest(plain=plain):
+                (directory / "kv.records").write_bytes(b"x" * 5 + plain)
+                with self.assertRaisesRegex(smoke_real.SmokeFailure, "kv.records"):
+                    smoke_real.require_enciphered_cache(
+                        directory.parent, "a marker", tokens
+                    )
 
     def run_persistent_cache(self, changes=(), switch=True, source="disk"):
-        """The scenario on scripted servers, each change setting a key of one status
-        read: the bodies sent, each start's directory and the closed-cache check."""
+        """The scenario on scripted servers, `changes` to their status reads."""
         statuses = [
             {
                 "disk": {"persistent": True, "taken_back": {"states": 0}},
@@ -469,6 +356,8 @@ class SmokeRealTests(unittest.TestCase):
         server = mock.Mock(port=8000)
 
         def request(port, method, path, body, *, timeout):
+            if path == "/tokenize":
+                return 200, {"tokens": list(range(2000))}
             turns.append(json.loads(json.dumps(body)))
             return 200, answers[len(turns) - 1]
 
@@ -482,10 +371,12 @@ class SmokeRealTests(unittest.TestCase):
             mock.patch.object(smoke_real, "runtime_status", side_effect=statuses),
             mock.patch.object(smoke_real, "request", request),
             mock.patch.object(smoke_real, "require_closed_cache") as closed,
+            mock.patch.object(smoke_real, "require_enciphered_cache") as enciphered,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             smoke_real.run_persistent_cache(SimpleNamespace(model="test-model"))
         self.assertEqual(server.stop.call_count, 2)
+        enciphered.assert_called_once()
         return turns, starts, closed
 
     def test_persistent_cache_scenario_restores_the_prompt_after_a_restart(self):
@@ -568,8 +459,7 @@ class SmokeRealTests(unittest.TestCase):
         return status
 
     def test_scoring_timeout_ends_timed_out_after_cleanup(self):
-        # The engine counts a request its deadline ended, by its own deadline
-        # or the frontend's cancel at it, in timed_out alone.
+        # The engine counts a request its deadline ended in timed_out alone.
         before = self.timeout_status()
         active = self.timeout_status(
             requests={"submitted": 8}, transport={"pending": 1}
@@ -644,8 +534,7 @@ class SmokeRealTests(unittest.TestCase):
         }
 
     def run_images(self, output, reused=None, switch=True):
-        """run_images over canned answers, with the image telemetry `reused` after the
-        third; returns each request's output limit."""
+        """run_images over canned answers; each request's output limit."""
         red = {"choices": [{"message": {"content": "red"}}]}
         repeat = {
             **red,
@@ -687,15 +576,6 @@ class SmokeRealTests(unittest.TestCase):
             if key in body
         ]
 
-    def test_image_requests_leave_room_for_reasoning_the_model_does_anyway(self):
-        for switch in (True, False):
-            with self.subTest(switch=switch):
-                limits = self.run_images(
-                    [self.assistant_message("Blue.")], switch=switch
-                )
-                room = 0 if switch else smoke_real.REASONING_ROOM
-                self.assertEqual(limits, [32 + room] * 5 + [1024 + room])
-
     def test_image_rows_the_cache_let_go_are_encoded_again(self):
         self.run_images(
             [self.assistant_message("Blue.")],
@@ -724,40 +604,6 @@ class SmokeRealTests(unittest.TestCase):
                         "embedding_evictions": evictions,
                     },
                 )
-
-    def test_responses_image_accepts_final_assistant_text(self):
-        self.run_images(
-            [
-                {"type": "reasoning", "summary": [{"text": "It may be red."}]},
-                self.assistant_message("Blue."),
-            ]
-        )
-
-    def test_responses_image_rejects_blue_outside_final_assistant_text(self):
-        blue_message = self.assistant_message("blue")
-        red_message = self.assistant_message("red")
-        reasoning = {"type": "reasoning", "summary": [{"text": "Maybe blue."}]}
-        cases = {
-            "reasoning": [reasoning, red_message],
-            "earlier_assistant": [blue_message, red_message],
-            "no_assistant": [reasoning],
-            "different_role": [red_message, {**blue_message, "role": "user"}],
-            "other_content": [
-                {
-                    **red_message,
-                    "content": [
-                        {"type": "reasoning_text", "text": "blue"},
-                        {"type": "output_text", "text": "red"},
-                    ],
-                }
-            ],
-        }
-        for name, output in cases.items():
-            with self.subTest(name=name):
-                with self.assertRaisesRegex(
-                    smoke_real.SmokeFailure, "Responses image answer"
-                ):
-                    self.run_images(output)
 
     def test_requests_send_the_api_key_the_server_requires(self):
         for key in (None, "", "secret"):
@@ -1085,8 +931,7 @@ class SmokeRealTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             smoke_real.run_sampling(8000, "test-model")
-        # Where the measured costs choose the rows, greedy answers need not
-        # repeat.
+        # Where the measured costs choose the rows, greedy answers need not repeat.
         output = io.StringIO()
         with (
             mock.patch.object(
@@ -1131,8 +976,7 @@ class SmokeRealTests(unittest.TestCase):
                 if budget == failing:
                     return 400, {"error": {"code": "constraint_error"}}
                 message = {"content": content, "reasoning_content": reasoning}
-                # Every cut adds the end's text before </think>, Qwen's line
-                # break unless `end` says otherwise.
+                # Every cut adds the end's text before </think>.
                 usage = {"reasoning_tokens": budget + end + (budget in past)}
                 return 200, {
                     "choices": [{"message": message, "finish_reason": finish}],

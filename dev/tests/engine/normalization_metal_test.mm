@@ -422,8 +422,10 @@ int main(int argc, char **argv) {
     // The widths of each path: a row a thread streams, one it holds in registers, and one of more than a chunk of them.
     constexpr std::array<std::pair<uint32_t, uint32_t>, 8> kShapes{
         {{2048, 1}, {2048, 64}, {2048, 65}, {6656, 1}, {6656, 8}, {6656, 64}, {6656, 512}, {10240, 3}}};
-    constexpr std::array<std::pair<double, bool>, 3> kNorms{
-        {{SPLASH_RMS_EPSILON, false}, {SPLASH_RMS_EPSILON, true}, {SPLASH_RMS_EPSILON_E5, false}}};
+    constexpr std::array<std::pair<double, bool>, 4> kNorms{{{SPLASH_RMS_EPSILON, false},
+                                                             {SPLASH_RMS_EPSILON, true},
+                                                             {SPLASH_RMS_EPSILON_E5, false},
+                                                             {SPLASH_RMS_EPSILON_E5, true}}};
     for (const auto &[epsilon, float32] : kNorms)
       for (const bool table : {false, true}) {
         Errors all;

@@ -31,7 +31,7 @@ struct ExpertStoreOptions final {
   uint64_t memoryBytes = 0;
   // Beside them, what any request may take back (PoolState::lent).
   uint64_t lentBytes = 0;
-  // Of the slots memoryBytes hold, those the store keeps however short memory is; at least a block's experts.
+  // Of the slots memoryBytes hold, those the store keeps however short memory is; at least what any load needs.
   double floorShare = 1.0;
   std::shared_ptr<SsdReaders> readers;
   // The most bytes of one chunk; zero for the device's maxBufferLength.
@@ -59,7 +59,8 @@ public:
   // Points `weights` at the block's slots; its router, shared gate and selection bias, set before, predict routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
-               std::optional<uint32_t> nextBlock, const std::function<void()> &beside = {}) const override;
+               std::optional<uint32_t> nextBlock,
+               std::span<const std::function<void()>> beside = {}) const override;
   [[nodiscard]] bool whole() const override;
   [[nodiscard]] uint32_t blocks() const noexcept override;
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a

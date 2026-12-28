@@ -99,6 +99,12 @@ final class TerminalSession: Identifiable {
         let delegate = Delegate(self)
         self.delegate = delegate
         view.processDelegate = delegate
+        // A program may set the clipboard, as SwiftTerm lets it, but not read it: the query "?" is no Base64.
+        view.getTerminal().registerOscHandler(code: 52) { [weak view] data in
+            guard let view, let selection = data.firstIndex(of: UInt8(ascii: ";")),
+                  let content = Data(base64Encoded: Data(data[(selection + 1)...])) else { return }
+            view.terminalDelegate?.clipboardCopy(source: view, content: content)
+        }
         var environment = environment
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
