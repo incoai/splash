@@ -741,6 +741,7 @@ started.
 | `cache.reuse_ends.nothing_matched`, `prefix_end`, `kv_without_state`, `disk_read_failed` | Requests by why their reuse stopped ([usage](#usage-and-timings)). |
 | `cache.deduplicated_kv_tokens`, `cache.capture_cuts` | Tokens whose KV was swapped for a cached copy; commands cut short for want of memory. |
 | `disk.capacity_bytes`, `limit_bytes`, `used_bytes`, `file_bytes`, `volume_available_bytes` | The [SSD cache's](server.md#ssd-cache) size, what the volume leaves of it, what it holds (`kv_bytes` of it in `kv_blocks` pages), what its files take, and the volume's free space. |
+| `disk.cache_idle_seconds` | The persistent write-ahead's idle horizon in seconds (`--cache-idle`); 0 without an active persistent cache. |
 | `disk.off_reason` | Why a cache you asked for is off. |
 | `disk.plain_deleted_bytes` | What this start deleted of unencrypted caches of 1.9.2 and older; absent where it found none. |
 | `disk.writes_gated`, `write_budget_bytes`, `writes_deferred_ms` | What holds writes back (`no`, `budget`, or `closed` after a failed write), the bytes the write budget still allows, and how long writes waited for reads. |

@@ -99,6 +99,8 @@ struct RuntimeResourcesConfig {
   // Zero for no write budget.
   uint64_t cacheDiskWritesPerDay = 0;
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
+  // --cache-idle-seconds: the idle horizon for persistent write-ahead.
+  uint32_t cacheIdleSeconds = RecencyTimeline::kDefaultIdleSeconds;
   // Holds the persistent caches; empty for none.
   std::filesystem::path cacheRoot;
   // Holds them where the user names no root. Every start removes the caches in plain text or unused for two weeks from

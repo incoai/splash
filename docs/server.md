@@ -177,6 +177,7 @@ Completion suggests commands, installed and suggested models
 | `--max-cache-disk` | `auto` | Size of the SSD cache: `auto` takes a quarter of the free space, at most 32 GiB; a size such as `16G`; `0` turns it off. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day on average, e.g. `200G`, to spare the drive. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | Tokens between the points of older turns that the SSD cache keeps, from `4K`. Less makes a turn you edit or regenerate quicker, and writes more. |
+| `--cache-idle` | `6h` | Minimum time since last use before a full persistent cache may replace a disk-only, unprotected latest restore point with a newer point: whole seconds from 60 to 604800, or s/m/h (e.g. `1h`). Requires `--persistent-cache`. It changes neither idle model release nor the age of data merely kept on SSD. |
 | `--persistent-cache` | Off | Keep the SSD cache across restarts, encrypted. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | The persistent cache's folder; needs `--persistent-cache`. |
 | `--served-model-name` | None | Another model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
@@ -659,8 +660,9 @@ where Splash created it. To delete the cache, stop the server and delete the fol
 tokens, whether memory is short or not, so a crash loses about that much and the
 last turn. A clean stop writes the rest, for up to 6 s. A power loss can also lose
 what macOS had not written yet. A cache too small for your conversations keeps less:
-once it is full, new points may be refused, and a crash can lose a whole
-conversation. `/status` shows it: `disk.used_bytes` at `disk.limit_bytes` while
+once it is full, new points may be refused -- a conversation gives up its room
+only once no request has used it for the configured idle horizon (`--cache-idle`,
+six hours by default) -- and a crash can lose a whole conversation. `/status` shows it: `disk.used_bytes` at `disk.limit_bytes` while
 `disk.write_behind.refused` rises. A larger `--max-cache-disk` cures it.
 
 After two starts in a row that fail within their first minute, the next begins
