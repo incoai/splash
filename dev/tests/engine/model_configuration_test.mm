@@ -2229,14 +2229,17 @@ void testDraftHeads(const std::filesystem::path &fixtures) {
             "RadixArk's draft config was accepted with " + std::string(refused.to));
 }
 
-// Mistral 5 Nano's config derived from a GGUF and in its MLX conversion. Its
-// draft names sublayers, has an epsilon of its own and ranked more candidates.
+// Mistral 5 Nano's config derived from a GGUF, in its MLX conversion and derived
+// from its release's params.json. Its draft names sublayers, has an epsilon of
+// its own and ranked more candidates.
 void testNemoChonk(const std::filesystem::path &fixtures) {
   const std::filesystem::path family = fixtures / "nemochonk-nano-95b-a7b";
   SourceModel nested = mlxModel(fixtures, "nemochonk-nano-95b-a7b"),
               gguf = nested.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
   nested.config = text(family / "mlx-config.json");
-  for (const SourceModel *source : {&gguf, &nested}) {
+  SourceModel release = nested;
+  release.config = text(family / "release-config.json");
+  for (const SourceModel *source : {&gguf, &nested, &release}) {
     const model::ModelDescriptor described = inspect(*source);
     const auto *target = std::get_if<model::NemoChonkLayout>(&described.target);
     require(target && *target == model::NemoChonkLayout{} && described.draft == test::nemoChonkDraft() &&

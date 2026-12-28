@@ -47,29 +47,54 @@ vision::PlannedSections sections(const ops::VisionLayout &l) {
   return result;
 }
 
+// How a checkpoint names the tower, its blocks' matrices and its projector.
+struct CheckpointNames final {
+  std::string tower, inputNorm, merger, projection, output;
+  // attn_q, attn_k, attn_v, attn_out, ffn_gate, ffn_up, ffn_down.
+  std::array<std::string_view, 7> matrices;
+  // Transformers' layout splits each q and k head's rotation pairs; the image and Mistral's release do not.
+  bool splitPairs;
+};
+
+CheckpointNames checkpointNames(const SafetensorsCheckpoint &checkpoint) {
+  if (checkpoint.find("vision_encoder.patch_conv.weight"))
+    return {"vision_encoder.",
+            "pre_mm_projector_norm",
+            "patch_merger.merging_layer",
+            "vision_language_adapter.w_in",
+            "vision_language_adapter.w_out",
+            {"attention.wq", "attention.wk", "attention.wv", "attention.wo", "feed_forward.w1", "feed_forward.w3",
+             "feed_forward.w2"},
+            false};
+  const std::string prefix = checkpoint.find("model.vision_tower.patch_conv.weight") ? "model." : "";
+  const std::string projector = prefix + "multi_modal_projector.";
+  return {prefix + "vision_tower.",
+          projector + "norm",
+          projector + "patch_merger.merging_layer",
+          projector + "linear_1",
+          projector + "linear_2",
+          {"attention.q_proj", "attention.k_proj", "attention.v_proj", "attention.o_proj", "feed_forward.gate_proj",
+           "feed_forward.up_proj", "feed_forward.down_proj"},
+          true};
+}
+
 // The checkpoint's name for each tensor that an mmproj calls NAME.weight.
-std::map<std::string, std::string> checkpointModules(const std::string &prefix, uint32_t depth) {
-  const std::string tower = prefix + "vision_tower.", projector = prefix + "multi_modal_projector.";
-  std::map<std::string, std::string> modules{{"v.patch_embd", tower + "patch_conv"},
-                                             {"v.pre_ln", tower + "ln_pre"},
-                                             {"mm.input_norm", projector + "norm"},
-                                             {"mm.patch_merger", projector + "patch_merger.merging_layer"},
-                                             {"mm.1", projector + "linear_1"},
-                                             {"mm.2", projector + "linear_2"}};
+std::map<std::string, std::string> checkpointModules(const CheckpointNames &names, uint32_t depth) {
+  std::map<std::string, std::string> modules{{"v.patch_embd", names.tower + "patch_conv"},
+                                             {"v.pre_ln", names.tower + "ln_pre"},
+                                             {"mm.input_norm", names.inputNorm},
+                                             {"mm.patch_merger", names.merger},
+                                             {"mm.1", names.projection},
+                                             {"mm.2", names.output}};
+  constexpr std::array<const char *, 7> matrices{"attn_q",   "attn_k", "attn_v",  "attn_out",
+                                                 "ffn_gate", "ffn_up", "ffn_down"};
   for (uint32_t i = 0; i < depth; ++i) {
     const std::string g = "v.blk." + std::to_string(i) + ".";
-    const std::string c = tower + "transformer.layers." + std::to_string(i) + ".";
-    for (const auto &[gguf, module] : std::initializer_list<std::pair<const char *, const char *>>{
-             {"ln1", "attention_norm"},
-             {"attn_q", "attention.q_proj"},
-             {"attn_k", "attention.k_proj"},
-             {"attn_v", "attention.v_proj"},
-             {"attn_out", "attention.o_proj"},
-             {"ln2", "ffn_norm"},
-             {"ffn_gate", "feed_forward.gate_proj"},
-             {"ffn_up", "feed_forward.up_proj"},
-             {"ffn_down", "feed_forward.down_proj"}})
-      modules[g + gguf] = c + module;
+    const std::string c = names.tower + "transformer.layers." + std::to_string(i) + ".";
+    modules[g + "ln1"] = c + "attention_norm";
+    modules[g + "ln2"] = c + "ffn_norm";
+    for (size_t matrix = 0; matrix < matrices.size(); ++matrix)
+      modules[g + matrices[matrix]] = c + std::string(names.matrices[matrix]);
   }
   return modules;
 }
@@ -91,10 +116,9 @@ Plan pixtralVisionPlan(const ops::VisionLayout &layout) {
   return sections(layout).plan(layout.depth, layout.patchSize);
 }
 
-// Transformers' layout splits each q and k head's rotation pairs; the image does not.
 void bindPixtralCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
-  const std::string prefix = checkpoint.find("model.vision_tower.patch_conv.weight") ? "model." : "";
-  const auto modules = checkpointModules(prefix, layout.depth);
+  const CheckpointNames names = checkpointNames(checkpoint);
+  const auto modules = checkpointModules(names, layout.depth);
   vision::CheckpointTensors source(checkpoint);
   for (vision::Section &s : plan.sections)
     for (const std::string &gguf : s.tensors) {
@@ -110,7 +134,8 @@ void bindPixtralCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::V
       const uint64_t rows = s.rows / s.tensors.size();
       s.inputs.push_back(
           source.input(name, {s.columns == 1 ? std::vector<uint64_t>{rows} : std::vector<uint64_t>{rows, s.columns}}));
-      if (module.ends_with(".attn_q") || module.ends_with(".attn_k")) s.inputs.back().splitHead = layout.headDimension;
+      if (names.splitPairs && (module.ends_with(".attn_q") || module.ends_with(".attn_k")))
+        s.inputs.back().splitHead = layout.headDimension;
     }
   source.requireAllRead(vision::kCheckpointPrefixes);
   vision::placeQuantizedMatrices(plan);

@@ -1140,13 +1140,32 @@ PIXTRAL_MODULES = {
     "ffn_up": "feed_forward.up_proj",
     "ffn_down": "feed_forward.down_proj",
 }
+# The same by the names of Mistral's own format.
+PIXTRAL_RELEASE_MODULES = {
+    "v.patch_embd": "vision_encoder.patch_conv",
+    "v.pre_ln": "vision_encoder.ln_pre",
+    "mm.input_norm": "pre_mm_projector_norm",
+    "mm.patch_merger": "patch_merger.merging_layer",
+    "mm.1": "vision_language_adapter.w_in",
+    "mm.2": "vision_language_adapter.w_out",
+    "ln1": "attention_norm",
+    "attn_q": "attention.wq",
+    "attn_k": "attention.wk",
+    "attn_v": "attention.wv",
+    "attn_out": "attention.wo",
+    "ln2": "ffn_norm",
+    "ffn_gate": "feed_forward.w1",
+    "ffn_up": "feed_forward.w3",
+    "ffn_down": "feed_forward.w2",
+}
 
 
 def pixtral_fixture(root, source="gguf", case=None):
     """Writes the tiny tower's source and the vision/model.bin it must prepare: q, k and
     v stacked into one matrix, a zero bias after each matrix. source: an mmproj, of BF16
     or Q8_0 block matrices, or MLX's checkpoint, whose patches end in the channel and
-    whose q and k heads hold their rotation pairs' halves apart."""
+    whose q and k heads hold their rotation pairs' halves apart, or with the case
+    release Mistral's, which holds both as the mmproj does."""
     width, heads = MUSE_HIDDEN, 2
     tensors, sections = {}, []
 
@@ -1197,15 +1216,17 @@ def pixtral_fixture(root, source="gguf", case=None):
 
     if source != "gguf":
         checkpoint = {}
+        release = case is not None
+        modules = PIXTRAL_RELEASE_MODULES if release else PIXTRAL_MODULES
+        tower = "vision_encoder." if release else "vision_tower."
         for name, (rows, columns, raw) in tensors.items():
             stem, _, part = name.rpartition(".")
-            module = PIXTRAL_MODULES.get(name) or (
-                f"vision_tower.transformer.layers.{stem.split('.')[2]}."
-                + PIXTRAL_MODULES[part]
+            module = modules.get(name) or (
+                f"{tower}transformer.layers.{stem.split('.')[2]}." + modules[part]
             )
             shape, size = [rows, columns] if columns > 1 else [rows], 2 * columns
             order = range(rows)
-            if part in ("attn_q", "attn_k"):
+            if part in ("attn_q", "attn_k") and not release:
                 half = rows // heads // 2
                 order = [
                     head * 2 * half + 2 * pair + side
@@ -1215,7 +1236,8 @@ def pixtral_fixture(root, source="gguf", case=None):
                 ]
             stored = [raw[row * size : (row + 1) * size] for row in order]
             if name == "v.patch_embd":
-                shape = [rows, 2, 2, 3]
+                shape = [rows, 3, 2, 2] if release else [rows, 2, 2, 3]
+            if name == "v.patch_embd" and not release:
                 stored = [
                     row[(channel * 4 + pixel) * 2 :][:2]
                     for row in stored
@@ -1223,6 +1245,12 @@ def pixtral_fixture(root, source="gguf", case=None):
                     for channel in range(3)
                 ]
             checkpoint[module + ".weight"] = (shape, "BF16", b"".join(stored))
+        if case == "release-unused":
+            checkpoint["vision_language_adapter.w_in.bias"] = (
+                [width],
+                "BF16",
+                bytes(2 * width),
+            )
         write_safetensors(root / VISION_SHARD, checkpoint)
         return
     metadata = {
@@ -1264,6 +1292,8 @@ def check_pixtral(binary, root):
         ("gguf", None, ""),
         ("gguf", "q8", ""),
         ("safetensors", None, ""),
+        ("safetensors", "release", ""),
+        ("safetensors", "release-unused", "vision_language_adapter.w_in.bias"),
         ("gguf", "gelu", "clip.use_silu"),
         ("gguf", "normalization", "image normalization"),
         ("gguf", "unused", "v.position_embd.weight"),
@@ -1388,7 +1418,7 @@ def main():
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
             "Muse Glimmer's from GGUF, BF16, MLX, affine and packed INT4, and "
-            "Pixtral's from GGUF and MLX. PASS"
+            "Pixtral's from GGUF, MLX and Mistral's own format. PASS"
         )
 
 
