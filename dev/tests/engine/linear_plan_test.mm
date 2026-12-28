@@ -226,6 +226,10 @@ void decodeStepsRunRowGroups() {
       if (Linear::takesHyperLow(down, mixDown, LinearInput::Table16) != (down.input() == LinearInput::Table16) ||
           step.hyperMixPlan(mixUp, rows, LinearInput::Table16).has_value() != table)
         broke("hyper-connection table", 9, cores, up.workload());
+      // The down projection scales a mix's streams where each of its partitions lies in one.
+      if (Linear::scalesHyperLow(down, mixDown) !=
+          (down.input() == LinearInput::Table16 && down.configuration().splits % HYPER_CONNECTION_MAXIMUM_STREAMS == 0))
+        broke("hyper-connection scales", 9, cores, down.workload());
     }
   static_assert(int8StorageRows(8) == 16 && int8StorageRows(33) == 48 && int8StorageRows(65) == 96 &&
                     int8StorageRows(97) == 128,

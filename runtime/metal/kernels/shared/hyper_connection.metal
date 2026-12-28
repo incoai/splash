@@ -247,6 +247,63 @@ HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_WIDTH)
 #undef HYPER_NORM_STREAMS_KERNEL
 #undef HYPER_NORM_ARGUMENTS
 
+// The first step of a mix whose down projection runs on the register tile and scales the streams (gguf_decode_sg_*_n):
+// the combine, the norm weights' product without the RMS, into the bf16 rows and that projection's table at once, a
+// simdgroup per 64-value span and row over the whole GPU. A row's RMS needs every span, so the norm of its own above
+// waits for all of a stream and the table's step then reads its rows back: one step took 0.55 ms less of a 20.2 ms
+// Qwen4-35B-A3B cycle of 8 rows and 81 mixes on an 80-core M3 Ultra. Each span leaves its part of the injection dots and
+// its sum of squares in `parts` (HYPER_CONNECTION_SPAN_PARTS).
+template <uint kNormHidden, bool kCombines>
+inline void hyper_norm_table16(device float *streams, device const float *norm, device const float *inject,
+                               device bfloat *normalized, device const bfloat *branch, device const float *weights,
+                               device bfloat *table, device float *sums, device float *parts,
+                               constant HyperConnectionParams &p, uint2 group, uint sg, uint lane) {
+#pragma clang fp reassociate(off) contract(off)
+  constexpr uint kWidth = kStreams * kNormHidden, kSpans = kWidth / GGUF_TABLE16_SPAN_INPUTS;
+  const uint index = group.x * 4 + sg, span = index / gguf_sg::kRows, row = group.y * gguf_sg::kRows + index % gguf_sg::kRows;
+  if (row >= p.rows) return;
+  const uint c = span * GGUF_TABLE16_SPAN_INPUTS + 2 * lane, s = c / kNormHidden;
+  device float2 *x = reinterpret_cast<device float2 *>(streams + ulong(row) * kWidth + c);
+  float2 v = *x, w[kStreams];
+  const float2 n = *reinterpret_cast<device const float2 *>(norm + c);
+  if (p.inject)
+    for (uint j = 0; j < kStreams; ++j) w[j] = *reinterpret_cast<device const float2 *>(inject + ulong(j) * kWidth + c);
+  if (kCombines) {
+    const float2 b = float2(*reinterpret_cast<device const bfloat2 *>(branch + ulong(row) * kNormHidden + c % kNormHidden));
+    const float weight = weights[row * kStreams + s];
+    v = float2(hyper_combined(v.x, b.x, weight), hyper_combined(v.y, b.y, weight));
+    *x = v;
+  }
+  const float square = simd_sum(dot(v, v));
+  v *= n;
+  const bfloat2 value = bfloat2(v);
+  *reinterpret_cast<device bfloat2 *>(normalized + ulong(row) * kWidth + c) = value;
+  hyper_table16_write(table, sums, kWidth, span, row, lane, value.x, value.y);
+  device float4 *out = reinterpret_cast<device float4 *>(parts + (ulong(row) * kSpans + span) * HYPER_CONNECTION_SPAN_PARTS);
+  if (p.inject) {
+    const float4 dots = simd_sum(float4(dot(w[0], v), dot(w[1], v), dot(w[2], v), dot(w[3], v)));
+    if (lane == 0) out[0] = dots;
+  }
+  if (lane == 0) out[1] = float4(square, 0.0f, 0.0f, 0.0f);
+}
+#define HYPER_NORM_TABLE16(name, hidden, combines)                                                                 \
+  kernel void name##_table16_##hidden(                                                                             \
+      device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],                                 \
+      device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]],                           \
+      device const bfloat *branch [[buffer(4)]], device const float *weights [[buffer(5)]],                        \
+      device bfloat *table [[buffer(6)]], device float *sums [[buffer(7)]], device float *parts [[buffer(8)]],     \
+      constant HyperConnectionParams &p [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],               \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                       \
+    hyper_norm_table16<hidden, combines>(streams, norm, inject, normalized, branch, weights, table, sums, parts, p, \
+                                         group, sg, lane);                                                         \
+  }
+#define HYPER_NORM_TABLE16_PAIR(hidden)                                                                            \
+  HYPER_NORM_TABLE16(hyper_connection_norm, hidden, false)                                                         \
+  HYPER_NORM_TABLE16(hyper_connection_combine_norm, hidden, true)
+HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_TABLE16_PAIR)
+#undef HYPER_NORM_TABLE16_PAIR
+#undef HYPER_NORM_TABLE16
+
 // silu(low / streams) in place, where the down projection's tile did not apply it (EpHyperLow).
 kernel void hyper_connection_low(device bfloat *low [[buffer(0)]],
                                  constant HyperConnectionParams &p [[buffer(1)]],

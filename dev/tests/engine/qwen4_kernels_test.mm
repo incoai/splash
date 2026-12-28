@@ -863,6 +863,154 @@ void hyperRegisterTest(MetalBackend &backend, bool exact) {
                            std::to_string(formats) + " formats, " + std::to_string(runs) + " plans");
 }
 
+// A mix whose down projection scales the streams (HyperConnection::addNormTable, Linear::scalesHyperLow) against the
+// same mix with a norm of its own, at both families' shapes, with and without a branch to combine and an injection: the
+// streams bit for bit, and the mixed rows and the injection weights within the rounding of a bf16 row, for the scale is
+// applied to the down projection's sums, not to the rows it reads.
+void hyperOneStepTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
+  std::mt19937 rng(43);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  constexpr auto layout = ops::LinearInput::Table16;
+  const uint32_t width = kStreams * hidden;
+  const ops::HyperShape shape{hidden, kStreams, rank};
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  const auto projection = [&](uint32_t format, uint32_t outputs, uint32_t inputs, std::vector<float> &values) {
+    const auto f = gguf_reference::Fmt(format);
+    const gguf_reference::Packed planes =
+        gguf_reference::repack(f, gguf_reference::makeNative(f, outputs, inputs, rng), outputs, inputs, &values);
+    ops::BlockWeights blocks;
+    blocks.segments.push_back(ops::QuantizedSegment::planes(
+        format, outputs, inputs, upload(backend, planes.w0),
+        kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta)));
+    return ops::Projection(outputs, inputs, std::move(blocks));
+  };
+  std::vector<float> weightsOfNorm = randoms(rng, width, 0.2f);
+  for (float &w : weightsOfNorm) w += 1.0f;
+  const ops::NormWeights norm{upload(backend, weightsOfNorm), true};
+  const MetalBuffer inject = upload(backend, randoms(rng, uint64_t{kStreams} * width, 0.05f));
+  double worstMixed = 0.0, worstWeight = 0.0, squares = 0.0, errors[2] = {0.0, 0.0};
+  bool streamsSame = true;
+  uint32_t runs = 0;
+  for (const uint32_t format : {GGUF_FMT_Q80, GGUF_FMT_AF4G64, GGUF_FMT_IQ4XS, GGUF_FMT_Q4K}) {
+    if (!quant_register_tensor(format, rank) || !quant_register_tensor(format, width)) continue;
+    std::vector<float> downValues, upValues;
+    const ops::Projection down = projection(format, rank, width, downValues), up = projection(format, width, rank, upValues);
+    for (const uint32_t rows : {1u, 3u, 8u, 13u, 32u})
+      for (const bool combines : {false, true})
+        for (const bool injects : {false, true})
+          for (const uint32_t splits : {4u, 8u, 16u}) {
+            const uint32_t stored = (rows + GGUF_TABLE16_ROWS - 1) / GGUF_TABLE16_ROWS * GGUF_TABLE16_ROWS;
+            // Each stream at a scale of its own, which one shared scale would not pass.
+            std::vector<float> x = randoms(rng, uint64_t{stored} * width, 1.0f);
+            for (uint64_t i = 0; i < x.size(); ++i) x[i] *= 0.25f * float(1 + (i / hidden) % kStreams * 3);
+            const MetalBuffer branch = upload(backend, bf16s(randoms(rng, uint64_t{stored} * hidden, 1.0f)));
+            const std::vector<float> before = randoms(rng, uint64_t{stored} * kStreams, 1.0f);
+            const auto downPlan = [&](ops::LinearEpilogue epilogue) {
+              return ops::Linear::plan({{rank, width}, rows, epilogue}, {.tile = ops::LinearTile::GgufRegister, .splits = splits},
+                                       ops::FloatOutput::BFloat16);
+            };
+            const auto mixPlan = ops::Linear::plan({{width, rank}, rows, ops::LinearEpilogue::HyperMix},
+                                                   {.tile = ops::LinearTile::GgufRegister}, ops::FloatOutput::BFloat16);
+            MetalBuffer streams[2], weights[2], mixed[2];
+            ops::LinearScratch next[2];
+            ops::HyperBranches added;
+            if (combines) added.added.push_back({branch, upload(backend, before)});
+            for (const uint32_t one : {0u, 1u}) {
+              streams[one] = upload(backend, x);
+              weights[one] = upload(backend, before);
+              mixed[one] = zeroed(uint64_t{stored} * hidden * 2);
+              next[one] = {zeroed(ops::tableBytes(hidden, stored)), zeroed(ops::tableSumsBytes(layout, hidden, stored)), {}, {}};
+              const MetalBuffer normalized = zeroed(uint64_t{stored} * width * 2), low = zeroed(uint64_t{stored} * rank * 2);
+              const ops::LinearScratchSize size = downPlan(ops::LinearEpilogue::None).scratchSize();
+              const ops::LinearScratch own{zeroed(size.input), zeroed(size.sums), zeroed(size.partials), zeroed(size.counters)},
+                  lowTable{zeroed(ops::tableBytes(rank, stored)), zeroed(ops::tableSumsBytes(layout, rank, stored)), {}, {}};
+              ops::HyperScales scales;
+              ops::PreparedInput prepared;
+              CommandGraph graph;
+              if (one) {
+                scales = {zeroed(uint64_t{stored} * width / GGUF_TABLE16_SPAN_INPUTS * HYPER_CONNECTION_SPAN_PARTS * 4),
+                          zeroed(stored * ops::HyperScales::kScalesRowBytes), injects ? weights[one] : MetalBuffer{}};
+                prepared = ops::HyperConnection::addNormTable(graph, streams[one], norm, injects ? inject : MetalBuffer{},
+                                                              normalized, shape, rows, added, own, scales.parts);
+              } else {
+                ops::HyperConnection::addNorm(graph, streams[one], norm, injects ? inject : MetalBuffer{}, normalized,
+                                              weights[one], shape, rows, added,
+                                              {zeroed(ops::HyperNormScratch::kPartialsBytes),
+                                               zeroed(ops::HyperNormScratch::kCountersBytes)}, 1);
+              }
+              linear.add(graph,
+                         {.input = normalized, .output = low, .scratch = own, .nextTable = lowTable.input,
+                          .nextSums = lowTable.sums, .hyper = scales, .prepared = std::move(prepared)},
+                         down, downPlan(ops::LinearEpilogue::HyperLow));
+              linear.add(graph,
+                         {.input = low, .output = mixed[one], .residual = normalized, .scratch = lowTable,
+                          .nextTable = next[one].input, .nextSums = next[one].sums, .hyper = scales,
+                          .prepared = {low, layout}},
+                         up, mixPlan);
+              run(backend, graph);
+            }
+            ++runs;
+            streamsSame &= download<float>(streams[0], uint64_t{rows} * width) == download<float>(streams[1], uint64_t{rows} * width);
+            const auto a = download<uint16_t>(mixed[0], uint64_t{rows} * hidden), b = download<uint16_t>(mixed[1], uint64_t{rows} * hidden);
+            const auto x64 = download<float>(streams[0], uint64_t{rows} * width);
+            // The mix in fp64, for a few rows of each format and split: both paths' errors against it.
+            for (uint32_t r = 0; r < (rows == 3 && combines && injects ? rows : 0); ++r) {
+              std::vector<double> scaled(width), lowRow(rank);
+              for (uint32_t s = 0; s < kStreams; ++s) {
+                double square = 0.0;
+                for (uint32_t d = 0; d < hidden; ++d) {
+                  const double v = x64[uint64_t{r} * width + s * hidden + d];
+                  scaled[s * hidden + d] = v, square += v * v;
+                }
+                const double scale = 1.0 / std::sqrt(square / hidden + SPLASH_RMS_EPSILON);
+                for (uint32_t d = 0; d < hidden; ++d) scaled[s * hidden + d] *= scale * weightsOfNorm[s * hidden + d];
+              }
+              for (uint32_t o = 0; o < rank; ++o) {
+                double sum = 0.0;
+                for (uint32_t k = 0; k < width; ++k) sum += double(downValues[uint64_t{o} * width + k]) * scaled[k];
+                sum /= kStreams;
+                lowRow[o] = sum / (1.0 + std::exp(-sum));
+              }
+              for (uint32_t d = 0; d < hidden; ++d) {
+                double want = 0.0;
+                for (uint32_t s = 0; s < kStreams; ++s) {
+                  double gate = 0.0;
+                  for (uint32_t k = 0; k < rank; ++k) gate += double(upValues[uint64_t{s * hidden + d} * rank + k]) * lowRow[k];
+                  want += scaled[s * hidden + d] / (1.0 + std::exp(-gate));
+                }
+                want /= kStreams;
+                squares += want * want;
+                for (const uint32_t one : {0u, 1u}) {
+                  const double got = f32((one ? b : a)[uint64_t{r} * hidden + d]);
+                  errors[one] += (got - want) * (got - want);
+                }
+              }
+            }
+            for (uint32_t r = 0; r < rows; ++r) {
+              double square = 0.0, error = 0.0;
+              for (uint32_t d = 0; d < hidden; ++d) {
+                const double want = f32(a[uint64_t{r} * hidden + d]), got = f32(b[uint64_t{r} * hidden + d]);
+                square += want * want, error += (got - want) * (got - want);
+              }
+              worstMixed = std::max(worstMixed, std::isfinite(error) && square > 0.0 ? std::sqrt(error / square) : 1.0);
+            }
+            const auto wa = download<float>(weights[0], uint64_t{rows} * kStreams), wb = download<float>(weights[1], uint64_t{rows} * kStreams);
+            for (size_t i = 0; i < wa.size(); ++i) worstWeight = std::max(worstWeight, std::fabs(double(wa[i]) - wb[i]));
+          }
+  }
+  std::cout << "  one-step mix at hidden " << hidden << ": rows' relative error at most " << worstMixed
+            << ", injection weights' error at most " << worstWeight << "; against fp64, the norm apart "
+            << std::sqrt(errors[0] / squares) << ", one step " << std::sqrt(errors[1] / squares) << '\n';
+  check(streamsSame && worstMixed < 0.01 && worstWeight < 0.005 && errors[1] <= 1.1 * errors[0],
+        "a mix whose down projection scales the streams at hidden " + std::to_string(hidden) +
+            ": the streams bit for bit, the rows and injection weights within rounding of the norm apart, " +
+            std::to_string(runs) + " mixes");
+}
+
 // moe_combine_vec against scalar moe_combine, skipped (~0u) routes included.
 void moeCombineVecTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(37);
@@ -3057,6 +3205,8 @@ int main(int argc, const char *argv[]) {
         hyperMixUpTest(backend, exact);
         hyperCodedMixTest(backend);
         hyperRegisterTest(backend, exact);
+        hyperOneStepTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
+        hyperOneStepTest(backend, 2560, 320);
         moeCombineVecTest(backend, exact);
         pleTest(backend);
         // Two paths of a tree with branches off row 1 and the anchor.
