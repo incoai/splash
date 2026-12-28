@@ -5,6 +5,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/KvHistoryStream.hpp"
+#include "model/SpilledKvReads.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
 
@@ -210,7 +211,7 @@ void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffer
   sequence.copies[1]->failAll = true; // page 5 belongs to the other lane
   for (const bool fail : {true, false}) {
     sequence.copies[0]->failAll = fail; // page 4
-    stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, 2 * stride);
+    stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, true);
     metal::CommandGraph graph;
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       graph.host([lists, layer, stride] {
@@ -466,7 +467,7 @@ void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   const std::shared_ptr<const KvPageSources> sources = sourcesOf(pages);
   KvHistoryStream stream = makeStream(backend, layout, 1);
   require(stream.reserve(kPages).granted(), "staging was refused");
-  stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, selective ? 32 : 0);
+  stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, selective);
   const metal::CommandGraph graph = prefillGraph(stream, sequence);
   metal::CommandTicket command = backend.submitCommandAsync(graph.command());
   constexpr uint32_t kTaken = 9;
@@ -487,6 +488,180 @@ void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   std::cout << "kv_history_stream_test: a command given up PASS\n";
 }
 
+// Sparse lists stay selective even when count * stride exceeds the spilled block count; at 75% of spilled pages,
+// double-buffered runs switch later layers to overlapped full scans while single-buffered runs stay selective, and
+// failures attribute to the exact block in both modes.
+void adaptiveCrossoverAndSpilledReads(MetalBackend &backend) {
+  const kv::Layout layout = layoutOf(kv::Format::Int8);
+  const uint64_t pageBytes = kv::SlotFormat(layout).layerRange(0).bytes;
+  const uint32_t stride = kv::attentionListStride(512);
+  const auto entry = [](uint32_t page, uint32_t offset) {
+    return ((page << SPLASH_ATTENTION_LOCATION_BLOCK_BITS | offset) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 1u;
+  };
+  // Collect the 51 Index pages in order (51 * 3 = 153: 38 * 4 = 152 < 153 stays selective; 39 * 4 = 156 >= 153
+  // triggers the crossover on 2 buffers).
+  Sequence base(backend, layout);
+  std::vector<uint32_t> indexPages;
+  for (uint32_t page = 0; page < kHistoryPages; ++page)
+    if ((*base.sources)[page].indexed()) indexPages.push_back(page);
+  require(indexPages.size() == 51 && 2 * uint64_t{stride} > indexPages.size() * 8,
+          "fixture needs 51 spilled pages and a stride larger than all spilled blocks");
+
+  const auto runCase = [&](uint32_t buffers, size_t layer0Pages, bool expectFullAfter0) {
+    Sequence sequence(backend, layout);
+    // Page indexPages[0] is always listed on layer 0 only; page indexPages.back() is unlisted on every layer.
+    const uint32_t listedFailPage = indexPages.front(), unlistedFailPage = indexPages.back();
+    const uint32_t gatedPage = indexPages[indexPages.size() - 2]; // unlisted on every layer
+    const auto gate = std::make_shared<Gate>();
+    std::vector<KvPageSource> patched(kPages);
+    std::shared_ptr<GatedKvCopy> gatedCopy;
+    for (uint32_t page = 0; page < kPages; ++page) {
+      patched[page] = (*sequence.sources)[page];
+      if (page == gatedPage) {
+        gatedCopy = std::make_shared<GatedKvCopy>(static_cast<const TestKvCopy &>(*patched[page].copy).bytes, gate);
+        patched[page].copy = gatedCopy;
+      }
+    }
+    const std::shared_ptr<const KvPageSources> sources = sourcesOf(patched);
+    sequence.copies.front()->failAll = true; // listedFailPage (layer 0 selected)
+    sequence.copies.back()->failAll = true;  // unlistedFailPage (never listed)
+
+    KvHistoryStream stream = makeStream(backend, layout, buffers);
+    require(stream.reserve(kPages).granted(), "staging was refused");
+    Readback out(backend, layout);
+    const ops::AttentionBlocks lists{test::sharedBuffer(backend, 2 * stride * sizeof(uint32_t)),
+                                     test::sharedBuffer(backend, 2 * sizeof(uint32_t)), stride, 0};
+    stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, true);
+    bool layer1Prefetched = false;
+    metal::CommandGraph graph;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      graph.host([lists, layer, layer0Pages, &indexPages, entry] {
+        auto *blocks = static_cast<uint32_t *>(lists.lists.contents());
+        auto *counts = static_cast<uint32_t *>(lists.counts.contents());
+        const size_t pick = layer == 0 ? layer0Pages : 2;
+        counts[0] = static_cast<uint32_t>(pick);
+        counts[1] = 1;
+        for (size_t i = 0; i < pick; ++i)
+          blocks[i] = entry(indexPages[layer == 0 ? i : i + 1], static_cast<uint32_t>(i & 7));
+        blocks[lists.stride] = entry(indexPages[1], 3);
+      });
+      const auto staged = stream.addLayer(graph, layer, lists, 2);
+      stream.addChunk(graph, layer, kHistoryPages, kPages - kHistoryPages);
+      ops::PagedAttention::addStageLayer(graph, staged.kv, staged.table, out.storage.layers()[layer], out.table, 0,
+                                         kPages, layout);
+      stream.addLayerEnd(graph, layer);
+      if (layer == 0 && expectFullAfter0)
+        graph.host([gate, &layer1Prefetched] {
+          layer1Prefetched = gate->hold(1);
+          gate->release();
+        });
+    }
+    if (!expectFullAfter0) gate->release();
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const KvStreamResult result = stream.end();
+    const uint64_t expectedPages = expectFullAfter0 ? (layer0Pages - 1) + 2 * (indexPages.size() - 2)
+                                                    : (layer0Pages - 1) + 2 * 2;
+    require(result.readBytes == expectedPages * pageBytes,
+            "unexpected bytes read for buffers=" + std::to_string(buffers) + ", layer0=" + std::to_string(layer0Pages));
+    if (expectFullAfter0) {
+      require(layer1Prefetched, "layer 0 crossover on 2 buffers did not prefetch layer 1 before layer 1's host step");
+      require(gatedCopy->reads() == 2, "overlapped full scan did not read unlisted page on layers 1 and 2");
+    } else {
+      require(gatedCopy->reads() == 0 && sequence.copies.back()->reads() == 0,
+              "selective run read unlisted spilled pages");
+    }
+    const uint64_t listedBlock = (*sources)[listedFailPage].block;
+    const uint64_t unlistedBlock = (*sources)[unlistedFailPage].block;
+    const size_t listedFailures =
+        static_cast<size_t>(std::ranges::count(result.failures, model::KvReadFailure{0, listedBlock}));
+    const size_t unlistedFailures =
+        static_cast<size_t>(std::ranges::count(result.failures, model::KvReadFailure{0, unlistedBlock}));
+    require(listedFailures == (expectFullAfter0 ? kLayers : 1) &&
+                unlistedFailures == (expectFullAfter0 ? kLayers - 1 : 0) &&
+                result.failures.size() == listedFailures + unlistedFailures,
+            "failure attribution mismatch across selective and full-scan layers");
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      for (uint32_t page : {indexPages[1], indexPages[2], kPages - 1})
+        require(layerBytes(out.storage, page, layer) == sequence.expected[page][layer],
+                "staged page contents differ after crossover check");
+  };
+
+  // Below 75% (38/51 = 74.5%) stays selective on 2 buffers.
+  runCase(2, 38, false);
+  // At/above 75% (39/51 = 76.5%) flips to overlapped full scans on 2 buffers, stays selective on 1 buffer.
+  runCase(2, 39, true);
+  runCase(1, 39, false);
+
+  // Mid-stream crossover (layer 0 sparse, layer 1 >= 75% -> layer 2 full scan) and zero-selected-spilled-pages.
+  {
+    Sequence sequence(backend, layout);
+    KvHistoryStream stream = makeStream(backend, layout, 2);
+    require(stream.reserve(kPages).granted(), "staging was refused");
+    const ops::AttentionBlocks lists{test::sharedBuffer(backend, 2 * stride * sizeof(uint32_t)),
+                                     test::sharedBuffer(backend, 2 * sizeof(uint32_t)), stride, 0};
+    stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, true);
+    metal::CommandGraph graph;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      graph.host([lists, layer, &indexPages, entry] {
+        auto *blocks = static_cast<uint32_t *>(lists.lists.contents());
+        auto *counts = static_cast<uint32_t *>(lists.counts.contents());
+        if (layer == 0) {
+          // Reference only Full page 0 -> 0 spilled pages read on layer 0.
+          counts[0] = 1;
+          counts[1] = 0;
+          blocks[0] = entry(0, 0);
+        } else {
+          const size_t pick = layer == 1 ? 39 : 2;
+          counts[0] = static_cast<uint32_t>(pick);
+          counts[1] = 0;
+          for (size_t i = 0; i < pick; ++i) blocks[i] = entry(indexPages[i], static_cast<uint32_t>(i & 7));
+        }
+      });
+      static_cast<void>(stream.addLayer(graph, layer, lists, 2));
+      stream.addChunk(graph, layer, kHistoryPages, kPages - kHistoryPages);
+      stream.addLayerEnd(graph, layer);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const KvStreamResult result = stream.end();
+    require(result.failures.empty() && result.readBytes == (0 + 39 + indexPages.size()) * pageBytes,
+            "mid-stream 75% crossover or zero-selected spilled layer read unexpected bytes");
+  }
+
+  // SpilledKvReads::prefill: count > 0 with large stride stays selective; count == 0 (multi-chunk) runs full scan.
+  for (const bool multiChunk : {false, true}) {
+    Sequence sequence(backend, layout);
+    KvHistoryStream stream = makeStream(backend, layout, 2);
+    require(stream.reserve(kPages).granted(), "staging was refused");
+    const ops::AttentionBlocks lists{test::sharedBuffer(backend, 2 * stride * sizeof(uint32_t)),
+                                     test::sharedBuffer(backend, 2 * sizeof(uint32_t)), stride, 0};
+    auto *blocks = static_cast<uint32_t *>(lists.lists.contents());
+    auto *counts = static_cast<uint32_t *>(lists.counts.contents());
+    counts[0] = 2;
+    counts[1] = 1;
+    blocks[0] = entry(indexPages[0], 0);
+    blocks[1] = entry(indexPages[1], 4);
+    blocks[stride] = entry(indexPages[1], 5);
+    model::SpilledKvReads spilled(stream, 0, sequence.sources, kPages, sequence.table, sequence.pool.layers(),
+                                  {0, kLayers});
+    metal::CommandGraph graph;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      const model::PrefillKv pool{sequence.table, sequence.pool.layers()[layer]};
+      static_cast<void>(spilled.prefill(graph, layer, 0, kHistoryPages, kChunkPages, pool,
+                                        multiChunk ? ops::AttentionBlocks{} : lists, multiChunk ? 0 : 2));
+      if (multiChunk)
+        static_cast<void>(spilled.prefill(graph, layer, 0, kHistoryPages + kChunkPages, kChunkPages, pool, {}, 0));
+      spilled.layerEnd(graph, layer);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    spilled.end();
+    const uint64_t expected = (multiChunk ? indexPages.size() : 2) * kLayers * pageBytes;
+    require(spilled.readBytes() == expected && spilled.failures().empty(),
+            multiChunk ? "multi-chunk SpilledKvReads did not read all spilled pages"
+                       : "single-chunk SpilledKvReads with large stride fell back to full scan");
+  }
+  std::cout << "kv_history_stream_test: adaptive crossover and spilled reads PASS\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -501,14 +676,15 @@ int main(int argc, const char *argv[]) {
         if (layoutOf(facts.format).valid())
           for (const uint32_t buffers : {1u, 2u}) {
             streams(backend, facts.format, buffers);
-            // A full list, and one of more blocks than the spilled pages.
-            for (uint32_t stride : {4u, kv::attentionListStride(16)})
+            // A short list, a medium list, and Qwen4's 512-block stride (more entries than all spilled blocks).
+            for (uint32_t stride : {4u, kv::attentionListStride(16), kv::attentionListStride(512)})
               stagesListedPages(backend, facts.format, buffers, stride);
           }
       for (const uint32_t buffers : {1u, 2u}) passesStageWhatOneCommandStages(backend, buffers);
       reservesItsShortfall(backend);
       lifecycle(backend);
       for (bool selective : {false, true}) endsTheReadsOfACommandGivenUp(backend, selective);
+      adaptiveCrossoverAndSpilledReads(backend);
       std::cout << "kv_history_stream_test: PASS\n";
     } catch (const std::exception &error) {
       std::cerr << "kv_history_stream_test: FAIL: " << error.what() << '\n';

@@ -46,7 +46,7 @@ PrefillKv SpilledKvReads::prefill(metal::CommandGraph &graph, uint32_t layer, ui
   if (!stream_ || sequence != sequence_) return pool;
   if (!running_) {
     stream_->begin(*sources_.front(), pages_, poolTable_, poolLayers_, layers_,
-                   uint64_t{count} * blocks.stride);
+                   count && blocks.stride);
     running_ = true;
   }
   if (stagedLayer_ != layer) {

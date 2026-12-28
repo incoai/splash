@@ -155,6 +155,9 @@ void KvHistoryStream::Impl::startLocked(uint32_t layer, const ops::AttentionBloc
     auto selected = std::make_shared<std::vector<uint32_t>>();
     for (size_t i = 0; i < run.pages->size(); ++i)
       if (wanted[(*run.pages)[i].page]) selected->push_back(static_cast<uint32_t>(i));
+    // Once a layer needs at least 75% of spilled pages, double-buffered runs overlap later layers as full scans.
+    if (buffers == 2 && layer + 1 < run.range.end && selected->size() * 4 >= run.pages->size() * 3)
+      run.selective = false;
     reads.selected = std::move(selected);
   }
   const size_t tasks = reads.selected ? reads.selected->size() : run.pages->size();
@@ -172,7 +175,7 @@ void KvHistoryStream::Impl::startLocked(uint32_t layer, const ops::AttentionBloc
 
 void KvHistoryStream::Impl::start(uint64_t serial, uint32_t layer) noexcept {
   const std::lock_guard lock(mutex);
-  if (!run.active || run.serial != serial || run.layers[layer].batch) return;
+  if (!run.active || run.serial != serial || run.selective || run.layers[layer].batch) return;
   try {
     startLocked(layer);
   } catch (...) {
@@ -269,7 +272,7 @@ uint64_t KvHistoryStream::releaseIdle() {
 }
 
 void KvHistoryStream::begin(const KvPageSources &sources, uint32_t commandPages, const metal::MetalBuffer &poolTable,
-                            std::span<const SplashKvLayer> poolLayers, AttentionLayers layers, uint64_t listEntries) {
+                            std::span<const SplashKvLayer> poolLayers, AttentionLayers layers, bool selective) {
   Impl &impl = *impl_;
   if (impl.run.active) throw std::logic_error("a history stream begins before the last command's ended");
   if (poolLayers.size() != impl.format.layout().attentionLayers || commandPages > impl.stagingPages())
@@ -284,11 +287,9 @@ void KvHistoryStream::begin(const KvPageSources &sources, uint32_t commandPages,
     pages->push_back({page, source.block, source.copy});
   }
   const std::lock_guard lock(impl.mutex);
-  // A page can hold several listed blocks, so compare the bounds in blocks.
-  const uint64_t blocks = pages->size() * (kv::kPageTokens / SPLASH_ATTENTION_BLOCK_TOKENS);
   impl.run = {.serial = impl.run.serial + 1,
               .active = true,
-              .selective = listEntries && listEntries < blocks,
+              .selective = selective && !pages->empty(),
               .range = layers,
               .commandPages = commandPages,
               .pages = std::move(pages),
@@ -304,9 +305,9 @@ PrefillKv KvHistoryStream::addLayer(metal::CommandGraph &graph, uint32_t layer,
   const Impl::Run &run = impl.run;
   if (!impl.runs(layer)) throw std::logic_error("a history layer outside its stream");
   const uint32_t buffer = layer % impl.buffers;
-  // With two buffers the next layer's reads go on while this layer attends.
+  // With two buffers, start the next layer's full scan while this layer attends; selective runs skip it.
   std::function<void()> then;
-  if (!run.selective && impl.buffers == 2 && layer + 1 < run.range.end)
+  if (impl.buffers == 2 && layer + 1 < run.range.end)
     then = [impl = impl_, serial = run.serial, layer] { impl->start(serial, layer + 1); };
   graph.host([impl = impl_, serial = run.serial, layer, blocks, count] { impl->finish(serial, layer, blocks, count); },
              {}, metal::HostStepGpu::Idle, std::move(then));
