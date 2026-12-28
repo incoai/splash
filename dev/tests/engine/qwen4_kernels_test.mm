@@ -2195,12 +2195,16 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
           for (const bool byCodes : {false, true})
             ops::BlockIndexer::addSelect(graph, s.qsaQueries, s.qsaScores, s.scoreRows, s.qsaMask,
                                          {rows, firsts[0], table, 0, 512, s.maskWords}, byCodes);
-        else
+        else {
+          std::vector<MetalBuffer> sboxes(firsts.size(), table);
+          const ops::IndexerSuperBoxes sboxCfg{ops::laneTable({sboxes}), 0, s.qsaSboxList};
           ops::BlockIndexer::addTreeSelect(
               graph, s.qsaQueries, s.qsaBlockKeys, s.qsaScores, s.qsaMask, s.qsaRowMasks,
               {upload(backend, blocks), upload(backend, std::vector<ops::TreeRow>(blocks.size() * rows)),
                static_cast<uint32_t>(blocks.size()) * rows, rows, firsts, {ops::laneTable({tables}), 0}, 512,
-               s.maskWords});
+               s.maskWords, s.decodeScoreStride},
+              MetalBuffer{}, s.qsaSboxList ? &sboxCfg : nullptr);
+        }
       } catch (const std::invalid_argument &) {
         return false;
       }
@@ -2237,7 +2241,11 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       // Every history must be copied out before the mix and QSA can use PLE's streams.
       const uint64_t stream = uint64_t{kChunk} * geometry.streamWidth() * sizeof(uint16_t);
       const auto *base = static_cast<const uint8_t *>(prefill.qsaScores.contents());
-      check(prefill.qsaScores.sizeBytes() >= std::max(scores * sizeof(float), 4 * stream) &&
+      check(prefill.scoreRows >= BLOCK_INDEXER_PREFILL_ROWS &&
+                prefill.qsaScores.sizeBytes() >=
+                    std::max({scores * sizeof(float), 4 * stream,
+                              ops::BlockIndexer::codeBytes(kChunk, prefill.maskWords * 32) +
+                                  uint64_t{BLOCK_INDEXER_PREFILL_ROWS} * sizeof(uint16_t) * prefill.maskWords * 32}) &&
                 prefill.pleRows.contents() == prefill.qsaMask.contents() &&
                 prefill.normalized.contents() == base &&
                 prefill.pleConvolution.contents() == prefill.normalized.contents() &&
@@ -2264,6 +2272,10 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
     model::QwenTargetGeometry qwen4(model::kQwen4_35BLayout, qwen4Captured);
     qwen4.lanes = runtimeLanes;
     covers(model::kQwen4_35BLayout.family, qwen4Weights, qwen4, model::kQwen4_35BLayout.nativeContextTokens);
+    model::QwenTargetGeometry qwen4Yarn = qwen4;
+    qwen4Yarn.ropeScaling = {4'194'304.0 / model::kQwen4_35BLayout.nativeContextTokens,
+                             model::kQwen4_35BLayout.nativeContextTokens};
+    covers(model::kQwen4_35BLayout.family, qwen4Weights, qwen4Yarn, 4'194'304U);
     const model::Qwen4Steps steps(weights, native, backend, 1);
     const model::Qwen4Scratch shorter = steps.prefillScratch(0, transient(native), 262'144);
     check(!selects(shorter, kChunk, {1'010'000 - kChunk}) && !lists(shorter, kChunk, {1'010'000 - kChunk}),
@@ -2410,6 +2422,203 @@ void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<co
     for (uint32_t b = 0; b < std::min(history[row], complete[row]); ++b) reference &= qsaBit(bits, b) == in[b];
   }
   check(reference, "QSA sharded rank " + name + ": the history's bits are the CPU's top blocks, ties to the lowest");
+}
+
+void testSuperBoxIndexer(MetalBackend &backend) {
+  constexpr uint32_t D = BLOCK_INDEXER_DIMENSION, H = BLOCK_INDEXER_HEADS, kPageBlocks = splash::kv::kPageTokens / BLOCK_INDEXER_BLOCK;
+  const auto toBf16 = [](float x) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    const uint32_t round = 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + round) >> 16);
+  };
+  const auto fromBf16 = [](uint16_t b) -> float {
+    const uint32_t u = uint32_t{b} << 16;
+    float x = 0.0f;
+    std::memcpy(&x, &u, 4);
+    return x;
+  };
+  const auto buildIndex = [&](uint32_t totalBlocks, const std::vector<uint16_t> &keys, MetalBuffer &indexOut) {
+    const uint32_t pages = (totalBlocks + kPageBlocks - 1) / kPageBlocks;
+    const uint64_t bytes = (uint64_t{pages} * kPageBlocks * D * sizeof(uint16_t) + 16383) / 16384 * 16384;
+    indexOut = backend.allocateBuffer(bytes, BufferStorage::Shared, "sbox-test-index", BufferReach::Addressed);
+    std::memset(indexOut.contents(), 0, indexOut.sizeBytes());
+    std::vector<uint64_t> entries(pages);
+    for (uint32_t p = 0; p < pages; ++p) entries[p] = indexOut.gpuAddress() | p;
+    auto *dst = static_cast<uint16_t *>(indexOut.contents());
+    std::memcpy(dst, keys.data(), uint64_t{totalBlocks} * D * sizeof(uint16_t));
+    MetalBuffer table = upload(backend, entries);
+    backend.setTableReach(table, std::span(&indexOut, 1));
+    return table;
+  };
+  std::mt19937 rng(2026);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+
+  // (a) Soundness check over 1,024 blocks (16 super-boxes).
+  {
+    constexpr uint32_t kBlocks = 1024, kSboxes = kBlocks / BLOCK_INDEXER_SBOX_BLOCKS;
+    std::vector<uint16_t> keys(uint64_t{kBlocks} * D);
+    for (uint16_t &v : keys) v = toBf16(dist(rng));
+    MetalBuffer indexBuf;
+    MetalBuffer table = buildIndex(kBlocks, keys, indexBuf);
+    MetalBuffer sboxBuf =
+        scratch(backend, uint64_t{kSboxes} * sizeof(BlockIndexerSuperBox));
+    std::memset(sboxBuf.contents(), 0, sboxBuf.sizeBytes());
+    const std::array<uint32_t, 1> start{0}, end{kSboxes};
+    CommandGraph graph;
+    ops::BlockIndexer::addBuildSuperBoxes(
+        graph, {ops::laneTable({std::span(&table, 1)}), ops::laneTable({std::span(&sboxBuf, 1)}), 1, 0, kSboxes, start,
+                end});
+    run(backend, graph);
+    const auto *sboxes = static_cast<const BlockIndexerSuperBox *>(sboxBuf.contents());
+    bool sound = true;
+    for (uint32_t s = 0; s < kSboxes && sound; ++s) {
+      const float scale = sboxes[s].scale;
+      for (uint32_t j = 0; j < BLOCK_INDEXER_SBOX_BLOCKS && sound; ++j)
+        for (uint32_t d = 0; d < D; ++d) {
+          const float kv = fromBf16(keys[(uint64_t{s} * BLOCK_INDEXER_SBOX_BLOCKS + j) * D + d]);
+          const float lo = float(sboxes[s].lo[d]) * scale;
+          const float hi = float(sboxes[s].hi[d]) * scale;
+          if (!(lo <= kv && kv <= hi)) {
+            sound = false;
+            break;
+          }
+        }
+    }
+    check(sound, "QSA super-box bounds contain every block key coordinate");
+  }
+
+  // (b) Exact bit-for-bit parity when all super-boxes are selected.
+  {
+    constexpr uint32_t kHistory = 1024 + 19, kAnchor = kHistory * BLOCK_INDEXER_BLOCK;
+    constexpr uint32_t kSboxes = kHistory / BLOCK_INDEXER_SBOX_BLOCKS;
+    constexpr uint32_t kTop = 128, kThreshold = 512;
+    std::vector<uint16_t> keys(uint64_t{kHistory} * D);
+    for (uint16_t &v : keys) v = toBf16(dist(rng));
+    MetalBuffer indexBuf;
+    MetalBuffer table = buildIndex(kHistory, keys, indexBuf);
+    MetalBuffer sboxBuf = scratch(backend, uint64_t{kSboxes} * sizeof(BlockIndexerSuperBox));
+    {
+      const std::array<uint32_t, 1> start{0}, end{kSboxes};
+      CommandGraph graph;
+      ops::BlockIndexer::addBuildSuperBoxes(
+          graph, {ops::laneTable({std::span(&table, 1)}), ops::laneTable({std::span(&sboxBuf, 1)}), 1, 0, kSboxes,
+                  start, end});
+      run(backend, graph);
+    }
+    for (const uint32_t laneCap : {8u, 16u}) {
+      std::vector<int> parents(laneCap);
+      parents[0] = -1;
+      for (uint32_t r = 1; r < laneCap; ++r) parents[r] = int(r - 1);
+      const std::vector<ops::TreeRow> tree = qsaTree(parents);
+      const std::vector<SplashLaneRows> laneRowsVec{{0, laneCap}};
+      std::vector<uint16_t> queries(uint64_t{laneCap} * H * D), blockKeys(uint64_t{laneCap} * D);
+      for (uint16_t &v : queries) v = toBf16(dist(rng));
+      for (uint16_t &v : blockKeys) v = toBf16(dist(rng));
+      const uint32_t words = ((kAnchor + laneCap) / BLOCK_INDEXER_BLOCK + 1 + BLOCK_INDEXER_TILE_SLACK + 31) / 32;
+      const uint32_t scoreStride = std::max(words * 32, BLOCK_INDEXER_SBOX_MAX_CANDIDATES);
+      const std::array<uint32_t, 1> anchors{kAnchor};
+      const MetalBuffer laneRowsBuf = upload(backend, laneRowsVec), treeBuf = upload(backend, tree);
+      const MetalBuffer qBuf = upload(backend, queries), bkBuf = upload(backend, blockKeys);
+      const ops::IndexerTreeRows treeRows{
+          laneRowsBuf, treeBuf, laneCap, laneCap, anchors, {ops::laneTable({std::span(&table, 1)}), 0}, kTop, words,
+          scoreStride};
+      {
+        MetalBuffer scoresRef = scratch(backend, uint64_t{laneCap} * scoreStride * sizeof(float));
+        MetalBuffer maskRef = upload(backend, std::vector<uint32_t>(uint64_t{laneCap} * words, 0xA5A5A5A5u));
+        MetalBuffer rowRef = upload(backend, std::vector<uint32_t>(laneCap, 0xA5A5A5A5u));
+        MetalBuffer scoresSb = scratch(backend, uint64_t{laneCap} * scoreStride * sizeof(float));
+        MetalBuffer maskSb = upload(backend, std::vector<uint32_t>(uint64_t{laneCap} * words, 0xA5A5A5A5u));
+        MetalBuffer rowSb = upload(backend, std::vector<uint32_t>(laneCap, 0xA5A5A5A5u));
+        MetalBuffer selSboxes = scratch(backend, BLOCK_INDEXER_SBOX_LIST_STRIDE * sizeof(uint32_t));
+        CommandGraph gRef, gSb;
+        ops::BlockIndexer::addTreeSelect(gRef, qBuf, bkBuf, scoresRef, maskRef, rowRef, treeRows);
+        const ops::IndexerSuperBoxes sboxCfg{
+            ops::laneTable({std::span(&sboxBuf, 1)}), 0, selSboxes, kThreshold, 256, 256};
+        ops::BlockIndexer::addTreeSelect(gSb, qBuf, bkBuf, scoresSb, maskSb, rowSb, treeRows, {}, &sboxCfg);
+        run(backend, gRef);
+        run(backend, gSb);
+        const bool same = download<uint32_t>(maskRef, uint64_t{laneCap} * words) ==
+                              download<uint32_t>(maskSb, uint64_t{laneCap} * words) &&
+                          download<uint32_t>(rowRef, laneCap) == download<uint32_t>(rowSb, laneCap);
+        check(same, "QSA super-box parity laneCap=" + std::to_string(laneCap));
+      }
+    }
+  }
+
+  // (c) Active pruning + mixed-batch test: lane 0 below threshold (linear), lane 1 pruned with planted needles.
+  {
+    constexpr uint32_t kHist0 = 400, kHist1 = 4096 + 13, kSboxes1 = kHist1 / BLOCK_INDEXER_SBOX_BLOCKS;
+    constexpr uint32_t kAnchor0 = kHist0 * BLOCK_INDEXER_BLOCK, kAnchor1 = kHist1 * BLOCK_INDEXER_BLOCK;
+    constexpr uint32_t kTop = 64, kThreshold = 512, kLaneCap = 8;
+    std::vector<uint16_t> keys0(uint64_t{kHist0} * D), keys1(uint64_t{kHist1} * D);
+    for (uint16_t &v : keys0) v = toBf16(dist(rng));
+    for (uint16_t &v : keys1) v = toBf16(dist(rng) * 0.2f);
+    std::vector<uint16_t> q0(uint64_t{kLaneCap} * H * D), q1(uint64_t{kLaneCap} * H * D);
+    for (uint16_t &v : q0) v = toBf16(dist(rng));
+    for (uint16_t &v : q1) v = toBf16(0.5f);
+    const std::array<uint32_t, 3> needles{17 * BLOCK_INDEXER_SBOX_BLOCKS + 5, 33 * BLOCK_INDEXER_SBOX_BLOCKS + 42,
+                                          49 * BLOCK_INDEXER_SBOX_BLOCKS + 63};
+    for (const uint32_t nb : needles)
+      for (uint32_t d = 0; d < D; ++d) keys1[uint64_t{nb} * D + d] = toBf16(4.0f);
+    MetalBuffer idx0, idx1;
+    MetalBuffer tbl0 = buildIndex(kHist0, keys0, idx0);
+    MetalBuffer tbl1 = buildIndex(kHist1, keys1, idx1);
+    MetalBuffer sb0 = scratch(backend, uint64_t{kSboxes1} * sizeof(BlockIndexerSuperBox));
+    MetalBuffer sb1 = scratch(backend, uint64_t{kSboxes1} * sizeof(BlockIndexerSuperBox));
+    const std::array<MetalBuffer, 2> tbls{tbl0, tbl1}, sbs{sb0, sb1};
+    {
+      const std::array<uint32_t, 2> start{0, 0}, end{0, kSboxes1};
+      CommandGraph graph;
+      ops::BlockIndexer::addBuildSuperBoxes(
+          graph, {ops::laneTable({tbls}), ops::laneTable({sbs}), 1, 0, kSboxes1, start, end});
+      run(backend, graph);
+    }
+    std::vector<int> parents(kLaneCap);
+    parents[0] = -1;
+    for (uint32_t r = 1; r < kLaneCap; ++r) parents[r] = int(r - 1);
+    const std::vector<ops::TreeRow> baseTree = qsaTree(parents);
+    std::vector<ops::TreeRow> tree;
+    tree.insert(tree.end(), baseTree.begin(), baseTree.end());
+    tree.insert(tree.end(), baseTree.begin(), baseTree.end());
+    const std::vector<SplashLaneRows> laneRowsVec{{0, kLaneCap}, {kLaneCap, kLaneCap}};
+    std::vector<uint16_t> queries;
+    queries.insert(queries.end(), q0.begin(), q0.end());
+    queries.insert(queries.end(), q1.begin(), q1.end());
+    const std::vector<uint16_t> blockKeys(uint64_t{2 * kLaneCap} * D, 0);
+    const uint32_t words = ((kAnchor1 + kLaneCap) / BLOCK_INDEXER_BLOCK + 1 + BLOCK_INDEXER_TILE_SLACK + 31) / 32;
+    const uint32_t scoreStride = std::max(words * 32, BLOCK_INDEXER_SBOX_MAX_CANDIDATES);
+    const std::array<uint32_t, 2> anchors{kAnchor0, kAnchor1};
+    const MetalBuffer laneRowsBuf = upload(backend, laneRowsVec), treeBuf = upload(backend, tree);
+    const MetalBuffer qBuf = upload(backend, queries), bkBuf = upload(backend, blockKeys);
+    const ops::IndexerTreeRows treeRows{
+        laneRowsBuf, treeBuf, 2 * kLaneCap, kLaneCap, anchors, {ops::laneTable({tbls}), 0}, kTop, words, scoreStride};
+    MetalBuffer scoresRef = scratch(backend, uint64_t{2 * kLaneCap} * scoreStride * sizeof(float));
+    MetalBuffer maskRef = upload(backend, std::vector<uint32_t>(uint64_t{2 * kLaneCap} * words, 0xA5A5A5A5u));
+    MetalBuffer rowRef = upload(backend, std::vector<uint32_t>(2 * kLaneCap, 0xA5A5A5A5u));
+    MetalBuffer scoresSb = scratch(backend, uint64_t{2 * kLaneCap} * scoreStride * sizeof(float));
+    MetalBuffer maskSb = upload(backend, std::vector<uint32_t>(uint64_t{2 * kLaneCap} * words, 0xA5A5A5A5u));
+    MetalBuffer rowSb = upload(backend, std::vector<uint32_t>(2 * kLaneCap, 0xA5A5A5A5u));
+    MetalBuffer selSboxes = scratch(backend, uint64_t{2} * BLOCK_INDEXER_SBOX_LIST_STRIDE * sizeof(uint32_t));
+    CommandGraph gRef, gSb;
+    ops::BlockIndexer::addTreeSelect(gRef, qBuf, bkBuf, scoresRef, maskRef, rowRef, treeRows);
+    const ops::IndexerSuperBoxes sboxCfg{ops::laneTable({sbs}), 0, selSboxes, kThreshold, 8, 8};
+    ops::BlockIndexer::addTreeSelect(gSb, qBuf, bkBuf, scoresSb, maskSb, rowSb, treeRows, {}, &sboxCfg);
+    run(backend, gRef);
+    run(backend, gSb);
+    const auto mRef = download<uint32_t>(maskRef, uint64_t{2 * kLaneCap} * words);
+    const auto mSb = download<uint32_t>(maskSb, uint64_t{2 * kLaneCap} * words);
+    const auto rRef = download<uint32_t>(rowRef, 2 * kLaneCap);
+    const auto rSb = download<uint32_t>(rowSb, 2 * kLaneCap);
+    bool lane0Exact = std::equal(mRef.begin(), mRef.begin() + uint64_t{kLaneCap} * words, mSb.begin()) &&
+                      std::equal(rRef.begin(), rRef.begin() + kLaneCap, rSb.begin());
+    bool foundNeedles = true;
+    for (uint32_t r = kLaneCap; r < 2 * kLaneCap; ++r)
+      for (const uint32_t nb : needles)
+        foundNeedles &= ((mSb[uint64_t{r} * words + nb / 32] >> (nb % 32)) & 1u) != 0;
+    check(lane0Exact, "QSA super-box mixed batch leaves below-threshold lane bit-for-bit exact");
+    check(foundNeedles, "QSA super-box active pruning finds all planted needles");
+  }
 }
 
 void qsaShardedRankTest(MetalBackend &backend) {
@@ -3010,6 +3219,7 @@ int main(int argc, const char *argv[]) {
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
         qsaShardedRankTest(backend);
+        testSuperBoxIndexer(backend);
         streamMeanTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);

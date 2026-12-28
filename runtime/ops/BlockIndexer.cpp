@@ -251,11 +251,89 @@ std::pair<uint32_t, uint32_t> treeHistory(const IndexerTreeRows &rows) {
 }
 } // namespace
 
+void BlockIndexer::addBuildSuperBoxes(metal::CommandGraph &graph, const IndexerSuperBoxBuild &build) {
+  const auto lanes = static_cast<uint32_t>(build.startSbox.size());
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || build.endSbox.size() != lanes || !build.layers ||
+      !build.sboxLayerStride)
+    throw std::invalid_argument("invalid super-box build");
+  uint32_t maxNew = 0;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    if (build.endSbox[lane] < build.startSbox[lane] || build.endSbox[lane] > build.sboxLayerStride)
+      throw std::invalid_argument("invalid super-box build range");
+    maxNew = std::max(maxNew, build.endSbox[lane] - build.startSbox[lane]);
+  }
+  if (!maxNew) return;
+  requireLaneTable(build.indexTables, lanes, {{0, "indexer index table"}});
+  requireLaneTable(build.superBoxes, lanes,
+                   {{uint64_t{build.layers} * build.sboxLayerStride * sizeof(BlockIndexerSuperBox),
+                     "indexer super-boxes"}});
+  BlockIndexerBuildSboxParams params{.lanes = lanes,
+                                     .layers = build.layers,
+                                     .index_layer_bytes = build.indexLayerBytes,
+                                     .sbox_layer_stride = build.sboxLayerStride,
+                                     .start_sbox = {},
+                                     .end_sbox = {}};
+  std::ranges::copy(build.startSbox, std::begin(params.start_sbox));
+  std::ranges::copy(build.endSbox, std::begin(params.end_sbox));
+  graph.add("block_indexer_build_sbox", {}, params, {maxNew, build.layers, lanes}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+  graph.addresses(laneTable({*build.indexTables, *build.superBoxes}), true);
+}
+
 void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                                  metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                                 const IndexerTreeRows &rows, metal::MetalBuffer selectScratch) {
+                                 const IndexerTreeRows &rows, metal::MetalBuffer selectScratch,
+                                 const IndexerSuperBoxes *superBoxes) {
   const BlockIndexerTreeParams params = treeParams(rows);
   const auto [history, blocks] = treeHistory(rows);
+  if (superBoxes && history > superBoxes->thresholdBlocks) {
+    const uint32_t minStride =
+        std::max(std::min(history, superBoxes->thresholdBlocks) + 128u, BLOCK_INDEXER_SBOX_MAX_CANDIDATES);
+    if (rows.scoreStride() < minStride)
+      throw std::invalid_argument("indexer scores narrower than super-box candidates");
+    if (!rows.topBlocks || !rows.maskWords) throw std::invalid_argument("invalid indexer selection");
+    if (rows.maskWords * 32u <= blocks)
+      throw std::invalid_argument("indexer bitmaps narrower than the rows' history");
+    requireLaneTable(superBoxes->superBoxes, params.lanes, {{0, "indexer super-boxes"}});
+    requireBytes(superBoxes->selectedSboxes,
+                 uint64_t{params.lanes} * BLOCK_INDEXER_SBOX_LIST_STRIDE * sizeof(uint32_t),
+                 "indexer selected super-boxes");
+    requireBytes(queries, uint64_t{rows.rows} * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t),
+                 "indexer queries");
+    requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
+    requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride() * sizeof(float), "indexer score");
+    requireBytes(mask, uint64_t{rows.rows} * rows.maskWords * sizeof(uint32_t), "indexer bitmap");
+    requireBytes(rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "indexer row masks");
+    const BlockIndexerSboxTreeParams sboxParams{.tree = params,
+                                                .sbox_layer_offset = superBoxes->layerOffset,
+                                                .sbox_threshold = superBoxes->thresholdBlocks,
+                                                .sbox_top_ub = superBoxes->topUb,
+                                                .sbox_top_mid = superBoxes->topMid,
+                                                .sbox_list_stride = BLOCK_INDEXER_SBOX_LIST_STRIDE};
+    const uint32_t nSboxes = history / BLOCK_INDEXER_SBOX_BLOCKS;
+    const uint32_t sboxGroups = std::clamp((nSboxes + 31u) / 32u, 1u, 128u);
+    graph.add("block_indexer_score_sbox_tree", {queries, rows.laneRows, scores}, sboxParams,
+              {sboxGroups, 1, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    graph.addresses(superBoxes->superBoxes);
+    graph.add("block_indexer_select_sbox_tree", {scores, rows.laneRows, superBoxes->selectedSboxes}, sboxParams,
+              {1, params.lanes, 1}, {BLOCK_INDEXER_SBOX_SELECT_THREADS, 1, 1});
+    const uint32_t maxSelected = std::min(nSboxes, BLOCK_INDEXER_SBOX_MAX_SELECTED);
+    const uint32_t fineTiles = maxSelected * 2u + 2u;
+    const uint32_t mixedHistoryTiles = (std::min(history, superBoxes->thresholdBlocks) + BLOCK_INDEXER_SCORE_BLOCKS - 1u) /
+                                       BLOCK_INDEXER_SCORE_BLOCKS;
+    const uint32_t histTiles = std::max(fineTiles, mixedHistoryTiles);
+    graph.add(rows.laneCap <= BLOCK_INDEXER_SCORE_ROWS ? "block_indexer_score_sbox_fine_tree"
+                                                       : "block_indexer_score_sbox_fine_tree16",
+              {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores, superBoxes->selectedSboxes},
+              sboxParams, {scoreGroups(params.lanes, histTiles) + 1u, 1, params.lanes},
+              {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    graph.addresses(rows.index.tables);
+    metal::MetalBuffer scratchBinding = selectScratch ? std::move(selectScratch) : scores;
+    graph.add("block_indexer_select_sbox_fine_tree",
+              {scores, rows.tree, rows.laneRows, std::move(mask), std::move(rowMasks), std::move(scratchBinding),
+               superBoxes->selectedSboxes},
+              sboxParams, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_SBOX_SELECT_THREADS, 1, 1});
+    return;
+  }
   if (rows.scoreStride() <= blocks) throw std::invalid_argument("indexer scores narrower than the rows' history");
   requireBytes(queries, uint64_t{rows.rows} * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t),
                "indexer queries");

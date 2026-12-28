@@ -118,3 +118,50 @@ struct BlockIndexerBlock {
 
 static_assert(sizeof(BlockIndexerBlock) == 16,
               "block indexer blocks are 16 bytes on both sides");
+
+// Level-2 Super-Box: B=64 consecutive 4-token blocks (256 tokens = 8 KV pages) compressed into
+// outward-rounded int8 [lo, hi] + float32 scale (272 bytes, 16-byte aligned; 60x smaller than 64 bf16 keys).
+#define BLOCK_INDEXER_SBOX_BLOCKS 64u
+#define BLOCK_INDEXER_SBOX_PAGES (BLOCK_INDEXER_SBOX_BLOCKS / (SPLASH_TARGET_KV_BLOCK_TOKENS / BLOCK_INDEXER_BLOCK))
+#define BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS 65536u
+#define BLOCK_INDEXER_SBOX_SINK 8u
+#define BLOCK_INDEXER_SBOX_LOCAL 4u
+#define BLOCK_INDEXER_SBOX_TOP_UB 256u
+#define BLOCK_INDEXER_SBOX_TOP_MID 256u
+#define BLOCK_INDEXER_SBOX_MAX_SELECTED \
+  (BLOCK_INDEXER_SBOX_SINK + BLOCK_INDEXER_SBOX_LOCAL + BLOCK_INDEXER_SBOX_TOP_UB + BLOCK_INDEXER_SBOX_TOP_MID)
+#define BLOCK_INDEXER_SBOX_LIST_STRIDE (BLOCK_INDEXER_SBOX_MAX_SELECTED + 4u)
+#define BLOCK_INDEXER_SBOX_MAX_CANDIDATES \
+  (BLOCK_INDEXER_SBOX_MAX_SELECTED * BLOCK_INDEXER_SBOX_BLOCKS + BLOCK_INDEXER_SBOX_BLOCKS + SPLASH_TARGET_VERIFY_ROWS)
+#define BLOCK_INDEXER_DECODE_MAX_SCORE_STRIDE (BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS + 128u)
+#define BLOCK_INDEXER_SBOX_SELECT_THREADS 512u
+
+struct BlockIndexerSuperBox {
+  int8_t lo[BLOCK_INDEXER_DIMENSION];
+  int8_t hi[BLOCK_INDEXER_DIMENSION];
+  float scale;
+  uint32_t pad[3];
+};
+static_assert(sizeof(BlockIndexerSuperBox) == 272, "super-box is 272 bytes on both sides");
+
+struct BlockIndexerBuildSboxParams {
+  uint32_t lanes;
+  uint32_t layers;
+  uint32_t index_layer_bytes;
+  uint32_t sbox_layer_stride;
+  uint32_t start_sbox[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t end_sbox[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+static_assert(sizeof(BlockIndexerBuildSboxParams) == 16 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "build sbox params are the same size on both sides");
+
+struct BlockIndexerSboxTreeParams {
+  BlockIndexerTreeParams tree;
+  uint32_t sbox_layer_offset;   // layer * sbox_layer_stride (in BlockIndexerSuperBox elements)
+  uint32_t sbox_threshold;      // history blocks above which super-box pruning runs
+  uint32_t sbox_top_ub;
+  uint32_t sbox_top_mid;
+  uint32_t sbox_list_stride;    // BLOCK_INDEXER_SBOX_LIST_STRIDE
+};
+static_assert(sizeof(BlockIndexerSboxTreeParams) == sizeof(BlockIndexerTreeParams) + 20,
+              "sbox tree params are the same size on both sides");

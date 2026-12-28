@@ -214,13 +214,42 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       // A decode step's inputs were prepared per lane.
       step.scratch = steps_.verifyScratch(geometry_.stepStorageRows());
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
-      std::vector<metal::MetalBuffer> indexTables;
+      std::array<uint32_t, ExecutionLimits::maximumBatchWidth> startSbox{};
+      std::array<uint32_t, ExecutionLimits::maximumBatchWidth> endSbox{};
+      std::vector<metal::MetalBuffer> indexTables, superBoxes;
+      bool hasSbox = true, needsSboxBuild = false;
+      const uint32_t sboxStride = superBoxLayerStride(geometry_.contextTokens());
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {
         positions[lane] = static_cast<uint32_t>(step.chunks[lane].committed_tokens);
         indexTables.push_back(step.sequences[lane].indexTable);
+        if (sboxStride && step.sequences[lane].superBoxes) {
+          superBoxes.push_back(step.sequences[lane].superBoxes);
+          const uint32_t history = positions[lane] / BLOCK_INDEXER_BLOCK;
+          if (history > BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS) {
+            const uint32_t end = history / BLOCK_INDEXER_SBOX_BLOCKS;
+            const uint32_t start = std::min(step.sequences[lane].validSuperBoxes, end);
+            startSbox[lane] = start;
+            endSbox[lane] = end;
+            needsSboxBuild = needsSboxBuild || end > start;
+          }
+        } else {
+          hasSbox = false;
+        }
       }
       step.laneBlocks = steps_.verifyBlocks(std::span(positions).first(d->step.lanes));
       step.indexTables = ops::laneTable({indexTables});
+      if (hasSbox && sboxStride && !superBoxes.empty()) {
+        step.superBoxes = ops::laneTable({superBoxes});
+        step.sboxLayerStride = sboxStride;
+        if (needsSboxBuild) {
+          const uint32_t layerBytes =
+              offsets.size() >= 2 ? offsets[1] - offsets[0]
+                                  : static_cast<uint32_t>(geometry_.kvLayout.indexBytesPerLayerPage());
+          ops::BlockIndexer::addBuildSuperBoxes(
+              graph, {step.indexTables, step.superBoxes, geometry_.kvLayout.attentionLayers, layerBytes, sboxStride,
+                      std::span(startSbox).first(d->step.lanes), std::span(endSbox).first(d->step.lanes)});
+        }
+      }
     } else {
       uint64_t end = 0;
       for (const kv::ChunkedPrefillParams &sequence : step.attentionSequences())
@@ -629,7 +658,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                   std::span(firstPositions).first(lanes),
                                   {step.indexTables, step.indexOffsets[layer]},
                                   topBlocks,
-                                  h.maskWords};
+                                  h.maskWords,
+                                  h.decodeScoreStride};
   const metal::MetalBuffer queries = rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth);
   // The commit reads the keys and block keys after the last layer.
   const metal::MetalBuffer keys = rowsOf<uint16_t>(h.qsaKeys, layer * h.keyLayerRows, step.rows, keyWidth);
@@ -655,9 +685,12 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                         geometry_.ropeScaling.attentionFactor(), tree);
   const metal::MetalBuffer rowMasks = rowsOf<uint32_t>(h.qsaRowMasks, 0, step.rows, 1);
   const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
+  std::optional<ops::IndexerSuperBoxes> sbox;
+  if (step.superBoxes && h.qsaSboxList && step.sboxLayerStride)
+    sbox.emplace(ops::IndexerSuperBoxes{step.superBoxes, layer * step.sboxLayerStride, h.qsaSboxList});
   ops::BlockIndexer::addTreeSelect(step.graph, queries, blockKeys, h.qsaScores,
                                    rowsOf<uint32_t>(h.qsaMask, 0, step.rows, h.maskWords), rowMasks, tree,
-                                   h.qsaSelectScratch);
+                                   h.qsaSelectScratch, sbox ? &*sbox : nullptr);
   // Each lane's lists follow those of the lanes before it; a tile past its rows has an empty list.
   std::array<ops::BlockListRows, ExecutionLimits::maximumBatchWidth> laneLists{};
   std::vector<ops::AttentionBlocks> blocks(lanes, lists);

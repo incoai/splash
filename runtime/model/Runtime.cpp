@@ -358,6 +358,7 @@ struct Runtime::Impl {
   struct PageTableBinding final {
     uint64_t requestId = 0;
     uint64_t revision = 0;
+    uint32_t validSuperBoxes = 0;
   };
 
   // `pages` holds one table per page of a block, the base pages' first, then each window unit page's. `index` is
@@ -365,6 +366,7 @@ struct Runtime::Impl {
   struct LaneTables final {
     std::span<const MetalBuffer> pages;
     MetalBuffer index;
+    MetalBuffer superBoxes;
   };
 
   MetalBackend &backend;
@@ -631,7 +633,7 @@ struct Runtime::Impl {
       decodeArena->writeConstants();
       targetModel->writeScratchConstants();
     });
-    constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
+    const uint64_t tableBytes = uint64_t{pageTableEntries(geometry.target)} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
       std::vector<MetalBuffer> &views = laneTableViews.emplace_back();
@@ -1088,7 +1090,8 @@ struct Runtime::Impl {
   }
 
   [[nodiscard]] LaneTables laneTables(uint32_t stateLane) const {
-    return {laneTableViews.at(stateLane), decodeArena->get(stateLane, DecodeTensor::IndexTable)};
+    return {laneTableViews.at(stateLane), decodeArena->get(stateLane, DecodeTensor::IndexTable),
+            decodeArena->get(stateLane, DecodeTensor::SuperBoxes)};
   }
 
   [[nodiscard]] LaneTables synchronizedTables(Request &entry,
@@ -1096,7 +1099,7 @@ struct Runtime::Impl {
     if (entry.stateLane >= pageTableBindings.size())
       throw std::out_of_range("request state lane is outside page tables");
     if (item.pageTable.empty() ||
-        item.pageTable.size() > kMaximumPageTableEntries) {
+        item.pageTable.size() > pageTableEntries(geometry.target)) {
       throw std::invalid_argument("request page table has invalid length");
     }
     if (!item.pageTableRevision)
@@ -1116,14 +1119,16 @@ struct Runtime::Impl {
       else if (binding.revision + 1 == item.pageTableRevision)
         first = std::min(item.pageTableFirstChanged, size);
     }
+    uint32_t validSuperBoxes = binding.requestId == entry.id ? binding.validSuperBoxes : 0u;
     if (first < size) {
       kvPages.writeEntries(item.pageTable, first, tables.pages.front());
       for (uint32_t table = 0; table < item.windowTables.size(); ++table)
         kvPages.writeEntries(item.windowTables[table], first, tables.pages[1 + table]);
       if (tables.index)
         kvPages.writeIndexEntries(item.pageTable, first, tables.index);
+      validSuperBoxes = std::min(validSuperBoxes, first / BLOCK_INDEXER_SBOX_PAGES);
     }
-    binding = {entry.id, item.pageTableRevision};
+    binding = {entry.id, item.pageTableRevision, validSuperBoxes};
     return tables;
   }
 
@@ -2601,6 +2606,8 @@ struct Runtime::Impl {
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
                          .indexTable = tables.index,
+                         .superBoxes = tables.superBoxes,
+                         .validSuperBoxes = pageTableBindings[entry.stateLane].validSuperBoxes,
                          .auxiliaryIn = states.current(entry.stateLane).auxiliary};
     }
     QwenTargetDecodeBuffers decode;
@@ -2615,6 +2622,15 @@ struct Runtime::Impl {
     const QwenTargetPrefillChunk chunk{buffers, sequences, step.rows, &decode};
     static_cast<void>(
         targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      Request &entry = laneEntry(entries, lane);
+      if (!sequences[lane].superBoxes) continue;
+      const uint32_t history = static_cast<uint32_t>(items[lane].logicalPosition) / BLOCK_INDEXER_BLOCK;
+      if (history > BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS) {
+        auto &valid = pageTableBindings[entry.stateLane].validSuperBoxes;
+        valid = std::max(valid, history / BLOCK_INDEXER_SBOX_BLOCKS);
+      }
+    }
   }
 
   void encodeTargetVerifyBatchPolicy(CommandGraph &graph,
@@ -4717,8 +4733,9 @@ std::span<const uint32_t> RuntimeInstrumentation::lookupChain(const Runtime &run
 RuntimeInstrumentation::LaneTables RuntimeInstrumentation::laneTables(const Runtime &runtime, uint64_t requestId) {
   const Runtime::Impl &impl = *runtime.impl_;
   const Runtime::Impl::LaneTables tables = impl.laneTables(impl.requests.at(requestId).stateLane);
-  const auto entries = [](const MetalBuffer &table) {
-    return table ? std::span<const SplashKvPage>(contents<SplashKvPage>(table, "lane table"), kMaximumPageTableEntries)
+  const auto entries = [&](const MetalBuffer &table) {
+    return table ? std::span<const SplashKvPage>(contents<SplashKvPage>(table, "lane table"),
+                                                 pageTableEntries(impl.geometry.target))
                  : std::span<const SplashKvPage>();
   };
   return {entries(tables.pages.front()), entries(tables.index)};

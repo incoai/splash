@@ -10,6 +10,7 @@
 
 #include "Checked.hpp"
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/BlockIndexer.h"
 #include "metal/abi/Sampling.h"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
@@ -37,6 +38,17 @@ inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 inline constexpr uint32_t kPrefillGroupChunks = 4;
 inline constexpr uint32_t kDraftCacheStride = ExecutionLimits::draftContextTokens;
 inline constexpr uint32_t kMaximumPageTableEntries = kv::pagesOf(kv::kMaximumPhysicalTokens);
+[[nodiscard]] constexpr uint32_t pageTableEntries(uint32_t contextTokens) noexcept {
+  return kv::pagesOf(contextTokens + ExecutionLimits::speculativeScratchTokens);
+}
+[[nodiscard]] inline uint32_t pageTableEntries(const QwenTargetGeometry &target) noexcept {
+  return pageTableEntries(target.contextTokens());
+}
+[[nodiscard]] constexpr uint32_t superBoxLayerStride(uint32_t contextTokens) noexcept {
+  return contextTokens > BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS * BLOCK_INDEXER_BLOCK
+             ? contextTokens / BLOCK_INDEXER_BLOCK / BLOCK_INDEXER_SBOX_BLOCKS
+             : 0u;
+}
 
 struct RuntimeGeometry final {
   QwenTargetGeometry target;
@@ -602,10 +614,12 @@ enum class DecodeTensor : uint32_t {
   ChainRates,
   // Each lane's thinking cutoff end tokens, written by the host as it encodes a selection.
   CutoffTokens,
-  // Indexed by state lane: one table of kMaximumPageTableEntries entries per page of a block.
+  // Indexed by state lane: one table of pageTableEntries(target) entries per page of a block.
   PageTable,
   // Indexed by state lane, for a layout with a block index: the entries of the pages' index.
   IndexTable,
+  // Indexed by state lane, for a block-indexed layout past 256K tokens: Level-2 Super-Box bounds per layer.
+  SuperBoxes,
   // For spilled K/V: where each entry of a verify's block lists reads its block, laid out as the lists are.
   Locations,
   // Indexed by state lane: a penalized request's penalty words.

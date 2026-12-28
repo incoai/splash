@@ -43,10 +43,21 @@ constexpr uint32_t maskWords(uint32_t contextTokens) {
 }
 uint32_t maskWords(const QwenTargetGeometry &g) { return maskWords(g.contextTokens()); }
 uint32_t scoreStride(const QwenTargetGeometry &g) { return maskWords(g) * 32; }
-// A prefill's score scratch: at least half a batch at the window's end. PLE's rows, 4 streams wide, lie over it too.
+uint32_t decodeScoreStride(const QwenTargetGeometry &g) {
+  return g.contextTokens() > BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS * BLOCK_INDEXER_BLOCK
+             ? std::min(scoreStride(g), BLOCK_INDEXER_DECODE_MAX_SCORE_STRIDE)
+             : scoreStride(g);
+}
+// A prefill's score scratch: at least half a batch at the window's end, and at least one full
+// BLOCK_INDEXER_PREFILL_ROWS tile (plus byCodes headroom) past 1M. PLE's rows, 4 streams wide, lie over it too.
 uint64_t prefillScoreBytes(const QwenTargetGeometry &g) {
-  return std::max(bytesFor<float>(uint64_t{kPrefillScoreRows / 2} * scoreStride(g)),
-                  4 * bytesFor<uint16_t>(uint64_t{kChunkRows} * g.streamWidth()));
+  const uint32_t stride = scoreStride(g);
+  const uint64_t rows = stride > 262'432 ? BLOCK_INDEXER_PREFILL_ROWS : kPrefillScoreRows / 2;
+  const uint64_t byCodesMin =
+      ops::BlockIndexer::codeBytes(kChunkRows, stride) +
+      bytesFor<uint16_t>(uint64_t{BLOCK_INDEXER_PREFILL_ROWS} * stride);
+  return std::max({bytesFor<float>(rows * stride), byCodesMin,
+                   4 * bytesFor<uint16_t>(uint64_t{kChunkRows} * g.streamWidth())});
 }
 
 // The block lists are sized as lists of four rows.
@@ -78,7 +89,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   const bool own = !decode && g.joinsExperts();
   const bool transient = !decode;
   const uint64_t stream = bytesFor<uint16_t>(g.streamWidth());
-  const uint64_t scores = decode ? bytesFor<float>(uint64_t{g.stepRows()} * scoreStride(g)) : prefillScoreBytes(g);
+  const uint64_t scores =
+      decode ? bytesFor<float>(uint64_t{g.stepRows()} * decodeScoreStride(g)) : prefillScoreBytes(g);
   const uint64_t ple = bytesFor<uint16_t>(g.pleWidth()), pleValue = bytesFor<uint16_t>(g.hiddenSize);
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, g.streamRowBytes(), 0, true},
@@ -115,6 +127,9 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     result.push_back({&Qwen4Scratch::qsaRowMasks, bytesFor<uint32_t>(1), 0, false});
     if (g.shardedSelection && ops::BlockIndexer::shardsSelection(g.contextTokens()))
       result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
+    if (g.contextTokens() > BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS * BLOCK_INDEXER_BLOCK)
+      result.push_back({&Qwen4Scratch::qsaSboxList, 0,
+                        bytesFor<uint32_t>(uint64_t{g.lanes} * BLOCK_INDEXER_SBOX_LIST_STRIDE), false});
   }
   if (pleRowBytes) {
     result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, own});
@@ -369,7 +384,8 @@ Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .maskWords = maskWords(geometry_),
                        .listStride = listStride(geometry_),
-                       .keyLayerRows = geometry_.stepRows()};
+                       .keyLayerRows = geometry_.stepRows(),
+                       .decodeScoreStride = decodeScoreStride(geometry_)};
   for (const Placed &tensor : decodeTensors_)
     scratch.*tensor.field = backend_.view(decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);
   return scratch;

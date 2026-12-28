@@ -49,6 +49,7 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaBlockKeys;
   metal::MetalBuffer qsaRowMasks;
   metal::MetalBuffer qsaSelectScratch;
+  metal::MetalBuffer qsaSboxList;
   // Looped layouts only: the streams entering the first pass, those leaving the pass before, the entry projection's
   // input, and a step's delta.
   metal::MetalBuffer loopAnchor;
@@ -59,6 +60,7 @@ struct Qwen4Scratch final {
   uint32_t maskWords = 0;
   uint32_t listStride = 0;
   uint32_t keyLayerRows = 0; // rows from one attention layer to the next in qsaKeys and qsaBlockKeys
+  uint32_t decodeScoreStride = 0;
 };
 
 // The table rows of the 2- to n-gram hashes that end at each token, head by head. `history` holds the tokens before
