@@ -39,10 +39,27 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const Mod
   return loadTargetWeights(backend, layout, files);
 }
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen3_8Layout &layout, const QwenTargetFiles &files) {
+  auto weights = loadTargetWeights(backend, layout, files);
+  if (descriptor.loraAdapter)
+    MlxLoraFiles(backend, images, *descriptor.loraAdapter, layout).apply(weights);
+  return weights;
+}
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Inkling2LoopLayout &layout, const QwenTargetFiles &files) {
+  auto weights = loadTargetWeights(backend, layout, files);
+  if (descriptor.loraAdapter)
+    MlxLoraFiles(backend, images, *descriptor.loraAdapter, layout).apply(weights);
+  return weights;
+}
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
   std::function<WeightFile()> openLoop;
   if (descriptor.loopAdapter) openLoop = planQwen4Loop(backend, images, *descriptor.loopAdapter, layout);
-  return loadTargetWeights(backend, layout, files, openLoop);
+  auto weights = loadTargetWeights(backend, layout, files, openLoop);
+  if (descriptor.loraAdapter)
+    MlxLoraFiles(backend, images, *descriptor.loraAdapter, layout).apply(weights);
+  return weights;
 }
 
 } // namespace
