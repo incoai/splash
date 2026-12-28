@@ -152,7 +152,7 @@ Completion suggests commands, installed and suggested models
 | `--mmproj` | None | A local GGUF's vision projector; needs `--model-dir`. |
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
-| `--draft-model` | The family's own DFlash2 draft | Another draft, a repository or a local folder. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's own DFlash2 draft | Another draft, a repository or a local folder; for [Hy4-flash](models.md#hy4-flash) a GGUF, twice for two, or `none`. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft's default branch | The draft's branch, tag or commit; a full commit stays fixed. |
 | `--language-only` | Off | Serve text only, without loading the vision tower; images and PDFs are refused. Leaves more memory for context. |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. In a source checkout the build then uses only installed packages and the wheel folders in `PIP_FIND_LINKS`, and ignores other pip settings. |
@@ -165,10 +165,10 @@ Completion suggests commands, installed and suggested models
 | `--max-memory` | Auto | The most memory Metal may take, e.g. `28G`. Set it to leave room for other applications or a second server. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | The context limit, e.g. `100K` or `1M`. Set it for a shorter context, or to go past a Qwen model's 256K window, which turns YaRN on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How BF16 and F16 projections, experts and heads load: `original` as stored, `auto` as Q8_0, in about half the memory. Pass `auto` where a 16-bit model does not fit; other models load the same under both. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | How the KV cache is stored: `int8`, or `bf16` for more precision at twice the memory; 4-bit is `nvfp4` on Qwen4-35B-A3B and `q4_gs32_zpf16` on Muse Glimmer. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8`; `bf16` for Hy4-flash | How the KV cache is stored: `int8`, or `bf16` for more precision at twice the memory; 4-bit is `nvfp4` on Qwen4-35B-A3B and `q4_gs32_zpf16` on Muse Glimmer. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | How running requests' recurrent states are stored: `bf16` takes half the memory, for [many requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | How cached recurrent states are stored: `exact` keeps them unrounded, in about three times the room. See [state precision](#state-precision). |
-| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for rows of the PLE table, which stays on the SSD, e.g. `2G`; `off` loads the whole table. The same for Mistral 5 Nano's token table. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for rows of the PLE table, which stays on the SSD, e.g. `2G`; `off` loads the whole table. The same for Mistral 5 Nano's token table and, without `off`, Hy4-flash's Engram table. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | Whether macOS keeps the PLE rows read from the SSD in its file cache, outside `--max-memory`: `on`, `off`, or `auto`, only for an MLX checkpoint on a Mac of 48 GB or more. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
@@ -348,7 +348,7 @@ start prints a memory breakdown and stops before it loads anything.
 
 The context limit
 is the model's native window, 256K tokens for the Qwen families and Flint,
-1,048,576 for Qwen4-35B-A3B, Muse Glimmer and Mistral 5 Nano and 1,010,000 for
+1,048,576 for Qwen4-35B-A3B, Muse Glimmer, Mistral 5 Nano and Hy4-flash and 1,010,000 for
 Inkling 2, when the budget holds it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) of a dense model, and
@@ -406,6 +406,7 @@ the rows a request needs are read into a cache in memory.
 
 Mistral 5 Nano has no such table, but its token table, 1.6 GB, is read the same way:
 `auto` keeps it on the SSD until every expert and the longest context fit beside it.
+Hy4-flash's Engram table always stays there, and `off` is refused.
 
 `--ple-file-cache` decides whether macOS keeps the rows read in its file cache,
 from which a later server finds them too. The pages lie outside `--max-memory`;
@@ -487,8 +488,8 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --kv-format bf16
 
 | Format | Models | Use |
 | --- | --- | --- |
-| `int8` | All | The default. |
-| `bf16` | All | Most precise; about twice the memory, and slower at long contexts. |
+| `int8` | All | The default, except for Hy4-flash. On Hy4-flash it costs a little quality on long texts. |
+| `bf16` | All | Most precise; about twice the memory, and slower at long contexts. Hy4-flash's default. |
 | `q4_gs32_zpf16` | Muse Glimmer 1.5 | 320 bytes a token in each of the 13 full-attention layers in place of 528; the sliding-window layers and the draft use BF16, which at short contexts can outweigh the saving. |
 | `nvfp4` | Qwen4-35B-A3B | About 1.7 times the context in the same memory (6,400 bytes a token in place of 11,040). |
 

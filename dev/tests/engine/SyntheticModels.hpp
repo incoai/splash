@@ -70,8 +70,9 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
                                                      model::DraftAttentionHeads draftHeads = {},
-                                                     SyntheticFill fill = SyntheticFill::Zeros) {
-  const PlannedModel planned = plannedModel(draftHeads);
+                                                     SyntheticFill fill = SyntheticFill::Zeros, bool draft = true) {
+  PlannedModel planned = plannedModel(draftHeads);
+  if (!draft) planned.draft = {};
   static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;

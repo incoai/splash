@@ -16,6 +16,7 @@ the formats below:
 | [Mistral 5 Nano](#mistral-5-nano) (NemoChonk-Nano-95B-A7B) | 1,048,576 tokens | Text, images |
 | Inkling 2 | 1,010,000 tokens | Text, images |
 | Flint | 256K | Text |
+| [Hy4-flash](#hy4-flash), from GGUFs | 1,048,576 tokens | Text, images |
 
 | Format | Section |
 | --- | --- |
@@ -124,6 +125,62 @@ precision](server.md#activation-precision)) where Mistral serves 8-bit inputs to
 attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
 IQ3_S. The delta products and the projections around the experts stay in BF16, as
 Mistral's.
+
+### Hy4-flash
+
+```sh
+splash serve --model AngelSlim/Hy4-flash-GGUF:IQ2_AH
+```
+
+Hy4-flash and Hy4.1-flash load from GGUFs:
+
+| GGUF | MTP block | Checked |
+| --- | --- | --- |
+| `AngelSlim/Hy4-flash-GGUF:IQ2_AH` | Yes | Text, images, MTP and DFly2 drafts |
+| `AngelSlim/Hy4.1-flash-GGUF:IQ2_AH` | Yes | Text, images with a converted projector, MTP and DFly2.1 drafts |
+| `nace-ai/Hy4-flash-GGUF:Q3_K_M` | No | The accuracy of its logits |
+
+In another GGUF the Engram table (`per_layer_token_embd`) must be F8_E4M3, Q8_0, Q4_0,
+IQ4_NL, F16 or BF16, and the indexer's projections may not be F16. The table, 59.0 GB,
+stays on the SSD as a [PLE table](server.md#ple-table-streaming) does. A 96 GB M5 Ultra
+writes one greedy chat with IQ2_AH at:
+
+| `--max-memory` | Experts | MTP block | Context | Tokens/s |
+| --- | --- | --- | ---: | ---: |
+| 74G | In memory, 53.5 GB | Loaded, 3.8 GB | 499,697 | 80 to 82 |
+| 48G | [Streamed](server.md#streamed-experts), 33.7 GB held | Not loaded | 66,545 | 32 |
+| 32G | Streamed, 17.7 GB held | Not loaded | 66,545 | 17 |
+
+At most four requests run at once.
+
+**Drafts.** Hy4-flash has no DFlash2 draft. A GGUF with the model's MTP block writes with
+that, up to three tokens a step; one without it, or whose experts stream, writes without
+a draft. `--draft-model` takes, for this family alone:
+
+- `none`, to write without a draft;
+- another Hy4-flash GGUF on this Mac, any part of a split one, whose MTP block a GGUF
+  without one borrows;
+- a DFly2 draft, a GGUF file or a repository with one, which proposes up to seven tokens.
+  It accepts more tokens a step than MTP, but its steps cost more, so MTP stays the
+  default. A second `--draft-model` can name the GGUF to borrow the MTP block from.
+
+Tencent ships DFly2 in the last shard of `tencent/Hy4-flash`, and DFly2.1 in that of
+`tencent/Hy4.1-flash`; each fits its own model. A source checkout converts it:
+
+```sh
+make install-development
+.venv/bin/python -I dev/tools/hy4_dfly_gguf.py \
+    model-00148-of-00148.safetensors hy4-dfly.gguf
+splash serve --model AngelSlim/Hy4-flash-GGUF:IQ2_AH --draft-model "$PWD/hy4-dfly.gguf"
+```
+
+**Images.** AngelSlim's Hy4-flash repository holds the projector, its Hy4.1-flash one does
+not. Convert that from the `vit.*` tensors of `tencent/Hy4.1-flash`, with its `config.json`
+and `processor_config.json` beside them, and pass it with `--mmproj`:
+
+```sh
+.venv/bin/python -I dev/tools/hy4_mmproj_gguf.py VIT_FOLDER mmproj-Hy4.1-flash-BF16.gguf
+```
 
 ### Starts and installations
 
@@ -313,6 +370,7 @@ reads the 16-bit values.
   UD-Q8_K_XL. The files in its `Mainline_Support/`, named `.gguf_file`, load only
   from a local copy renamed to `.gguf` ([local model files](#local-model-files)).
 - Mistral 5: a file that also holds the MTP layer loads without it.
+- [Hy4-flash](#hy4-flash): its Engram table also loads in F8_E4M3.
 - Flint: files as llama.cpp writes them from release b11803. RecursiveSI's int4
   GGUF is refused, as its token table is F32.
 - Rotated GGUFs load in [PQ2_0](#pq2_0) only.
@@ -367,7 +425,7 @@ precision](server.md#activation-precision)).
 
 ## Drafts
 
-Every model writes with a DFlash2 draft: a small model that proposes the next
+Every model but [Hy4-flash](#hy4-flash) writes with a DFlash2 draft: a small model that proposes the next
 tokens, which the main model checks several at a time. It changes the speed, not
 the probabilities of the text. Splash downloads the draft trained for the model's
 family and follows its updates ([revisions](server.md#revisions)).
@@ -477,13 +535,13 @@ with the model:
   in Muse Glimmer's packed INT4, whatever the format of the text model. MXFP4,
   MXFP8, NVFP4 and FP8 towers are refused.
 - **GGUF repositories** hold it in a file named `mmproj`. Splash takes the one made
-  for the family, by its type: `qwen3vl_merger`, `inkling2v`, `muse-glimmer-1.5` or
-  Mistral 5's `pixtral`; BF16 before F32 and F16, then Q8_0 and, for Muse Glimmer,
+  for the family, by its type: `qwen3vl_merger`, `inkling2v`, `muse-glimmer-1.5`,
+  Mistral 5's `pixtral` or `hy_v4_flash`; BF16 before F32 and F16, then Q8_0 and, for Muse Glimmer,
   Q4_1. For a local GGUF name it with `--mmproj`.
 
 `--language-only` leaves the tower out and saves its memory. Flint has none.
 
-Where Splash cannot load the tower, a Qwen model is refused, naming
+Where Splash cannot load the tower, a Qwen model or Hy4-flash is refused, naming
 `--language-only`, while Inkling 2, Muse Glimmer and Mistral 5 serve text, and the
 installation records why. Muse Glimmer's NVFP4 release is such a model, as are
 GGUFs with a projector of the older type `muse-glimmer`, bartowski's and djinnn's
@@ -501,6 +559,7 @@ What a model makes of an image, under `--max-image-pixels` (4,194,304):
 | Inkling 2 | Its own size, padded to whole tokens of 40 × 40 pixels; a 1000 × 620 screenshot takes 400. Only a larger one than limit / 256 patches of 20 × 20 is resized | 4,096 tokens, about 6.5 megapixels, 500 MiB |
 | Muse Glimmer | Resized to whole tokens of 28 × 28 pixels, at most limit / 1,024. One too narrow for a row of tokens returns 400 | 4,096 tokens |
 | Mistral 5 | Its longer side at most 1,540 pixels, then each side stretched to whole tokens of 28 × 28, with a token more after each row | 3,080 tokens, 403 MB |
+| Hy4-flash | Resized as llama.cpp does, to at least 4,096 pixels and whole tokens of 32 × 32, with a token more after each row | 4,096 tokens and one a row |
 
 Inkling 2 sees a transparent image over a checkerboard. The largest image takes
 1.3 s on a 32-core M5 Max and 4.6 s on a 12-core M6 with Qwen4-35B-A3B, and 1.9 and
@@ -611,13 +670,18 @@ Splash reads reasoning and tool calls in the format of the model's family:
 - Mistral 5: the model opens its reasoning itself, `[THINK]` to `[/THINK]`; after the
   text come the calls, `[TOOL_CALLS]NAME[ARGS]{...}`, which nothing closes. A call may
   end the reasoning it opens in. `</s>` stops.
+- Hy4-flash: reasoning between `<think:6124c78e>` and its close, which the prompt opens;
+  a turn's calls are one block, `<tool_calls:6124c78e>`, each laid out as Flint's under
+  tags of the same suffix. The open-source export's suffix is `opensource`.
+  `<｜hy_end:6124c78e｜>` stops.
 
 A reply's reasoning after text stays in its place in Messages and Responses, and
 joins the rest in Chat's `reasoning_content`.
 
 A format also states the
 special token after which prompt tokenization reuses a cached prompt's tokens,
-`<|im_end|>`, `<|assistant|>`, `<|end_message|>`, `<|eot|>` or `</s>`. Startup checks
+`<|im_end|>`, `<|assistant|>`, `<|end_message|>`, `<|eot|>`, `</s>` or
+`<｜hy_end:6124c78e｜>`. Startup checks
 that the tokenizer encodes each as the format has it, and that it can keep its
 added tokens out of a request's text.
 
@@ -653,7 +717,8 @@ splash serve --model local/qwen \
 - `--model` is still required: the name the API reports, `OWNER/REPO[:VARIANT]`.
 - `--draft-model` must be a local folder. Without it the family's draft must be in
   the Hugging Face cache (`hf download incoai/Qwen3.8-27B-DFlash2`); a missing one
-  is refused with its command, never downloaded ([drafts](#drafts)).
+  is refused with its command, never downloaded ([drafts](#drafts)). For
+  [Hy4-flash](#hy4-flash) it is a GGUF file, and may be left out.
 - `--mmproj` gives a GGUF its [vision](#vision) projector; without one it serves
   text. An MLX model has its own tower.
 - `--revision` and `--draft-revision` do not apply, and `--mmproj` excludes
@@ -688,7 +753,8 @@ PYTHONPATH="$ROOT" "$ROOT/python/bin/python3" -s -P -m server.server "$MODEL" \
 | Argument | Meaning |
 | --- | --- |
 | `target` | The model, as `--model-dir` takes it. |
-| `draft` | A draft's folder; by default the family's, from the Hugging Face cache. |
+| `draft` | A draft's folder; by default the family's, from the Hugging Face cache. For [Hy4-flash](#hy4-flash) a GGUF file, a pair of them or `"none"`. |
+| `max_context` | The context to be served; one past the family's most is refused. |
 | `mmproj` | A GGUF's vision projector. |
 | `lora` | A [LoRA adapter's](#lora-adapters) folder. |
 | `language_only` | Leave the vision tower out. |
@@ -739,7 +805,7 @@ What an adapter may change:
 | MoE shared expert (Qwen4-35B-A3B, Qwen3.8-Flash-Next, without `--loop-adapter`) | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
 | Vocabulary head | None | `lm_head` |
 
-Not supported: Inkling 2, [oQh](#oqh-v2) models, routed experts, vision towers and
+Not supported: Inkling 2, Hy4-flash, [oQh](#oqh-v2) models, routed experts, vision towers and
 multi-token prediction heads. The whole adapter is refused for
 
 - DoRA, a bias, `modules_to_save` or `fan_in_fan_out`;

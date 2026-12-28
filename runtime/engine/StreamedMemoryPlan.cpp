@@ -40,12 +40,13 @@ std::optional<Part> resolve(const StreamedPart &part, std::string_view option, s
   const uint64_t bytes = part.setting.bytes;
   switch (part.setting.mode) {
   case StreamedSetting::Mode::Auto:
-    if (part.minimumBytes < part.allBytes) return Part{part.minimumBytes, part.allBytes, true, false};
+    if (part.minimumBytes < part.allBytes || part.streamsOnly)
+      return Part{part.minimumBytes, part.allBytes, true, part.streamsOnly};
     [[fallthrough]];
   case StreamedSetting::Mode::Off:
     return Part{part.allBytes, part.allBytes, false, false};
   case StreamedSetting::Mode::Size:
-    if (bytes >= part.allBytes) return Part{part.allBytes, part.allBytes, false, false};
+    if (bytes >= part.allBytes) return Part{part.allBytes, part.allBytes, false, part.streamsOnly};
     if (bytes < part.minimumBytes) {
       error = std::string(option) + " of " + std::to_string(bytes / kMiB) + " MiB is less than its smallest store, " +
               std::to_string((part.minimumBytes + kMiB - 1) / kMiB) + " MiB";
@@ -263,7 +264,7 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
                           runwayBytes + static_cast<uint64_t>(allowance(false)) + left - above >=
                               poolBytes(in.windowTokens, false);
   const uint64_t rows = std::min(left, tableLoads ? above : static_cast<uint64_t>(tableShare));
-  const bool rowsStream = table.automatic && table.charged + rows < table.all;
+  const bool rowsStream = table.automatic && (table.streams || table.charged + rows < table.all);
   plan.tableBytes = rowsStream ? table.charged + rows : table.streams ? table.charged : 0;
   left -= rows;
   // The second staging buffer, if what is left holds it.

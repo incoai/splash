@@ -907,6 +907,31 @@ it norms them and leaves out the bf16 ones. A prompt's streams are stored in bf1
 Mistral keeps its own; a decode step keeps fp32, with which it is no slower. Over 52,000
 positions of IQ3_XXS the bf16 did not move the loss by 0.001.
 
+## Latent attention
+
+Hy4-flash's layers share the rows of keys and values, an absorbed MLA: a token keeps 512
+latent values and 64 rotated ones a layer (`kernels/shared/hy4_*.metal`). Thirty sliding
+layers keep the last 512 tokens in a ring of the sequence's state. Twelve sparse layers
+read pages, in bf16, or with `--kv-format int8` as INT8 codes with an fp32 scale for each
+128 latent values, the 64 others staying bf16, 656 bytes in place of 1,152. Every pass
+reads such a key as codes times scale, rounded to bf16, so all read the same values.
+
+A sparse layer pools four tokens into one index key, by a gated softmax, and a row
+attends the best 511 earlier groups of its sixteen index heads and its own group's causal
+part, at most 2,048 keys. A group's key lies in the index plane of its page; the values
+of an unfinished group belong to the sequence's state, with the rings.
+
+On M5 and later a decode step of three or more rows attends on the accelerators, each row
+in a threadgroup of its own, as each reads keys of its own. Smaller steps, and every step
+on other Macs, divide a row's keys into parts. On a 64-core M5 Ultra after 2K tokens an
+MTP cycle of one request took 35.8 ms so against 41.4 in parts, of two 42.4 against 56.5.
+
+The MTP block is a layer of the same kind behind the output norm. It reads the next
+token's embedding and the row before it, and proposes on the GPU; the target's step takes
+the proposals from the device and reads their Engram rows from the SSD while its first
+layer runs. After acceptance the block runs once more over the accepted tokens, for its
+own keys and index. The last row it reads is part of the state and of the SSD cache.
+
 ## Neural Engine prefill
 
 For a dense target, a prompt's FFN can run on the GPU and the Neural Engine

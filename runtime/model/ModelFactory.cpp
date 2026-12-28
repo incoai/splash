@@ -2,6 +2,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -43,6 +45,16 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
   std::function<WeightFile()> openLoop;
   if (descriptor.loopAdapter) openLoop = planQwen4Loop(backend, images, *descriptor.loopAdapter, layout);
   return loadTargetWeights(backend, layout, files, openLoop);
+}
+
+// The drafts that load with a family's GGUF target.
+template <class Layout>
+void loadGgufDrafts(metal::MetalBackend &, WeightImages &, const std::filesystem::path &, const Layout &,
+                    const ModelLoadOptions &, TargetWeights &) {}
+void loadGgufDrafts(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
+                    const Hy4Layout &layout, const ModelLoadOptions &options, TargetWeights &weights) {
+  loadHy4Drafts(backend, images, root, layout, options.expertMemoryBytes != 0, options.weights,
+                std::get<Hy4Weights>(weights));
 }
 
 } // namespace
@@ -86,8 +98,11 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          if (splitHead) loader.splitHead();
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          // Hy4's drafts read its head whole.
+          if (splitHead && !layout.latentFamily()) loader.splitHead();
+          TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          loadGgufDrafts(backend, images, root, layout, options, weights);
+          return weights;
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -131,13 +146,16 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
   // adapter's by the sizing before the load (streamableWeights).
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (result.descriptor.draft.dflash()) draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target =
       loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (result.descriptor.draft.mtp())
+    result.draft = takeHy4Drafts(std::get<Hy4Weights>(result.target), result.descriptor.draft);
+  if (draft) result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

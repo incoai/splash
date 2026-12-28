@@ -181,9 +181,11 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   }
 }
 
-void reportVerifyRows(model::VerifyRows rows, bool streamed) {
+void reportVerifyRows(model::VerifyRows rows, bool streamed, bool drafts) {
   if (rows == model::VerifyRows::All)
     logLine("Decode cycles verify up to eight rows a request (--verify-rows all).");
+  else if (!drafts && !streamed)
+    logLine("Decode cycles verify their requests' lookup and forced tokens: the model has no draft.");
   else
     logLine("Decode cycles verify the rows ",
             streamed ? "their cost line's floor passes" : "of the step their measured costs choose",
@@ -340,7 +342,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (loaded.descriptor.draft.present() && !loaded.draft.actualAllocatedBytes) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -397,7 +399,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             << "kv " << kv::kPageTokens << ' ' << kv.attentionLayers << ' ' << kv.kvHeads << ' '
             << kv.headDimension << ' ' << kv::formatName(kv.format)
             // Dimension-major values are not named, so dense layouts keep the caches they wrote.
-            << (kv.valuesTokenMajor ? " values-token-major" : "") << (kv.inBlocks() ? " in-blocks" : "");
+            << (kv.sharedKeyValue ? " keys-only" : kv.valuesTokenMajor ? " values-token-major" : "")
+            << (kv.inBlocks() ? " in-blocks" : "");
   // Change this line when a block's key is pooled, normalized or rotated differently.
   if (kv.indexDimension)
     canonical << " index " << kv.indexDimension << ' ' << kv.indexName() << ' ' << kv.indexTokens;
@@ -595,7 +598,8 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .requestedContextTokens = requestedContextTokens,
       .relaunchContextTokens = config.relaunchContext,
       .experts = {weights.expertBytes, weights.expertMinimumBytes, config.expertMemory, weights.expertWholeStoreBytes},
-      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory},
+      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory, weights.tableBytes,
+                weights.tableStreamsOnly},
       .tableLoads = weights.tableLoads,
       .tableShareBytes = weights.tableShareBytes,
       .hotCacheBytes = config.sparseKvMemory,
@@ -736,7 +740,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     ModelMemoryProfile modelProfile{
         config.model.name, config.model.capabilities.maximumContextTokens, kvLayout, footprint, config.stateFormat,
         streamed.plan ? streamed.plan->spill : KvSpillPlan{}, stores.expertBytes ? in.groupPages : 0,
-        requestedContextTokens};
+        requestedContextTokens, files.weights.draftBytes != 0};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(asked, result.plan->maximumContextTokens()))
       result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
@@ -794,6 +798,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   try {
     files = readModelFiles(*backend, config, readers);
+    if (files.weights.tableStreamsOnly && config.pleMemory.mode == StreamedSetting::Mode::Off)
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "--ple-memory off: the table only streams");
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -912,7 +918,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
-  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
+  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr, loaded.descriptor.draft.present());
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;

@@ -17,6 +17,7 @@ if __name__ == "__main__" and not __package__:
 from server import serve_options
 from server.chat_format import (
     FLINT,
+    HY4,
     INKLING2,
     MUSE_GLIMMER,
     NEMOCHONK,
@@ -24,6 +25,7 @@ from server.chat_format import (
     ChatFormat,
 )
 from server.images import (
+    HY4_IMAGES,
     INKLING_IMAGES,
     MUSE_IMAGES,
     PIXTRAL_IMAGES,
@@ -63,6 +65,8 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 # What Mistral 5 Nano's GGUF releases state (general.sampling.temp, top_p, top_k, min_p).
 NEMOCHONK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+# What Hy4-flash's GGUF release states (general.sampling.temp, top_p, top_k).
+HY4_SAMPLING = SamplingDefaults(temperature=0.9, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
@@ -112,8 +116,9 @@ QWEN4_TOKENIZER = TokenizerRelease(
 class ModelFamily:
     # As the engine names it.
     name: str
-    # Installations follow its default branch, as they follow the target's.
-    draft_repo: str
+    # Installations follow its default branch, as they follow the target's. None where no
+    # DFlash2 draft is released.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -132,6 +137,11 @@ class ModelFamily:
     # Whether a source whose tower is refused serves text; otherwise the installation
     # fails and asks for --language-only.
     text_fallback: bool = False
+    # Whether the family drafts from GGUFs, a DFly2 draft's or an MTP block's (upstream.py
+    # NoDraft), and starts without a draft; every other needs its DFlash2 draft.
+    gguf_drafts: bool = False
+    # The engine's --kv-format default for the family, as the app names it.
+    kv_format: str = "int8"
     # Whether its models run a looped adapter's passes (--loop-adapter).
     loops: bool = False
     # Earlier drafts, newest first: the first one cached whole stands in where the
@@ -209,6 +219,16 @@ FAMILIES = (
         projector_type=gguf.PIXTRAL_PROJECTOR,
         text_fallback=True,
     ),
+    ModelFamily(
+        "Hy4-flash",
+        None,
+        HY4,
+        HY4_SAMPLING,
+        image_format=HY4_IMAGES,
+        projector_type=gguf.HY4_PROJECTOR,
+        gguf_drafts=True,
+        kv_format="bf16",
+    ),
 )
 
 
@@ -247,6 +267,7 @@ def option_report(engine_facts):
             "activations": engine["activations"],
             "kv_formats": engine["kv_formats"],
             "sampling": asdict(family.sampling),
+            "kv_format": family.kv_format,
         }
     return report
 

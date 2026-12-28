@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace splash::model {
@@ -190,17 +191,23 @@ void requireStatedBooleans(NSDictionary *object, std::string_view where,
       requireBooleans(object, where, {{key, expected}});
 }
 
-// Where the object states them, compared as F32, as a GGUF holds them.
-void requireStatedFloats(NSDictionary *object, std::string_view source, std::string_view where,
-                         std::initializer_list<std::pair<const char *, float>> fields) {
+// Compared as F32, as a GGUF holds them.
+void requireFloats(NSDictionary *object, std::string_view source, std::string_view where,
+                   std::initializer_list<std::pair<const char *, float>> fields) {
   for (const auto &[key, expected] : fields) {
-    if (!object[@(key)]) continue;
     const std::string label = std::string(where) + " " + key;
     NSNumber *number = requireNumber(object[@(key)], label);
     if (number.floatValue != expected)
       throw std::invalid_argument(label + " mismatch: " + std::string(source) + " " + number.description.UTF8String +
                                   ", runtime " + @(expected).description.UTF8String);
   }
+}
+
+// Where the object states them.
+void requireStatedFloats(NSDictionary *object, std::string_view source, std::string_view where,
+                         std::initializer_list<std::pair<const char *, float>> fields) {
+  for (const auto &field : fields)
+    if (object[@(field.first)]) requireFloats(object, source, where, {field});
 }
 
 template <class Expected>
@@ -576,6 +583,85 @@ void validateTextConfig(NSDictionary *text, const NemoChonkLayout &target, Targe
         throw std::invalid_argument("text config index_topk_pattern shares an indexer, which is unsupported");
 }
 
+uint64_t hy4LayerMask(NSArray *ids, uint32_t layers, std::string_view label) {
+  uint64_t mask = 0;
+  for (id value in ids) {
+    const uint32_t layer = requireWhole(value, label);
+    if (layer >= layers || (mask >> layer & 1))
+      throw std::invalid_argument(std::string(label) + " contains an invalid or duplicate layer");
+    mask |= uint64_t{1} << layer;
+  }
+  return mask;
+}
+
+// Its config is derived from its GGUF's metadata (install/gguf.py), which gives the layout its per-layer values.
+void validateTextConfig(NSDictionary *text, Hy4Layout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  Hy4Dimensions &d = target.hy4;
+  id nextn = stated(text, @"nextn_predict_layers");
+  d.nextnLayers = nextn ? requireWhole(nextn, "text config nextn_predict_layers") : 0;
+  if (d.nextnLayers > 1)
+    throw std::invalid_argument("Hy4-flash supports a single nextn block");
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"expert_latent_size", target.expertInputSize},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"num_shared_experts", 1},
+                  {"q_lora_rank", d.queryRank},
+                  {"kv_lora_rank", d.kvRank},
+                  {"value_head_dim", d.kvRank},
+                  {"qk_head_dim_mla", d.qkHeadDimension},
+                  {"value_head_dim_mla", d.valueHeadDimension},
+                  {"rotary_dim", 2 * target.rotaryPairs},
+                  {"sliding_window", target.slidingWindow},
+                  {"indexer_heads", d.indexerHeads},
+                  {"indexer_head_dim", d.indexerHeadDimension},
+                  {"indexer_top_k", d.indexerTopK},
+                  {"indexer_pool", d.indexerPool},
+                  {"hc_streams", d.hcStreams},
+                  {"engram_ngram", d.engramNgram},
+                  {"engram_heads", d.engramHeads},
+                  {"engram_head_dim", d.engramHeadDimension},
+                  {"engram_pad_token_id", d.engramPadToken},
+                  {"eos_token_id", target.stopTokens.tokens().front()}});
+  const float normEpsilon = requireNumber(text[@"rms_norm_eps"], "text config rms_norm_eps").floatValue;
+  if (!(normEpsilon > 0.0F) || !std::isfinite(normEpsilon))
+    throw std::invalid_argument("Hy4-flash requires a finite positive RMS epsilon");
+  d.normEpsilon = normEpsilon;
+  requireFloats(text, name, "text config",
+                {{"rope_theta", target.rotaryTheta},
+                 {"rope_theta_swa", d.slidingRopeTheta},
+                 {"routed_scaling_factor", target.expertRoutedScale},
+                 {"hc_eps", d.hcEpsilon},
+                 {"hc_magnitude", d.hcMagnitude}});
+  requireBooleans(text, "text config", {{"indexer_pool_select_tail", true}, {"norm_topk_prob", true}});
+  requireEqual(requireString(text, @"router_score_function", "text config router_score_function"), "sigmoid",
+               name, "text config router_score_function");
+  const std::vector<uint32_t> dense = layersOf((uint64_t{1} << target.leadingDenseLayers) - 1, target.layers);
+  requireWholes(requireArray(text, @"mlp_only_layers", "text config mlp_only_layers"),
+                dense, name, "text config mlp_only_layers");
+
+  NSArray *heads = requireArray(text, @"attention_heads_by_layer", "text config attention_heads_by_layer");
+  NSArray *types = requireArray(text, @"layer_types", "text config layer_types");
+  NSArray *clamps = requireArray(text, @"swiglu_clamp_exp", "text config swiglu_clamp_exp");
+  if (heads.count != target.layers || types.count != target.layers || clamps.count != target.layers)
+    throw std::invalid_argument("Hy4-flash text config must describe each trunk layer");
+  for (uint32_t layer = 0; layer < target.layers; ++layer) {
+    d.attentionHeads[layer] = requireWhole(heads[layer], "text config attention_heads_by_layer");
+    if ([types[layer] isEqual:@"sliding_attention"]) target.slidingLayers |= uint64_t{1} << layer;
+    else if (![types[layer] isEqual:@"full_attention"])
+      throw std::invalid_argument("Hy4-flash text config layer_types contains an unknown type");
+    requireNumber(clamps[layer], d.swigluLimit, name, "text config swiglu_clamp_exp");
+  }
+  d.indexerLayers = hy4LayerMask(requireArray(text, @"indexer_layers", "text config indexer_layers"),
+                                 target.layers, "text config indexer_layers");
+  d.engramLayers = hy4LayerMask(requireArray(text, @"engram_layers", "text config engram_layers"),
+                                target.layers, "text config engram_layers");
+  requireHy4Layout(target);
+}
+
 uint32_t draftMaskToken(NSDictionary *draft, const QwenTargetDimensions &target) {
   NSDictionary *flash = requireObject(draft, @"dflash_config", "draft config dflash_config");
   const uint32_t token = requireWhole(flash[@"mask_token_id"], "draft config dflash_config mask_token_id");
@@ -604,6 +690,11 @@ uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target) {
   throw unsupportedModel("text config num_experts: GGUF " + std::to_string(experts) + ", " +
                          std::string(target.family) + " a multiple of " + std::to_string(routerTile) + " from " +
                          std::to_string(fewest) + " to " + std::to_string(target.experts));
+}
+
+uint32_t ggufRoutedExperts(NSDictionary *text, const Hy4Layout &target) {
+  requireNumbers(text, "GGUF", "text config", {{"num_experts", target.experts}});
+  return target.experts;
 }
 
 // Omitted bits and group sizes take the mode's defaults, as MLX's to_quantized does. An entry that is not an
@@ -1155,6 +1246,21 @@ void validateMuseGlimmerVisionConfig(NSDictionary *vision, const ops::VisionLayo
                    "vision config rope_parameters", {{"rope_theta", SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA}});
 }
 
+void validateHy4VisionConfig(NSDictionary *vision, const ops::VisionLayout &layout, TargetSource source) {
+  requireNumbers(vision, sourceName(source), "vision config",
+                 {{"num_hidden_layers", layout.depth},
+                  {"hidden_size", layout.hiddenSize},
+                  {"num_attention_heads", layout.heads},
+                  {"intermediate_size", layout.intermediateSize},
+                  {"out_hidden_size", layout.outputHiddenSize},
+                  {"patch_size", layout.patchSize},
+                  {"spatial_merge_size", layout.spatialMerge},
+                  {"num_channels", ops::kImageChannels},
+                  {"max_image_size", layout.positionGridSide * layout.patchSize}});
+  requireEqual(requireString(vision, @"projector_type", "vision config projector_type"), "rmsnorm_mlp_adapter",
+               sourceName(source), "vision config projector_type");
+}
+
 // The projector's keys stand beside the vision config.
 void validatePixtralVisionConfig(NSDictionary *config, NSDictionary *vision, const ops::VisionLayout &layout,
                                  TargetSource source) {
@@ -1179,6 +1285,10 @@ void validatePixtralVisionConfig(NSDictionary *config, NSDictionary *vision, con
 
 void validateVisionConfig(NSDictionary *config, const ops::VisionLayout &layout, TargetSource source) {
   NSDictionary *vision = requireObject(config, @"vision_config", "vision config");
+  if (layout.tower == ops::VisionTower::Hy4) {
+    validateHy4VisionConfig(vision, layout, source);
+    return;
+  }
   if (layout.tower == ops::VisionTower::Pixtral) {
     validatePixtralVisionConfig(config, vision, layout, source);
     return;
@@ -1246,7 +1356,7 @@ void validateVisionConfig(NSDictionary *config, const ops::VisionLayout &layout,
     throw std::invalid_argument("vision deepstack layers are unsupported");
 }
 
-// A nil draft leaves the descriptor without one, and so not valid.
+// A nil draft leaves the descriptor without one, and so not valid but for Hy4.
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
                                     NSDictionary *draft) {
@@ -1301,6 +1411,12 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
+    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Hy4Layout>) {
+      if (draft) throw std::invalid_argument("Hy4-flash drafts with its MTP block or DFly2, not a DFlash2 draft");
+      if (visionSource == VisionSource::Safetensors)
+        throw std::invalid_argument("Hy4-flash's vision tower loads from a GGUF mmproj only");
+    }
+
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
@@ -1350,7 +1466,7 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   std::visit(
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize, layout.nativeContextTokens, sparseKvShape(layout),
-                               vision.patchSize, vision.videoPool, vision.rowBreaks};
+                               vision.patchSize, vision.videoPool, vision.rowBreaks, vision.rowNewlines};
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1365,13 +1481,26 @@ bool ModelDescriptor::valid() const noexcept {
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
       !targetKvLayout.valid() || !stateLayout.valid() ||
-      stateLayout.draft != draft.stateLayout() ||
-      vision.outputHiddenSize != draft.hiddenSize) {
+      stateLayout.draft != draft.stateLayout()) {
     return false;
   }
   return std::visit(
       [&](const auto &layout) {
-        return layout.vocabularySize == capabilities.vocabularySize &&
+        const Hy4Dimensions &hy4 = layout.hy4;
+        // Hy4 may run without a draft (--draft-model none).
+        const bool draftFits =
+            hy4.present()
+                ? !draft.present() ||
+                      (draft.mtp() && draft.hiddenSize == layout.hiddenSize &&
+                       draft.vocabularySize == layout.vocabularySize &&
+                       (hy4.mtpEnabled ? hy4.nextnLayers == (hy4.mtpExternal ? 0 : 1)
+                                       : hy4.dflyEnabled && !hy4.nextnLayers))
+                : draft.dflash() && layout.hiddenSize == draft.hiddenSize && draft.targetLayerCount &&
+                      draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
+                      draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
+                      (!layout.draftChoosesMaskToken() || (layout.maskToken >= layout.firstDraftMaskToken &&
+                                                           layout.maskToken <= layout.lastDraftMaskToken));
+        return layout.vocabularySize == capabilities.vocabularySize && draftFits &&
                layout.servedContextTokens(ropeScaling) ==
                    capabilities.maximumContextTokens &&
                (!ropeScaling.yarn() ||
@@ -1382,11 +1511,7 @@ bool ModelDescriptor::valid() const noexcept {
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
                capabilities.imageRowBreaks == vision.rowBreaks &&
-               layout.hiddenSize == draft.hiddenSize &&
-               draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
-               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
-               (!layout.draftChoosesMaskToken() ||
-                (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
+               capabilities.imageRowNewlines == vision.rowNewlines &&
                layout.kvLayout() == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },
@@ -1466,7 +1591,7 @@ std::vector<FamilyFacts> familyFacts() {
     facts.push_back({.family = layout.family,
                      .experts = layout.ffnKind == QwenFfnKind::SparseMoe,
                      .recurrentState = layout.gdnStateLayout().layers > 0,
-                     .streamedTable = layout.pleNgram > 0 || layout.streamsTokenTable,
+                     .streamedTable = layout.pleNgram > 0 || layout.streamsTokenTable || layout.hy4.engramNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
@@ -1595,10 +1720,42 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
-    if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
-    NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+    const bool hy4Dfly = std::filesystem::exists(root / Hy4DflyLayout::directory / Hy4DflyLayout::fileName);
+    // The record names another GGUF's MTP block, so that the model's identity, which keys its caches, changes with it.
+    bool hy4Mtp = false;
+    if (NSDictionary *files = record[@"files"]; [files isKindOfClass:[NSDictionary class]]) {
+      const std::string prefix = std::string(Hy4MtpSource::directory) + "/";
+      for (NSString *file in files)
+        hy4Mtp = hy4Mtp || [file hasPrefix:@(prefix.c_str())];
+    }
+    if (hy4Mtp && !std::filesystem::is_directory(root / Hy4MtpSource::directory))
+      throw std::invalid_argument("the model record lists an MTP block's files, but the model holds no mtp/");
+    NSDictionary *draft = std::filesystem::exists(root / "draft") && !hy4Dfly
+                              ? readObject(root / "draft" / "config.json", "draft config")
+                              : nil;
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    if (!draft && !std::holds_alternative<Hy4Layout>(result.target))
+      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
+    NSDictionary *sources = record[@"sources"];
+    NSDictionary *draftSource = [sources isKindOfClass:[NSDictionary class]] ? sources[@"draft"] : nil;
+    id draftRepo = [draftSource isKindOfClass:[NSDictionary class]] ? draftSource[@"repo"] : nil;
+    if ([draftRepo isEqual:@"hy4-mtp"] || hy4Dfly || hy4Mtp) {
+      auto *hy4 = std::get_if<Hy4Layout>(&result.target);
+      if (hy4 && hy4Mtp && hy4->hy4.nextnLayers)
+        throw std::invalid_argument("another GGUF's MTP block requires a Hy4-flash GGUF without a nextn block");
+      if (!hy4 || hy4->hy4.nextnLayers > 1 || (!hy4Dfly && !hy4Mtp && hy4->hy4.nextnLayers != 1) ||
+          result.draft.present())
+        throw std::invalid_argument(hy4Dfly ? "a DFly2 draft requires a Hy4-flash GGUF with at most one nextn block"
+                                            : "an embedded MTP draft requires a Hy4-flash GGUF with one nextn block");
+      hy4->hy4.mtpExternal = hy4Mtp;
+      hy4->hy4.mtpEnabled = hy4->hy4.nextnLayers == 1 || hy4Mtp;
+      hy4->hy4.dflyEnabled = hy4Dfly;
+      const DFlashDraftLayout mtp{.kind = DraftKind::Mtp, .layers = 1, .hiddenSize = hy4->hiddenSize,
+                                  .vocabularySize = hy4->vocabularySize,
+                                  .blockSize = hy4->hy4.dflyEnabled ? Hy4DflyLayout::blockSize : 4};
+      result = makeModelDescriptor(std::move(result.name), result.target, mtp, result.vision,
+                                   result.targetSource, result.visionSource);
+    }
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {

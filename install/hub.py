@@ -742,6 +742,14 @@ class Repository:
         return cls.local_files(str(path), _paths(path))
 
     @classmethod
+    def local_draft(cls, path):
+        """A local draft: a DFlash2 draft's directory, or Hy4-flash's DFly2 GGUF file."""
+        path = Path(path)
+        if models.is_gguf_file(path):
+            return cls.local_files(str(path), {path.name: path})
+        return cls.local_directory(path)
+
+    @classmethod
     def local_files(cls, name, paths):
         """name, the local files paths maps each file name to, wherever each
         lies."""
@@ -782,7 +790,7 @@ class Repository:
         from huggingface_hub import constants
 
         if Path(name).is_absolute():
-            return cls.local_directory(name)
+            return cls.local_draft(name)
         models.validate_repo_id(name)
         if installed and (
             constants.HF_HUB_OFFLINE or models.is_hex_digest(revision, 40)

@@ -73,6 +73,10 @@ public:
                        const LayerNormWeights &weights, const metal::MetalBuffer &output, uint32_t width,
                        uint32_t rows, float epsilon, FloatOutput outputElement = FloatOutput::BFloat16,
                        FloatOutput inputElement = FloatOutput::Float32);
+  // By a checkpoint's own epsilon, of fp32 weights.
+  static void addRmsWithEpsilon(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                                metal::MetalBuffer output, uint32_t width, uint32_t rows, float epsilon,
+                                FloatOutput destination, bool bfloat16Input = false);
   // Also writes the consumer's `layout` table into `scratch` when it is not Plain, for bf16 output alone. Fp32 output
   // may be in place.
   static PreparedInput addRms(metal::CommandGraph &graph, NormRows input, const NormWeights &weight,

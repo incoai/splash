@@ -1415,11 +1415,10 @@ ExpertStore::~ExpertStore() = default;
 
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
-uint32_t ExpertStore::commandLoads() const noexcept {
+uint32_t ExpertStore::commandLoads(uint32_t rows) const noexcept {
   // A buffer a round and one beside the first (addLoad), and 32 for the command's other steps. Only a layer that routes
   // ahead of its mixer has more beside its load, and no prompt of such a model leads.
-  return (metal::MetalBackend::kMaximumCommandBuffers - 32) /
-         (impl_->rounds(impl_->sizes.front(), SPLASH_PREFILL_TOKEN_BUDGET) + 1);
+  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(impl_->sizes.front(), rows) + 1);
 }
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {

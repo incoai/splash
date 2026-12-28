@@ -1382,7 +1382,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         ]
         names = sorted(path.stem for path in FIXTURES.glob("*.jinja"))
         self.assertIn("flint", names)
-        for name in set(names) - {"muse_glimmer", "nemochonk"}:
+        for name in set(names) - {"muse_glimmer", "nemochonk", "hy4"}:
             template_tokenizer = tokenizer(source(name))
             cases = [
                 template_options(

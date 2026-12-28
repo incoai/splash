@@ -32,18 +32,19 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX Qwen3.8-27B.
+// the assembly's record and configurations of an MLX Qwen3.8-27B, or of a Hy4-flash GGUF.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(bool hy4 = false) {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
-                    R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
+                    hy4 ? R"({"version":1,"model":"hy4-flash","target_format":"gguf","vision_format":"none"})"
+                        : R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
+                          R"("target_format":"mlx-affine","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / (hy4 ? "hy4-flash" : "qwen3.8-27b");
     std::filesystem::copy_file(configs / "config.json", path() / "config.json");
-    std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
+    if (!hy4) std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
   [[nodiscard]] const std::filesystem::path &path() const noexcept {
@@ -175,7 +176,7 @@ void testServerCommandLines(const char *path) {
       {"activations_auto", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::On; }},
       {"max_concurrent_requests", [](NativeArguments &read) { read.resources.lanes = 64; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.resources.lanes = 4; }},
-      {"kv_format_default", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Int8; }},
+      {"kv_format_int8", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
        [](NativeArguments &read) { read.resources.stateFormat = ops::GdnStateFormat::Float32; }},
       {"cached_states_exact", [](NativeArguments &read) { read.resources.exactCachedStates = true; }},
@@ -467,6 +468,14 @@ void testRefusals() {
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
                  "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+  // A Hy4-flash root installed without a drafter holds no draft/; any other
+  // family's root holds its DFlash2 draft's.
+  const ModelDirectory hy4(true), qwen;
+  std::filesystem::remove_all(hy4.path() / "draft");
+  std::filesystem::remove_all(qwen.path() / "draft");
+  require(!parse(hy4, {"auto", "auto"}).resources.model.draft.present(), "a Hy4-flash root without draft/ drafts");
+  commandRefused({"serve-native", qwen.path().string(), "auto", "auto"},
+                 "the model's root holds no draft/ for its DFlash2 draft");
 }
 
 } // namespace

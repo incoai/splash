@@ -154,8 +154,11 @@ class PromptTokenTests(TestCase):
             TAIL_POLL_SECONDS=0.02,
         )
         for family in families():
-            # The families whose generation prompt opens the reasoning.
-            if not family.chat_format.prompt_switches_reasoning:
+            # The families whose generation prompt opens the reasoning, in the replies' tags.
+            if (
+                not family.chat_format.prompt_switches_reasoning
+                or family.chat_format.think_open != "<think>"
+            ):
                 continue
             encode = functools.partial(
                 family.tokenizer.encode, add_special_tokens=False

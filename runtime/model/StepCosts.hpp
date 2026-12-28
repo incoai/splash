@@ -30,9 +30,10 @@ public:
   static constexpr double kContextDecay = 1.0 - 1.0 / 64.0;
 
   // `classes`: the fewest rows of each kernel class. `rising`: a class's cost rises with its rows, as a MoE target's.
-  // `between`: the classes whose points are derived, not measured.
+  // `between`: the classes whose points are derived, not measured. `padded`: a step may take more rows than the lanes'
+  // chances fill, as Hy4's, whose rest rows route no expert; one lane's 9 rows measured 6% under its 8.
   StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
-            std::span<const uint32_t> between = {});
+            std::span<const uint32_t> between = {}, bool padded = false);
 
   // The cost of a step of `last` rows. A step inside a point that `rises` costs the line from the point before it, and
   // a `derived` point the line between the measured points like it; `opens` marks a class's first rows.
@@ -74,12 +75,17 @@ public:
     double expected = 0.0;
     double milliseconds = 0.0;
     float floor = 0.0F;
+    // The most rows one lane holds, its anchor among them, by the chances weighed; 0 where none were. Hy4's lanes, which
+    // draft in step, draft no deeper.
+    uint32_t widest = 0;
   };
   // Each lane's `chances` come best first; `contexts` are the lanes' histories in tokens. A lane count without a price
-  // takes eight rows a lane.
+  // takes eight rows a lane. `drafted`: the milliseconds of a draft that ran before the choice, which a step of the
+  // anchors alone does not save.
   [[nodiscard]] Choice choose(std::span<const std::vector<float>> chances,
                               std::span<const uint64_t> contexts = {},
-                              double cycleBoundMilliseconds = std::numeric_limits<double>::infinity()) const;
+                              double cycleBoundMilliseconds = std::numeric_limits<double>::infinity(),
+                              double drafted = 0.0) const;
   // Teaches k and the lane count's residual from a cycle's wall `milliseconds`, plan to results.
   void observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
                       std::span<const uint64_t> contexts, double milliseconds);
@@ -120,6 +126,7 @@ private:
   double passesTimesExcess_ = 0.0;
   double passesSquared_ = 0.0;
   double perPass_ = 0.0;
+  bool padded_ = false;
 };
 
 // The cycles of a target whose experts stream: a + b R ms for R rows, fitted a lane count, cycles under a token mask

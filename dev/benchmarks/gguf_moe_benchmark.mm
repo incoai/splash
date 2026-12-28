@@ -547,11 +547,12 @@ int main(int argc, const char *argv[]) {
               shared = count > 6 ? fmtNamed(args[6]) : int8 ? mlx : Q80;
     uint32_t custom[4] = {};
     const bool sized = std::sscanf(shapeName.c_str(), "%ux%ux%ux%u", &custom[0], &custom[1], &custom[2], &custom[3]) == 4;
-    const bool ungated = shapeName == "ungated";
-    const bool named = shapeName == "35b" || shapeName == "flash-next" || shapeName == "flint" || ungated;
+    const bool ungated = shapeName == "ungated", hy4 = shapeName == "hy4";
+    const bool named = shapeName == "35b" || shapeName == "flash-next" || shapeName == "flint" || ungated || hy4;
     if (count < 2 || count > 7 || (!named && !sized) ||
         gateUp == FMT_COUNT || down == FMT_COUNT || shared == FMT_COUNT) {
-      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|chained] [35b|flash-next|flint|ungated|HxIxExK] "
+      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|chained] "
+                   "[35b|flash-next|flint|ungated|hy4|HxIxExK] "
                    "[rounds] [gate/up format] [down format] [shared format]\n";
       return 2;
     }
@@ -569,6 +570,12 @@ int main(int argc, const char *argv[]) {
                .router = splash::ops::MoeRouter::SigmoidNormalized, .sharedSlices = 0, .sharedGate = false,
                .selectionBias = true, .routedScale = 3.16f, .routerInputSize = 3072,
                .activation = splash::ops::ExpertActivation::ClampedSquare};
+    // The routed experts alone, in latent space.
+    if (hy4)
+      shape = {.hiddenSize = 1536, .experts = 512, .expertsPerToken = 16, .expertIntermediateSize = 1536,
+               .router = splash::ops::MoeRouter::SigmoidNormalized, .sharedSlices = 0, .sharedGate = false,
+               .selectionBias = true, .routedScale = 3.998f, .swigluLimit = 10, .flooredRouting = true,
+               .routerInputSize = 3072};
     // Fixtures draw whole blocks, so a K of part of one would be read past its rows.
     const auto blocksTile = [](Fmt f, uint32_t K) { return K % kQuantFormats[f].block_elements == 0; };
     const uint32_t hidden = shape.hiddenSize, wide = shape.expertIntermediateSize;

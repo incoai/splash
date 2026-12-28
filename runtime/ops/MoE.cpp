@@ -487,6 +487,19 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  // A one-row step's selection and grouping in one threadgroup.
+  if (rows == 1 && !lanes && shape.flooredRouting) {
+    addGgufFloat(graph, routerInput, weights.router, scratch.groupedInput, rows, shape.routerWidth(), 0,
+                 FloatOutput::Float32, plan.configuration().router);
+    const MoeRouteGroupParams both{
+        {{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken}, shape.routedScale}, group};
+    graph.add(routingKernel("moe_route_group_f32", shape, &CompiledMoeRouting::selectSuffix),
+              {scratch.groupedInput, weights.selectionBias, scratch.selectedExperts, scratch.routingWeights,
+               scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
+               scratch.expertSlots},
+              both, {1, 1, 1}, {shape.routerWidth(), 1, 1});
+    return;
+  }
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().router);
@@ -746,6 +759,14 @@ MoePlan MoE::plan(MoeShape shape, uint32_t rows, MoeConfig config) {
   if (!rows || rows > SPLASH_PREFILL_EXPERT_ROWS)
     throw std::invalid_argument("invalid MoE rows");
   return MoePlan(shape, rows, config);
+}
+
+MoePlan MoE::plan(const MoePlan &tile, uint32_t rows, const MoeScratch &scratch) {
+  MoeConfig config = tile.configuration();
+  const MoePlan chained = plan(tile.shape(), rows, config);
+  if (scratch.tileCount.sizeBytes() >= chained.workspace().tileCountBytes) return chained;
+  config.chainedPasses = false;
+  return plan(tile.shape(), rows, config);
 }
 
 } // namespace splash::ops
