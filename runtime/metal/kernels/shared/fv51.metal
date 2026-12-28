@@ -22,6 +22,80 @@ constant constexpr half kNf5H[32] = {
      1.21289h,  1.38770h,  1.57715h,  1.78809h,  2.02930h,  2.31836h,  2.69141h,  3.26172h,
 };
 
+// Pairwise LUTs cut lookup count & shift/mask ALU 2x on ALU-bound NF3/NF4/NF5 kernels.
+#define NF4_PAIR_ROW(h) \
+  half2(kNf4H[0], kNf4H[h]),  half2(kNf4H[1], kNf4H[h]),  half2(kNf4H[2], kNf4H[h]),  half2(kNf4H[3], kNf4H[h]),  \
+  half2(kNf4H[4], kNf4H[h]),  half2(kNf4H[5], kNf4H[h]),  half2(kNf4H[6], kNf4H[h]),  half2(kNf4H[7], kNf4H[h]),  \
+  half2(kNf4H[8], kNf4H[h]),  half2(kNf4H[9], kNf4H[h]),  half2(kNf4H[10], kNf4H[h]), half2(kNf4H[11], kNf4H[h]), \
+  half2(kNf4H[12], kNf4H[h]), half2(kNf4H[13], kNf4H[h]), half2(kNf4H[14], kNf4H[h]), half2(kNf4H[15], kNf4H[h])
+
+constant constexpr half2 kNf4H2[256] = {
+    NF4_PAIR_ROW(0),  NF4_PAIR_ROW(1),  NF4_PAIR_ROW(2),  NF4_PAIR_ROW(3),
+    NF4_PAIR_ROW(4),  NF4_PAIR_ROW(5),  NF4_PAIR_ROW(6),  NF4_PAIR_ROW(7),
+    NF4_PAIR_ROW(8),  NF4_PAIR_ROW(9),  NF4_PAIR_ROW(10), NF4_PAIR_ROW(11),
+    NF4_PAIR_ROW(12), NF4_PAIR_ROW(13), NF4_PAIR_ROW(14), NF4_PAIR_ROW(15),
+};
+#undef NF4_PAIR_ROW
+
+#define NF3_PAIR_ROW(h) \
+  half2(kNf3H[0], kNf3H[h]), half2(kNf3H[1], kNf3H[h]), half2(kNf3H[2], kNf3H[h]), half2(kNf3H[3], kNf3H[h]), \
+  half2(kNf3H[4], kNf3H[h]), half2(kNf3H[5], kNf3H[h]), half2(kNf3H[6], kNf3H[h]), half2(kNf3H[7], kNf3H[h])
+
+constant constexpr half2 kNf3H2[64] = {
+    NF3_PAIR_ROW(0), NF3_PAIR_ROW(1), NF3_PAIR_ROW(2), NF3_PAIR_ROW(3),
+    NF3_PAIR_ROW(4), NF3_PAIR_ROW(5), NF3_PAIR_ROW(6), NF3_PAIR_ROW(7),
+};
+#undef NF3_PAIR_ROW
+
+
+__attribute__((always_inline)) inline half2 nf3_pair(uint l4, uint h2) {
+  return kNf3H2[(l4 & 3u) | ((h2 << 2) & 4u) | ((l4 << 1) & 24u) | ((h2 << 4) & 32u)];
+}
+
+
+__attribute__((always_inline)) inline void nf3_decode16_pl(uint lw, uint hw,
+                                                           thread half4 &w0, thread half4 &w1,
+                                                           thread half4 &w2, thread half4 &w3) {
+  w0 = half4(nf3_pair(lw, hw),             nf3_pair(lw >> 4, hw >> 2));
+  w1 = half4(nf3_pair(lw >> 8, hw >> 4),   nf3_pair(lw >> 12, hw >> 6));
+  w2 = half4(nf3_pair(lw >> 16, hw >> 8),  nf3_pair(lw >> 20, hw >> 10));
+  w3 = half4(nf3_pair(lw >> 24, hw >> 12), nf3_pair(lw >> 28, hw >> 14));
+}
+
+inline float4 nf4_g128_range_4r_pl(const device uint4 *pay, const device half *sc,
+                                   const constant half4 *xr0, const constant half4 *xr1,
+                                   const constant half4 *xr2, const constant half4 *xr3,
+                                   uint row_blk, uint lane, uint groups, uint g0, uint g1) {
+  float4 acc = float4(0.0f);
+  for (uint g = g0; g < g1; ++g) {
+    ulong idx_g = ulong(row_blk) * ulong(groups) + ulong(g);
+    float scale = float(sc[idx_g * 32ul + ulong(lane)]);
+    const device uint4 *wp = pay + idx_g * 128ul + ulong(lane);
+    half4 a0 = half4(0.0h), a1 = half4(0.0h), a2 = half4(0.0h), a3 = half4(0.0h);
+    uint xb = g * 32u;
+    for (uint k = 0u; k < 4u; ++k) {
+      uint4 w = wp[k * 32u];
+      uint xk = xb + k * 8u;
+      auto do_u32 = [&](uint word, uint off) __attribute__((always_inline)) {
+        half4 w0 = half4(kNf4H2[word & 255u], kNf4H2[(word >> 8) & 255u]);
+        half4 w1 = half4(kNf4H2[(word >> 16) & 255u], kNf4H2[word >> 24]);
+        uint x = xk + off;
+        a0 = fma(w0, xr0[x], a0); a0 = fma(w1, xr0[x + 1u], a0);
+        a1 = fma(w0, xr1[x], a1); a1 = fma(w1, xr1[x + 1u], a1);
+        a2 = fma(w0, xr2[x], a2); a2 = fma(w1, xr2[x + 1u], a2);
+        a3 = fma(w0, xr3[x], a3); a3 = fma(w1, xr3[x + 1u], a3);
+      };
+      do_u32(w.x, 0u); do_u32(w.y, 2u); do_u32(w.z, 4u); do_u32(w.w, 6u);
+    }
+    float4 s0 = float4(a0), s1 = float4(a1), s2 = float4(a2), s3 = float4(a3);
+    acc = fma(float4(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w,
+                     s2.x + s2.y + s2.z + s2.w, s3.x + s3.y + s3.z + s3.w),
+              float4(scale), acc);
+  }
+  return acc;
+}
+
+
 constant constexpr float kEmbedNf4F[16] = {
     -2.7325895f, -2.0690172f, -1.6180464f, -1.2562312f, -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
      0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,  1.2562312f,  1.6180464f,  2.0690172f,  2.7325895f,
@@ -86,6 +160,7 @@ __attribute__((always_inline)) inline ushort4 trellis_hash4(ushort4 s0, thread u
   return (u0 & ushort4(0x0FFFu)) | ((u0 >> 2) & ushort4(0x3000u));
 }
 
+
 // 1-row 4-step trellis decode; sign-flips x so the ALU overlaps with L2 codebook loads.
 template <typename Acc4, typename XPtr, typename CbPtr>
 __attribute__((always_inline)) inline void trellis_acc4(thread Acc4 &acc0, thread Acc4 &acc1, ushort4 s0,
@@ -95,14 +170,36 @@ __attribute__((always_inline)) inline void trellis_acc4(thread Acc4 &acc0, threa
 
   half4 w0 = cb128k[i0.x], w1 = cb128k[i0.y], w2 = cb128k[i0.z], w3 = cb128k[i0.w];
   half4 x0 = x_chunk[x_base + 0u], x1 = x_chunk[x_base + 1u], x2 = x_chunk[x_base + 2u], x3 = x_chunk[x_base + 3u];
-
-  if (h0.x & 0x1000u) x0.z = -x0.z; if (h0.x & 0x2000u) x0.w = -x0.w;
-  if (h0.y & 0x1000u) x1.z = -x1.z; if (h0.y & 0x2000u) x1.w = -x1.w;
-  if (h0.z & 0x1000u) x2.z = -x2.z; if (h0.z & 0x2000u) x2.w = -x2.w;
-  if (h0.w & 0x1000u) x3.z = -x3.z; if (h0.w & 0x2000u) x3.w = -x3.w;
-
+  x0 = as_type<half4>(as_type<ushort4>(x0) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
+  x1 = as_type<half4>(as_type<ushort4>(x1) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
+  x2 = as_type<half4>(as_type<ushort4>(x2) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
+  x3 = as_type<half4>(as_type<ushort4>(x3) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
   acc0 = fma(Acc4(w0), Acc4(x0), acc0); acc1 = fma(Acc4(w1), Acc4(x1), acc1);
   acc0 = fma(Acc4(w2), Acc4(x2), acc0); acc1 = fma(Acc4(w3), Acc4(x3), acc1);
+}
+
+// 8-wide prefetch: issue all 8 cb128k gathers before FMAs to overlap L2 latency.
+template <typename Acc4, typename XPtr, typename CbPtr>
+__attribute__((always_inline)) inline void trellis_acc8_pf(thread Acc4 &acc0, thread Acc4 &acc1,
+                                                           ushort4 s0, ushort4 s1,
+                                                           XPtr x_chunk, CbPtr cb128k, uint x_base) {
+  ushort4 h0, h1;
+  ushort4 i0 = trellis_hash4(s0, h0);
+  ushort4 i1 = trellis_hash4(s1, h1);
+  half4 w0 = cb128k[i0.x], w1 = cb128k[i0.y], w2 = cb128k[i0.z], w3 = cb128k[i0.w];
+  half4 w4 = cb128k[i1.x], w5 = cb128k[i1.y], w6 = cb128k[i1.z], w7 = cb128k[i1.w];
+  half4 x0 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 0u]) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
+  half4 x1 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 1u]) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
+  half4 x2 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 2u]) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
+  half4 x3 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 3u]) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
+  half4 x4 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 4u]) ^ ushort4(0u, 0u, (h1.x & 0x1000u) << 3, (h1.x & 0x2000u) << 2));
+  half4 x5 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 5u]) ^ ushort4(0u, 0u, (h1.y & 0x1000u) << 3, (h1.y & 0x2000u) << 2));
+  half4 x6 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 6u]) ^ ushort4(0u, 0u, (h1.z & 0x1000u) << 3, (h1.z & 0x2000u) << 2));
+  half4 x7 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 7u]) ^ ushort4(0u, 0u, (h1.w & 0x1000u) << 3, (h1.w & 0x2000u) << 2));
+  acc0 = fma(Acc4(w0), Acc4(x0), acc0); acc1 = fma(Acc4(w1), Acc4(x1), acc1);
+  acc0 = fma(Acc4(w2), Acc4(x2), acc0); acc1 = fma(Acc4(w3), Acc4(x3), acc1);
+  acc0 = fma(Acc4(w4), Acc4(x4), acc0); acc1 = fma(Acc4(w5), Acc4(x5), acc1);
+  acc0 = fma(Acc4(w6), Acc4(x6), acc0); acc1 = fma(Acc4(w7), Acc4(x7), acc1);
 }
 
 inline uint fshl32(uint hi, uint lo, uint shift) {
@@ -218,6 +315,17 @@ __attribute__((always_inline)) inline float trellis_chunk_576(const device uchar
   return sum.x + sum.y + sum.z + sum.w;
 }
 
+template <typename Acc4 = half4, typename XPtr, typename CbPtr>
+__attribute__((always_inline)) inline float trellis_chunk_576_pf8(const device uchar *chunk, uint r, uint lane,
+                                                                  XPtr x_chunk, CbPtr cb128k) {
+  Acc4 acc0 = Acc4(0), acc1 = Acc4(0);
+  trellis_walk_chunk_576(chunk, r, lane, [&](ushort4 s0, ushort4 s1, uint x_base) __attribute__((always_inline)) {
+    trellis_acc8_pf<Acc4>(acc0, acc1, s0, s1, x_chunk, cb128k, x_base);
+  });
+  float4 sum = float4(acc0) + float4(acc1);
+  return sum.x + sum.y + sum.z + sum.w;
+}
+
 inline float nf4_g128_range(const device uint4 *pay, const device half *sc, const constant half4 *xr,
                             uint row_blk, uint lane, uint groups, uint g0, uint g1) {
   float acc = 0.0f;
@@ -300,10 +408,10 @@ __attribute__((always_inline)) inline void trellis_load4_signed(ushort4 s0, CbPt
   ushort4 h0;
   ushort4 i0 = trellis_hash4(s0, h0);
   w0 = cb128k[i0.x]; w1 = cb128k[i0.y]; w2 = cb128k[i0.z]; w3 = cb128k[i0.w];
-  if (h0.x & 0x1000u) w0.z = -w0.z; if (h0.x & 0x2000u) w0.w = -w0.w;
-  if (h0.y & 0x1000u) w1.z = -w1.z; if (h0.y & 0x2000u) w1.w = -w1.w;
-  if (h0.z & 0x1000u) w2.z = -w2.z; if (h0.z & 0x2000u) w2.w = -w2.w;
-  if (h0.w & 0x1000u) w3.z = -w3.z; if (h0.w & 0x2000u) w3.w = -w3.w;
+  w0 = as_type<half4>(as_type<ushort4>(w0) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
+  w1 = as_type<half4>(as_type<ushort4>(w1) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
+  w2 = as_type<half4>(as_type<ushort4>(w2) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
+  w3 = as_type<half4>(as_type<ushort4>(w3) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
 }
 
 // 2-row trellis decode with 2 accumulators and 4 parallel codebook loads.
@@ -456,6 +564,7 @@ inline float4 nf5_g64_range_4r(const device uchar *pay, const device half *sc,
   return acc;
 }
 
+
 // Computes one 256-element R51-2304 output block: Q9 mixing, sign flip, and 256-pt FWHT.
 __attribute__((always_inline)) inline half r51_block_2304(const device bfloat *xr, const device float *signs,
                                                           const device float *q9, uint blk, uint tid, uint sg,
@@ -490,7 +599,7 @@ __attribute__((always_inline)) inline void nf3_decode16(uint lw, uint hw,
              kNf3H[((lw >> 30) & 3u) | ((hw >> 13) & 4u)]);
 }
 
-// Single-route MoE gate+up trellis projection body shared by fv51_moe_gu and fv51_moe_gu_1r.
+// Single-route MoE gate+up trellis projection body shared by fv51_moe_gu and fv51_moe_gu_any.
 __attribute__((always_inline)) inline void fv51_moe_gu_single(const device uchar *gu_pay, const device half *gu_al,
                                                               const device uint4 *meta, const constant half4 *x_rot,
                                                               const constant half4 *exp_cb128k, device float *gu_out,
@@ -515,7 +624,7 @@ __attribute__((always_inline)) inline void fv51_moe_gu_single(const device uchar
   }
 }
 
-// Single-route MoE down trellis projection body shared by fv51_moe_dn and fv51_moe_dn_1r.
+// Single-route MoE down trellis projection body shared by fv51_moe_dn and fv51_moe_dn_any.
 __attribute__((always_inline)) inline void fv51_moe_dn_single(const device uchar *dn_pay, const device half *dn_al,
                                                               const device uint4 *meta, const device uint *route_rows,
                                                               const constant half4 *dn_rot,
@@ -1457,10 +1566,82 @@ kernel void fv51_msg_gate_apply(device const float *x [[buffer(0)]],
   split_release(counters + g, tid);
 }
 
-// ============================================================================
-// Register-resident 4-row batched FV51 kernels (zero dynamic array indexing,
-// zero register spilling, 4x weight reuse across verify/prefill rows).
-// ============================================================================
+// 8-row batched LM Head tier 1 (NF4-g128): reads weights ONCE for up to 8 rows (cuts DFlash2/verify 2x).
+// Grid: (tier_rows / 32, (rows + 7) / 8, 1), TG: (192, 1, 1).
+kernel void fv51_lmhead_t1_nf4_m8(const device uint4 *pay [[buffer(0)]],
+                                  const device half *sc [[buffer(1)]],
+                                  const constant half4 *x_rot [[buffer(2)]],
+                                  const device uint *inv_perm [[buffer(3)]],
+                                  device float *logits [[buffer(4)]],
+                                  constant Fv51LmHeadParams &p [[buffer(5)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint2 tg [[threadgroup_position_in_grid]]) {
+  uint row_blk = tg.x, row_base = tg.y * 8u;
+  if (row_base >= p.rows) return;
+  uint last = p.rows - 1u;
+  const constant half4 *xr0 = x_rot + ulong(row_base + 0u) * 576ul;
+  const constant half4 *xr1 = x_rot + ulong(min(row_base + 1u, last)) * 576ul;
+  const constant half4 *xr2 = x_rot + ulong(min(row_base + 2u, last)) * 576ul;
+  const constant half4 *xr3 = x_rot + ulong(min(row_base + 3u, last)) * 576ul;
+  const constant half4 *xr4 = x_rot + ulong(min(row_base + 4u, last)) * 576ul;
+  const constant half4 *xr5 = x_rot + ulong(min(row_base + 5u, last)) * 576ul;
+  const constant half4 *xr6 = x_rot + ulong(min(row_base + 6u, last)) * 576ul;
+  const constant half4 *xr7 = x_rot + ulong(min(row_base + 7u, last)) * 576ul;
+  uint sg = tid >> 5, lane = tid & 31u;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  for (uint g = sg * 3u; g < sg * 3u + 3u; ++g) {
+    ulong idx_g = ulong(row_blk) * 18ul + ulong(g);
+    float scale = float(sc[idx_g * 32ul + ulong(lane)]);
+    const device uint4 *wp = pay + idx_g * 128ul + ulong(lane);
+    half4 a0 = half4(0.0h), a1 = half4(0.0h), a2 = half4(0.0h), a3 = half4(0.0h);
+    half4 a4 = half4(0.0h), a5 = half4(0.0h), a6 = half4(0.0h), a7 = half4(0.0h);
+    uint xb = g * 32u;
+    for (uint k = 0u; k < 4u; ++k) {
+      uint4 w = wp[k * 32u];
+      uint xk = xb + k * 8u;
+      auto do_u32 = [&](uint word, uint off) {
+        half4 w0 = half4(kNf4H[word & 15u], kNf4H[(word >> 4) & 15u], kNf4H[(word >> 8) & 15u], kNf4H[(word >> 12) & 15u]);
+        half4 w1 = half4(kNf4H[(word >> 16) & 15u], kNf4H[(word >> 20) & 15u], kNf4H[(word >> 24) & 15u], kNf4H[(word >> 28) & 15u]);
+        uint x = xk + off;
+        a0 = fma(w0, xr0[x], a0); a0 = fma(w1, xr0[x + 1u], a0);
+        a1 = fma(w0, xr1[x], a1); a1 = fma(w1, xr1[x + 1u], a1);
+        a2 = fma(w0, xr2[x], a2); a2 = fma(w1, xr2[x + 1u], a2);
+        a3 = fma(w0, xr3[x], a3); a3 = fma(w1, xr3[x + 1u], a3);
+        a4 = fma(w0, xr4[x], a4); a4 = fma(w1, xr4[x + 1u], a4);
+        a5 = fma(w0, xr5[x], a5); a5 = fma(w1, xr5[x + 1u], a5);
+        a6 = fma(w0, xr6[x], a6); a6 = fma(w1, xr6[x + 1u], a6);
+        a7 = fma(w0, xr7[x], a7); a7 = fma(w1, xr7[x + 1u], a7);
+      };
+      do_u32(w.x, 0u); do_u32(w.y, 2u); do_u32(w.z, 4u); do_u32(w.w, 6u);
+    }
+    float4 s0 = float4(a0), s1 = float4(a1), s2 = float4(a2), s3 = float4(a3);
+    float4 s4 = float4(a4), s5 = float4(a5), s6 = float4(a6), s7 = float4(a7);
+    acc0 = fma(float4(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w,
+                      s2.x + s2.y + s2.z + s2.w, s3.x + s3.y + s3.z + s3.w), float4(scale), acc0);
+    acc1 = fma(float4(s4.x + s4.y + s4.z + s4.w, s5.x + s5.y + s5.z + s5.w,
+                      s6.x + s6.y + s6.z + s6.w, s7.x + s7.y + s7.z + s7.w), float4(scale), acc1);
+  }
+  threadgroup float4 red0[6][32], red1[6][32];
+  red0[sg][lane] = acc0; red1[sg][lane] = acc1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32u) {
+    uint i = row_blk * 32u + lane;
+    if (i < p.tier_rows) {
+      uint tok = inv_perm[p.perm_offset + i];
+      float4 t0 = red0[0][lane] + red0[1][lane] + red0[2][lane] + red0[3][lane] + red0[4][lane] + red0[5][lane];
+      float4 t1 = red1[0][lane] + red1[1][lane] + red1[2][lane] + red1[3][lane] + red1[4][lane] + red1[5][lane];
+      logits[ulong(row_base + 0u) * ulong(p.vocab_stride) + ulong(tok)] = t0.x;
+      if (row_base + 1u < p.rows) logits[ulong(row_base + 1u) * ulong(p.vocab_stride) + ulong(tok)] = t0.y;
+      if (row_base + 2u < p.rows) logits[ulong(row_base + 2u) * ulong(p.vocab_stride) + ulong(tok)] = t0.z;
+      if (row_base + 3u < p.rows) logits[ulong(row_base + 3u) * ulong(p.vocab_stride) + ulong(tok)] = t0.w;
+      if (row_base + 4u < p.rows) logits[ulong(row_base + 4u) * ulong(p.vocab_stride) + ulong(tok)] = t1.x;
+      if (row_base + 5u < p.rows) logits[ulong(row_base + 5u) * ulong(p.vocab_stride) + ulong(tok)] = t1.y;
+      if (row_base + 6u < p.rows) logits[ulong(row_base + 6u) * ulong(p.vocab_stride) + ulong(tok)] = t1.z;
+      if (row_base + 7u < p.rows) logits[ulong(row_base + 7u) * ulong(p.vocab_stride) + ulong(tok)] = t1.w;
+    }
+  }
+}
+
 
 // Batched NF4 Q/OG/REL(+K/V) projection: reads NF4 weights once for 4 rows.
 // Grid: (nf4Tgs, (rows + 3) / 4, 1), TG: (96, 1, 1).
@@ -1621,7 +1802,7 @@ kernel void fv51_nf4_g128_o_m(const device uint4 *pay [[buffer(0)]],
 
   uint sg = tid >> 5;
   uint lane = tid & 31u;
-  float4 partial = nf4_g128_range_4r(pay, sc,
+  float4 partial = nf4_g128_range_4r_pl(pay, sc,
                                      x + ulong(r0) * 768ul, x + ulong(r1) * 768ul,
                                      x + ulong(r2) * 768ul, x + ulong(r3) * 768ul,
                                      row_blk, lane, 24u, sg * 3u, sg * 3u + 3u);
@@ -1811,6 +1992,148 @@ kernel void fv51_lmhead_t3_trellis_m(const device uchar *pay [[buffer(0)]],
   }
 }
 
+
+// Low-register LM Head tier 2 (NF3-g128) m8: single x_rot base ptr + lo0/lo1 streaming + kNf3H2.
+kernel void fv51_lmhead_t2_nf3_m8(const device uchar *pay [[buffer(0)]],
+                                     const device half *sc [[buffer(1)]],
+                                     const constant half4 *x_rot [[buffer(2)]],
+                                     const device uint *inv_perm [[buffer(3)]],
+                                     device float *logits [[buffer(4)]],
+                                     constant Fv51LmHeadParams &p [[buffer(5)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint2 tg [[threadgroup_position_in_grid]]) {
+  uint row_blk = tg.x, row_base = tg.y * 8u;
+  if (row_base >= p.rows) return;
+  uint last = p.rows - 1u;
+  uint o0 = row_base * 576u, o1 = min(row_base + 1u, last) * 576u;
+  uint o2 = min(row_base + 2u, last) * 576u, o3 = min(row_base + 3u, last) * 576u;
+  uint o4 = min(row_base + 4u, last) * 576u, o5 = min(row_base + 5u, last) * 576u;
+  uint o6 = min(row_base + 6u, last) * 576u, o7 = min(row_base + 7u, last) * 576u;
+  uint sg = tid >> 5, lane = tid & 31u;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  for (uint g = sg * 3u; g < sg * 3u + 3u; ++g) {
+    ulong idx_g = ulong(row_blk) * 18ul + ulong(g);
+    float scale = float(sc[idx_g * 32ul + ulong(lane)]);
+    const device uchar *gp = pay + idx_g * 1536ul;
+    uint4 hi = reinterpret_cast<const device uint4 *>(gp + 1024u)[lane];
+    half4 a0 = half4(0.0h), a1 = half4(0.0h), a2 = half4(0.0h), a3 = half4(0.0h);
+    half4 a4 = half4(0.0h), a5 = half4(0.0h), a6 = half4(0.0h), a7 = half4(0.0h);
+    uint xb = g * 32u;
+    auto do_word = [&](uint lw, uint hw, uint xk) __attribute__((always_inline)) {
+      half4 w0, w1, w2, w3;
+      nf3_decode16_pl(lw, hw, w0, w1, w2, w3);
+      auto mac = [&](half4 w, uint x) __attribute__((always_inline)) {
+        a0 = fma(w, x_rot[o0 + x], a0); a1 = fma(w, x_rot[o1 + x], a1);
+        a2 = fma(w, x_rot[o2 + x], a2); a3 = fma(w, x_rot[o3 + x], a3);
+        a4 = fma(w, x_rot[o4 + x], a4); a5 = fma(w, x_rot[o5 + x], a5);
+        a6 = fma(w, x_rot[o6 + x], a6); a7 = fma(w, x_rot[o7 + x], a7);
+      };
+      mac(w0, xk + 0u); mac(w1, xk + 1u); mac(w2, xk + 2u); mac(w3, xk + 3u);
+    };
+    {
+      uint4 lo0 = reinterpret_cast<const device uint4 *>(gp)[lane];
+      do_word(lo0.x, hi.x, xb + 0u); do_word(lo0.y, hi.x >> 16, xb + 4u);
+      do_word(lo0.z, hi.y, xb + 8u); do_word(lo0.w, hi.y >> 16, xb + 12u);
+    }
+    {
+      uint4 lo1 = reinterpret_cast<const device uint4 *>(gp + 512u)[lane];
+      do_word(lo1.x, hi.z, xb + 16u); do_word(lo1.y, hi.z >> 16, xb + 20u);
+      do_word(lo1.z, hi.w, xb + 24u); do_word(lo1.w, hi.w >> 16, xb + 28u);
+    }
+    auto add_r = [&](half4 a) __attribute__((always_inline)) { return (float(a.x) + float(a.y)) + (float(a.z) + float(a.w)); };
+    acc0 = fma(float4(add_r(a0), add_r(a1), add_r(a2), add_r(a3)), float4(scale), acc0);
+    acc1 = fma(float4(add_r(a4), add_r(a5), add_r(a6), add_r(a7)), float4(scale), acc1);
+  }
+  threadgroup float4 red0[6][32], red1[6][32];
+  red0[sg][lane] = acc0; red1[sg][lane] = acc1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32u) {
+    uint i = row_blk * 32u + lane;
+    if (i < p.tier_rows) {
+      uint tok = inv_perm[p.perm_offset + i];
+      float4 t0 = red0[0][lane] + red0[1][lane] + red0[2][lane] + red0[3][lane] + red0[4][lane] + red0[5][lane];
+      float4 t1 = red1[0][lane] + red1[1][lane] + red1[2][lane] + red1[3][lane] + red1[4][lane] + red1[5][lane];
+      logits[ulong(row_base + 0u) * ulong(p.vocab_stride) + ulong(tok)] = t0.x;
+      if (row_base + 1u < p.rows) logits[ulong(row_base + 1u) * ulong(p.vocab_stride) + ulong(tok)] = t0.y;
+      if (row_base + 2u < p.rows) logits[ulong(row_base + 2u) * ulong(p.vocab_stride) + ulong(tok)] = t0.z;
+      if (row_base + 3u < p.rows) logits[ulong(row_base + 3u) * ulong(p.vocab_stride) + ulong(tok)] = t0.w;
+      if (row_base + 4u < p.rows) logits[ulong(row_base + 4u) * ulong(p.vocab_stride) + ulong(tok)] = t1.x;
+      if (row_base + 5u < p.rows) logits[ulong(row_base + 5u) * ulong(p.vocab_stride) + ulong(tok)] = t1.y;
+      if (row_base + 6u < p.rows) logits[ulong(row_base + 6u) * ulong(p.vocab_stride) + ulong(tok)] = t1.z;
+      if (row_base + 7u < p.rows) logits[ulong(row_base + 7u) * ulong(p.vocab_stride) + ulong(tok)] = t1.w;
+    }
+  }
+}
+
+// 8-row batched LM Head tier 3 (Trellis r=8): reads vocab_t3 & vocab_cb128k ONCE for 8 rows!
+// Grid: (tier_rows / 32, (rows + 7) / 8, 1), TG: (128, 1, 1).
+kernel void fv51_lmhead_t3_trellis_m8(const device uchar *pay [[buffer(0)]],
+                                      const device half *al [[buffer(1)]],
+                                      const constant half4 *x_rot [[buffer(2)]],
+                                      const constant half4 *vocab_cb128k [[buffer(3)]],
+                                      const device uint *inv_perm [[buffer(4)]],
+                                      device float *logits [[buffer(5)]],
+                                      constant Fv51LmHeadParams &p [[buffer(6)]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint2 tg [[threadgroup_position_in_grid]]) {
+  uint row_blk = tg.x, row_base = tg.y * 8u;
+  if (row_base >= p.rows) return;
+  uint last = p.rows - 1u;
+  uint sg = tid >> 5, lane = tid & 31u;
+  const device uchar *chunk = pay + (ulong(row_blk) * 4ul + ulong(sg)) * 4608ul;
+  const constant half4 *x_base = x_rot + ulong(sg) * 144ul;
+  uint o0 = row_base * 576u, o1 = min(row_base + 1u, last) * 576u;
+  uint o2 = min(row_base + 2u, last) * 576u, o3 = min(row_base + 3u, last) * 576u;
+  uint o4 = min(row_base + 4u, last) * 576u, o5 = min(row_base + 5u, last) * 576u;
+  uint o6 = min(row_base + 6u, last) * 576u, o7 = min(row_base + 7u, last) * 576u;
+  half4 a0 = half4(0.0h), a1 = half4(0.0h), a2 = half4(0.0h), a3 = half4(0.0h);
+  half4 a4 = half4(0.0h), a5 = half4(0.0h), a6 = half4(0.0h), a7 = half4(0.0h);
+  auto acc4_8r = [&](ushort4 s, uint x_off) __attribute__((always_inline)) {
+    half4 w0, w1, w2, w3;
+    trellis_load4_signed(s, vocab_cb128k, w0, w1, w2, w3);
+    auto mac = [&](half4 w, uint x) __attribute__((always_inline)) {
+      a0 = fma(w, x_base[o0 + x], a0); a1 = fma(w, x_base[o1 + x], a1);
+      a2 = fma(w, x_base[o2 + x], a2); a3 = fma(w, x_base[o3 + x], a3);
+      a4 = fma(w, x_base[o4 + x], a4); a5 = fma(w, x_base[o5 + x], a5);
+      a6 = fma(w, x_base[o6 + x], a6); a7 = fma(w, x_base[o7 + x], a7);
+    };
+    mac(w0, x_off + 0u); mac(w1, x_off + 1u); mac(w2, x_off + 2u); mac(w3, x_off + 3u);
+  };
+  const device uint4 *ptr = reinterpret_cast<const device uint4 *>(chunk);
+  uint prev = ptr[256u + lane].w;
+  for (uint g = 0u; g < 9u; ++g) {
+    uint4 v = ptr[g * 32u + lane];
+    uint a = v.x, b = v.y, c = v.z, d = v.w;
+    acc4_8r(ushort4(ushort(fshl32(prev, a, 8u)), ushort(a >> 16), ushort(a >> 8), ushort(a)), g * 16u + 0u);
+    acc4_8r(ushort4(ushort(fshl32(a, b, 8u)), ushort(b >> 16), ushort(b >> 8), ushort(b)), g * 16u + 4u);
+    acc4_8r(ushort4(ushort(fshl32(b, c, 8u)), ushort(c >> 16), ushort(c >> 8), ushort(c)), g * 16u + 8u);
+    acc4_8r(ushort4(ushort(fshl32(c, d, 8u)), ushort(d >> 16), ushort(d >> 8), ushort(d)), g * 16u + 12u);
+    prev = d;
+  }
+  auto add_r = [&](half4 a) __attribute__((always_inline)) { return (float(a.x) + float(a.y)) + (float(a.z) + float(a.w)); };
+  threadgroup float4 red0[4][32], red1[4][32];
+  red0[sg][lane] = float4(add_r(a0), add_r(a1), add_r(a2), add_r(a3));
+  red1[sg][lane] = float4(add_r(a4), add_r(a5), add_r(a6), add_r(a7));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32u) {
+    uint i = row_blk * 32u + lane;
+    if (i < p.tier_rows) {
+      float scale = float(al[i]) * kTrellisScale;
+      uint tok = inv_perm[p.perm_offset + i];
+      float4 s0 = ((red0[0][lane] + red0[1][lane]) + (red0[2][lane] + red0[3][lane])) * scale;
+      float4 s1 = ((red1[0][lane] + red1[1][lane]) + (red1[2][lane] + red1[3][lane])) * scale;
+      logits[ulong(row_base + 0u) * ulong(p.vocab_stride) + ulong(tok)] = s0.x;
+      if (row_base + 1u < p.rows) logits[ulong(row_base + 1u) * ulong(p.vocab_stride) + ulong(tok)] = s0.y;
+      if (row_base + 2u < p.rows) logits[ulong(row_base + 2u) * ulong(p.vocab_stride) + ulong(tok)] = s0.z;
+      if (row_base + 3u < p.rows) logits[ulong(row_base + 3u) * ulong(p.vocab_stride) + ulong(tok)] = s0.w;
+      if (row_base + 4u < p.rows) logits[ulong(row_base + 4u) * ulong(p.vocab_stride) + ulong(tok)] = s1.x;
+      if (row_base + 5u < p.rows) logits[ulong(row_base + 5u) * ulong(p.vocab_stride) + ulong(tok)] = s1.y;
+      if (row_base + 6u < p.rows) logits[ulong(row_base + 6u) * ulong(p.vocab_stride) + ulong(tok)] = s1.z;
+      if (row_base + 7u < p.rows) logits[ulong(row_base + 7u) * ulong(p.vocab_stride) + ulong(tok)] = s1.w;
+    }
+  }
+}
+
 // Mask LM Head tier 3 (rare tail tokens) to -INFINITY for draft proposal shortlist.
 // Grid: ((tier_rows + 255) / 256, 1, 1), TG: (256, 1, 1).
 kernel void fv51_lmhead_t3_mask(const device uint *inv_perm [[buffer(0)]],
@@ -1824,201 +2147,301 @@ kernel void fv51_lmhead_t3_mask(const device uint *inv_perm [[buffer(0)]],
   }
 }
 
-// Group MoE routes by expert into separate 1-route (tiles1) and 2-route (tiles2) lists so
-// singleton experts run at full 1-row speed while shared experts amortize weight loads 2x.
-// Layout in moe_tiles:
-//   [0]                       = uint4(72, n1, 1, 0)   (MTLDispatchThreadgroupsIndirectArguments for 1r)
-//   [1]                       = uint4(72, n2, 1, 0)   (MTLDispatchThreadgroupsIndirectArguments for 2r)
-//   [2 .. 2 + n1 - 1]         = uint4(expert, rt0, 0, 0)
-//   [2 + totalRoutes .. + n2] = uint4(expert, rt0, rt1, 0)
+namespace {
+
+
+template <typename Acc4, typename XPtr>
+__attribute__((always_inline)) inline void trellis_acc4_4r_off(thread Acc4 &a0, thread Acc4 &a1,
+                                                               thread Acc4 &a2, thread Acc4 &a3,
+                                                               ushort4 s0, XPtr x_base,
+                                                               uint o0, uint o1, uint o2, uint o3,
+                                                               const constant half4 *cb128k, uint x_off) {
+  half4 w0, w1, w2, w3;
+  trellis_load4_signed(s0, cb128k, w0, w1, w2, w3);
+  Acc4 fw0 = Acc4(w0), fw1 = Acc4(w1), fw2 = Acc4(w2), fw3 = Acc4(w3);
+  a0 = fma(fw0, Acc4(x_base[o0 + x_off + 0u]), a0); a0 = fma(fw1, Acc4(x_base[o0 + x_off + 1u]), a0);
+  a0 = fma(fw2, Acc4(x_base[o0 + x_off + 2u]), a0); a0 = fma(fw3, Acc4(x_base[o0 + x_off + 3u]), a0);
+  a1 = fma(fw0, Acc4(x_base[o1 + x_off + 0u]), a1); a1 = fma(fw1, Acc4(x_base[o1 + x_off + 1u]), a1);
+  a1 = fma(fw2, Acc4(x_base[o1 + x_off + 2u]), a1); a1 = fma(fw3, Acc4(x_base[o1 + x_off + 3u]), a1);
+  a2 = fma(fw0, Acc4(x_base[o2 + x_off + 0u]), a2); a2 = fma(fw1, Acc4(x_base[o2 + x_off + 1u]), a2);
+  a2 = fma(fw2, Acc4(x_base[o2 + x_off + 2u]), a2); a2 = fma(fw3, Acc4(x_base[o2 + x_off + 3u]), a2);
+  a3 = fma(fw0, Acc4(x_base[o3 + x_off + 0u]), a3); a3 = fma(fw1, Acc4(x_base[o3 + x_off + 1u]), a3);
+  a3 = fma(fw2, Acc4(x_base[o3 + x_off + 2u]), a3); a3 = fma(fw3, Acc4(x_base[o3 + x_off + 3u]), a3);
+}
+
+} // namespace
+
+
+// Single-wave LPT MoE routing and grouping: emits 4r -> 2r -> 1r tiles into one indirect list,
+// removing 96 separate 2r indirect dispatches per verify step.
+//   moe_tiles[0]   = uint4(72, nTiles, 1, 0)
+//   4r (live=3..4) = uint4(expert, sidx_start, live, 0)
+//   2r (live=2)    = uint4(expert, rt0, 2, rt1)
+//   1r (live=1)    = uint4(expert, rt0, 1, 0)
 // Grid: (1, 1, 1), TG: (128, 1, 1).
-kernel void fv51_moe_group_tiles(const device uint *selected [[buffer(0)]],
-                                 device uint4 *moe_tiles [[buffer(1)]],
-                                 constant Fv51MoeParams &p [[buffer(2)]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint sg [[simdgroup_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]]) {
-  uint total_routes = p.rows * p.routes_per_row;
-  uint cnt = 0u;
-  for (uint r = 0u; r < total_routes; ++r) {
-    if (selected[r] == tid) ++cnt;
-  }
-  uint my_n2 = cnt >> 1;
-  uint my_n1 = cnt & 1u;
-
-  uint sg_excl1 = simd_prefix_exclusive_sum(my_n1);
-  uint sg_sum1 = simd_sum(my_n1);
-  uint sg_excl2 = simd_prefix_exclusive_sum(my_n2);
-  uint sg_sum2 = simd_sum(my_n2);
-  threadgroup uint sg_tot1[4];
-  threadgroup uint sg_tot2[4];
-  if (lane == 0u) {
-    sg_tot1[sg] = sg_sum1;
-    sg_tot2[sg] = sg_sum2;
-  }
+kernel void fv51_moe_topk_group_v8_any(const device float *scores [[buffer(0)]],
+                                       const device float *bias [[buffer(1)]],
+                                       device uint *selected [[buffer(2)]],
+                                       device float *routing_weights [[buffer(3)]],
+                                       device uint *route_rows [[buffer(4)]],
+                                       device uint4 *moe_tiles [[buffer(5)]],
+                                       device uint *sorted_routes [[buffer(6)]],
+                                       constant Fv51MoeParams &p [[buffer(7)]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint tg_cnt[128], tg_cursor[128];
+  threadgroup uint tg_selected[128], tg_sorted[128];
+  threadgroup uint sg_cnt[4], sg_1[4], sg_2[4], sg_4[4];
+  const uint total_routes = p.rows * p.routes_per_row;
+  if (total_routes > 128u) return;
+  atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint off1 = 0u, off2 = 0u;
-  for (uint s = 0u; s < sg; ++s) {
-    off1 += sg_tot1[s];
-    off2 += sg_tot2[s];
-  }
-  uint base1 = off1 + sg_excl1;
-  uint base2 = off2 + sg_excl2;
-  if (tid == 0u) {
-    uint total1 = sg_tot1[0] + sg_tot1[1] + sg_tot1[2] + sg_tot1[3];
-    uint total2 = sg_tot2[0] + sg_tot2[1] + sg_tot2[2] + sg_tot2[3];
-    moe_tiles[0] = uint4(72u, total1, 1u, 0u);
-    moe_tiles[1] = uint4(72u, total2, 1u, 0u);
-  }
-  if (cnt == 0u) return;
 
-  uint t2 = 0u;
-  uint c = 0u;
-  uint r0 = 0u;
-  for (uint r = 0u; r < total_routes; ++r) {
-    if (selected[r] == tid) {
-      if (c == 0u) {
-        r0 = r;
-        c = 1u;
-      } else {
-        moe_tiles[2u + total_routes + base2 + t2] = uint4(tid, r0, r, 0u);
-        ++t2;
-        c = 0u;
+  for (uint row = sg; row < p.rows; row += 4u) {
+    const device float *row_logits = scores + ulong(row) * 128ul;
+    float ls[4];
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      const uint e = lane + s * 32u;
+      ls[s] = splash_sigmoid(row_logits[e]) + bias[e];
+    }
+    float sig_sel[8];
+    const ulong base = ulong(row) * 8ul;
+    for (uint rank = 0u; rank < 8u; ++rank) {
+      float best = -INFINITY;
+      uint best_s = 0u;
+#pragma unroll
+      for (uint s = 0u; s < 4u; ++s) {
+        if (ls[s] > best) { best = ls[s]; best_s = s; }
+      }
+      const float row_best = simd_max(best);
+      const uint cand = (best == row_best) ? (lane + best_s * 32u) : 0xFFFFFFFFu;
+      uint winner = simd_min(cand);
+      if (winner >= 128u) winner = rank;
+      if (cand == winner) ls[best_s] = -INFINITY;
+      sig_sel[rank] = splash_sigmoid(row_logits[winner]);
+      if (lane == 0u) {
+        tg_selected[base + rank] = winner;
+        selected[base + rank] = winner;
+        route_rows[base + rank] = uint(base + rank);
+        atomic_fetch_add_explicit(&tg_cnt[winner], 1u, memory_order_relaxed);
       }
     }
+    if (lane < 8u) {
+      const float denom = (sig_sel[0] + sig_sel[1]) + (sig_sel[2] + sig_sel[3]) +
+                          (sig_sel[4] + sig_sel[5]) + (sig_sel[6] + sig_sel[7]);
+      routing_weights[base + lane] = (sig_sel[lane] / (denom + 1e-20f)) * 8.0f;
+    }
   }
-  if (c == 1u) {
-    moe_tiles[2u + base1] = uint4(tid, r0, 0u, 0u);
-  }
-}
-
-// Singleton (1-route) expert-grouped MoE gate+up trellis projection (exact 1-row fast path).
-// Indirect grid: (72, n1, 1), TG: (128, 1, 1).
-kernel void fv51_moe_gu_1r(const device uchar *gu_pay [[buffer(0)]],
-                           const device half *gu_al [[buffer(1)]],
-                           const device uint4 *meta [[buffer(2)]],
-                           const device uint4 *moe_tiles [[buffer(3)]],
-                           const constant half4 *x_rot [[buffer(4)]],
-                           const constant half4 *exp_cb128k [[buffer(5)]],
-                           device float *gu_out [[buffer(6)]],
-                           constant Fv51MoeParams &p [[buffer(7)]],
-                           uint tid [[thread_index_in_threadgroup]],
-                           uint2 tg [[threadgroup_position_in_grid]]) {
-  uint4 tile = moe_tiles[2u + tg.y];
-  threadgroup float red[128];
-  fv51_moe_gu_single(gu_pay, gu_al, meta, x_rot, exp_cb128k, gu_out, tg.x, tile.x, tile.y,
-                     tile.y / p.routes_per_row, tid, red);
-}
-
-// Paired (2-route) expert-grouped MoE gate+up trellis projection (reads expert ONCE for 2 routes).
-// Indirect grid: (72, n2, 1), TG: (128, 1, 1).
-kernel void fv51_moe_gu_2r(const device uchar *gu_pay [[buffer(0)]],
-                           const device half *gu_al [[buffer(1)]],
-                           const device uint4 *meta [[buffer(2)]],
-                           const device uint4 *moe_tiles [[buffer(3)]],
-                           const constant half4 *x_rot [[buffer(4)]],
-                           const constant half4 *exp_cb128k [[buffer(5)]],
-                           device float *gu_out [[buffer(6)]],
-                           constant Fv51MoeParams &p [[buffer(7)]],
-                           uint tid [[thread_index_in_threadgroup]],
-                           uint2 tg [[threadgroup_position_in_grid]]) {
-  uint total_routes = p.rows * p.routes_per_row;
-  uint4 tile = moe_tiles[2u + total_routes + tg.y];
-  uint expert = tile.x;
-  uint rt0 = tile.y;
-  uint rt1 = tile.z;
-
-  uint row_blk = tg.x;
-  uint sg = tid >> 5;
-  uint lane = tid & 31u;
-  uint4 m = meta[expert];
-  uint r = m.x;
-  ulong off = ulong(m.z);
-
-  ulong chunk_idx = ulong(row_blk) * 4ul + ulong(sg);
-  const device uchar *chunk = gu_pay + off + chunk_idx * ulong(r * 576u);
-  ulong sg_off = ulong(sg) * 144ul;
-
-  uint row0 = rt0 / p.routes_per_row;
-  uint row1 = rt1 / p.routes_per_row;
-  float2 partial = trellis_chunk_576_2r(chunk, r, lane,
-                                        x_rot + ulong(row0) * 576ul + sg_off,
-                                        x_rot + ulong(row1) * 576ul + sg_off,
-                                        exp_cb128k);
-  threadgroup float2 red2[4][32];
-  red2[sg][lane] = partial;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 32u) {
-    uint col = row_blk * 32u + lane;
-    float scale = float(gu_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale;
-    float2 sum = (red2[0][lane] + red2[1][lane] + red2[2][lane] + red2[3][lane]) * scale;
-    gu_out[ulong(rt0) * 2304ul + ulong(col)] = sum.x;
-    gu_out[ulong(rt1) * 2304ul + ulong(col)] = sum.y;
+
+  const uint cnt = atomic_load_explicit(&tg_cnt[tid], memory_order_relaxed);
+  const uint n4_full = cnt >> 2;
+  const uint rem = cnt & 3u;
+  const uint my_n4 = n4_full + ((rem == 3u) ? 1u : 0u);
+  const uint my_n2 = (rem == 2u) ? 1u : 0u;
+  const uint my_n1 = (rem == 1u) ? 1u : 0u;
+
+  const uint excl_cnt = simd_prefix_exclusive_sum(cnt), sum_cnt = simd_sum(cnt);
+  const uint excl1 = simd_prefix_exclusive_sum(my_n1), sum1 = simd_sum(my_n1);
+  const uint excl2 = simd_prefix_exclusive_sum(my_n2), sum2 = simd_sum(my_n2);
+  const uint excl4 = simd_prefix_exclusive_sum(my_n4), sum4 = simd_sum(my_n4);
+  if (lane == 0u) {
+    sg_cnt[sg] = sum_cnt; sg_1[sg] = sum1; sg_2[sg] = sum2; sg_4[sg] = sum4;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint off_cnt = 0u, off1 = 0u, off2 = 0u, off4 = 0u;
+  for (uint s = 0u; s < sg; ++s) {
+    off_cnt += sg_cnt[s]; off1 += sg_1[s]; off2 += sg_2[s]; off4 += sg_4[s];
+  }
+  const uint tot4 = sg_4[0] + sg_4[1] + sg_4[2] + sg_4[3];
+  const uint tot2 = sg_2[0] + sg_2[1] + sg_2[2] + sg_2[3];
+  const uint tot1 = sg_1[0] + sg_1[1] + sg_1[2] + sg_1[3];
+  const uint base_off = off_cnt + excl_cnt;
+  const uint base4 = off4 + excl4;
+  const uint base2 = off2 + excl2;
+  const uint base1 = off1 + excl1;
+  atomic_store_explicit(&tg_cursor[tid], base_off, memory_order_relaxed);
+  if (tid == 0u) {
+    moe_tiles[0] = uint4(72u, tot4 + tot2 + tot1, 1u, 0u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint r = tid; r < total_routes; r += 128u) {
+    const uint e = tg_selected[r];
+    if (e < 128u) {
+      const uint dst = atomic_fetch_add_explicit(&tg_cursor[e], 1u, memory_order_relaxed);
+      tg_sorted[dst] = r;
+      sorted_routes[dst] = r;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (cnt == 0u) return;
+  const uint kOff4 = 1u;
+  const uint kOff2 = 1u + tot4;
+  const uint kOff1 = 1u + tot4 + tot2;
+  uint cur = base_off;
+  for (uint t = 0u; t < n4_full; ++t) {
+    moe_tiles[kOff4 + base4 + t] = uint4(tid, cur, 4u, 0u);
+    cur += 4u;
+  }
+  if (rem == 3u) {
+    moe_tiles[kOff4 + base4 + n4_full] = uint4(tid, cur, 3u, 0u);
+  } else if (rem == 2u) {
+    moe_tiles[kOff2 + base2] = uint4(tid, tg_sorted[cur], 2u, tg_sorted[cur + 1u]);
+  } else if (rem == 1u) {
+    moe_tiles[kOff1 + base1] = uint4(tid, tg_sorted[cur], 1u, 0u);
   }
 }
 
-// Singleton (1-route) expert-grouped MoE down trellis projection (exact 1-row fast path).
-// Indirect grid: (72, n1, 1), TG: (64, 1, 1).
-kernel void fv51_moe_dn_1r(const device uchar *dn_pay [[buffer(0)]],
-                           const device half *dn_al [[buffer(1)]],
-                           const device uint4 *meta [[buffer(2)]],
-                           const device uint4 *moe_tiles [[buffer(3)]],
-                           const device uint *route_rows [[buffer(4)]],
-                           const constant half4 *dn_rot [[buffer(5)]],
-                           const constant half4 *exp_cb128k [[buffer(6)]],
-                           device bfloat *expert_out [[buffer(7)]],
-                           constant Fv51MoeParams &p [[buffer(8)]],
-                           uint tid [[thread_index_in_threadgroup]],
-                           uint2 tg [[threadgroup_position_in_grid]]) {
+// Single-wave LPT MoE gate+up trellis projection (cb128k). Indirect grid: (72, nTiles, 1), TG: (128, 1, 1).
+kernel void fv51_moe_gu_any(const device uchar *gu_pay [[buffer(0)]],
+                            const device half *gu_al [[buffer(1)]],
+                            const device uint4 *meta [[buffer(2)]],
+                            const device uint4 *moe_tiles [[buffer(3)]],
+                            const device uint *sorted_routes [[buffer(4)]],
+                            const constant half4 *x_rot [[buffer(5)]],
+                            const constant half4 *exp_cb128k [[buffer(6)]],
+                            device float *gu_out [[buffer(7)]],
+                            constant Fv51MoeParams &p [[buffer(8)]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint2 tg [[threadgroup_position_in_grid]]) {
+  uint4 tile = moe_tiles[1u + tg.y];
+  uint expert = tile.x, live = tile.z;
+  uint sg = tid >> 5, lane = tid & 31u;
+  uint4 m = meta[expert];
+  const device uchar *chunk = gu_pay + ulong(m.z) + (ulong(tg.x) * 4ul + ulong(sg)) * ulong(m.x * 576u);
+  const constant half4 *x_base = x_rot + ulong(sg) * 144ul;
+  threadgroup float4 red4[4][32];
+  if (live == 1u) {
+    uint rt0 = tile.y;
+    float partial = trellis_chunk_576(chunk, m.x, lane, x_base + ulong(rt0 / p.routes_per_row) * 576ul, exp_cb128k);
+    red4[sg][lane].x = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      uint col = tg.x * 32u + lane;
+      float sum = ((red4[0][lane].x + red4[1][lane].x) + (red4[2][lane].x + red4[3][lane].x)) *
+                  (float(gu_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale);
+      gu_out[ulong(rt0) * 2304ul + ulong(col)] = sum;
+    }
+  } else if (live == 2u) {
+    uint rt0 = tile.y, rt1 = tile.w;
+    float2 partial = trellis_chunk_576_2r(chunk, m.x, lane,
+                                          x_base + ulong(rt0 / p.routes_per_row) * 576ul,
+                                          x_base + ulong(rt1 / p.routes_per_row) * 576ul, exp_cb128k);
+    red4[sg][lane].xy = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      uint col = tg.x * 32u + lane;
+      float2 sum = ((red4[0][lane].xy + red4[1][lane].xy) + (red4[2][lane].xy + red4[3][lane].xy)) *
+                   (float(gu_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale);
+      gu_out[ulong(rt0) * 2304ul + ulong(col)] = sum.x;
+      gu_out[ulong(rt1) * 2304ul + ulong(col)] = sum.y;
+    }
+  } else {
+    uint s_start = tile.y;
+    uint rt0 = sorted_routes[s_start + 0u];
+    uint rt1 = sorted_routes[s_start + 1u];
+    uint rt2 = sorted_routes[s_start + 2u];
+    uint rt3 = sorted_routes[s_start + min(3u, live - 1u)];
+    uint o0 = (rt0 / p.routes_per_row) * 576u;
+    uint o1 = (rt1 / p.routes_per_row) * 576u;
+    uint o2 = (rt2 / p.routes_per_row) * 576u;
+    uint o3 = (rt3 / p.routes_per_row) * 576u;
+    half4 a0 = half4(0.0h), a1 = half4(0.0h), a2 = half4(0.0h), a3 = half4(0.0h);
+    trellis_walk_chunk_576(chunk, m.x, lane, [&](ushort4 s0, ushort4 s1, uint xb) __attribute__((always_inline)) {
+      trellis_acc4_4r_off(a0, a1, a2, a3, s0, x_base, o0, o1, o2, o3, exp_cb128k, xb);
+      trellis_acc4_4r_off(a0, a1, a2, a3, s1, x_base, o0, o1, o2, o3, exp_cb128k, xb + 4u);
+    });
+    float4 s0 = float4(a0), s1 = float4(a1), s2 = float4(a2), s3 = float4(a3);
+    red4[sg][lane] = float4((s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w),
+                            (s2.x + s2.y) + (s2.z + s2.w), (s3.x + s3.y) + (s3.z + s3.w));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      uint col = tg.x * 32u + lane;
+      float4 sum = ((red4[0][lane] + red4[1][lane]) + (red4[2][lane] + red4[3][lane])) *
+                   (float(gu_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale);
+      gu_out[ulong(rt0) * 2304ul + ulong(col)] = sum.x;
+      gu_out[ulong(rt1) * 2304ul + ulong(col)] = sum.y;
+      gu_out[ulong(rt2) * 2304ul + ulong(col)] = sum.z;
+      if (live >= 4u) gu_out[ulong(rt3) * 2304ul + ulong(col)] = sum.w;
+    }
+  }
+}
+
+// Single-wave LPT MoE down trellis projection (cb128k, FP32 accum mandatory). Indirect grid: (72, nTiles, 1), TG: (64, 1, 1).
+kernel void fv51_moe_dn_any(const device uchar *dn_pay [[buffer(0)]],
+                            const device half *dn_al [[buffer(1)]],
+                            const device uint4 *meta [[buffer(2)]],
+                            const device uint4 *moe_tiles [[buffer(3)]],
+                            const device uint *sorted_routes [[buffer(4)]],
+                            const device uint *route_rows [[buffer(5)]],
+                            const constant half4 *dn_rot [[buffer(6)]],
+                            const constant half4 *exp_cb128k [[buffer(7)]],
+                            device bfloat *expert_out [[buffer(8)]],
+                            constant Fv51MoeParams &p [[buffer(9)]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint2 tg [[threadgroup_position_in_grid]]) {
   (void)p;
-  uint4 tile = moe_tiles[2u + tg.y];
-  threadgroup float red[64];
-  fv51_moe_dn_single(dn_pay, dn_al, meta, route_rows, dn_rot, exp_cb128k, expert_out, tg.x, tile.x, tile.y, tid, red);
-}
-
-// Paired (2-route) expert-grouped MoE down trellis projection (reads expert ONCE for 2 routes).
-// Indirect grid: (72, n2, 1), TG: (64, 1, 1).
-kernel void fv51_moe_dn_2r(const device uchar *dn_pay [[buffer(0)]],
-                           const device half *dn_al [[buffer(1)]],
-                           const device uint4 *meta [[buffer(2)]],
-                           const device uint4 *moe_tiles [[buffer(3)]],
-                           const device uint *route_rows [[buffer(4)]],
-                           const constant half4 *dn_rot [[buffer(5)]],
-                           const constant half4 *exp_cb128k [[buffer(6)]],
-                           device bfloat *expert_out [[buffer(7)]],
-                           constant Fv51MoeParams &p [[buffer(8)]],
-                           uint tid [[thread_index_in_threadgroup]],
-                           uint2 tg [[threadgroup_position_in_grid]]) {
-  uint total_routes = p.rows * p.routes_per_row;
-  uint4 tile = moe_tiles[2u + total_routes + tg.y];
-  uint expert = tile.x;
-  uint rt0 = tile.y;
-  uint rt1 = tile.z;
-
-  uint row_blk = tg.x;
-  uint sg = tid >> 5;
-  uint lane = tid & 31u;
+  uint4 tile = moe_tiles[1u + tg.y];
+  uint expert = tile.x, live = tile.z;
+  uint sg = tid >> 5, lane = tid & 31u;
   uint4 m = meta[expert];
-  uint r = m.y;
-  ulong off = ulong(m.w);
-
-  ulong chunk_idx = ulong(row_blk) * 2ul + ulong(sg);
-  const device uchar *chunk = dn_pay + off + chunk_idx * ulong(r * 576u);
-  ulong sg_off = ulong(sg) * 144ul;
-
-  // Accumulate in fp32: un-normed SoftcappedSwiglu<4, 25> outputs (up to +-100) can overflow fp16 sums.
-  float2 partial = trellis_chunk_576_2r<float4>(chunk, r, lane,
-                                                dn_rot + ulong(rt0) * 288ul + sg_off,
-                                                dn_rot + ulong(rt1) * 288ul + sg_off,
-                                                exp_cb128k);
-  threadgroup float2 red2[2][32];
-  red2[sg][lane] = partial;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 32u) {
-    uint col = row_blk * 32u + lane;
-    float scale = float(dn_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale;
-    float2 sum = (red2[0][lane] + red2[1][lane]) * scale;
-    expert_out[ulong(route_rows[rt0]) * 2304ul + ulong(col)] = bfloat(sum.x);
-    expert_out[ulong(route_rows[rt1]) * 2304ul + ulong(col)] = bfloat(sum.y);
+  const device uchar *chunk = dn_pay + ulong(m.w) + (ulong(tg.x) * 2ul + ulong(sg)) * ulong(m.y * 576u);
+  const constant half4 *x_base = dn_rot + ulong(sg) * 144ul;
+  threadgroup float4 red4[2][32];
+  if (live == 1u) {
+    uint rt0 = tile.y;
+    float partial = trellis_chunk_576<float4>(chunk, m.y, lane, x_base + ulong(rt0) * 288ul, exp_cb128k);
+    red4[sg][lane].x = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      uint col = tg.x * 32u + lane;
+      float sum = (red4[0][lane].x + red4[1][lane].x) *
+                  (float(dn_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale);
+      expert_out[ulong(route_rows[rt0]) * 2304ul + ulong(col)] = bfloat(sum);
+    }
+  } else if (live == 2u) {
+    uint rt0 = tile.y, rt1 = tile.w;
+    float2 partial = trellis_chunk_576_2r<float4>(chunk, m.y, lane,
+                                                  x_base + ulong(rt0) * 288ul,
+                                                  x_base + ulong(rt1) * 288ul, exp_cb128k);
+    red4[sg][lane].xy = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      uint col = tg.x * 32u + lane;
+      float2 sum = (red4[0][lane].xy + red4[1][lane].xy) *
+                   (float(dn_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale);
+      expert_out[ulong(route_rows[rt0]) * 2304ul + ulong(col)] = bfloat(sum.x);
+      expert_out[ulong(route_rows[rt1]) * 2304ul + ulong(col)] = bfloat(sum.y);
+    }
+  } else {
+    uint s_start = tile.y;
+    uint rt0 = sorted_routes[s_start + 0u];
+    uint rt1 = sorted_routes[s_start + 1u];
+    uint rt2 = sorted_routes[s_start + 2u];
+    uint rt3 = sorted_routes[s_start + min(3u, live - 1u)];
+    uint o0 = rt0 * 288u, o1 = rt1 * 288u, o2 = rt2 * 288u, o3 = rt3 * 288u;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    trellis_walk_chunk_576(chunk, m.y, lane, [&](ushort4 s0, ushort4 s1, uint xb) __attribute__((always_inline)) {
+      trellis_acc4_4r_off(a0, a1, a2, a3, s0, x_base, o0, o1, o2, o3, exp_cb128k, xb);
+      trellis_acc4_4r_off(a0, a1, a2, a3, s1, x_base, o0, o1, o2, o3, exp_cb128k, xb + 4u);
+    });
+    red4[sg][lane] = float4((a0.x + a0.y) + (a0.z + a0.w), (a1.x + a1.y) + (a1.z + a1.w),
+                            (a2.x + a2.y) + (a2.z + a2.w), (a3.x + a3.y) + (a3.z + a3.w));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+      uint col = tg.x * 32u + lane;
+      float4 sum = (red4[0][lane] + red4[1][lane]) *
+                   (float(dn_al[ulong(expert) * 2304ul + ulong(col)]) * kTrellisScale);
+      expert_out[ulong(route_rows[rt0]) * 2304ul + ulong(col)] = bfloat(sum.x);
+      expert_out[ulong(route_rows[rt1]) * 2304ul + ulong(col)] = bfloat(sum.y);
+      expert_out[ulong(route_rows[rt2]) * 2304ul + ulong(col)] = bfloat(sum.z);
+      if (live >= 4u) expert_out[ulong(route_rows[rt3]) * 2304ul + ulong(col)] = bfloat(sum.w);
+    }
   }
 }
+

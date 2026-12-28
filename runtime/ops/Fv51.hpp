@@ -85,11 +85,14 @@ struct Fv51InklingWeights final {
 };
 
 struct Fv51Scratch final {
-  metal::MetalBuffer xRot;     // half[maxRows * 3 * 3072]
-  metal::MetalBuffer eoraT;    // float[maxRows * 32]
-  metal::MetalBuffer moeGu;    // float[maxRows * 8 * 2304]
-  metal::MetalBuffer moeDnRot; // half[maxRows * 8 * 1152]
-  metal::MetalBuffer moeTiles; // uint4[2 + maxRows * 8 * 2]
+  metal::MetalBuffer xRot;            // half[maxRows * 3 * 3072]
+  metal::MetalBuffer sortedXRot;      // half[(maxRows * 8 + 128) * 2304]
+  metal::MetalBuffer eoraT;           // float[maxRows * 32]
+  metal::MetalBuffer moeGu;           // float[maxRows * 8 * 2304]
+  metal::MetalBuffer moeDnRot;        // half[(maxRows * 8 + 128) * 1152]
+  metal::MetalBuffer moeTiles;        // uint4[4 + maxRows * 8 * 4]
+  metal::MetalBuffer moeSortedRoutes; // uint32_t[maxRows * 8]
+  metal::MetalBuffer routerCounter;   // atomic uint[4] (zero-init, self-resetting)
   uint32_t maxRows = 0;
 
   [[nodiscard]] static uint64_t requiredBytes(uint32_t maxRows) noexcept;
