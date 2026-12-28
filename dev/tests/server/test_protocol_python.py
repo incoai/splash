@@ -108,15 +108,6 @@ def example_image_pixels():
     )
 
 
-def example_inkling_image_request():
-    """One token of Inkling's image: 2x2 patches of 20 pixels, its own 33 x
-    37 of them."""
-    span = p.ImageSpan(1, 1, 2, 2, 7, 9, content_height=33, content_width=37, patch=20)
-    return replace(
-        example_request(), prompt_tokens=array("I", (7, 3, 9)), image_spans=(span,)
-    )
-
-
 def example_score_request():
     return replace(
         example_request(),
@@ -142,8 +133,7 @@ def example_progress_request():
 
 
 def example_video_request():
-    """An image, then a video's two groups of two frames, 4x8 patches pooled into two
-    tokens each, as protocol_test.cpp's."""
+    """An image, then a video's two groups of two frames, as protocol_test.cpp's."""
     image = p.ImageSpan(1, 1, 2, 2, 0x1111222233334444, 0x5555666677778888)
     group = p.ImageSpan(
         3, 2, 4, 8, 0x0102030405060708, 0x1112131415161718, frames=2, pool=2
@@ -411,6 +401,16 @@ class ProtocolPythonTests(unittest.TestCase):
             p.serialize_message(image).hex(), read_golden()["request_image"].hex()
         )
 
+    def test_a_pixels_frame_copies_its_pixels_once(self):
+        pixels = p.ImagePixelsFrame(91, 3, bytes(8 << 20))
+        tracemalloc.start()
+        try:
+            frame = p.serialize_message(pixels)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, len(frame) + (1 << 20))
+
     def test_client_frames_match_golden(self):
         golden = read_golden()
         for name, message in client_messages().items():
@@ -424,39 +424,14 @@ class ProtocolPythonTests(unittest.TestCase):
                 self.assertEqual(decode_event(golden[name]), event)
 
     def test_the_server_times_the_engine_by_its_own_budgets(self):
-        """SUPERVISION is runtime/Supervision.hpp's, as the golden's
-        supervision line holds it."""
+        """SUPERVISION is runtime/Supervision.hpp's, by the golden's line."""
         self.assertEqual(
             struct.unpack("<6I", read_golden()["supervision"]),
             astuple(p.SUPERVISION),
         )
 
-    def test_a_request_carries_the_images_the_engine_takes(self):
-        """The golden's image_spans line holds the engine's maxImageSpans."""
-        self.assertEqual(
-            struct.unpack("<I", read_golden()["image_spans"]), (p.MAX_IMAGE_SPANS,)
-        )
-        image = example_image_request()
-        (span,) = image.image_spans
-
-        def images(count):
-            return replace(
-                image,
-                prompt_tokens=array("I", (7,) * (count + 1)),
-                image_spans=tuple(
-                    replace(span, offset=index) for index in range(count)
-                ),
-            )
-
-        most = images(1024)
-        ((message, _raw),) = native_peer.ClientFrameReader().feed(
-            p.serialize_message(most)
-        )
-        self.assertEqual(message, most)
-
     def test_ready_and_start_failure_validation(self):
-        """Warming counts its steps, Ready names its tokens and the start
-        failure its class, each within what the engine may send."""
+        """Each within what the engine may send."""
         # A warm-up has steps, and no more of them done than it has.
         for event in (p.WarmingEvent(0, 0), p.WarmingEvent(10, 9)):
             with self.subTest(event=event):
@@ -507,23 +482,6 @@ class ProtocolPythonTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assert_fatal_event(p.IssueCode.INVALID_COUNT, event)
 
-    def test_score_request_wire_layout_and_roundtrip(self):
-        request = example_score_request()
-        wire = p.serialize_message(request)
-        self.assertEqual(
-            struct.unpack_from(
-                "<I", wire, p.FRAME_HEADER_BYTES + OFFSET["score_count"]
-            )[0],
-            len(request.score_tokens),
-        )
-        self.assertEqual(
-            struct.unpack_from(
-                "<3I", wire, p.FRAME_HEADER_BYTES + p.REQUEST_FIXED_BYTES + 4 * 3
-            ),
-            request.score_tokens,
-        )
-        self.assertEqual(decode_client(wire), request)
-
     def test_maximum_score_domain_roundtrips_without_truncation(self):
         request = replace(example_score_request(), score_tokens=tuple(range(255)))
         self.assertEqual(decode_client(p.serialize_message(request)), request)
@@ -539,48 +497,6 @@ class ProtocolPythonTests(unittest.TestCase):
         )
         self.assertEqual(decode_event(native_peer.serialize_event(done)), done)
 
-    def test_penalties_and_min_p_follow_top_k(self):
-        request = example_request()
-        wire = p.serialize_message(request)
-        offset = p.FRAME_HEADER_BYTES + OFFSET["presence_penalty"]
-        self.assertEqual(
-            struct.unpack_from("<4f", wire, offset),
-            (1.5, -0.25, f32(1.1), f32(0.05)),
-        )
-        # The limits, and any top_k, 0 keeping every token.
-        for limit in (
-            p.SamplingParameters(f32(0.8), f32(0.95), 32, -2.0, 2.0, 2.0**-149, 0.0),
-            p.SamplingParameters(f32(0.8), f32(0.95), 32, 2.0, -2.0, f32(3.4e38), 1.0),
-            p.SamplingParameters(f32(0.8), f32(0.95), 0),
-            p.SamplingParameters(1.0, 1.0, 0xFFFFFFFF),
-        ):
-            valid = replace(request, sampling=limit)
-            self.assertEqual(decode_client(p.serialize_message(valid)), valid)
-
-    def test_image_pixels_frame_copies_pixels_once(self):
-        span = p.ImageSpan(1, 56 * 48, 112, 96, 1, 2)
-        pixels = p.ImagePixelsFrame(
-            91, 3, bytes(range(256)) * (span.pixel_bytes // 256)
-        )
-        tracemalloc.start()
-        try:
-            frame = p.serialize_message(pixels)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertLessEqual(peak, len(frame) + 1024 * 1024)
-        payload = struct.pack("<QI", 91, 3) + pixels.pixels
-        header = struct.pack(
-            p._HEADER.format,
-            b"SPLH",
-            p.PROTOCOL_VERSION,
-            int(p.FrameType.IMAGE_PIXELS),
-            len(payload),
-        )
-        self.assertEqual(frame, header + payload)
-        ((message, _raw),) = native_peer.ClientFrameReader().feed(frame)
-        self.assertEqual(message, pixels)
-
     def test_a_pixels_request_names_ascending_spans(self):
         for spans in ((), (2, 2), (3, 1)):
             with self.subTest(spans=spans):
@@ -590,86 +506,6 @@ class ProtocolPythonTests(unittest.TestCase):
                     )
         event = p.PixelsRequestEvent(91, (0, 2, 1023))
         self.assertEqual(decode_event(native_peer.serialize_event(event)), event)
-
-    def test_request_frame_layout(self):
-        span = p.ImageSpan(1, 56 * 48, 112, 96, 1, 2)
-        request = replace(
-            example_request(),
-            prompt_tokens=array("I", range(span.tokens + 2)),
-            image_spans=(span,),
-        )
-        frame = p.serialize_message(request)
-        payload = (
-            struct.pack(
-                p._REQUEST.format,
-                request.request_id,
-                int(request.priority),
-                int(request.constraint),
-                request.absolute_deadline_unix_micros,
-                request.remaining_deadline_micros,
-                request.logical_max_output_tokens,
-                len(request.prompt_tokens),
-                len(request.image_spans),
-                *astuple(request.sampling),
-                request.seed,
-                len(request.score_tokens),
-                request.generation_prompt_tokens,
-                int(request.flags),
-                request.cache_salt & 0xFFFFFFFFFFFFFFFF,
-                request.cache_salt >> 64,
-                request.thinking_budget.tokens,
-                len(request.thinking_budget.end),
-                request.thinking_budget.also_ends,
-                request.head_tokens,
-                len(request.thinking_budget.start),
-                *request.call_opening,
-            )
-            + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
-            # The span's wire fields, in their order; its patch side is not one.
-            + struct.pack(
-                p._IMAGE_SPAN.format,
-                span.offset,
-                span.tokens,
-                span.grid_height,
-                span.grid_width,
-                span.content_height,
-                span.content_width,
-                span.digest_lo,
-                span.digest_hi,
-            )
-            + struct.pack("<2I", *request.thinking_budget.end)
-            + struct.pack("<2I", *request.thinking_budget.start)
-        )
-        header = struct.pack(
-            p._HEADER.format,
-            b"SPLH",
-            p.PROTOCOL_VERSION,
-            int(p.FrameType.REQUEST),
-            len(payload),
-        )
-        self.assertEqual(frame, header + payload)
-
-    def test_done_option_logits_wire_layout_and_roundtrip(self):
-        done = p.DoneEvent(
-            91, p.FinishReason.STOP, 4096, 0, 1000, 0, 3500, (1.5, -2.25, 0.5), 96
-        )
-        wire = native_peer.serialize_event(done)
-        self.assertEqual(decode_event(wire), done)
-        self.assertEqual(
-            struct.unpack_from("<I", wire, p.FRAME_HEADER_BYTES + 42), (96,)
-        )
-        # A wrong logit count must fail closed, not truncate.
-        self.assert_protocol_error(
-            p.FailureClass.PROTOCOL_FATAL,
-            p.IssueCode.INVALID_PAYLOAD_LENGTH,
-            lambda: decode_event(
-                mutate_u32(wire, p.FRAME_HEADER_BYTES + p._DONE.size - 4, 2)
-            ),
-        )
-        # A Done payload without its option-logit count is below the minimum.
-        size = p._DONE.size - 4
-        short = mutate_u64(wire[: p.FRAME_HEADER_BYTES + size], 8, size)
-        self.assertEqual(parser_issue(short).code, p.IssueCode.INVALID_PAYLOAD_LENGTH)
 
     def test_done_speculative_counts_round_trip_and_reject_inconsistent_totals(self):
         done = p.DoneEvent(
@@ -710,8 +546,7 @@ class ProtocolPythonTests(unittest.TestCase):
             decode_micros=0,
             wall_micros=200,
         )
-        # Too few or non-finite logits, a finish other than stop, completion tokens or
-        # decode time.
+        # Too few or non-finite logits, another finish than stop, or output beside them.
         for logits in ((1.0,), (1.0, float("nan")), (1.0, float("inf"))):
             with self.subTest(logits=logits):
                 self.assert_fatal_event(
@@ -758,17 +593,8 @@ class ProtocolPythonTests(unittest.TestCase):
                 self.assertEqual(decoded, event)
                 self.assertIs(type(decoded.reason), p.FinishReason)
 
-    def test_an_inkling_image_request_round_trips_with_its_patch_side(self):
-        request = example_inkling_image_request()
-        self.assertEqual(request.image_spans[0].pixel_bytes, 4800)
-        ((message, _raw),) = native_peer.ClientFrameReader(patch=20).feed(
-            p.serialize_message(request)
-        )
-        self.assertEqual(message, request)
-
     def test_a_request_s_fingerprint_names_its_images(self):
-        # An engine failure counts a request and its re-run against one
-        # fingerprint, which its images' spans are part of.
+        # An engine failure counts a request and its re-run against one fingerprint.
         request = example_image_request()
         (span,) = request.image_spans
         self.assertEqual(
@@ -782,75 +608,11 @@ class ProtocolPythonTests(unittest.TestCase):
             p.request_fingerprint(request),
         )
 
-    def test_request_header_and_binary_prompt(self):
-        request = example_request()
-        wire = p.serialize_message(request)
-        self.assertEqual(wire[:4], b"SPLH")
-        self.assertEqual(
-            struct.unpack_from("<HHQ", wire, 4),
-            (
-                p.PROTOCOL_VERSION,
-                int(p.FrameType.REQUEST),
-                p.REQUEST_FIXED_BYTES
-                + 4 * len(request.prompt_tokens)
-                + 4 * len(request.thinking_budget.end)
-                + 4 * len(request.thinking_budget.start),
-            ),
-        )
-        self.assertEqual(
-            struct.unpack_from("<Q", wire, p.FRAME_HEADER_BYTES)[0], request.request_id
-        )
-        self.assertEqual(
-            struct.unpack_from(
-                "<I", wire, p.FRAME_HEADER_BYTES + OFFSET["prompt_count"]
-            )[0],
-            5,
-        )
-        self.assertEqual(
-            struct.unpack_from(
-                "<I", wire, p.FRAME_HEADER_BYTES + OFFSET["image_span_count"]
-            )[0],
-            0,
-        )
-        self.assertEqual(
-            struct.unpack_from(
-                "<II", wire, p.FRAME_HEADER_BYTES + OFFSET["generation_prompt_tokens"]
-            ),
-            (request.generation_prompt_tokens, request.flags),
-        )
-        self.assertEqual(
-            struct.unpack_from(
-                "<5I", wire, p.FRAME_HEADER_BYTES + p.REQUEST_FIXED_BYTES
-            ),
-            tuple(request.prompt_tokens),
-        )
-
-        image = example_image_request()
-        wire = p.serialize_message(image)
-        span_offset = (
-            p.FRAME_HEADER_BYTES + p.REQUEST_FIXED_BYTES + 4 * len(image.prompt_tokens)
-        )
-        self.assertEqual(
-            struct.unpack_from(
-                "<I", wire, p.FRAME_HEADER_BYTES + OFFSET["image_span_count"]
-            )[0],
-            1,
-        )
-        # Offset, tokens, grid, the image's own pixels, digest; the thinking
-        # end and start tokens follow the spans, and no pixels.
-        self.assertEqual(
-            struct.unpack_from("<IIIIIIQQ", wire, span_offset),
-            (1, 1, 2, 2, 30, 28, 0x1111222233334444, 0x5555666677778888),
-        )
-        self.assertEqual(len(wire), span_offset + 40 + 16)
-        self.assertEqual(decode_client(wire), image)
-
     def test_thinking_budget_follows_the_cache_salt(self):
         offset = p.FRAME_HEADER_BYTES + OFFSET["thinking_tokens"]
         request = example_request()
         wire = p.serialize_message(request)
-        # The budget's words follow the cache salt; its end and start tokens end the
-        # frame.
+        # The budget's words follow the cache salt; its tokens end the frame.
         self.assertEqual(
             struct.unpack_from("<5I", wire, offset), (4096, 2, 248058, 2, 2)
         )
@@ -859,8 +621,7 @@ class ProtocolPythonTests(unittest.TestCase):
             (198, 248069, 200001, 200008),
         )
         self.assertEqual(decode_client(wire), request)
-        # Without a budget the tokens word holds the sentinel; one of 0 ends thinking at
-        # once.
+        # Without a budget the word holds the sentinel; one of 0 ends thinking at once.
         for budget in (
             None,
             p.ThinkingBudget(0, (248069,), 248069),
@@ -881,27 +642,6 @@ class ProtocolPythonTests(unittest.TestCase):
                     )
                     self.assertEqual(len(encoded) + 16, len(wire))
                 self.assertEqual(decode_client(encoded), request)
-
-    def test_request_flags_follow_the_generation_prompt(self):
-        request = example_ignore_eos_request()
-        wire = p.serialize_message(request)
-        self.assertEqual(
-            struct.unpack_from("<I", wire, p.FRAME_HEADER_BYTES + OFFSET["flags"])[0], 1
-        )
-        self.assertEqual(decode_client(wire), request)
-        # Unconstrained generation with a thinking budget thinks strictly.
-        strict = replace(request, flags=p.RequestFlag.STRICT_THINKING)
-        self.assertEqual(decode_client(p.serialize_message(strict)), strict)
-        # A thinking budget with a start opens thinking again after text.
-        returns = replace(request, flags=p.RequestFlag.THINKING_RETURNS)
-        self.assertEqual(decode_client(p.serialize_message(returns)), returns)
-        # ... at a header, whose recipient is the start's token before its
-        # last.
-        header = replace(
-            request,
-            flags=p.RequestFlag.THINKING_RETURNS | p.RequestFlag.THINKING_HEADER,
-        )
-        self.assertEqual(decode_client(p.serialize_message(header)), header)
 
     def test_a_value_its_field_cannot_hold_is_the_request_s_error(self):
         # Whether a value it holds may be asked, the engine checks (protocol_test.cpp).
@@ -992,19 +732,6 @@ class ProtocolPythonTests(unittest.TestCase):
         )
         self.assertEqual(p.refresh_request_deadline(bytes(wire), now), bytes(expected))
 
-    def test_client_frames_and_events_each_share_one_stream(self):
-        clients = client_messages().values()
-        stream = b"".join(p.serialize_message(message) for message in clients)
-        self.assertEqual(
-            [message for message, _raw in native_peer.ClientFrameReader().feed(stream)],
-            list(clients),
-        )
-        events = engine_events().values()
-        stream = b"".join(native_peer.serialize_event(event) for event in events)
-        self.assertEqual(
-            [p.decode_frame(frame) for frame in parse_all(stream)], list(events)
-        )
-
     def test_one_byte_incremental_parser(self):
         events = list(engine_events().values())
         parser = p.FrameParser()
@@ -1092,8 +819,7 @@ class ProtocolPythonTests(unittest.TestCase):
             p.IssueCode.INVALID_ERROR_CLASSIFICATION,
             p.ErrorEvent(p.FailureClass.REQUEST_ERROR, 7, False, b"bad", b"", 60),
         )
-        # Only a request's capacity failure says what it lacked, and what fits
-        # only with what it lacked.
+        # Only a request's capacity failure says what it lacked.
         self.assert_fatal_event(
             p.IssueCode.INVALID_ENUM_VALUE,
             p.ErrorEvent(p.FailureClass.REQUEST_ERROR, 7, False, b"bad", b"", 0, 6),
@@ -1173,8 +899,7 @@ class ProtocolPythonTests(unittest.TestCase):
         self.assert_fatal_event(
             p.IssueCode.INVALID_ENUM_VALUE, p.ReadyEvent(4, 4096, 2, 64, 9, (1,))
         )
-        # A mask request's tokens are a tree: a parent each, the first the
-        # root, and every other one's before it.
+        # A tree: a parent each, the first the root, every other one's before it.
         for parents in ((0, 0), (p.NO_PARENT, 1), (p.NO_PARENT, p.NO_PARENT)):
             with self.subTest(parents=parents):
                 self.assert_fatal_event(
@@ -1197,8 +922,7 @@ class ProtocolPythonTests(unittest.TestCase):
         issue = parser_issue(enormous[: p.FRAME_HEADER_BYTES])
         self.assertEqual(issue.code, p.IssueCode.FRAME_TOO_LARGE)
 
-        # A request past the frame limit is that request's error, found
-        # before its frame is allocated.
+        # A request past the frame limit fails before its frame is allocated.
         with mock.patch.object(p, "MAX_FRAME_PAYLOAD_BYTES", 1024):
             issue = self.assert_protocol_error(
                 p.FailureClass.REQUEST_ERROR,

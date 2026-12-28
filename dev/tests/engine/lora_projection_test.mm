@@ -1239,6 +1239,14 @@ void adapter(MetalBackend &backend) {
     shard.pop_back();
     refused(shard, "has no B: layer 1 mlp.gate_proj", "a module without its B was accepted");
   }
+  {
+    test::SyntheticTensor head = good.front();
+    head.name = "lm_head.lora_A.weight";
+    refused({head}, "has no B: lm_head", "the head without its B was accepted");
+    test::SyntheticTensor alias = head;
+    alias.name = "base_model.model.lm_head.lora_A.weight";
+    refused({head, alias}, "duplicate A tensor for lm_head", "two names for the head's A were accepted");
+  }
   refused(tensors({module("1.self_attn.q_proj", "F32", 128, 256, rank)}, rank),
           "updates a projection the target does not have: layer 1 self_attn.q_proj",
           "an attention module of a layer without an attention was accepted");

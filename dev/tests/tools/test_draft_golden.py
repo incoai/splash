@@ -14,8 +14,7 @@ from dev.tools import draft_golden
 
 
 class TargetTokensTests(unittest.TestCase):
-    """The draft config's valid_vocab_size where it states it, else the target's, as the
-    engine takes them."""
+    """The draft config's valid_vocab_size, else the target's."""
 
     def root(self, config: dict) -> Path:
         directory = Path(tempfile.mkdtemp())
@@ -67,8 +66,7 @@ def write_safetensors(path: Path, tensors: dict) -> None:
 
 
 class MainTests(unittest.TestCase):
-    """Over a golden prompt of 12 tokens, through a teacher-logits that writes a given
-    lattice."""
+    """Through a teacher-logits that writes a given lattice."""
 
     VOCABULARY = 60
     CAP = 30.0

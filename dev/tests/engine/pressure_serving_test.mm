@@ -36,6 +36,8 @@ using namespace splash::engine;
 
 namespace {
 
+constexpr std::string_view testArea = "pressure";
+
 using test::require;
 
 const char *gMetallib = nullptr;
@@ -163,7 +165,7 @@ void requireBooks(Served &served, const std::string &when) {
 // growing prompts and a decoder. At every sample the books hold; within each
 // level of the host the experts account moves one way only. Every request
 // completes or ends for capacity; Metal stays healthy.
-void testEpisodesKeepTheBooks() {
+TEST(EpisodesKeepTheBooks) {
   const test::TemporaryDirectory root("splash-pressure-serving");
   auto host = std::make_shared<Host>();
   Served served(root.path(), host);
@@ -224,7 +226,7 @@ void testEpisodesKeepTheBooks() {
 }
 
 // A store started below its cap reaches it within two settled control passes once the host frees.
-void testShortStartRegrowsWhenTheHostFrees() {
+TEST(ShortStartRegrowsWhenTheHostFrees) {
   const test::TemporaryDirectory root("splash-pressure-short-start");
   auto host = std::make_shared<Host>();
   const uint64_t physical = metal::probeDeviceCapabilities().physicalMemoryBytes;
@@ -253,12 +255,7 @@ int main(int argc, char **argv) {
       return EXIT_FAILURE;
     }
     gMetallib = argv[1];
-    static constexpr test::TestCase kTests[] = {
-        {"testEpisodesKeepTheBooks", testEpisodesKeepTheBooks},
-        {"testShortStartRegrowsWhenTheHostFrees", testShortStartRegrowsWhenTheHostFrees},
-    };
-    const test::TestGroup groups[] = {{"pressure", kTests}};
     argv[1] = argv[0];
-    return test::runTests("pressure-serving", groups, argc - 1, argv + 1);
+    return test::runTests("pressure-serving", argc - 1, argv + 1);
   }
 }

@@ -4109,6 +4109,11 @@ PersistStatus Cache::persist(uint64_t block) {
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
       if (!slot)
         return settled(PersistStatus::Refused);
+      // Making room may have taken the point itself, and with it the window unit the write would read.
+      if (!states_.contains(block)) {
+        giveSlotBack(slot, parts, into != nullptr);
+        return settled(PersistStatus::Unneeded);
+      }
       if (!startKvWrite(id, std::move(slot), parts, into != nullptr, WriteClass::Persist))
         return settled(inFlight ? PersistStatus::Started : PersistStatus::Busy);
       // Mark the copy as used now, or a demotion could take the first copies of the point being written.

@@ -60,6 +60,16 @@ inline std::vector<uint8_t> readFile(const std::filesystem::path &path) {
   return {std::istreambuf_iterator<char>(file), {}};
 }
 
+// Flips a byte of a file in place, as damage would. A byte written over it could be the one there.
+inline void flipByte(const std::filesystem::path &path, uint64_t offset) {
+  std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+  file.seekg(static_cast<std::streamoff>(offset));
+  const int byte = file.get();
+  file.seekp(static_cast<std::streamoff>(offset));
+  file.put(static_cast<char>(~byte));
+  if (!file.flush()) throw std::runtime_error("cannot damage " + path.string());
+}
+
 // What a file holds on its volume: the bytes of its data, the ranges up to
 // its end that are not holes. Not its blocks (st_blocks), which APFS lets
 // run past the data of a file written to for over a second until the file

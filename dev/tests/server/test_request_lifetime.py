@@ -34,8 +34,7 @@ class RequestLifetimeTests(unittest.TestCase):
         return backend, factory.processes[0]
 
     def job(self):
-        """A request of an image, what gives its pixels, as a weak reference,
-        and the request, as one."""
+        """A request of an image, and its pixels' source as a weak reference."""
         span = wire.ImageSpan(0, 1, 2, 2, 1, 2)
         job = backend_api.Job(
             request_id=1,

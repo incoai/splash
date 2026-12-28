@@ -12,8 +12,7 @@ from dev.tools import package
 
 
 def stage_release(directory):
-    """The release's runtime, staged in directory from this tree's files, with an index
-    of its own, as the tree may be no checkout, and an engine no test starts."""
+    """The release's runtime, staged from this tree's files."""
     stage = directory / "stage"
     stage.mkdir()
     index = {"GIT_DIR": str(directory / "git"), "GIT_WORK_TREE": str(package.ROOT)}
@@ -55,8 +54,7 @@ class PackagedServerTests(unittest.TestCase):
             self.assertIn("ALPHA 42", result.stdout)
 
     def test_staged_server_starts_as_the_launcher_starts_it(self):
-        # From another directory, which -P keeps off sys.path, with the
-        # release named by PYTHONPATH alone.
+        # From another directory, with the release named by PYTHONPATH alone.
         with tempfile.TemporaryDirectory() as directory:
             stage = stage_release(Path(directory))
             elsewhere = Path(directory) / "elsewhere"
@@ -74,8 +72,7 @@ class PackagedServerTests(unittest.TestCase):
             self.assertIn("--max-context", result.stdout)
 
     def test_staged_launcher_shares_the_origin_rule_without_dependencies(self):
-        # With no site-packages, and a home of the test's: serve records must not reach
-        # the user's.
+        # With no site-packages, and a home of the test's.
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 [
