@@ -70,7 +70,7 @@ QwenDenseFfnWeights readDenseFfn(WeightFile &file, const BlockTargetFormat &form
 }
 
 MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &files,
-                          const QwenTargetDimensions &target) {
+                          const QwenTargetDimensions &target, std::vector<uint32_t> passes) {
   return std::visit(
       [&](const auto &source) {
         const auto &loader = source.get();
@@ -79,7 +79,9 @@ MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &f
           result.resident = residentExpertSlots(backend, target.experts);
           return result;
         }
-        result.store = std::make_shared<ExpertStore>(backend, loader.streamedExperts(), target.moeBlockShape(),
+        StreamedBlocks streamed = loader.streamedExperts();
+        streamed.passes = std::move(passes);
+        result.store = std::make_shared<ExpertStore>(backend, std::move(streamed), target.moeBlockShape(),
                                                      loader.expertStoreOptions());
         return result;
       },

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <iomanip>
@@ -172,9 +173,9 @@ uint32_t predictingRows(ops::MoeShape shape) noexcept { return std::max(kCycleRo
 // At least two places: a round of a load of more rows than kCycleRows stages one half.
 Places stagingOf(const Geometry &g, ops::MoeShape shape) { return {g.placeBytes, std::max(2u, cycleExperts(shape))}; }
 
-// The fewest slots of a streamed size: a cycle's experts, and those of a block that a long chunk's guests leave.
+// The fewest slots of a streamed size: those of a block that guests leave.
 uint32_t leastSlots(const Geometry &g, ops::MoeShape shape) noexcept {
-  return std::max(cycleExperts(shape), shape.experts - g.guests);
+  return shape.experts - g.guests;
 }
 
 // Whether `slots` slots' planes of each projection fit in its last `count` places.
@@ -188,7 +189,11 @@ bool guestsFit(const ExpertLayout &layout, uint64_t slots, const Places &staging
 }
 
 Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
-  if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
+  if (!shape.valid() || streamed.blocks.empty() ||
+      (!streamed.passes.empty() &&
+       (streamed.passes.size() != streamed.blocks.size() ||
+        std::ranges::any_of(streamed.passes, [](uint32_t passes) { return passes == 0; }))))
+    throw std::invalid_argument("invalid expert store");
   Geometry g;
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
     const ExpertLayout layout = expertLayout(experts, shape);
@@ -271,6 +276,7 @@ struct ExpertStore::Impl {
   struct Size final {
     ExpertLayout layout;
     uint32_t blocks = 0;
+    uint64_t passSum = 0;
     bool streams = false;
     uint32_t slots = 0;
     ExpertChunkLayout chunkLayout, withLoan;
@@ -296,6 +302,7 @@ struct ExpertStore::Impl {
   };
   struct Block final {
     uint32_t size = 0;
+    uint32_t passes = 1;
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // kNoSlot when not resident
     std::vector<uint32_t> promptLoads; // that routed each expert
@@ -539,7 +546,8 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
     }
   std::ranges::sort(pending);
   uint32_t *table = static_cast<uint32_t *>(tables.contents()) + uint64_t{index} * shape.experts;
-  const uint32_t share = size.recycling.size() / size.blocks;
+  const uint32_t share =
+      size.passSum ? static_cast<uint32_t>(uint64_t{size.recycling.size()} * block.passes / size.passSum) : 0;
   uint32_t guest = 0;
   for (auto &[expert, slot] : pending) {
     waiting[expert] = 1;
@@ -1235,16 +1243,35 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   for (uint32_t layout = 0; layout < geometry.layouts.size(); ++layout)
     impl.sizes.push_back(
         {.layout = geometry.layouts[layout], .blocks = geometry.blocks[layout], .streams = geometry.streams(layout)});
-  for (uint32_t block = 0; block < blocks; ++block) impl.blocks[block].size = geometry.layoutOf[block];
-  // Every streamed size holds the same share of its experts, at least what its loads need and at most all.
+  for (uint32_t block = 0; block < blocks; ++block) {
+    impl.blocks[block].size = geometry.layoutOf[block];
+    impl.blocks[block].passes = streamed.passes.empty() ? 1u : streamed.passes[block];
+    impl.sizes[impl.blocks[block].size].passSum += impl.blocks[block].passes;
+  }
+  // Streamed sizes scale by mean passes per slot byte, bounded between leastSlots and all experts.
   const uint32_t needed = leastSlots(geometry, shape);
   // The guests lie in chunks as large as the elastic ones, at most kMostGuestChunks.
   const uint32_t guestChunk = std::max(1u, (geometry.guests + ops::ExpertChunks::kMostGuestChunks - 1) /
                                                ops::ExpertChunks::kMostGuestChunks);
+  std::vector<double> weight(impl.sizes.size(), 1.0);
+  double minRaw = std::numeric_limits<double>::infinity();
+  for (uint32_t size = 0; size < impl.sizes.size(); ++size) {
+    if (!impl.sizes[size].streams) continue;
+    const uint64_t slotBytes = arenaBytes(impl.sizes[size].layout, 1);
+    const double raw = double(impl.sizes[size].passSum) / (double(impl.sizes[size].blocks) * double(slotBytes));
+    weight[size] = raw;
+    minRaw = std::min(minRaw, raw);
+  }
+  if (std::isfinite(minRaw) && minRaw > 0.0)
+    for (uint32_t size = 0; size < impl.sizes.size(); ++size)
+      if (impl.sizes[size].streams) weight[size] /= minRaw;
   const auto slotsAt = [&](uint32_t size, double share) {
     const uint64_t all = uint64_t{impl.sizes[size].blocks} * shape.experts;
     if (!impl.sizes[size].streams) return all;
-    return std::clamp<uint64_t>(static_cast<uint64_t>(share * double(all)), needed, all);
+    const double scaled = share * weight[size] * double(all);
+    if (!(scaled >= double(needed))) return uint64_t{needed};
+    if (scaled >= double(all)) return all;
+    return static_cast<uint64_t>(scaled);
   };
   const auto bytesAt = [&](double share) {
     uint64_t bytes = 0;

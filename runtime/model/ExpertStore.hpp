@@ -23,6 +23,8 @@ struct StreamedBlocks final {
   std::vector<gguf::StreamedExperts> blocks;
   std::shared_ptr<const void> sources;
   std::vector<std::function<void()>> checks;
+  // Applications a token runs each block; empty means one pass per block.
+  std::vector<uint32_t> passes = {};
 };
 
 struct ExpertStoreOptions final {
