@@ -986,7 +986,8 @@ void columnPlans() {
             }
             require(c.tile == LinearTile::GgufColumn && c.oneGateUpPass == gateUp,
                     "a plan of one or two rows runs the column tile");
-            require(c.splits == 1 || !quant_four_bits(format), "a projection of four bits or more split");
+            require(c.splits == 1 || 2 * kQuantFormats[format].block_bytes < kQuantFormats[format].block_elements,
+                    "a projection of four bits or more split");
             const LinearScratchSize split{0, 0, uint64_t{c.splits} * rows * (gateUp ? 2 : 1) * 4096 * sizeof(float),
                                           4096 / GGUF_COLUMN_COLUMNS * sizeof(uint32_t)};
             require(plan.storageRows() == rows &&

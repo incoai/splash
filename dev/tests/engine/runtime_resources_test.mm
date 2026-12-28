@@ -1930,16 +1930,18 @@ void testAnExplicitRelaunchServesItsFirstContext(const char *metallibPath) {
                        std::to_string(first) + " the server's first engine served.") != std::string::npos,
           "a relaunch whose plan holds less than its --max-context did not serve what the plan holds");
   config.resources.relaunchContext = 0;
-  const uint32_t most = plan(first).first;
-  try {
-    static_cast<void>(relaunch());
-    throw std::runtime_error("a first start served less than its --max-context");
-  } catch (const RuntimeBootstrapError &error) {
-    const RuntimeBootstrapReport &report = error.report();
-    require(most < first && report.kind == protocol::StartFailureKind::ContextBudget && report.shortfall &&
-                report.shortfall->planContextTokens == most,
-            "a --max-context past the plan was not refused with the context the plan holds: " + report.message);
-  }
+  const std::string refused = test::capturedStderr([&] {
+    try {
+      static_cast<void>(ServingRuntime::start(config, [](std::span<const uint8_t>) {}, [] { return 0.0; }));
+      throw std::runtime_error("a first start served less than its --max-context");
+    } catch (const RuntimeBootstrapError &error) {
+      const RuntimeBootstrapReport &report = error.report();
+      require(report.kind == protocol::StartFailureKind::ContextBudget && report.shortfall &&
+                  report.shortfall->planContextTokens == held,
+              "a --max-context past the plan was not refused with the context the plan holds: " + report.message);
+    }
+  });
+  require(!occurrences(refused, "Weights loaded"), "a --max-context past the plan was refused after the load");
 }
 
 void testTableShareHoldsAPromptsIds(const char *metallibPath) {
@@ -2148,8 +2150,9 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
           "an automatic context of " + std::to_string(tight.context) + " tokens held sharded selection's scratch");
   config.relaunchContext = 163'840;
   const Started relaunched = start(163'840, false);
-  config.relaunchContext = 0;
+  config.relaunchContext = 131'072;
   const Started at128 = start(131'072, false);
+  config.relaunchContext = 0;
   require(!relaunched.sharded && relaunched.context <= 131'072 && relaunched.planned == at128.planned,
           "a relaunch of --max-context 160K whose budget holds " + std::to_string(relaunched.context) +
               " tokens kept sharded selection's scratch: its decode arena " +

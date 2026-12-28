@@ -8,6 +8,7 @@
 #include "TestChecks.hpp"
 #include "TestKvTier.hpp"
 #include "ane/ProgramInstrumentation.hpp"
+#include "engine/AneFfnModel.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/KvPool.hpp"
 #include "engine/RuntimeResources.hpp"

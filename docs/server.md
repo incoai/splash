@@ -929,9 +929,9 @@ expert, as a SIZE that holds them all does.
   hold its 104 GB.
 - While the GPU repacks a round or runs a layer, the next round's experts or
   the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after the
-  last repack of a load that routes nearly every expert of its block, one more
-  host step reads as many of the next block's as the staging holds. A load takes the read-ahead over without
+  router picks from this block's input in a load of a cycle's rows, else as
+  many as the staging has places for, those that most prompts' loads routed
+  first. A load takes the read-ahead over without
   waiting for its reads of experts it does not route unless the round needs
   their staging places, and a read ahead of an
   expert no load routes may fail without failing anything. While no request is
@@ -1117,8 +1117,7 @@ On M5 and later Macs `--activations auto` rounds activations to int8 in:
 
 - prompt chunks of more than 64 rows, through weights in
   [these formats](internals.md#int8-activation-prefill), and longer ones through
-  a MoE model's experts (a GGUF's measured on Qwen4-35B-A3B and
-  Qwen3.6-35B-A3B alone);
+  a MoE model's experts;
 - attention over [INT8 KV](#kv-cache-precision), except Muse Glimmer's;
 - on an M5, decode steps and prompt chunks of up to 64 rows of Ternary-Bonsai;
 - every step of Muse Glimmer's INT4-Q4_K GGUF and MLX 4- and 5-bit files in
@@ -1135,13 +1134,18 @@ and Qwen3.8-Flash-Next in bf16, not fp32.
 | Ternary-Bonsai | up to a third of its projections' time, from three requests writing at once (20-core M5 Pro, 32-core M5 Max) | 2.8e-4 | |
 | Muse Glimmer INT4-Q4_K | 30-32% of prompts' GPU time, 1.4K to 32K tokens (32-core M5 Max) | 4.1e-3 to 9K, 5.8e-3 to 30K | 1.3e-3 to 9K |
 | Muse Glimmer IQ3_XXS | 34-40% of prompts' GPU time, 1.4K to 8K (12-core M6) | 1.4e-2 | 0.9e-2 |
-| Qwen4-35B-A3B UD-Q4_K_M | 15% of prompts of 2K tokens, 19% of 8K and 33K; in MLX 4-bit about a tenth at 4K (32-core M5 Max) | 2.2e-2 | 1.7e-2 |
+| Qwen4-35B-A3B UD-Q4_K_M | 15% of prompts of 2K tokens, 19% of 8K and 33K (32-core M5 Max) | 2.2e-2 | 1.7e-2 |
+| Qwen4-35B-A3B MLX 4-bit | 23% of prompts' time, 4K to 98K tokens (32-core M5 Max) | 1.2e-2 | 1.0e-2 |
+| Qwen4-35B-A3B UD-Q2_K_XL | 16% of prompts' time, 4K to 98K tokens (32-core M5 Max) | 6.9e-3 | 5.7e-3 |
+| Qwen3.8-Flash-Next UD-Q2_K_XL | 1% where its experts stream from the SSD (36 GB M5 Max) | 5.9e-3 | 5.2e-3 |
+| Flint UD-Q4_K_XL | 15% of prompts' time, 4K to 24K tokens (32-core M5 Max) | 7.6e-2 | 6.0e-2 |
 | Inkling-2 UD-IQ3_XXS, `bf16` by default | 10-12% of prompts of 1.4K to 8K (12-core M6) | not measured; UD-Q4_K_M's, its experts in bf16, 0.14 after 4K tokens and 0.29 after 32K | |
 
 KL is how far, on average, `auto` moves the next tokens from `bf16`'s; `bf16`'s
 own, how far another cut of the prefill does. The true tokens stayed as likely on
-Muse Glimmer and Qwen4-35B-A3B
-([measurements](internals.md#int8-activation-prefill)).
+Muse Glimmer, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Flint
+([measurements](internals.md#auto-against-bf16)); Qwen3.5-122B-A10B was not
+measured.
 
 Muse Glimmer's publisher trained its INT4 weights, not its other files, with
 INT8 inputs. On that M5 Max the GGUF's first token comes 21-23% sooner beside

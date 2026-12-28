@@ -126,9 +126,10 @@ class ModelFamily:
     tokenizer_release: TokenizerRelease | None = None
 
 
-# One more with each release whose tower loaders read a new kind of source: an
-# installation left text only then asks for its tower again (upstream._lacks_tower).
-TOWER_SOURCES = 3
+# One more with each release whose loaders read a new kind of tower of a family with
+# text_fallback: an installation left text only then asks for its tower again
+# (upstream._lacks_tower).
+TOWER_SOURCES = 2
 
 
 FAMILIES = (

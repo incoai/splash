@@ -262,6 +262,7 @@ struct ExpertStore::Impl {
     uint32_t size = 0;
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // kNoSlot when not resident
+    std::vector<uint32_t> promptLoads; // that routed each expert
     uint32_t resident = 0;
     // These predict the block's routes (bind).
     ops::QuantizedSegment router, scalarGate;
@@ -290,9 +291,9 @@ struct ExpertStore::Impl {
     if (ahead.batch) readers->stop(*ahead.batch);
   }
 
-  // Round `round` of `rounds` of a block's load; `predicted` when the step also predicted the next block's routes.
-  void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, std::span<const PartTiles> parts,
-            uint32_t round, uint32_t rounds, const RoutedRows &routed);
+  // Round `round` of `rounds` of a block's load.
+  void load(uint32_t block, LoadUse use, uint32_t rows, std::span<const PartTiles> parts, uint32_t round,
+            uint32_t rounds, const RoutedRows &routed);
   void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, uint32_t rows,
              ExpertStoreStats::Use &use);
   [[nodiscard]] static bool cycleLoad(uint32_t rows) noexcept { return rows <= kCycleRows; }
@@ -309,6 +310,9 @@ struct ExpertStore::Impl {
     return static_cast<uint32_t>((routable(rows) + roundPlaces(rows) - 1) / roundPlaces(rows));
   }
   [[nodiscard]] bool streams(uint32_t block) const noexcept { return sizes[blocks[block].size].streams; }
+  [[nodiscard]] bool nextStreams(uint32_t block) const noexcept {
+    return block + 1 < blocks.size() && streams(block + 1);
+  }
   // Pieces are whole pages, whole rows for a built run, or one whole expert (readsWholeSources).
   const Group &addGroup(Reads &reads, uint32_t block, uint32_t expert, uint32_t count, uint32_t place,
                         const Places &staged, uint64_t pieceBytes) const;
@@ -337,12 +341,10 @@ struct ExpertStore::Impl {
   }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool decode);
-  std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
+  std::span<const uint32_t> likelyExperts(uint32_t block, uint32_t rows, const RoutedRows &routed);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
                  uint64_t pieceBytes = kAheadPieceBytes);
   void startAhead();
-  // The host step after a long chunk's load.
-  void readBlockAhead(uint32_t block, LoadUse use);
   void countAhead(size_t group, size_t from, size_t to);
   void retireAhead();
   void evict(Size &size, uint32_t slot);
@@ -406,6 +408,7 @@ struct ExpertStore::Impl {
     std::shared_ptr<SsdReaders::Batch> batch;
     ExpertStoreStats::Use *use = nullptr;
     std::vector<uint8_t> counted;
+    size_t whole = 0; // experts counted as read whole
   } ahead;
   struct Plan final {
     uint32_t block = kNoSlot;
@@ -686,12 +689,19 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   threadgroups[2] = 3;
 }
 
-// By summed routing weight, largest first.
-std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, const RoutedRows &routed) {
+// The likeliest first: by summed routing weight where a cycle's rows predicted the block's routes, else by the prompts'
+// loads that routed each.
+std::span<const uint32_t> ExpertStore::Impl::likelyExperts(uint32_t index, uint32_t rows, const RoutedRows &routed) {
+  predictionOrder.clear();
+  if (!cycleLoad(rows)) {
+    for (uint32_t expert = 0; expert < shape.experts; ++expert) predictionOrder.push_back(expert);
+    std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
+                             [&](uint32_t expert) { return blocks[index].promptLoads[expert]; });
+    return predictionOrder;
+  }
   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
   const auto *weights = static_cast<const float *>(predictionWeights.contents());
   const uint32_t routes = shape.routesPerToken();
-  predictionOrder.clear();
   for (uint32_t row = 0; row < rows; ++row) {
     if (!routed.routes(row)) continue;
     for (uint32_t route = 0; route < shape.expertsPerToken; ++route) {
@@ -739,6 +749,7 @@ void ExpertStore::Impl::startAhead() {
     ahead.block = block;
     ahead.use = plan.use;
     ahead.counted.assign(ahead.reads.groups.size(), 0);
+    ahead.whole = 0;
     ahead.batch = readers->start(
         ahead.reads.pieces.size(),
         [this](size_t task) {
@@ -768,6 +779,7 @@ void ExpertStore::Impl::countAhead(size_t group, size_t from, size_t to) {
     }
   }
   ahead.use->readAhead += whole;
+  ahead.whole += whole;
 }
 
 void ExpertStore::Impl::retireAhead() {
@@ -1063,9 +1075,8 @@ void ExpertStore::Impl::publish() {
   published.failure = failure;
 }
 
-void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted,
-                             std::span<const PartTiles> parts, uint32_t round, uint32_t rounds,
-                             const RoutedRows &routed) {
+void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std::span<const PartTiles> parts,
+                             uint32_t round, uint32_t rounds, const RoutedRows &routed) {
   std::lock_guard lock(mutex);
   static_cast<uint32_t *>(grid.contents())[1] = 0;
   staged.clear();
@@ -1085,11 +1096,14 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
         partTiles.push_back({descriptors, counted->tiles});
       }
       route(index, partTiles, rows, use);
+      if (loadUse == LoadUse::Prefill)
+        for (uint32_t expert = 0; expert < shape.experts; ++expert)
+          blocks[index].promptLoads[expert] += routedIn[expert] == serial;
       ++use.loads;
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
-    } else if (pending.empty()) {
-      // An earlier round staged every expert.
+    } else if (pending.empty() && ahead.block == index + 1) {
+      // An earlier round staged every expert, and the next block's are being read.
       return;
     }
     if (ahead.batch) readers->halt(*ahead.batch);
@@ -1103,16 +1117,17 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
       planAhead(index, waitingExperts, use);
       return;
     }
-    // A long chunk's next block is read by readBlockAhead.
-    if (predicted) {
+    // A round that leaves fewer places than the last read-ahead filled leaves the next block to the round after it,
+    // which finds every place free.
+    if (nextStreams(index) && (round + 1 == rounds || places.count - staged.size() >= ahead.whole)) {
       std::vector<uint32_t> experts;
-      for (const uint32_t expert : predictedExperts(rows, routed)) {
+      for (const uint32_t expert : likelyExperts(index + 1, rows, routed)) {
         if (blocks[index + 1].slot[expert] != kNoSlot) continue;
         experts.push_back(expert);
         // Further guesses compete with demand reads on decode.
         if (loadUse == LoadUse::Decode) break;
       }
-      planAhead(index + 1, experts, use);
+      planAhead(index + 1, experts, use, cycleLoad(rows) ? kAheadPieceBytes : kPrefillPieceBytes);
     }
   } catch (const std::exception &error) {
     abandon();
@@ -1121,17 +1136,6 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     throw;
   }
   publish();
-}
-
-void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
-  std::lock_guard lock(mutex);
-  requireWorking();
-  std::ranges::fill(taken, uint8_t{0});
-  std::vector<uint32_t> experts;
-  for (uint32_t expert = 0; expert < shape.experts; ++expert)
-    if (blocks[index].slot[expert] == kNoSlot) experts.push_back(expert);
-  planAhead(index, experts, counters.uses[static_cast<size_t>(use)],
-            use == LoadUse::Prefill ? kPrefillPieceBytes : kAheadPieceBytes);
 }
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
@@ -1144,7 +1148,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.checks = std::move(streamed.checks);
   for (uint32_t block = 0; block < streamed.blocks.size(); ++block)
     impl.blocks.push_back(
-        {.experts = std::move(streamed.blocks[block]), .slot = std::vector<uint32_t>(shape.experts, kNoSlot)});
+        {.experts = std::move(streamed.blocks[block]), .slot = std::vector<uint32_t>(shape.experts, kNoSlot),
+         .promptLoads = std::vector<uint32_t>(shape.experts)});
   const uint32_t blocks = static_cast<uint32_t>(impl.blocks.size());
   const uint64_t minimum = storeBytesOf(geometry, blocks, shape, false);
   if (options.memoryBytes < minimum)
@@ -1324,8 +1329,8 @@ ExpertStore::~ExpertStore() = default;
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
 uint32_t ExpertStore::commandLoads() const noexcept {
-  // A buffer a round, one beside the first and one that reads ahead (addLoad), and 32 for the command's other steps.
-  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
+  // A buffer a round and one beside the first (addLoad), and 32 for the command's other steps.
+  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 1);
 }
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
@@ -1369,9 +1374,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   const uint64_t routable = impl.routable(rows);
   const uint32_t rounds = impl.rounds(rows);
   const bool cycle = Impl::cycleLoad(rows);
-  const bool predicted = cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
   Impl::RoutedRows routed;
-  if (predicted) {
+  if (cycle && impl.nextStreams(block)) {
     // Only prompts of more than a chunk's rows take more than one step.
     if (parts.size() != 1) throw std::invalid_argument("an expert load that predicts serves one step");
     const ops::MoeBuffers &step = *parts.front().buffers;
@@ -1395,8 +1399,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // grouping's copy of the slot table.
   for (uint32_t round = 0; round < rounds; ++round) {
     graph.host(
-        [impl = impl_, block, use, rows, predicted, tiles, round, rounds, routed] {
-          impl->load(block, use, rows, predicted, tiles, round, rounds, routed);
+        [impl = impl_, block, use, rows, tiles, round, rounds, routed] {
+          impl->load(block, use, rows, tiles, round, rounds, routed);
         },
         timed, gpu, startAhead, round ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
@@ -1404,10 +1408,6 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
                             metal::IndirectGrid{impl.grid, 0});
   }
-  // A long chunk routes nearly every expert of the next block too.
-  if (impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
-    graph.host([impl = impl_, block, use] { impl->readBlockAhead(block + 1, use); }, timed,
-               metal::HostStepGpu::Idle, startAhead);
 }
 
 bool ExpertStore::whole() const {

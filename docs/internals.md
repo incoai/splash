@@ -490,7 +490,10 @@ Runtime admission counts the images exactly once (`streamableWeights`, which
 the runtime oracle and `weight-digests` use too). Before loading, startup
 refuses a model whose images, with the pipeline and runtime reserves, one
 lane's state, the KV runway and any disk tier state staging, exceed the hard
-budget, so a model that can never fit is not loaded.
+budget, so a model that can never fit is not loaded. A `--max-context` past what
+the plan holds is refused there too where the model loads whole and keeps its KV
+in memory, elsewhere after the load, once its stores hold whole slots and the
+files of its KV are open.
 
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
@@ -2057,8 +2060,11 @@ in bf16 up to 16 rows, 115 ms against 127 at 32, 137 against 232 at 64 and 262 a
 
 What `auto` moves against bf16 ([activation precision](server.md#activation-precision)): over 24 prompts of 340 to 30K
 tokens the true tokens stay as likely on Qwen4-35B-A3B UD-Q4_K_M (NLL +0.003 +- 0.007, 1.35 times the KL of another cut
-of a bf16 prefill), as in answers after 16K to 98K (-0.0015 +- 0.002 over 117 windows of 512 tokens, 1.17 times) and on
-its UD-IQ2_M after 4K to 24K (-0.0006 +- 0.002 over 60, 1.18 times), and on Muse Glimmer INT4-Q4_K (+0.0006 +- 0.0047),
+of a bf16 prefill), as in answers after 16K to 98K (-0.0015 +- 0.002 over 117 windows of 512 tokens, 1.17 times), there
+on its MLX 4-bit and UD-Q2_K_XL files too (-0.0021 +- 0.0024, 1.19 times, and -0.0003 +- 0.0016, 1.23 times) and on its
+UD-IQ2_M after 4K to 24K (-0.0006 +- 0.002 over 60, 1.18 times); on Qwen3.8-Flash-Next UD-Q2_K_XL, which runs the experts
+of 22 of its 48 layers in INT8, after 4K to 24K (-0.0006 +- 0.0036 over 66, 1.14 times); on Flint UD-Q4_K_XL after 4K to
+49K (+0.0014 +- 0.0079 over 117, 1.26 times); and on Muse Glimmer INT4-Q4_K (+0.0006 +- 0.0047),
 whose KL on the three of 14K to 30K is 2.0e-3 to 2.8e-2. Bf16's own KL in that table is of a prefill cut elsewhere, on
 that GGUF one that ends 64 tokens sooner. On Muse Glimmer IQ3_XXS the median KL is 1.6e-3, bf16's own 0.6e-3, and the
 NLL +0.005 +- 0.014. Rounding while the INT4 writes too takes the KL's geometric mean over 21 windows from 1.6e-3 to
@@ -2128,8 +2134,8 @@ other formats keep bf16 activations, and Apple9 runs none of the int8 tiles. Wit
 every chunk's experts run the bf16 passes, bit for bit. On Qwen4-35B-A3B UD-Q4_K_M they add no rounding that shows: after
 prompts of up to 24K tokens all of `auto`'s together moves the next token 1.20 times as far as another cut of a bf16
 prefill does (KL, 24 windows), 1.21 times with the experts in bf16, and on Qwen3.6-35B-A3B UD-Q4_K_M about 1.4 times
-(19 prompts of up to 6.4K tokens); no other model's GGUF experts were measured so, those of Qwen3.5-122B-A10B, Flint and
-Qwen3.8-Flash-Next, which take them by default, included. MLX's 4-bit experts: against
+(19 prompts of up to 6.4K tokens). Flint's and Qwen3.8-Flash-Next's were measured with the rest of
+[`auto`](#auto-against-bf16), Qwen3.5-122B-A10B's not. MLX's 4-bit experts: against
 1.7.0, whose dense projections already round, the next-token KL over 96 prefixes of six greedy
 transcripts is 1.3e-3 (the same prefixes scored four at a time: 6.9e-4), the most likely token
 unchanged at every prefix; at 2K and 32K tokens of real text it is about that of a cache hit against

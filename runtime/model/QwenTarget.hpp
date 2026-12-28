@@ -643,7 +643,6 @@ protected:
   void addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear, const ops::NormWeights &finalNorm,
                          metal::MetalBuffer hidden, metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
                          uint32_t rows, ops::LinearScratch scratch, const ops::HeadRanks &ranks = {}) const;
-  // `prepared` describes the layout `input` was written in. Rows past one plan's most run in several passes.
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                ops::PreparedInput prepared, const ops::HeadRanks &ranks = {}) const;

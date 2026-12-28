@@ -260,7 +260,8 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
         self.assertTrue(upstream._lacks_tower(chosen, record))
         text = selection(self.root, repo, language_only=True)
         self.assertFalse(upstream._lacks_tower(text, record))
-        record["tower_sources"] = families.TOWER_SOURCES
+        # As 1.9.2 recorded it, whose Muse Glimmer and Inkling 2 towers read as much.
+        record["tower_sources"] = 2
         self.assertFalse(upstream._lacks_tower(chosen, record))
 
     def test_local_files_install_its_publisher_s_projector(self):

@@ -339,9 +339,6 @@ inline constexpr uint32_t quant_plane_bytes(uint32_t id) {
                                : kQuantFormats[format].plane0_bytes + kQuantFormats[format].plane1_bytes;
 }
 inline constexpr bool quant_wide_format(uint32_t format) { return quant_plane_bytes(format) >= 32u; }
-inline constexpr bool quant_four_bits(uint32_t format) {
-  return 2 * kQuantFormats[format].block_bytes >= kQuantFormats[format].block_elements;
-}
 
 // Index of (row, block) in a tiled plane; `blocks` counts a row's groups, or its meta units in the meta plane.
 inline constexpr uint64_t quant_tile_index(uint32_t row, uint32_t block, uint32_t blocks) {
