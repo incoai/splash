@@ -39,7 +39,7 @@ constexpr uint64_t kPrefillPieceBytes = 1 << 20;
 constexpr unsigned kAheadReaders = 4;
 // Rows of one staging round (Impl::cycleLoad).
 constexpr uint32_t kCycleRows = 32;
-// Experts an idle store reads at once, of the block that lacks the most: a chunk that goes takes a few of every block.
+// Experts an idle store reads at once, of the block lowest in resident experts per pass.
 constexpr uint32_t kFillExperts = 8;
 // From so many streamed sizes on a long chunk's guests take half its staging, and its loads twice the rounds. Files of
 // 4, 6 and 8 gain by it; with two or three a store of a slot for every expert loses, as do 8K tokens on M4 and M5 Pro.
@@ -296,6 +296,7 @@ struct ExpertStore::Impl {
   };
   struct Block final {
     uint32_t size = 0;
+    uint32_t passes = 1;
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // kNoSlot when not resident
     std::vector<uint32_t> promptLoads; // that routed each expert
@@ -946,7 +947,8 @@ void ExpertStore::Impl::fillBlock(uint32_t index) {
   const std::span<const MoeTileDescriptor> tiles = absent;
   ExpertStoreStats::Use use;
   staged.clear();
-  route(index, {&tiles, 1}, true, 0, use);
+  // Idle fill populates T1 rather than Scan so subsequent long prefills do not displace it first.
+  route(index, {&tiles, 1}, false, 0, use);
   stage(index, places.count, places.count, use, false);
   metal::CommandGraph graph;
   ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load,
@@ -1158,7 +1160,9 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
           throw std::runtime_error("a MoE block's tiles are out of bounds");
         partTiles.push_back({descriptors, counted->tiles});
       }
-      route(index, partTiles, longChunk(rows), guested(size, rows) ? geometry.guests : 0, use);
+      // Only long prefill chunks scan; decode steps and short prefills feed ARC's T1/T2.
+      route(index, partTiles, loadUse == LoadUse::Prefill && longChunk(rows),
+            guested(size, rows) ? geometry.guests : 0, use);
       if (loadUse == LoadUse::Prefill)
         for (uint32_t expert = 0; expert < shape.experts; ++expert)
           blocks[index].promptLoads[expert] += routedIn[expert] == serial;
@@ -1510,17 +1514,22 @@ bool ExpertStore::fillFree() {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   if (impl.fillFailed || !impl.mayShrink()) return false;
-  // A block that can take none counts as full.
-  const auto held = [&](const Impl::Block &block) {
-    return impl.sizes[block.size].recycling.freeSlots() ? block.resident : impl.shape.experts;
-  };
-  const auto fewest = std::ranges::min_element(impl.blocks, {}, held);
-  if (held(*fewest) == impl.shape.experts) return false;
+  // Prefer the non-full block with the lowest resident-per-pass share.
+  uint32_t chosen = kNoSlot;
+  for (uint32_t index = 0; index < impl.blocks.size(); ++index) {
+    const Impl::Block &block = impl.blocks[index];
+    if (!impl.sizes[block.size].recycling.freeSlots() || block.resident >= impl.shape.experts) continue;
+    if (chosen == kNoSlot ||
+        uint64_t{block.resident} * impl.blocks[chosen].passes <
+            uint64_t{impl.blocks[chosen].resident} * block.passes)
+      chosen = index;
+  }
+  if (chosen == kNoSlot) return false;
   try {
     impl.retireAhead();
     // The last command's step may yet begin its read-ahead, which abandon() leaves without a pendingBlock.
     impl.plan.block = kNoSlot;
-    impl.fillBlock(static_cast<uint32_t>(fewest - impl.blocks.begin()));
+    impl.fillBlock(chosen);
   } catch (const std::exception &error) {
     impl.abandon();
     impl.fillFailed = true;
@@ -1528,6 +1537,12 @@ bool ExpertStore::fillFree() {
   }
   impl.publish();
   return !impl.fillFailed;
+}
+
+void ExpertStore::setPasses(uint32_t block, uint32_t passes) {
+  if (!passes) throw std::invalid_argument("an expert block's pass count must be positive");
+  std::lock_guard lock(impl_->mutex);
+  impl_->blocks.at(block).passes = passes;
 }
 
 ExpertStoreStats ExpertStore::stats() const {

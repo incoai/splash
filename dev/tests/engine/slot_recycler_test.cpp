@@ -381,6 +381,72 @@ TEST(ClaimsAllocateNothing) {
   require(slots.ghostHits() > 0, "the loads hit no ghost");
 }
 
+// Even while T1 is at or below its target, unpinned Scan slots are evicted before T2 in both replace() and compact().
+TEST(ScansEvictBeforeFrequentAtTarget) {
+  SlotRecycler slots(6);
+  for (uint64_t key = 0; key < 6; ++key) static_cast<void>(slots.claim(key, 1, false));
+  for (uint64_t key = 0; key < 4; ++key) slots.touch(*slots.find(key), 2, false);
+  // Evict 4 and 5 from T1 into B1, then hit B1 three times to raise target_ to 3.
+  static_cast<void>(slots.claim(6, 3, false));
+  static_cast<void>(slots.claim(7, 4, false));
+  static_cast<void>(slots.claim(4, 5, false));
+  static_cast<void>(slots.claim(5, 6, false));
+  static_cast<void>(slots.claim(6, 7, false));
+  require(slots.ghostHits() == 3, "B1 hits did not raise the target");
+  slots.touch(*slots.find(7), 8, false);
+  // T2 holds {2, 3, 4, 5, 6, 7}; a scan claims 100 and 101 in FIFO order while T1 is empty (0 <= target 3).
+  static_cast<void>(slots.claim(100, 9, true));
+  static_cast<void>(slots.claim(101, 9, true));
+  // Pin 100 (refreshing Scan FIFO to [101, 100]); a non-scan miss must evict unpinned Scan slot 101 rather than T2.
+  slots.touch(*slots.find(100), 10, true);
+  static_cast<void>(slots.claim(200, 10, false));
+  require(!slots.find(101) && slots.find(100) && slots.find(200),
+          "a miss with T1 <= target did not evict the unpinned Scan slot");
+  for (const uint64_t key : {4u, 5u, 6u, 7u})
+    require(slots.find(key).has_value(), "a miss evicted T2 while an unpinned Scan slot remained");
+  // compact() with Scan = [100] and T1 = [200] (count 1 <= target 3) evicts Scan slot 100 before T2.
+  slots.compact(5, [](uint32_t) {}, [](uint32_t, uint32_t) {});
+  require(!slots.find(100) && slots.find(200), "compact() did not evict the Scan slot before T2");
+  for (const uint64_t key : {4u, 5u, 6u, 7u})
+    require(slots.find(key).has_value(), "compact() evicted T2 while a Scan slot remained");
+  // With Scan empty and T1 = [200] (count 1 <= target 3), compact() evicts T2's oldest (4) and keeps 200.
+  slots.compact(4, [](uint32_t) {}, [](uint32_t, uint32_t) {});
+  require(!slots.find(4) && slots.find(200), "compact() evicted non-scan T1 below target before T2");
+  for (const uint64_t key : {5u, 6u, 7u})
+    require(slots.find(key).has_value(), "compact() evicted the wrong T2 key");
+}
+
+// FIFO Scan retains the trailing looped window across passes, refreshes FIFO on scan touches, and leaves no ghosts.
+TEST(ScanFifoRetainsLoopedWindow) {
+  Arena arena(18);
+  // Pass 0 across prefix blocks 0..5 and 16 looped blocks 6..21 (22 blocks total in 18 slots).
+  for (uint64_t block = 0; block <= 21; ++block) static_cast<void>(arena.route({block}, true));
+  require(arena.order.ghosts() == 0, "scan evictions left ghosts");
+  // Pass 1 across looped blocks 6..21 hits 100% of them in Scan and refreshes their FIFO order past blocks 4..5.
+  uint32_t pass1Hits = 0;
+  for (uint64_t block = 6; block <= 21; ++block) pass1Hits += arena.route({block}, true);
+  require(pass1Hits == 16, "FIFO Scan did not retain all 16 looped blocks for pass 1: " + std::to_string(pass1Hits));
+  // Pass 2 across looped blocks 6..21 hits 100% as well.
+  uint32_t pass2Hits = 0;
+  for (uint64_t block = 6; block <= 21; ++block) pass2Hits += arena.route({block}, true);
+  require(pass2Hits == 16, "FIFO Scan did not retain all 16 looped blocks for pass 2: " + std::to_string(pass2Hits));
+  // Tail blocks 22 and 23 evict untouched prefix blocks 4 and 5 rather than any refreshed looped block 6..21.
+  for (uint64_t block = 22; block < 24; ++block) static_cast<void>(arena.route({block}, true));
+  require(!arena.order.find(4) && !arena.order.find(5), "FIFO Scan did not evict the oldest untouched prefix blocks");
+  for (uint64_t block = 6; block <= 21; ++block)
+    require(arena.order.find(block).has_value(), "tail scans evicted a refreshed looped block");
+  // Straight and stepwise compaction over Scan slots retain the same newest Scan window.
+  Arena once(18), steps(18);
+  for (Arena *a : {&once, &steps})
+    for (uint64_t block = 0; block < 18; ++block) static_cast<void>(a->route({block}, true));
+  once.compact(6);
+  for (const uint32_t target : {14u, 10u, 6u}) steps.compact(target);
+  for (uint64_t block = 12; block < 18; ++block)
+    require(once.order.find(block).has_value() && steps.order.find(block).has_value(),
+            "compaction over Scan did not keep the newest FIFO scan keys");
+  require(once.order.ghosts() == 0 && steps.order.ghosts() == 0, "compacting Scan left ghosts");
+}
+
 } // namespace
 
 int main(int argc, char **argv) { return splash::test::runTests("slot-recycler", argc, argv); }

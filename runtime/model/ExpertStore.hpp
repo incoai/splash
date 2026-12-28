@@ -63,6 +63,8 @@ public:
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a
   // load that routes the expert repeats and reports.
   [[nodiscard]] bool fillFree();
+  // Passes a token runs over `block`, weighting fillFree(); defaults to 1.
+  void setPasses(uint32_t block, uint32_t passes);
   [[nodiscard]] ExpertStoreStats stats() const;
   // Source bytes read by loads, as the last round published them; any thread, never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;
