@@ -181,6 +181,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
+    } else if (option == "--expert-route-margin") {
+      double margin = 0.0;
+      if (!parseFinite(value, margin) || margin < 0.0 || margin > 2.0)
+        throw UsageError("--expert-route-margin requires a number in [0, 2]");
+      resources.expertRouteMargin = static_cast<float>(margin);
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))

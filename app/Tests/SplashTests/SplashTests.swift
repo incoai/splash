@@ -208,11 +208,11 @@ struct ServeSettingsTests {
         #expect(settings.differs(from: other, model: "a/b", family: .unknown))
         // The card leaves them out, and the bands of parts left empty.
         #expect(LaunchOptions.options(.memory, for: Self.flint).map(\.flag)
-            == ["--weights", "--kv-format", "--expert-memory", "--expert-file-cache"])
+            == ["--weights", "--kv-format", "--expert-memory", "--expert-file-cache", "--expert-route-margin"])
         // Weights is kept only for a model some of whose weights Auto would load otherwise.
         for quantizable in [false, nil] as [Bool?] {
             #expect(LaunchOptions.options(.memory, for: Self.flint.weights(quantizable: quantizable)).map(\.flag)
-                == ["--kv-format", "--expert-memory", "--expert-file-cache"])
+                == ["--kv-format", "--expert-memory", "--expert-file-cache", "--expert-route-margin"])
             #expect(ServeSettings(values: ["--weights": "auto"], apiKey: "k")
                 .usable(by: Self.flint.weights(quantizable: quantizable)).values.isEmpty)
         }

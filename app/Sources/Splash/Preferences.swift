@@ -376,8 +376,8 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// with; nil for a family not known, whose models take int8 and bf16.
     var kvFormats: [String]?
 
-    // Offer the Loop download and file caches only after identifying a compatible family.
-    static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--ple-file-cache"])
+    // Offer the Loop download, file caches and route margin only after identifying a compatible family.
+    static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--expert-route-margin", "--ple-file-cache"])
 
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts", towerSources = "tower_sources"
@@ -529,6 +529,17 @@ extension LaunchOption {
             flag: "--expert-file-cache", title: "Expert file cache",
             help: "Caching expert weights during generation can speed up repeated SSD reads. \(fileCacheMemory)",
             section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
+            requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
+        LaunchOption(
+            flag: "--expert-route-margin", title: "Expert route margin",
+            help: "Allows generation routing to prefer a resident expert in the lower half of top-k when router scores differ by less than this margin, keeping unbiased router weights.",
+            section: .memory,
+            kind: .choice(standard: "Off", choices: [("0.15", "0.15"), ("0.25", "0.25"), ("0.5", "0.5")],
+                          custom: Value(prompt: "0.25", message: "A number from 0 to 2, such as 0.25.",
+                                        parse: { text in
+                                            let value = text.trimmingCharacters(in: .whitespaces)
+                                            return Double(value).map { $0.isFinite && (0...2).contains($0) } == true ? value : nil
+                                        })),
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
