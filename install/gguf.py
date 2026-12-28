@@ -226,17 +226,6 @@ def derived_files(target, vision=None):
 
 
 def tokenizer_files(metadata):
-    from tokenizers import (
-        AddedToken,
-        Regex,
-        Tokenizer,
-        decoders,
-        normalizers,
-        pre_tokenizers,
-        processors,
-    )
-    from tokenizers import models as token_models
-
     if (
         metadata.require("tokenizer.ggml.model", str) != "gpt2"
         or (
@@ -255,7 +244,6 @@ def tokenizer_files(metadata):
             "unsupported GGUF tokenizer profile; expected gpt2/"
             + " or gpt2/".join(TOKENIZER_PROFILES)
         )
-    patterns, nfc, ignore_merges = profile
     tokens = metadata.require("tokenizer.ggml.tokens", list)
     types = metadata.require("tokenizer.ggml.token_type", list)
     merges = metadata.require("tokenizer.ggml.merges", list)
@@ -271,8 +259,6 @@ def tokenizer_files(metadata):
         )
     ):
         raise ModelError("invalid or unsupported GGUF tokenizer vocabulary")
-    if not set(pre_tokenizers.ByteLevel.alphabet()) <= set(tokens):
-        raise ModelError("GGUF byte-level tokenizer is missing byte tokens")
     pairs = []
     for merge in merges:
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
@@ -285,16 +271,77 @@ def tokenizer_files(metadata):
     add_bos = metadata.values.get(key, False)
     if type(add_bos) is not bool:
         raise ModelError("invalid GGUF metadata: " + key)
+    template = metadata.require("tokenizer.chat_template", str)
+    if not template.strip():
+        raise ModelError("GGUF chat template is empty")
+    bos = None
+    if add_bos:
+        # The server encodes a rendered chat without the special tokens, so its template
+        # must write the BOS, by name: Flint's holds the text only to strip it.
+        bos = special_token(metadata, "bos")
+        if "bos_token" not in template:
+            raise ModelError(
+                "GGUF header inserts its BOS (tokenizer.ggml.add_bos_token) and "
+                "its chat template does not name bos_token"
+            )
+    # Each added token's index -> whether it is special.
+    added = {
+        index: kind == CONTROL_TOKEN
+        for index, kind in enumerate(types)
+        if kind in (CONTROL_TOKEN, USER_DEFINED_TOKEN)
+    }
+
+    def special_text(name, *, optional=False):
+        index = special_token(metadata, name, optional=optional)
+        return None if index is None else tokens[index]
+
+    return {
+        **byte_level_tokenizer(
+            tokens,
+            pairs,
+            profile,
+            added=added,
+            named={
+                "bos_token": special_text("bos", optional=True),
+                "eos_token": special_text("eos"),
+                "pad_token": special_text("padding", optional=True),
+            },
+            length=metadata.positive(text_architecture(metadata) + ".context_length"),
+            bos=bos,
+        ),
+        "tokenizer/chat_template.jinja": template.encode(),
+    }
+
+
+def byte_level_tokenizer(tokens, merges, profile, *, added, named, length, bos=None):
+    """tokenizer.json and tokenizer_config.json, by assembly path, of a byte-level BPE
+    tokenizer of one of TOKENIZER_PROFILES. added: each added token's index -> whether
+    it is special; named: the texts of the tokens tokenizer_config.json names; bos: the
+    index of the one an encoding begins with."""
+    from tokenizers import (
+        AddedToken,
+        Regex,
+        Tokenizer,
+        decoders,
+        normalizers,
+        pre_tokenizers,
+        processors,
+    )
+    from tokenizers import models as token_models
+
+    patterns, nfc, ignore_merges = profile
+    if not set(pre_tokenizers.ByteLevel.alphabet()) <= set(tokens):
+        raise ModelError("the byte-level tokenizer is missing byte tokens")
     try:
         backend = Tokenizer(
             token_models.BPE(
                 {t: i for i, t in enumerate(tokens)},
-                pairs,
+                merges,
                 ignore_merges=ignore_merges,
             )
         )
     except Exception as error:
-        raise ModelError("invalid GGUF BPE vocabulary or merges") from error
+        raise ModelError("invalid BPE vocabulary or merges") from error
     if nfc:
         backend.normalizer = normalizers.NFC()
     backend.pre_tokenizer = pre_tokenizers.Sequence(
@@ -308,18 +355,7 @@ def tokenizer_files(metadata):
             ),
         ]
     )
-    template = metadata.require("tokenizer.chat_template", str)
-    if not template.strip():
-        raise ModelError("GGUF chat template is empty")
-    if add_bos:
-        # The server encodes a rendered chat without the special tokens, so its template
-        # must write the BOS, by name: Flint's holds the text only to strip it.
-        bos = special_token(metadata, "bos")
-        if "bos_token" not in template:
-            raise ModelError(
-                "GGUF header inserts its BOS (tokenizer.ggml.add_bos_token) and "
-                "its chat template does not name bos_token"
-            )
+    if bos is not None:
         # Named `bos`, as the post-processor reads a name up to a space or a colon.
         backend.post_processor = processors.TemplateProcessing(
             single="bos:0 $A:0",
@@ -330,32 +366,17 @@ def tokenizer_files(metadata):
             add_prefix_space=False, use_regex=False, trim_offsets=False
         )
     backend.decoder = decoders.ByteLevel()
-    # Each added token's index -> whether it is special.
-    added = {
-        index: kind == CONTROL_TOKEN
-        for index, kind in enumerate(types)
-        if kind in (CONTROL_TOKEN, USER_DEFINED_TOKEN)
-    }
     backend.add_tokens(
         [
             AddedToken(tokens[index], normalized=False, special=is_special)
             for index, is_special in added.items()
         ]
     )
-
-    def special_text(name, *, optional=False):
-        index = special_token(metadata, name, optional=optional)
-        return None if index is None else tokens[index]
-
     config = {
         "tokenizer_class": "TokenizersBackend",
-        "model_max_length": metadata.positive(
-            text_architecture(metadata) + ".context_length"
-        ),
+        "model_max_length": length,
         "clean_up_tokenization_spaces": False,
-        "bos_token": special_text("bos", optional=True),
-        "eos_token": special_text("eos"),
-        "pad_token": special_text("padding", optional=True),
+        **named,
         "added_tokens_decoder": {
             str(index): {
                 "content": tokens[index],
@@ -371,7 +392,6 @@ def tokenizer_files(metadata):
     return {
         "tokenizer/tokenizer.json": backend.to_str().encode(),
         "tokenizer/tokenizer_config.json": models.json_bytes(config),
-        "tokenizer/chat_template.jinja": template.encode(),
     }
 
 

@@ -98,9 +98,9 @@ def profile_builtin() -> list[list[list[int]]]:
     return [[chats[name][part] for part in PROFILE_PARTS] for name in names]
 
 
-def render_text(tokenizer, text: str) -> str:
+def render_text(tokenizer, text: str, template: str | None = None) -> str:
     """One user message of text with thinking off, rendered as a chat
-    request's prompt is."""
+    request's prompt is: by template, or where it is None, the tokenizer's."""
     from server.chat_templates import render_chat_template, template_options
 
     return render_chat_template(
@@ -108,6 +108,7 @@ def render_text(tokenizer, text: str) -> str:
         [{"role": "user", "content": text}],
         {
             "tokenize": False,
+            **({} if template is None else {"chat_template": template}),
             **template_options(
                 reasoning_effort="none",
                 preserve_thinking=None,
@@ -125,49 +126,52 @@ def encode(tokenizer, text: str) -> list[int]:
     return tokenizer(tokenizable(text), add_special_tokens=False)["input_ids"]
 
 
-def render(tokenizer, text: str) -> list[int]:
+def render(tokenizer, text: str, template: str | None = None) -> list[int]:
     """One user message of text with thinking off, rendered and encoded as a
     chat request's prompt is."""
-    return encode(tokenizer, render_text(tokenizer, text))
+    return encode(tokenizer, render_text(tokenizer, text, template))
 
 
-def profile_tokens(tokenizer) -> list[list[int]]:
+def profile_tokens(tokenizer, template: str | None = None) -> list[list[int]]:
     """decode-profile's chat tokens in the tokenizer's model, PROFILE_PARTS:
     the chat request's rendering before the user's text and after it, each
     encoded, PROFILE_SENTENCE encoded alone, and the counting request."""
-    rendered = render_text(tokenizer, _USER_TEXT)
+    rendered = render_text(tokenizer, _USER_TEXT, template)
     if rendered.count(_USER_TEXT) != 1:
         raise ValueError("the chat template does not render the user's text once")
     header, assistant = rendered.split(_USER_TEXT)
-    if render_text(tokenizer, TEXTS[0]) != header + TEXTS[0] + assistant:
+    if render_text(tokenizer, TEXTS[0], template) != header + TEXTS[0] + assistant:
         raise ValueError("the chat template does not render the user's text as it is")
     return [
         encode(tokenizer, header),
         encode(tokenizer, PROFILE_SENTENCE),
         encode(tokenizer, assistant),
-        render(tokenizer, TEXTS[0]),
+        render(tokenizer, TEXTS[0], template),
     ]
 
 
 def model_tokenizer(model_root: Path):
-    """The tokenizer and chat template a server of the model at model_root
-    loads."""
+    """The tokenizer a server of the model at model_root loads, and its
+    family's own chat template; None where the tokenizer's serves."""
+    from install import assembly
     from server.tokenization import load_tokenizer
 
-    return load_tokenizer(model_root / "tokenizer")
+    family = assembly.family(model_root)
+    template = family.chat_format.template if family else None
+    return load_tokenizer(model_root / "tokenizer"), template
 
 
 def model_prompts(model_root: Path) -> list[list[int]]:
     """TEXTS in the tokens of the model at model_root, by the tokenizer and
     chat template a server of it loads."""
-    tokenizer = model_tokenizer(model_root)
-    return [render(tokenizer, text) for text in TEXTS]
+    tokenizer, template = model_tokenizer(model_root)
+    return [render(tokenizer, text, template) for text in TEXTS]
 
 
 def model_profile_tokens(model_root: Path) -> list[list[int]]:
     """decode-profile's chat tokens in the tokens of the model at
     model_root."""
-    return profile_tokens(model_tokenizer(model_root))
+    return profile_tokens(*model_tokenizer(model_root))
 
 
 def profile_options(model_root: Path, path: Path) -> list[str]:

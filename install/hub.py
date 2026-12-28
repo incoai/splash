@@ -94,6 +94,7 @@ def _no_proxy_entry(entry):
 UNLINKED_FILES = {
     "manifest.json",
     "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
     "preprocessor_config.json",
     "processor_config.json",
     ".DS_Store",

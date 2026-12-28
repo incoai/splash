@@ -2719,24 +2719,26 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
         "its other calls as BF16 rows");
 }
 
-// The converter's file and oQ's MLX conversion of one target write the same images, a head's updates side by side as
-// oQ's rows lie, and load its blocks.
+// The converter's file, oQ's MLX conversion and Mistral's release of one target write the same images, a head's updates
+// side by side as the checkpoints' rows lie, and load its blocks.
 void checkNemoChonk(MetalBackend &backend, const std::filesystem::path &directory) {
   using Names = splash::test::NemoChonkFixtureNames;
   const model::NemoChonkLayout g{splash::test::nemoChonkFixtureSizes()};
   const auto root = [&](Names names) { return directory / ("nemochonk-" + std::to_string(int(names))); };
-  for (const Names names : {Names::Gguf, Names::OQ}) splash::test::writeNemoChonkFixture(root(names), names);
+  for (const Names names : {Names::Gguf, Names::OQ, Names::Release})
+    splash::test::writeNemoChonkFixture(root(names), names);
   const model::OpenGguf gguf(model::findTargetGgufs(root(Names::Gguf)));
-  const model::SafetensorsCheckpoint checkpoint(root(Names::OQ));
+  const model::SafetensorsCheckpoint checkpoint(root(Names::OQ)), release(root(Names::Release));
   for (const model::gguf::Float16Weights weights :
        {model::gguf::Float16Weights::Published, model::gguf::Float16Weights::Q8_0}) {
     // The experts, which no two containers hold in one format here, stay out of the images.
     const model::gguf::PlanOptions options = model::readingValues({.streamExperts = true, .weights = weights});
     const std::vector<std::string> converted =
         digestsOf(backend, model::ggufTargetPlan(g).images(gguf.file(), options));
-    check(digestsOf(backend, model::safetensorsTargetPlan(g).images(checkpoint, options).images) == converted,
-          std::string("a NemoChonk checkpoint by oQ's names writes its GGUF's images") +
-              (weights == model::gguf::Float16Weights::Q8_0 ? " under --weights auto" : " as published"));
+    for (const auto &[source, named] : {std::pair{&checkpoint, "oQ's"}, std::pair{&release, "its release's"}})
+      check(digestsOf(backend, model::safetensorsTargetPlan(g).images(*source, options).images) == converted,
+            std::string("a NemoChonk checkpoint by ") + named + " names writes its GGUF's images" +
+                (weights == model::gguf::Float16Weights::Q8_0 ? " under --weights auto" : " as published"));
   }
 
   model::WeightImages images(backend, "fixture");
@@ -2770,12 +2772,15 @@ void checkNemoChonk(MetalBackend &backend, const std::filesystem::path &director
   };
   const model::ExpertStoreOptions experts{.memoryBytes = 256 << 20,
                                           .readers = std::make_shared<model::SsdReaders>(model::kSsdReaders)};
-  model::WeightImages storeImages(backend, "fixture"), checkpointImages(backend, "fixture");
+  model::WeightImages storeImages(backend, "fixture"), checkpointImages(backend, "fixture"),
+      releaseImages(backend, "fixture");
   check(streams(model::GgufTargetLoader(backend, storeImages, model::findTargetGgufs(root(Names::Gguf)),
                                         model::ggufTargetPlan(g), {}, experts)) &&
             streams(model::SafetensorsTargetLoader(backend, checkpointImages, root(Names::OQ),
+                                                   model::safetensorsTargetPlan(g), {}, experts)) &&
+            streams(model::SafetensorsTargetLoader(backend, releaseImages, root(Names::Release),
                                                    model::safetensorsTargetPlan(g), {}, experts)),
-        "NemoChonk target: a store of its experts, from a GGUF and from a checkpoint");
+        "NemoChonk target: a store of its experts, from a GGUF, a checkpoint and a release");
   // The rows a streamed token table stages are those of the table as it loads.
   const auto sameRows = [&](auto &&loaded, auto &&streamed) {
     const model::NemoChonkWeights whole = model::loadTargetWeights(backend, g, loaded),

@@ -1,6 +1,7 @@
 #pragma once
 
-// A small NemoChonk target of seeded values, as llama.cpp's converter and oQ's MLX conversion write it.
+// A small NemoChonk target of seeded values, as llama.cpp's converter, oQ's MLX conversion and Mistral's release write
+// it.
 
 #include "GgufFixtures.hpp"
 #include "TestCheckpoint.hpp"
@@ -44,8 +45,10 @@ namespace splash::test {
 }
 static_assert(nemoChonkFixtureSizes().valid());
 
-// A GGUF's, or oQ's, with fused projections, a head's updates side by side and logits.
-enum class NemoChonkFixtureNames : uint8_t { Gguf, OQ };
+// A GGUF's; oQ's, with fused projections, a head's updates side by side and logits; or the release's, which has oQ's
+// values in modules of their own, an expert's too, all but the routers' biases in BF16, and numbers its layers by
+// sublayer.
+enum class NemoChonkFixtureNames : uint8_t { Gguf, OQ, Release };
 
 // The formats of the experts' up and down matrices in a GGUF: two mixtures share theirs, so that they stream. The
 // checkpoints hold MXFP4.
@@ -74,20 +77,23 @@ public:
     const uint64_t hidden = g_.hiddenSize;
     for (uint32_t block = 0; block < g_.layers; ++block) {
       const std::string layer = "layers." + std::to_string(block) + ".";
-      prefix_ = {"blk." + std::to_string(block) + ".", "language_model.model." + layer};
-      factors({"hc_attn_read", "attention_wide_residual.read_logit"}, 0.0, 1.0);
-      norm({"attn_norm.weight", "input_layernorm.weight"}, hidden);
+      const auto sublayer = [](uint32_t number) { return "layers." + std::to_string(number) + "."; };
+      prefix_ = {"blk." + std::to_string(block) + ".", "language_model.model." + layer, sublayer(g_.sublayer(block))};
+      factors({"hc_attn_read", "attention_wide_residual.read_logit", "attention_connection.reader.read_logit"}, 0.0,
+              1.0);
+      norm({"attn_norm.weight", "input_layernorm.weight", "attention_norm.weight"}, hidden);
       if (g_.isFullAttentionLayer(block)) attention();
       else deltaProduct();
-      write("hc_attn", "attention_wide_residual");
+      write("hc_attn", "attention_wide_residual", "attention_connection");
+      if (g_.dense(block)) prefix_.back() = sublayer(g_.sublayer(block) + 1);
       if (g_.mixes(block) || g_.dense(block)) ffn(block);
     }
-    prefix_ = {"", "language_model.model."};
-    factors({"hc_head_read", "wide_residual_readout.read_logit"}, 0.0, 1.0);
-    norm({"output_norm.weight", "norm.weight"}, hidden);
-    matrix({"token_embd", "embed_tokens"}, g_.vocabularySize, hidden, 1.0F);
-    prefix_ = {"", "language_model."};
-    matrix({"output", "lm_head"}, g_.vocabularySize, hidden);
+    prefix_ = {"", "language_model.model.", ""};
+    factors({"hc_head_read", "wide_residual_readout.read_logit", "wide_residual_readout.read_logit"}, 0.0, 1.0);
+    norm({"output_norm.weight", "norm.weight", "norm.weight"}, hidden);
+    matrix({"token_embd", "embed_tokens", "tok_embeddings"}, g_.vocabularySize, hidden, 1.0F);
+    prefix_ = {"", "language_model.", ""};
+    matrix({"output", "lm_head", "output"}, g_.vocabularySize, hidden);
   }
   // A GGUF's trunk in kNemoChonkTrunkFormats, of random values.
   void mixFormats() {
@@ -153,7 +159,7 @@ public:
 
 private:
   using Values = std::vector<float>;
-  using Names = std::array<std::string, 2>; // by NemoChonkFixtureNames
+  using Names = std::array<std::string, 3>; // by NemoChonkFixtureNames
 
   [[nodiscard]] bool by(NemoChonkFixtureNames names) const noexcept { return names_ == names; }
 
@@ -171,7 +177,7 @@ private:
   }
   // From a head's updates side by side to all heads of one update after another.
   [[nodiscard]] Values byUpdate(const Values &values) const {
-    if (by(NemoChonkFixtureNames::OQ)) return values;
+    if (!by(NemoChonkFixtureNames::Gguf)) return values;
     const uint64_t heads = g_.sizes.deltaHeads, count = values.size() / heads / DELTA_PRODUCT_UPDATES;
     Values result;
     for (uint64_t update = 0; update < DELTA_PRODUCT_UPDATES; ++update)
@@ -185,7 +191,9 @@ private:
   // `shape` as a checkpoint states it; `float32` in a GGUF and in a checkpoint.
   void add(const Names &names, std::vector<uint64_t> shape, const Values &values, std::array<bool, 2> float32) {
     const std::string name = prefix_[size_t(names_)] + names[size_t(names_)];
-    const bool isGguf = by(NemoChonkFixtureNames::Gguf), wide = float32[isGguf ? 0 : 1];
+    const bool isGguf = by(NemoChonkFixtureNames::Gguf),
+               wide = float32[isGguf ? 0 : 1] &&
+                      (!by(NemoChonkFixtureNames::Release) || names.back() == "router_biases");
     std::vector<uint8_t> bytes(values.size() * (wide ? 4 : 2));
     for (size_t i = 0; i < values.size(); ++i) {
       const uint16_t half = gguf_reference::f2bf(values[i]);
@@ -208,10 +216,10 @@ private:
   void norm(const Names &names, uint64_t width, float mean = 1.0F) {
     add(names, {width}, draw(width, 0.25F, mean), {true, false});
   }
-  // offset + factor sigmoid(x), or x in oQ's.
+  // offset + factor sigmoid(x), or x in a checkpoint.
   Values logistic(double offset, double factor) {
     Values values = draw(3, 2.0F, -1.0F);
-    if (!by(NemoChonkFixtureNames::OQ))
+    if (by(NemoChonkFixtureNames::Gguf))
       for (float &value : values) value = float(offset + factor / (1.0 + std::exp(-double{value})));
     return values;
   }
@@ -219,12 +227,13 @@ private:
     names[0] += ".weight";
     add(names, {3}, logistic(offset, factor), {true, true});
   }
-  void write(const std::string &gguf, const std::string &checkpoint) {
+  void write(const std::string &gguf, const std::string &checkpoint, const std::string &release) {
     const Values keep = logistic(0.9, 0.1);
     if (by(NemoChonkFixtureNames::Gguf))
       add({gguf + "_mix.weight"}, {3, 3}, {keep[0], 0, 0, 0, keep[1], 0, 0, 0, keep[2]}, {true, true});
-    else add({"", checkpoint + ".retention_logit"}, {3}, keep, {true, true});
-    factors({gguf + "_write", checkpoint + ".write_logit"}, 0.0, 2.0);
+    else
+      add({"", checkpoint + ".retention_logit", release + ".writer.discount.retention_logit"}, {3}, keep, {true, true});
+    factors({gguf + "_write", checkpoint + ".write_logit", release + ".writer.write_logit"}, 0.0, 2.0);
   }
 
   void deltaProduct() {
@@ -236,27 +245,34 @@ private:
       add({"", "self_attn.wqkv_gate"}, hidden, joined({q, k, v, z}));
       add({"", "self_attn.w_decay_beta"}, hidden, joined({alpha, beta}));
     } else {
-      add({"attn_q"}, hidden, q);
-      add({"attn_k"}, hidden, k);
-      add({"attn_v"}, hidden, v);
-      add({"attn_gate"}, hidden, z);
-      add({"ssm_beta"}, hidden, beta);
-      add({"ssm_alpha"}, hidden, alpha);
+      add({"attn_q", "", "attention.wq"}, hidden, q);
+      add({"attn_k", "", "attention.wk"}, hidden, k);
+      add({"attn_v", "", "attention.wv"}, hidden, v);
+      add({"attn_gate", "", "attention.wo_gate"}, hidden, z);
+      add({"ssm_beta", "", "attention.w_beta"}, hidden, beta);
+      add({"ssm_alpha", "", "attention.w_decay"}, hidden, alpha);
     }
-    const Values taken = joined({draw(queries * taps, 0.5F), byUpdate(draw(keys * taps, 0.5F)),
-                                 byUpdate(draw(values * taps, 0.5F))});
-    std::vector<uint64_t> shape{taken.size() / taps, taps};
-    if (!by(NemoChonkFixtureNames::Gguf)) shape.push_back(1);
-    add({"ssm_conv1d.weight", "self_attn.conv1d.weight"}, shape, taken, {true, false});
+    // The queries', keys' and values' filters.
+    const std::array<Values, 3> filters{draw(queries * taps, 0.5F), byUpdate(draw(keys * taps, 0.5F)),
+                                        byUpdate(draw(values * taps, 0.5F))};
+    if (by(NemoChonkFixtureNames::Release)) {
+      for (size_t part = 0; part < filters.size(); ++part)
+        add({"", "", std::string("attention.") + "qkv"[part] + "_conv1d"}, taps, filters[part]);
+    } else {
+      const Values taken = joined({filters[0], filters[1], filters[2]});
+      std::vector<uint64_t> shape{taken.size() / taps, taps};
+      if (by(NemoChonkFixtureNames::OQ)) shape.push_back(1);
+      add({"ssm_conv1d.weight", "self_attn.conv1d.weight"}, shape, taken, {true, false});
+    }
     // The last head keeps nothing: its decay is 0.
     Values decay = draw(heads, 2.0F, -3.0F);
     decay.back() = 8.0F;
     if (by(NemoChonkFixtureNames::Gguf))
       for (float &value : decay) value = float(-std::exp(double{value}));
-    add({"ssm_a.weight", "self_attn.A_log"}, {heads}, decay, {true, true});
-    add({"ssm_dt.bias", "self_attn.dt_bias"}, {heads}, draw(heads, 1.0F), {true, true});
-    norm({"ssm_norm.weight", "self_attn.o_norm.weight"}, output);
-    matrix({"attn_output", "self_attn.o_proj"}, hidden, output);
+    add({"ssm_a.weight", "self_attn.A_log", "attention.decay.A_log"}, {heads}, decay, {true, true});
+    add({"ssm_dt.bias", "self_attn.dt_bias", "attention.decay.dt_bias"}, {heads}, draw(heads, 1.0F), {true, true});
+    norm({"ssm_norm.weight", "self_attn.o_norm.weight", "attention.o_norm.weight"}, output);
+    matrix({"attn_output", "self_attn.o_proj", "attention.wo"}, hidden, output);
   }
 
   void attention() {
@@ -265,12 +281,12 @@ private:
     if (by(NemoChonkFixtureNames::OQ)) {
       add({"", "self_attn.qkv_proj"}, hidden, joined({q, k, v}));
     } else {
-      add({"attn_q"}, hidden, q);
-      add({"attn_k"}, hidden, k);
-      add({"attn_v"}, hidden, v);
+      add({"attn_q", "", "attention.wq"}, hidden, q);
+      add({"attn_k", "", "attention.wk"}, hidden, k);
+      add({"attn_v", "", "attention.wv"}, hidden, v);
     }
     const auto indexer = [](const std::string &gguf, const std::string &other) -> Names {
-      return {"indexer." + gguf, "self_attn.indexer." + other};
+      return {"indexer." + gguf, "self_attn.indexer." + other, "attention.indexer." + other};
     };
     norm(indexer("q_norm.weight", "q_input_norm.weight"), hidden);
     norm(indexer("q_norm.bias", "q_input_norm.bias"), hidden, 0.0F);
@@ -279,31 +295,32 @@ private:
     norm(indexer("k_norm.weight", "k_norm.weight"), 128);
     norm(indexer("k_norm.bias", "k_norm.bias"), 128, 0.0F);
     matrix(indexer("proj", "weights_proj"), g_.indexerHeads, hidden, 0.0F, true);
-    matrix({"attn_output", "self_attn.o_proj"}, hidden, queries);
+    matrix({"attn_output", "self_attn.o_proj", "attention.wo"}, hidden, queries);
   }
 
   void ffn(uint32_t block) {
     const uint64_t hidden = g_.hiddenSize, latent = g_.sizes.latentSize, experts = g_.experts;
-    factors({"hc_ffn_read", "ffn_wide_residual.read_logit"}, 0.0, 1.0);
-    norm({"ffn_norm.weight", "post_attention_layernorm.weight"}, hidden);
-    write("hc_ffn", "ffn_wide_residual");
+    factors({"hc_ffn_read", "ffn_wide_residual.read_logit", "ffn_connection.reader.read_logit"}, 0.0, 1.0);
+    norm({"ffn_norm.weight", "post_attention_layernorm.weight", "ffn_norm.weight"}, hidden);
+    write("hc_ffn", "ffn_wide_residual", "ffn_connection");
     const bool mixes = g_.mixes(block);
-    const std::string gguf = mixes ? "_shexp" : "", mlp = mixes ? "mlp.shared_experts." : "mlp.";
+    const std::string gguf = mixes ? "_shexp" : "", mlp = mixes ? "mlp.shared_experts." : "mlp.",
+                      release = mixes ? "shared_experts." : "ffn.ffn.";
     const uint64_t width = mixes ? g_.expertIntermediateSize : g_.intermediateSize;
-    matrix({"ffn_up" + gguf, mlp + "w1"}, width, hidden);
-    matrix({"ffn_down" + gguf, mlp + "w2"}, hidden, width);
+    matrix({"ffn_up" + gguf, mlp + "w1", release + "w1"}, width, hidden);
+    matrix({"ffn_down" + gguf, mlp + "w2", release + "w2"}, hidden, width);
     if (!mixes) return;
-    factors({"hc_moe_read", "mlp.shortcut_wide_residual.read_logit"}, 0.0, 1.0);
-    norm({"ffn_pre_exp_norm.weight", "mlp.shortcut_norm.weight"}, hidden);
-    matrix({"ffn_latent_down", "mlp.routed_expert_down_proj"}, latent, hidden);
-    matrix({"ffn_latent_up", "mlp.routed_expert_up_proj"}, hidden, latent);
-    norm({"ffn_routed_norm.weight", "mlp.routed_expert_norm.weight"}, latent);
+    factors({"hc_moe_read", "mlp.shortcut_wide_residual.read_logit", "shortcut_moe_reader.read_logit"}, 0.0, 1.0);
+    norm({"ffn_pre_exp_norm.weight", "mlp.shortcut_norm.weight", "shortcut_moe_pre_norm.weight"}, hidden);
+    matrix({"ffn_latent_down", "mlp.routed_expert_down_proj", "routed_expert_down_proj"}, latent, hidden);
+    matrix({"ffn_latent_up", "mlp.routed_expert_up_proj", "routed_expert_up_proj"}, hidden, latent);
+    norm({"ffn_routed_norm.weight", "mlp.routed_expert_norm.weight", "routed_expert_norm.weight"}, latent);
     // The bias sets experts apart past what their small scores move, so that rounding cannot change a selection.
-    matrix({"ffn_gate_inp", "mlp.gate"}, experts, hidden, 0.1F * std::sqrt(3.0F / float(hidden)), true);
+    matrix({"ffn_gate_inp", "mlp.gate", "gate"}, experts, hidden, 0.1F * std::sqrt(3.0F / float(hidden)), true);
     Values bias(experts);
     for (uint64_t expert = 0; expert < experts; ++expert)
       bias[expert] = 0.125F * float((expert * 37 + block) % experts);
-    add({"exp_probs_b.bias", "mlp.router_biases"}, {experts}, bias, {true, true});
+    add({"exp_probs_b.bias", "mlp.router_biases", "router_biases"}, {experts}, bias, {true, true});
     const auto [up, down] = nemoChonkExpertFormats(block);
     expertMatrices("ffn_up_exps.weight", "w1", up, g_.expertIntermediateSize, latent, 2 * block);
     expertMatrices("ffn_down_exps.weight", "w2", down, latent, g_.expertIntermediateSize, 2 * block + 1);
@@ -331,6 +348,17 @@ private:
       for (uint8_t &byte : codes) byte = uint8_t(rng());
       // A code's magnitude is at most 6.
       const int exponent = 127 + std::ilogb(1.0F / std::sqrt(float(inputs)) / 3.0F);
+      if (by(NemoChonkFixtureNames::Release)) {
+        const uint64_t bytes = outputs * inputs / 2;
+        for (uint64_t expert = 0; expert < g_.experts; ++expert) {
+          const std::string name = prefix_.back() + "experts." + std::to_string(expert) + "." + module;
+          const auto first = codes.begin() + int64_t(expert * bytes);
+          checkpoint.push_back({name + ".weight", "U8", {outputs, inputs / 2}, {first, first + int64_t(bytes)}});
+          checkpoint.push_back({name + ".weight_scale", "U8", {outputs, inputs / 32},
+                                std::vector<uint8_t>(outputs * inputs / 32, uint8_t(exponent))});
+        }
+        return;
+      }
       const std::string name = prefix_[size_t(names_)] + "mlp.switch_mlp." + module;
       checkpoint.push_back({name + ".weight", "U32", {g_.experts, outputs, inputs / 8}, std::move(codes)});
       checkpoint.push_back({name + ".scales", "U8", {g_.experts, outputs, inputs / 32},

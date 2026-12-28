@@ -40,7 +40,9 @@ namespace splash::model::vision {
 inline constexpr std::string_view kCheckpointPrefixes[] = {
     "vision_tower.",         "model.visual.",           "model.vision_tower.",   "visual.",
     "model.vision_adapter.", "model.vision_projection.", "vision_adapter.",       "vision_projection.",
-    "multi_modal_projector.", "model.multi_modal_projector."};
+    "multi_modal_projector.", "model.multi_modal_projector.",
+    // Mistral's own names.
+    "vision_encoder.",       "vision_language_adapter.", "patch_merger.",         "pre_mm_projector_norm."};
 
 // A source tensor, named as in its file.
 struct Input {

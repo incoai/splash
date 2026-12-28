@@ -18,7 +18,7 @@ from pathlib import Path
 
 from server.images import PIXTRAL_MEAN, PIXTRAL_SIDE, PIXTRAL_STD
 
-from . import assembly, families, gguf, hub, models
+from . import assembly, families, gguf, hub, mistral, models
 
 # The tokenizer files an MLX target may supply, linked when present, from
 # its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
@@ -57,14 +57,15 @@ class Target:
     # The record's vision_format: "none", "safetensors" or "gguf".
     vision_format: str
     # The configuration the engine reads, the assembly's config.json: the MLX
-    # repository's, or the one derived from the GGUF's metadata.
+    # repository's, or the one derived from the GGUF's metadata or the params.json.
     config: Path
     # The directory of the target's headers, from which the engine plans it (check_model).
     headers: Path
     # The family the engine finds the configuration to describe.
     family: families.ModelFamily
-    # Assembly path -> repository file, for every path a repository file serves. A
-    # GGUF's configuration and tokenizer are derived instead.
+    # Assembly path -> repository file, for every path a repository file serves. The
+    # configuration and tokenizer of a GGUF or of a release in Mistral's own format
+    # are derived instead.
     files: dict[str, str]
     # Why a text target serves no images: the refusal of its tower, for a
     # family that serves text instead (ModelFamily.text_fallback).
@@ -536,7 +537,7 @@ def inspect_target(repo, variant, language_only, scratch):
             n.endswith(".safetensors") for n in repo.files
         ):
             return _gguf_target(repo, variant, text_only, into)
-        return mlx_target(repo, text_only, into)
+        return checkpoint_target(repo, text_only, into)
 
     try:
         return with_text_fallback(inspect, language_only)
@@ -675,6 +676,37 @@ def suggestions(name):
     return f". Suggested models of this name: {', '.join(named)}" if named else ""
 
 
+def checkpoint_target(repo, language_only, scratch):
+    """The target in repo's safetensors checkpoint: an MLX model's, or a release's in
+    Mistral's own format."""
+    if mistral.released(repo.files):
+        return mistral_target(repo, language_only, scratch)
+    return mlx_target(repo, language_only, scratch)
+
+
+def mistral_target(repo, language_only, scratch):
+    """The target of a release in Mistral's own format, whose configuration and
+    tokenizer derive from files of its own (mistral.py)."""
+    params = models.read_json(repo.file(mistral.PARAMS))
+    config = scratch / "config.json"
+    try:
+        config.write_bytes(models.json_bytes(mistral.model_config(params)))
+    except models.ModelError as error:
+        raise models.ModelError(
+            f"target repository {repo.name}: {error}" + suggestions(repo.name)
+        ) from None
+    return _safetensors_target(
+        repo,
+        config,
+        _model_check("mlx-affine", "none", config, None, None),
+        {path: Path(path).name for path in assembly.MISTRAL_FILES},
+        lambda: mistral.processor_config(params, PIXTRAL_MEAN, PIXTRAL_STD),
+        language_only,
+        scratch,
+        stem=mistral.WEIGHTS,
+    )
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, planned by the engine from its shards' headers before any
     download; without a tokenizer.json, its family's release serves the tokenizer."""
@@ -714,17 +746,13 @@ def mlx_target(repo, language_only, scratch):
             f"({TIKTOKEN_MODEL}), which Splash does not load, and no tokenizer.json "
             f"at its root or in {TOKENIZER_COMPAT}"
         )
-    # The target's shards are those holding any tensor other than a tower's.
-    tower = tuple(checked["vision_prefixes"])
-    shards = _weight_files(repo, exclude=tower)
-    headers = safetensors_headers(repo, shards, scratch)
-    check_headers("mlx-affine", config, headers)
-    # Serving text only drops the processor requirement and no other; so does
-    # a family without a vision tower, which serves text only.
-    vision = not language_only and family.vision
-    if vision and not processor and not family.image_format.defaulted:
-        # A checkpoint that lacks only the processor can serve text.
-        refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
+
+    def image_processor():
+        if not processor and not family.image_format.defaulted:
+            # A checkpoint that lacks only the processor can serve text.
+            refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
+        return _image_processor(repo, family)
+
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
     # A tiktoken tokenizer's chat template, where it keeps one beside it,
     # renders its chats over its release's (borrowed_tokenizer).
@@ -732,14 +760,50 @@ def mlx_target(repo, language_only, scratch):
     files |= {
         "tokenizer/" + n: tokenizer + n for n in names if tokenizer + n in repo.files
     }
-    files |= {"target/" + n: n for n in shards}
+    return _safetensors_target(
+        repo,
+        config,
+        checked,
+        files,
+        image_processor,
+        language_only,
+        scratch,
+        tokenizer=family.tokenizer_release if tiktoken else None,
+    )
+
+
+def _safetensors_target(
+    repo,
+    config,
+    checked,
+    files,
+    image_processor,
+    language_only,
+    scratch,
+    *,
+    tokenizer=None,
+    stem="model",
+):
+    """The target of the shards named stem, which the engine's check of config, checked,
+    takes: files are its others by assembly path; image_processor() gives its image
+    processor's configuration, for a tower alone."""
+    family = families.named(checked["family"])
+    # The target's shards are those holding any tensor other than a tower's.
+    tower = tuple(checked["vision_prefixes"])
+    shards = _weight_files(repo, exclude=tower, stem=stem)
+    headers = safetensors_headers(repo, shards, scratch)
+    check_headers("mlx-affine", config, headers)
+    # Serving text only drops the processor requirement and no other; so does
+    # a family without a vision tower, which serves text only.
+    vision = not language_only and family.vision
+    files = files | {"target/" + n: n for n in shards}
     vision_format = "none"
     if vision:
         # The text passed, so a refusal of the tower's processor, shards,
         # configuration or tensors refuses the vision alone.
         try:
-            _validate_processor(_image_processor(repo, family), family)
-            shards = _weight_files(repo, tower)
+            _validate_processor(image_processor(), family)
+            shards = _weight_files(repo, tower, stem=stem)
             tower_headers = shards and safetensors_headers(repo, shards, scratch)
         except models.ModelError as error:
             raise models.VisionError(str(error)) from None
@@ -758,7 +822,7 @@ def mlx_target(repo, language_only, scratch):
         headers,
         family,
         files,
-        tokenizer=family.tokenizer_release if tiktoken else None,
+        tokenizer=tokenizer,
         affine_tower=vision
         and any(
             name.startswith(tower) and name.endswith(".scales")
@@ -846,11 +910,12 @@ def _image_processor(repo, family):
     return config
 
 
-def _weight_files(repo, prefix="", exclude=None):
+def _weight_files(repo, prefix="", exclude=None, stem="model"):
     """The checkpoint's shards holding a tensor whose name starts with prefix and not
-    with exclude; a single model.safetensors always."""
-    if "model.safetensors.index.json" in repo.files:
-        index = models.read_json(repo.file("model.safetensors.index.json"))
+    with exclude; a single STEM.safetensors always."""
+    whole = stem + ".safetensors"
+    if whole + ".index.json" in repo.files:
+        index = models.read_json(repo.file(whole + ".index.json"))
         weights = index.get("weight_map")
         if not isinstance(weights, dict) or not weights:
             raise models.ModelError("invalid safetensors shard index")
@@ -862,13 +927,19 @@ def _weight_files(repo, prefix="", exclude=None):
             if tensor.startswith(prefix)
             and not (exclude and tensor.startswith(exclude))
         }
-    elif "model.safetensors" in repo.files:
+    elif whole in repo.files:
         # One file: its header is read only to look for prefix.
         holds = not prefix or any(
-            tensor.startswith(prefix)
-            for tensor in _safetensors_tensors(repo, "model.safetensors")
+            tensor.startswith(prefix) for tensor in _safetensors_tensors(repo, whole)
         )
-        names = {"model.safetensors"} if holds else set()
+        names = {whole} if holds else set()
+    elif any(
+        name.startswith(stem + "-") and name.endswith(".safetensors")
+        for name in repo.files
+    ):
+        raise models.ModelError(
+            f"the checkpoint's shards need their index, {whole}.index.json"
+        )
     else:
         raise models.ModelError("model has no safetensors checkpoint")
     if unusable := sorted(
@@ -1565,7 +1636,7 @@ def publish(
                 raise models.ModelError(
                     "the installed model changed during preparation; retry"
                 )
-        if record["target_format"] == "gguf":
+        if assembly.metadata_inputs(files):
             record["metadata"], derived = assembly.derived_metadata(
                 models_root, files, records
             )
@@ -1626,7 +1697,7 @@ def _file_records(previous, paths):
 
 def _changes(installed, family, draft):
     """What a start changes in a verified assembly of the installed commit: its draft,
-    its GGUF metadata, or the options its record lacks."""
+    its derived metadata, or the options its record lacks."""
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
@@ -1641,10 +1712,9 @@ def _changes(installed, family, draft):
     release = family.tokenizer_release
     if borrowed and release and borrowed != release.identity():
         changes.append(f"its tokenizer is now {release.repo}@{release.revision[:12]}'s")
-    if installed["target_format"] == "gguf" and installed[
-        "metadata"
-    ] != assembly.metadata_key(installed["files"]):
-        changes.append("the GGUF metadata adapter changed")
+    if installed.get("metadata") != assembly.metadata_key(installed["files"]):
+        kind = "GGUF" if installed["target_format"] == "gguf" else "params.json"
+        changes.append(f"the {kind} metadata adapter changed")
     if _lacks_options(installed):
         # Assembled again from its snapshots, its record says what the app offers of
         # --weights and of Thinking.

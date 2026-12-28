@@ -267,37 +267,44 @@ public:
       sources = fusedExperts(fused, down ? 1 : 2, projection == "up_proj", rows, columns);
     } else {
       name = mlp + "experts";
-      const auto module = [&](uint64_t expert) {
-        return mlp + "experts." + std::to_string(expert) + "." + projection;
-      };
-      gguf::PlanOptions options = options_;
-      std::optional<bool> exact;
-      if (options_.exactlyMxfp8)
-        options.exactlyMxfp8 = [&](const WeightSource &, uint64_t, uint64_t, uint32_t) {
-          for (uint64_t expert = 0; !exact; ++expert) {
-            const SourceTensor &weight = checkpoint_.require(module(expert) + ".weight");
-            const bool float16 = weight.dtype == "BF16" || weight.dtype == "F16";
-            if (!float16 || !options_.exactlyMxfp8(*weight.file, weight.offset, weight.bytes / 2,
-                                                   weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16))
-              exact = false;
-            else if (expert + 1 == count)
-              exact = true;
-          }
-          return *exact;
-        };
-      for (uint64_t expert = 0; expert < count; ++expert) {
-        const std::optional<TensorRows> source = quantized(module(expert), rows, columns);
-        sources.push_back(source ? *source
-                                 : float16Rows(module(expert),
-                                               require(module(expert) + ".weight", {"BF16", "F16"}, {rows, columns}),
-                                               columns, true, options));
-        if (sources.back().type != sources.front().type)
-          throw WeightStoreError(sources.back().name + " is in another format than its layer's first expert");
-      }
+      sources = expertModules(name, projection, rows, columns);
     }
     Repack repack = image_.expertPlanes(gguf_format_of(sources.front().type), count * rows, columns, name);
     repack.sources = std::move(sources);
     image_.expertRepack(std::move(repack));
+  }
+
+  // The rows of every routed expert's module EXPERTS.<e>.PROJECTION, which must all share a format.
+  std::vector<TensorRows> expertModules(const std::string &experts, const std::string &projection, uint64_t rows,
+                                        uint64_t columns) const {
+    const uint64_t count = geometry_.experts;
+    const auto module = [&](uint64_t expert) { return experts + "." + std::to_string(expert) + "." + projection; };
+    gguf::PlanOptions options = options_;
+    std::optional<bool> exact;
+    if (options_.exactlyMxfp8)
+      options.exactlyMxfp8 = [&](const WeightSource &, uint64_t, uint64_t, uint32_t) {
+        for (uint64_t expert = 0; !exact; ++expert) {
+          const SourceTensor &weight = checkpoint_.require(module(expert) + ".weight");
+          const bool float16 = weight.dtype == "BF16" || weight.dtype == "F16";
+          if (!float16 || !options_.exactlyMxfp8(*weight.file, weight.offset, weight.bytes / 2,
+                                                 weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16))
+            exact = false;
+          else if (expert + 1 == count)
+            exact = true;
+        }
+        return *exact;
+      };
+    std::vector<TensorRows> sources;
+    for (uint64_t expert = 0; expert < count; ++expert) {
+      const std::optional<TensorRows> source = quantized(module(expert), rows, columns);
+      sources.push_back(source ? *source
+                               : float16Rows(module(expert),
+                                             require(module(expert) + ".weight", {"BF16", "F16"}, {rows, columns}),
+                                             columns, true, options));
+      if (sources.back().type != sources.front().type)
+        throw WeightStoreError(sources.back().name + " is in another format than its layer's first expert");
+    }
+    return sources;
   }
 
   // The rows of part `part` of `parts` that each expert's matrix in a fused [experts, parts * rows, columns] tensor
@@ -587,7 +594,7 @@ private:
     std::vector<TensorRows> parts;
     uint64_t gathered = 0;
     for (const SectionSource &source : sources) {
-      const uint64_t count = sources.size() == 1 ? rows : source.rows;
+      const uint64_t count = sources.size() == 1 ? rows : takenRows(source);
       parts.push_back(moduleRows(source, count, columns, projectionRows(source.name, moduleRows(source), columns)));
       gathered += count;
     }
@@ -628,7 +635,7 @@ private:
     for (SectionSource source : sources) {
       gguf::Copy &copy = copies.emplace_back();
       if (const std::optional<TensorRows> module = quantized(source.name, moduleRows(source), columns)) {
-        copy = {.source = moduleRows(source, source.rows, columns, *module),
+        copy = {.source = moduleRows(source, takenRows(source), columns, *module),
                 .conversion = Conversion::DequantizeToFloat32};
         type = ggml::kF32;
       } else {
@@ -676,6 +683,14 @@ private:
     for (size_t projection = first; projection < scales.size(); ++projection) {
       const SectionSource &source = sources[projection - first];
       const uint64_t rows = projection == 2 ? hidden : width, columns = projection == 2 ? width : hidden;
+      if (!source.expert.empty()) {
+        std::vector<TensorRows> modules = expertModules(source.name, source.expert, rows, columns);
+        Repack repack = image_.expertPlanes(gguf_format_of(modules.front().type), experts * rows, columns, source.name);
+        repack.sources = std::move(modules);
+        image_.expertRepack(std::move(repack));
+        scales[projection] = std::vector<float>(experts, 1.0F); // each module's rows hold their own scale
+        continue;
+      }
       TensorRows part = projectionRows(source.name, source.windows * rows, columns, experts, 0, true);
       if (part.scale.rowsPerValue % source.windows || !source.windows || source.window >= source.windows)
         throw WeightStoreError("source tensor type or shape does not match: " + source.name);
@@ -722,6 +737,12 @@ private:
         checkpoint_.require(source.name + (columnsFirst ? ".scales" : packed ? ".weight_packed" : ".weight"));
     if (tensor.shape.size() != 2) throw WeightStoreError("source tensor type or shape does not match: " + source.name);
     return columnsFirst ? tensor.shape.back() : tensor.shape.front();
+  }
+  // The rows of its module that the source takes.
+  uint64_t takenRows(const SectionSource &source) const {
+    if (source.rows) return source.rows;
+    const uint64_t all = moduleRows(source);
+    return all - std::min(all, source.first);
   }
   // The part of `all`, a module's rows, that the source takes.
   static TensorRows moduleRows(const SectionSource &source, uint64_t rows, uint64_t columns, TensorRows all) {
@@ -845,8 +866,8 @@ private:
             {}, codes.file, {&codes, &scales}, RowOrigin::Safetensors};
   }
 
-  // NVFP4, FP8, MXFP4 and MXFP8 as Model Optimizer, compressed-tensors and transformers store them. Of two codes in a
-  // byte the low half comes first; an MXFP exponent e scales by 2^(e - 127).
+  // NVFP4, FP8, MXFP4 and MXFP8 as Model Optimizer, compressed-tensors, transformers and Mistral store them. Of two
+  // codes in a byte the low half comes first; an MXFP exponent e scales by 2^(e - 127).
   TensorRows floatQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
     const bool packed = checkpoint_.find(module + ".weight_packed") != nullptr;
     const std::string codes = module + (packed ? ".weight_packed" : ".weight");
@@ -854,7 +875,7 @@ private:
     SafetensorsSource source{&weight};
     gguf::TensorScale g;
     uint32_t format;
-    const bool mxfp4 = packed && weight.dtype == "U8", mxfp8 = !packed && weight.dtype == "F8_E4M3";
+    const bool mxfp4 = weight.dtype == "U8", mxfp8 = !packed && weight.dtype == "F8_E4M3";
     // Fine-grained FP8 has a weight_scale_inv but no weight_scale.
     const SourceTensor *exponents = checkpoint_.find(module + ".weight_scale");
     if ((mxfp4 || mxfp8) && exponents && exponents->dtype == "U8") {

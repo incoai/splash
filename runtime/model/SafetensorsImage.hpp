@@ -82,6 +82,8 @@ struct SectionSource final {
   std::optional<Logistic> logistic{};
   // Every weight of a norm that the checkpoint leaves to its model's code.
   std::optional<float> value{};
+  // For routed experts that are modules of their own, NAME.<e>.EXPERT; empty where one module stacks them.
+  std::string expert{};
 };
 // The sources of a section, gathered in order: gate, if there is one, up and down for routed experts, else usually one.
 using SectionSources = std::function<std::vector<SectionSource>(const gguf::Section &)>;

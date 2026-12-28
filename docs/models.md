@@ -93,9 +93,9 @@ four layers read only the last 2,048 tokens, the fourth all of them.
 
 ### Mistral 5 Nano
 
-Mistral 5 Nano (family `NemoChonk-Nano-95B-A7B`) loads from GGUFs and from MLX
-checkpoints, not from Mistral's own repository, which has a format of its own. Which
-file fits which Mac:
+Mistral 5 Nano (family `NemoChonk-Nano-95B-A7B`) loads from GGUFs, from MLX
+checkpoints and from [Mistral's own repository](#mistrals-own-format). Which file fits
+which Mac:
 
 | File | Size | Suggested from | Experts in memory there |
 | --- | ---: | ---: | --- |
@@ -124,6 +124,14 @@ precision](server.md#activation-precision)) where Mistral serves 8-bit inputs to
 attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
 IQ3_S. The delta products and the projections around the experts stay in BF16, as
 Mistral's.
+
+#### Mistral's own format
+
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` (59 GB) loads as published: the experts in
+MXFP4, the other weights in BF16 ([16-bit weights](#16-bit-weights)), with images.
+Splash derives the configuration and the tokenizer from its `params.json` and
+`tekken.json`, and leaves its MTP layers out. A `params.json` of another model or with
+a setting Splash does not compute is refused before the weights download.
 
 ### Starts and installations
 
@@ -524,10 +532,11 @@ about it reads none of them again.
 
 The tokenizer and the chat template come from the model's own files: an MLX
 repository's `tokenizer.json`, at its root or in `tokenizer-compat/`, or the GGUF's
-metadata. A Qwen4-35B-A3B fine-tune that ships only the release's `tiktoken.model`
-takes the tokenizer files of `Qwen/Qwen4-35B-A3B`; for a local folder, the refusal
-names the `hf download` that fetches them. Any other checkpoint without a
-`tokenizer.json` is refused. To use another template, see [custom chat
+metadata. The tokenizer of [Mistral's own format](#mistrals-own-format) is its
+`tekken.json`. A Qwen4-35B-A3B fine-tune that ships only the release's
+`tiktoken.model` takes the tokenizer files of `Qwen/Qwen4-35B-A3B`; for a local
+folder, the refusal names the `hf download` that fetches them. Any other checkpoint
+without a `tokenizer.json` is refused. To use another template, see [custom chat
 templates](#custom-chat-templates).
 
 GGUFs must state one of these tokenizers: `gpt2/qwen35`, `gpt2/qwen4`,
@@ -641,7 +650,8 @@ token budget](server.md#thinking-token-budget).
 ## Local model files
 
 `--model-dir PATH` serves files you have, without asking the Hub: a GGUF file, any
-part of a split one, or a folder with GGUFs of one name or an MLX model.
+part of a split one, or a folder with GGUFs of one name, an MLX model or Mistral 5
+Nano in [Mistral's own format](#mistrals-own-format).
 
 ```sh
 splash serve --model local/qwen \

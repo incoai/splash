@@ -1195,13 +1195,14 @@ class UpstreamTest(unittest.TestCase):
         named = "of this name: .*-GGUF:UD-IQ2_XXS from 36 GB of memory"
         for name, refusal in (
             ("mistralai/NemoChonk-Nano-95B-A7B-Preview", named),
-            ("user/custom", "must come from the target repository$"),
+            ("user/custom", "describes no model Splash loads .* Mistral 5 Nano's$"),
         ):
             with self.subTest(name=name):
                 fake.publish(name, "a" * 40, release)
                 with self.assertRaisesRegex(models.ModelError, refusal):
                     self.prepare(selection(self.root, name))
-                self.assertEqual(fake.downloads, [])
+                self.assertEqual(fake.downloads, [f"{name}/params.json"])
+                fake.downloads.clear()
 
     def test_a_draft_that_ships_its_mask_embedding_installs_it(self):
         # A release may ship its mask token's embedding beside its weights.

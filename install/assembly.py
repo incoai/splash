@@ -1,27 +1,31 @@
 """Assemblies: the directories upstream models are served from.
 
 An assembly is models/.resolved/<SHA-256 of its record>: links to its source
-snapshots' files (hub.py) and to metadata derived from a GGUF
-(models/.metadata/<key>), and model.json, the record naming its sources and
-the identity of every linked file. It never changes once published.
+snapshots' files (hub.py) and to metadata derived from a GGUF or from a
+release in Mistral's own format (models/.metadata/<key>), and model.json, the
+record naming its sources and the identity of every linked file. It never
+changes once published.
 Selection links name assemblies, each by a path from its own folder; one that
 no selection links and no server holds is collected.
 
 The paths an assembly links, and what reads each:
   config.json            the target configuration: the MLX config.json, or
-                         the one derived from the GGUF (ModelDescriptor.mm
-                         inspectSourceModel)
+                         the one derived (ModelDescriptor.mm inspectSourceModel)
   target/<shard>         the MLX safetensors shards except those holding only
                          a vision tower's tensors (SafetensorsCheckpoint.mm;
                          the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs)
+  target/params.json, target/tekken.json
+                         what a release in Mistral's own format has in place
+                         of a configuration and a tokenizer (mistral.py)
   tokenizer/config.json  the same configuration again, from which the
                          server's AutoTokenizer.from_pretrained chooses the
                          tokenizer class
   tokenizer/<file>       the MLX tokenizer files, or tokenizer.json,
                          tokenizer_config.json and chat_template.jinja derived
-                         from the GGUF (server.py main), or, for an MLX
+                         from the GGUF, the first two also from a
+                         tekken.json (server.py main), or, for an MLX
                          target that holds only a tiktoken tokenizer, its
                          family's release's tokenizer-compat/ files, a third
                          source the record names ("tokenizer")
@@ -50,11 +54,12 @@ import tempfile
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import families, gguf, hub, models
+from . import families, gguf, hub, mistral, models
 
 # What the name of a component selection begins with (component_link).
 COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
+MISTRAL_FILES = ("target/" + mistral.PARAMS, "target/" + mistral.TEKKEN)
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
@@ -225,9 +230,10 @@ def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
     sources = record.get("sources")
     files = record.get("files")
+    derived = gguf_target or (isinstance(files, dict) and MISTRAL_FILES[0] in files)
     return (
         set(record) - OPTIONAL_RECORD_KEYS
-        == RECORD_KEYS | ({"metadata"} if gguf_target else set())
+        == RECORD_KEYS | ({"metadata"} if derived else set())
         and isinstance(record.get("vision_unavailable", ""), str)
         and type(record.get("tower_sources", 1)) is int
         and (
@@ -246,7 +252,7 @@ def _well_formed(record):
         and isinstance(record["family"], str)
         and record["target_format"] in TARGET_FORMATS
         and record["vision_format"] in VISION_FORMATS
-        and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
+        and (not derived or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
         and set(sources) - {"tokenizer"} == {"target", "draft"}
         and all(
@@ -284,7 +290,7 @@ def source_files(record):
 
 def lacks_files(record):
     """Whether a file the assembly was made of is gone, as the app looks for them
-    (installedModels in Runtime.swift): a start derives a GGUF's metadata again."""
+    (installedModels in Runtime.swift): a start derives its metadata again."""
     return any(
         "/.metadata/" not in file["path"] and not os.path.exists(file["path"])
         for file in record["files"].values()
@@ -412,56 +418,71 @@ def vocabulary(path: Path) -> int:
     return size
 
 
-def _metadata_inputs(files):
-    """The assembly paths of the GGUF files the derived metadata comes from,
-    in order: the target, then the vision projector."""
+def metadata_inputs(files):
+    """The assembly paths of the files the derived metadata comes from, in order: a
+    GGUF target, then its vision projector, or MISTRAL_FILES; none for an MLX model."""
+    if MISTRAL_FILES[0] in files:
+        return list(MISTRAL_FILES)
     targets = [
         n for n in sorted(files) if n.startswith("target/") and n.endswith(".gguf")
     ]
     return targets + ([GGUF_VISION] if GGUF_VISION in files else [])
 
 
-def _metadata_key(sources):
-    """The .metadata entry of these source records: their content, gguf.ADAPTER and the
-    tokenizers library that writes tokenizer.json."""
+def _deriver(files):
+    """The module that derives the metadata of an assembly of files."""
+    return mistral if MISTRAL_FILES[0] in files else gguf
+
+
+def _metadata_key(sources, adapter):
+    """The .metadata entry of these source records: their content, their deriver's
+    ADAPTER and the tokenizers library that writes tokenizer.json."""
     from importlib.metadata import version
 
     identity = {
         "sources": [{"bytes": s["bytes"], "digest": s["digest"]} for s in sources],
-        "adapter": gguf.ADAPTER,
+        "adapter": adapter,
         "tokenizers": version("tokenizers"),
     }
     return hashlib.sha256(models.json_bytes(identity)).hexdigest()
 
 
 def metadata_key(file_records):
-    """The key of the metadata this release derives from an assembly's GGUF
-    files, given each assembly path's file record."""
+    """The key of the metadata this release derives from an assembly's files, given each
+    assembly path's file record; None where they need none."""
+    names = metadata_inputs(file_records)
+    if not names:
+        return None
     return _metadata_key(
-        [file_records[name] for name in _metadata_inputs(file_records)]
+        [file_records[name] for name in names], _deriver(file_records).ADAPTER
     )
 
 
 def derived_metadata(models_root: Path, files, records):
-    """The key and files, by assembly path, of the metadata derived from the GGUF files,
-    once unless its entry is damaged; under the installation lock."""
-    names = _metadata_inputs(files)
+    """The key and files, by assembly path, of the metadata derived from the files, once
+    unless its entry is damaged; under the installation lock."""
+    deriver = _deriver(files)
+    names = metadata_inputs(files)
     inputs = [files[name] for name in names]
     sources = [records[path] for path in inputs]
-    key = _metadata_key(sources)
+    key = _metadata_key(sources, deriver.ADAPTER)
     # A split target's metadata is its first file's (split order is name
-    # order); the vision projector comes last.
-    derive = [inputs[0]] + ([files[GGUF_VISION]] if GGUF_VISION in files else [])
+    # order); the vision projector, or tekken.json, comes last.
+    derive = [
+        path
+        for name, path in zip(names, inputs, strict=True)
+        if name in (names[0], GGUF_VISION, *MISTRAL_FILES)
+    ]
 
     def write(stage):
-        contents = gguf.derived_files(*derive)
+        contents = deriver.derived_files(*derive)
         # A source written while it was read no longer has its record's times.
         current = [
             file_record(path, source)
             for path, source in zip(inputs, sources, strict=True)
         ]
         if current != sources:
-            raise models.ModelError("GGUF source changed while reading metadata")
+            raise models.ModelError("the source changed while reading its metadata")
         for name, data in contents.items():
             _write_durably(stage / name, data)
         hashes = {
@@ -470,20 +491,21 @@ def derived_metadata(models_root: Path, files, records):
         _write_durably(stage / "files.json", models.json_bytes(hashes))
 
     entry = models_root / ".metadata" / key
-    _reuse_or_write(entry, write, _check_metadata)
-    derived = {name: entry / name for name in gguf.DERIVED_FILES}
+    _reuse_or_write(entry, write, lambda entry: _check_metadata(entry, deriver))
+    derived = {name: entry / name for name in deriver.DERIVED_FILES}
     derived["tokenizer/config.json"] = entry / "config.json"
     return key, derived
 
 
-def _check_metadata(entry):
-    """Raise unless a metadata entry holds its files as its files.json lists them."""
+def _check_metadata(entry, deriver):
+    """Raise unless a metadata entry holds deriver's files as its files.json lists
+    them."""
     hashes = models.read_json(entry / "files.json")
-    if set(hashes) != set(gguf.DERIVED_FILES):
-        raise models.ModelError("invalid prepared GGUF metadata record")
-    for name in gguf.DERIVED_FILES:
+    if set(hashes) != set(deriver.DERIVED_FILES):
+        raise models.ModelError("invalid prepared metadata record")
+    for name in deriver.DERIVED_FILES:
         if models.sha256(entry / name) != hashes[name]:
-            raise models.ModelError("prepared GGUF metadata changed: " + name)
+            raise models.ModelError("prepared metadata changed: " + name)
 
 
 def hold_locked(assembly: Path):

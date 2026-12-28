@@ -1,5 +1,6 @@
-// NemoChonk's safetensors plan: its GGUF plan's sections by the names of oQ's MLX conversion, which keeps a head's
-// updates side by side, fuses the mixers' projections and stores the streams' factors as logits.
+// NemoChonk's safetensors plan: its GGUF plan's sections by the names of Mistral's release or of oQ's MLX conversion.
+// Both keep a head's updates side by side and store the streams' factors as logits. The conversion fuses the mixers'
+// projections and stacks the experts; the release numbers its layers by sublayer.
 
 #include "model/NemoChonk.hpp"
 #include "model/NemoChonkSections.hpp"
@@ -28,6 +29,7 @@ constexpr SectionSource::Logistic kRead{0.0, 1.0}, kKeep{0.9, 0.1}, kGain{0.0, 2
 struct Alias final {
   std::string_view section, tensor;
   std::optional<SectionSource::Logistic> logit{};
+  std::string_view expert{}; // SectionSource::expert
 };
 constexpr Alias kDeltaAliases[] = {
     {"attn_q.weight", "self_attn.wqkv_gate"},
@@ -78,6 +80,96 @@ constexpr Alias kHeadAliases[] = {
     {"token_embd.weight", "embed_tokens"},
 };
 
+// The release's names, a section's sources in the order it gathers them.
+constexpr Alias kReleaseDeltaAliases[] = {
+    {"attn_q.weight", "attention.wq"},
+    {"attn_q.weight", "attention.wk"},
+    {"attn_q.weight", "attention.wv"},
+    {"attn_q.weight", "attention.wo_gate"},
+    {"ssm_beta.weight", "attention.w_beta"},
+    {"ssm_beta.weight", "attention.w_decay"},
+    {"ssm_conv1d.weight", "attention.q_conv1d.weight"},
+    {"ssm_conv1d.weight", "attention.k_conv1d.weight"},
+    {"ssm_conv1d.weight", "attention.v_conv1d.weight"},
+    {"ssm_a.weight", "attention.decay.A_log"},
+    {"ssm_dt.bias", "attention.decay.dt_bias"},
+    {"ssm_norm.weight", "attention.o_norm.weight"},
+    {"attn_output.weight", "attention.wo"},
+};
+constexpr Alias kReleaseAttentionAliases[] = {
+    {"attn_q.weight", "attention.wq"},
+    {"attn_q.weight", "attention.wk"},
+    {"attn_q.weight", "attention.wv"},
+    {"indexer.q_norm.weight", "attention.indexer.q_input_norm.weight"},
+    {"indexer.q_norm.bias", "attention.indexer.q_input_norm.bias"},
+    {"indexer.attn_q_b.weight", "attention.indexer.wq_b"},
+    {"indexer.attn_k.weight", "attention.indexer.wk"},
+    {"indexer.k_norm.weight", "attention.indexer.k_norm.weight"},
+    {"indexer.k_norm.bias", "attention.indexer.k_norm.bias"},
+    {"indexer.proj.weight", "attention.indexer.weights_proj"},
+    {"attn_output.weight", "attention.wo"},
+};
+constexpr Alias kReleaseMixerAliases[] = {
+    {"hc_attn_read.weight", "attention_connection.reader.read_logit", kRead},
+    {"attn_norm.weight", "attention_norm.weight"},
+    {"hc_attn_mix.weight", "attention_connection.writer.discount.retention_logit", kKeep},
+    {"hc_attn_mix.weight", "attention_connection.writer.write_logit", kGain},
+};
+constexpr Alias kReleaseFeedForwardAliases[] = {
+    {"hc_ffn_read.weight", "ffn_connection.reader.read_logit", kRead},
+    {"ffn_norm.weight", "ffn_norm.weight"},
+    {"hc_ffn_mix.weight", "ffn_connection.writer.discount.retention_logit", kKeep},
+    {"hc_ffn_mix.weight", "ffn_connection.writer.write_logit", kGain},
+    {"ffn_up.weight", "ffn.ffn.w1"},
+    {"ffn_down.weight", "ffn.ffn.w2"},
+    {"ffn_up_shexp.weight", "shared_experts.w1"},
+    {"ffn_down_shexp.weight", "shared_experts.w2"},
+    {"hc_moe_read.weight", "shortcut_moe_reader.read_logit", kRead},
+    {"ffn_pre_exp_norm.weight", "shortcut_moe_pre_norm.weight"},
+    {"ffn_latent_down.weight", "routed_expert_down_proj"},
+    {"ffn_latent_up.weight", "routed_expert_up_proj"},
+    {"ffn_routed_norm.weight", "routed_expert_norm.weight"},
+    {"ffn_gate_inp.weight", "gate"},
+    {"", "experts", {}, "w1"},
+    {"", "experts", {}, "w2"},
+    {"exp_probs_b.bias", "router_biases"},
+};
+constexpr Alias kReleaseHeadAliases[] = {
+    {"hc_head_read.weight", "wide_residual_readout.read_logit", kRead},
+    {"output_norm.weight", "norm.weight"},
+    {"token_embd.weight", "tok_embeddings"},
+    {"output.weight", "output"},
+};
+
+std::vector<SectionSource> releaseSources(const NemoChonkLayout &layout, const gguf::Section &section) {
+  std::string prefix;
+  std::string_view name = section.name;
+  std::vector<SectionSource> result;
+  const auto gather = [&](std::span<const Alias> aliases) {
+    for (const Alias &alias : aliases)
+      if (alias.section == name)
+        result.push_back({.name = prefix + std::string(alias.tensor),
+                          .decay = name == "ssm_a.weight",
+                          .logistic = alias.logit,
+                          .expert = std::string(alias.expert)});
+  };
+  if (name.starts_with("blk.")) {
+    const uint32_t block = uint32_t(std::stoul(section.name.substr(4))), mixer = layout.sublayer(block);
+    name.remove_prefix(name.find('.', 4) + 1);
+    prefix = "layers." + std::to_string(mixer) + ".";
+    gather(kReleaseMixerAliases);
+    gather(layout.isFullAttentionLayer(block) ? std::span<const Alias>(kReleaseAttentionAliases)
+                                              : std::span<const Alias>(kReleaseDeltaAliases));
+    // A mixture is part of its mixer's sublayer, a dense network the next one.
+    if (layout.dense(block)) prefix = "layers." + std::to_string(mixer + 1) + ".";
+    gather(kReleaseFeedForwardAliases);
+  } else {
+    gather(kReleaseHeadAliases);
+  }
+  if (result.empty()) throw WeightStoreError("no NemoChonk checkpoint tensor is known for " + section.name);
+  return result;
+}
+
 struct Names final {
   std::string model, head;
 };
@@ -120,13 +212,20 @@ std::vector<SectionSource> sources(const Names &names, const NemoChonkLayout &la
   return {beta, alpha};
 }
 
+safetensors::SectionSources sectionSources(const SafetensorsCheckpoint &checkpoint, const NemoChonkLayout &layout) {
+  // Told by the token table, as safetensors::moduleNames() tells the conversions.
+  if (checkpoint.find("tok_embeddings.weight"))
+    return [&layout](const gguf::Section &section) { return releaseSources(layout, section); };
+  const safetensors::ModuleNames modules = safetensors::moduleNames(checkpoint);
+  return [&layout, names = Names{safetensors::modelPrefix(modules), safetensors::headName(modules)}](
+             const gguf::Section &section) { return sources(names, layout, section); };
+}
+
 } // namespace
 
 SafetensorsTargetPlan safetensorsTargetPlan(const NemoChonkLayout &layout) {
   return {.layerImages = layout.layers,
           .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
-            const safetensors::ModuleNames modules = safetensors::moduleNames(checkpoint);
-            const Names names{safetensors::modelPrefix(modules), safetensors::headName(modules)};
             return SafetensorsTargetPlan::Images{
                 safetensors::planTargetImages(
                     checkpoint, layout, layout.layers, options,
@@ -134,7 +233,7 @@ SafetensorsTargetPlan safetensorsTargetPlan(const NemoChonkLayout &layout) {
                       return nemochonk::layerSections(layout, block, nemochonk::Updates::ByHead);
                     },
                     nemochonk::headSections(layout),
-                    [&](const gguf::Section &section) { return sources(names, layout, section); }),
+                    sectionSources(checkpoint, layout)),
                 true};
           }};
 }

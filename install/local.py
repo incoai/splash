@@ -63,9 +63,10 @@ def prepare_local_model(
 
     target: a GGUF file, any part of a split GGUF naming all of them, which
     lie beside it; or a directory whose root holds an MLX model (config.json,
-    tokenizer files and a safetensors checkpoint) or else GGUF targets of
-    one name, the name's whole file before its split parts, beside any
-    vision projector named mmproj.
+    tokenizer files and a safetensors checkpoint), Mistral 5 Nano as Mistral
+    releases it (params.json, tekken.json and a safetensors checkpoint) or
+    else GGUF targets of one name, the name's whole file before its split
+    parts, beside any vision projector named mmproj.
     draft: the directory of a DFlash2 draft (config.json and safetensors
     weights) trained for the target's family. Without one, the draft
     released for the family is taken from the Hugging Face cache
@@ -169,7 +170,7 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
             inspected,
             source.paths,
             scratch,
-            lambda: upstream.mlx_target(source, True, scratch),
+            lambda: upstream.checkpoint_target(source, True, scratch),
         )
     except models.VisionError as error:
         fix = "omit mmproj" if mmproj else "pass language_only=True"
@@ -275,7 +276,9 @@ def _inspect(target, mmproj, language_only, scratch):
                 )
             try:
                 inspected = upstream.with_text_fallback(
-                    lambda text_only: upstream.mlx_target(repo, text_only, scratch),
+                    lambda text_only: upstream.checkpoint_target(
+                        repo, text_only, scratch
+                    ),
                     language_only,
                 )
             except models.VisionError as error:

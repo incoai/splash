@@ -2059,6 +2059,137 @@ void checkNemoChonk(const std::filesystem::path &directory) {
         "planner plans a NemoChonk checkpoint in oQ's 8 bits");
 }
 
+// What `image` is made of but for its routed experts: the bytes of each projection's rows, then every copied value.
+std::vector<std::vector<uint8_t>> sourceBytes(const model::gguf::Image &image) {
+  const auto read = [](const model::gguf::TensorRows &rows) {
+    std::vector<uint8_t> bytes(rows.rows * rows.rowBytes);
+    rows.file->readData(rows.offset + rows.first * rows.rowBytes, bytes);
+    return bytes;
+  };
+  std::vector<std::vector<uint8_t>> result;
+  for (const model::gguf::Repack &repack : image.repacks) {
+    std::vector<uint8_t> &bytes = result.emplace_back();
+    for (const model::gguf::TensorRows &rows : repack.sources) std::ranges::copy(read(rows), std::back_inserter(bytes));
+  }
+  std::vector<uint8_t> &values = result.emplace_back();
+  for (const model::gguf::Copy &copy : image.copies) {
+    const std::vector<uint8_t> bytes = read(copy.source);
+    // A BF16 value is the high half of its F32.
+    const size_t size = copy.source.type == model::ggml::kBF16 ? 2 : 4;
+    for (size_t at = 0; at < bytes.size(); at += size) {
+      values.resize(values.size() + 4 - size);
+      values.insert(values.end(), bytes.begin() + at, bytes.begin() + at + size);
+    }
+  }
+  return result;
+}
+
+// Mistral's release holds oQ's values in modules of their own, numbered by sublayer, each expert's apart.
+void checkNemoChonkRelease(const std::filesystem::path &directory) {
+  using splash::test::NemoChonkFixture;
+  using splash::test::NemoChonkFixtureNames;
+  using splash::test::SyntheticTensor;
+  const model::NemoChonkLayout g{splash::test::nemoChonkFixtureSizes()};
+  const auto written = [&](NemoChonkFixtureNames names) {
+    std::vector<SyntheticTensor> tensors = NemoChonkFixture(names).checkpoint;
+    for (SyntheticTensor &tensor : tensors)
+      if (tensor.dtype == "U8" || tensor.dtype == "U32") tensor.data.clear(); // experts, a sparse file's zeros
+    return tensors;
+  };
+  const std::vector<SyntheticTensor> release = written(NemoChonkFixtureNames::Release);
+  const auto root = directory / "nemochonk-release", converted = directory / "nemochonk-oq";
+  splash::test::writeSyntheticShard(root / "consolidated.safetensors", release);
+  splash::test::writeSyntheticShard(converted / "model.safetensors", written(NemoChonkFixtureNames::OQ));
+  const model::SafetensorsCheckpoint checkpoint(root), conversion(converted);
+  for (const bool stream : {false, true}) {
+    const auto images = [&](const model::SafetensorsCheckpoint &source) {
+      return model::safetensorsTargetPlan(g).images(source, {.streamExperts = stream}).images;
+    };
+    const std::vector<model::gguf::Image> own = images(checkpoint), oq = images(conversion);
+    bool same = own.size() == oq.size();
+    for (size_t index = 0; same && index < own.size(); ++index) {
+      const auto fills = [](const model::gguf::Image &image) {
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> result;
+        for (const model::gguf::Fill &fill : image.fills) result.emplace_back(fill.offset, fill.bytes);
+        return result;
+      };
+      const auto conversions = [](const model::gguf::Image &image) {
+        std::vector<std::tuple<model::gguf::Conversion, double, double>> result;
+        for (const model::gguf::Copy &copy : image.copies)
+          if (copy.conversion != model::gguf::Conversion::None &&
+              copy.conversion != model::gguf::Conversion::WidenToFloat32)
+            result.emplace_back(copy.conversion, copy.offset, copy.factor);
+        return result;
+      };
+      same = own[index].bytes == oq[index].bytes && own[index].residentBytes == oq[index].residentBytes &&
+             fills(own[index]) == fills(oq[index]) && conversions(own[index]) == conversions(oq[index]);
+      if (stream) same = same && sourceBytes(own[index]) == sourceBytes(oq[index]);
+    }
+    check(same, std::string("planner reads a NemoChonk release into the images of its conversion, experts ") +
+                    (stream ? "streamed" : "loaded"));
+    // Block 3's mixer follows five sublayers.
+    const uint32_t block = 3;
+    bool each = g.sublayer(block) == 5;
+    for (const size_t projection : {0, 1}) {
+      const std::vector<model::gguf::Repack> &repacks = own[block].repacks;
+      std::vector<const model::gguf::Repack *> routed;
+      if (stream) routed = {&own[block].experts->projections[1], &own[block].experts->projections[2]};
+      else
+        for (const model::gguf::Repack &repack : repacks)
+          if (repack.format == GGUF_FMT_MXFP4) routed.push_back(&repack);
+      each = each && routed.size() == 2 && routed[projection]->sources.size() == g.experts;
+      for (uint32_t expert = 0; each && expert < g.experts; ++expert) {
+        const model::gguf::TensorRows &rows = routed[projection]->sources[expert];
+        const std::string module =
+            "layers.5.experts." + std::to_string(expert) + (projection ? ".w2" : ".w1");
+        each = rows.name == module && rows.safetensors.codes == checkpoint.find(module + ".weight") &&
+               rows.safetensors.scales == checkpoint.find(module + ".weight_scale") &&
+               rows.rows == (projection ? g.sizes.latentSize : g.expertIntermediateSize);
+      }
+    }
+    check(each, std::string("planner takes each expert of a NemoChonk release from its own module, ") +
+                    (stream ? "streamed" : "loaded"));
+  }
+
+  const auto refused = [&](const std::string &name, const std::optional<SyntheticTensor> &replacement) {
+    std::vector<SyntheticTensor> tensors = release;
+    const auto found = std::ranges::find(tensors, name, &SyntheticTensor::name);
+    if (found == tensors.end()) return std::string("the fixture lacks ") + name;
+    if (replacement) *found = *replacement;
+    else tensors.erase(found);
+    const auto path = directory / "nemochonk-refused";
+    splash::test::writeSyntheticHeader(path / "consolidated.safetensors", tensors);
+    try {
+      const model::SafetensorsCheckpoint headers(path, model::SourceContents::Headers);
+      static_cast<void>(model::safetensorsTargetPlan(g).images(headers, {.streamExperts = true}));
+    } catch (const model::WeightStoreError &error) {
+      return std::string(error.what());
+    }
+    return std::string("accepted");
+  };
+  const uint64_t hidden = g.hiddenSize;
+  const std::string expert = "layers.5.experts.511.w2.weight", mixer = "layers.0.attention.wk.weight";
+  struct Refusal final {
+    std::string name;
+    std::optional<SyntheticTensor> replacement;
+    std::string error;
+  };
+  for (const Refusal &refusal : std::initializer_list<Refusal>{
+           {expert, std::nullopt, "missing source tensor: " + expert},
+           {expert, SyntheticTensor{expert, "U8", {g.sizes.latentSize - 1, g.expertIntermediateSize / 2}}, expert},
+           {expert, SyntheticTensor{expert, "BF16", {g.sizes.latentSize, g.expertIntermediateSize}},
+            "layers.5.experts.511.w2"},
+           {expert + "_scale", std::nullopt, expert},
+           {mixer, std::nullopt, "missing source tensor: " + mixer},
+           {mixer, SyntheticTensor{mixer, "BF16", {3071, hidden}}, "layers.0.attention"},
+           {"layers.1.ffn.ffn.w2.weight", std::nullopt, "missing source tensor: layers.1.ffn.ffn.w2.weight"},
+           {"layers.0.attention.v_conv1d.weight", std::nullopt, "layers.0.attention.v_conv1d.weight"}}) {
+    const std::string error = refused(refusal.name, refusal.replacement);
+    check(error.find(refusal.error) != std::string::npos,
+          "planner refuses a NemoChonk release by its " + refusal.name + ": " + error);
+  }
+}
+
 // A section made of rows of tensors that several layers share, in the order listed.
 void checkGatheredValues(const std::filesystem::path &directory) {
   const model::Inkling2LoopLayout g = inkling2Layout();
@@ -4139,6 +4270,7 @@ int main() {
     guarded("planner on gathered values", [&] { checkGatheredValues(directory.path()); });
     guarded("planner on Inkling-2-Mini", [&] { checkInkling2(directory.path()); });
     guarded("planner on NemoChonk", [&] { checkNemoChonk(directory.path()); });
+    guarded("planner on NemoChonk's release", [&] { checkNemoChonkRelease(directory.path()); });
     guarded("planner on a safetensors checkpoint's 16-bit widths",
             [&] { checkSafetensorsFloat16Widths(directory.path()); });
     guarded("planner on a safetensors checkpoint's affine groups of 128",
