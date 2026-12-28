@@ -439,6 +439,10 @@ in full.
 | more | the same | prefill tile |
 | more than 64 of a prompt, with int8 activations | [int8 prefill tile](#int8-activation-prefill) for the formats it takes | never |
 
+A projection takes the int8 tile only if every segment's format does, except by segment
+(`Projection::int8BySegment`: Mistral 5), where past 128 rows the others run the bf16
+tile.
+
 Two groups of formats go their own way: rotated PQ2_0 ([rotated
 projections](#rotated-projections)) and [oQh](#oqh-tiles). A family trained with
 int8 inputs (Muse Glimmer, `QwenTargetDimensions::int8EveryStep`) rounds in
@@ -463,6 +467,11 @@ Histories longer than the GPU's caches are read in passes of `chunkPassBytes`,
 so that all parts read a stretch while it is cached. INT8 pages are scored with
 INT8 queries once a split reads enough pages to repay their quantization, one
 choice for the whole command, and never on Apple9.
+
+A vision tower's dispatch whose weights, or an attention's keys and values, outgrow
+what the GPU's caches keep from one tile of rows to the next is split into ones that fit
+(`DenseTileCalibration`), to the same bits. Mistral 5's tower took 8 to 12% less time so
+on a 16-core M5 Pro and 30% less on a 12-core M6.
 
 ### Warmup and pipelines
 
@@ -510,7 +519,10 @@ These tiles of `LinearTile` run every quantized projection:
   rotated PQ2_0 on Apple10.
 - The prefill tile does the same for groups of 48 rows, so a weight is decoded
   once for all of them. Where a format of 8 bits or more asks for more than the
-  memory delivers, 128 rows share one stage.
+  memory delivers, 128 rows share one stage. Up to 128 rows, one dispatch runs
+  the segments of up to three formats, which leaves fewer cores idle. A longer
+  chunk runs one dispatch a format: macOS 27.3 compiles the kernel of several to
+  code that takes 12 to 28% longer on an M6.
 
 Except for the bf16 prefill tile, a tile may split the inputs of a projection
 among threadgroups when its grid would leave cores idle. The last partition to
@@ -552,6 +564,12 @@ rows, which took 75 MB of scratch for a chunk of 2,048 rows of the 35B instead
 of 2. On Apple9, and for oQh experts, the passes run on the staged tile, over
 rows gathered by expert, except that a small step reads them in place too.
 
+Beside the sums of 32 rows, a lane of the matrix tile is faster the fewer values
+it holds. So there it looks a group of the IQ1, IQ2 and IQ3_XXS formats up twice,
+once for each half of its inputs, and multiplies all rows at once. Up to 16 rows
+it looks the group up once: a second time made decode steps of 8 and 16 rows
+slower.
+
 In small steps both passes run in one dispatch, unless the experts stream: a
 down threadgroup waits on a counter for its tile's gate/up threadgroups, for a
 bounded time, and otherwise leaves its work to the last of them. The rows they
@@ -576,7 +594,8 @@ row's values evenly.
 
 All int8 activations are rounded by one rule,
 `kernels/common/int8_activations.h`: the largest magnitude of a block becomes
-127. The tests' references compute the same codes.
+127, or 255 between the passes of experts without a gate, whose rows are never
+negative. The tests' references compute the same codes.
 
 #### oQh tiles
 
@@ -628,9 +647,11 @@ history.
 
 Apple10 and Apple11 multiply int8 at twice their bf16 rate. With int8
 activations, a prompt chunk of more than 64 rows therefore runs
-`LinearTile::GgufPrefillInt8`. The weights enter exactly; only the activations
-round. A projection takes this tile if it has at least 512 inputs and outputs
-and all its formats are listed for the tile.
+`LinearTile::GgufPrefillInt8`. The activations round, and of the weights only
+the mins of Q4_K and Q5_K, with the sums of coded inputs that they multiply: to
+fp16 here, the sums to bf16 in an expert's pass. A projection takes this tile if
+it has at least 512 inputs and outputs and all its formats are listed for the
+tile.
 
 Three lists in `metal/abi/QuantFormat.h` compile the kernels and are the planner's rule
 (`quant_prefill_int8_inputs`): MLX affine 4- and 5-bit in groups of 64 (`af4g64`, `af5g64`) and Q4_K of
@@ -656,10 +677,10 @@ teams of simdgroups, the shape of the grid) keep cores busy on short chunks;
 `KernelSelection.hpp` states them, and none changes a bit except the K splits of
 the teams.
 
-A row's result depends on whether its chunk, with the rows of the lanes beside
-it, has more than 64 rows, but not on its neighbours' values. A DFlash2 draft
-prefills on the bf16 tiles, since it gains nothing here and its context
-projection would set the size of the scratch.
+A row's result depends on how many rows its chunk has, those of the lanes beside
+it included, but not on their values. A DFlash2 draft prefills on the bf16
+tiles, since it gains nothing here and its context projection would set the size
+of the scratch.
 
 Muse Glimmer, which rounds in every step, runs up to 32 rows on the matrix
 tile's int8 form (`LinearTile::GgufMatrixInt8`).
@@ -687,6 +708,16 @@ as far from `bf16` as another cut of a bf16 prefill does, against 1.0 without (N
 A MoE target's experts take int8 rows too, in chunks that give each expert
 enough routes (`ops::moeInt8Routes`), pass by pass as the formats allow. The
 chunk's rows are rounded once for all experts (`kernels/shared/moe_int8.metal`).
+
+Experts without a gate (Mistral 5's) choose for each pass, by its format. In IQ1_S and
+IQ1_M a weight and its group's scale make a whole byte. A pass over them takes int8 rows,
+rounds no weight, and folds once in 256 inputs (`kernels/common/moe_int8_blocks.h`). In
+every other format a pass runs in bf16: in a byte, with their scales, those weights would
+be rounded again. The up pass, in int8 or bf16, codes its outputs where the down pass
+takes int8 rows; they are never negative and count from 0 to 255. IQ2_XXS up and IQ1_S
+down, the pair that UD-IQ2_XXS holds most, take 15% less time so than both in bf16, on a
+32-core M5 Max and a 12-core M6. The registers a tile holds limit its speed: tiles of
+more than 32 rows take longer.
 
 On Qwen4-35B-A3B UD-Q4_K_M the experts add no rounding that shows: `auto` moves the next token 1.20 times as far as another
 cut of a bf16 prefill does (KL), 1.21 times with the experts in bf16, and on Qwen3.6-35B-A3B UD-Q4_K_M about 1.4 times
@@ -810,6 +841,44 @@ usual kernels run over the staging. A command none of whose requests has such a
 page encodes as if spilling did not exist. A family declares its block size and
 row counts in `model::SparseKvShape`, from which the memory plan sizes the
 cache.
+
+### Attention over selected tokens
+
+Mistral 5's attention layers rank single tokens. `ops::TokenIndexer` gives each row a
+query a head, one key and a weight a head, and scores a past token by the weighted sum
+of its key's positive products with the queries. Among equal scores the lower position
+wins, so a row selects the same tokens alone and in a tree. Up to 2,048 tokens all are
+attended; up to 6,144 a row ranks all scores. Past that a token of every page gives a
+bound that some 3,600 tokens reach, and the row ranks only those; a row whose list comes
+out too short or too long ranks every score instead, so the bound decides nothing but
+time. `ops::TokenAttention` gathers the chosen tokens' K/V, one head that all query heads
+read, and cuts a decode row's sum into the same parts whatever the step holds. A token's
+slot, page and values are loads that wait for one another, so the products of a step share
+the values' addresses.
+
+## Delta product
+
+`ops::DeltaProduct` (Mistral 5) is a linear attention whose state S, 64 x 128 a head,
+takes three updates a token: S = d S once, then S += b (v - S k) k' for each; the token
+reads S q after the last. A prompt runs in blocks of 16 tokens, three products and a
+triangular solve of their 48 updates (`kernels/common/delta_blocks.h`). Blocks form a
+chain, so four simdgroups share sixteen state rows and pass each other sums, and a
+dispatch scans the run of tokens that the one before it solved while it solves the next
+(`kernels/prefill/delta_product.metal`). The accelerators sum in fp32 and read each fp32
+operand as the sum of two halves, as GDN's scan does; GPUs without accelerators run the
+same blocks in fp32 (`delta_product_alu.metal`). A decode step writes its rows' updates
+to a tape; a row takes those of its path in the tree, and the next step folds the
+accepted rows into the state.
+
+## Streams
+
+`ops::StreamMix` runs a residual of several streams with constant weights: a sublayer
+reads their weighted sum, and its output joins each stream, which keeps a part of
+itself. Writes wait for the next layer's pass, so a layer stores the streams once. Where
+a prompt's projection takes int8 rows (`LinearPlan::int8Input`), the pass codes them as it
+norms them, and leaves out the bf16 ones if nothing else reads those. A prompt's streams
+are stored in bf16, as Mistral keeps its own; a decode step keeps fp32, with which it is
+no slower. Over 52,000 positions of IQ3_XXS the bf16 did not move the loss by 0.001.
 
 ## Neural Engine prefill
 

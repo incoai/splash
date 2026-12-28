@@ -62,6 +62,7 @@ inline void project(Int8DeviceRows rows, device const uchar *w0, device const uc
   GGUF_MATRIX_INT8_KERNEL(F, f, a, EpNone, bfloat, Fragments, tile)       \
   GGUF_MATRIX_INT8_KERNEL(F, f, a_f32, EpNone, float, Fragments, tile)    \
   GGUF_MATRIX_INT8_KERNEL(F, f, r, EpResidual, bfloat, Fragments, tile)   \
+  GGUF_MATRIX_INT8_KERNEL(F, f, c, EpClampedSquare, bfloat, Fragments, tile) \
   GGUF_MATRIX_INT8_KERNEL(F, f, g, EpUpWithGate, bfloat, Fragments, tile)
 #define GGUF_MATRIX_INT8_FORMAT(F, f, inputs) GGUF_MATRIX_INT8_ROWS(F, f, 1, m16) GGUF_MATRIX_INT8_ROWS(F, f, 2, m32)
 QUANT_PREFILL_INT8_PLANE_FORMATS(GGUF_MATRIX_INT8_FORMAT)

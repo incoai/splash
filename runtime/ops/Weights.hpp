@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -55,6 +56,8 @@ struct SegmentFormats final {
   bool decodeInt8Takes = false;
   // The fewest inputs one scale covers on the int8 prefill tile; 0 for none or if the tile does not take a segment.
   uint32_t prefillInt8Inputs = 0;
+  // The most that one of any segment covers, where segments take the tile apart (Projection::int8BySegment).
+  uint32_t segmentInt8Inputs = 0;
   bool prefillLookups = false;  // the int8 prefill tile looks up the codes of one at least
   bool matrixInt8Takes = false, int8Teams = false;
   bool split = false;           // a vocabulary head's split planes
@@ -258,6 +261,13 @@ public:
   [[nodiscard]] bool ranks(uint32_t rows) const noexcept;
   // Segments [first, first + count), clipped, at their own columns, without the LoRA update.
   [[nodiscard]] Projection segmentView(size_t first, size_t count) const;
+  // The same of the segments `takes` accepts, which may be none.
+  template <class Takes> [[nodiscard]] Projection segmentsThat(Takes takes) const {
+    Projection result = *this;
+    std::erase_if(result.weights_.segments, std::not_fn(takes));
+    result.lora = {};
+    return result;
+  }
   // Whether leadingInputs() takes it: one unrotated quantized tensor, not itself a view.
   [[nodiscard]] bool takesPlaneViews() const noexcept;
   // The inputs a row of the planes holds if the projection reads only the first of them, else 0.
@@ -270,6 +280,8 @@ public:
   InputRotation rotation;
   // Decode plans in bf16 stay on the matrix tile at any rows, as another order of sums changes the K/V they store.
   bool keepDecodeMatrix = false;
+  // Long chunks run each segment the int8 prefill tile takes on it, not only a projection of such segments alone.
+  bool int8BySegment = false;
   // Attached by a loader.
   ProjectionLora lora;
 

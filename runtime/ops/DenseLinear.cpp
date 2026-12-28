@@ -5,6 +5,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/Linear.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -49,6 +50,10 @@ const char *epilogueSuffix(DenseEpilogue epilogue) noexcept {
   return "";
 }
 
+bool storesFloat32(DenseEpilogue epilogue) noexcept {
+  return epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::ScaledResidual;
+}
+
 // What a dispatch of one of a projection's tensors takes beside its weights, from the tensor's first column on.
 struct Columns final {
   const metal::MetalBuffer &input;
@@ -60,11 +65,19 @@ struct Columns final {
 void addFloat(metal::CommandGraph &graph, const KernelCalibration &calibration, const metal::MetalBuffer &weight,
               uint32_t outputs, const Columns &c) {
   const DenseTile &tile = tileOf(calibration, c.rows, outputs, c.inputSize);
-  metal::BufferList buffers{c.input, weight, c.bias, c.output};
-  if (c.epilogue == DenseEpilogue::ScaledResidual) buffers.push_back(c.scale);
-  graph.add(std::string(tile.name) + epilogueSuffix(c.epilogue), std::move(buffers),
-            DenseLinearParams{c.rows, c.outputSize, c.inputSize, 0},
-            {(c.rows + tile.rows - 1) / tile.rows, outputs / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
+  const DenseTileCalibration &caches = calibration.denseTile;
+  const uint32_t fit = std::max(caches.cachedWeights / (c.inputSize * 2) / kWide.columns, 1U) * kWide.columns,
+                 run = c.rows < caches.runRows ? outputs : fit;
+  const uint64_t outputBytes = storesFloat32(c.epilogue) ? 4 : 2;
+  for (uint32_t first = 0; first < outputs; first += run) {
+    metal::BufferList buffers{c.input, weight.from(uint64_t{first} * c.inputSize * 2), c.bias.from(uint64_t{first} * 2),
+                              c.output.from(first * outputBytes)};
+    if (c.epilogue == DenseEpilogue::ScaledResidual) buffers.push_back(c.scale.from(uint64_t{first} * 2));
+    graph.add(std::string(tile.name) + epilogueSuffix(c.epilogue), std::move(buffers),
+              DenseLinearParams{c.rows, c.outputSize, c.inputSize, 0},
+              {(c.rows + tile.rows - 1) / tile.rows, std::min(run, outputs - first) / tile.columns, 1},
+              {tile.simdgroups * 32, 1, 1});
+  }
   // The tiles other row counts take.
   if (graph.preparesAlternates())
     for (const DenseTile *other : {&kEight, &kSquare, &kWide})
@@ -128,7 +141,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
   // The weights' owner checked them with requireWeights.
   requireBytes(input, uint64_t{paddedRows(rows)} * inputSize * 2, "dense input");
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
-  const uint64_t outputBytes = scaled || epilogue == DenseEpilogue::Residual ? 4 : 2;
+  const uint64_t outputBytes = storesFloat32(epilogue) ? 4 : 2;
   requireBytes(output, uint64_t{rows} * outputSize * outputBytes, "dense output");
   if (!weights.isQuantized())
     return addFloat(graph, calibration_, weights.weight, outputSize,

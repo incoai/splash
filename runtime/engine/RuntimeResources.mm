@@ -400,7 +400,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             << (kv.valuesTokenMajor ? " values-token-major" : "") << (kv.inBlocks() ? " in-blocks" : "");
   // Change this line when a block's key is pooled, normalized or rotated differently.
   if (kv.indexDimension)
-    canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
+    canonical << " index " << kv.indexDimension << ' ' << kv.indexName() << ' ' << kv.indexTokens;
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
   canonical << KvPageTier::slotFormatToken(kv) << '\n'

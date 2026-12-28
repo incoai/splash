@@ -21,9 +21,12 @@ inline auto moe_tile_input_rows(uint live) {
   else return extents<int, Rows>{};
 }
 
+struct MoePlainSum {
+  static float value(float v) { return v; }
+};
 // Projection: 0 gate, 1 up, 2 down (metal/abi/MoE.h). Threadgroup (x, y) computes 64 columns of tile y, 32 a simdgroup;
-// store(o, v) must round the fp32 sum v to bf16.
-template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Store,
+// store(o, v) must round v, the fp32 sum's Epilogue::value, to bf16.
+template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Epilogue = MoePlainSum, class Store,
           class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -53,7 +56,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     moe_column_sums(formats, [x, K](uint row) { return x + ulong(row) * K; }, tile.rows, K, s, origin + simd_lane, tl,
                     sums);
     for (uint row = 0; row < tile.rows; ++row)
-      store(out + ulong(row) * p.output_size + origin + simd_lane, sums[row] * scale);
+      store(out + ulong(row) * p.output_size + origin + simd_lane, Epilogue::value(sums[row] * scale));
     return;
   }
   const auto run = [&](auto rows) {
@@ -66,7 +69,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     // A partial tile parks its sums in the stage, which the products no longer read.
     if (tile.rows == R) {
       gguf_elements(acc, [&](uint row, uint column, float v) {
-        store(out + ulong(row) * p.output_size + origin + column, v * scale);
+        store(out + ulong(row) * p.output_size + origin + column, Epilogue::value(v * scale));
       });
       return;
     }
@@ -76,7 +79,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     // Every simdgroup of the threadgroup reaches this barrier: tile.rows is the threadgroup's.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     gguf_elements(acc, [&](uint row, uint column, float v) {
-      park[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
+      park[row * GGUF_STAGED_COLUMNS + column] = bfloat(Epilogue::value(v * scale));
     });
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint row = 0; row < tile.rows; ++row)

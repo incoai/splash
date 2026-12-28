@@ -1,5 +1,6 @@
 // ops::MoE and the fp32 projection of GGUF float tensors, against fp64 over GGML's dequantized weights.
-// `chained-stress N` and `float-stress N` repeat a race's check, for runs under shader validation beside a GPU load.
+// `chained-stress N` and `float-stress N` repeat a race's check, for runs under shader validation beside a GPU load, and
+// `repeat-stress N` every step of the expert passes, a wrong sum of which came once in some hundred runs.
 #include "MoeStep.hpp"
 #include "../../../runtime/metal/BackendInstrumentation.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
@@ -86,8 +87,13 @@ using splash::test::checkedLanes;
 #ifndef GGUF_MOE_SELECTION_BIAS
 #define GGUF_MOE_SELECTION_BIAS false
 #define GGUF_MOE_ROUTED_SCALE 1.0f
+#endif
+#ifndef GGUF_MOE_GATE_SOFTCAP
 #define GGUF_MOE_GATE_SOFTCAP 0
 #define GGUF_MOE_UP_SOFTCAP 0
+#endif
+#ifndef GGUF_MOE_ACTIVATION
+#define GGUF_MOE_ACTIVATION SwiGlu
 #endif
 constexpr uint32_t kHidden = GGUF_MOE_HIDDEN;
 constexpr uint32_t kIntermediate = GGUF_MOE_INTERMEDIATE;
@@ -105,7 +111,8 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .selectionBias = GGUF_MOE_SELECTION_BIAS,
                           .routedScale = GGUF_MOE_ROUTED_SCALE,
                           .gateSoftcap = GGUF_MOE_GATE_SOFTCAP,
-                          .upSoftcap = GGUF_MOE_UP_SOFTCAP};
+                          .upSoftcap = GGUF_MOE_UP_SOFTCAP,
+                          .activation = splash::ops::ExpertActivation::GGUF_MOE_ACTIVATION};
 static_assert(kShape.valid(), "the test's routing is compiled");
 // ops::MoePlan refuses 16-row passes of other routings.
 constexpr bool kOqhTiles = kSharedSlices == 1;
@@ -129,10 +136,15 @@ double silu(double value) { return value / (1.0 + std::exp(-value)); }
 // Where silu' = 0.
 constexpr double kSiluArgmin = -1.2784645427610738;
 // The up factor u or c tanh(u / c), times the gate factor silu(g) or c tanh(g / c) sigmoid(g), least at kGateArgmin.
+// Without a gate relu(16 tanh(u / 16))^2 alone.
 double upFactor(double u) {
+  if (!kShape.gated()) return std::pow(16 * std::tanh(std::max(u, 0.0) / 16), 2);
   return kShape.upSoftcap ? kShape.upSoftcap * std::tanh(u / kShape.upSoftcap) : u;
 }
+// An up's sum as its factor takes it: rounded beside a gate alone.
+double activated(double u) { return kShape.gated() ? bf16(u) : u; }
 double gateFactor(double g) {
+  if (!kShape.gated()) return 1;
   return kShape.gateSoftcap ? kShape.gateSoftcap * std::tanh(g / kShape.gateSoftcap) / (1.0 + std::exp(-g)) : silu(g);
 }
 // At a gate softcap of 4.
@@ -647,6 +659,14 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
     if (dispatch.pipelineName.starts_with(kMatrix)) {
       dispatch.pipelineName = std::string(kMerged) + "32" + dispatch.pipelineName.substr(kMatrix.size());
       if (withoutSlices(dispatch.pipelineName).ends_with("_down")) dispatch.threadgroups.x = kHidden / GGUF_TILE_COLUMNS;
+      if (withoutSlices(dispatch.pipelineName) == "moe_expert_gguf_m32_up") {
+        gathers.add("moe_gather_rows",
+                    {dispatch.buffers[0].buffer, dispatch.buffers[6].buffer, dispatch.buffers[1].buffer,
+                     dispatch.buffers[2].buffer, grouped},
+                    MoeGatherParams{kHidden, kRoutes}, {dispatch.threadgroups.y, kHidden / 256, 1});
+        dispatches.push_back(gathers.dispatches().back());
+        dispatch.buffers[0].buffer = grouped;
+      }
     }
     const size_t merged = dispatch.pipelineName.rfind("_gate_up");
     if (merged == std::string::npos || dispatch.pipelineName.starts_with("moe_expert_int8_")) {
@@ -815,12 +835,12 @@ int compareRepeat(const MoeRun &first, const MoeRun &again, const std::string &l
 // A product times an expert's scale, with its error bounds.
 Dot scaled(const Dot &d, double s) { return {d.value * s, d.magnitude * s, d.inputs * s, d.largest}; }
 
-// int8 activations add at most half a group's step, max|x| / 127 of 64 inputs, times the sum of its |w|.
-double int8ActivationError(const float *x, const float *w, uint32_t K) {
+// int8 activations add at most half a step, max|x| / 127 of `group` inputs, times the sum of its |w|.
+double int8ActivationError(const float *x, const float *w, uint32_t K, uint32_t group = GGUF_PREFILL_INT8_GROUP) {
   double error = 0;
-  for (uint32_t g = 0; g < K; g += GGUF_PREFILL_INT8_GROUP) {
+  for (uint32_t g = 0; g < K; g += group) {
     double largest = 0, weights = 0;
-    for (uint32_t k = g; k < g + GGUF_PREFILL_INT8_GROUP; ++k) {
+    for (uint32_t k = g; k < g + group; ++k) {
       largest = std::max(largest, double(std::fabs(x[k])));
       weights += std::fabs(w[k]);
     }
@@ -838,6 +858,9 @@ std::vector<uint8_t> bytesOf(const MetalBuffer &buffer, uint64_t bytes) {
   const auto *begin = static_cast<const uint8_t *>(buffer.contents());
   return {begin, begin + bytes};
 }
+
+// The times runPlan repeats a step.
+int repeats = 2;
 
 // One plan's run against the fp64 model; chained passes poll `polls` times (MoeGgufChainedParams).
 MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan &plan,
@@ -900,41 +923,49 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                            grid[2] == 1)),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
     const std::string_view pass = withoutSlices(dispatch.pipelineName);
-    gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed") || chainedGrid;
+    gateUpPasses += pass.ends_with("_up") || pass.ends_with("_gate_up_mixed") || chainedGrid;
     downPasses += pass.ends_with("_down") || chainedGrid;
-    int8 |= pass == "moe_expert_int8_gate_up";
-    coded8 |= pass == "moe_expert_int8_down";
+    int8 |= pass.starts_with("moe_expert_int8_") && pass.ends_with("_up");
+    coded8 |= pass.starts_with("moe_expert_int8_") && pass.ends_with("_down");
   }
-  require(gateUpPasses == 1 && downPasses == 1 && (int8 || !coded8),
+  require(gateUpPasses == 1 && downPasses == 1 && (int8 || !coded8 || !kShape.gated()),
           label + ": gate and up do not run in one pass before down");
-  // An int8 intermediate holds codes, with each group's scale beside the scale times the sum of its codes.
+  // A coded intermediate holds each group's scale beside the scale times the sum of its codes, without a gate as
+  // unsigned codes and a MoeInt8Block for each MOE_INT8_BLOCK.
   const uint32_t routes = rows * kRoutes;
   const auto *codes = static_cast<const int8_t *>(b.moe.scratch.expertIntermediate.contents());
   const auto *scales = reinterpret_cast<const float *>(codes + uint64_t{routes} * kIntermediate);
+  static_assert(MOE_INT8_RUN == GGUF_PREFILL_INT8_GROUP);
   const auto coded = [&](uint32_t grouped, uint32_t n) {
-    const uint32_t k = n % GGUF_PREFILL_INT8_GROUP, g = n - k;
-    return codes[uint64_t{grouped} * kIntermediate + g + gguf_int8_rows_position(k)];
+    const uint32_t k = n % GGUF_PREFILL_INT8_GROUP;
+    const auto *group = codes + uint64_t{grouped} * kIntermediate + n - k;
+    return kShape.gated() ? int(group[gguf_int8_rows_position(k)]) : int(uint8_t(group[moe_int8_position(k)]));
   };
   const auto groupScale = [&](uint32_t grouped, uint32_t n) {
-    return scales + 2 * (uint64_t{n / GGUF_PREFILL_INT8_GROUP} * routes + grouped);
+    return scales + 2 * (kShape.gated() ? uint64_t{n / GGUF_PREFILL_INT8_GROUP} * routes + grouped
+                                        : uint64_t{grouped} * (kIntermediate / MOE_INT8_BLOCK) + n / MOE_INT8_BLOCK);
   };
-  if (coded8)
-    for (uint32_t grouped = 0; grouped < routes; ++grouped)
-      for (uint32_t n = 0; n < kIntermediate; n += GGUF_PREFILL_INT8_GROUP) {
-        int sum = 0;
-        for (uint32_t k = 0; k < GGUF_PREFILL_INT8_GROUP; ++k) sum += coded(grouped, n + k);
-        const float *scale = groupScale(grouped, n);
-        require(scale[1] == scale[0] * float(sum), label + ": a group's scale does not carry its codes' sum");
-      }
+  // An unsigned weight's code stands for 127.5 less.
+  const uint32_t group = kShape.gated() ? GGUF_PREFILL_INT8_GROUP : MOE_INT8_BLOCK;
+  for (uint32_t grouped = 0; coded8 && grouped < routes; ++grouped)
+    for (uint32_t n = 0; n < kIntermediate; n += group) {
+      int sum = 0;
+      for (uint32_t k = 0; k < group; ++k) sum += coded(grouped, n + k);
+      const float *scale = groupScale(grouped, n), carried = scale[0] * float(sum) * (kShape.gated() ? 1.0F : -127.5F);
+      require(std::fabs(scale[1] - carried) <= std::ldexp(std::fabs(carried), kShape.gated() ? -100 : -22),
+              label + ": a group's scale does not carry its codes' sum");
+    }
   for (uint32_t r = 0; r < rows; ++r) {
     const float *x = b.input.data() + uint64_t{r} * kHidden;
+    const uint32_t routerInputs = m.router.columns;
+    const float *routerRow = (b.routerInput.empty() ? b.input : b.routerInput).data() + uint64_t{r} * routerInputs;
     // The fp64 top-k by descending key, then id; fp32 scores may reorder only experts within their error bounds.
     const auto sigmoid = [](double value) { return 1.0 / (1.0 + std::exp(-value)); };
     std::array<double, kExperts> score{}, bound{}, key{}, keyBound{};
     for (uint32_t e = 0; e < kExperts; ++e) {
-      const Dot d = dot(x, m.router.row(e), kHidden);
+      const Dot d = dot(routerRow, m.router.row(e), routerInputs);
       score[e] = d.value;
-      bound[e] = floatBound(d, kHidden, plan.configuration().router.tile);
+      bound[e] = floatBound(d, routerInputs, plan.configuration().router.tile);
       key[e] = kShape.selectionBias ? sigmoid(score[e]) + m.bias[e] : score[e];
       keyBound[e] = kShape.selectionBias ? bound[e] / 4 + std::ldexp(1.0, -22) : bound[e];
     }
@@ -950,14 +981,15 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                   std::to_string(rank) + ", fp64 ranks " + std::to_string(want));
     }
     // A softmax weight moves by at most twice the largest score error, a sigmoid by its own, over a sum by twice it.
+    const auto routed = [&](uint32_t rank) { return selected[r * kRoutes + rank]; };
     const auto weight = [&](uint32_t rank) {
-      return kShape.router == splash::ops::MoeRouter::Softmax ? std::exp(score[order[rank]] - score[order[0]])
-                                                              : sigmoid(score[order[rank]]);
+      return kShape.router == splash::ops::MoeRouter::Softmax ? std::exp(score[routed(rank)] - score[routed(0)])
+                                                              : sigmoid(score[routed(rank)]);
     };
     double denominator = 0, scoreError = 0;
     for (uint32_t rank = 0; rank < kTopK; ++rank) {
       denominator += weight(rank);
-      scoreError = std::max(scoreError, bound[order[rank]]);
+      scoreError = std::max(scoreError, bound[routed(rank)]);
     }
     for (uint32_t rank = 0; rank < kTopK; ++rank) {
       const double want = weight(rank) / denominator * kShape.routedScale;
@@ -988,30 +1020,30 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
       if (gu.gate.empty())
         for (uint32_t n = 0; n < kIntermediate; ++n) {
           const uint64_t row = place * kIntermediate + n;
-          gu.gate.push_back(dot(x, (isShared ? m.shared[0] : m.routed[0]).row(row), kHidden));
+          gu.gate.push_back(kShape.gated() ? dot(x, (isShared ? m.shared[0] : m.routed[0]).row(row), kHidden) : Dot{});
           gu.up.push_back(dot(x, (isShared ? m.shared[1] : m.routed[1]).row(row), kHidden));
         }
       std::vector<float> h(kIntermediate);
       for (uint32_t n = 0; n < kIntermediate; ++n) {
         const Dot g = scaled(gu.gate[n], m.scale(0, expert)), u = scaled(gu.up[n], m.scale(1, expert));
         const uint64_t weightRow = place * kIntermediate + n;
-        const double eg = int8 ? projectionBound(g, false) +
+        const double eg = !kShape.gated() ? 0
+                          : int8 ? projectionBound(g, false) +
                                      m.scale(0, expert) * int8ActivationError(
                                                               x, (isShared ? m.shared[0] : m.routed[0]).row(weightRow),
                                                               kHidden)
                                : projectionBound(g, true);
-        const double eu = int8 ? projectionBound(u, false) +
-                                     m.scale(1, expert) * int8ActivationError(
-                                                              x, (isShared ? m.shared[1] : m.routed[1]).row(weightRow),
-                                                              kHidden)
-                               : projectionBound(u, true);
+        const Tensor &ups = isShared ? m.shared[1] : m.routed[1];
+        const double eu = !int8 ? projectionBound(u, true)
+                                : projectionBound(u, false) +
+                                      m.scale(1, expert) * int8ActivationError(x, ups.row(weightRow), kHidden, group);
         // Over the gate's interval, its minimum inside where the interval holds it, times the up interval.
         const double g0 = bf16(g.value - eg), g1 = bf16(g.value + eg);
         double s0 = std::min(gateFactor(g0), gateFactor(g1)), s1 = std::max(gateFactor(g0), gateFactor(g1));
         if (g0 < kGateArgmin && g1 > kGateArgmin) s0 = gateFactor(kGateArgmin);
         double lo = 1e300, hi = -1e300;
         for (const double sc : {s0, s1})
-          for (const double uc : {upFactor(bf16(u.value - eu)), upFactor(bf16(u.value + eu))}) {
+          for (const double uc : {upFactor(activated(u.value - eu)), upFactor(activated(u.value + eu))}) {
             lo = std::min(lo, uc * sc);
             hi = std::max(hi, uc * sc);
           }
@@ -1021,7 +1053,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
         const float got = coded8 ? float(coded(grouped, n)) * groupScale(grouped, n)[0]
                                  : float(intermediate[uint64_t{grouped} * kIntermediate + n]);
         h[n] = got;
-        const double exact = upFactor(bf16(u.value)) * gateFactor(bf16(g.value));
+        const double exact = upFactor(activated(u.value)) * gateFactor(bf16(g.value));
         if (!(got >= bf16(lo - slack) && got <= bf16(hi + slack)))
           fail(label + ": gate/up of row " + std::to_string(r) + " expert " + std::to_string(expert) + " column " +
                std::to_string(n) + ": " + std::to_string(got) + " outside [" + std::to_string(lo) + ", " +
@@ -1032,7 +1064,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
         const double gateSlope = (gateFactor(g.value + step) - gateFactor(g.value - step)) / (2 * step);
         const double upSlope = (upFactor(u.value + step) - upFactor(u.value - step)) / (2 * step);
         const double scale = std::fabs(gateFactor(g.value) * upSlope) * u.magnitude +
-                             std::fabs(upFactor(u.value) * gateSlope) * g.magnitude;
+                             std::fabs(upFactor(u.value) * gateSlope) * g.magnitude + 1e-30;
         stats.gateUpWorst = std::max(stats.gateUpWorst, std::fabs(got - exact) / scale);
       }
       for (uint32_t n = 0; n < kHidden; ++n) {
@@ -1063,7 +1095,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   MoeRun result{std::vector<uint16_t>(uint64_t{rows} * kHidden), columnRoutes(b.moe.scratch, plan, label)};
   std::memcpy(result.output.data(), output, result.output.size() * 2);
   // Bitwise the same dispatches again, whose atomics order the routes anew, and every tile's grids in two passes.
-  for (int repeat = 0; repeat < 2; ++repeat) {
+  for (int repeat = 0; repeat < repeats; ++repeat) {
     std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
     static_cast<void>(backend.submitCommandAsync(step).wait());
     require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
@@ -1124,20 +1156,23 @@ void bufferExtents(MetalBackend &backend) {
   for (const auto &[member, name, z] : {std::tuple{&BlockMoeWeights::gate, "gate", 0u},
                                         std::tuple{&BlockMoeWeights::up, "up", 1u},
                                         std::tuple{&BlockMoeWeights::down, "down", 2u}}) {
-    const QuantizedSegment &tensor = (blocks.*member).shared;
-    const QuantFormat &format = kQuantFormats[tensor.formatId];
-    const uint64_t groups = uint64_t{tensor.outputSize} * (tensor.inputSize / 32);
-    for (const auto &[plane, planeName, unitBytes, units] :
-         {std::tuple{&QuantizedSegment::plane0, " plane0", format.plane0_bytes, groups},
-          std::tuple{&QuantizedSegment::plane1, " plane1", format.plane1_bytes, groups},
-          std::tuple{&QuantizedSegment::meta, " meta", format.meta_bytes, groups / format.meta_groups}}) {
-      // A block without a shared expert has no shared planes.
-      if (!unitBytes || !kSharedSlices) continue;
-      requireWeightExtent(blocks, tensor.*plane, units * unitBytes, unitBytes,
-                          std::string("MoE shared ") + name + planeName,
-                          [&](BlockMoeWeights &changed, const MetalBuffer &view) {
-                            (changed.*member).shared.*plane = view;
-                          });
+    if (!shape.gated() && z == 0) continue;
+    // Without a shared expert its planes have no format either.
+    if (kSharedSlices) {
+      const QuantizedSegment &tensor = (blocks.*member).shared;
+      const QuantFormat &format = kQuantFormats[tensor.formatId];
+      const uint64_t groups = uint64_t{tensor.outputSize} * (tensor.inputSize / 32);
+      for (const auto &[plane, planeName, unitBytes, units] :
+           {std::tuple{&QuantizedSegment::plane0, " plane0", format.plane0_bytes, groups},
+            std::tuple{&QuantizedSegment::plane1, " plane1", format.plane1_bytes, groups},
+            std::tuple{&QuantizedSegment::meta, " meta", format.meta_bytes, groups / format.meta_groups}}) {
+        if (!unitBytes) continue;
+        requireWeightExtent(blocks, tensor.*plane, units * unitBytes, unitBytes,
+                            std::string("MoE shared ") + name + planeName,
+                            [&](BlockMoeWeights &changed, const MetalBuffer &view) {
+                              (changed.*member).shared.*plane = view;
+                            });
+      }
     }
     for (const BlockMoeWeights *weights : {&chunked, &chunkedPlane1}) {
       const QuantizedSegment &routed = (weights->*member).routed;
@@ -1174,9 +1209,10 @@ void bufferExtents(MetalBackend &backend) {
           "MoE expert chunks hold", "hold fewer slots than the block");
   refused(planes, 0, chunkSlots, "MoE expert chunks hold", "have a floor of no slots");
   refused(planes, floorSlots, 0, "MoE expert chunks hold", "have elastic chunks of no slots");
-  refused(planes, floorSlots + 1, chunkSlots, "MoE expert gate chunk 0 plane0 buffer holds",
+  const std::string first = std::string("MoE expert ") + (shape.gated() ? "gate" : "up");
+  refused(planes, floorSlots + 1, chunkSlots, first + " chunk 0 plane0 buffer holds",
           "have a floor of more slots than the floor chunk's views");
-  refused(planes, floorSlots, chunkSlots + 1, "MoE expert gate chunk 1 plane0 buffer holds",
+  refused(planes, floorSlots, chunkSlots + 1, first + " chunk 1 plane0 buffer holds",
           "have elastic chunks of more slots than their views");
   refused({planes.begin(), planes.end() - 1}, floorSlots, chunkSlots, "MoE expert chunks take",
           "end inside a chunk");
@@ -1203,12 +1239,16 @@ void uploadRows(MetalBackend &backend, Buffers &b) {
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, b.input.size() * 2, "moe-output");
+  if (!b.routerInput.empty()) b.moe.routerInput = bfloatBuffer(backend, b.routerInput, "moe-router-input");
 }
 Buffers randomRows(MetalBackend &backend, uint32_t rows, std::mt19937 &rng) {
   Buffers b;
   b.input = activations(uint64_t{rows} * kHidden, rng);
   b.residual = activations(uint64_t{rows} * kHidden, rng);
   for (float &v : b.residual) v = bf16(0.1f * v);
+  // Sums past 700, where a fast tanh of a sixteenth is NaN.
+  if (!kShape.gated())
+    for (uint32_t k = 0; k < kHidden; ++k) b.input[k] = bf16(4096.0f * b.input[k]);
   uploadRows(backend, b);
   return b;
 }
@@ -1240,12 +1280,19 @@ int int8Experts(MetalBackend &backend) {
                                                 {"iq4nl", "af5g64", "q80"}};
   if (kHidden % 256 == 0 && kIntermediate % 256 == 0)
     sets.insert(sets.end(), {{"q4k", "q5k", "q80"}, {"iq3xxs", "iq4xs", "iq2xxs"}, {"q5k", "q6k", "iq4xs"}});
+  // Without a gate each pass takes int8 rows by its own format, and codes the intermediate where the down pass does.
+  if (!kShape.gated())
+    sets = {{"iq1s", "iq1m", "q80"},   {"iq3s", "iq1s", "q80"},  {"q4k", "iq1m", "q80"},   {"mxfp4", "iq1s", "q80"},
+            {"iq1s", "iq3xxs", "q80"}, {"iq1m", "mxfp4", "q80"}, {"iq2s", "iq2xxs", "q80"}};
   for (const auto &[gateUp, down, shared] : sets) {
     const Fmt g = fmtNamed(gateUp), d = fmtNamed(down), s = fmtNamed(shared);
     const Model m = makeModel(backend, kShape, {g, g, d, s, s, s}, rng);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     const bool takes = splash::ops::moeInt8GateUp(m.weights), takesDown = splash::ops::moeInt8Down(m.weights);
     const std::string name = std::string(gateUp) + "/" + down + "/" + shared;
+    // As a target's (QwenTargetGeometry::finish).
+    MoeShape shape = kShape;
+    shape.codedIntermediate = splash::ops::moeCodedIntermediate(std::array{&m.weights});
     for (const bool on : {true, false}) {
       const int before = failures;
       Stats stats;
@@ -1253,18 +1300,18 @@ int int8Experts(MetalBackend &backend) {
       uint32_t compared = 0;
       for (const uint32_t rows : {kRaggedChunkRows, 33u, 16u, 1u}) {
         MoeConfig config{.expertTile = MoeExpertTile::M32, .int8Passes = on, .matrixTile = true};
-        if (rows == 33) config.downColumnTiles = splash::ops::kMoeDownColumnTiles;
-        const MoePlan plan = MoE::plan(kShape, rows, config);
+        if (rows == 33 && kShape.gated()) config.downColumnTiles = splash::ops::kMoeDownColumnTiles;
+        const MoePlan plan = MoE::plan(shape, rows, config);
         const std::string label = name + (on ? " int8" : " bf16") + " prefill rows=" + std::to_string(rows);
         allocate(backend, b, plan);
         CommandGraph graph;
         splash::test::addMoeStep(graph, b.moe, m.weights, plan);
         const auto runs = [&](std::string_view pass) {
-          return std::ranges::any_of(graph.dispatches(),
-                                     [&](const ComputeDispatch &x) { return x.pipelineName.starts_with(pass); });
+          return std::ranges::any_of(graph.dispatches(), [&](const ComputeDispatch &x) {
+            return x.pipelineName.starts_with("moe_expert_int8_") && withoutSlices(x.pipelineName).ends_with(pass);
+          });
         };
-        if (runs("moe_expert_int8_gate_up") != (on && takes) ||
-            runs("moe_expert_int8_down") != (on && takesDown)) {
+        if (runs("_up") != (on && takes) || runs("_down") != (on && takesDown)) {
           printf("  %s: other passes than its formats' take int8 rows FAIL\n", label.c_str());
           ++failures;
         }
@@ -1274,7 +1321,7 @@ int int8Experts(MetalBackend &backend) {
           continue;
         }
         // Where both passes sum integers, a row is the widest chunk's whatever tile kinds its routes ran.
-        if (on && takesDown) widest.column = result.column;
+        if (on && takes && takesDown) widest.column = result.column;
         const RowComparison c = compareRows(result, widest, rows);
         compared += c.compared;
         if (c.differ) {
@@ -1366,7 +1413,13 @@ int moe(MetalBackend &backend) {
   if (!kOqhTiles)
     printf("16-row tiles: not compiled for the routing's %u shared slices\n", kSharedSlices);
   Buffers b = randomRows(backend, kMaximumRows, rng);
-  const MoeShape shape = kShape;
+  MoeShape shape = kShape;
+  // A router of rows of its own, wider than the experts'.
+  if (!shape.gated()) {
+    shape.routerInputSize = 2 * kHidden;
+    b.routerInput = activations(uint64_t{kMaximumRows} * shape.routerInputSize, rng);
+    uploadRows(backend, b);
+  }
   // Every chunk, apart and, up to 64 rows, chained, with down threadgroups that poll and that hand off at once.
   // The matrix tile must be bitwise the staged one, or, for experts read by entry, itself.
   const auto prefill32 = [&](const Model &m, std::map<std::pair<uint32_t, uint32_t>, GateUp> &products,
@@ -1384,7 +1437,7 @@ int moe(MetalBackend &backend) {
                                   (router == FloatTile::NeuralAccelerator ? " (accelerator router)" : "");
         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
         const auto compareChained = [&](MoeConfig chain, const MoeRun &apart, const std::string &name) {
-          if (!chain.matrixTile && rows > splash::ops::kMaximumDecodeTileRows) return;
+          if (!shape.gated() || (!chain.matrixTile && rows > splash::ops::kMaximumDecodeTileRows)) return;
           chain.chainedPasses = true;
           for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
             const std::string chained = name + " chained, " + std::to_string(polls) + " polls";
@@ -1427,10 +1480,28 @@ int moe(MetalBackend &backend) {
              100.0 * stats.gateUpFlips / (stats.outputs / 2), 100.0 * stats.downFlips / stats.outputs, stats.gateUpWorst,
              stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     }
+    if (shape.gated() || !matrixTile(backend)) return;
+    // A down pass whose simdgroups share the inputs: a row's bits do not depend on the step's.
+    Stats stats;
+    MoeRun widest;
+    for (const uint32_t rows : {MOE_PARTED_DOWN_ROWS, 3u, 1u}) {
+      const MoePlan plan = MoE::plan(
+          shape, rows, {.expertTile = MoeExpertTile::M32, .matrixTile = true, .partedDown = true});
+      const std::string label = formats + " parted down rows=" + std::to_string(rows);
+      const MoeRun run = runPlan(backend, m, b, plan, products, stats, label, false);
+      if (widest.output.empty()) widest = run;
+      const RowComparison c = compareRows(run, widest, rows);
+      if (c.differ) printf("  %s: %u rows differ from the widest step's FAIL\n", label.c_str(), c.differ);
+      failures += c.differ > 0;
+    }
   };
   // A biased routing runs the formats of the model it serves alone.
   std::vector<std::array<Fmt, 6>> models;
-  if (kShape.selectionBias) {
+  if (!kShape.gated()) {
+    for (const auto &[up, down] : {std::pair{"iq3xxs", "iq3s"}, {"iq2s", "iq2xxs"}, {"iq2xs", "iq1m"},
+                                   {"mxfp4", "mxfp4"}, {"q5k", "q80"}, {"q2k", "q4k"}})
+      models.push_back({Q4K, fmtNamed(up), fmtNamed(down), Q4K, Q4K, Q4K});
+  } else if (kShape.selectionBias) {
     for (const auto &[gate, up, down] : {std::array<const char *, 3>{"nvfp4", "nvfp4", "nvfp464"},
                                          std::array<const char *, 3>{"q5k", "q5k", "q80"},
                                          std::array<const char *, 3>{"q5k", "nvfp4", "q80"}})
@@ -1475,7 +1546,7 @@ int moe(MetalBackend &backend) {
       const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8});
       const std::string label = formats + " staged decode B" + std::to_string(lanes);
       const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-      if (lanes <= 4 || lanes == SPLASH_MAXIMUM_BATCH_WIDTH)
+      if (shape.gated() && (lanes <= 4 || lanes == SPLASH_MAXIMUM_BATCH_WIDTH))
         compareChained(lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}, run, label);
       if (widest.output.empty()) {
         Stats repeat;
@@ -1591,7 +1662,7 @@ int routingLoads(MetalBackend &backend) {
       for (const bool matrix : {false, true}) {
         const MoePlan plan = MoE::plan(
             shape, rows, {.expertTile = MoeExpertTile::M32,
-                          .chainedPasses = matrix && rows % 2,
+                          .chainedPasses = matrix && rows % 2 && shape.gated(),
                           .matrixTile = matrix,
                           .downColumnTiles = matrix && rows % 2 == 0 ? splash::ops::kMoeDownColumnTiles : uint8_t{1}});
         allocate(backend, b, plan);
@@ -2131,7 +2202,7 @@ void streamedAlternates(MetalBackend &backend) {
   };
   std::mt19937 rng(281);
   const Model m = makeModel(backend, kShape, 0, false, rng);
-  const MoePlan plan = MoE::plan(kShape, SPLASH_DRAFT_QUERY_ROWS, {.chainedPasses = true});
+  const MoePlan plan = MoE::plan(kShape, SPLASH_DRAFT_QUERY_ROWS, {.chainedPasses = kShape.gated()});
   Buffers b;
   b.moe.input = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-input");
   allocate(backend, b, plan);
@@ -2143,7 +2214,7 @@ void streamedAlternates(MetalBackend &backend) {
     CommandGraph graph;
     graph.prepareAlternates();
     MoE::addExpertOutputs(graph, b.moe, weights, plan);
-    for (const std::string_view pass : {"_chained", "_gate_up", "_down"})
+    for (const std::string_view pass : {kShape.gated() ? "_chained" : "_up", "_up", "_down"})
       require(std::ranges::any_of(graph.dispatches(),
                                   [&](const ComputeDispatch &d) {
                                     return std::string_view(d.pipelineName).find(pass) != std::string_view::npos;
@@ -2157,14 +2228,20 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
     const bool chained = argc == 4 && std::string(argv[2]) == "chained-stress";
-    if (argc != 2 && !stress && !chained) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>]\n";
+    const bool repeated = argc == 4 && std::string(argv[2]) == "repeat-stress";
+    if (argc != 2 && !stress && !chained && !repeated) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> "
+                   "[float-stress|chained-stress|repeat-stress <iterations>]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       if (chained || argc == 2) partialExpertInput(backend);
       if (chained) return chainedStress(backend, std::atoi(argv[3])) ? 1 : 0;
+      if (repeated) {
+        repeats = std::atoi(argv[3]);
+        return moe(backend) ? 1 : 0;
+      }
       if (stress) {
         const int iterations = std::atoi(argv[3]);
         int failed = 0;
@@ -2190,7 +2267,8 @@ int main(int argc, const char *argv[]) {
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 61 of no lane", 96,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}},
                                          wideTilePasses(backend).back()) +
-                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]) +
+                           chunkedSlots(backend) + int8Experts(backend) +
+                           stagedTiles(backend, argv[1]) +
                            (floats ? entryValues(backend) : 0);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";

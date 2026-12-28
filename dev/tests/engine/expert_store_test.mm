@@ -145,7 +145,8 @@ StepPlan prefillStep(const MoeShape &shape, uint32_t rows) {
   return {MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M32})};
 }
 
-// `step` as the device's plans run it on streamed experts: a prefill chunk on the matrix tile where they take it.
+// `step` as the device's plans run it on streamed experts: a prefill chunk on the matrix tile where they take it. The
+// int8 passes without a gate run one down column tile a threadgroup.
 StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPlan &step, uint8_t downColumnTiles,
                       bool int8 = false) {
   if (step.lanes ||
@@ -153,7 +154,7 @@ StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPla
     return step;
   return {MoE::plan(m.shape, step.plan.rows(),
                     {.expertTile = MoeExpertTile::M32, .int8Passes = int8, .matrixTile = true,
-                     .downColumnTiles = downColumnTiles})};
+                     .downColumnTiles = int8 && !m.shape.gated() ? uint8_t{1} : downColumnTiles})};
 }
 // The resident step whose bits `step` gives: the staged tile, or the matrix tile where that sums in another order.
 StepPlan residentStep(const MetalBackend &backend, const Model &m, const StepPlan &step) {
@@ -643,10 +644,18 @@ int streamedChunkOrder(MetalBackend &backend, const MoeShape &shape, const std::
 int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
   std::mt19937 rng(215);
   int failures = 0;
-  for (const auto [f, int8] :
-       {std::pair{int(Q4K), false}, {int(IQ3XXS), false}, {int(Q4K), true}, {int(GGUF_FMT_AF4G64), true}}) {
-    const Model m = makeModel(backend, shape, f, true, rng);
-    ExpertFile file(m, directory / "experts.bin", mlxFormat(f));
+  std::vector<std::pair<std::array<Fmt, 6>, bool>> models;   // and whether their passes may take int8 rows
+  if (shape.gated())
+    for (const auto [f, int8] :
+         {std::pair{int(Q4K), false}, {int(IQ3XXS), false}, {int(Q4K), true}, {int(GGUF_FMT_AF4G64), true}})
+      models.emplace_back(moe_fixture::modelFormats(shape, f, true), int8);
+  else   // by their formats the down pass takes them, the up pass, both or neither
+    for (const auto [up, down] : {std::pair{IQ2XXS, IQ1S}, {IQ1M, IQ3XXS}, {IQ1S, IQ1M}, {IQ3S, MXFP4}})
+      models.emplace_back(std::array{up, up, down, down, down, down}, true);
+  for (const auto &[formats, int8] : models) {
+    const Model m = makeModel(backend, shape, formats, rng);
+    const std::string label = formatNames(m);
+    ExpertFile file(m, directory / "experts.bin", mlxFormat(formats[0]));
     const uint64_t slots = shape.experts + 3;
     ExpertStore store(backend, file.blocks, shape,
                       storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape));
@@ -694,14 +703,14 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
             !slotsHoldTheirExperts(m, streamed[block], steps[step], plans[step].plan)) {
           printf("  %s block %u step of %u rows: a union load's output or slots differ from the resident "
                  "experts' FAIL\n",
-                 fmtName(f), block, kRows[step]);
+                 label.c_str(), block, kRows[step]);
           ++failures;
         }
       }
       const ExpertStoreStats::Use &use = store.stats().uses[0];
       const uint32_t rounds = loadSteps(shape, kRows[0] + kRows[1] + kRows[2]);
       if (use.loads != used.loads + 1 || use.pickup.count != used.pickup.count + rounds) {
-        printf("  %s: a union load counted %llu loads in %llu host steps, not %u FAIL\n", fmtName(f),
+        printf("  %s: a union load counted %llu loads in %llu host steps, not %u FAIL\n", label.c_str(),
                (unsigned long long)(use.loads - used.loads),
                (unsigned long long)(use.pickup.count - used.pickup.count), rounds);
         ++failures;
@@ -709,7 +718,7 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
     }
     printf("%-20s streamed union loads of three %s steps (263/27/9 rows) over shared expert scratch, two blocks in "
            "turn, one load each: bitwise the resident experts' %s\n",
-           fmtName(f), int8 ? "int8" : "bf16", failures > before ? "FAIL" : "ok");
+           label.c_str(), int8 ? "int8" : "bf16", failures > before ? "FAIL" : "ok");
   }
   return failures;
 }

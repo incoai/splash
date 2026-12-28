@@ -34,12 +34,6 @@ inline uint prefill_int8_fifth(uint fifths, int odd) {
   return ((fifths << (4 - 2 * odd)) | (fifths << (19 - 2 * odd))) & 0x10101010u;
 }
 
-// Four int8 codes as elements base to base + 3 of a cooperative tensor.
-template <class T> __attribute__((always_inline)) inline void int8_put(thread T &tensor, int base, uint word) {
-  const char4 quad = as_type<char4>(word);
-  tensor[base] = quad.x; tensor[base + 1] = quad.y; tensor[base + 2] = quad.z; tensor[base + 3] = quad.w;
-}
-
 // Int8 rows in device memory. A row past `last` reads row `last`, which the tile never writes.
 struct Int8DeviceRows {
   device const char *codes;

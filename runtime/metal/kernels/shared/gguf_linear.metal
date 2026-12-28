@@ -264,7 +264,8 @@ inline void gguf_leading_planes(thread device uchar *&w0, thread device uchar *&
   }
 #define GGUF_PREFILL_FORMAT(F, f)                                                                                  \
   GGUF_PREFILL(F, f, a, EpNone, bfloat) GGUF_PREFILL(F, f, a_f32, EpNone, float)                                   \
-  GGUF_PREFILL(F, f, r, EpResidual, bfloat) GGUF_PREFILL(F, f, g, EpUpWithGate, bfloat)
+  GGUF_PREFILL(F, f, r, EpResidual, bfloat) GGUF_PREFILL(F, f, g, EpUpWithGate, bfloat)                            \
+  GGUF_PREFILL(F, f, c, EpClampedSquare, bfloat)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 GGUF_PREFILL_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_FORMAT
@@ -337,7 +338,8 @@ kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS
   }
 #define GGUF_PREFILL_SHARED_FORMAT(F, f)                                                                           \
   GGUF_PREFILL_SHARED(F, f, a, EpNone, bfloat) GGUF_PREFILL_SHARED(F, f, a_f32, EpNone, float)                     \
-  GGUF_PREFILL_SHARED(F, f, r, EpResidual, bfloat) GGUF_PREFILL_SHARED(F, f, g, EpUpWithGate, bfloat)
+  GGUF_PREFILL_SHARED(F, f, r, EpResidual, bfloat) GGUF_PREFILL_SHARED(F, f, g, EpUpWithGate, bfloat)              \
+  GGUF_PREFILL_SHARED(F, f, c, EpClampedSquare, bfloat)
 QUANT_WIDE_FORMATS(GGUF_PREFILL_SHARED_FORMAT)
 #undef GGUF_PREFILL_SHARED_FORMAT
 #define GGUF_PREFILL_SHARED_SPLIT_FORMAT(F, f) GGUF_PREFILL_SHARED(FmtSplitWhole<F>, f##_split, a_f32, EpNone, float)

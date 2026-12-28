@@ -288,19 +288,31 @@ constant constexpr auto kIQ2SHalves = quant_grid_halves(kIQ2SGrid);
   static uint bytes(uint word) { return quant_grid_word(grid##Grid, word); }
 // The signs of pair p in a sign byte, element i's at bit 2p + i.
 inline bool2 quant_byte_signs(uint signs, uint p) { return bool2(signs & (1u << (2 * p)), signs & (2u << (2 * p))); }
-// IQ3_S: plane0 word c = the 8-bit grid indices of pairs 0, 1 and 2, 3, chunk c's sign bits, the two ninth index
-// bits and the group's 4-bit scale; meta half d per super-block. value = d * (1 + 2 * scale) * signed grid value.
+// IQ3_S: plane0 halfword c the low index bytes of elements 4c..4c+3 and 16+4c..16+4c+3, then chunk c's signs in byte
+// 8 + c; plane1 chunk c's two ninth index bits at 2c, then the scale's byte; meta half d.
+// value = d * (1 + 2 * scale) * signed grid value. A chunk's fields start at bit 0, others above them.
+struct QuantIQ3SChunk { uint grid, signs, high, scale; };
 struct FmtIQ3S {
   QUANT_FORMAT(GGUF_FMT_IQ3S, QuantGrid, 0, 32, true);
-  struct Payload { uint4 a; }; typedef uint Chunk; typedef ushort Meta;
-  static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
+  struct Payload { packed_uint3 a; ushort b; }; typedef QuantIQ3SChunk Chunk; typedef ushort Meta;
+  static Payload load(device uchar *p0, device uchar *p1) {
+    return {*((device packed_uint3 *)p0), *((device ushort *)p1)};
+  }
   static Meta loadMeta(device uchar *m) { return *((device ushort *)m); }
-  static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
-  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint *)(p0 + 4 * c)); }
+  static Chunk chunk(Payload w, ushort c) {
+    const uint high = w.b;
+    return {(c & 2 ? w.a.y : w.a.x) >> (16 * (c & 1)), w.a.z >> (8 * c), high >> (2 * c), high >> 8};
+  }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) {
+    const uint high = *((device ushort *)p1);
+    return {((device ushort *)p0)[c], p0[8 + c], high >> (2 * c), high >> 8};
+  }
   QUANT_GRID(kIQ3S)
-  static uint2 words(Chunk q) { return uint2((q & 0xFF) | ((q >> 16) & 0x100), ((q >> 8) & 0xFF) | ((q >> 17) & 0x100)); }
-  static bool2 negated(Chunk q, uint p) { return quant_byte_signs(q >> 16, p); }
-  static QuantCoef coef(Meta mt, Chunk q) { return {float2(float(as_type<half>(mt)) * float(1 + 2 * ((q >> 26) & 0xF)))}; }
+  static uint2 words(Chunk q) {
+    return uint2((q.grid & 0xFF) | (q.high & 1) << 8, ((q.grid >> 8) & 0xFF) | (q.high & 2) << 7);
+  }
+  static bool2 negated(Chunk q, uint p) { return quant_byte_signs(q.signs, p); }
+  static QuantCoef coef(Meta mt, Chunk q) { return {float2(float(as_type<half>(mt)) * float(1 + 2 * q.scale))}; }
 };
 // Q2_K: plane0 2-bit codes (halfword c = chunk c); meta half d, half dmin, the 16 scale bytes. value = d * sc * q -
 // dmin * mn with the low (sc) and high (mn) nibble of one scale byte per 16-group.

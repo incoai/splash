@@ -419,6 +419,8 @@ void prefillInt8Rule() {
   const Projection q80 = blockProjection(8192, 2048, 2, GGUF_FMT_Q80);
   const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q6K};
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
+  Projection apart = mixed;
+  apart.int8BySegment = true;
   const std::array<uint32_t, 3> lookupFormats{GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, GGUF_FMT_Q4K},
       halfFormats{GGUF_FMT_IQ3S, GGUF_FMT_Q80, GGUF_FMT_NVFP4};
   const Projection lookup = blockProjection(12288, 5120, lookupFormats),
@@ -442,6 +444,7 @@ void prefillInt8Rule() {
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
                                         {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},
                                         {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None},
+                                        {&apart, LinearEpilogue::None},
                                         {&lookup, LinearEpilogue::None}, {&half, LinearEpilogue::None},
                                         {&mixUp, LinearEpilogue::None}, {&mixDown, LinearEpilogue::None},
                                         {&ragged, LinearEpilogue::None}}) {
@@ -452,7 +455,8 @@ void prefillInt8Rule() {
                                   : rows > kMaximumStagedRows;
         const LinearTile bf16Tile = prefill ? LinearTile::GgufPrefill : int8 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
         const bool wide = (p != &lookup && p != &half) || 12288 / 32 * ((rows + 31) / 32) >= 24 * cores,
-                   takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11);
+                   takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11) &&
+                           (p != &apart || rows > kWholeProjectionRows);
         const LinearTile tile =
             takes && rows > kMaximumDecodeTileRows ? LinearTile::GgufPrefillInt8 : bf16Tile;
         if (plan.configuration().tile != tile ||
@@ -1237,7 +1241,8 @@ void prefillDispatches(metal::MetalBackend &backend) {
                        BlockWeights{{QuantizedSegment::planes(c.format, c.columns, c.k, any, any, any)}});
     const uint32_t columnTiles = c.columns / GGUF_TILE_COLUMNS;
     for (const auto &[epilogue, suffix] :
-         {std::pair{LinearEpilogue::None, "_a"}, {LinearEpilogue::Residual, "_r"}, {LinearEpilogue::UpWithGate, "_g"}}) {
+         {std::pair{LinearEpilogue::None, "_a"}, {LinearEpilogue::Residual, "_r"}, {LinearEpilogue::UpWithGate, "_g"},
+          {LinearEpilogue::ClampedSquare, "_c"}}) {
       const LinearPlan plan =
           Linear::plan({{c.columns, c.k}, c.rows, epilogue}, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
       metal::CommandGraph graph;
@@ -1255,7 +1260,8 @@ void prefillDispatches(metal::MetalBackend &backend) {
         broke("a prefill dispatch does not run its plan's row groups", c.family, c.cores, plan.workload());
     }
   }
-  // One dispatch, the heaviest first; with an epilogue, into fp32 rows, on the shared stage or on Apple9 one a format.
+  // One dispatch, the heaviest first; with an epilogue, into fp32 rows, on the shared stage, on Apple9 or for more than
+  // kWholeProjectionRows rows one a format.
   const auto fused = [&](uint32_t family, uint32_t cores, uint32_t rows, std::array<uint32_t, 3> formats,
                          LinearEpilogue epilogue, FloatOutput destination, bool runs = true) {
     DeviceCapabilities device = simulatedDevice(family, cores);
@@ -1276,9 +1282,9 @@ void prefillDispatches(metal::MetalBackend &backend) {
     return graph;
   };
   for (const auto &[formats, rows, whole, groups, walk] :
-       {std::tuple{std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K}, 144U, 3U, 3U, 2U},
-        {{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q4K}, 144U, 3U, 3U, 3U},
-        {{GGUF_FMT_Q6K, GGUF_FMT_Q5K, GGUF_FMT_Q4K}, 200U, 3U, 5U, 2U}}) {
+       {std::tuple{std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K}, 128U, 2U, 3U, 2U},
+        {{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q4K}, 128U, 2U, 3U, 3U},
+        {{GGUF_FMT_Q6K, GGUF_FMT_Q5K, GGUF_FMT_Q4K}, 96U, 2U, 2U, 2U}}) {
     const metal::CommandGraph graph = fused(10, 32, rows, formats, LinearEpilogue::None, FloatOutput::BFloat16);
     const auto dispatches = graph.dispatches();
     require(dispatches.size() == 1 && dispatches[0].pipelineName == "gguf_prefill_fused" &&
@@ -1298,15 +1304,18 @@ void prefillDispatches(metal::MetalBackend &backend) {
             "a fused prefill dispatch does not hold its segments, their formats or their row groups");
   }
   const std::array<uint32_t, 3> mixed{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K};
-  require(fused(10, 32, 144, mixed, LinearEpilogue::Residual, FloatOutput::BFloat16).dispatches().size() == 2 &&
-              fused(10, 32, 144, mixed, LinearEpilogue::None, FloatOutput::Float32).dispatches().size() == 2,
+  require(fused(10, 32, 128, mixed, LinearEpilogue::Residual, FloatOutput::BFloat16).dispatches().size() == 2 &&
+              fused(10, 32, 128, mixed, LinearEpilogue::None, FloatOutput::Float32).dispatches().size() == 2,
           "the fused prefill kernel took an epilogue or fp32 rows, which it does not write");
-  const metal::CommandGraph onApple9 = fused(9, 10, 144, mixed, LinearEpilogue::None, FloatOutput::BFloat16);
+  require(fused(10, 32, kWholeProjectionRows + 1, mixed, LinearEpilogue::None, FloatOutput::BFloat16)
+                  .dispatches().size() == 2,
+          "the segments of a long chunk are not a dispatch per format");
+  const metal::CommandGraph onApple9 = fused(9, 10, 128, mixed, LinearEpilogue::None, FloatOutput::BFloat16);
   const auto apple9 = onApple9.dispatches();
   require(apple9.size() == 2 && apple9[0].pipelineName == "gguf_prefill_q4k_a" && apple9[1].pipelineName == "gguf_prefill_q6k_a",
           "Apple9 runs several formats in one prefill dispatch");
   const std::array<uint32_t, 3> sharing{GGUF_FMT_Q4K, GGUF_FMT_BF16, GGUF_FMT_Q4K};
-  const metal::CommandGraph apart = fused(11, 12, 256, sharing, LinearEpilogue::None, FloatOutput::BFloat16);
+  const metal::CommandGraph apart = fused(11, 12, 128, sharing, LinearEpilogue::None, FloatOutput::BFloat16);
   const auto shared = apart.dispatches();
   require(shared.size() == 2 && shared[1].pipelineName == "gguf_prefill_shared_bf16_a",
           "a format that runs on the shared stage was fused with the others");
@@ -1528,6 +1537,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     for (const auto &[epilogue, stores] :
          {std::pair{LinearEpilogue::None, std::vector<uint32_t>{GGUF_DECODE_PLAIN}},
           {LinearEpilogue::Residual, {GGUF_DECODE_RESIDUAL}},
+          {LinearEpilogue::ClampedSquare, {GGUF_DECODE_CLAMPED_SQUARE}},
           {LinearEpilogue::GateUp, {GGUF_DECODE_PLAIN, GGUF_DECODE_UP_WITH_GATE}}}) {
       const LinearPlan each = Linear::plan({{5120, 17408}, 8, epilogue}, {.tile = tile}, FloatOutput::BFloat16);
       metal::CommandGraph graph;

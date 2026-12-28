@@ -101,7 +101,7 @@ class KernelIdentityTests(unittest.TestCase):
 
     def test_anonymous_classes_and_alias_names_are_compared_in_order(self):
         # The frontend numbers a lambda's class across the source file, and the linker
-        # again.
+        # again. An alias scope is labelled with the function it was inlined from.
         module = (
             'source_filename = "moe_expert"\n\n'
             "%class.anon{0} = type {{ float, i32 }}\n\n"
@@ -109,14 +109,23 @@ class KernelIdentityTests(unittest.TestCase):
             "  %2 = load float, float* null, !tbaa !1\n"
             "  ret void\n}}\n\n"
             '!1 = !{{!2, !3, i64 0}}\n!2 = !{{!"{1}", !3, i64 0}}\n'
-            '!3 = !{{!"{2}"}}\n'
+            '!3 = !{{!"{2}"}}\n!4 = distinct !{{!4, !"{3}: %agg.result"}}\n'
         )
-        baseline = {"moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "float")}
-        renamed = {"moe_expert": module.format(".7.43", "_ZTS4TileILj8ELj1EE", "float")}
+        scopes = ("_Z4scanILj8EEvv", "_Z4scanI3RunEvv")
+        baseline = {
+            "moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "float", scopes[0])
+        }
+        renamed = {
+            "moe_expert": module.format(
+                ".7.43", "_ZTS4TileILj8ELj1EE", "float", scopes[1]
+            )
+        }
         status, lines = self.run_main(baseline, renamed)
         self.assertEqual((status, lines[0]), (0, "identical: moe_expert"))
         # Another scalar type in the alias metadata is another function.
-        retyped = {"moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "int")}
+        retyped = {
+            "moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "int", scopes[0])
+        }
         status, lines = self.run_main(baseline, retyped)
         self.assertEqual((status, lines[0]), (1, "different: moe_expert"))
 

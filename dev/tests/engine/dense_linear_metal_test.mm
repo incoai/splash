@@ -289,6 +289,20 @@ void testTiles(MetalBackend &backend) {
   }
 }
 
+// A projection whose weights outgrow a device's caches runs in dispatches of some of its columns, to the bits of one.
+void testColumnRuns(MetalBackend &backend) {
+  constexpr uint32_t inputs = 6144;
+  const DenseLinear whole(deviceOf(10, 32));
+  for (const DeviceCapabilities &device : {deviceOf(10, 16), deviceOf(11, 12)}) {
+    const auto &caches = KernelCalibration::of(device).denseTile;
+    const uint32_t outputs = 2 * (caches.cachedWeights / (inputs * 2) / 128 * 128) + 128;
+    for (const DenseEpilogue epilogue : kEpilogues)
+      require(testProjection(backend, DenseLinear(device), caches.runRows, outputs, inputs, epilogue, false).bits ==
+                  testProjection(backend, whole, caches.runRows, outputs, inputs, epilogue, false).bits,
+              std::string(epilogueName(epilogue)) + ": a projection in runs of columns gives other bits");
+  }
+}
+
 // The same rows from two offsets of a buffer whose other rows differ: the same bits, at every epilogue.
 void testOffsets(MetalBackend &backend, const DenseLinear &dense) {
   constexpr uint32_t rows = 150, outputs = 256, inputs = 384, shift = 7;
@@ -467,6 +481,7 @@ int main(int argc, char **argv) {
                               "planes of a format no dense instance is compiled for were accepted");
       }
       testTiles(backend);
+      testColumnRuns(backend);
       testOffsets(backend, dense);
       testProjectionExtents(backend, dense);
       testLayerNorm(backend);
