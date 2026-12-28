@@ -520,7 +520,7 @@ private:
   [[nodiscard]] bool checkpointReclaimable(const Request &request) const;
   // A reader pins the lane's recovery point, so no later checkpoint is published meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
-  [[nodiscard]] bool retireCheckpoint(Request &request);
+  [[nodiscard]] bool retireCheckpoint(Request &request, double now);
   // Also counts the tokens of blocks found cached, which the next command reads.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);
   // Publishes the states the command captured, and at its end one without buffers, taken from the lane.

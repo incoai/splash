@@ -1296,7 +1296,10 @@ KvCache::PinRelease Cache::pinRelease(uint64_t block, bool evict) const {
 }
 
 Cache::Worth Cache::writeWorth(uint64_t block, const std::unordered_set<uint64_t> &gone) const {
-  return {.rank = static_cast<uint8_t>(!states_.inUse(block) && superseded(block, gone) ? 1 : 2),
+  return {.rank = static_cast<uint8_t>(!states_.inUse(block) &&
+                                               (block == retiringMilestone_ || superseded(block, gone))
+                                           ? 1
+                                           : 2),
           .lastUse = kv_.lastUsed(block)};
 }
 
@@ -1380,6 +1383,49 @@ uint64_t Cache::copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &
   if (memo)
     supersededMemo_->copied.emplace(block, copied);
   return copied;
+}
+
+uint64_t Cache::ordinaryAbove(uint64_t block, uint32_t limit, bool inclusive) const {
+  if (inclusive && states_.ordinary(block))
+    return block;
+  const uint32_t depth = kv_.chainLength(block);
+  for (uint64_t id = limit ? kv_.previousState(block, limit) : 0; id;
+       id = depth - kv_.chainLength(id) < limit ? kv_.previousState(id, limit - (depth - kv_.chainLength(id))) : 0) {
+    ++searchVisits_;
+    if (states_.ordinary(id))
+      return id;
+  }
+  return 0;
+}
+
+bool Cache::savesMilestone(uint64_t block) const {
+  if (!takesCacheWrites() || !kv_.contains(block))
+    return false;
+  const uint32_t spacing = milestoneSpacingTokens() / KvCache::pageTokens;
+  return kv_.chainLength(block) >= spacing && !ordinaryAbove(block, spacing - 1, false);
+}
+
+uint32_t Cache::lastMilestoneTokens(uint64_t requestId) const {
+  const std::vector<uint64_t> &chain = request(requestId).cachedBlocks;
+  if (chain.empty())
+    return 0;
+  const uint64_t found = ordinaryAbove(chain.back(), milestoneSpacingTokens() / KvCache::pageTokens - 1, true);
+  return found ? kv_.chainLength(found) * KvCache::pageTokens : 0;
+}
+
+bool Cache::offloadCheckpoint(StateCheckpoint checkpoint) {
+  const uint64_t block = checkpoint.kvBlock;
+  if (!checkpoint || states_.checkpointState(block) != checkpoint || states_.checkpointPinned(checkpoint) ||
+      !savesMilestone(block) || !states_.reclaimWrites(block) || !states_.stages(block))
+    return false;
+  static_cast<void>(states_.reuseStoredState(block, false));
+  // Retiring for a deeper boundary: write at history worth and track unwritten window tails.
+  struct Retiring final {
+    uint64_t &slot;
+    ~Retiring() { slot = 0; }
+  } const retiring{retiringMilestone_ = block};
+  static_cast<void>(releaseState(block, false, false));
+  return states_.onDisk(block);
 }
 
 StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted) {
