@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <variant>
 
 namespace splash::engine {
@@ -21,14 +22,15 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.unavailable = [] { return ane::unavailable(); };
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
+  const uint32_t programs = model.programs = std::min(ane::engines(), ops::AneFfn::kMostPrograms);
   const ops::AneFfn::End end =
       std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
           ? ops::AneFfn::End::Residual
           : ops::AneFfn::End::PostNorm;
-  model.plannedBytes = [layers, end](uint32_t aneUnits) {
+  model.plannedBytes = [layers, end, programs](uint32_t aneUnits) {
     // Commands of one step alone hold twice the rows a step, of one step's surfaces.
-    return std::max(ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end),
-                    ops::AneFfn::plannedBytes(*layers, {aneUnits, 0}, end));
+    return std::max(ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits, programs}, end),
+                    ops::AneFfn::plannedBytes(*layers, {aneUnits, 0, programs}, end));
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
@@ -38,9 +40,9 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   };
   const ops::Linear &linear = operators.linear();
   const std::function<bool()> cancelled = timing.cancelled;
-  const auto measured = [&backend, &linear, layers, cancelled, on](const auto &measure) {
+  const auto measured = [&backend, &linear, layers, cancelled, on, programs](const auto &measure) {
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled);
+      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled, programs);
       measure(measurement);
     });
   };
@@ -59,21 +61,23 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
     return timing;
   };
-  model.prepare = [&backend, &linear, layers, cancelled, on, end](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
-                                                                  bool timeChunks) {
+  model.prepare = [&backend, &linear, layers, cancelled, on, end, programs](
+                      ops::AneFfn::Shares shares, ops::AneFfn::Rows rows, bool timeChunks) {
+    shares.programs = programs;
     AneFfnPrepared prepared;
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
       // Timed on a split of its own before this one is made, so that no two splits are held at once.
       if (timeChunks)
-        prepared.chunks = ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
+        prepared.chunks =
+            ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled, programs).chunks(shares);
       prepared.split =
           std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end);
       prepared.verified = prepared.split->verify(*layers, ffn, hidden);
     });
     return prepared;
   };
-  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
-                          backend.capabilities().deviceName + " macos " +
+  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " programs " + std::to_string(programs) +
+                          " device " + backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
                           std::string(buildId) + " most ";
   model.recall = [key](uint32_t maxAneUnits) -> std::optional<ops::ane_ffn::Calibration> {

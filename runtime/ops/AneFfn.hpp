@@ -44,15 +44,18 @@ public:
   enum class Steps : uint8_t { One, Two };
   // A post norm is nonlinear in the whole output, so it runs once join() has added the ANE's part.
   enum class End : uint8_t { Residual, PostNorm };
-  // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
+  // The queue depth of the ANE's client: a program with more evaluations in flight stalls on the next and fails.
   static constexpr uint32_t kMostInFlight = 127;
   // A command's last layer runs on the GPU alone.
   [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
     return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
   }
-  // The ANE's units for each kind of command; 0 for a kind the split takes none of.
+  // The ANE's units for each kind of command; 0 for a kind the split takes none of. Each of `programs` runs a part of
+  // a step's units: two at once on the two Neural Engines of an Ultra, where one program would leave an engine idle.
+  static constexpr uint32_t kMostPrograms = 2;
+  static_assert(2 * kMostPrograms <= ane::Handoff::kLanes, "each program of each step has a lane");
   struct Shares final {
-    uint32_t oneStep = 0, twoSteps = 0;
+    uint32_t oneStep = 0, twoSteps = 0, programs = 1;
     [[nodiscard]] uint32_t most() const noexcept { return oneStep > twoSteps ? oneStep : twoSteps; }
     [[nodiscard]] uint32_t steps() const noexcept { return twoSteps ? 2 : 1; }
     [[nodiscard]] uint32_t stepRows() const noexcept { return twoSteps ? kMaximumRows / 2 : kMaximumRows; }
@@ -75,10 +78,10 @@ public:
   [[nodiscard]] static uint32_t rotateThreads(uint32_t hidden) noexcept;
   // The ANE takes from one to all but one of these units.
   [[nodiscard]] static uint32_t units(std::span<const SwiGluProjections> layers);
-  // Some Neural Engine compilers refuse a dimension past 16,384; the channels are the only one the share sets.
+  // Some Neural Engine compilers refuse a dimension past 16,384; a program's channels are the only one the share sets.
   static constexpr uint32_t kMostAneChannels = 16384;
-  // The most of `units` the ANE takes within kMostAneChannels, all but one at most.
-  [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
+  // The most of `units` the ANE takes within kMostAneChannels a program, all but one at most.
+  [[nodiscard]] static uint32_t limitedUnits(uint32_t units, uint32_t programs = 1) noexcept;
   [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares,
                                              End end = End::Residual);
   // The functions' rows, ascending, by kind of command; splits of the same shares run the same program.
@@ -143,7 +146,8 @@ public:
 private:
   friend class ane_ffn::Measurement;
 
-  // Channels, and the segments of the hidden inputs and of down's inputs the ANE takes.
+  // Channels, and the segments of the hidden inputs and of down's inputs the ANE takes. Its channels are the FFN's
+  // [gpu, intermediate), or a program's part of them.
   struct Shape final {
     uint32_t hidden = 0, intermediate = 0, layers = 0, gpu = 0, ane = 0;
     std::vector<uint32_t> inputSegments, downSegments;
@@ -153,16 +157,19 @@ private:
     std::vector<ane::Surface> gate, up, down;
     ane::Surface gateScale, upScale, downScale;
   };
+  // The programs read the same inputs, and each writes a partial of its own.
   struct StepSurfaces final {
     std::vector<ane::Surface> inputs;
-    ane::Surface tokenScale, partial;
+    ane::Surface tokenScale;
+    std::vector<ane::Surface> partials;
   };
   // A join that reads a value that is not finite sets `status`. The GPU's part adds to `zeros` where a post norm
   // follows. Each step has surfaces of its own, as its evaluation overlaps the other's join.
   struct Memory final {
     metal::MetalBuffer signs, codes, status, zeros;
     std::vector<StepSurfaces> steps;
-    std::array<Weights, 2> sets;
+    // By program.
+    std::vector<std::array<Weights, 2>> sets;
   };
   // An image tensor's plane0, plane1 and meta, as the ane_ffn kernels bind them, in groups of 32 inputs.
   struct Planes final {
@@ -190,26 +197,31 @@ private:
     uint32_t rows = 0;
     std::array<std::vector<ane::Program::Binding>, 2> bindings;
   };
-  // Starts once the event reaches `ready`, and raises it to `done`.
+  // Starts once its lane's event reaches `ready`, and raises it to `done`.
   struct Job final {
-    uint32_t evaluation, set, step;
+    uint32_t program, evaluation, set, step;
     uint64_t ready, done;
   };
-  // `done` is none for the GPU's part alone; `residual` is the post norm's, where there is one.
+  // `done` holds a value a program, none for the GPU's part alone; `residual` is the post norm's, where there is one.
   struct Join final {
     metal::MetalBuffer output;
     uint32_t rows = 0;
-    uint64_t done = 0;
+    std::vector<uint64_t> done;
     metal::MetalBuffer residual{};
     std::optional<NormWeights> postNorm{};
   };
 
-  // What one kind of command uses, its functions ascending by rows.
+  // A program's part of a share, its functions ascending by rows.
+  struct Part final {
+    Shape shape;
+    metal::MetalBuffer rowScales;
+    std::vector<Evaluation> evaluations;
+  };
+  // What one kind of command uses.
   struct Share final {
     Shape shape;
     std::vector<GpuPart> layers;
-    metal::MetalBuffer rowScales;
-    std::vector<Evaluation> evaluations;
+    std::vector<Part> parts;
   };
 
   // Takes commands of any function's rows until setRows().
@@ -217,12 +229,15 @@ private:
          Shares shares, std::function<bool()> interrupted, const std::array<std::vector<uint32_t>, 2> &functionRows,
          std::optional<bool> blocks = std::nullopt, End end = End::Residual);
   [[nodiscard]] static Shape shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits);
+  // The share's channels divided among the programs, the last channels first as ane_ffn_descending orders them; a share
+  // of fewer units than programs leaves the last programs none.
+  [[nodiscard]] static std::vector<Shape> partsOf(const Shape &shape, uint32_t programs);
   // plannedBytes() counts these allocations, and the constructor makes them.
   template <class MakeBuffer, class MakeSurface>
-  [[nodiscard]] static Memory allocate(const Shape &shape, End end, uint32_t steps, uint32_t stepRows,
+  [[nodiscard]] static Memory allocate(std::span<const Shape> parts, End end, uint32_t steps, uint32_t stepRows,
                                        MakeBuffer &&buffer, MakeSurface &&surface);
   [[nodiscard]] static uint64_t rowScaleBytes(const Shape &shape);
-  [[nodiscard]] static std::vector<Input> programInputs(const Shape &shape, const Memory &memory);
+  [[nodiscard]] static std::vector<Input> programInputs(const Shape &shape, const Memory &memory, uint32_t program);
   [[nodiscard]] static std::string function(const Shape &shape, std::span<const Input> inputs,
                                             const ane::Surface &output, uint32_t rows, bool blocks);
   [[nodiscard]] const Share &share() const;
@@ -232,7 +247,11 @@ private:
                metal::MetalBuffer output, uint32_t rows, Parts parts);
   void addPack(metal::CommandGraph &graph, const metal::MetalBuffer &normalized, uint32_t rows, uint32_t step) const;
   void addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const;
-  [[nodiscard]] metal::MetalBuffer rowScales(const Share &share, uint32_t layer, Matrix matrix) const;
+  [[nodiscard]] metal::MetalBuffer rowScales(const Part &part, uint32_t layer, Matrix matrix) const;
+  // Each program of each step has a lane of the handoff.
+  [[nodiscard]] static constexpr uint32_t lane(uint32_t step, uint32_t program) noexcept {
+    return step * kMostPrograms + program;
+  }
   void queue(const Job &job);
   // finish() without its log line and judgment; none if the command failed, which stops the split.
   [[nodiscard]] std::optional<ane::Handoff::Ran> completed();
@@ -247,14 +266,14 @@ private:
   Rows rows_;
   std::vector<std::array<Planes, 3>> planes_;
   Memory memory_;
-  std::unique_ptr<ane::Program> program_;
+  std::vector<std::unique_ptr<ane::Program>> programs_;
   // None for a kind the split takes none of.
   std::array<std::optional<Share>, 2> shares_;
   Steps steps_ = Steps::One;
   // Of the command being encoded; `pending_` holds each step's add until join() encodes it.
   std::vector<Job> jobs_;
   uint32_t layersAdded_ = 0, layersStaged_ = 0;
-  std::array<std::optional<Join>, ane::Handoff::kLanes> pending_;
+  std::array<std::optional<Join>, 2> pending_;
   // Of the command committed last; the rows are its evaluations' function rows over a layer.
   uint32_t committedLayers_ = 0, committedEvaluations_ = 0, committedRows_ = 0;
   ane_ffn::Breaker breaker_;

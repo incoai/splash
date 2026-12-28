@@ -145,9 +145,9 @@ template <class Step> auto withinLimit(const AneFfnModel &model, uint32_t &most,
   try {
     return step();
   } catch (const ane::Refused &) {
-    if (std::min(aneUnits, most) <= ops::AneFfn::limitedUnits(model.units)) throw;
+    if (std::min(aneUnits, most) <= ops::AneFfn::limitedUnits(model.units, model.programs)) throw;
   }
-  most = ops::AneFfn::limitedUnits(model.units);
+  most = ops::AneFfn::limitedUnits(model.units, model.programs);
   logLine("The Neural Engine refused the FFN split's functions of more than ", grouped(ops::AneFfn::kMostAneChannels),
           " channels; the split takes ", most, " of its ", model.units, " units at most.");
   return step();

@@ -47,6 +47,10 @@ inline constexpr uint64_t kConstantOffset = 64;
 // Why no Program can run in this process, none when one can; compiles nothing.
 [[nodiscard]] std::optional<std::string> unavailable();
 
+// The Neural Engines of this Mac, which run evaluations of two programs at once: two on an Ultra. One where macOS does
+// not say.
+[[nodiscard]] uint32_t engines() noexcept;
+
 // Limits::interrupted() ended the wait: the caller stopped, the service did not fail.
 class Interrupted final : public std::runtime_error {
 public:

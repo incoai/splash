@@ -106,7 +106,9 @@ uint32_t AneFfn::units(std::span<const SwiGluProjections> layers) {
   return layers.front().gate->outputSize / kChannelUnit;
 }
 
-uint32_t AneFfn::limitedUnits(uint32_t units) noexcept { return std::min(units - 1, kMostAneChannels / kChannelUnit); }
+uint32_t AneFfn::limitedUnits(uint32_t units, uint32_t programs) noexcept {
+  return std::min(units - 1, programs * (kMostAneChannels / kChannelUnit));
+}
 
 std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
@@ -213,13 +215,31 @@ AneFfn::Shape AneFfn::shapeOf(std::span<const SwiGluProjections> layers, uint32_
   return shape;
 }
 
+std::vector<AneFfn::Shape> AneFfn::partsOf(const Shape &shape, uint32_t programs) {
+  if (!programs || programs > kMostPrograms)
+    throw std::invalid_argument("ANE FFN split of " + std::to_string(programs) + " programs");
+  std::vector<Shape> parts;
+  uint32_t end = shape.intermediate, units = shape.ane / kChannelUnit;
+  for (uint32_t left = programs; left && units; --left) {
+    const uint32_t taken = (units + left - 1) / left;
+    Shape &part = parts.emplace_back(shape);
+    part.ane = taken * kChannelUnit;
+    part.intermediate = end;
+    part.gpu = end -= part.ane;
+    part.downSegments = segments(part.ane);
+    units -= taken;
+  }
+  return parts;
+}
+
 uint64_t AneFfn::rowScaleBytes(const Shape &shape) {
   return uint64_t{shape.layers} * (2 * shape.ane + shape.hidden) * sizeof(_Float16);
 }
 
 template <class MakeBuffer, class MakeSurface>
-AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, uint32_t steps, uint32_t stepRows, MakeBuffer &&buffer,
-                                MakeSurface &&surface) {
+AneFfn::Memory AneFfn::allocate(std::span<const Shape> parts, End end, uint32_t steps, uint32_t stepRows,
+                                MakeBuffer &&buffer, MakeSurface &&surface) {
+  const Shape &shape = parts.front();
   Memory memory;
   memory.signs = buffer(ANE_FFN_INTERMEDIATE_BLOCK * sizeof(float), "ane ffn signs");
   memory.codes = buffer(uint64_t{stepRows} * shape.hidden, "ane ffn input codes");
@@ -230,27 +250,30 @@ AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, uint32_t steps, uin
     StepSurfaces &rows = memory.steps.emplace_back();
     for (const uint32_t width : shape.inputSegments) rows.inputs.push_back(surface(width, stepRows, Element::Int8));
     rows.tokenScale = surface(1, stepRows, Element::Float16);
-    rows.partial = surface(shape.hidden + 1, stepRows, Element::Float16);
+    for (size_t program = 0; program < parts.size(); ++program)
+      rows.partials.push_back(surface(shape.hidden + 1, stepRows, Element::Float16));
   }
-  for (Weights &set : memory.sets) {
-    for (const uint32_t width : shape.inputSegments) {
-      set.gate.push_back(surface(shape.ane, width, Element::Int8));
-      set.up.push_back(surface(shape.ane, width, Element::Int8));
+  for (const Shape &part : parts)
+    for (Weights &set : memory.sets.emplace_back()) {
+      for (const uint32_t width : part.inputSegments) {
+        set.gate.push_back(surface(part.ane, width, Element::Int8));
+        set.up.push_back(surface(part.ane, width, Element::Int8));
+      }
+      for (const uint32_t width : part.downSegments) set.down.push_back(surface(part.hidden, width, Element::Int8));
+      set.gateScale = surface(part.ane, 1, Element::Float16);
+      set.upScale = surface(part.ane, 1, Element::Float16);
+      set.downScale = surface(part.hidden, 1, Element::Float16);
     }
-    for (const uint32_t width : shape.downSegments) set.down.push_back(surface(shape.hidden, width, Element::Int8));
-    set.gateScale = surface(shape.ane, 1, Element::Float16);
-    set.upScale = surface(shape.ane, 1, Element::Float16);
-    set.downScale = surface(shape.hidden, 1, Element::Float16);
-  }
   return memory;
 }
 
 uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares shares, End end) {
   uint64_t bytes = 0;
   for (const uint32_t units : {shares.oneStep, shares.twoSteps})
-    if (units) bytes += alignUp(rowScaleBytes(shapeOf(layers, units)));
+    if (units)
+      for (const Shape &part : partsOf(shapeOf(layers, units), shares.programs)) bytes += alignUp(rowScaleBytes(part));
   static_cast<void>(allocate(
-      shapeOf(layers, shares.most()), end, shares.steps(), shares.stepRows(),
+      partsOf(shapeOf(layers, shares.most()), shares.programs), end, shares.steps(), shares.stepRows(),
       [&](uint64_t size, const char *) {
         bytes += alignUp(size);
         return metal::MetalBuffer{};
@@ -264,10 +287,9 @@ uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares 
 
 // x<k>, tx: segment k's rotated int8 input rows and their token scales; wg<k>, sg and wu<k>, su: gate's and up's int8
 // rows and row scales; wd<i>, sd: down's over segment i of its ANE inputs.
-std::vector<AneFfn::Input> AneFfn::programInputs(const Shape &shape, const Memory &memory) {
-  const auto both = [&](auto member) {
-    return std::array{&(memory.sets[0].*member), &(memory.sets[1].*member)};
-  };
+std::vector<AneFfn::Input> AneFfn::programInputs(const Shape &shape, const Memory &memory, uint32_t program) {
+  const std::array<Weights, 2> &sets = memory.sets.at(program);
+  const auto both = [&](auto member) { return std::array{&(sets[0].*member), &(sets[1].*member)}; };
   const StepSurfaces &first = memory.steps.front(), &last = memory.steps.back();
   std::vector<Input> inputs;
   for (uint32_t k = 0; k < first.inputs.size(); ++k)
@@ -275,13 +297,13 @@ std::vector<AneFfn::Input> AneFfn::programInputs(const Shape &shape, const Memor
   inputs.push_back({"tx", {&first.tokenScale, &last.tokenScale}, 1, 0});
   for (uint32_t k = 0; k < first.inputs.size(); ++k) {
     const uint32_t width = shape.inputSegments[k];
-    inputs.push_back({"wg" + std::to_string(k), {&memory.sets[0].gate[k], &memory.sets[1].gate[k]}, shape.ane, width});
-    inputs.push_back({"wu" + std::to_string(k), {&memory.sets[0].up[k], &memory.sets[1].up[k]}, shape.ane, width});
+    inputs.push_back({"wg" + std::to_string(k), {&sets[0].gate[k], &sets[1].gate[k]}, shape.ane, width});
+    inputs.push_back({"wu" + std::to_string(k), {&sets[0].up[k], &sets[1].up[k]}, shape.ane, width});
   }
   inputs.push_back({"sg", both(&Weights::gateScale), shape.ane, 1});
   inputs.push_back({"su", both(&Weights::upScale), shape.ane, 1});
   for (uint32_t i = 0; i < shape.downSegments.size(); ++i)
-    inputs.push_back({"wd" + std::to_string(i), {&memory.sets[0].down[i], &memory.sets[1].down[i]}, shape.hidden,
+    inputs.push_back({"wd" + std::to_string(i), {&sets[0].down[i], &sets[1].down[i]}, shape.hidden,
                       shape.downSegments[i]});
   inputs.push_back({"sd", both(&Weights::downScale), shape.hidden, 1});
   return inputs;
@@ -465,7 +487,7 @@ void AneFfn::setRows(Rows rows) {
   const uint32_t lastOneStep = rows.twoSteps ? rows.twoSteps - 1 : kMaximumRows;
   if ((!rows.oneStep && !rows.twoSteps) ||
       (rows.oneStep && (!one || rows.oneStep < kMinimumRows || rows.oneStep > lastOneStep ||
-                        lastOneStep > one->evaluations.back().rows)) ||
+                        lastOneStep > one->parts.front().evaluations.back().rows)) ||
       (rows.twoSteps && (!two || rows.twoSteps < kTwoStepRows || rows.twoSteps > kMaximumRows)))
     throw std::invalid_argument("ANE FFN split has no function of its rows");
   rows_ = rows;
@@ -486,11 +508,13 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     allocatedBytes_ += made.allocatedBytes();
     return made;
   };
-  memory_ = allocate(shape_, end_, shares.steps(), stepRows_, buffer, [&](uint32_t rows, uint32_t width, Element element) {
-    ane::Surface surface = ane::Surface::create(backend_, rows, width, element);
-    allocatedBytes_ += surface.buffer.allocatedBytes();
-    return surface;
-  });
+  const std::vector<Shape> most = partsOf(shape_, shares.programs);
+  const auto surface = [&](uint32_t rows, uint32_t width, Element element) {
+    ane::Surface made = ane::Surface::create(backend_, rows, width, element);
+    allocatedBytes_ += made.buffer.allocatedBytes();
+    return made;
+  };
+  memory_ = allocate(most, end_, shares.steps(), stepRows_, buffer, surface);
   const std::array<float, ANE_FFN_INTERMEDIATE_BLOCK> signs = rotationSigns();
   std::memcpy(memory_.signs.contents(), signs.data(), sizeof signs);
   *static_cast<uint32_t *>(memory_.status.contents()) = 0;
@@ -498,8 +522,9 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
 
   for (const SwiGluProjections &source : layers) planes_.push_back({Planes(*source.gate), Planes(*source.up),
                                                                     Planes(*source.down)});
-  std::string text = "program(1.3)\n{\n";
-  std::array<std::vector<Input>, 2> inputs;
+  std::vector<std::string> texts(most.size(), "program(1.3)\n{\n");
+  // By kind of command and program.
+  std::array<std::vector<std::vector<Input>>, 2> inputs;
   for (const Steps steps : {Steps::One, Steps::Two}) {
     const auto kind = static_cast<size_t>(steps);
     const uint32_t units = steps == Steps::One ? shares.oneStep : shares.twoSteps;
@@ -508,57 +533,68 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     if (!units) continue;
     Share &share = shares_[kind].emplace();
     share.shape = shapeOf(layers, units);
-    share.rowScales = buffer(rowScaleBytes(share.shape), "ane ffn row scales");
     for (const SwiGluProjections &source : layers)
       share.layers.push_back({source.gate->rows(backend_, {{0, share.shape.gpu}}),
                               source.up->rows(backend_, {{0, share.shape.gpu}}),
                               source.down->leadingInputs(share.shape.gpu)});
-    inputs[kind] = programInputs(share.shape, memory_);
-    // Shares of the same channels share the functions of the same rows.
-    for (const uint32_t rows : functionRows[kind])
-      if (text.find(" " + functionName(share.shape.ane, rows) + "<") == std::string::npos)
-        text += function(share.shape, inputs[kind], memory_.steps.front().partial, rows,
-                         blocks.value_or(gateUpInBlocks(backend.capabilities().appleGpuFamily)));
-  }
-  program_ = std::make_unique<ane::Program>(text + "}\n", rotationBlob(shape_.ane, signs),
-                                            ane::Program::Limits{kProgramLimit, std::move(interrupted)});
-  for (size_t kind = 0; kind < shares_.size(); ++kind) {
-    if (!shares_[kind]) continue;
-    for (const uint32_t rows : functionRows[kind]) {
-      Evaluation &evaluation = shares_[kind]->evaluations.emplace_back();
-      evaluation.rows = rows;
-      const uint32_t procedure = program_->procedure(functionName(shares_[kind]->shape.ane, rows));
-      for (uint32_t set = 0; set < 2; ++set)
-        for (uint32_t step = 0; step <= kind; ++step) {
-          std::vector<ane::Surface> surfaces;
-          for (const std::string &name : program_->inputs(procedure)) {
-            const auto input = std::ranges::find(inputs[kind], name, &Input::name);
-            if (input == inputs[kind].end()) throw std::logic_error("ANE FFN program has an unknown input " + name);
-            surfaces.push_back(*input->surfaces[input->width ? set : step]);
-          }
-          evaluation.bindings[set].push_back(program_->bind(procedure, surfaces, memory_.steps[step].partial));
-        }
+    for (Shape &shape : partsOf(share.shape, shares.programs)) {
+      const auto program = static_cast<uint32_t>(share.parts.size());
+      Part &part = share.parts.emplace_back(Part{std::move(shape), {}, {}});
+      part.rowScales = buffer(rowScaleBytes(part.shape), "ane ffn row scales");
+      inputs[kind].push_back(programInputs(part.shape, memory_, program));
+      // Shares of the same channels share the functions of the same rows.
+      for (const uint32_t rows : functionRows[kind])
+        if (texts[program].find(" " + functionName(part.shape.ane, rows) + "<") == std::string::npos)
+          texts[program] += function(part.shape, inputs[kind].back(), memory_.steps.front().partials[program], rows,
+                                     blocks.value_or(gateUpInBlocks(backend.capabilities().appleGpuFamily)));
     }
   }
+  for (size_t program = 0; program < most.size(); ++program)
+    programs_.push_back(std::make_unique<ane::Program>(texts[program] + "}\n", rotationBlob(most[program].ane, signs),
+                                                       ane::Program::Limits{kProgramLimit, interrupted}));
+  for (size_t kind = 0; kind < shares_.size(); ++kind)
+    for (size_t index = 0; shares_[kind] && index < shares_[kind]->parts.size(); ++index) {
+      const ane::Program &program = *programs_[index];
+      Part &part = shares_[kind]->parts[index];
+      const std::vector<Input> &read = inputs[kind][index];
+      for (const uint32_t rows : functionRows[kind]) {
+        Evaluation &evaluation = part.evaluations.emplace_back();
+        evaluation.rows = rows;
+        const uint32_t procedure = program.procedure(functionName(part.shape.ane, rows));
+        for (uint32_t set = 0; set < 2; ++set)
+          for (uint32_t step = 0; step <= kind; ++step) {
+            std::vector<ane::Surface> surfaces;
+            for (const std::string &name : program.inputs(procedure)) {
+              const auto input = std::ranges::find(read, name, &Input::name);
+              if (input == read.end()) throw std::logic_error("ANE FFN program has an unknown input " + name);
+              surfaces.push_back(*input->surfaces[input->width ? set : step]);
+            }
+            evaluation.bindings[set].push_back(program.bind(procedure, surfaces, memory_.steps[step].partials[index]));
+          }
+      }
+    }
 
   metal::CommandGraph graph;
+  const auto addScales = [&](const Part &part, uint32_t layer) {
+    const Shape &channels = part.shape;
+    const auto add = [&](Matrix matrix, uint32_t row, uint32_t input, uint32_t width, uint32_t rows,
+                         Rotation rotation) {
+      const Planes &planes = planes_[layer][static_cast<size_t>(matrix)];
+      graph.add(kernel("ane_ffn_row_scale_gguf", rotation),
+                {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(part, layer, matrix),
+                 memory_.signs},
+                AneFfnWeightParams{planes.groups, row, input, width, 0, 0, rows},
+                {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+    };
+    add(Matrix::Gate, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
+    add(Matrix::Up, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
+    add(Matrix::Down, 0, channels.gpu, channels.ane, channels.hidden, Rotation::Intermediate);
+  };
   for (const std::optional<Share> &share : shares_)
-    for (uint32_t layer = 0; share && layer < planes_.size(); ++layer) {
-      const Shape &channels = share->shape;
-      const auto add = [&](Matrix matrix, uint32_t row, uint32_t input, uint32_t width, uint32_t rows,
-                           Rotation rotation) {
-        const Planes &planes = planes_[layer][static_cast<size_t>(matrix)];
-        graph.add(kernel("ane_ffn_row_scale_gguf", rotation),
-                  {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(*share, layer, matrix),
-                   memory_.signs},
-                  AneFfnWeightParams{planes.groups, row, input, width, 0, 0, rows},
-                  {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
-        graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
-      };
-      add(Matrix::Gate, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
-      add(Matrix::Up, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
-      add(Matrix::Down, 0, channels.gpu, channels.ane, channels.hidden, Rotation::Intermediate);
-    }
+    if (share)
+      for (const Part &part : share->parts)
+        for (uint32_t layer = 0; layer < planes_.size(); ++layer) addScales(part, layer);
   static_cast<void>(backend_.submitCommandAsync(graph.dispatches()).wait());
 }
 
@@ -588,46 +624,49 @@ const AneFfn::Share &AneFfn::share() const {
   return *share;
 }
 
-metal::MetalBuffer AneFfn::rowScales(const Share &share, uint32_t layer, Matrix matrix) const {
-  const Shape &channels = share.shape;
-  const uint64_t perLayer = 2 * channels.ane + channels.hidden, part = static_cast<uint64_t>(matrix);
-  return backend_.view(share.rowScales, (layer * perLayer + part * channels.ane) * sizeof(_Float16),
+metal::MetalBuffer AneFfn::rowScales(const Part &part, uint32_t layer, Matrix matrix) const {
+  const Shape &channels = part.shape;
+  const uint64_t perLayer = 2 * channels.ane + channels.hidden, before = static_cast<uint64_t>(matrix);
+  return backend_.view(part.rowScales, (layer * perLayer + before * channels.ane) * sizeof(_Float16),
                        uint64_t{matrix == Matrix::Down ? channels.hidden : channels.ane} * sizeof(_Float16));
 }
 
 // The ANE's channel units go in descending order (ane_ffn_descending), so any share's are the leading ones.
 void AneFfn::addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const {
   const std::array<Planes, 3> &source = planes_.at(layer);
-  const Share &current = share();
-  const Shape &channels = current.shape;
-  const Weights &target = memory_.sets[set];
-  const auto add = [&](Matrix matrix, const ane::Surface &output, const ane::Surface &scale, uint32_t row,
-                       uint32_t input, uint32_t width, uint32_t rows, Rotation rotation) {
-    const Planes &planes = source[static_cast<size_t>(matrix)];
-    const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
-    requireBytes(output.buffer, rowBytes(rows, output.strideBytes, width, 1), "ANE FFN weight surface");
-    requireBytes(scale.buffer, rowBytes(rows, scaleStride, 1, sizeof(_Float16)), "ANE FFN weight scale surface");
-    graph.add(kernel("ane_ffn_weights_gguf", rotation),
-              {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(current, layer, matrix),
-               output.buffer, scale.buffer, memory_.signs},
-              AneFfnWeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, rows},
-              {rows / ANE_FFN_WEIGHT_ROWS, (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK, 1},
-              {ANE_FFN_WEIGHT_THREADS, 1, 1});
-    graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
-  };
-  uint32_t input = 0;
-  for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
-    const uint32_t width = channels.inputSegments[k];
-    add(Matrix::Gate, target.gate[k], target.gateScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
-    add(Matrix::Up, target.up[k], target.upScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
-    input += width;
-  }
-  uint32_t end = channels.intermediate;
-  for (size_t i = 0; i < channels.downSegments.size(); ++i) {
-    const uint32_t width = channels.downSegments[i];
-    add(Matrix::Down, target.down[i], target.downScale, 0, end - width, width, channels.hidden,
-        Rotation::Intermediate);
-    end -= width;
+  const std::vector<Part> &parts = share().parts;
+  for (size_t program = 0; program < parts.size(); ++program) {
+    const Part &part = parts[program];
+    const Shape &channels = part.shape;
+    const Weights &target = memory_.sets[program][set];
+    const auto add = [&](Matrix matrix, const ane::Surface &output, const ane::Surface &scale, uint32_t row,
+                         uint32_t input, uint32_t width, uint32_t rows, Rotation rotation) {
+      const Planes &planes = source[static_cast<size_t>(matrix)];
+      const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
+      requireBytes(output.buffer, rowBytes(rows, output.strideBytes, width, 1), "ANE FFN weight surface");
+      requireBytes(scale.buffer, rowBytes(rows, scaleStride, 1, sizeof(_Float16)), "ANE FFN weight scale surface");
+      graph.add(kernel("ane_ffn_weights_gguf", rotation),
+                {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(part, layer, matrix),
+                 output.buffer, scale.buffer, memory_.signs},
+                AneFfnWeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, rows},
+                {rows / ANE_FFN_WEIGHT_ROWS, (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK, 1},
+                {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+    };
+    uint32_t input = 0;
+    for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
+      const uint32_t width = channels.inputSegments[k];
+      add(Matrix::Gate, target.gate[k], target.gateScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
+      add(Matrix::Up, target.up[k], target.upScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
+      input += width;
+    }
+    uint32_t end = channels.intermediate;
+    for (size_t i = 0; i < channels.downSegments.size(); ++i) {
+      const uint32_t width = channels.downSegments[i];
+      add(Matrix::Down, target.down[i], target.downScale, 0, end - width, width, channels.hidden,
+          Rotation::Intermediate);
+      end -= width;
+    }
   }
 }
 
@@ -692,51 +731,64 @@ AneFfn::Join &AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const P
   const Share &current = share();
   const uint32_t set = layer & 1;
   const bool ane = parts == Parts::Both;
+  // Every part holds functions of the same rows.
+  const std::vector<Evaluation> &functions = current.parts.front().evaluations;
   const auto found =
-      std::ranges::find_if(current.evaluations, [&](const Evaluation &evaluation) { return evaluation.rows >= rows; });
-  if (ane && found == current.evaluations.end())
-    throw std::invalid_argument("ANE FFN has no function of the step's rows");
-  const auto index = static_cast<uint32_t>(found - current.evaluations.begin());
+      std::ranges::find_if(functions, [&](const Evaluation &evaluation) { return evaluation.rows >= rows; });
+  if (ane && found == functions.end()) throw std::invalid_argument("ANE FFN has no function of the step's rows");
+  const auto index = static_cast<uint32_t>(found - functions.begin());
   if (layersStaged_ <= layer) addWeights(graph, layer, set);
   addPack(graph, ffn.normalized, rows, step);
-  const uint64_t ready = ane ? handoff_.next(step) : 0;
-  if (ane) graph.signal(handoff_.event(step), ready);
+  std::vector<uint64_t> ready, done;
+  for (uint32_t program = 0; ane && program < current.parts.size(); ++program) {
+    ready.push_back(handoff_.next(lane(step, program)));
+    graph.signal(handoff_.event(lane(step, program)), ready.back());
+  }
   const GpuPart &part = current.layers[layer];
   linear_.addSwiGlu(graph, {&part.gate, &part.up, &part.down}, ffn, residual, output, rows);
   // The next layer's weights go into the set of the layer before, whose steps have all joined by the last step's add.
   const bool stages = (again || steps_ == Steps::One) && layer + 1 < planes_.size();
   if (stages) addWeights(graph, layer + 1, set ^ 1);
   layersStaged_ = layer + 1 + stages;
-  const uint64_t done = ane ? handoff_.next(step) : 0;
-  if (ane) jobs_.push_back({index, set, step, ready, done});
+  for (uint32_t program = 0; ane && program < current.parts.size(); ++program) {
+    done.push_back(handoff_.next(lane(step, program)));
+    jobs_.push_back({program, index, set, step, ready[program], done.back()});
+  }
   layersAdded_ = layer + 1;
-  return pending_[step].emplace(Join{std::move(output), rows, done});
+  return pending_[step].emplace(Join{std::move(output), rows, std::move(done)});
 }
 
 void AneFfn::join(metal::CommandGraph &graph, uint32_t step) {
   const std::optional<Join> join = std::exchange(pending_.at(step), std::nullopt);
   if (!join) return;
-  if (join->done) graph.wait(handoff_.event(step), join->done);
+  for (uint32_t program = 0; program < join->done.size(); ++program)
+    graph.wait(handoff_.event(lane(step, program)), join->done[program]);
   const StepSurfaces &from = memory_.steps[step];
   const uint32_t tiles = (join->rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
-  graph.add("ane_ffn_join", {join->output, from.partial.buffer, from.tokenScale.buffer, memory_.status},
-            AneFfnJoinParams{shape_.hidden, from.partial.strideBytes / uint32_t{sizeof(_Float16)}, join->rows},
-            {tiles, shape_.hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  for (size_t program = 0; program < share().parts.size(); ++program) {
+    const ane::Surface &partial = from.partials[program];
+    graph.add("ane_ffn_join", {join->output, partial.buffer, from.tokenScale.buffer, memory_.status},
+              AneFfnJoinParams{shape_.hidden, partial.strideBytes / uint32_t{sizeof(_Float16)}, join->rows},
+              {tiles, shape_.hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  }
   if (join->postNorm)
     Normalization::addRmsResidual(graph, join->output, *join->postNorm, join->residual, shape_.hidden, join->rows);
 }
 
 metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::CommandCompletion completion) {
   if (pending_[0] || pending_[1]) throw std::logic_error("ANE FFN split commits a step it did not join");
-  if (jobs_.size() > kMostInFlight)
-    throw std::logic_error("ANE FFN command queues " + std::to_string(jobs_.size()) +
-                           " evaluations, more than the Neural Engine holds in flight");
+  for (uint32_t program = 0; program < programs_.size(); ++program)
+    if (const auto queued = std::ranges::count(jobs_, program, &Job::program); queued > kMostInFlight)
+      throw std::logic_error("ANE FFN command queues " + std::to_string(queued) +
+                             " evaluations, more than the Neural Engine holds in flight");
   const std::vector<Job> jobs = std::exchange(jobs_, {});
   unfinished_ = !jobs.empty();
   committedLayers_ = jobs.empty() ? 0 : layersAdded_;
   committedEvaluations_ = static_cast<uint32_t>(jobs.size());
   committedRows_ = 0;
-  for (const Job &job : jobs) committedRows_ += share().evaluations[job.evaluation].rows;
+  // The rows of a step count once, whatever the programs.
+  for (const Job &job : jobs)
+    if (!job.program) committedRows_ += share().parts.front().evaluations[job.evaluation].rows;
   if (committedLayers_) committedRows_ /= committedLayers_;
   const auto cancel = [&](const std::string &reason) {
     if (!std::exchange(unfinished_, false)) return;
@@ -771,10 +823,12 @@ bool AneFfn::finish(const metal::CommandTiming &timing) {
     ++served_.commands;
     served_.evaluations += committedEvaluations_;
     served_.milliseconds += milliseconds;
-    const bool pipelined = committedEvaluations_ > committedLayers_;
+    // The evaluations of a step's programs run at once.
+    const auto steps = static_cast<uint32_t>(committedEvaluations_ / share().parts.size());
+    const bool pipelined = steps > committedLayers_;
     losing = breaker_.judge(committedRows_, committedLayers_, pipelined, milliseconds);
     command = {timing.bufferSeconds, std::chrono::duration<double>(ran->longest).count(),
-               breaker_.alone(committedRows_, committedLayers_, true).value_or(0.0) / 1000.0 / committedEvaluations_};
+               breaker_.alone(committedRows_, committedLayers_, true).value_or(0.0) / 1000.0 / steps};
     std::ranges::sort(command.buffers);
   }
   const double median = 1000.0 * ane_ffn::median(command);
@@ -815,7 +869,7 @@ bool AneFfn::release() {
     throw std::logic_error("ANE FFN split released while a command it encoded is unfinished");
   if (released_ || (handoff_.retired() && !handoff_.idle())) return false;
   try {
-    program_->unload({kReloadLimit, {}});
+    for (const std::unique_ptr<ane::Program> &program : programs_) program->unload({kReloadLimit, {}});
   } catch (const std::exception &error) {
     handoff_.retire(std::string("its program did not unload: ") + error.what());
     warnStopped();
@@ -832,7 +886,7 @@ void AneFfn::restore() noexcept {
   const auto start = AwakeClock::now();
   std::string failure = "an unknown exception";
   try {
-    program_->load({kReloadLimit, {}});
+    for (const std::unique_ptr<ane::Program> &program : programs_) program->load({kReloadLimit, {}});
     logLine("Neural Engine FFN program reloaded in ", std::fixed, std::setprecision(2),
             millisecondsSince(start) / 1000.0, " s");
     return;
@@ -851,13 +905,14 @@ void AneFfn::warnStopped() {
 }
 
 void AneFfn::queue(const Job &job) {
-  const ane::Program::Binding &binding = share().evaluations.at(job.evaluation).bindings.at(job.set).at(job.step);
+  const ane::Program::Binding &binding =
+      share().parts.at(job.program).evaluations.at(job.evaluation).bindings.at(job.set).at(job.step);
   handoff_.queue(
       job.ready, job.done,
       [&](const metal::SharedEvent &event, uint64_t wait, uint64_t signal, ane::Handoff::Report report) {
-        program_->enqueue(binding, event, wait, signal, std::move(report));
+        programs_[job.program]->enqueue(binding, event, wait, signal, std::move(report));
       },
-      job.step);
+      lane(job.step, job.program));
 }
 
 void AneFfn::fillNormalized(const metal::MetalBuffer &normalized) {
@@ -881,9 +936,9 @@ AneFfn::Verified AneFfn::verify(std::span<const SwiGluProjections> layers, const
   const auto forward = [&](Way way, uint32_t count, uint32_t rows, Steps steps) {
     std::memset(hidden[0].contents(), 0, hidden[0].sizeBytes());
     if (way != Way::Gpu) {
-      const metal::MetalBuffer &partial = memory_.steps.front().partial.buffer;
-      std::fill_n(static_cast<uint16_t *>(partial.contents()), partial.sizeBytes() / sizeof(uint16_t),
-                  way == Way::Split ? kHalfNaN : 0);
+      for (const ane::Surface &partial : memory_.steps.front().partials)
+        std::fill_n(static_cast<uint16_t *>(partial.buffer.contents()), partial.buffer.sizeBytes() / sizeof(uint16_t),
+                    way == Way::Split ? kHalfNaN : 0);
       static_cast<void>(begin(steps));
     }
     metal::CommandGraph graph;
@@ -912,7 +967,7 @@ AneFfn::Verified AneFfn::verify(std::span<const SwiGluProjections> layers, const
   for (const Steps steps : {Steps::One, Steps::Two}) {
     if (!shares_[static_cast<size_t>(steps)]) continue;
     const std::vector<float> part = forward(Way::GpuPart, count, stepRows_, steps);
-    for (const Evaluation &evaluation : shares_[static_cast<size_t>(steps)]->evaluations) {
+    for (const Evaluation &evaluation : shares_[static_cast<size_t>(steps)]->parts.front().evaluations) {
       const uint32_t rows = evaluation.rows;
       const std::vector<float> split = forward(Way::Split, count, rows, steps);
       const auto fail = [&](const std::string &why) {

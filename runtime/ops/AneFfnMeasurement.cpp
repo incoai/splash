@@ -28,9 +28,9 @@ double median(uint32_t runs, const std::function<double()> &run) {
 
 Measurement::Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                          const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
-                         std::function<bool()> interrupted)
+                         std::function<bool()> interrupted, uint32_t programs)
     : backend_(backend), layers_(layers), ffn_(ffn), hidden_(hidden), interrupted_(std::move(interrupted)),
-      linear_(linear) {
+      linear_(linear), programs_(programs) {
   if (const char *reason = AneFfn::unsupported(layers)) throw std::invalid_argument(reason);
   if (layers.size() < 2) throw std::invalid_argument("ANE FFN split timed on fewer than two layers");
   // Timing depends on the values only in their being finite.
@@ -105,7 +105,7 @@ Readers Measurement::readers(std::span<const SwiGluProjections> layers, std::uni
   return {[this, layers, &split](uint32_t aneUnits, bool half) {
             // No two splits are held at once.
             split.reset();
-            split.reset(new AneFfn(backend_, linear_, layers, {aneUnits, 0}, interrupted_,
+            split.reset(new AneFfn(backend_, linear_, layers, {aneUnits, 0, programs_}, interrupted_,
                                    {half ? std::vector{kRows / 2, kRows} : std::vector{kRows}, {}}));
           },
           [this, layers, &split] { return gpuPart(layers, *split); },
@@ -120,7 +120,8 @@ Timings Measurement::timeWithin(uint32_t most) {
   const std::vector<SwiGluProjections> layers = sampled();
   std::unique_ptr<AneFfn> split;
   const uint32_t units = AneFfn::units(layers_);
-  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), std::min(most, AneFfn::limitedUnits(units)));
+  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split),
+                       std::min(most, AneFfn::limitedUnits(units, programs_)));
 }
 
 double Measurement::alone() {

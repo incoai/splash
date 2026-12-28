@@ -59,6 +59,9 @@
 + (id)signalEventWithValue:(uint64_t)value symbolIndex:(unsigned)symbol eventType:(int64_t)type sharedEvent:(id)event;
 + (id)sharedEventsWithSignalEvents:(NSArray *)signals waitEvents:(NSArray *)waits;
 @end
+@protocol SplashAneDeviceInfo
++ (unsigned)numANEs;
+@end
 
 namespace splash::ane {
 namespace {
@@ -320,6 +323,21 @@ std::filesystem::path cacheDirectory() {
   const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof path);
   if (!size || size > sizeof path) throw std::runtime_error("macOS names no per-user cache directory");
   return std::filesystem::path(path) / "splash-ane";
+}
+
+uint32_t engines() noexcept {
+  constexpr Signature kCount{"_ANEDeviceInfo", '+', "numANEs", "I@:"};
+  @autoreleasepool {
+    try {
+      if (unavailable()) return 1;
+      return guarded("engine count", [&] {
+        check(std::span(&kCount, 1));
+        return std::max(1u, [(Class<SplashAneDeviceInfo>)NSClassFromString(@(kCount.owner)) numANEs]);
+      });
+    } catch (const std::exception &) {
+      return 1;
+    }
+  }
 }
 
 std::optional<std::string> unavailable() {

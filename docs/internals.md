@@ -937,6 +937,15 @@ step before it wrote at the same layer. Commands of one step and of two each
 have a share of their own, both within the one program: the ANE's channels lie
 in descending order, so each share is a leading part of the same surfaces.
 
+An Ultra has two Neural Engines (`ane::engines`), and an evaluation runs on one
+of them. There the split divides the ANE's channels between two programs
+(`AneFfn::Shares::programs`), whose evaluations of a step run at once: 1,024 rows
+of Muse Glimmer's FFN at a share of 0.49 took one program 33.6 ms and two 17.6
+(M3 Ultra). Both read the step's one packed input. Each has weight surfaces, a
+partial, a shared event a step and the 127 evaluations below of its own, and the
+join adds both partials. The calibration times the shares with the programs that
+serve, and the record's key names them.
+
 A shared event orders the ANE's evaluations between the GPU's packing and the
 join. All evaluations of a command are queued when it is submitted. The ANE's
 client takes at most 127 in flight, which limits a model to 128 layers in one
@@ -989,7 +998,7 @@ leaves out show, and the error may be at most 10% of what the ANE adds. Int8
 leaves less than 3%.
 
 Some Neural Engines refuse a function wider than 16,384 channels. A split
-refused above that is cut to it and tried again. When the ANE refuses a model's
+refused above that is cut to it, in each program, and tried again. When the ANE refuses a model's
 split in two starts in a row, later starts leave the GPU alone, and the plan
 holds no split, until something in the key changes or `--recalibrate-ane` is
 given.

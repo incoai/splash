@@ -15,9 +15,10 @@ namespace splash::ops::ane_ffn {
 // Times the split through the path that serves, overwriting `ffn` and `hidden`; a failed check throws ane::Refused.
 class Measurement final {
 public:
+  // `programs` are those of the splits it times (AneFfn::Shares).
   Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
               const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
-              std::function<bool()> interrupted);
+              std::function<bool()> interrupted, uint32_t programs = 1);
 
   // The GPU alone and full chunks at the two shares calibration fits, of `most` units at most, on layers spread over
   // the model; no mixer.
@@ -46,6 +47,7 @@ private:
   std::array<metal::MetalBuffer, 2> hidden_;
   std::function<bool()> interrupted_;
   const Linear linear_;
+  uint32_t programs_;
 };
 
 } // namespace splash::ops::ane_ffn
