@@ -97,6 +97,91 @@ class PromptTokenizationTests(unittest.TestCase):
                         cache._plain.encode(text, add_special_tokens=False).ids,
                     )
 
+    def test_segments_encode_in_bounded_batches(self):
+        backend = self.tokenizer.backend_tokenizer
+        backend.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN35_PATTERN), "isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        cache = PromptTokenizer(
+            self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, 1
+        )
+        self.assertTrue(cache._segmentable)
+        text = "Hello world!\nSecond line.\nThird line.\nFourth line.\n" * 6
+        calls = []
+        original = backend.encode_batch_fast
+
+        class _SpyBackend:
+            def __getattr__(self, name):
+                return getattr(backend, name)
+
+            def encode_batch_fast(self, texts, **kwargs):
+                calls.append((list(texts), dict(kwargs)))
+                return original(texts, **kwargs)
+
+        spy = _SpyBackend()
+        from server.tokenization import _segment_ids, _segments
+
+        # Ordinary prompt (<= _SEGMENT_BATCH segments): single batch call.
+        with mock.patch("server.tokenization._SEGMENT_CHARS", 16):
+            seg_list = list(_segments(spy, text))
+            self.assertEqual(len(calls), 1)
+            self.assertGreater(len(calls[0][0]), 1)
+            self.assertEqual(calls[0][1], {"add_special_tokens": False})
+            self.assertEqual("".join(calls[0][0]), text)
+            self.assertEqual(seg_list[-1][0], len(text))
+
+            # Nonzero begin and empty tail preserve exact offsets and IDs.
+            calls.clear()
+            offset = text.index("Second")
+            offset_segs = list(_segments(spy, text, begin=offset))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual("".join(calls[0][0]), text[offset:])
+            self.assertEqual(offset_segs[-1][0], len(text))
+            self.assertEqual(
+                [tok for _, piece in offset_segs for tok in piece],
+                self.tokenizer(text[offset:], add_special_tokens=False)["input_ids"],
+            )
+
+            calls.clear()
+            empty_segs = list(_segments(spy, text, begin=len(text)))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(empty_segs, [(len(text), [])])
+
+        # Large prompt (> _SEGMENT_BATCH segments): bounded batches of <= _SEGMENT_BATCH.
+        calls.clear()
+        with (
+            mock.patch("server.tokenization._SEGMENT_CHARS", 16),
+            mock.patch("server.tokenization._SEGMENT_BATCH", 3),
+            mock.patch("server.tokenization._SEGMENT_BATCH_CHARS", 1024),
+        ):
+            batched = _segment_ids(spy, text)
+            self.assertGreater(len(calls), 1)
+            self.assertTrue(all(len(batch) <= 3 for batch, _ in calls))
+            self.assertEqual(
+                batched,
+                self.tokenizer(text, add_special_tokens=False)["input_ids"],
+            )
+
+        # Sparse boundaries with oversized indivisible segments: respect aggregate
+        # character budget and encode oversized segments individually.
+        sparse = "a" * 80 + " " + "b" * 80 + " " + "c" * 80
+        calls.clear()
+        with (
+            mock.patch("server.tokenization._SEGMENT_CHARS", 16),
+            mock.patch("server.tokenization._SEGMENT_BATCH", 16),
+            mock.patch("server.tokenization._SEGMENT_BATCH_CHARS", 64),
+        ):
+            sparse_ids = _segment_ids(spy, sparse)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual([len(batch) for batch, _ in calls], [1, 1, 1])
+            self.assertEqual(
+                sparse_ids,
+                self.tokenizer(sparse, add_special_tokens=False)["input_ids"],
+            )
+
     def test_long_message_edits_reuse_only_complete_bpe_pieces(self):
         self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
             [
