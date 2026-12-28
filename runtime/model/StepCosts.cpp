@@ -59,8 +59,10 @@ void requireClasses(uint32_t lanes, std::span<const uint32_t> classes) {
 
 StepCosts::StepCosts(uint32_t runtimeLanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
                      std::span<const uint32_t> between)
-    : mostRows_(mostRows) {
+    : mostRows_(mostRows), classes_(classes.begin(), classes.end()), rising_(rising), rows_(runtimeLanes) {
   requireClasses(runtimeLanes, classes);
+  for (Rows &each : rows_)
+    each.steps.resize((mostRows + kNarrowCap - 1) / kNarrowCap);
   if (!mostRows || !std::ranges::is_sorted(between))
     throw std::invalid_argument("invalid step classes");
   for (const uint32_t lanes : ExecutionLimits::measuredLanes(runtimeLanes)) {
@@ -378,6 +380,64 @@ StepCosts::Choice StepCosts::choose(std::span<const std::vector<float>> chances,
       best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
   }
   return best;
+}
+
+double StepCosts::rowCost(const DecayedSums<5> &cycles, double table) {
+  const auto &[weight, rows, rowsSquared, time, rowsTime] = cycles.sums();
+  if (weight <= 0.0)
+    return table;
+  constexpr double kPrior = DecayedSums<5>::kPriorSamples;
+  const double spread = std::max(rowsSquared - rows * rows / weight, 0.0);
+  const double slope = (rowsTime - rows * time / weight + kPrior * table) / (spread + kPrior);
+  // A cycle of no rows costs no less than nothing (CostLine::floor).
+  return std::clamp(slope, 0.0, time / rows);
+}
+
+StepCosts::Choice StepCosts::floored(std::span<const std::vector<float>> chances, std::span<const uint32_t> holds,
+                                     std::span<const uint64_t> contexts, double cycleBoundMilliseconds) const {
+  Choice choice = choose(chances, contexts, cycleBoundMilliseconds);
+  if (holds.size() != chances.size())
+    throw std::invalid_argument("a step's lanes hold no rows of their own");
+  const std::optional<Basis> basis = priced(choice.step.lanes);
+  if (!rising_ || !basis)
+    return choice;
+  const auto next = std::ranges::upper_bound(classes_, std::max(choice.step.rows, kNarrowCap));
+  uint32_t held = 0;
+  for (const uint32_t rows : holds)
+    held += std::min(rows, choice.step.laneCap);
+  const uint32_t filled = std::min({next == classes_.end() ? mostRows_ : *next - 1, held,
+                                    stepRows(choice.step.lanes), basis->above->points.back().last});
+  const uint32_t first = std::max(*std::prev(std::ranges::upper_bound(classes_, filled)), choice.step.lanes);
+  if (filled < choice.step.rows || filled <= first)
+    return choice;
+  const double before = price(*basis, choice.step.rows, choice.step.laneCap);
+  const double after = price(*basis, filled, choice.step.laneCap);
+  if (choice.milliseconds + after - before > cycleBoundMilliseconds)
+    return choice;
+  const Rows &latest = rows_[choice.step.lanes - 1];
+  const auto &[tokens, time] = latest.rate.sums();
+  const double rate = time > 0.0 ? tokens / time : choice.expected / choice.milliseconds;
+  const double table = std::max((after - price(*basis, first, choice.step.laneCap)) / (filled - first), 0.0);
+  choice.step.rows = filled;
+  choice.milliseconds += after - before;
+  if (latest.cycles % CostLine::kExploreCycles != CostLine::kExploreCycles - 1)
+    choice.floor = static_cast<float>(rowCost(latest.steps[(filled - 1) / kNarrowCap], table) * rate);
+  return choice;
+}
+
+void StepCosts::observeRows(const ops::StepRows &step, uint32_t rows, uint32_t tokens, double milliseconds) {
+  if (!step.lanes || step.lanes > rows_.size() || rows < step.lanes || rows > step.rows || step.rows > mostRows_ ||
+      tokens < step.lanes || tokens > rows || !std::isfinite(milliseconds) || milliseconds <= 0.0)
+    throw std::invalid_argument("invalid step rows sample");
+  Rows &latest = rows_[step.lanes - 1];
+  DecayedSums<5> &cycles = latest.steps[(step.rows - 1) / kNarrowCap];
+  // A stall counts at most kMostOverPrice times its block's mean.
+  const auto &[weight, rowSum, rowsSquared, time, rowsTime] = cycles.sums();
+  const double wall = weight > 0.0 ? std::min(milliseconds, kMostOverPrice * time / weight) : milliseconds;
+  const double r = rows;
+  cycles.add({1.0, r, r * r, wall, r * wall});
+  latest.rate.add({double(tokens), wall});
+  ++latest.cycles;
 }
 
 namespace {
