@@ -781,8 +781,10 @@ public:
     const uint64_t refill = std::min(returned, laneFootprintBytes - std::min(laneFootprintBytes, pooled));
     return reclaimableIdleStateBytes - lane.idle + returned - refill;
   }
+  std::vector<std::pair<uint64_t, model::SpilledReadNeed>> spilledReadNeeds;
   // A decoding lane's floor of the hot block cache, in place of its prompt's staging, or a prefill's staging.
   model::ModelMemoryAdmission reserveSpilledReads(uint64_t id, model::SpilledReadNeed need) override {
+    spilledReadNeeds.emplace_back(id, need);
     if (need.kind == WorkKind::Decode) {
       const uint64_t staged = historyStaging.contains(id) ? historyStaging.extract(id).mapped() * stagingPageBytes : 0;
       if (memory && staged) {

@@ -2812,6 +2812,19 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   require(!staging.release(UINT64_MAX) && reads.reserveSpilledReads(request.id, {.kind = WorkKind::Decode}).granted() &&
               staging.state().currentBytes == held,
           "a release of the pool or a decode's floor took the staging of a prompt that goes on");
+  // Short prefill (<= 64 rows) reserves hot block cache and releases idle staging; > 64 rows returns to staging.
+  require(reads.reserveSpilledReads(request.id, {.kind = WorkKind::Prefill, .pages = 128, .rows = 32}).granted() &&
+              !staging.state().currentBytes && hot.state().currentBytes,
+          "a short prefill did not switch to the hot block cache and release idle staging");
+  require(reads.reserveSpilledReads(request.id, {.kind = WorkKind::Prefill, .pages = 128, .rows = 65}).granted() &&
+              staging.state().currentBytes == held && !hot.state().floorBytes,
+          "a long prefill did not release the lane's hot floor and reserve staging");
+  require(reads.reserveSpilledReads(request.id, {.kind = WorkKind::Prefill, .pages = 128, .rows = 32}).granted() &&
+              hot.state().floorBytes,
+          "a short prefill did not re-reserve the lane's hot floor");
+  require(reads.reserveSpilledReads(request.id, {.kind = WorkKind::Prefill, .pages = 128}).granted() &&
+              staging.state().currentBytes == held && !hot.state().floorBytes,
+          "a staged prefill with rows=0 did not release the lane's hot floor");
   runtime->end(request.id);
   require(!staging.state().currentBytes, "the staging stayed once every request it was reserved for left");
   runtime->end(912);

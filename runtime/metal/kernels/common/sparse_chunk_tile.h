@@ -105,14 +105,15 @@ splash_sparse_load_values(thread Operand &operand, device const int8_t *const th
 }
 
 // Without a list the split covers all blocks of its history. A row sees a token if the block's entry has the row's bit
-// set and the token is not past the row.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, typename CacheElement>
+// set and the token is not past the row. A Located split reads spilled blocks from `location_pages` via `locations`.
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, typename CacheElement, bool Located = false>
 inline void splash_sparse_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const uint *lists, constant SplashAttentionChunkParams &chunk,
     constant ulong *page_tables, uint s, SplashAttentionRows rows, uint kv_head, SplashSparseChunkPart part, uint split,
     threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * QueryHeadsPerKVHead, HeadDim> &scratch,
-    ushort lane, ushort simd_group) {
+    ushort lane, ushort simd_group, device const uint *locations = nullptr,
+    device const SplashKvPage *location_pages = nullptr) {
   using Lanes = MatmulLaneQuads;
   // Slices of 32 dimensions: 64 would need more registers than a lane has.
   constexpr ushort ListRows = SPLASH_ATTENTION_LIST_ROWS, M = ListRows * QueryHeadsPerKVHead, D = HeadDim, Slice = 32;
@@ -130,6 +131,8 @@ inline void splash_sparse_chunk_split(
   constant SplashAttentionSequence &sequence = params.sequence[s];
   const uint begin = split * part.entries_per_split, end = min(part.entries, begin + part.entries_per_split);
   device const uint *list = sequence.block_stride ? lists + ulong(part.list) * sequence.block_stride : nullptr;
+  device const uint *entry_locations =
+      Located && sequence.block_stride ? locations + ulong(part.list) * sequence.block_stride : nullptr;
   const uint history = splash_sparse_history_blocks(part.first_position, part.active_rows);
   device bfloat *part_queries =
       queries + ((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride) * QueryHeadsPerKVHead +
@@ -181,8 +184,18 @@ inline void splash_sparse_chunk_split(
                                 : index << SPLASH_ATTENTION_BLOCK_ROW_BITS | ((1u << ListRows) - 1u);
     const uint block = result.entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
     result.held = block < history;
-    result.place = ushort(block % PageBlocks) * BlockTokens;
-    result.page = addressing.page(page_table[result.held ? block / PageBlocks : 0]);
+    if constexpr (Located) {
+      const uint location = result.held && entry_locations ? entry_locations[index] : SPLASH_ATTENTION_PAGED;
+      const bool paged = location == SPLASH_ATTENTION_PAGED;
+      result.place = ushort((paged ? block : location) % PageBlocks) * BlockTokens;
+      result.page = addressing.page(
+          result.held ? (paged ? page_table[block / PageBlocks]
+                               : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS])
+                      : location_pages[0]);
+    } else {
+      result.place = ushort(block % PageBlocks) * BlockTokens;
+      result.page = addressing.page(page_table[result.held ? block / PageBlocks : 0]);
+    }
     return result;
   };
   // A thread expands 64 bytes of a token, zeros past the entries held.
@@ -400,13 +413,14 @@ template <uint QueryHeadsPerKVHead, uint HeadDim, bool Int8> struct SplashSparse
 };
 
 // Two rows over the same INT8 K/V.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, bool Int8>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, bool Int8, bool Located = false>
 inline void splash_sparse_pair_split(device bfloat *queries, device float *partials, device float *statistics,
                                      device const bfloat *packed_qkv, device bfloat *hidden, device const uint *lists,
                                      constant SplashAttentionChunkParams &chunk, constant ulong *page_tables, uint s,
                                      SplashAttentionRows rows, uint kv_head, SplashSparseChunkPart part, uint split,
                                      threadgroup SplashSparsePairScratch<QueryHeadsPerKVHead, HeadDim, Int8> &scratch,
-                                     ushort lane, ushort simd_group) {
+                                     ushort lane, ushort simd_group, device const uint *locations = nullptr,
+                                     device const SplashKvPage *location_pages = nullptr) {
   using Lanes = MatmulLaneQuads;
   using Scratch = SplashSparsePairScratch<QueryHeadsPerKVHead, HeadDim, Int8>;
   using Weight = typename Scratch::Weight;
@@ -421,6 +435,8 @@ inline void splash_sparse_pair_split(device bfloat *queries, device float *parti
   constant SplashAttentionSequence &sequence = params.sequence[s];
   const uint begin = split * part.entries_per_split, end = min(part.entries, begin + part.entries_per_split);
   device const uint *list = sequence.block_stride ? lists + ulong(part.list) * sequence.block_stride : nullptr;
+  device const uint *entry_locations =
+      Located && sequence.block_stride ? locations + ulong(part.list) * sequence.block_stride : nullptr;
   const uint history = splash_sparse_history_blocks(part.first_position, part.active_rows);
   device bfloat *part_queries =
       queries + ((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride) * G + part.first) * D;
@@ -522,8 +538,19 @@ inline void splash_sparse_pair_split(device bfloat *queries, device float *parti
         keys_of[j] = nullptr;
         entries[j] = SplashSparseNoEntry << SPLASH_ATTENTION_BLOCK_ROW_BITS;
         if (block < history) {
-          const SplashKvPageTensors<int8_t> page = addressing.page(page_table[block / PageBlocks]);
-          const uint place = block % PageBlocks * BlockTokens;
+          SplashKvPage kv_page;
+          uint place;
+          if constexpr (Located) {
+            const uint location = entry_locations ? entry_locations[index] : SPLASH_ATTENTION_PAGED;
+            const bool paged = location == SPLASH_ATTENTION_PAGED;
+            kv_page = paged ? page_table[block / PageBlocks]
+                            : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
+            place = (paged ? block : location) % PageBlocks * BlockTokens;
+          } else {
+            kv_page = page_table[block / PageBlocks];
+            place = block % PageBlocks * BlockTokens;
+          }
+          const SplashKvPageTensors<int8_t> page = addressing.page(kv_page);
           entries[j] = entry;
           keys_of[j] = page.keys + place * D;
           values_of[j] = page.values + place * D;
@@ -690,35 +717,39 @@ inline void splash_sparse_pair_split(device bfloat *queries, device float *parti
 }
 
 template <uint ListRows>
-inline uint splash_sparse_chunk_parts(constant SplashAttentionParams &params, constant SplashAttentionSequence &sequence) {
-  return params.last_rows ? 1 : (sequence.row_bound + ListRows - 1) / ListRows;
+inline uint splash_sparse_chunk_parts(constant SplashAttentionParams &params, uint row_bound) {
+  return params.last_rows ? 1 : (row_bound + ListRows - 1) / ListRows;
 }
 
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, typename CacheElement, class Scratch>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, typename CacheElement, class Scratch,
+          bool Located = false>
 inline void splash_sparse_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, device const uint *lists, device const uint *counts,
     constant SplashAttentionChunkParams &chunk, constant ulong *page_tables,
-    threadgroup Scratch &scratch, uint group, ushort lane, ushort simd_group) {
+    threadgroup Scratch &scratch, uint group, ushort lane, ushort simd_group, device const uint *locations = nullptr,
+    device const SplashKvPage *location_pages = nullptr) {
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.place_sequence[(group / KVHeads) >> chunk.entry_shift];
   constant SplashAttentionSequence &sequence = params.sequence[s];
-  const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
+  SplashAttentionRows rows = splash_attention_rows(layout, params, s);
+  const uint bound = chunk.window_rows ? min(sequence.row_bound, chunk.window_rows) : sequence.row_bound;
+  rows.rows = min(rows.rows, bound);
   const SplashChunkPlace place =
-      splash_chunk_place<KVHeads>(sequence, splash_sparse_chunk_parts<ListRows>(params, sequence), group);
+      splash_chunk_place<KVHeads>(sequence, splash_sparse_chunk_parts<ListRows>(params, bound), group);
   const SplashSparseChunkPart part =
       splash_sparse_chunk_part<KVHeads, QueryHeadsPerKVHead, ListRows, Scratch::Entries>(
           chunk, s, rows, counts, place.kv_head, place.part);
   if (!part.active || place.split >= part.written)
     return;
   if constexpr (ListRows == SPLASH_ATTENTION_PAIR_ROWS)
-    splash_sparse_pair_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Scratch::Products == 1>(
+    splash_sparse_pair_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Scratch::Products == 1, Located>(
         queries, partials, statistics, packed_qkv, hidden, lists, chunk, page_tables, s, rows, place.kv_head, part,
-        place.split, scratch, lane, simd_group);
+        place.split, scratch, lane, simd_group, locations, location_pages);
   else
-    splash_sparse_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, CacheElement>(
+    splash_sparse_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, CacheElement, Located>(
         queries, partials, statistics, packed_qkv, hidden, lists, chunk, page_tables, s, rows, place.kv_head, part,
-        place.split, scratch, lane, simd_group);
+        place.split, scratch, lane, simd_group, locations, location_pages);
 }
 
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, uint Step>
@@ -730,7 +761,9 @@ inline void splash_sparse_chunk_reduce_phase(
   constexpr uint M = ListRows * QueryHeadsPerKVHead;
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.sequence;
-  const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
+  SplashAttentionRows rows = splash_attention_rows(layout, params, s);
+  if (chunk.window_rows)
+    rows.rows = min(rows.rows, chunk.window_rows);
   const uint kv_head = group.x;
   const uint fused = group.y + (params.last_rows && rows.rows ? (rows.rows - 1) * QueryHeadsPerKVHead : 0);
   const SplashSparseChunkPart part = splash_sparse_chunk_part<KVHeads, QueryHeadsPerKVHead, ListRows, Step>(

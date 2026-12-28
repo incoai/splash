@@ -123,6 +123,11 @@ std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
          std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads) + "_vt";
 }
 
+std::string chunkLocatedSplitName(uint32_t queryHeads, kv::Layout layout) {
+  return "attention_" + kernelPrefix(layout) + "_sparse_chunk_located_kv" +
+         std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads) + "_vt";
+}
+
 std::string chunkPipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
   std::string name = pipelineName(split, queryHeads, layout);
@@ -1154,7 +1159,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
     for (uint32_t pass = 0; pass < passes; ++pass) {
       require(encoded < dispatches.size(), "a chunk runs fewer passes than its longest history takes");
       const metal::ComputeDispatch &split = dispatches[encoded++];
-      require(split.pipelineName == plan.splitPipeline(run) && split.threadgroups.x == groups.x &&
+      require(split.pipelineName == plan.splitPipeline(run, static_cast<bool>(blocks.locations)) &&
+                  split.threadgroups.x == groups.x &&
                   split.threadgroups.y == groups.y && split.threadgroups.z == groups.z &&
                   split.addresses.buffers == pageTables && params(split).pass == pass,
               "a chunk's split departed from its plan");
@@ -1479,59 +1485,73 @@ void checkStagedPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout
 // Every third entry and the step's own blocks stay with the page table.
 void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kv::kPageTokens / kBlockTokens;
-  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, 1023));
-  setQsaMasks(data);
-  const std::vector<uint16_t> baseline = run(backend, data, {.step = ops::StepKind::Decode});
-  std::optional<HostKvExtents> cache;
-  metal::MetalBuffer locations, cacheTable;
-  std::vector<uint32_t> slots;
-  uint32_t placed = 0, paged = 0;
-  const std::vector<uint16_t> output = run(backend, data, {.step = ops::StepKind::Decode,
-                                                           .locate = [&](ops::AttentionBlocks &blocks) {
-    const auto *lists_ = static_cast<const uint32_t *>(blocks.lists.contents());
-    const auto *counts = static_cast<const uint32_t *>(blocks.counts.contents());
-    // The located split reaches the cache's pages through the pool's layer placement.
-    kv::Layout cacheLayout = layout;
-    cacheLayout.attentionLayers = kLayer + 1;
-    const uint32_t extentPages = data.pool.extentPages();
-    const uint32_t lists = data.lanes * SPLASH_SPARSE_PARTS;
-    const uint32_t pages = (std::accumulate(counts, counts + lists, 0U) + kPageBlocks - 1) / kPageBlocks;
-    cache.emplace(backend, cacheLayout, extentPages, std::max(2U, (pages + extentPages - 1) / extentPages));
-    std::vector<uint32_t> cachePages(cache->pageCount());
-    std::iota(cachePages.begin(), cachePages.end(), 0U);
-    cacheTable = allocate(backend, cachePages.size() * sizeof(SplashKvPage));
-    cache->writeTable(cachePages, cacheTable);
-    slots.resize(cachePages.size() * kPageBlocks);
-    std::iota(slots.begin(), slots.end(), 0U);
-    std::shuffle(slots.begin(), slots.end(), std::mt19937(7));
-    locations = allocate(backend, uint64_t{lists} * blocks.stride * sizeof(uint32_t));
-    std::memset(locations.contents(), 0xfe, locations.sizeBytes());
-    auto *located = static_cast<uint32_t *>(locations.contents());
-    // A block both lists of a lane name moves once; one left to the page table stays there for both.
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> moved;
-    for (uint32_t list = 0; list < lists; ++list)
-      for (uint32_t entry = 0, lane = list / SPLASH_SPARSE_PARTS; entry < counts[list]; ++entry) {
-        const uint32_t block = lists_[uint64_t{list} * blocks.stride + entry] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
-        uint32_t &location = located[uint64_t{list} * blocks.stride + entry];
-        const auto [place, first] = moved.try_emplace({lane, block}, SPLASH_ATTENTION_PAGED);
-        if (first && entry % 3 != 0 && (block + 1) * kBlockTokens <= data.stores[lane].committed_tokens) {
-          place->second = slots[placed++];
-          moveBlock(cacheLayout, kLayer, data.pool, data.page(lane, block * kBlockTokens), block % kPageBlocks,
-                    *cache, place->second / kPageBlocks, place->second % kPageBlocks);
+  const auto verify = [&](std::span<const Lane> lanes, ops::StepKind step, bool lastTiles,
+                          ops::Int8Activations int8) {
+    auto data = makeCase(backend, heads, layout, lanes);
+    setQsaMasks(data);
+    const Run base{.int8 = int8, .step = step, .lastTiles = lastTiles};
+    const std::vector<uint16_t> baseline = run(backend, data, base);
+    std::optional<HostKvExtents> cache;
+    metal::MetalBuffer locations, cacheTable;
+    std::vector<uint32_t> slots;
+    uint32_t placed = 0, paged = 0;
+    Run locatedRun = base;
+    locatedRun.locate = [&](ops::AttentionBlocks &blocks) {
+      const auto *lists_ = static_cast<const uint32_t *>(blocks.lists.contents());
+      const auto *counts = static_cast<const uint32_t *>(blocks.counts.contents());
+      // The located split reaches the cache's pages through the pool's layer placement.
+      kv::Layout cacheLayout = layout;
+      cacheLayout.attentionLayers = kLayer + 1;
+      const uint32_t extentPages = data.pool.extentPages();
+      const uint32_t lists = static_cast<uint32_t>(blocks.counts.sizeBytes() / sizeof(uint32_t));
+      const uint32_t pages = (std::accumulate(counts, counts + lists, 0U) + kPageBlocks - 1) / kPageBlocks;
+      cache.emplace(backend, cacheLayout, extentPages, std::max(2U, (pages + extentPages - 1) / extentPages));
+      std::vector<uint32_t> cachePages(cache->pageCount());
+      std::iota(cachePages.begin(), cachePages.end(), 0U);
+      cacheTable = allocate(backend, cachePages.size() * sizeof(SplashKvPage));
+      cache->writeTable(cachePages, cacheTable);
+      slots.resize(cachePages.size() * kPageBlocks);
+      std::iota(slots.begin(), slots.end(), 0U);
+      std::shuffle(slots.begin(), slots.end(), std::mt19937(7));
+      locations = allocate(backend, uint64_t{lists} * blocks.stride * sizeof(uint32_t));
+      std::memset(locations.contents(), 0xfe, locations.sizeBytes());
+      auto *located = static_cast<uint32_t *>(locations.contents());
+      const uint32_t laneLists = lists / data.lanes;
+      // A block both lists of a lane name moves once; one left to the page table stays there for both.
+      std::map<std::pair<uint32_t, uint32_t>, uint32_t> moved;
+      for (uint32_t list = 0; list < lists; ++list)
+        for (uint32_t entry = 0, lane = list / laneLists; entry < counts[list]; ++entry) {
+          const uint32_t block = lists_[uint64_t{list} * blocks.stride + entry] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+          uint32_t &location = located[uint64_t{list} * blocks.stride + entry];
+          const auto [place, first] = moved.try_emplace({lane, block}, SPLASH_ATTENTION_PAGED);
+          if (first && entry % 3 != 0 && (block + 1) * kBlockTokens <= data.stores[lane].committed_tokens) {
+            place->second = slots[placed++];
+            moveBlock(cacheLayout, kLayer, data.pool, data.page(lane, block * kBlockTokens), block % kPageBlocks,
+                      *cache, place->second / kPageBlocks, place->second % kPageBlocks);
+          }
+          location = place->second;
+          paged += location == SPLASH_ATTENTION_PAGED;
         }
-        location = place->second;
-        paged += location == SPLASH_ATTENTION_PAGED;
-      }
-    blocks.locations = locations;
-    blocks.locationPages = cacheTable;
-  }});
-  const auto extent = [&](uint32_t index) { return slots[index] / kPageBlocks / cache->extentPages(); };
-  bool extents = false;
-  for (uint32_t index = 1; index < placed; ++index) extents |= extent(index) != extent(0);
-  require(paged && extents, "the location test left no block to the page table or placed blocks in one extent");
-  require(output == baseline, "attention through block locations differs from the lists alone");
-  std::cout << "paged sparse lanes through locations: format=" << kv::formatName(layout.format)
-            << " located=" << placed << " paged=" << paged << " PASS\n";
+      blocks.locations = locations;
+      blocks.locationPages = cacheTable;
+    };
+    const std::vector<uint16_t> output = run(backend, data, locatedRun);
+    const auto extent = [&](uint32_t index) { return slots[index] / kPageBlocks / cache->extentPages(); };
+    bool extents = false;
+    for (uint32_t index = 1; index < placed; ++index) extents |= extent(index) != extent(0);
+    require(paged && extents, "the location test left no block to the page table or placed blocks in one extent");
+    require(output == baseline, "attention through block locations differs from the lists alone");
+    std::cout << "paged sparse " << (step == ops::StepKind::Prefill ? "prefill" : "lanes")
+              << (lastTiles ? " last-tile" : "") << " through locations: format=" << kv::formatName(layout.format)
+              << " located=" << placed << " paged=" << paged << " PASS\n";
+  };
+  verify(lanesOf(3, kLaneRows, 1023), ops::StepKind::Decode, false, kInt8);
+  const std::array prefill64{Lane{64, 6145, 0}}, prefill17{Lane{17, 6145, 0}};
+  for (const ops::Int8Activations int8 : {kInt8, kBf16}) {
+    if (int8 == kBf16 && (layout.format != kv::Format::Int8 || heads != 8 * layout.kvHeads)) continue;
+    verify(prefill64, ops::StepKind::Prefill, false, int8);
+    verify(prefill17, ops::StepKind::Prefill, true, int8);
+  }
 }
 
 // Rows that select none of their list's first blocks take their reference from the first tokens they do see.
@@ -2280,7 +2300,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
       }
       require(refused.empty(), "refused block locations encoded a dispatch");
     }
-    metal::CommandGraph chunk, unread;
+    metal::CommandGraph chunk, locatedChunk, unread;
     attend(chunk, {listBuffer, counts, entries, first}, false, true);
     const metal::ComputeDispatch &split = chunk.dispatches()[0], &reduce = chunk.dispatches()[1];
     require(split.pipelineName == chunkPipelineName(true, queryHeads, layout) && split.buffers.size() == 8 &&
@@ -2291,9 +2311,67 @@ void attentionBlocks(metal::MetalBackend &backend) {
                 reduce.buffers[4].buffer.sameView(laneRows) && reduce.buffers[5].buffer.sameView(counts) &&
                 reduce.bytes[0].index == 6,
             "a chunk's block lists are not bound after its layout");
-    rejects([&] { attend(unread, {listBuffer, counts, entries, first, locations, locationPages}, false, true); },
-            "a prompt chunk reads no located blocks", "a prompt chunk took located blocks");
-    require(unread.empty(), "refused located blocks encoded a chunk");
+    attend(locatedChunk, {listBuffer, counts, entries, first, locations, locationPages}, false, true);
+    const metal::ComputeDispatch &locSplit = locatedChunk.dispatches()[0];
+    require(locSplit.pipelineName == chunkLocatedSplitName(queryHeads, layout) && locSplit.buffers.size() == 10 &&
+                locSplit.buffers[6].buffer.sameView(listBuffer) && locSplit.buffers[7].buffer.sameView(counts) &&
+                locSplit.buffers[8].buffer.sameView(locations) &&
+                locSplit.buffers[9].buffer.sameView(locationPages) && locSplit.bytes[0].index == 10 &&
+                locSplit.addresses.index == 11,
+            "a located prompt chunk does not bind its lists' locations and their pages before its parameters");
+    rejects([&] { attend(unread, {listBuffer, counts, entries, first, locations, {}}, false, true); },
+            "attention block locations need their pages", "located chunk without pages was taken");
+    rejects([&] { attend(unread, {listBuffer, counts, entries, first, locations, locationPages}, true, true); },
+            "a located attention dispatch's sequences all read block lists",
+            "a located chunk took a sequence without lists");
+    require(unread.empty(), "refused located chunk encoded a dispatch");
+    // Row windows preserve splits from the whole plan and offset layout/stage/list bindings cleanly.
+    for (const bool inParts : {false, true}) {
+      const ops::AttentionPlan &wholePlan = inParts ? parts : plan;
+      const ops::AttentionPlan mid = ops::PagedAttention::rowWindow(wholePlan, 0, 16, 16, false, true);
+      const ops::AttentionPlan tail = ops::PagedAttention::rowWindow(wholePlan, 0, 32, 5, true, false);
+      require(mid.dispatches().size() == 1 && mid.dispatches()[0].first == 0 && mid.dispatches()[0].sequences == 1 &&
+                  mid.sequences()[0].splits == wholePlan.sequences()[0].splits &&
+                  mid.sequences()[0].firstRow == 16 && mid.sequences()[0].windowRows == 16 &&
+                  mid.sequences()[0].localLists && !mid.lastRows() && tail.lastRows() &&
+                  tail.sequences()[0].firstRow == 32 && tail.sequences()[0].windowRows == 5,
+              "rowWindow did not preserve splits or window bounds");
+      const uint32_t winLists = mid.sequences()[0].activeLists();
+      const metal::MetalBuffer winListBuf = buffer(uint64_t{winLists} * entries * 4),
+                               winCounts = buffer(winLists * 4),
+                               winLocs = buffer(uint64_t{winLists} * entries * 4);
+      std::array<ops::AttentionHistory, 3> winHistories{};
+      winHistories[0] = {{1, 0}, {winListBuf, winCounts, entries, 0, winLocs, locationPages}};
+      metal::CommandGraph winGraph;
+      (void)ops::PagedAttention::addAttention(winGraph, mid, staging, partials, statistics, sequences, tables,
+                                              winHistories, {laneRows, 37 + 8 + 8}, {packed, hidden});
+      const metal::ComputeDispatch &winSplit = winGraph.dispatches()[0];
+      if (inParts) {
+        SplashAttentionChunkParams cp{};
+        std::memcpy(&cp, winSplit.bytes[0].data, sizeof(cp));
+        require(cp.window_rows == 16 && cp.attention.first_sequence == 0 &&
+                    cp.attention.sequence[0].layout_row == 16 &&
+                    cp.attention.sequence[0].committed_tokens == sequences[0].committed_tokens + 16 &&
+                    cp.attention.sequence[0].block_list == 0,
+                "a windowed chunk dispatch did not encode its row window and local lists");
+      } else {
+        kv::AttentionParams ap{};
+        std::memcpy(&ap, winSplit.bytes[0].data, sizeof(ap));
+        require(ap.first_sequence == 0 && ap.sequence[0].layout_row == 16 &&
+                    ap.sequence[0].committed_tokens == sequences[0].committed_tokens + 16 &&
+                    ap.sequence[0].block_list == 0 && winSplit.threadgroups.y == 2,
+                "a windowed tile dispatch did not encode its row window and local lists");
+      }
+      rejects([&] { (void)ops::PagedAttention::rowWindow(wholePlan, 0, 0, 0); }, "invalid sparse attention row window",
+              "zero-row window was accepted");
+      rejects([&] { (void)ops::PagedAttention::rowWindow(wholePlan, 0, 4, 8); }, "invalid sparse attention row window",
+              "unaligned firstRow was accepted");
+      rejects([&] { (void)ops::PagedAttention::rowWindow(wholePlan, 0, 0, 16, true); },
+              "invalid sparse attention row window", "lastRow before sequence end was accepted");
+      if (!inParts)
+        rejects([&] { (void)ops::PagedAttention::rowWindow(wholePlan, 0, 0, 12); },
+                "invalid sparse attention row window", "unaligned non-tail tiled window was accepted");
+    }
     const std::array treeLanes{sequences[1], sequences[2]};
     const auto treePlan = planOf(treeLanes, ops::StepKind::Decode, queryHeads, layout, kBf16,
                                  4 * ops::kAttentionSequenceSplits, kApple10On32Cores);
@@ -3243,6 +3321,7 @@ int main(int argc, char **argv) {
       return chosen;
     };
     if (runs("kernels")) checkKernels(backend);
+    if (runs("blocks")) attentionBlocks(backend);
     if (argc == 3 && std::string_view(argv[2]) == "--long") {
       for (const Geometry geometry : kGeometries)
         for (const kv::Format format : test::familyKvFormats(geometry))

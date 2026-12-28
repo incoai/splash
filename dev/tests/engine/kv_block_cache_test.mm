@@ -7,7 +7,9 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/KvBlockCache.hpp"
+#include "model/KvHistoryStream.hpp"
 #include "model/ModelPools.hpp"
+#include "model/SpilledKvReads.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedAttention.hpp"
@@ -625,6 +627,350 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
             << " paged PASS\n";
 }
 
+// Extracts block `place` of `page` at `layer` in kv::SlotFormat record order for any spillable format.
+std::vector<std::byte> recordOfPage(const test::AttentionFixture &fixture, uint32_t lane, uint32_t page,
+                                    uint32_t place) {
+  const uint32_t physical = fixture.page(lane, page * kv::kPageTokens);
+  const auto spans = fixture.pool().layerSpans(physical, fixture.plan().geometry.layer);
+  const uint32_t heads = fixture.plan().shape.kvHeads;
+  std::vector<std::byte> record;
+  for (const std::span<std::byte> slab : spans) {
+    if (slab.empty()) continue;
+    const uint64_t run = slab.size() / (uint64_t{heads} * kPlaces);
+    for (uint32_t head = 0; head < heads; ++head) {
+      const auto piece = slab.subspan((uint64_t{head} * kPlaces + place) * run, run);
+      record.insert(record.end(), piece.begin(), piece.end());
+    }
+  }
+  return record;
+}
+
+void overwriteLayerPage(const test::AttentionFixture &fixture, uint32_t lane, uint32_t page) {
+  const uint32_t physical = fixture.page(lane, page * kv::kPageTokens);
+  for (const std::span<std::byte> slab : fixture.pool().layerSpans(physical, fixture.plan().geometry.layer))
+    std::ranges::fill(slab, std::byte{0x5a});
+}
+
+std::shared_ptr<TestKvCopy> pageCopyOf(const test::AttentionFixture &fixture, const kv::SlotFormat &slots,
+                                       uint32_t lane, uint32_t page) {
+  const uint32_t layer = fixture.plan().geometry.layer;
+  std::vector<std::byte> payload(slots.payloadBytes());
+  for (uint32_t place = 0; place < kPlaces; ++place) {
+    const std::vector<std::byte> record = recordOfPage(fixture, lane, page, place);
+    const kv::SlotRange range = slots.recordRange(layer, place);
+    require(record.size() == range.bytes, "a block's record has another size than its format's");
+    std::ranges::copy(record, payload.begin() + range.offset);
+  }
+  return std::make_shared<TestKvCopy>(std::move(payload));
+}
+
+// Short spilled prefill continuations (1..64 rows) resolved in 16-row windows match both Resident KV and
+// KvHistoryStream bit for bit, including last-row mode and partial warm-cache hits.
+void attendsWindowedPrefillParity(MetalBackend &backend, kv::Format format, uint32_t queryHeads, uint32_t rows,
+                                  bool lastRows, bool chunkPlan, ops::Int8Activations int8 = ops::Int8Activations::On) {
+  using Tensor = test::AttentionFixturePlan::Tensor;
+  constexpr uint32_t kLayer = 1, kTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kWindowRows = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t kHistory = 2307;
+  const kv::Layout layout = layoutOf(format);
+  const test::AttentionShape shape{queryHeads, layout.kvHeads, layout.headDimension, format, true};
+  kv::Layout attended = layout;
+  attended.attentionLayers = 1;
+  attended.indexDimension = 0;
+  const test::AttentionFixturePlan plan = test::AttentionFixturePlan::make(
+      shape, 1, rows, {kHistory},
+      ops::PagedAttention::workspace(4 * ops::kAttentionSequenceSplits, queryHeads, attended),
+      {.poolLayers = layout.attentionLayers, .layer = kLayer, .extentPages = kExtentPages});
+  test::AttentionFixture fixture(backend, plan, "kv-block-cache-windowed-prefill");
+  fixture.fill();
+  const auto chunks = fixture.sequences();
+  ops::AttentionCalibration calibration = test::onCores(ops::kApple10Attention, 32);
+  if (!chunkPlan) {
+    calibration.chunkPart.reset();
+    calibration.chunkListPart.reset();
+  }
+  const ops::AttentionPlan whole = ops::PagedAttention::plan(
+      std::span(chunks).first(1), queryHeads, plan.layout(), calibration, int8, fixture.workspace(),
+      ops::StepKind::Prefill, {.selectedBlocks = kSelectedBlocks});
+  require(whole.chunk == chunkPlan, "windowed prefill plan did not pick the requested chunk mode");
+  const uint32_t listRows = whole.sequences()[0].listRows;
+  const uint32_t totalLists = kv::attentionLists(rows, listRows);
+  const uint32_t visible = kHistory + rows, words = visible / kTokens / 32 + 1;
+  const uint32_t stride = kv::attentionListStride(kSelectedBlocks, listRows);
+  const MetalBuffer masks = test::sharedBuffer(backend, uint64_t{rows} * words * sizeof(uint32_t));
+  std::memset(masks.contents(), 0, masks.sizeBytes());
+  for (uint32_t row = 0; row < rows; ++row) {
+    uint32_t *bits = static_cast<uint32_t *>(masks.contents()) + uint64_t{row} * words;
+    const uint32_t own = (kHistory + row) / kTokens;
+    bits[own / 32] |= 1u << (own % 32);
+    for (uint32_t k = 0; k < kSelectedBlocks; ++k) {
+      const uint32_t block = (k * 9 + row * 3) % own;
+      bits[block / 32] |= 1u << (block % 32);
+    }
+  }
+  const ops::AttentionBlocks blocks{test::sharedBuffer(backend, uint64_t{totalLists} * stride * sizeof(uint32_t)),
+                                    test::sharedBuffer(backend, totalLists * sizeof(uint32_t)), stride, 0, {}, {}, {},
+                                    listRows};
+  const std::array<ops::BlockListRows, 1> blockSeq{{{0, rows, kHistory, 0}}};
+  const uint32_t outputElems = (lastRows ? 1u : rows) * queryHeads * layout.headDimension;
+  const ops::AttentionOutputRows outRows{fixture.buffer(Tensor::Packed), fixture.buffer(Tensor::Output),
+                                         lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every};
+  const auto runUnwindowed = [&](const ops::LaneTable &tables, SplashKvLayer kvLayer) {
+    std::memset(fixture.buffer(Tensor::Output).contents(), 0xaa, fixture.buffer(Tensor::Output).sizeBytes());
+    metal::CommandGraph graph;
+    ops::PagedAttention::addBlockLists(graph, masks, words, blockSeq, fixture.rows(), blocks);
+    const std::array<ops::AttentionHistory, 1> histories{{{kvLayer, blocks}}};
+    const ops::AttentionPlan active = lastRows ? ops::PagedAttention::lastTiles(whole) : whole;
+    static_cast<void>(ops::PagedAttention::addAttention(
+        graph, active, fixture.buffer(Tensor::Queries), fixture.buffer(Tensor::Partials),
+        fixture.buffer(Tensor::Statistics), std::span(chunks).first(1), tables, histories, fixture.rows(), outRows));
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+    return std::vector<uint16_t>(out, out + outputElems);
+  };
+  const std::vector<uint16_t> resident = runUnwindowed(fixture.pageTables(), fixture.pool().layer(kLayer));
+
+  // Spill two thirds of history pages and corrupt them in the pool so only cache/staging reads can match.
+  const kv::SlotFormat slots(layout);
+  std::vector<KvPageSource> pages(plan.pages[0]);
+  const uint32_t historyPages = kHistory / kv::kPageTokens;
+  for (uint32_t page = 0; page < historyPages; ++page) {
+    if (page % 3 == 0) continue;
+    pages[page] = {1000 + page, pageCopyOf(fixture, slots, 0, page)};
+    overwriteLayerPage(fixture, 0, page);
+    static_cast<SplashKvPage *>((*fixture.pageTables())[0].contents())[page] = SPLASH_KV_PAGE_ABSENT;
+  }
+  const std::shared_ptr<const KvPageSources> sources = sourcesOf(pages);
+
+  // Reference 2: KvHistoryStream staged prefill over the same spilled pages.
+  model::KvHistoryStream stream(backend, test::admitAll, layout, kExtentPages,
+                                std::make_shared<model::SsdReaders>(8), slots, 2);
+  require(stream.reserve(plan.pages[0]).granted(), "history stream staging refused");
+  std::vector<SplashKvLayer> poolLayers(layout.attentionLayers);
+  for (uint32_t l = 0; l < layout.attentionLayers; ++l) poolLayers[l] = fixture.pool().layer(l);
+  const std::vector<uint16_t> streamed = [&] {
+    std::memset(fixture.buffer(Tensor::Output).contents(), 0xbb, fixture.buffer(Tensor::Output).sizeBytes());
+    metal::CommandGraph graph;
+    ops::PagedAttention::addBlockLists(graph, masks, words, blockSeq, fixture.rows(), blocks);
+    model::SpilledKvReads reads(stream, 0, sources, plan.pages[0], (*fixture.pageTables())[0], poolLayers,
+                                {kLayer, kLayer + 1});
+    const model::PrefillKv kv = reads.prefill(graph, kLayer, 0, historyPages, plan.pages[0] - historyPages,
+                                              {(*fixture.pageTables())[0], poolLayers[kLayer]}, blocks, totalLists);
+    const std::array<ops::AttentionHistory, 1> histories{{{kv.kv, blocks}}};
+    const ops::AttentionPlan active = lastRows ? ops::PagedAttention::lastTiles(whole) : whole;
+    static_cast<void>(ops::PagedAttention::addAttention(
+        graph, active, fixture.buffer(Tensor::Queries), fixture.buffer(Tensor::Partials),
+        fixture.buffer(Tensor::Statistics), std::span(chunks).first(1), ops::laneTable({std::array{kv.table}}),
+        histories, fixture.rows(), outRows));
+    reads.layerEnd(graph, kLayer);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    reads.end();
+    require(reads.failures().empty(), "history stream read failed");
+    const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+    return std::vector<uint16_t>(out, out + outputElems);
+  }();
+  require(streamed == resident, "KvHistoryStream reference differed from Resident KV");
+
+  // Windowed located prefill through KvBlockCache reusing one 16-row locations buffer.
+  KvBlockCache cache = makeCache(backend, layout, 2);
+  require(cache.reserveLane(0).granted(), "hot block cache floor refused");
+  const uint32_t locCapacity =
+      kv::attentionLists(kWindowRows, kv::kAttentionListRows) * kv::attentionListStride(kSelectedBlocks);
+  const MetalBuffer locations = test::sharedBuffer(backend, uint64_t{locCapacity} * sizeof(uint32_t));
+  const auto runWindowed = [&] {
+    std::memset(fixture.buffer(Tensor::Output).contents(), 0xcc, fixture.buffer(Tensor::Output).sizeBytes());
+    metal::CommandGraph graph;
+    ops::PagedAttention::addBlockLists(graph, masks, words, blockSeq, fixture.rows(), blocks);
+    model::SpilledKvReads reads(cache, 0, sources, locations);
+    require(reads.locatedSequence() == std::optional<uint32_t>{0}, "locatedSequence did not match");
+    const uint32_t beginRow = lastRows ? kv::rowsBeforeLastTile(rows) : 0;
+    for (uint32_t firstRow = beginRow; firstRow < rows; firstRow += kWindowRows) {
+      const uint32_t windowRows = std::min(kWindowRows, rows - firstRow);
+      const uint32_t listOffset = firstRow / listRows;
+      const uint32_t listCount = kv::attentionLists(windowRows, listRows);
+      ops::AttentionBlocks windowBlocks = blocks;
+      windowBlocks.lists = backend.view(blocks.lists, uint64_t{listOffset} * stride * sizeof(uint32_t),
+                                        uint64_t{listCount} * stride * sizeof(uint32_t));
+      windowBlocks.counts =
+          backend.view(blocks.counts, uint64_t{listOffset} * sizeof(uint32_t), uint64_t{listCount} * sizeof(uint32_t));
+      windowBlocks.list = 0;
+      const std::array<ops::AttentionHistory, 1> histories{
+          {{poolLayers[kLayer], reads.locatePrefill(graph, kLayer, windowBlocks, listCount)}}};
+      static_cast<void>(ops::PagedAttention::addAttention(
+          graph, ops::PagedAttention::rowWindow(whole, 0, firstRow, windowRows, lastRows, true),
+          fixture.buffer(Tensor::Queries), fixture.buffer(Tensor::Partials), fixture.buffer(Tensor::Statistics),
+          std::span(chunks).first(1), fixture.pageTables(), histories, fixture.rows(), outRows));
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    reads.end();
+    require(reads.failures().empty(), "windowed located prefill reported failures");
+    const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+    return std::vector<uint16_t>(out, out + outputElems);
+  };
+  const uint64_t coldBefore = cache.stats().reads.misses;
+  const std::vector<uint16_t> locatedCold = runWindowed();
+  const uint64_t coldMisses = cache.stats().reads.misses - coldBefore;
+  require(coldMisses > 0 && locatedCold == resident && locatedCold == streamed,
+          "cold windowed located prefill differed from Resident/KvHistoryStream");
+  // Second turn hits the warm cache completely with zero additional SSD reads and exact parity.
+  const uint64_t warmHitsBefore = cache.stats().reads.hits, warmMissesBefore = cache.stats().reads.misses;
+  const std::vector<uint16_t> locatedWarm = runWindowed();
+  require(locatedWarm == resident && cache.stats().reads.misses == warmMissesBefore &&
+              cache.stats().reads.hits > warmHitsBefore,
+          "warm windowed located prefill missed cached blocks or differed");
+  std::cout << "kv_block_cache_test: windowed prefill " << kv::formatName(format) << " q=" << queryHeads
+            << " rows=" << rows << (lastRows ? " last" : "") << (chunkPlan ? " chunk" : " tiled")
+            << " misses=" << coldMisses << " PASS\n";
+}
+
+// 64 rows across 4 windows whose disjoint spilled blocks exceed a 1-extent cache's total slots (2,048).
+void attendsWindowedPrefillOverCapacity(MetalBackend &backend, bool chunkPlan) {
+  using Tensor = test::AttentionFixturePlan::Tensor;
+  constexpr uint32_t kLayer = 1, kTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kWindowRows = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t kRows = 64, kQueryHeads = 16, kHistoryPages = 320, kHistory = kHistoryPages * kv::kPageTokens;
+  // 4 windows x 600 disjoint spilled blocks = 2,400 unique blocks > kExtentSlots (2,048).
+  constexpr uint32_t kDisjointPerWindow = 600;
+  const kv::Layout layout = layoutOf(kv::Format::Nvfp4);
+  const test::AttentionShape shape{kQueryHeads, layout.kvHeads, layout.headDimension, kv::Format::Nvfp4, true};
+  kv::Layout attended = layout;
+  attended.attentionLayers = 1;
+  attended.indexDimension = 0;
+  const test::AttentionFixturePlan plan = test::AttentionFixturePlan::make(
+      shape, 1, kRows, {kHistory},
+      ops::PagedAttention::workspace(4 * ops::kAttentionSequenceSplits, kQueryHeads, attended),
+      {.poolLayers = layout.attentionLayers, .layer = kLayer, .extentPages = kExtentPages});
+  test::AttentionFixture fixture(backend, plan, "kv-block-cache-over-capacity");
+  fixture.fill();
+  const auto chunks = fixture.sequences();
+  ops::AttentionCalibration calibration = test::onCores(ops::kApple10Attention, 32);
+  if (!chunkPlan) {
+    calibration.chunkPart.reset();
+    calibration.chunkListPart.reset();
+  }
+  const ops::AttentionPlan whole = ops::PagedAttention::plan(
+      std::span(chunks).first(1), kQueryHeads, plan.layout(), calibration, ops::Int8Activations::On,
+      fixture.workspace(), ops::StepKind::Prefill, {.selectedBlocks = kSelectedBlocks});
+  const uint32_t listRows = whole.sequences()[0].listRows;
+  const uint32_t totalLists = kv::attentionLists(kRows, listRows);
+  const uint32_t visible = kHistory + kRows, words = visible / kTokens / 32 + 1;
+  // Each 16-row window selects 600 disjoint spilled blocks (150 per 4-row list, < stride = 261).
+  const uint32_t stride = kv::attentionListStride(kSelectedBlocks, listRows);
+  const MetalBuffer masks = test::sharedBuffer(backend, uint64_t{kRows} * words * sizeof(uint32_t));
+  std::memset(masks.contents(), 0, masks.sizeBytes());
+  for (uint32_t row = 0; row < kRows; ++row) {
+    uint32_t *bits = static_cast<uint32_t *>(masks.contents()) + uint64_t{row} * words;
+    const uint32_t window = row / kWindowRows;
+    const uint32_t inWindowList = (row % kWindowRows) / listRows;
+    const uint32_t baseBlock = window * kDisjointPerWindow + inWindowList * 150;
+    for (uint32_t k = 0; k < 40; ++k) {
+      const uint32_t block = baseBlock + (row % listRows) * 37 + k;
+      bits[block / 32] |= 1u << (block % 32);
+    }
+    const uint32_t own = (kHistory + row) / kTokens;
+    bits[own / 32] |= 1u << (own % 32);
+  }
+  const ops::AttentionBlocks blocks{test::sharedBuffer(backend, uint64_t{totalLists} * stride * sizeof(uint32_t)),
+                                    test::sharedBuffer(backend, totalLists * sizeof(uint32_t)), stride, 0, {}, {}, {},
+                                    listRows};
+  const std::array<ops::BlockListRows, 1> blockSeq{{{0, kRows, kHistory, 0}}};
+  const ops::AttentionOutputRows outRows{fixture.buffer(Tensor::Packed), fixture.buffer(Tensor::Output),
+                                         ops::AttentionOutput::Every};
+  const std::vector<uint16_t> resident = [&] {
+    metal::CommandGraph graph;
+    ops::PagedAttention::addBlockLists(graph, masks, words, blockSeq, fixture.rows(), blocks);
+    const std::array<ops::AttentionHistory, 1> histories{{{fixture.pool().layer(kLayer), blocks}}};
+    static_cast<void>(ops::PagedAttention::addAttention(
+        graph, whole, fixture.buffer(Tensor::Queries), fixture.buffer(Tensor::Partials),
+        fixture.buffer(Tensor::Statistics), std::span(chunks).first(1), fixture.pageTables(), histories,
+        fixture.rows(), outRows));
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+    return std::vector<uint16_t>(out, out + kRows * kQueryHeads * layout.headDimension);
+  }();
+  const kv::SlotFormat slots(layout);
+  std::vector<KvPageSource> pages(plan.pages[0]);
+  for (uint32_t page = 0; page < kHistoryPages; ++page) {
+    pages[page] = {5000 + page, pageCopyOf(fixture, slots, 0, page)};
+    overwriteLayerPage(fixture, 0, page);
+    static_cast<SplashKvPage *>((*fixture.pageTables())[0].contents())[page] = SPLASH_KV_PAGE_ABSENT;
+  }
+  const std::shared_ptr<const KvPageSources> sources = sourcesOf(pages);
+  // 1-extent cache holds exactly kExtentSlots = 2,048 blocks, fewer than the 2,400 disjoint blocks across 4 windows.
+  KvBlockCache cache = makeCache(backend, layout, 1);
+  require(cache.reserveLane(0).granted() && cache.stats().slotsPerLayer == kExtentSlots,
+          "over-capacity stress did not start with a 1-extent cache");
+  const MetalBuffer locations =
+      test::sharedBuffer(backend, uint64_t{kv::attentionLists(kWindowRows, listRows)} * stride * sizeof(uint32_t));
+  std::memset(fixture.buffer(Tensor::Output).contents(), 0xdd, fixture.buffer(Tensor::Output).sizeBytes());
+  metal::CommandGraph graph;
+  ops::PagedAttention::addBlockLists(graph, masks, words, blockSeq, fixture.rows(), blocks);
+  model::SpilledKvReads reads(cache, 0, sources, locations);
+  for (uint32_t firstRow = 0; firstRow < kRows; firstRow += kWindowRows) {
+    const uint32_t listOffset = firstRow / listRows;
+    const uint32_t listCount = kv::attentionLists(kWindowRows, listRows);
+    ops::AttentionBlocks windowBlocks = blocks;
+    windowBlocks.lists = backend.view(blocks.lists, uint64_t{listOffset} * stride * sizeof(uint32_t),
+                                      uint64_t{listCount} * stride * sizeof(uint32_t));
+    windowBlocks.counts =
+        backend.view(blocks.counts, uint64_t{listOffset} * sizeof(uint32_t), uint64_t{listCount} * sizeof(uint32_t));
+    windowBlocks.list = 0;
+    const std::array<ops::AttentionHistory, 1> histories{
+        {{fixture.pool().layer(kLayer), reads.locatePrefill(graph, kLayer, windowBlocks, listCount)}}};
+    static_cast<void>(ops::PagedAttention::addAttention(
+        graph, ops::PagedAttention::rowWindow(whole, 0, firstRow, kWindowRows, false, true),
+        fixture.buffer(Tensor::Queries), fixture.buffer(Tensor::Partials), fixture.buffer(Tensor::Statistics),
+        std::span(chunks).first(1), fixture.pageTables(), histories, fixture.rows(), outRows));
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  reads.end();
+  const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+  const std::vector<uint16_t> located(out, out + kRows * kQueryHeads * layout.headDimension);
+  require(cache.stats().reads.misses > kExtentSlots && reads.failures().empty() && located == resident,
+          "windowed prefill exceeding 1-extent cache capacity failed or differed from Resident KV");
+  std::cout << "kv_block_cache_test: windowed over-capacity stress (" << cache.stats().reads.misses
+            << " > " << kExtentSlots << " slots, " << (chunkPlan ? "chunk" : "tiled") << ") PASS\n";
+}
+
+// Located prefill maps single-lane KvBlockCache failures back to the prefill sequence index.
+void spilledKvReadsLocatedPrefillFailures(MetalBackend &backend) {
+  const kv::Layout layout = layoutOf(kv::Format::Int8);
+  KvBlockCache cache = makeCache(backend, layout, 1);
+  require(cache.reserveLane(0).granted(), "floor refused");
+  std::vector<KvPageSource> pages(4);
+  std::vector<std::shared_ptr<TestKvCopy>> copies;
+  for (uint32_t page = 0; page < pages.size(); ++page) {
+    copies.push_back(copyOf(layout));
+    pages[page] = {10 + page, copies.back()};
+  }
+  copies[2]->failAll = true;
+  const std::shared_ptr<const KvPageSources> sources = sourcesOf(pages);
+  constexpr uint32_t kRows = kv::kAttentionListRows, kStride = 32, kWords = 2, kLaneLists = SPLASH_SPARSE_PARTS;
+  const MetalBuffer masks = test::sharedBuffer(backend, kRows * kWords * sizeof(uint32_t)),
+                    lists = test::sharedBuffer(backend, kLaneLists * kStride * sizeof(uint32_t)),
+                    counts = test::sharedBuffer(backend, kLaneLists * sizeof(uint32_t)),
+                    locations = test::sharedBuffer(backend, kLaneLists * kStride * sizeof(uint32_t)),
+                    rowLayout = test::sharedBuffer(backend, sizeof(SplashLaneRows));
+  std::memset(masks.contents(), 0, masks.sizeBytes());
+  for (uint32_t row = 0; row < kRows; ++row)
+    static_cast<uint32_t *>(masks.contents())[row * kWords] = 0x00ff0000u; // page 2's 8 blocks
+  static_cast<SplashLaneRows *>(rowLayout.contents())[0] = {0, kRows};
+  const ops::AttentionBlocks blocks{lists, counts, kStride, 0};
+  const std::array<ops::BlockListRows, 1> seq{{{0, kRows, 128, 0}}};
+  metal::CommandGraph graph;
+  ops::PagedAttention::addBlockLists(graph, masks, kWords, seq, {rowLayout, kRows}, blocks);
+  model::SpilledKvReads reads(cache, 2, sources, locations);
+  require(reads.locatedSequence() == std::optional<uint32_t>{2}, "locatedSequence mismatch");
+  rejects([&] { static_cast<void>(reads.verify(graph, 0, blocks, 1)); },
+          "only a decode command's reads of spilled K/V resolve blocks", "verify accepted located prefill reads");
+  static_cast<void>(reads.locatePrefill(graph, 0, blocks, 1));
+  static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  reads.end();
+  require(reads.failures().size() == kPlaces &&
+              std::ranges::all_of(reads.failures(),
+                                  [](KvReadFailure f) { return f.lane == 2 && f.block == 12; }),
+          "located prefill did not remap cache failure lanes to the prefill sequence index");
+  std::cout << "kv_block_cache_test: SpilledKvReads located prefill failure remap PASS\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -645,6 +991,23 @@ int main(int argc, const char *argv[]) {
       attendsThroughLocations<int8_t>(backend, kv::Format::Int8, 12, 16);
       attendsThroughLocations<uint16_t>(backend, kv::Format::BFloat16, 12, 16);
       attendsThroughLocations<uint16_t>(backend, kv::Format::BFloat16, 5, 16);
+      const bool supportsChunk = backend.capabilities().appleGpuFamily >= 10;
+      for (const bool chunkPlan : {false, true}) {
+        if (chunkPlan && !supportsChunk) continue;
+        for (const uint32_t rows : {1u, 2u, 7u, 16u, 32u, 64u}) {
+          attendsWindowedPrefillParity(backend, kv::Format::Nvfp4, 16, rows, false, chunkPlan);
+          if (rows == 1 || rows == 7 || rows == 16 || rows == 64)
+            attendsWindowedPrefillParity(backend, kv::Format::Nvfp4, 16, rows, true, chunkPlan);
+        }
+        attendsWindowedPrefillParity(backend, kv::Format::BFloat16, 16, 32, false, chunkPlan);
+        attendsWindowedPrefillParity(backend, kv::Format::BFloat16, 24, 17, true, chunkPlan);
+        attendsWindowedPrefillParity(backend, kv::Format::Int8, 24, 32, false, chunkPlan);
+        // Int8 16x2 exercises pairs_located (q8q and q8) when chunkPlan is true.
+        attendsWindowedPrefillParity(backend, kv::Format::Int8, 16, 32, false, chunkPlan, ops::Int8Activations::On);
+        attendsWindowedPrefillParity(backend, kv::Format::Int8, 16, 17, true, chunkPlan, ops::Int8Activations::Off);
+        attendsWindowedPrefillOverCapacity(backend, chunkPlan);
+      }
+      spilledKvReadsLocatedPrefillFailures(backend);
       refusesWhatItCannotPlace(argv[1]);
       std::cout << "kv_block_cache_test: PASS\n";
     } catch (const std::exception &error) {

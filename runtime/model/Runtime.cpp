@@ -1149,17 +1149,34 @@ struct Runtime::Impl {
                                                                     static_cast<uint32_t>(items.size())));
   }
 
+  [[nodiscard]] bool usesLocatedPrefill(uint32_t rows, uint32_t pages = 0) const noexcept {
+    if (!blockCache || !rows || rows > ExecutionLimits::locatedPrefillRows ||
+        (aneFfn && aneFfn->splits(rows)))
+      return false;
+    if (!pages) return true;
+    return uint64_t{pages - 1} * (kv::kPageTokens / BLOCK_INDEXER_BLOCK) > geometry.target.indexerTopBlocks;
+  }
+
   // Null reads unless a lane's history holds pages of only an index; one lane of a command at most may have them.
   [[nodiscard]] std::shared_ptr<SpilledKvReads> prefillReads(std::span<const ModelBatchItem> items,
                                                              QwenPrefillLayers layers) {
     const auto streamed = std::ranges::find_if(items, readsSpilledKv);
     if (streamed == items.end())
       return std::make_shared<SpilledKvReads>();
+    uint32_t totalRows = 0;
+    for (const ModelBatchItem &item : items) totalRows += item.tokenCount;
+    const uint32_t sequence = static_cast<uint32_t>(streamed - items.begin());
+    const uint32_t stateLane = request(streamed->requestId).stateLane;
+    if (!layers.lead && usesLocatedPrefill(totalRows) && blockCache->holdsLane(stateLane) &&
+        ops::BlockIndexer::sparse(static_cast<uint32_t>(streamed->logicalPosition), streamed->tokenCount,
+                                  geometry.target.indexerTopBlocks))
+      return std::make_shared<SpilledKvReads>(
+          *blockCache, sequence, streamed->pageSources, decodeArena->get(0, DecodeTensor::Locations));
     const uint64_t end = streamed->logicalPosition + streamed->tokenCount;
     return std::make_shared<SpilledKvReads>(
-        spilledReader(historyStream), static_cast<uint32_t>(streamed - items.begin()), streamed->pageSources,
+        spilledReader(historyStream), sequence, streamed->pageSources,
         static_cast<uint32_t>(kv::pagesOf(end)),
-        laneTables(request(streamed->requestId).stateLane).pages.front(), kvPages.layers(),
+        laneTables(stateLane).pages.front(), kvPages.layers(),
         AttentionLayers{geometry.target.attentionLayersBefore(layers.first),
                         geometry.target.attentionLayersBefore(layers.end)});
   }
@@ -3905,13 +3922,19 @@ uint64_t Runtime::hotFloorShortfall(std::span<const uint64_t> requestIds) const 
   return impl_->blockCache->lanesShortfallBytes(waiting);
 }
 
-// A prompt reads spilled history through the staging, a decode through the hot block cache. A lane must never hold
-// both: the memory plan counts only the larger. A refused staging still counts as held, so a reclaim spares it.
+// A prompt reads spilled history through the staging (or the hot block cache for short continuations), a decode
+// through the hot block cache. A lane must never hold both: the memory plan counts only the larger. A refused staging
+// still counts as held, so a reclaim spares it.
 ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledReadNeed need) {
   const uint32_t lane = residentLane(requestId);
-  if (need.kind == WorkKind::Prefill)
+  if (need.kind == WorkKind::Prefill && !impl_->usesLocatedPrefill(need.rows, need.pages)) {
+    if (impl_->blockCache && impl_->blockCache->holdsLane(lane))
+      impl_->blockCache->releaseLane(lane);
     return impl_->historyStream ? impl_->reserveStaging(requestId, need.pages) : ModelMemoryAdmission{};
+  }
   if (!impl_->blockCache) return {};
+  if (need.kind == WorkKind::Prefill)
+    std::erase(impl_->stagingRequests, requestId);
   if (impl_->historyStream && !impl_->stagingHeld()) static_cast<void>(impl_->releaseStaging());
   return impl_->blockCache->reserveLane(lane);
 }

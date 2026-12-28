@@ -574,14 +574,17 @@ std::optional<Engine::Denied> Engine::reserveReads(Request &active, const BatchI
                                                    const PlanContext &plan) {
   const uint64_t id = active.request.id;
   const uint32_t pages = kvBlocksFor(uint64_t{scheduled.promptOffset} + scheduled.tokenCount);
-  const model::SpilledReadNeed need{plan.prefill ? WorkKind::Prefill : WorkKind::Decode, pages};
+  const model::SpilledReadNeed need{plan.prefill ? WorkKind::Prefill : WorkKind::Decode, pages,
+                                    plan.prefill ? plan.prefillRows : 0};
   ClaimSpec spec = claimFor(active, ClaimClass::InService);
   spec.supersedes = plan.supersedes;
   const auto memory = allocate([&] { return model_.reserveSpilledReads(id, need); }, spec, Refusal::Waits);
   if (memory.admission.granted())
     return std::nullopt;
   return Denied{id, workEndOf(active, scheduled, plan.prefill), memory.denial, std::nullopt,
-                plan.prefill ? "prefill history staging" : "hot KV cache"};
+                plan.prefill && (!plan.prefillRows || plan.prefillRows > model::ExecutionLimits::locatedPrefillRows)
+                    ? "prefill history staging"
+                    : "hot KV cache"};
 }
 
 Engine::Prepared Engine::refuse(std::span<const Denied> denied, const PlanContext &plan) {

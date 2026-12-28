@@ -637,6 +637,7 @@ private:
     bool prefill = false;
     bool supersedes = false; // may take the command between its passes
     double now = 0.0;
+    uint32_t prefillRows = 0;
   };
   [[nodiscard]] std::optional<Denied> growLane(Request &active, uint64_t workEnd, const PlanContext &plan);
   // Memory for reading KV that only the SSD cache holds.

@@ -205,9 +205,11 @@ struct SplashAttentionChunkParams {
   // Only a sequence of a single split takes more than one.
   uint8_t passes[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint8_t place_sequence[SPLASH_ATTENTION_CHUNK_ENTRIES];
+  // Nonzero: clamps a sparse chunk dispatch to a row window starting at sequence.layout_row.
+  uint32_t window_rows;
 };
 
-static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 16 + SPLASH_MAXIMUM_BATCH_WIDTH +
+static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 20 + SPLASH_MAXIMUM_BATCH_WIDTH +
                                                         SPLASH_ATTENTION_CHUNK_ENTRIES,
               "Chunk attention parameters are the same size on both sides");
 static_assert(sizeof(SplashAttentionChunkParams) <= 4096, "a dispatch binds its parameters inline");

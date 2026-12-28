@@ -157,6 +157,9 @@ public:
     uint32_t historyTokens = 0;
     // Tiles before this one do not run.
     uint32_t firstTile = 0;
+    // Nonzero for a row window starting at `firstRow` over `windowRows` rows.
+    uint32_t firstRow = 0;
+    uint32_t windowRows = 0;
     // At most, where the device picks them.
     uint32_t splits = 0;
     // Splits of a chunk's last part when only that runs.
@@ -164,8 +167,17 @@ public:
     // A chunk of one split may read its history in several passes; its parts keep their state between them.
     uint32_t passes = 1;
     uint32_t listRows = kv::kAttentionListRows;
+    // Lists and counts are already sliced to start at the window's first list.
+    bool localLists = false;
     [[nodiscard]] uint32_t tiles() const noexcept { return kv::attentionTiles(rows); }
     [[nodiscard]] uint32_t lists() const noexcept { return kv::attentionLists(rows, listRows); }
+    [[nodiscard]] uint32_t activeRows() const noexcept { return windowRows ? windowRows : rows; }
+    [[nodiscard]] uint32_t activeTiles() const noexcept {
+      return windowRows ? kv::attentionTiles(windowRows) : tiles() - firstTile;
+    }
+    [[nodiscard]] uint32_t activeLists() const noexcept {
+      return windowRows ? kv::attentionLists(windowRows, listRows) : lists();
+    }
   };
   struct Dispatch final {
     uint32_t first = 0;
@@ -204,7 +216,8 @@ public:
     return located ? locatedSplitPipeline_ : splitPipeline_;
   }
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
-  [[nodiscard]] const std::string &splitPipeline(const Dispatch &dispatch) const noexcept {
+  [[nodiscard]] const std::string &splitPipeline(const Dispatch &dispatch, bool located = false) const noexcept {
+    if (located) return pairs(dispatch) ? locatedPairSplitPipeline_ : locatedSplitPipeline_;
     return pairs(dispatch) ? pairSplitPipeline_ : splitPipeline_;
   }
   [[nodiscard]] const std::string &reducePipeline(const Dispatch &dispatch) const noexcept {
@@ -243,6 +256,7 @@ private:
   std::string reducePipeline_;
   std::vector<std::string> otherStepSplits_;
   std::string pairSplitPipeline_;
+  std::string locatedPairSplitPipeline_;
   std::string pairReducePipeline_;
   uint32_t passPages_ = 0;
   // A dense decode step's lanes run in a chunk's parts, not in tiles.
@@ -268,6 +282,9 @@ public:
                                           AttentionVariant variant = {});
   // Same kernels and splits as `plan`, so that each last tile or part computes the same as there.
   [[nodiscard]] static AttentionPlan lastTiles(const AttentionPlan &plan);
+  // Same kernels and splits as `plan` for one sequence's row window `[firstRow, firstRow + windowRows)`.
+  [[nodiscard]] static AttentionPlan rowWindow(const AttentionPlan &plan, uint32_t sequence, uint32_t firstRow,
+                                               uint32_t windowRows, bool lastRow = false, bool localLists = false);
 
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
   // The most tile splits that the lanes of a decode step take together.
