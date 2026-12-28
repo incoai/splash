@@ -782,7 +782,8 @@ def parse_args(argv=None):
         type=_local_path,
         metavar="DIR",
         help="local PEFT LoRA adapter directory for a Hub or local model, "
-        "applied at runtime without changing its weights",
+        "applied at runtime without changing its weights. "
+        "Unavailable for Inkling 2, Mistral 5 Nano (NemoChonk) and oQh models",
     )
     model.add_argument(
         "--revision",

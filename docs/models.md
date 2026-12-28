@@ -739,8 +739,9 @@ What an adapter may change:
 | MoE shared expert (Qwen4-35B-A3B, Qwen3.8-Flash-Next, without `--loop-adapter`) | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
 | Vocabulary head | None | `lm_head` |
 
-Not supported: Inkling 2, [oQh](#oqh-v2) models, routed experts, vision towers and
-multi-token prediction heads. The whole adapter is refused for
+Splash cannot apply LoRA to Inkling 2, [Mistral 5 Nano](#mistral-5-nano)
+(NemoChonk) or [oQh](#oqh-v2) models. Routed experts, vision towers and multi-token
+prediction heads are also unsupported. The whole adapter is refused for
 
 - DoRA, a bias, `modules_to_save` or `fan_in_fan_out`;
 - a rank outside 1 to 256, or a scale that is not positive (`alpha / r`, or
