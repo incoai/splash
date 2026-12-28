@@ -152,6 +152,10 @@ void testServerCommandLines(const char *path) {
       {"decode_gap", [](NativeArguments &read) { read.scheduling.decodeGapMilliseconds = 250.0; }},
       {"decode_gap_most", [](NativeArguments &read) { read.scheduling.decodeGapMilliseconds = 30000.0; }},
       {"decode_gap_default", [](NativeArguments &read) { read.scheduling.decodeGapMilliseconds = 500.0; }},
+      {"starvation_ms", [](NativeArguments &read) { read.scheduling.starvationMilliseconds = 3000; }},
+      {"starvation_ms_least", [](NativeArguments &read) { read.scheduling.starvationMilliseconds = 1; }},
+      {"starvation_ms_most", [](NativeArguments &read) { read.scheduling.starvationMilliseconds = 4294967295; }},
+      {"starvation_ms_default", [](NativeArguments &read) { read.scheduling.starvationMilliseconds = 10000; }},
       {"gpu_share", [](NativeArguments &read) { read.gpuSharePercent = 60; }},
       {"gpu_share_default", [](NativeArguments &read) { read.gpuSharePercent = 100; }},
       {"image_patches", [](NativeArguments &read) { read.resources.maximumImagePatches = 4096; }},
@@ -227,6 +231,7 @@ void testServerCommandLines(const char *path) {
     return read.maxContext == meant.maxContext && read.gpuSharePercent == meant.gpuSharePercent &&
            read.scheduling.decodeShare == meant.scheduling.decodeShare &&
            read.scheduling.decodeGapMilliseconds == meant.scheduling.decodeGapMilliseconds &&
+           read.scheduling.starvationMilliseconds == meant.scheduling.starvationMilliseconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
            a.modelRoot == b.modelRoot && a.model.ropeScaling == b.model.ropeScaling &&
            a.relaunchContext == b.relaunchContext && a.maximumMemoryBytes == b.maximumMemoryBytes &&
@@ -352,6 +357,26 @@ void testRefusals() {
             "--decode-share requires a nonnegative number");
   for (const char *gap : {"0", "-250", "nan", "inf", "soon", "", "37.5", "30001", "1e300", "1e-300", "5e-324"})
     refuses({"auto", "auto", "--decode-gap", gap}, "--decode-gap requires whole milliseconds in [1, 30000]");
+  // ASCII decimal digits alone, as std::from_chars reads them: no sign,
+  // spaces, underscores or other digits (the Python parser refuses the same).
+  for (const char *ms :
+       {"0", "-3000", "nan", "inf", "-inf", "soon", "", "3000.5", "4294967296", "1e300", "1e-300",
+        "+30", " 30", "30 ", "3_0", "\xEF\xBC\x93\xEF\xBC\x90"})
+    refuses({"auto", "auto", "--starvation-ms", ms},
+            "--starvation-ms requires whole milliseconds in [1, 4294967295]");
+  // An option's missing value fails its check.
+  refuses({"auto", "auto", "--starvation-ms"},
+          "--starvation-ms requires whole milliseconds in [1, 4294967295]");
+  // The accepted bounds and the engine's default; leading zeros are ASCII
+  // digits, which both parsers read.
+  require(parse(model, {"auto", "auto", "--starvation-ms", "1"}).scheduling.starvationMilliseconds == 1,
+          "--starvation-ms 1 was not read");
+  require(parse(model, {"auto", "auto", "--starvation-ms", "030"}).scheduling.starvationMilliseconds == 30,
+          "--starvation-ms 030 was not read");
+  require(parse(model, {"auto", "auto", "--starvation-ms", "4294967295"}).scheduling.starvationMilliseconds == 4294967295,
+          "--starvation-ms 4294967295 was not read");
+  require(parse(model, {"auto", "auto"}).scheduling.starvationMilliseconds == 10000,
+          "--starvation-ms did not default to the engine's own 10000");
   for (const char *percent : {"49", "10", "9", "101", "0", "60.5", "-60", ""})
     refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [50, 100]");
   for (const uint32_t percent : {50U, 75U, 100U})

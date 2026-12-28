@@ -41,7 +41,7 @@ Chat Completions, text completions, Responses and Messages share these fields:
 | Field | Meaning |
 | --- | --- |
 | `stream` | Stream server-sent events. In Chat and text completions `stream_options.include_usage` adds usage to the stream. |
-| `priority` | `foreground`, `normal` (the default) or `background`. Higher ones run first; one that waits moves up a level every 10 seconds, so a `normal` request makes progress about every 10 s beside steady `foreground` work and a `background` one every 20 s, as long as higher ones leave it one of the `--max-concurrent-requests` places. |
+| `priority` | `foreground`, `normal` (the default) or `background`. Higher ones run first; one that waits moves up a level every 10 seconds, so a `normal` request makes progress about every 10 s beside steady `foreground` work and a `background` one every 20 s, as long as higher ones leave it one of the `--max-concurrent-requests` places. `--starvation-ms` sets that span in whole milliseconds from 1 to 4,294,967,295 (default 10000; see [server options](server.md) and [suspension and promotion](internals.md#suspension-and-promotion)). |
 | `timeout` | Seconds the request may take from its arrival, then 504 `request_timeout`. It can only shorten `--request-timeout`. |
 | `seed` | A 64-bit integer; random when left out or `-1` ([repeating an output](#repeating-an-output)). |
 | `stop` | A string or up to four, each at most 16,384 characters. Messages takes `stop_sequences`, up to four, none of whitespace alone. A stop ends the output wherever it occurs, inside the reasoning, a [tool call](#tool-calls) or structured output too, which is then cut. |
