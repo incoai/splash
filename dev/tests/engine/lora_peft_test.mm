@@ -1180,6 +1180,48 @@ void layers(MetalBackend &backend) {
   section("layers_to_transform with layers_pattern: an adapter of layers 0 and 2, whole, against PEFT's formula");
 }
 
+// A vocabulary-only checkpoint has no decoder layer from which to infer an update.
+void headOnly(MetalBackend &backend) {
+  const test::TemporaryDirectory root("splash-lora-head");
+  auto layer = makeLayer(backend, Q4K, false);
+  constexpr uint32_t rank = 37, unchangedToken = 17;
+  Module head = randomModule("lm_head", kHidden, kVocabulary, rank, 1.0, 0.7, Dtype::F16);
+  std::fill_n(head.b.begin() + unchangedToken * rank, rank, 0.0f);
+  writeAdapter(root.path(), {head}, Dtype::F16,
+               R"({"peft_type":"LORA","r":37,"lora_alpha":37,"target_modules":["lm_head"]})");
+  const auto layout = model::loraAdapterLayout(root.path());
+  test::require(model::loraAdapterBytes(root.path(), layout, layerShapes()) > 0, "lm_head alone planned no weights");
+  const Projection plain = layer->weights.logitsProjection;
+  model::attachLoraAdapter(backend, targets(*layer), root.path(), layout, layer->weights, false, kGdnHeads);
+  const Projection &adapted = layer->weights.logitsProjection;
+  test::require(bool(adapted.lora), "lm_head alone attached no update");
+  for (const Projection *p : {&layer->attention, &layer->output, &layer->gateP, &layer->upP, &layer->downP,
+                              &layer->gdnIn, &layer->gdnOutTiled, &layer->gdnOutGrouped})
+    if (p->lora) fail("lm_head alone updated a decoder projection");
+
+  const auto check = [&](StepKind step, uint32_t rows) {
+    const Linear linear(backend.capabilities(), Int8Activations::On, step);
+    const auto x = randomRows(rows, kHidden);
+    const auto base = matmul({&layer->head}, x, rows);
+    std::vector<double> delta(base.size()), magnitude(base.size());
+    update(head, 1.0, x, rows, kHidden, {}, 0, kVocabulary, delta, magnitude);
+    const Run before = run(backend, linear, Kind::Head, plain, x, {}, rows);
+    const Run after = run(backend, linear, Kind::Head, adapted, x, {}, rows);
+    if (!before.intact || !after.intact) fail("lm_head alone: a write past a buffer");
+    for (uint32_t row = 0; row < rows; ++row) {
+      const size_t i = uint64_t{row} * kVocabulary + unchangedToken;
+      if (std::bit_cast<uint32_t>(after.y[i]) != std::bit_cast<uint32_t>(before.y[i]))
+        fail("lm_head alone: a zero row of B changed its token's logit");
+    }
+    const Tally t = compare(after, before, base, delta, magnitude, true, "lm_head alone");
+    if (t.outside) fail(t.first);
+    if (!t.deltaWithin()) fail("lm_head alone: update exceeds the rounding tolerance");
+  };
+  check(StepKind::Decode, 8);
+  check(StepKind::Prefill, 65);
+  section("lm_head alone: rank 37 into fp32 in decode and prefill");
+}
+
 // Fails unless loraAdapterBytes refuses the adapter in `dir` over a target of `shapes`, naming `name`.
 void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, const model::LoraTargetShapes &shapes,
              const std::string &name, const std::string &what) {
@@ -2115,7 +2157,10 @@ int main(int argc, char **argv) {
       }
       if (wants("formats") || !only.empty()) formats(backend, only);
       if (wants("zero")) zero(backend);
-      if (wants("layers")) layers(backend);
+      if (wants("layers")) {
+        layers(backend);
+        headOnly(backend);
+      }
       if (wants("shared")) shared(backend);
       if (wants("muse")) muse(backend);
       if (wants("refusals")) refusals(backend);
