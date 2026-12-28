@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace splash::model {
 
@@ -70,7 +71,7 @@ struct MoeExperts final {
   metal::MetalBuffer resident;
 };
 [[nodiscard]] MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &files,
-                                        const QwenTargetDimensions &target);
+                                        const QwenTargetDimensions &target, std::vector<uint32_t> passes = {});
 
 // Reads a MoE block's sections in image order; `block` is the store's when its experts stream.
 [[nodiscard]] ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &target,
@@ -171,10 +172,27 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
 template <class Weights, class Layout, class Read>
 [[nodiscard]] Weights
 loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTargetFiles &files, Read read) {
-  requireQwenLayout(layout);
+  if constexpr (requires { layout.weightLayout(); })
+    requireQwenLayout(layout.weightLayout());
+  else
+    requireQwenLayout(layout);
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
+  std::vector<uint32_t> passes;
+  if (layout.ffnKind == QwenFfnKind::SparseMoe) {
+    if constexpr (requires { layout.loop(); }) {
+      const uint32_t layers = layout.weightLayers();
+      const auto loop = layout.loop();
+      for (uint32_t layer = 0; layer < layers; ++layer)
+        if (layout.isMoeLayer(layer)) passes.push_back(loop.isLoopLayer(layer) ? layout.loopPasses : 1u);
+    } else if constexpr (requires { layout.schedule(); }) {
+      const auto schedule = layout.schedule();
+      for (uint32_t layer = 0; layer < layout.weightLayers; ++layer)
+        if (layout.isMoeLayer(layer)) passes.push_back(schedule.isLoopLayer(layer) ? layout.loopPasses : 1u);
+    }
+  }
   const MoeExperts experts =
-      layout.ffnKind == QwenFfnKind::SparseMoe ? openMoeExperts(backend, files, layout) : MoeExperts{};
+      layout.ffnKind == QwenFfnKind::SparseMoe ? openMoeExperts(backend, files, layout, std::move(passes))
+                                               : MoeExperts{};
   Weights weights = [&] {
     if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
       return read(gguf->get(), BlockTargetFormat{.rmsEpsilon = layout.rmsEpsilon}, experts);

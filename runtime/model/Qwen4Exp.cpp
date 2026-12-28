@@ -174,10 +174,10 @@ Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout l
                                   const std::function<WeightFile()> &openLoop) {
   if (layout.looped() != static_cast<bool>(openLoop))
     throw WeightStoreError("a looped Qwen4 layout loads with its loop adapter, and only it");
-  // The images load as those of a layout without a loop; the weights keep the looped layout.
+  // The images load as those of a layout without a loop; the weights and expert store keep the looped layout.
   const Qwen4ExpLayout weightLayout = layout.weightLayout();
   return loadQwenTarget<Qwen4ExpWeights>(
-      backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
+      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
         result.pleHash = readPleHash(loader, layout);
