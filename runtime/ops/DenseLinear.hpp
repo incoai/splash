@@ -27,14 +27,14 @@ enum class DenseEpilogue : uint8_t { None, GeluTanh, GeluErf, SiluGated, Residua
 
 class DenseLinear final {
 public:
-  // The kernels' K chunk, and the columns of their widest tile.
+  // The kernels' K chunk, and the columns that every dispatch takes a multiple of.
   static constexpr uint32_t kInputMultiple = 128;
   static constexpr uint32_t kOutputMultiple = 128;
 
   explicit DenseLinear(const DeviceCapabilities &device) noexcept;
 
   // The kernel a projection runs; `format` is a GGUF_FMT_* of quantized weights, or kFloat32 for bf16 ones.
-  [[nodiscard]] std::string kernel(uint32_t rows, uint32_t outputSize, uint32_t inputSize, DenseEpilogue epilogue,
+  [[nodiscard]] std::string kernel(uint32_t rows, uint32_t outputSize, DenseEpilogue epilogue,
                                    uint32_t format = QuantizedSegment::kFloat32) const;
 
   // The rows of input a projection of `rows` rows reads: whole row tiles.

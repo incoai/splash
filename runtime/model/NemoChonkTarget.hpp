@@ -62,6 +62,10 @@ private:
   void addPrefillBegin(PrefillStep &step) const;
   void addPrefillLayer(PrefillStep &step, uint32_t block) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t block) const;
+  // Whether a writing step's mixture runs beside its mixer: the projection scratch is then the mixer's alone.
+  [[nodiscard]] bool pairsExperts(const PrefillStep &step, uint32_t block) const;
+  // To the experts' input. Beside the mixer it need not fill the GPU, so it is not split over its inputs.
+  [[nodiscard]] ops::LinearPlan latentDownPlan(const PrefillStep &step, uint32_t block) const;
   void addPrefillBeside(PrefillStep &step, uint32_t block) const;
   void addPrefillExperts(PrefillStep &step, uint32_t block) const;
   void addPrefillLayerEnd(PrefillStep &step, uint32_t block) const;
@@ -78,6 +82,7 @@ private:
   NemoChonkSteps steps_;
   std::vector<Factors> factors_;
   ops::StreamFactors readout_{};
+  bool pairsExperts_ = false;
 };
 
 } // namespace splash::model

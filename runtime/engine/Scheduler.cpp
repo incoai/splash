@@ -884,7 +884,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
 }
 
 void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
-  // Lanes the plan excluded were blocked, not passed over.
+  // Lanes the plan excluded were not overtaken (commit).
   const double milliseconds = command_.milliseconds;
   uint64_t youngestServed = 0;
   for (const BatchItem &item : plan.items)

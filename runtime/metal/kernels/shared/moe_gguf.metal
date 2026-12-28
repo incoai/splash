@@ -93,7 +93,7 @@ inline void moe_matrix_tiles(Input input, device const MoeTileDescriptor *tiles,
     const uint origin = (first + i) * GGUF_TILE_COLUMNS + simd_group * GGUF_COLUMN_COLUMNS;
     if (column_tile) {
       float sums[GGUF_COLUMN_ROWS];
-      moe_column_sums(formats, row_at, tile.rows, K, s, origin + simd_lane, tl, sums);
+      moe_column_sums<true>(formats, row_at, tile.rows, K, s, origin + simd_lane, tl, sums);
       const auto put = store(tile, origin);
       for (uint row = 0; row < tile.rows; ++row)
         put(row, simd_lane, Epilogue::value(sums[row] * scale));
@@ -186,7 +186,7 @@ kernel void moe_expert_gguf_matrix_parted_down(
   MoeMatrixSums sums = {};
   if (column_tile) {
     float dots[GGUF_COLUMN_ROWS];
-    moe_column_sums(moe_formats<2>(), row_at, tile.rows, own, s, origin + simd_lane, tl, dots);
+    moe_column_sums<true>(moe_formats<2>(), row_at, tile.rows, own, s, origin + simd_lane, tl, dots);
 #pragma unroll
     for (ushort row = 0; row < GGUF_COLUMN_ROWS; ++row) sums[0][row] = dots[row];
   } else {
@@ -359,10 +359,6 @@ using MoeCombineSharedKernel = void(device const bfloat *, device const uint *, 
 template [[host_name("moe_combine_shared")]] kernel MoeCombineSharedKernel moe_combine_shared<1>;
 template [[host_name("moe_combine_shared_s2")]] kernel MoeCombineSharedKernel moe_combine_shared<2>;
 
-// The input rows of a column tile's live rows.
-struct MoeColumnRows {
-  device bfloat *row[GGUF_COLUMN_ROWS];
-};
 // Out of line: inlined, Apple9 summed an element wrongly under shader validation. Parks its sums times `scale`
 // in `my`, its stage.
 template <class F, ushort R>
@@ -411,13 +407,11 @@ inline MoeGateUpWeights moe_gate_up_weights(MoeTileDescriptor tile, device uchar
 }
 // A gate/up pass's column tile: the gate parks its sums in `gate`, and the up writes the activation at
 // out + r * stride.
-template <class Activation, class RowAt, class Output>
+template <bool SumScales, class Activation, class RowAt, class Output>
 inline void moe_gate_up_column(RowAt row_at, uint rows, uint K, MoeGateUpWeights w, bool up, uint column, uint lane,
                                threadgroup bfloat *gate, Output output, ulong out, uint stride) {
-  MoeColumnRows x;
-  for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row) x.row[row] = row_at(min(row, rows - 1));
   float sums[GGUF_COLUMN_ROWS];
-  moe_column_sums(moe_formats<4>(), [x](uint row) { return x.row[row]; }, rows, K, w.segment, column, w.table, sums);
+  moe_column_sums<SumScales>(moe_formats<4>(), row_at, rows, K, w.segment, column, w.table, sums);
   if (!up)
     for (uint row = 0; row < rows; ++row) gate[row * GGUF_COLUMN_COLUMNS + lane] = bfloat(sums[row] * w.scale);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -445,16 +439,18 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
                                                                  expert_scales, p, chunks, simd_lane, simd_group, tl);
   const uint K = p.input_size, N = p.output_size;
   // Of its grouped row, or of its route's row where the pass reads the step's rows in place.
-  const auto input_row = [&](uint row) -> uint {
-    return p.input_rows ? grouped_routes[tile.first_row + row] / p.routes_per_row : tile.first_row + row;
+  const auto input_row = [grouped_routes, first = tile.first_row, by_route = p.input_rows,
+                          per_row = p.routes_per_row](uint row) -> uint {
+    return by_route ? grouped_routes[first + row] / per_row : first + row;
   };
   const ulong out = ulong(tile.first_row) * N;
   const uint origin = group.x * GGUF_STAGED_COLUMNS;
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   threadgroup bfloat *gate = reinterpret_cast<threadgroup bfloat *>(stage);
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
-    moe_gate_up_column<Activation>([&](uint row) { return input + ulong(input_row(row)) * K; }, tile.rows, K, w, up,
-                                   origin + simd_lane, simd_lane, gate, output, out + origin + simd_lane, N);
+    const auto row_at = [input, input_row, K](uint row) { return input + ulong(input_row(row)) * K; };
+    moe_gate_up_column<false, Activation>(row_at, tile.rows, K, w, up, origin + simd_lane, simd_lane, gate, output,
+                                          out + origin + simd_lane, N);
     return;
   }
   // With rows in place, one 8-row matmul runs all the step's rows and the up stores its routes' ones.
@@ -548,8 +544,8 @@ inline void moe_matrix_gate_up_tile(device bfloat *input, device const MoeTileDe
   const bool up = simd_group == 1;
   const uint K = p.input_size, N = p.output_size, origin = x * GGUF_COLUMN_COLUMNS;
   const ulong out = ulong(tile.first_row) * N + origin;
-  const auto row_at = [&](uint row) {
-    return input + ulong(grouped_routes[tile.first_row + row] / p.routes_per_row) * K;
+  const auto row_at = [input, grouped_routes, first = tile.first_row, per_row = p.routes_per_row, K](uint row) {
+    return input + ulong(grouped_routes[first + row] / per_row) * K;
   };
   const auto park = [&](uint row, uint column, float v) { gate[row][column] = bfloat(v * w.scale); };
   const auto activate = [&](uint row, uint column, float v) {
@@ -558,8 +554,8 @@ inline void moe_matrix_gate_up_tile(device bfloat *input, device const MoeTileDe
   };
   // The simdgroups meet outside the switches, whose formats may differ.
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
-    moe_gate_up_column<Activation>(row_at, tile.rows, K, w, up, origin + simd_lane, simd_lane, &gate[0][0], output,
-                                   out + simd_lane, N);
+    moe_gate_up_column<true, Activation>(row_at, tile.rows, K, w, up, origin + simd_lane, simd_lane, &gate[0][0],
+                                         output, out + simd_lane, N);
     return;
   }
   MoeMatrixSums sums;

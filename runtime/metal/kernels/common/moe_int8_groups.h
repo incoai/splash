@@ -21,25 +21,24 @@ template <class Words> inline uint2 moe_signed_words(constant const Words &grid,
 }
 // Of chunk c, by its group's sign word.
 inline uint2 moe_xxs_chunk_negative(uint word, ushort c) {
-  const uint signs = quant_xxs_signs(word) >> (8 * (c % 2) + c / 2);
-  const uint2 four = uint2(signs, signs >> 2) & 0x00110011u;
-  return (four | four << 4) & 0x01010101u;
+  const uint signs = quant_xxs_signs(word) >> (4 * (c % 2) + c / 2);
+  return uint2(signs, signs >> 2) & 0x01010101u;
 }
 
 // Chunk c of a column's group, elements 4 c to 4 c + 3 and 16 + 4 c to 16 + 4 c + 3: load() takes the fewest bytes that
 // hold it, codes() are its weights over the group's scale, a word each four, and scale() that scale over the block's d.
 template <class F> struct MoeGroupWeights;
 template <> struct MoeGroupWeights<FmtIQ3S> {
-  typedef uint3 Load;
+  struct Load { ushort grid, signs, high; };   // as uint3 they held twice the registers
   static Load load(device uchar *p0, device uchar *p1, ushort c) {
-    return uint3(((device ushort *)p0)[c], p0[8 + c], *((device ushort *)p1));
+    return {((device ushort *)p0)[c], p0[8 + c], *((device ushort *)p1)};
   }
   static uint2 codes(Load q, ushort c) {
-    const uint ninth = q.z >> (2 * c);
-    return moe_signed_words(kMoeIQ3SWords, uint2((q.x & 0xFF) | (ninth & 1) << 8, q.x >> 8 | (ninth & 2) << 7),
-                            (uint2(q.y, q.y >> 4) & 0xF) * 0x00208041u & 0x01010101u);
+    const uint ninth = q.high >> (2 * c);
+    return moe_signed_words(kMoeIQ3SWords, uint2((q.grid & 0xFF) | (ninth & 1) << 8, q.grid >> 8 | (ninth & 2) << 7),
+                            (uint2(q.signs, q.signs >> 4) & 0xF) * 0x00208041u & 0x01010101u);
   }
-  static float scale(Load q) { return float(1 + 2 * (q.z >> 8)); }
+  static float scale(Load q) { return float(1 + 2 * (q.high >> 8)); }
 };
 template <> struct MoeGroupWeights<FmtIQ3XXS> {
   typedef uint2 Load;

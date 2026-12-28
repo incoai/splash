@@ -162,7 +162,7 @@ kernel void dense_attention(
 }
 
 // The softmax in the lanes where matmul2d leaves the scores (MatmulLaneQuads: Apple10 and Apple11). Grid
-// {ceil(rows / 128), heads} of 256 threads, 16 rows a simdgroup.
+// {ceil(rows / 64), heads} of 128 threads, 16 rows a simdgroup.
 template <ushort D>
 kernel void dense_attention_lanes(
     device bfloat *queries [[buffer(0)]],

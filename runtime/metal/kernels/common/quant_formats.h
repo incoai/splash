@@ -344,16 +344,17 @@ inline QuantCoef quant_iq2_coef(ushort d, uint scales) {
   const float s = float(as_type<half>(d));
   return {float2(s * float(1 + 2 * (scales & 0xF)) * 0.125f, s * float(1 + 2 * ((scales >> 4) & 0xF)) * 0.125f)};
 }
-// The 32 signs of a group, element 8l + 2k + i's at bit 16i + 4k + l. They are the changes between a word's bits four
-// apart, which leaves bits 0..3 free for the group's scale.
+// The 32 signs of a group, element 8l + 4h + 2k + i's at bit 16i + 8k + 4h + l: those of the four elements of a grid word
+// lie a byte apart. They are the changes between a word's bits four apart, which leaves bits 0..3 free for the group's
+// scale.
 inline uint quant_xxs_signs(uint word) { return word ^ rotate(word, 4u); }
 // A chunk's two grid indices, its signs from its first element on, and the scale.
 struct QuantXXSChunk { uint grid, signs, scale; };
 inline QuantXXSChunk quant_xxs_chunk(uint grid, uint word, ushort c) {
-  return {grid, quant_xxs_signs(word) >> (8 * (c & 1) + (c >> 1)), word & 0xF};
+  return {grid, quant_xxs_signs(word) >> (4 * (c & 1) + (c >> 1)), word & 0xF};
 }
 inline bool2 quant_xxs_negated(QuantXXSChunk q, uint p) {
-  const uint bit = 4 * (p & 1) + 2 * (p >> 1);
+  const uint bit = 8 * (p & 1) + 2 * (p >> 1);
   return bool2(q.signs & (1u << bit), q.signs & (1u << (bit + 16)));
 }
 // IQ3_XXS: plane0 halfword c the 8-bit grid indices of elements 4c..4c+3 and 16+4c..16+4c+3, then the group's sign

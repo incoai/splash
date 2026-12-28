@@ -90,13 +90,13 @@ static inline uint gguf_word_at(device const uchar *p) {
 static inline uint2 gguf_words_at(device const uchar *p) {
   return as_type<uint2>(ushort4(*(device const packed_ushort4 *)p));
 }
-// The 7 signs of eight elements and the eighth that makes them even, element 2k + i's at bit 16i + 4k.
+// The 7 signs of eight elements and the eighth that makes them even, element 4h + 2k + i's at bit 16i + 8k + 4h.
 struct GgufXXSSigns { uint words[128]; };
 constexpr GgufXXSSigns gguf_xxs_signs() {
   GgufXXSSigns signs{};
   for (uint i = 0; i < 128; ++i)
     for (uint e = 0; e < 7; ++e)
-      if (i >> e & 1) signs.words[i] ^= 1u << (16 * (e % 2) + 4 * (e / 2)) ^ 1u << 28;
+      if (i >> e & 1) signs.words[i] ^= 1u << (16 * (e % 2) + 8 * (e / 2 % 2) + 4 * (e / 4)) ^ 1u << 28;
   return signs;
 }
 constant constexpr auto kGgufXXSSigns = gguf_xxs_signs();

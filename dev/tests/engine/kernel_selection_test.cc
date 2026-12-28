@@ -609,25 +609,25 @@ void hyperNorms(Golden &golden, const std::string &name, const ExecutionPlans &p
 // Of bf16 and Q8_0 weights, from a 2x2 grid to the most patches.
 void denseProjections(Golden &golden, const std::string &name, const DeviceCapabilities &d, Pipelines *library) {
   struct Shape final {
-    uint32_t outputs, inputs;
+    uint32_t outputs;
     DenseEpilogue epilogue;
     const char *name;
   };
-  constexpr Shape kShapes[] = {{1024, 1280, DenseEpilogue::Residual, "patch"},
-                               {3072, 1024, DenseEpilogue::None, "qkv"},
-                               {1024, 1024, DenseEpilogue::ScaledResidual, "out"},
-                               {4096, 1024, DenseEpilogue::GeluErf, "up"},
-                               {1024, 4096, DenseEpilogue::ScaledResidual, "down"},
-                               {4096, 4096, DenseEpilogue::GeluErf, "merger-up"},
-                               {2304, 4096, DenseEpilogue::None, "merger-down"},
-                               {1024, 1024, DenseEpilogue::GeluTanh, "gelu-tanh"}};
+  constexpr Shape kShapes[] = {{1024, DenseEpilogue::Residual, "patch"},
+                               {3072, DenseEpilogue::None, "qkv"},
+                               {1024, DenseEpilogue::ScaledResidual, "out"},
+                               {4096, DenseEpilogue::GeluErf, "up"},
+                               {1024, DenseEpilogue::ScaledResidual, "down"},
+                               {4096, DenseEpilogue::GeluErf, "merger-up"},
+                               {2304, DenseEpilogue::None, "merger-down"},
+                               {1024, DenseEpilogue::GeluTanh, "gelu-tanh"}};
   const DenseLinear dense(d);
   for (const uint32_t format : {QuantizedSegment::kFloat32, GGUF_FMT_Q80}) {
     const std::string group = format == GGUF_FMT_Q80 ? "q80" : "bf16";
     Group &lines = golden.group(name, "dense-projection", group);
     for (const Shape &shape : kShapes)
       for (const uint32_t rows : {1U, 5U, 17U, 64U, 65U, 101U, 257U, 1025U, 4097U, 16385U}) {
-        const std::string kernel = dense.kernel(rows, shape.outputs, shape.inputs, shape.epilogue, format);
+        const std::string kernel = dense.kernel(rows, shape.outputs, shape.epilogue, format);
         const std::string line = std::string(shape.name) + " " + std::to_string(rows) + ": " + kernel;
         lines.add(line);
         if (library) library->kernel(name + " dense " + group + " " + line, kernel);

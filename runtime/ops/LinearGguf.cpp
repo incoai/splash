@@ -359,10 +359,14 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     throw std::invalid_argument("only a rotated PQ2_0 projection takes int8 activations");
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   if (std::ranges::any_of(segments, &QuantizedSegment::isFloat)) {
-    // The quantized segments, which precede the float ones, run the plan's tiles.
+    // The quantized segments, which precede the float ones, run the plan's tiles, beside those: each segment writes
+    // columns of its own.
     addGgufFloatSegments(graph, b, p, plan);
     const Projection quantized = p.segmentsThat(std::not_fn(&QuantizedSegment::isFloat));
-    return quantized.blocks().segments.empty() ? b.prepared : addGguf(graph, b, quantized, plan, gate);
+    PreparedInput prepared = b.prepared;
+    if (!quantized.blocks().segments.empty())
+      graph.beside([&] { prepared = addGguf(graph, b, quantized, plan, gate); });
+    return prepared;
   }
   if (trellis) {
     // Rotate each block into the scratch once, with each block's sum; the tiles read it as their input.
@@ -414,10 +418,15 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     return {};
   }
   if (segments.size() > kFusedSegments) {
-    // Each part reads the scratch table the one before it left.
+    // Each part reads the scratch table the one before it left; those of plain rows run beside each other.
     LinearBuffers part = b;
-    for (size_t first = 0; first < segments.size(); first += kFusedSegments)
+    const auto add = [&](size_t first) {
       part.prepared = addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, nullptr);
+    };
+    add(0);
+    for (size_t first = kFusedSegments; first < segments.size(); first += kFusedSegments)
+      if (plan.input() == LinearInput::Plain && !plan.scratchSize().input) graph.beside([&] { add(first); });
+      else add(first);
     return part.prepared;
   }
   switch (plan.configuration().tile) {

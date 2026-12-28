@@ -82,10 +82,22 @@ constexpr MoeIQ1Steps moe_iq1_steps() {
   return steps;
 }
 constant constexpr auto kMoeIQ1Steps = moe_iq1_steps();
+// An entry's values a byte each, of inputs 0 to 3 and of 4 to 7, at their places among the rows' (moe_int8_position).
+struct MoeIQ1Values { uint2 words[2048]; };
+constexpr MoeIQ1Values moe_iq1_values() {
+  MoeIQ1Values values{};
+  for (uint entry = 0; entry < 2048; ++entry) {
+    uint four[2] = {};
+    for (uint k = 0; k < 8; ++k)
+      four[k / 4] |= (kIQ1SGrid[entry] >> (8 * (k % 4) + 4 * (k / 4)) & 0xF) << (8 * moe_int8_position(k % 4));
+    values.words[entry] = uint2(four[0], four[1]);
+  }
+  return values;
+}
+constant constexpr auto kMoeIQ1Values = moe_iq1_values();
 template <class Rows> inline uint2 moe_iq1_codes(uint entry, bool negative, uint scale) {
   const uint2 s = kMoeIQ1Steps.steps[negative][scale];
-  const uint values = as_type<uint>(as_type<uchar4>(kIQ1SGrid[entry]).xzyw);
-  return ((uint2(values, values >> 4) & 0x0F0F0F0Fu) * s.x + s.y) ^ (Rows::Top ^ 0x80808080u);
+  return (kMoeIQ1Values.words[entry] * s.x + s.y) ^ (Rows::Top ^ 0x80808080u);
 }
 
 // The 16 inputs of a column's group that a lane multiplies, half h: word a of codes(q, h, b) holds those from element

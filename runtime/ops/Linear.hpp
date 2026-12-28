@@ -243,6 +243,7 @@ struct LinearScratchSize final {
     loraRows = std::max(loraRows, other.loraRows);
     return *this;
   }
+  bool operator==(const LinearScratchSize &) const = default;
 };
 
 // The layout in which a plan reads its activations. A producer can emit a table beside its ordinary output.

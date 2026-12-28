@@ -301,7 +301,8 @@ private:
     // maxNewTokens, or fewer where the quota or memory bounds the output.
     uint32_t outputLimit = 0;
     bool boundCounted = false;
-    // The KV a Resident lane must get before it resumes; a Spill lane takes its replay's pages command by command.
+    // The KV a Resident lane must get before it resumes, but no more than a command's rows with a windowed target; a
+    // Spill lane takes its replay's pages command by command.
     uint64_t resumeKvTargetTokens = 0;
     ResourceWait resourceWait;
     ClaimHandle claim;

@@ -169,7 +169,9 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
       all.insert(all.end(), command.dispatches.begin(), command.dispatches.end());
     dispatches = all.size();
     std::map<std::string, std::vector<metal::ComputeDispatch>> byPipeline;
-    for (const metal::ComputeDispatch &dispatch : all) byPipeline[dispatch.pipelineName].push_back(dispatch);
+    // Without the passes between them, those that ran beside another kind's wait for each other as the rest do.
+    for (const metal::ComputeDispatch &dispatch : all)
+      byPipeline[dispatch.pipelineName].emplace_back(dispatch).beside = false;
     double sum = 0.0;
     for (const auto &[name, own] : byPipeline) {
       Line &line = lines[name];

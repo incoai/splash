@@ -159,6 +159,11 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     if (found == layers.end()) return std::nullopt;
     return static_cast<uint32_t>(found - layers.begin());
   }
+  // Whether a writing step runs a layer's experts beside its mixer, as they read the streams from before it. Measured
+  // on GPUs with matrix hardware alone.
+  [[nodiscard]] bool pairsExperts(const ops::ExecutionPlans &operators) const noexcept {
+    return residualStreams && operators.calibration().matmulLanes == ops::MatmulLanes::Quads;
+  }
   // The mixers of a target of several streams write to a branch in its own scratch instead.
   [[nodiscard]] constexpr bool mixersAddToHidden() const noexcept { return !hyperConnections && !residualStreams; }
   [[nodiscard]] constexpr ops::GdnShape gdnShape() const noexcept {
@@ -557,7 +562,8 @@ protected:
   }
   // Runs of the expert passes share scratch, so each ends before the next; streamed experts load once for all. A family
   // whose addPrefillLayer ends at the experts' input adds the rest of the layer that waits for none of them in
-  // addPrefillBeside(step, index), which runs beside their load.
+  // addPrefillBeside(step, index), which runs beside their load, and beside the experts too where a writing step
+  // pairsExperts(step, index).
   template <class Step, class Layers>
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayers(std::span<Step> steps, const Layers &layers,
                                                                  QwenPrefillLayers range) const {
@@ -594,12 +600,18 @@ protected:
       const bool joins = !joined.empty() && joined.size() < steps.size() && ffn && !ffn->sharedLora &&
                          std::ranges::all_of(steps, [](const Step &step) { return step.readRows.empty(); });
       const std::span<Step> runs = joins ? std::span<Step>(joined) : steps;
+      bool pairs = false;
+      if constexpr (requires { layers.pairsExperts(steps.front(), index); })
+        pairs = layers.pairsExperts(steps.front(), index);
+      metal::CommandGraph &graph = steps.front().graph;
       std::vector<ops::MoeLoadPart> parts;
-      for (size_t run = 0; ffn && run < runs.size(); ++run) {
-        if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
-        ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
-        parts.push_back({&runs[run].ffn, &*runs[run].moe});
-      }
+      const auto route = [&] {
+        for (size_t run = 0; ffn && run < runs.size(); ++run) {
+          if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
+          ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
+          parts.push_back({&runs[run].ffn, &*runs[run].moe});
+        }
+      };
       const auto endMixers = [&] {
         if (steps.front().attentionLayer != attentionLayer)
           steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
@@ -617,11 +629,22 @@ protected:
         beside.push_back(
             [&] { ops::MoE::addResident(runs.front().graph, runs.front().ffn, *ffn, *runs.front().moe); });
       const std::function<void()> together = [&] {
+        if (pairs && streams) return graph.pair(beside.back(), beside.front());
         for (const auto &add : beside) add();
       };
+      // Neither the routing nor the mixer reads the experts' input, which addPrefillLayer's last pass writes.
+      if (pairs && !streams) {
+        graph.beside([&] {
+          graph.pair([&] { route(), layers.addPrefillExperts(steps.front(), index); }, together);
+        });
+        endLayer(0, index);
+        continue;
+      }
+      if (pairs) graph.beside(route);
+      else route();
       // One chunk's load mostly reads all it lacks in its first round.
       if (streams)
-        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock,
+        ffn->stream->addLoad(graph, parts, ffn->streamBlock,
                              steps.size() > 1 ? std::span<const std::function<void()>>(beside)
                                               : std::span(&together, 1));
       else together();

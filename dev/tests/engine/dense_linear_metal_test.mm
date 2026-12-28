@@ -201,7 +201,7 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
   dense.add(graph, weights, outputs, inputs, bf16Buffer(backend, x),
             backend.view(output, 0, size_t(rows) * outputs * (residual ? 4 : 2)), rows, epilogue);
   const std::string kernel = graph.dispatches().front().pipelineName;
-  const std::string selected = dense.kernel(rows, outputs, inputs, epilogue, format);
+  const std::string selected = dense.kernel(rows, outputs, epilogue, format);
   require(kernel == selected, label + ": ran " + kernel + ", not its selection");
   require(!q8 || kernel.rfind(std::string("gguf_prefill_") + kQuantFormats[format].name + "_dense", 0) == 0,
           label + ": ran " + kernel + ", not its format's dense tile");
@@ -277,8 +277,7 @@ DeviceCapabilities deviceOf(uint32_t appleGpuFamily, uint32_t cores) {
 
 // Devices of 1 to 64 cores reach each tile at this grid: the first against fp64, the others to its bits.
 void testTiles(MetalBackend &backend) {
-  constexpr uint32_t rows = 130, outputs = 256;
-  const uint32_t inputs = KernelCalibration::of(deviceOf(11, 1)).denseTile.wideInputs;
+  constexpr uint32_t rows = 130, outputs = 256, inputs = 1152;
   for (const DenseEpilogue epilogue : kEpilogues) {
     std::set<std::string> ran;
     std::vector<uint8_t> first;
@@ -290,7 +289,7 @@ void testTiles(MetalBackend &backend) {
         require(projected.bits == first, projected.kernel + ": other bits than the first tile's");
         ran.insert(projected.kernel);
       }
-    for (const char *tile : {"dense_linear_m64n64s8", "dense_linear_m64n64s4", "dense_linear_m64n128s4"})
+    for (const char *tile : {"dense_linear_m64n64s8", "dense_linear_m64n64s4", "dense_linear_m64n64s2"})
       require(ran.count(tile + std::string(kernelSuffix(epilogue))) == 1,
               std::string(tile) + " " + epilogueName(epilogue) + ": no device ran it");
   }
@@ -299,15 +298,13 @@ void testTiles(MetalBackend &backend) {
 // A projection whose weights outgrow a device's caches runs in dispatches of some of its columns, to the bits of one.
 void testColumnRuns(MetalBackend &backend) {
   constexpr uint32_t inputs = 6144;
-  const DenseLinear whole(deviceOf(10, 32));
-  for (const DeviceCapabilities &device : {deviceOf(10, 16), deviceOf(11, 12)}) {
-    const auto &caches = KernelCalibration::of(device).denseTile;
-    const uint32_t outputs = 2 * (caches.cachedWeights / (inputs * 2) / 128 * 128) + 128;
-    for (const DenseEpilogue epilogue : kEpilogues)
-      require(testProjection(backend, DenseLinear(device), caches.runRows, outputs, inputs, epilogue, false).bits ==
-                  testProjection(backend, whole, caches.runRows, outputs, inputs, epilogue, false).bits,
-              std::string(epilogueName(epilogue)) + ": a projection in runs of columns gives other bits");
-  }
+  const DenseLinear whole(deviceOf(10, 12)), runs(deviceOf(11, 12));
+  const auto &caches = KernelCalibration::of(deviceOf(11, 12)).denseTile;
+  const uint32_t outputs = 2 * (caches.cachedWeights / (inputs * 2) / 128 * 128) + 128;
+  for (const DenseEpilogue epilogue : kEpilogues)
+    require(testProjection(backend, runs, caches.runRows, outputs, inputs, epilogue, false).bits ==
+                testProjection(backend, whole, caches.runRows, outputs, inputs, epilogue, false).bits,
+            std::string(epilogueName(epilogue)) + ": a projection in runs of columns gives other bits");
 }
 
 // The same rows from two offsets of a buffer whose other rows differ: the same bits, at every epilogue.

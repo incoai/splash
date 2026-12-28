@@ -34,8 +34,7 @@ public:
 private:
   // The kernel that keeps its scores in matmul2d's lanes.
   bool lanes_;
-  // DenseTileCalibration's.
-  uint32_t cachedHeads_;
+  uint32_t cores_;
 };
 
 } // namespace splash::ops

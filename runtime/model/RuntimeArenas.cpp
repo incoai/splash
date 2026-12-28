@@ -95,7 +95,8 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
                    .stepSplits = target.kvLayout.reads == kv::Reads::EveryPage &&
                                  std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
-                                            geometry.layout)};
+                                            geometry.layout),
+                   .expertsApart = target.pairsExperts(operators)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
                                      ops::StepKind::Decode);

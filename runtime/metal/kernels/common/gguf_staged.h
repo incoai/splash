@@ -24,6 +24,11 @@ template <class F> inline DequantCoef dequant_coef_at(device uchar *m, ushort j,
   else if constexpr (F::ScaleInChunk) return dequant_coef<F>(F::coef(F::loadMeta(m), q));
   else return dequant_coef<F>(F::coef(F::loadMeta(m), j));
 }
+// Gives a grid's magnitudes, or their products, the signs of chunk q.
+template <class F> inline void quant_grid_signs(typename F::Chunk q, thread half4 &lo, thread half4 &hi) {
+  lo = select(lo, -lo, bool4(F::negated(q, 0), F::negated(q, 1)));
+  hi = select(hi, -hi, bool4(F::negated(q, 2), F::negated(q, 3)));
+}
 // One chunk c of a group: lo holds elements 4c..4c+3, hi elements 16+4c..16+4c+3.
 template <class F, bool Direct = F::Kind == QuantLinear>
 inline void dequant_chunk(typename F::Chunk q, DequantCoef k, threadgroup half2 *tl, thread half4 &lo,
@@ -62,8 +67,7 @@ inline void dequant_chunk(typename F::Chunk q, DequantCoef k, threadgroup half2 
     const uint2 w = F::words(q);
     lo = half4(float4(as_type<half4>(F::halves(w.x))) * k.s.x);
     hi = half4(float4(as_type<half4>(F::halves(w.y))) * k.s.y);
-    lo = select(lo, -lo, bool4(F::negated(q, 0), F::negated(q, 1)));
-    hi = select(hi, -hi, bool4(F::negated(q, 2), F::negated(q, 3)));
+    quant_grid_signs<F>(q, lo, hi);
   }
 }
 template <class F, bool Direct = F::Kind == QuantLinear, class Sink>

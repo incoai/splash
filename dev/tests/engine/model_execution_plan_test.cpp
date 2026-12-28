@@ -1033,7 +1033,7 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
 }
 
 // Transient phases (GDN, attention, dense FFN, MoE FFN) overlay each other past the carried tensors, and nothing within
-// a phase overlaps.
+// a phase overlaps. The experts of a step that runs them beside the mixer overlay nothing.
 void checkTargetArenaTransientAliasing(const char *name, const model::LoadedModel &loaded) {
   const ops::ExecutionPlans plans = plansOf();
   const auto checkShape = [&](const model::RuntimeGeometry &geometry, const model::TargetRows &shape,
@@ -1055,8 +1055,9 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
       for (uint32_t j = i + 1; j < model::targetTensorCount; ++j) {
         if (!layout.sizes[j]) continue;
         const model::TargetPhase other = model::targetTensorPhase(static_cast<model::TargetTensor>(j));
-        const bool mustDisjoint = phase == model::TargetPhase::Carried || other == model::TargetPhase::Carried ||
-                                  phase == other;
+        const bool mustDisjoint =
+            phase == model::TargetPhase::Carried || other == model::TargetPhase::Carried || phase == other ||
+            (shape.expertsApart && (phase == model::TargetPhase::MoeFfn || other == model::TargetPhase::MoeFfn));
         if (!mustDisjoint) continue;
         const uint64_t otherStart = layout.offsets[j], otherEnd = otherStart + alignUp(layout.sizes[j]);
         const auto mixRows = [](uint32_t index) {
@@ -1110,6 +1111,11 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
       model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, loadedParts, 8);
   checkShape(eight, model::decodeTargetRows(eight, plans), "decode-8L");
   if (four.target.ffnKind == model::QwenFfnKind::SparseMoe) {
+    if (four.target.stateLayout.layers) {
+      model::TargetRows apart = model::decodeTargetRows(four, plans);
+      apart.expertsApart = true;
+      checkShape(four, apart, "decode-experts-apart");
+    }
     model::StreamedParts streamed = loadedParts;
     streamed.experts = true;
     const auto grouped =
@@ -1149,9 +1155,23 @@ void checkPrefillAttentionHistory() {
   require(splitsAfter(65'536) > splitsAfter(0), "a chunk's attention plan does not follow its history");
 }
 
+// Experts run beside the mixer in a target of several streams, on GPUs with matrix hardware.
+void checkPairedExperts() {
+  const auto pairs = [](uint32_t streams, uint32_t family) {
+    model::QwenTargetGeometry target;
+    target.residualStreams = streams;
+    DeviceCapabilities device;
+    device.appleGpuFamily = family;
+    return target.pairsExperts(ops::ExecutionPlans(device, ops::Int8Activations::On));
+  };
+  require(pairs(4, 10) && pairs(4, 11), "experts do not run beside the mixer");
+  require(!pairs(4, 9) && !pairs(0, 10), "experts run beside a mixer that needs them, or on Apple9");
+}
+
 int main() {
   try {
     checkPrefillAttentionHistory();
+    checkPairedExperts();
     checkUnsizedProjection();
     checkCaptureLayers();
     checkGdnWidths();

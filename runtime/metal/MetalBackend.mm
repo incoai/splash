@@ -319,8 +319,11 @@ id<MTLCommandBuffer> newCommandBuffer(id<MTLCommandQueue> queue) {
     return buffer;
 }
 
-id<MTLComputeCommandEncoder> newEncoder(id<MTLCommandBuffer> buffer) {
-    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+// `overlaps`: its dispatches wait for each other at its barriers alone.
+id<MTLComputeCommandEncoder> newEncoder(id<MTLCommandBuffer> buffer, bool overlaps = false) {
+    id<MTLComputeCommandEncoder> encoder =
+        overlaps ? [buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                 : [buffer computeCommandEncoder];
     if (!encoder) throw MetalBackendError("unable to create Metal compute encoder");
     return encoder;
 }
@@ -1721,11 +1724,15 @@ struct MetalBackend::Impl {
         // Leaves in `command` the last buffer the part's steps add, with its encoding ended.
         void encode(const PreparedCommand &part, std::span<const EventStep> events) {
             EncoderResidency encoderResidency(impl.encoderStamps, part.tables);
+            const bool overlaps = std::ranges::any_of(
+                part.dispatches, [](const PreparedDispatch &item) { return item.source->beside; });
             for (size_t index = 0; index < part.dispatches.size(); ++index) {
                 encodeSteps(events, index);
                 if (!encoder) {
-                    encoder = newEncoder(command);
+                    encoder = newEncoder(command, overlaps);
                     encoderResidency.begin(encoder);
+                } else if (overlaps && !part.dispatches[index].source->beside) {
+                    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
                 encodeDispatch(part.dispatches[index], part.tables, encoderResidency);
             }

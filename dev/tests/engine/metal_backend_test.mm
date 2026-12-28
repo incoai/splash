@@ -1665,6 +1665,63 @@ void bindingRunsKeepOffsets(MetalBackend &backend) {
     }
 }
 
+// Two chains step by step, the largest dispatch of a step first, each step behind all of the last.
+void pairedChainsKeepTheirOrder(MetalBackend &backend) {
+    constexpr uint32_t kWords = 4096, kSteps = 32, one = 1;
+    const auto words = [&] {
+        MetalBuffer buffer = sharedBuffer(backend, kWords * sizeof(uint32_t));
+        std::fill_n(static_cast<uint32_t *>(buffer.contents()), kWords, 0u);
+        return buffer;
+    };
+    const MetalBuffer left = words(), right = words(), last = words();
+    const auto add = [&](CommandGraph &graph, const MetalBuffer &values, uint32_t count) {
+        graph.add("test_add_u32", {values}, count, {count / 64, 1, 1}, {64, 1, 1});
+        graph.alsoBind(one);
+    };
+    const auto copy = [&](CommandGraph &graph, const MetalBuffer &from, const MetalBuffer &to) {
+        graph.add("test_copy_u32", {from, to}, kWords, {kWords / 64, 1, 1}, {64, 1, 1});
+    };
+    const auto build = [&](bool overlaps) {
+        CommandGraph graph;
+        if (overlaps) graph.overlap();
+        // Left holds its count of steps in its first half, right in all of its words.
+        graph.pair(
+            [&] {
+                for (uint32_t step = 0; step < kSteps; ++step) add(graph, left, kWords / 2);
+            },
+            [&] {
+                for (uint32_t step = 0; step < kSteps; ++step) add(graph, right, kWords);
+                copy(graph, right, last);
+            });
+        graph.beside([&] { add(graph, left, kWords / 2); });
+        add(graph, last, kWords);
+        return graph;
+    };
+    const CommandGraph graph = build(true);
+    const auto dispatches = graph.dispatches();
+    require(dispatches.size() == 2 * kSteps + 3, "paired chains lost a dispatch");
+    for (uint32_t step = 0; step < kSteps; ++step)
+        require(dispatches[2 * step].buffers[0].buffer.sameView(right) && !dispatches[2 * step].beside &&
+                    dispatches[2 * step + 1].buffers[0].buffer.sameView(left) && dispatches[2 * step + 1].beside,
+                "paired chains do not run step by step with the largest dispatch first");
+    require(!dispatches[2 * kSteps].beside && dispatches[2 * kSteps + 1].beside && !dispatches[2 * kSteps + 2].beside,
+            "a dispatch beside the one before it is not marked, or one that waits is");
+    (void)backend.submitCommandAsync(graph.command()).wait();
+    const auto *counted = static_cast<const uint32_t *>(left.contents()),
+               *copied = static_cast<const uint32_t *>(last.contents());
+    for (uint32_t word = 0; word < kWords; ++word)
+        require(counted[word] == (word < kWords / 2 ? kSteps + 1 : 0) && copied[word] == kSteps + 1,
+                "a step of paired chains did not wait for the last");
+    const CommandGraph apart = build(false);
+    require(std::ranges::none_of(apart.dispatches(), &ComputeDispatch::beside) &&
+                apart.dispatches()[kSteps - 1].buffers[0].buffer.sameView(left),
+            "a graph that overlaps nothing marked or moved a dispatch");
+    CommandGraph stepped;
+    stepped.overlap();
+    rejects([&] { stepped.pair([&] { stepped.host([] {}); }, [&] { add(stepped, left, kWords); }); },
+            "paired chains add dispatches only", "a paired chain took an event step");
+}
+
 // At the grid's offset into a view; unaligned or past its buffer it is refused.
 void indirectGridsRunTheWrittenGrid(MetalBackend &backend) {
     constexpr uint32_t kWords = 8, gridWords = 3, increment = 1;
@@ -3829,6 +3886,7 @@ void run(const std::string &metallibPath) {
 
     bindingRunsKeepOffsets(backend);
     indirectGridsRunTheWrittenGrid(backend);
+    pairedChainsKeepTheirOrder(backend);
     require(capabilities.gpuCoreCount >= 1 && capabilities.gpuCoreCount <= 4096,
             "GPU core count was not read from the IORegistry");
     require(capabilities.meetsMinimumMacos(),

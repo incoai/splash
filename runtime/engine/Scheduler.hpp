@@ -84,7 +84,8 @@ struct PassProgress final {
 
 // What a plan is made from, rebuilt before each.
 struct PlanInputs final {
-  // The lanes that cannot run in it, each for want of memory: a decoder among them holds back the next prefill unit.
+  // The lanes that do not run in it: for want of memory, where a decoder holds back the next prefill unit, or as
+  // prompts may pass their image.
   std::span<const uint64_t> excluded;
   // Of the resident prefill lanes and, for admission, of the candidates.
   std::span<const LaneShape> shapes;
@@ -210,7 +211,8 @@ public:
   // Whether the prefill may run between two image units of `requestId`: it ends its leader's prompt, or the leader has
   // fewer rows left. A longer prompt would delay the image without being answered itself.
   [[nodiscard]] bool passesImage(const BatchPlan &plan, uint64_t requestId, const PlanInputs &in) const;
-  // The excluded lanes were blocked, not passed over, so they lose nothing.
+  // The excluded lanes do not count as overtaken: they were blocked, or prompts passed their image, whose time the
+  // engine bounds.
   void commit(const BatchPlan &plan, const PlanInputs &in);
   // `now` is when the unit ended. A pass before the command's last and an image unit consume no rows and end no lane.
   void complete(const BatchPlan &plan, std::span<const StepResult> results,

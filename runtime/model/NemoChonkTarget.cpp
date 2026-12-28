@@ -39,7 +39,7 @@ NemoChonkTarget::NemoChonkTarget(const NemoChonkWeights &weights, const QwenTarg
                                  uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
       steps_(geometry_, backend, prefillChunks, weights.streamedTable ? weights.streamedTable->table().rowBytes : 0),
-      readout_(streamFactors(weights.headRead)) {
+      readout_(streamFactors(weights.headRead)), pairsExperts_(geometry_.pairsExperts(operators)) {
   static_assert(NemoChonkLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   requireLayers(weights_.layers.size(),
@@ -93,6 +93,7 @@ std::vector<metal::MetalBuffer> NemoChonkTarget::addPrefill(metal::CommandGraph 
                                                             const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+  if (pairsExperts_ && steps.front().decode) graph.overlap();
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
     std::vector<metal::MetalBuffer> tables;
@@ -166,7 +167,20 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   if (layer.mixture)
     linear.add(step.graph,
                {.input = s.routerInput, .output = s.latentInput, .scratch = b.linearScratch, .prepared = prepared[1]},
-               layer.mixture->latentDown, linear.plan(layer.mixture->latentDown, step.rows));
+               layer.mixture->latentDown, latentDownPlan(step, block));
+}
+
+ops::LinearPlan NemoChonkTarget::latentDownPlan(const PrefillStep &step, uint32_t block) const {
+  const ops::Projection &down = weights_.layers[block].mixture->latentDown;
+  const ops::LinearPlan split = linear(step).plan(down, step.rows);
+  if (!pairsExperts_ || !step.decode) return split;
+  const ops::LinearPlan whole = ops::Linear::plan(split.workload(), {.tile = split.configuration().tile}, down);
+  return whole.scratchSize() == ops::LinearScratchSize{} ? whole : split;
+}
+
+bool NemoChonkTarget::pairsExperts(const PrefillStep &step, uint32_t block) const {
+  return pairsExperts_ && step.decode && moe(block) && !weights_.layers[block].mixture->latentDown.lora &&
+         latentDownPlan(step, block).scratchSize() == ops::LinearScratchSize{};
 }
 
 const ops::BlockMoeWeights *NemoChonkTarget::moe(uint32_t block) const {
@@ -295,7 +309,8 @@ void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkDeltaWeights &m
              mixer.outputProjection, outputPlan);
 }
 
-// The selection comes first: a prompt chunk's lies over the attention's rows.
+// The selection comes first: a prompt chunk's lies over the attention's rows. A writing step's has memory of its own, so
+// its graph, which alone overlaps, runs it beside the mixer's input and the store.
 void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkAttentionWeights &mixer) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const NemoChonkScratch &s = step.scratch;
@@ -307,14 +322,19 @@ void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkAttentionWeight
   const ops::TokenIndexerShape indexer = weights_.layout.indexer();
   const ops::TokenIndexerRows indexed{s.indexInput, s.queries, s.projected, s.scores};
   const ops::TokenIndex index{step.indexTables, layer * step.indexLayerBytes};
-  ops::TokenIndexer::addProject(step.graph, b.normalized, mixer.indexer, indexed, index, sequences, rows, indexer,
-                                linear.floatPlan(step.rows, mixer.indexer.query));
-  ops::TokenIndexer::addSelect(step.graph, indexed, index, s.positions, sequences, rows, indexer);
-  addMixerInput(step, mixer.inputProjection, b.fullPacked);
   const ops::TokenAttentionShape shape = weights_.layout.attention();
   const ops::LaneTable &pageTables = step.pageTables.front();
-  ops::TokenAttention::addStore(step.graph, b.fullPacked, step.kvLayers[layer], pageTables, sequences, rows, shape,
-                                geometry_.kvLayout);
+  step.graph.pair(
+      [&] {
+        ops::TokenIndexer::addProject(step.graph, b.normalized, mixer.indexer, indexed, index, sequences, rows,
+                                      indexer, linear.floatPlan(step.rows, mixer.indexer.query));
+        ops::TokenIndexer::addSelect(step.graph, indexed, index, s.positions, sequences, rows, indexer);
+      },
+      [&] {
+        addMixerInput(step, mixer.inputProjection, b.fullPacked);
+        ops::TokenAttention::addStore(step.graph, b.fullPacked, step.kvLayers[layer], pageTables, sequences, rows,
+                                      shape, geometry_.kvLayout);
+      });
   const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, step.rows);
   const ops::TokenAttentionBuffers buffers{.packed = b.fullPacked,
                                            .hidden = b.attentionHidden,

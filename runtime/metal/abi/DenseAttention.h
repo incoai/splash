@@ -10,8 +10,8 @@
 #define SPLASH_DENSE_ATTENTION_ROWS 32u
 #define SPLASH_DENSE_ATTENTION_KEYS 128u
 // The same of the kernel that keeps its scores in matmul2d's lanes. Each of its simdgroups owns 16 of the rows.
-#define SPLASH_DENSE_ATTENTION_LANE_ROWS 128u
-#define SPLASH_DENSE_ATTENTION_LANE_THREADS 256u
+#define SPLASH_DENSE_ATTENTION_LANE_ROWS 64u
+#define SPLASH_DENSE_ATTENTION_LANE_THREADS 128u
 #define SPLASH_DENSE_ATTENTION_LANE_KEYS 64u
 
 // Queries and keys are zero-padded to a multiple of 16 dimensions, the K extent a matmul takes.

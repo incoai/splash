@@ -35,7 +35,7 @@ struct Tile final {
 };
 constexpr Tile kTiles[] = {{"dense_linear_m64n64s8", 64, 64, 8},
                            {"dense_linear_m64n64s4", 64, 64, 4},
-                           {"dense_linear_m64n128s4", 64, 128, 4}};
+                           {"dense_linear_m64n64s2", 64, 64, 2}};
 
 struct Projection final {
   const char *name;
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
         for (const uint32_t patches : kPatches) {
           const uint32_t rows = p.merger ? patches / 4 : patches;
           // The rule's pick.
-          const std::string picked = dense.kernel(rows, p.outputs, p.inputs, p.epilogue);
+          const std::string picked = dense.kernel(rows, p.outputs, p.epilogue);
           const auto time = [&](const Tile &tile) {
             CommandGraph graph;
             for (uint32_t copy = 0; copy < kRepeats; ++copy)

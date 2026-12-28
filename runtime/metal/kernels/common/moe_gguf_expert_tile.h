@@ -3,14 +3,22 @@
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 
+// Where a column tile's rows lie, worked out once: row_at may load a row's route, too much for each step of the walk.
+template <class Row> struct MoeColumnRows {
+  Row row[GGUF_COLUMN_ROWS];
+};
 // noinline and row_at's by-value captures work around miscompiles under shader validation: wrong staged sums on Apple9,
 // zero row pointers in the down pass on Apple10 and 11.
-template <class Formats, class RowAt>
+template <bool SumScales, class Formats, class RowAt>
 __attribute__((noinline)) void moe_column_sums(Formats formats, RowAt row_at, uint rows, uint K, MoeGgufSegment s,
                                                uint column, threadgroup half2 *table,
                                                thread float (&sums)[GGUF_COLUMN_ROWS]) {
+  MoeColumnRows<decltype(row_at(0u))> x;
+#pragma unroll
+  for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row) x.row[row] = row_at(min(row, rows - 1));
   formats(s.format, [&](auto f) {
-    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS>(row_at, rows, K, s.w0, s.w1, s.meta, column, 0, K / 32, table, sums);
+    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS, SumScales>([x](uint row) { return x.row[row]; }, rows, K, s.w0,
+                                                              s.w1, s.meta, column, 0, K / 32, table, sums);
   });
 }
 
@@ -53,8 +61,8 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     });
     const uint K = p.input_size;
     float sums[GGUF_COLUMN_ROWS];
-    moe_column_sums(formats, [x, K](uint row) { return x + ulong(row) * K; }, tile.rows, K, s, origin + simd_lane, tl,
-                    sums);
+    moe_column_sums<false>(formats, [x, K](uint row) { return x + ulong(row) * K; }, tile.rows, K, s,
+                           origin + simd_lane, tl, sums);
     for (uint row = 0; row < tile.rows; ++row)
       store(out + ulong(row) * p.output_size + origin + simd_lane, Epilogue::value(sums[row] * scale));
     return;

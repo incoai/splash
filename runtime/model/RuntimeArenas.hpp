@@ -231,6 +231,8 @@ struct TargetRows final {
   uint64_t transientBytes = 0;
   // Decode steps of dense lanes, whose splits the device lists.
   bool stepSplits = false;
+  // The expert passes run beside the layer's mixer (QwenTargetGeometry::pairsExperts), so they share no memory with it.
+  bool expertsApart = false;
 };
 
 // Whether a tensor's rows outlive a layer of a prefill group; the chunks share all others, one after another.
@@ -339,6 +341,8 @@ struct TargetArenaLayout final {
     const TargetPhase phase = targetTensorPhase(static_cast<TargetTensor>(index));
     if (phase == TargetPhase::Carried) continue;
     uint64_t &cursor = cursors[static_cast<uint32_t>(phase)];
+    // The experts' tensors come last.
+    if (shape.expertsApart && phase == TargetPhase::MoeFfn && cursor == carried) cursor = total;
     layout.offsets[index] = cursor;
     cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");
     total = std::max(total, cursor);

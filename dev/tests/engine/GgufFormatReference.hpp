@@ -411,7 +411,7 @@ inline void packXxsWord(uint32_t native, uint8_t *dst) {
   for (int l = 0; l < 4; ++l) {
     uint32_t bit = (native >> (28 + l)) & 1, at = l;
     word |= bit << at;
-    for (const int k : {2, 4, 6, 1, 3, 5, 7}) word |= (bit ^= (signs7((native >> 7 * l) & 127) >> k) & 1) << (at += 4);
+    for (const int k : {4, 2, 6, 1, 5, 3, 7}) word |= (bit ^= (signs7((native >> 7 * l) & 127) >> k) & 1) << (at += 4);
   }
   memcpy(dst, &word, 4);
 }
