@@ -27,8 +27,7 @@ LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
 
 
 def values(flag, accepted, refused, repeatable=False):
-    """Arguments that give `flag` each accepted value, with the value both
-    parsers parse it to, and arguments that give it each refused value."""
+    """Arguments that give `flag` each accepted value, parsed, and each refused one."""
     return (
         [
             ([f"{flag}={text}"], [parsed] if repeatable else parsed)
@@ -56,11 +55,9 @@ ACCEPTED_CONTEXTS = {
 }
 # Past 1048576 tokens (1025K is 1049600), or no count of tokens.
 REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
-# Every shared option: accepted arguments with the value they parse to, and
-# refused arguments.
+# Every shared option: accepted arguments with their value, and refused ones.
 OPTIONS = {
-    # An address, which the bind checks, or a UNIX socket's path, which
-    # unix: alone does not give.
+    # An address, which the bind checks, or a UNIX socket's path.
     "--host": values(
         "--host",
         {
@@ -333,12 +330,11 @@ OPTIONS = {
         {"off": 0.0, "0": 0.0, "2.5": 2.5, "10s": 10.0, "15": 15.0},
         ("-1", "16", "1m", "inf", "nan", "soon"),
     ),
-    # Fewer than the lanes parse, and the start raises them to the lanes
-    # (serve_options.queue_size).
+    # Fewer than the lanes parse, and the start raises them.
     "--queue-size": values(
         "--queue-size",
-        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3},
-        ("0", "-1", "1.5", "many"),
+        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3, "3000": 3000},
+        ("0", "-1", "1.5", "many", "3001"),
     ),
     "--max-concurrent-requests": values(
         "--max-concurrent-requests",
@@ -357,8 +353,7 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
-    # The flag alone is on; 1, true, 0 and false spell on and off, as
-    # SPLASH_STRICT_THINKING may.
+    # The flag alone is on, as 1 and true are.
     "--strict-thinking": (
         [
             (["--strict-thinking=auto"], "auto"),
@@ -380,8 +375,7 @@ def dest(flag):
 
 
 def native_command_lines():
-    """(name, serve options, serve-native arguments after the model directory)
-    of each line of the command lines both sides read."""
+    """(name, serve options, serve-native arguments) of the lines both sides read."""
     golden = api.ROOT / "dev/tests/engine/native_command_golden.txt"
     for line in golden.read_text().splitlines():
         if line and not line.startswith("#"):
@@ -433,8 +427,7 @@ class ServeOptionsTests(unittest.TestCase):
         )
 
     def test_concurrent_requests_are_the_engines(self):
-        # The server leaves the option out at its default; its most is the engine's
-        # ceiling.
+        # The server leaves the option out at its default.
         source = (ROOT / "runtime/metal/abi/ExecutionGeometry.h").read_text()
         engine = {
             name: int(value)
@@ -477,8 +470,7 @@ class ServeOptionsTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(\d+) tokens", text), [floor])
 
     def test_queue_size_follows_the_lanes(self):
-        # Auto admits twice the lanes, at least 32; a size set stays, and one
-        # below the lanes is raised to them, by both parsers.
+        # Auto admits twice the lanes, at least 32; a size below the lanes is raised.
         for parse, required in PARSERS:
             for arguments, size in (
                 ([], 32),
@@ -516,66 +508,20 @@ class ServeOptionsTests(unittest.TestCase):
                 with self.subTest(parser=parse.__module__, arguments=arguments):
                     self.refuse(parse, [*required, *arguments])
 
-    def test_both_parsers_check_defaults_from_the_environment(self):
-        for name, value, parsed, flag in (
-            ("SPLASH_REASONING_EFFORT", "none", "none", "--reasoning-effort"),
+    def test_a_refusal_says_why(self):
+        # By `splash serve` too, before it downloads or installs anything.
+        for flag, value, reason in (
+            ("--sampling-default", "temperature=5", "must be a number in [0, 2]"),
             (
-                "SPLASH_DEFAULT_REASONING_EFFORT",
-                "low",
-                "low",
-                "--default-reasoning-effort",
+                "--allowed-origin",
+                "http://localhost/app",
+                "expected a scheme and a host",
             ),
-            (
-                "SPLASH_DEFAULT_REASONING_EFFORT",
-                "off",
-                "none",
-                "--default-reasoning-effort",
-            ),
-            ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
-            ("SPLASH_API_KEY", "environment-key", "environment-key", "--api-key"),
-            ("SPLASH_STRICT_THINKING", "0", "off", "--strict-thinking"),
-            ("SPLASH_STRICT_THINKING", "1", "on", "--strict-thinking"),
-            ("SPLASH_STRICT_THINKING", "auto", "auto", "--strict-thinking"),
         ):
             for parse, required in PARSERS:
-                with (
-                    self.subTest(parser=parse.__module__, name=name),
-                    mock.patch.dict(os.environ, {name: value}),
-                ):
-                    self.assertEqual(getattr(parse(required), dest(flag)), parsed)
-                    # The command line outranks the environment.
-                    explicit = OPTIONS[flag][0][0]
-                    self.assertEqual(
-                        getattr(parse([*required, *explicit[0]]), dest(flag)),
-                        explicit[1],
-                    )
-                with (
-                    self.subTest(parser=parse.__module__, name=name, valid=False),
-                    mock.patch.dict(os.environ, {name: "two words"}),
-                ):
-                    self.assertIn(flag, self.refuse(parse, required))
-
-    def test_both_parsers_take_the_thinking_end_text_from_the_environment(self):
-        # Any text parses; the server checks it with the model's tokenizer.
-        text = "Time is up.\n</think>"
-        for parse, required in PARSERS:
-            with (
-                self.subTest(parser=parse.__module__),
-                mock.patch.dict(os.environ, {"SPLASH_THINKING_END_TEXT": text}),
-            ):
-                self.assertEqual(parse(required).thinking_end_text, text)
-                # The command line outranks the environment.
-                given = parse([*required, "--thinking-end-text=</think>"])
-                self.assertEqual(given.thinking_end_text, "</think>")
-
-    def test_a_sampling_default_no_request_may_set_is_refused_as_a_request_is(self):
-        # By `splash serve` too, before it downloads or installs anything.
-        for parse, required in PARSERS:
-            with self.subTest(parser=parse.__module__):
-                refusal = self.refuse(
-                    parse, [*required, "--sampling-default", "temperature=5"]
-                )
-                self.assertIn("temperature must be a number in [0, 2]", refusal)
+                with self.subTest(parser=parse.__module__, flag=flag):
+                    refusal = self.refuse(parse, [*required, flag, value])
+                    self.assertIn(reason, refusal)
 
     def test_shutdown_timeout_survives_launcher_forwarding(self):
         for value in ("0", "off", "0.25", "1.2345678", "5", "15s"):
@@ -600,34 +546,6 @@ class ServeOptionsTests(unittest.TestCase):
         self.assertEqual(serve_options.serve_argv(defaults), [])
         self.assertEqual(serve_options.serve_environment(defaults), {})
 
-    def test_each_strict_thinking_mode_reaches_the_server(self):
-        # The flag alone, the app's --strict-thinking auto or on, and the
-        # environment's spellings; off, the default, travels as nothing.
-        for arguments, environment, argv, mode in (
-            ([], {}, [], "off"),
-            (["--strict-thinking"], {}, ["--strict-thinking=on"], "on"),
-            (["--strict-thinking", "auto"], {}, ["--strict-thinking=auto"], "auto"),
-            (
-                ["--strict-thinking", "auto"],
-                {"SPLASH_STRICT_THINKING": "1"},
-                ["--strict-thinking=auto"],
-                "auto",
-            ),
-            ([], {"SPLASH_STRICT_THINKING": "0"}, ["--strict-thinking=off"], "off"),
-            ([], {"SPLASH_STRICT_THINKING": "true"}, ["--strict-thinking=on"], "on"),
-        ):
-            with (
-                self.subTest(arguments=arguments, environment=environment),
-                mock.patch.dict(os.environ, environment),
-            ):
-                args = launcher.parse_args([*LAUNCHER_ARGS, *arguments])
-                self.assertEqual(serve_options.serve_argv(args), argv)
-                # The server inherits the launcher's environment.
-                served = api.parse_args([*SERVER_ARGS, *argv])
-                self.assertEqual(
-                    (args.strict_thinking, served.strict_thinking), (mode, mode)
-                )
-
     def forward_all_but(self, left_out):
         launched = [
             *(
@@ -646,8 +564,7 @@ class ServeOptionsTests(unittest.TestCase):
         args = launcher.parse_args([*LAUNCHER_ARGS, *launched])
         argv = serve_options.serve_argv(args)
         environment = serve_options.serve_environment(args)
-        # Every option but the key travels on the command line; the key only
-        # in the environment.
+        # The key travels only in the environment.
         self.assertEqual(
             {argument.partition("=")[0] for argument in argv},
             {
@@ -722,10 +639,10 @@ class ServeOptionsTests(unittest.TestCase):
         package = api.ROOT / "install/models" / model
         required = [str(package), "--model", model]
         args = api.parse_args(required)
-        # As native_arguments_test.cpp reads them; a relaunch's line follows a first
-        # engine that served 61433 tokens.
+        # As native_arguments_test.cpp reads them.
+        key = mock.patch("install.paths.THINKING_KEY", Path("/srv/data/thinking.key"))
         for name, options, arguments in native_command_lines():
-            with self.subTest(name=name):
+            with self.subTest(name=name), key:
                 self.assertEqual(
                     api._native_command(
                         api.parse_args([*required, *options]),

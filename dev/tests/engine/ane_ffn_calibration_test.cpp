@@ -1,13 +1,13 @@
 // How the Neural Engine split is calibrated (ops/AneFfnCalibration.cpp), from timings it is given.
 
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "ops/AneFfnCalibration.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -18,6 +18,8 @@
 #include <vector>
 
 namespace {
+
+constexpr std::string_view testArea = "ane-ffn-calibration";
 
 using namespace splash::ops::ane_ffn;
 using splash::test::rejects;
@@ -40,7 +42,7 @@ const Measured kMeasured[] = {
 };
 
 // G goes through the GPU part's timings; A is proportional to the ANE's channels through the high share's layer.
-void testFit() {
+TEST(Fit) {
   const Model model = fit({0.25, 15, 15}, {0.75, 5, 30});
   require(near(model.gpu(0.0), 20) && near(model.gpu.slope, -20) && near(model.ane(0.0), 0) &&
               near(model.ane.slope, 40) && model.u == 0.0,
@@ -53,7 +55,7 @@ void testFit() {
 }
 
 // Where the GPU's part is the longer at the low share, the layer's excess over it is bandwidth: here u = 0.2.
-void testBandwidth() {
+TEST(Bandwidth) {
   const Model model = fit({0.25, 15, 17}, {0.75, 5, 30});
   require(near(model.u, 0.2) && near(model(0.25), 17) && near(model(0.3), 16.4) && near(model(0.5), 20),
           "the bandwidth's term was not fitted");
@@ -63,7 +65,7 @@ void testBandwidth() {
 }
 
 // A layer timed at another share fits u again only where the GPU's part is the longer there.
-void testRefit() {
+TEST(Refit) {
   const Model lines = fit({0.25, 15, 15}, {0.75, 5, 30});
   const Model refitted = refit(lines, 0.25, 17);
   require(near(refitted.u, 0.2) && near(refitted(0.25), 17) && near(refitted(0.5), 20),
@@ -79,7 +81,7 @@ void testRefit() {
 }
 
 // The units chosen are those whose T, or T a unit either way, is least at its longest: G = 20 - 20 s, A = 40 s.
-void testChoice() {
+TEST(Choice) {
   const Model model = fit({0.25, 15, 15}, {0.75, 5, 30});
   require(choose(model, 20, 10, 9) == 3u, "the crossing's units were not chosen");
   require(choose(model, 20, 100, 99) == 33u, "the units nearest the crossing were not chosen");
@@ -101,13 +103,13 @@ void testChoice() {
           "the M6 without its bandwidth term did not choose 23 units");
 }
 
-void testUnusable() {
+TEST(Unusable) {
   require(!choose(fit({0.5, 1, 1}, {0.6, -0.1, 0.0}), 20, 34, 33), "T of zero chose units");
   const double nan = std::numeric_limits<double>::quiet_NaN();
   require(!choose(fit({0.3, nan, 12}, {0.8, 4, 32}), 20, 10, 9), "lines of NaN chose units");
 }
 
-void testMostUnits() {
+TEST(MostUnits) {
   const Model model = fit({0.25, 15, 15}, {0.75, 5, 30});
   require(choose(model, 20, 100, 30) == 30u, "units the plan does not hold were chosen");
   // Timed within a plan short of the crossing, where the GPU's part takes the longer at the high share too.
@@ -122,7 +124,7 @@ void testMostUnits() {
 }
 
 // Of two steps, the ANE's halves run beside the mixer: T(s) = max(44 s, 10 + G(s)) for a mixer of 10 ms.
-void testTwoSteps() {
+TEST(TwoSteps) {
   Timings timings{{0.25, 15, 15}, {0.75, 5, 30}, 20, 16.5, 10};
   const Model one = fit(timings.low, timings.high), two = twoSteps(one, timings);
   require(near(two.halves.slope, 44) && two.mixer == 10 && near(two(0.4), 22) && near(two(0.5), 22) &&
@@ -142,7 +144,7 @@ void testTwoSteps() {
 }
 
 // The split runs only where T is predicted at least 5% below the GPU alone.
-void testNoGain() {
+TEST(NoGain) {
   const Model model = fit({0.25, 15, 15}, {0.75, 5, 30});
   require(choose(model, 14.8, 10, 9) == 3u, "a 5.4% gain was refused");
   require(!choose(model, 14.5, 10, 9), "a 3.4% gain was taken");
@@ -150,7 +152,7 @@ void testNoGain() {
           "a gain over a timing not a number was taken");
 }
 
-void testUsable() {
+TEST(Usable) {
   require(usable(1.5) == 1.5, "a duration was changed");
   for (const double milliseconds : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
                                     std::numeric_limits<double>::infinity()})
@@ -159,7 +161,7 @@ void testUsable() {
 }
 
 // From one unit to all but one.
-void testNearestUnits() {
+TEST(NearestUnits) {
   require(nearestUnits(0.4, 34) == 14 && nearestUnits(0.8, 34) == 27 && nearestUnits(0.01, 34) == 1 &&
               nearestUnits(0.99, 34) == 33,
           "the units nearest a share");
@@ -185,7 +187,7 @@ ChunkTimings functions(double ratio, const std::vector<std::pair<uint32_t, doubl
 }
 
 // A chunk splits while its function's layer takes at most 2% longer than the GPU alone at the chunk's rows.
-void testMinimumRows() {
+TEST(MinimumRows) {
   require(minimumRows(functions(0.5)) == 512u, "a split of every function twice as fast held back a chunk");
   require(!minimumRows(functions(0.8, {{2048, 21.0}})), "a split slower at the most rows split a chunk");
   // A 512-row chunk and another lane's row, 513 rows, run function 640; its chunks split from 553 rows on.
@@ -210,7 +212,7 @@ void testMinimumRows() {
 }
 
 // A split is slower nowhere where it splits every chunk the other splits, each in at most 2% longer.
-void testSlowerNowhere() {
+TEST(SlowerNowhere) {
   const ChunkTimings incumbent = functions(0.8, {{640, 5.5}});
   require(slowerNowhere(incumbent, incumbent) && slowerNowhere(functions(0.8, {{640, 5.5}, {2048, 15.0}}), incumbent) &&
               slowerNowhere(functions(0.81, {{640, 5.5}}), incumbent) &&
@@ -223,19 +225,19 @@ void testSlowerNowhere() {
 }
 
 // A calibration comes back from its line as it was; a line of another version, count or range is none.
-void testCalibrationText() {
-  const Calibration made{8, 655, {{{512, 5.25}, {2048, 19.375}}}, 1, 15, 13.5};
+TEST(CalibrationText) {
+  const Calibration made{8, 655, {{{512, 5.25}, {2048, 19.375}}}, 1, 15, 13.5, 19.5, 210.25};
   const std::optional<Calibration> back = Calibration::parse(made.text());
   require(back && back->aneUnits == 8 && back->minimumRows == 655 && back->gpu[0].rows == 512 &&
               back->gpu[0].milliseconds == 5.25 && back->gpu[1].rows == 2048 &&
               back->gpu[1].milliseconds == 19.375 && back->refusals == 1 && back->twoStepUnits == 15 &&
-              back->mixer == 13.5,
+              back->mixer == 13.5 && back->alone == 19.5 && back->verified == 210.25,
           "a calibration did not come back as it was: " + made.text());
   const std::optional<Calibration> oneOnly =
-      Calibration::parse(Calibration{8, 655, {{{512, 5.25}, {2048, 19.375}}}, 0, 0, 13.5}.text());
+      Calibration::parse(Calibration{8, 655, {{{512, 5.25}, {2048, 19.375}}}, 0, 0, 13.5, 19.5, 210.25}.text());
   require(oneOnly && oneOnly->aneUnits == 8 && !oneOnly->twoStepUnits, "a calibration of one step alone did not come back");
   const std::optional<Calibration> twoOnly =
-      Calibration::parse(Calibration{8, 0, {{{512, 5.25}, {2048, 19.375}}}, 0, 15, 13.5}.text());
+      Calibration::parse(Calibration{8, 0, {{{512, 5.25}, {2048, 19.375}}}, 0, 15, 13.5, 19.5, 210.25}.text());
   require(twoOnly && twoOnly->aneUnits == 8 && !twoOnly->minimumRows && twoOnly->twoStepUnits == 15 &&
               twoOnly->mixer == 13.5,
           "a calibration of two steps alone did not come back");
@@ -245,23 +247,25 @@ void testCalibrationText() {
   require(once && !once->aneUnits && !once->minimumRows && once->refusals == 1 && refused && !refused->aneUnits &&
               refused->refusals == 2 && !Calibration::parse(Calibration{}.text()),
           "a record of no split came back other than of its refusals");
-  for (const std::string_view line : {"", "ane-ffn-calibration-3 8 655 512 5.25 2048 19.375 0 15 806 13.5",
-                                      "ane-ffn-calibration-4 8 655 512 5.25 2048 19.375 0 0",
-                                      "ane-ffn-calibration-4 8 655 512 5.25 2048 19.375 0 0 0 1",
-                                      "ane-ffn-calibration-4 8 0 512 5.25 2048 19.375 0 0 0",
-                                      "ane-ffn-calibration-4 0 0 512 5.25 2048 19.375 0 15 0",
-                                      "ane-ffn-calibration-4 0 655 0 0 0 0 0 0 0",
-                                      "ane-ffn-calibration-4 8 655 2048 19.375 512 5.25 0 0 0",
-                                      "ane-ffn-calibration-4 8 655 512 0 2048 19.375 0 0 0",
-                                      "ane-ffn-calibration-4 8 655 512 nan 2048 19.375 0 0 0",
-                                      "ane-ffn-calibration-4 8 655 512 5.25 2048 19.375 0 0 -1",
-                                      "ane-ffn-calibration-4 0 0 0 0 0 0 3 0 0",
-                                      "ane-ffn-calibration-4 8 655 512 5.25 2048 19.375 2 0 0"})
+  for (const std::string_view line : {"", "ane-ffn-calibration-4 8 655 512 5.25 2048 19.375 0 15 13.5 19.5 210.25",
+                                      "ane-ffn-calibration-5 8 655 512 5.25 2048 19.375 0 0 1 19.5",
+                                      "ane-ffn-calibration-5 8 655 512 5.25 2048 19.375 0 0 1 19.5 210.25 1",
+                                      "ane-ffn-calibration-5 8 0 512 5.25 2048 19.375 0 0 0 19.5 210.25",
+                                      "ane-ffn-calibration-5 0 0 512 5.25 2048 19.375 0 15 0 0 0",
+                                      "ane-ffn-calibration-5 0 655 0 0 0 0 0 0 0 0 0",
+                                      "ane-ffn-calibration-5 8 655 2048 19.375 512 5.25 0 0 0 19.5 210.25",
+                                      "ane-ffn-calibration-5 8 655 512 0 2048 19.375 0 0 0 19.5 210.25",
+                                      "ane-ffn-calibration-5 8 655 512 nan 2048 19.375 0 0 0 19.5 210.25",
+                                      "ane-ffn-calibration-5 8 655 512 5.25 2048 19.375 0 0 -1 19.5 210.25",
+                                      "ane-ffn-calibration-5 8 655 512 5.25 2048 19.375 0 0 0 0 210.25",
+                                      "ane-ffn-calibration-5 8 655 512 5.25 2048 19.375 0 0 0 19.5 0",
+                                      "ane-ffn-calibration-5 0 0 0 0 0 0 3 0 0 0 0",
+                                      "ane-ffn-calibration-5 8 655 512 5.25 2048 19.375 2 0 0 19.5 210.25"})
     require(!Calibration::parse(line), "\"" + std::string(line) + "\" was taken for a calibration");
 }
 
 // The GPU alone takes 4 ms + rows / 128; an evaluation counts against the GPU alone's layer of its own rows.
-void testBreaker() {
+TEST(TheBreakerJudgesEvaluationsAgainstTheGpuAlone) {
   ChunkTimings timings;
   timings.gpu = {{{512, 8.0}, {2048, 20.0}}};
   // The first reason the breaker gives over `count` commands of 64 evaluations, and at which command.
@@ -329,7 +333,7 @@ Readers settling(double first) {
 }
 
 // Each share is read beside the GPU alone read right before it, so a GPU that settles meanwhile changes nothing.
-void testSharesAreTimedBesideTheirGpuAlone() {
+TEST(SharesAreTimedBesideTheirGpuAlone) {
   const Timings settled = splash::ops::ane_ffn::time(34, 2048, settling(352.9), 32),
                 steady = splash::ops::ane_ffn::time(34, 2048, settling(470.0), 32);
   const auto same = [](const Timing &a, const Timing &b) {
@@ -357,7 +361,7 @@ std::vector<uint32_t> timedUnits(uint32_t units, uint32_t limited) {
 }
 
 // 0.4 and 0.8 of the units, the high share at most 32 units, the low one half of those.
-void testTimedSharesWithinTheLimit() {
+TEST(TimedSharesWithinTheLimit) {
   require(timedUnits(34, 32) == std::vector<uint32_t>{14, 27}, "Qwen3.8-27B's shares were not timed at 14 and 27");
   for (uint32_t units = 2; units <= 40; ++units)
     require(timedUnits(units, std::min(units - 1, 32u)) ==
@@ -369,28 +373,4 @@ void testTimedSharesWithinTheLimit() {
   require(timedUnits(50, 24) == std::vector<uint32_t>{12, 24}, "a lower limit did not move both shares");
 }
 
-int main() {
-  try {
-    testFit();
-    testBandwidth();
-    testRefit();
-    testChoice();
-    testUnusable();
-    testMostUnits();
-    testTwoSteps();
-    testSharesAreTimedBesideTheirGpuAlone();
-    testTimedSharesWithinTheLimit();
-    testNoGain();
-    testUsable();
-    testNearestUnits();
-    testMinimumRows();
-    testSlowerNowhere();
-    testCalibrationText();
-    testBreaker();
-    std::cout << "ane ffn calibration tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "ane ffn calibration tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("ane-ffn-calibration", argc, argv); }
