@@ -1,28 +1,20 @@
 import SwiftUI
 
-/// The main window: the Chat, as the switch at the toolbar's start picks, or the Server, which the
-/// button at its end opens and the window opens on, as the app starts models.
+/// The main window: the Chat or the Server.
 struct MainView: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
-        // The window works out its least size from its content: the frame's minimum alone, without
-        // laying either screen out for it on every change.
+        // The window takes its least size from the frame alone, without laying the screens out.
         Offered {
             WithDrawer {
-                // A change of what the server is at changes both screens as one: what comes and
-                // goes with it fades, what is beside it moves along, in the Server's rows and bar
-                // and the composer's controls alike. The toolbar and the drawer stay as they are.
                 content.animation(Motion.settle, value: state.server.stage)
             }
         }
             .frame(minWidth: 800, minHeight: 560)
             .navigationTitle("Splash")
             .toolbar(removing: .title)
-            // No band of its own behind the toolbar, which the window puts there once a transcript
-            // scrolls under it, over the sidebar too: the sidebar runs up to the window's top. A
-            // page that scrolls ends at the toolbar instead, under its line (`toolbarLine`), so
-            // that nothing it scrolls reads through the toolbar's controls.
+            // The window would draw a band over the sidebar too once a transcript scrolls under the toolbar.
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
             .toolbar {
                 if state.available {
@@ -31,8 +23,6 @@ struct MainView: View {
                     ToolbarItem(placement: .navigation) { SectionSwitch() }
                         .sharedBackgroundVisibility(.hidden)
                 }
-                // At the toolbar's end, clear of the sidebar: the terminal's button, then the
-                // Server's, last in every part.
                 ToolbarSpacer(.flexible)
                 if state.available {
                     ToolbarItem {
@@ -48,8 +38,6 @@ struct MainView: View {
             .onChange(of: state.announcement) { _, announcement in
                 AccessibilityNotification.Announcement(announcement).post()
             }
-            // The Chat's page loads with the window, so that the Chat shows at once; while the window
-            // is open, the server's status is asked often (`AppState.windowShows`).
             .onAppear {
                 state.transcript.page.load()
                 state.windowShows = true
@@ -78,9 +66,7 @@ struct MainView: View {
 }
 
 extension View {
-    /// The line under the window's toolbar, over the top of a page that scrolls and ends there: the
-    /// line the window draws over a scroll view that reaches under its toolbar, which no page does
-    /// (`MainView`).
+    /// The line under the toolbar, over the top of a page that ends there.
     func toolbarLine() -> some View {
         overlay(alignment: .top) { ToolbarLine() }
     }
@@ -94,7 +80,7 @@ private struct ToolbarLine: View {
     }
 }
 
-/// Takes the space it's offered without asking its content, as a shape does.
+/// Takes the space it's offered without asking its content.
 struct Offered: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         proposal.replacingUnspecifiedDimensions()
@@ -106,7 +92,7 @@ struct Offered: Layout {
         }
     }
 
-    // No alignment guides of its own either, which would otherwise be looked for in its content.
+    // None of its own, or they would be looked for in its content.
     func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
                            subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
 
@@ -114,8 +100,6 @@ struct Offered: Layout {
                            subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
 }
 
-/// The switch of the window's parts but the Server, which the button at the toolbar's end opens:
-/// the Chat, not picked while the Server shows.
 struct SectionSwitch: View {
     @Environment(AppState.self) private var state
 
@@ -126,8 +110,7 @@ struct SectionSwitch: View {
     }
 }
 
-/// Segments in a well, the picked one on a pill that slides to the next picked: the window's
-/// switch, and the drawer's. None is picked while `selected` is none of theirs.
+/// Segments in a well, the picked one on a sliding pill; none is picked while `selected` is none of theirs.
 struct Segments<Value: Hashable>: View {
     struct Segment {
         let title: String
@@ -167,20 +150,16 @@ struct Segments<Value: Hashable>: View {
         }
         .padding(2)
         .background(Capsule.track(colorScheme))
-        // The pill slides; what it picks changes at once.
         .animation(Motion.settle, value: selected)
     }
 }
 
-/// The width of the Chat's sidebar, its divider's point not included.
+/// Without the divider's point.
 let sidebarWidth: CGFloat = 280
 
-/// The Chat's sidebar beside its content, a column of the window's height, up through the toolbar,
-/// that slides away as the toolbar's button and ⌘B hide it. Hidden, it keeps its place in the
-/// window at no width, with what was typed in it and how far it scrolled; the keyboard leaves it.
+/// The Chat's sidebar beside its content; hidden, it keeps its state at no width.
 struct WithSidebar<Side: View, Content: View>: View {
     @Environment(AppState.self) private var state
-    @FocusState private var focused: Bool
     @ViewBuilder let side: Side
     @ViewBuilder let content: Content
 
@@ -188,74 +167,78 @@ struct WithSidebar<Side: View, Content: View>: View {
         let shown = state.showsSidebar
         HStack(spacing: 0) {
             HStack(spacing: 0) {
-                side.frame(width: sidebarWidth)
-                // Up through the toolbar, as far as the sidebar's background goes.
+                side.frame(width: sidebarWidth).modifier(GivesKeyboardBack(shown: shown))
                 Divider().ignoresSafeArea(edges: .top)
             }
-            .focused($focused)
-            // Slides out at its leading edge as its column narrows.
             .frame(width: shown ? nil : 0, alignment: .trailing)
             .clipped()
             .allowsHitTesting(shown)
             .accessibilityHidden(!shown)
             content
         }
-        .onChange(of: shown) {
-            if !shown {
-                focused = false
-                state.returnKeyboard()
+    }
+}
+
+extension NSView {
+    /// Once the window has given the keyboard to its content, as it does on opening.
+    func takeKeyboard() {
+        DispatchQueue.main.async { self.window?.makeFirstResponder(self) }
+    }
+}
+
+/// As the view hides, the keyboard goes from it, or from nowhere, to the Chat's composer; what has it elsewhere keeps it.
+struct GivesKeyboardBack: ViewModifier {
+    @Environment(AppState.self) private var state
+    let shown: Bool
+    @State private var anchor = Anchor()
+
+    func body(content: Content) -> some View {
+        content
+            .background(ViewAnchor { anchor.view = $0 })
+            .onChange(of: shown) {
+                guard !shown, let view = anchor.view, let window = view.window else { return }
+                // Told by its place, to within a point, as the anchor lies behind the view, not around it.
+                if let holder = window.firstResponder as? NSView,
+                   !view.bounds.insetBy(dx: -1, dy: -1).contains(view.convert(holder.visibleRect, from: holder)) { return }
+                window.makeFirstResponder(nil)
+                if state.section == .chat { state.draft.focus() }
             }
-        }
     }
 }
 
 extension AppState {
-    /// A terminal in the home folder.
     func newTerminal() {
         drawer.add(TerminalSession(shell: drawer.shell(), environment: runtime.userEnvironment))
     }
 
-    /// Opens or closes the drawer, which slides (`WithDrawer`); opened on the terminals, it starts one
-    /// where there is none.
+    /// Opened on the terminals, the drawer starts one where there is none.
     func toggleDrawer() {
         showsDrawer.toggle()
         if showsDrawer && drawer.part == .terminal && drawer.terminals.isEmpty { newTerminal() }
     }
 
-    /// Closes the drawer.
     func hideDrawer() {
         showsDrawer = false
     }
 
-    /// Opens the drawer on `part`.
     func showDrawer(_ part: Drawer.Part) {
         drawer.part = part
         if part == .terminal && drawer.terminals.isEmpty { newTerminal() }
         showsDrawer = true
     }
 
-    /// Opens the drawer on `log`.
     func showLog(_ log: LogSource) {
         drawer.log = log
         showDrawer(.logs)
     }
 
-    /// Hides the sidebar shown, or shows the one hidden, sliding.
     func toggleSidebar() {
         withAnimation(Motion.settle) { showsSidebar.toggle() }
     }
 
-    /// Whether the drawer shows one of its terminals, which has the keyboard.
     var terminalShows: Bool { showsDrawer && drawer.part == .terminal }
-
-    /// Gives the keyboard to the Chat's composer as what had it hides: the drawer, its last
-    /// terminal, the sidebar. The Server has nothing to type into; its window keeps it.
-    func returnKeyboard() {
-        if section == .chat { draft.focus() }
-    }
 }
 
-/// Hides and shows the Chat's sidebar, as ⌘B does; the Server has none.
 struct SidebarButton: View {
     @Environment(AppState.self) private var state
 
@@ -275,14 +258,7 @@ struct SidebarButton: View {
 }
 
 extension AppState {
-    /// The Server button's title: the model's name while one starts, runs or stops, the word
-    /// Server while none does, Downloading while a download comes. It names the model without the
-    /// variant that tells installed variants apart, which the button's help and the Server give,
-    /// so the toolbar stays short. It holds no figure that changes
-    /// while it shows, as a step, a speed or a percentage would: the toolbar lays its items out
-    /// again at each change of its width, and moves the buttons beside it. The indicator shows a
-    /// start and a download's progress; the button's help says the step and the percentage, the
-    /// Server and the menu bar's panel the speed.
+    /// Holds no figure that changes while it shows: the toolbar lays out again at each change of width.
     var serverTitle: String {
         if installer.running {
             return switch installer.work {
@@ -299,9 +275,6 @@ extension AppState {
     }
 }
 
-/// The Server, at the toolbar's end: a light and the model that runs, or the word Server while
-/// none does; a spinner while one starts, the download's ring while one comes. It opens the
-/// Server, and shows picked while the Server shows, as the switch's segments do.
 struct ServerButton: View {
     @Environment(AppState.self) private var state
     @Environment(\.colorScheme) private var colorScheme
@@ -312,8 +285,7 @@ struct ServerButton: View {
             HStack(spacing: 7) {
                 indicator
                     .frame(width: 12, height: 12)
-                // Cut at its end: a name cut in its middle keeps its first and last words and cuts
-                // the model away ("DeepSeek-…-4bit-DWQ").
+                // Cut at its end: a middle cut takes the model's name away.
                 Text(state.serverTitle)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -358,12 +330,10 @@ struct ServerButton: View {
 }
 
 extension Capsule {
-    /// The well the switch's segments and the Server's button sit in.
     static func track(_ scheme: ColorScheme) -> some View {
         Capsule().fill(.primary.opacity(scheme == .dark ? 0.08 : 0.06))
     }
 
-    /// The pill under what is picked.
     static func pill(_ scheme: ColorScheme) -> some View {
         Capsule()
             .fill(scheme == .dark ? AnyShapeStyle(.white.opacity(0.16)) : AnyShapeStyle(.white))
@@ -371,8 +341,6 @@ extension Capsule {
     }
 }
 
-/// The Server button's light: the mark's color while a model runs, fainter while it sleeps, red
-/// where it failed, gray while none runs.
 struct Light: View {
     var color = Color.splash
 
@@ -381,8 +349,7 @@ struct Light: View {
     }
 }
 
-/// A figure of the engine's: its value large, its unit beside it, what it is under it; a dash
-/// before there is one. The value changes in place.
+/// A figure of the engine's, its unit beside it and its caption under it; a dash before there is one.
 struct Figure: View {
     let value: String?
     var unit: String?
@@ -397,8 +364,7 @@ struct Figure: View {
                     .font(.system(size: compact ? 15 : 22, weight: .medium))
                     .foregroundStyle(value == nil ? .tertiary : .primary)
                     .monospacedDigit()
-                    // In place: a rolling or fading figure is redrawn on the CPU in every frame
-                    // of its animation, some 35 frames a poll.
+                    // A rolling or fading figure is redrawn on the CPU in every frame of its animation.
                     .contentTransition(.identity)
                 if let unit, value != nil {
                     Text(unit).font(compact ? .subheadline : .callout).foregroundStyle(.secondary)
@@ -414,8 +380,7 @@ struct Figure: View {
 }
 
 enum Format {
-    /// Decimal units, as Finder counts: 120 MB, 6.7 GB, 21 GB. Whole GB from 10 GB up, so a
-    /// model's size reads the same everywhere.
+    /// Decimal units, as Finder counts: 120 MB, 6.7 GB, 21 GB.
     static func size(_ bytes: Int64) -> String {
         let gigabytes = Double(bytes) / 1e9
         guard gigabytes >= 1 else { return bytes.formatted(.byteCount(style: .file)) }
@@ -424,20 +389,17 @@ enum Format {
 
     static func gigabytes(_ count: Int) -> Int64 { Int64(count) * 1_000_000_000 }
 
-    /// Memory in binary units, as Apple sells a Mac's and the memory limit counts it: 512 MB,
-    /// 16 GB for 16 GiB, 17.2 GB.
+    /// Binary units, as Apple sells a Mac's memory: 512 MB, 16 GB for 16 GiB.
     static func memory(_ bytes: Int64) -> String {
         let gigabytes = Double(bytes) / Double(1 << 30)
         guard gigabytes >= 1 else { return bytes.formatted(.byteCount(style: .memory)) }
         return "\(gigabytes.formatted(.number.precision(.fractionLength(0...1)))) GB"
     }
 
-    /// A count in a few figures: 950, 12K, 3.4M.
     static func count(_ value: Int) -> String {
         value.formatted(.number.notation(.compactName))
     }
 
-    /// A figure with no fraction: 37, 1,204.
     static func whole(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(0)))
     }
@@ -450,13 +412,13 @@ enum Format {
             : ((milliseconds / 1000).formatted(.number.precision(.fractionLength(1))), "s")
     }
 
-    /// A figure and its unit, as `size` and `memory` say it: 4.3 and GB.
+    /// Splits what `size` and `memory` say: 4.3 and GB.
     static func parts(_ text: String) -> (String, String?) {
         guard let space = text.lastIndex(of: " ") else { return (text, nil) }
         return (String(text[..<space]), String(text[text.index(after: space)...]))
     }
 
-    /// A while, as the chat says it: 9.8s, 24s, 1m 24s.
+    /// 9.8s, 24s, 1m 24s.
     static func seconds(_ seconds: Double) -> String {
         // Rounded first, so that 9.96 s reads 10s.
         let tenths = (seconds * 10).rounded() / 10

@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Restart one installation's installer as a release checks it
-(docs/validate.md, Release check).
-
-`prepare` runs with the Hub, then three restarts must each start the same
-installation within RESTART_SECONDS without writing to a Hub cache:
-HF_HUB_OFFLINE=1, a Hub that refuses connections, and an empty HF_HUB_CACHE.
-`verify --full` then hashes every source file.
-"""
+"""Restart one installation's installer as the release check does (docs/validate.md)."""
 
 from __future__ import annotations
 
@@ -22,10 +15,10 @@ sys.path.insert(0, str(ROOT))
 
 from install import hub, models  # noqa: E402
 
-# The installer's 5 s Hub request (hub.HUB_TIMEOUT) and its own start.
+# Covers the installer's own Hub request timeout (hub.HUB_TIMEOUT).
 RESTART_SECONDS = 10
 UNREACHABLE_HUB = "http://127.0.0.1:9"
-# Each run's Hub, whatever the caller's HF_HUB_OFFLINE says.
+# Overrides the caller's HF_HUB_OFFLINE.
 ONLINE = {"HF_HUB_OFFLINE": "0"}
 
 
@@ -34,8 +27,7 @@ class RestartFailure(RuntimeError):
 
 
 def run_installer(arguments, environment, timeout=None):
-    """install/models.py's exit status and output with arguments, in this
-    environment with environment's variables added."""
+    """The exit status (None on timeout) and output of install/models.py."""
     try:
         result = subprocess.run(
             [sys.executable, str(ROOT / "install/models.py"), *arguments],
@@ -51,9 +43,7 @@ def run_installer(arguments, environment, timeout=None):
 
 
 def hub_files(cache: Path, repositories):
-    """Every downloaded file and snapshot link of the repositories in a Hub
-    cache, with its modification time; the installer's references to them
-    are not downloads."""
+    """Modification times of the repositories' downloads, by path."""
     return {
         path: path.lstat().st_mtime_ns
         for repository in repositories
@@ -63,7 +53,6 @@ def hub_files(cache: Path, repositories):
 
 
 def installer(run, arguments, command, environment):
-    """Run the installer command; fail unless it exits 0."""
     status, output = run([*arguments, *command], environment)
     print(output, end="", flush=True)
     if status != 0:
@@ -83,8 +72,7 @@ def restart(run, arguments, name, environment, expected):
 
 
 def check(arguments, run=run_installer, hub_cache=None):
-    """Run the installer with arguments, the --model and source options of
-    one installation, as a release checks it."""
+    """Check one installation, given by its --model and source options."""
     options = models.parse_args([*arguments, "link"])
     selection = models.Selection.of(
         options.models,
@@ -102,7 +90,7 @@ def check(arguments, run=run_installer, hub_cache=None):
     installed = selection.link.resolve()
     sources = models.read_json(installed / "model.json")["sources"]
     target = sources["target"]
-    # A local draft directory is no Hub repository.
+    # A local draft directory has no revision.
     repositories = [s["repo"] for s in sources.values() if s["revision"]]
     started = f"Splash model {selection.model} is already installed in {selection.link}"
     # A commit revision starts without asking the Hub.

@@ -7,6 +7,7 @@
 #include "Checked.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
+#include "TestRegistry.hpp"
 #include "engine/CacheDirectory.hpp"
 #include "engine/DiskSpace.hpp"
 #include "model/SlotFile.hpp"
@@ -22,7 +23,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,6 +37,8 @@ using splash::test::require;
 
 namespace {
 
+constexpr std::string_view testArea = "disk-space";
+
 constexpr uint64_t kMiB = uint64_t{1} << 20;
 constexpr uint64_t kGiB = uint64_t{1} << 30;
 constexpr uint64_t kQuota = 32 * kGiB;
@@ -45,6 +47,11 @@ constexpr bool kAutomatic = true, kSize = false;
 
 DiskVolume localVolume(uint64_t availableBytes, uint64_t sizeBytes = 1000 * kGiB) {
   return {"/Volumes/Test", availableBytes, sizeBytes, true};
+}
+
+// The automatic tier's limit on such a volume, whose floor is 10 GiB.
+uint64_t automaticLimit(uint64_t quotaBytes, uint64_t availableBytes, uint64_t heldBytes) {
+  return volumeLimitBytes(quotaBytes, localVolume(availableBytes), heldBytes, kAutomatic);
 }
 
 // A tier's reader of its volume that reads `volume` at every measure, so the
@@ -75,7 +82,7 @@ const std::shared_ptr<model::SsdReaders> &readers() {
 }
 
 // A measure that waits for the reading it asks for, as a tier's first does;
-// the engine's never waits (testAStalledVolumeDoesNotHoldTheMeasure).
+// the engine's never waits (AStalledVolumeDoesNotHoldTheMeasure).
 void measureNow(DiskSpace &space) {
   space.measure();
   space.finishReading();
@@ -83,32 +90,31 @@ void measureNow(DiskSpace &space) {
 
 // The floor is 10 GiB, or 5% of a volume under 200 GiB; the automatic limit is a quarter of the
 // room beyond it, capped by the quota.
-void testTheRule() {
+TEST(TheRule) {
   require(diskFloorBytes(1000 * kGiB) == 10 * kGiB && diskFloorBytes(100 * kGiB) == 5 * kGiB &&
               diskFloorBytes(12 * kGiB) == 12 * kGiB / 20,
           "the floor is not 10 GiB or 5% of a small volume");
-  const uint64_t floor = 10 * kGiB;
-  require(diskLimitBytes(kQuota, 50 * kGiB, 0, floor) == 10 * kGiB &&
-              diskLimitBytes(kQuota, 42 * kGiB, 8 * kGiB, floor) == 10 * kGiB,
+  require(automaticLimit(kQuota, 50 * kGiB, 0) == 10 * kGiB &&
+              automaticLimit(kQuota, 42 * kGiB, 8 * kGiB) == 10 * kGiB,
           "the tier's own blocks moved its limit");
-  require(diskLimitBytes(kQuota, 500 * kGiB, 0, floor) == kQuota &&
-              diskLimitBytes(5 * kGiB, 500 * kGiB, 0, floor) == 5 * kGiB,
+  require(automaticLimit(kQuota, 500 * kGiB, 0) == kQuota &&
+              automaticLimit(5 * kGiB, 500 * kGiB, 0) == 5 * kGiB,
           "the limit passed the quota");
-  require(!diskLimitBytes(kQuota, 9 * kGiB, 0, floor) &&
-              diskLimitBytes(kQuota, 9 * kGiB, 3 * kGiB, floor) == kGiB / 2,
+  require(!automaticLimit(kQuota, 9 * kGiB, 0) &&
+              automaticLimit(kQuota, 9 * kGiB, 3 * kGiB) == kGiB / 2,
           "the limit below the floor is not what the tier holds beyond it");
 }
 
 // Automatic tiers sharing a volume settle at (available - floor) / (tiers + 3) each, above the
 // floor.
-void testTiersOnOneVolumeConverge() {
+TEST(TiersOnOneVolumeConverge) {
   const uint64_t floor = 10 * kGiB, before = 100 * kGiB;
   for (uint32_t tiers = 1; tiers <= 4; ++tiers) {
     std::vector<uint64_t> held(tiers, 0);
     uint64_t available = before;
     for (uint32_t round = 0; round < 200; ++round) {
       for (uint64_t &tier : held) {
-        const uint64_t limit = diskLimitBytes(kQuota, available, tier, floor);
+        const uint64_t limit = automaticLimit(kQuota, available, tier);
         available = available + tier - limit;
         tier = limit;
         require(available > floor, "tiers on one volume took it below the floor");
@@ -122,17 +128,16 @@ void testTiersOnOneVolumeConverge() {
 }
 
 // Blocks a snapshot keeps cost an automatic tier at most a third more than it first freed.
-void testSnapshotCostsAtMostAThird() {
-  const uint64_t floor = 10 * kGiB;
+TEST(SnapshotCostsAtMostAThird) {
   uint64_t available = 50 * kGiB, held = 0;
-  held = diskLimitBytes(kQuota, available, held, floor);
+  held = automaticLimit(kQuota, available, held);
   available -= held;
   // Something else takes 20 GiB.
   available -= 20 * kGiB;
   const uint64_t start = held;
   uint64_t firstFreed = 0;
   for (uint32_t measure = 0; measure < 64; ++measure) {
-    const uint64_t limit = diskLimitBytes(kQuota, available, held, floor);
+    const uint64_t limit = automaticLimit(kQuota, available, held);
     if (limit >= held)
       break;
     if (!firstFreed)
@@ -145,16 +150,13 @@ void testSnapshotCostsAtMostAThird() {
 
 // Active KV may take all the room beyond the floor, up to the quota, while cached copies keep a
 // quarter of it.
-void testActiveKvTakesTheRoom() {
-  const uint64_t floor = 10 * kGiB;
-  require(diskActiveLimitBytes(kQuota, 30 * kGiB, 0, floor) == 20 * kGiB &&
-              diskActiveLimitBytes(kQuota, 22 * kGiB, 8 * kGiB, floor) == 20 * kGiB &&
-              diskActiveLimitBytes(kQuota, 500 * kGiB, 0, floor) == kQuota &&
-              !diskActiveLimitBytes(kQuota, 9 * kGiB, 0, floor),
-          "the active limit is not the room beyond the floor, at most the quota");
-  require(volumeActiveLimitBytes(kQuota, localVolume(16 * kGiB, 460 * kGiB), 0) == 6 * kGiB &&
-              volumeActiveLimitBytes(kQuota, DiskVolume{"/Volumes/Share", kGiB, 1000 * kGiB, false}, 0) == kQuota &&
-              volumeActiveLimitBytes(kQuota, std::nullopt, 0) == kQuota,
+TEST(ActiveKvTakesTheRoom) {
+  require(volumeLimitBytes(kQuota, localVolume(16 * kGiB, 460 * kGiB), 0) == 6 * kGiB &&
+              volumeLimitBytes(kQuota, localVolume(22 * kGiB), 8 * kGiB) == 20 * kGiB &&
+              volumeLimitBytes(kQuota, localVolume(500 * kGiB), 0) == kQuota &&
+              !volumeLimitBytes(kQuota, localVolume(9 * kGiB), 0) &&
+              volumeLimitBytes(kQuota, DiskVolume{"/Volumes/Share", kGiB, 1000 * kGiB, false}, 0) == kQuota &&
+              volumeLimitBytes(kQuota, std::nullopt, 0) == kQuota,
           "a volume's active limit is not its room, or the quota off a volume the tier follows");
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
   auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget);
@@ -171,7 +173,7 @@ void testActiveKvTakesTheRoom() {
   measureNow(space);
   require(budget->activeLimitBytes() == kQuota && budget->limitBytes() == kQuota,
           "a volume the tier does not follow did not leave both limits at the quota");
-  const std::shared_ptr<model::SlotFile::Slot> held = file->acquire(kHostPageBytes);
+  const std::shared_ptr<model::SlotFile::Slot> held = file->acquire();
   volume.set(localVolume(100 * kGiB));
   for (int write = 0; write < 2; ++write) {
     budget->reportFull();
@@ -183,7 +185,7 @@ void testActiveKvTakesTheRoom() {
 
 // A --max-cache-disk size is held as given while the volume has room beyond the floor, else that
 // room; auto holds a quarter, at most 32 GiB.
-void testSizeIsHeldAsGiven() {
+TEST(SizeIsHeldAsGiven) {
   const uint64_t size = 500 * kGiB, floor = 10 * kGiB;
   auto automaticBudget = std::make_shared<model::DiskBudget>(kAutomaticCacheDiskBytes);
   auto sizeBudget = std::make_shared<model::DiskBudget>(size);
@@ -193,14 +195,14 @@ void testSizeIsHeldAsGiven() {
                       readers());
   DiskSpace sized(sizeBudget, kSize, {std::make_shared<model::SlotFile>(kHostPageBytes, sizeBudget)},
                   volume.reader(), readers());
-  for (const auto [available, automaticLimit, sizeLimit] :
+  for (const auto [available, autoLimit, sizeLimit] :
        {std::array{floor + 7308 * kGiB / 10, kAutomaticCacheDiskBytes, size},
         std::array{floor + 72 * kGiB, 18 * kGiB, 72 * kGiB},
         std::array{9 * kGiB, uint64_t{0}, uint64_t{0}}}) {
     volume.set(localVolume(available, 2000 * kGiB));
     measureNow(automatic);
     measureNow(sized);
-    require(automatic.heldBytes() == 0 && automaticBudget->limitBytes() == automaticLimit,
+    require(automatic.heldBytes() == 0 && automaticBudget->limitBytes() == autoLimit,
             "auto's limit is not a quarter of its volume's room, at most 32 GiB");
     require(sized.heldBytes() == 0 && sizeBudget->limitBytes() == sizeLimit &&
                 sizeBudget->activeLimitBytes() == sizeLimit,
@@ -211,7 +213,7 @@ void testSizeIsHeldAsGiven() {
 
 // The automatic tier turns on only on a local volume whose limit holds the
 // minimum, the tier's own blocks counted.
-void testAutomaticStart() {
+TEST(AutomaticStart) {
   const uint64_t minimum = 2 * 153 * kMiB + kGiB;
   require(automaticDiskRefusal(std::nullopt, 0, minimum)->find("cannot be measured") !=
               std::string::npos,
@@ -232,7 +234,7 @@ void testAutomaticStart() {
 
 // Measuring real files on the temporary directory's volume sets the limit by the rule; a full-volume
 // write lowers it only when the volume shows no room.
-void testMeasureOfRealFiles() {
+TEST(MeasureOfRealFiles) {
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
   auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget);
   const TestVolume measured(volumeOf(std::filesystem::temp_directory_path()));
@@ -242,10 +244,9 @@ void testMeasureOfRealFiles() {
               budget->volumeAvailableBytes() == volume->availableBytes,
           "the temporary directory's volume was not measured");
   require(budget->limitBytes() ==
-              diskLimitBytes(kQuota, volume->availableBytes,
-                             space.heldBytes(), diskFloorBytes(volume->sizeBytes)),
+              volumeLimitBytes(kQuota, volume, space.heldBytes(), kAutomatic),
           "the limit is not the rule's of what the measure read");
-  require(budget->admits() && !budget->writeBudgetBytes() && !budget->admitsAgainAt(),
+  require(budget->admits() && !budget->writeBudgetBytes(),
           "a measure set a write budget nobody asked for");
 
   budget->reportFull();
@@ -256,8 +257,8 @@ void testMeasureOfRealFiles() {
           "a full volume stopped the files or kept the limit");
   measured.set(localVolume(100 * kGiB));
   measureNow(space);
-  std::vector<std::shared_ptr<model::SlotFile::Slot>> slots{file->acquire(kHostPageBytes),
-                                                            file->acquire(kHostPageBytes)};
+  std::vector<std::shared_ptr<model::SlotFile::Slot>> slots{file->acquire(),
+                                                            file->acquire()};
   const uint64_t ruled = budget->limitBytes();
   budget->reportFull();
   measureNow(space);
@@ -266,14 +267,14 @@ void testMeasureOfRealFiles() {
   budget->reportFull();
   measureNow(space);
   require(file->writable() && !budget->writesStopped() &&
-              budget->limitBytes() == 2 * kHostPageBytes && !file->acquire(kHostPageBytes),
+              budget->limitBytes() == 2 * kHostPageBytes && !file->acquire(),
           "a second write that found the volume full while it shows room did not keep the tier "
           "within what it held");
   measured.set(localVolume(500 * kGiB));
   measureNow(space);
   slots.pop_back();
-  slots.push_back(file->acquire(kHostPageBytes));
-  require(budget->limitBytes() == 2 * kHostPageBytes && slots.back() && !file->acquire(kHostPageBytes),
+  slots.push_back(file->acquire());
+  require(budget->limitBytes() == 2 * kHostPageBytes && slots.back() && !file->acquire(),
           "the tier did not replace within what it held, or grew past it");
   slots.pop_back();
   budget->reportFull();
@@ -289,7 +290,7 @@ void testMeasureOfRealFiles() {
   DiskSpace network(other, kSize, {shared}, reads(share), readers());
   require(!network.followed() && other->limitBytes() == 5 * kGiB,
           "a network volume's free space set the limit");
-  const std::shared_ptr<model::SlotFile::Slot> held = shared->acquire(kHostPageBytes);
+  const std::shared_ptr<model::SlotFile::Slot> held = shared->acquire();
   other->reportFull();
   measureNow(network);
   require(other->limitBytes() == 5 * kGiB,
@@ -301,32 +302,30 @@ void testMeasureOfRealFiles() {
 }
 
 // What a tier's files hold on their volume, which every measure reads and the limit's rule counts
-// as the tier's, is what its slots count of the quota and their records: a quota filled with
-// payloads a quarter of a slot long holds four times as many as its slots, on no more blocks.
-void testFilesHoldWhatTheirSlotsCount() {
+// as the tier's, is what its slots count of the quota and their records.
+TEST(FilesHoldWhatTheirSlotsCount) {
   const test::TemporaryDirectory directory("splash-disk-space-held");
   constexpr uint64_t quota = 8 * kMiB;
   auto budget = std::make_shared<model::DiskBudget>(quota);
   auto file = std::make_shared<model::SlotFile>(
       kMiB, budget,
-      model::SlotFile::Persistence{directory.path() / "kv.slots", directory.path() / "kv.records", {}, 8});
+      model::SlotFile::Persistence{directory.path() / "kv.slots", directory.path() / "kv.records", {}, {}, 8});
   file->finishAdoption();
   DiskSpace space(budget, kSize, {file}, reads(localVolume(500 * kGiB)), readers());
-  const std::vector<std::byte> payload(kMiB / 4, std::byte{1});
-  require(file->quotaBytesFor(payload.size()) == kMiB / 4, "a slot does not count its payload's host pages");
+  const std::vector<std::byte> payload(kMiB, std::byte{1});
   std::vector<std::shared_ptr<model::SlotFile::Slot>> slots;
-  for (auto slot = file->acquire(payload.size()); slot; slot = file->acquire(payload.size())) {
+  for (auto slot = file->acquire(); slot; slot = file->acquire()) {
     require(file->write(slot, {payload}, {})->wait(), "the tier could not write within its quota");
     slots.push_back(std::move(slot));
   }
-  require(file->synchronize({})->wait(), "the tier's file did not synchronize");
+  require(file->synchronize()->wait(), "the tier's file did not synchronize");
   measureNow(space);
   // The files hold what the slots count, and the records a header's block and a block of 32
   // records; their blocks, which the tier counts, hold at least that, and for a while APFS's can
   // hold more (test::dataBytes).
   const uint64_t data =
       test::dataBytes(directory.path() / "kv.slots") + test::dataBytes(directory.path() / "kv.records");
-  require(slots.size() == 32 && budget->usedBytes() == quota && data >= quota && data <= quota + kHostPageBytes &&
+  require(slots.size() == 8 && budget->usedBytes() == quota && data >= quota && data <= quota + kHostPageBytes &&
               space.heldBytes() >= data,
           "the tier's files hold other than what its slots count on the volume");
   file->seal();
@@ -356,7 +355,7 @@ std::vector<CacheDirectory::Idle> otherCaches(const std::filesystem::path &root)
 
 // Other caches nobody holds in a persistent root count against the limit and go first, oldest
 // first.
-void testOtherCachesGoFirst() {
+TEST(OtherCachesGoFirst) {
   const test::TemporaryDirectory root("splash-disk-space-root");
   const std::vector<CacheDirectory::Idle> others = otherCaches(root.path());
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
@@ -379,7 +378,7 @@ void testOtherCachesGoFirst() {
 }
 
 // Another cache removed by someone else stops counting at the next measure.
-void testRemovedCachesStopCounting() {
+TEST(RemovedCachesStopCounting) {
   const test::TemporaryDirectory root("splash-disk-space-root");
   const std::vector<CacheDirectory::Idle> others = otherCaches(root.path());
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
@@ -394,7 +393,7 @@ void testRemovedCachesStopCounting() {
 
 // The tier growing within the quota makes them go as well, on a volume
 // whose free space the tier follows or on one it does not.
-void testOtherCachesGoAsTheTierGrows() {
+TEST(OtherCachesGoAsTheTierGrows) {
   for (const bool local : {true, false}) {
     const test::TemporaryDirectory root("splash-disk-space-root");
     const std::vector<CacheDirectory::Idle> others = otherCaches(root.path());
@@ -408,7 +407,7 @@ void testOtherCachesGoAsTheTierGrows() {
     const std::vector<std::byte> payload(kMiB, std::byte{1});
     std::vector<std::shared_ptr<model::SlotFile::Slot>> slots;
     const auto grow = [&] {
-      slots.push_back(file->acquire(payload.size()));
+      slots.push_back(file->acquire());
       require(slots.back() && file->write(slots.back(), {payload}, {})->wait(),
               "the tier could not write within its limit");
       measureNow(space);
@@ -429,7 +428,7 @@ void testOtherCachesGoAsTheTierGrows() {
 // A cache another server holds as the tier starts is that server's to count;
 // once the server lets it go, it counts, and goes as the tier grows past the
 // root's limit.
-void testCachesLeftLaterCount() {
+TEST(CachesLeftLaterCount) {
   const test::TemporaryDirectory root("splash-disk-space-root");
   auto server = CacheDirectory::open(root.path(), std::string(CacheDirectory::kNamespaceDigits, 'a'),
                                      std::chrono::milliseconds(0));
@@ -444,7 +443,7 @@ void testCachesLeftLaterCount() {
   require(space.othersBytes() >= kMiB && std::filesystem::exists(held),
           "a cache its server left did not count, or went while the root held less than its limit");
   const std::vector<std::byte> payload(kMiB, std::byte{1});
-  const std::shared_ptr<model::SlotFile::Slot> slot = file->acquire(payload.size());
+  const std::shared_ptr<model::SlotFile::Slot> slot = file->acquire();
   require(slot && file->write(slot, {payload}, {})->wait(), "the tier could not write within its limit");
   measureNow(space);
   require(!std::filesystem::exists(held) && !space.othersBytes(),
@@ -454,7 +453,7 @@ void testCachesLeftLaterCount() {
 // A cache someone takes back is theirs to count while they hold it, as the
 // tier grows; once they let it go again, it counts, and the root keeps within
 // its limit, the cache used longest ago going first.
-void testCachesTakenBackCountAgain() {
+TEST(CachesTakenBackCountAgain) {
   const test::TemporaryDirectory root("splash-disk-space-root");
   const std::vector<CacheDirectory::Idle> others = otherCaches(root.path());
   auto budget = std::make_shared<model::DiskBudget>(others[0].bytes + others[1].bytes + kMiB / 2);
@@ -463,7 +462,7 @@ void testCachesTakenBackCountAgain() {
   auto server =
       CacheDirectory::open(root.path(), others[0].path.filename().string(), std::chrono::milliseconds(0));
   const std::vector<std::byte> payload(kMiB, std::byte{1});
-  const std::shared_ptr<model::SlotFile::Slot> slot = file->acquire(payload.size());
+  const std::shared_ptr<model::SlotFile::Slot> slot = file->acquire();
   require(slot && file->write(slot, {payload}, {})->wait(), "the tier could not write within its limit");
   measureNow(space);
   require(space.othersBytes() == others[1].bytes && std::filesystem::exists(others[1].path / "kv.slots"),
@@ -521,14 +520,14 @@ private:
 // answer landed sets them from it. A write's report of a full volume waits
 // for no measure while a reading is under way, and for one each time a
 // reading landed until the one asked for after it did.
-void testAStalledVolumeDoesNotHoldTheMeasure() {
+TEST(AStalledVolumeDoesNotHoldTheMeasure) {
   using namespace std::chrono;
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
   auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget);
   const StalledVolume volume;
   DiskSpace space(budget, kAutomatic, {file}, volume.reader(), readers());
   const uint64_t before = budget->limitBytes();
-  require(before == diskLimitBytes(kQuota, 100 * kGiB, space.heldBytes(), diskFloorBytes(1000 * kGiB)),
+  require(before == automaticLimit(kQuota, 100 * kGiB, space.heldBytes()),
           "the tier did not start with the limit of the volume it read");
 
   // The volume fills and stops answering. Unless the test lets it go first,
@@ -568,25 +567,4 @@ void testAStalledVolumeDoesNotHoldTheMeasure() {
 
 } // namespace
 
-int main() {
-  try {
-    testTheRule();
-    testActiveKvTakesTheRoom();
-    testSizeIsHeldAsGiven();
-    testTiersOnOneVolumeConverge();
-    testSnapshotCostsAtMostAThird();
-    testAutomaticStart();
-    testMeasureOfRealFiles();
-    testFilesHoldWhatTheirSlotsCount();
-    testOtherCachesGoFirst();
-    testRemovedCachesStopCounting();
-    testOtherCachesGoAsTheTierGrows();
-    testCachesLeftLaterCount();
-    testCachesTakenBackCountAgain();
-    testAStalledVolumeDoesNotHoldTheMeasure();
-    std::cout << "Disk space tests passed\n";
-  } catch (const std::exception &error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("disk-space", argc, argv); }

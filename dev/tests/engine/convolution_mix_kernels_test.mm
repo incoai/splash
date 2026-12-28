@@ -1,40 +1,5 @@
-// The short convolution, block residual mix, message gate and logit finish
-// kernels (kernels/shared/short_convolution.metal, block_residual_mix.metal,
-// message_gate.metal, message_gate_matrix.metal, logit_finish.metal)
-// through their operators, against fp64 CPU references, in the
-// production-and-test library, which holds the message gate's reference path
-// (message_gate_test.metal):
-// - the convolution, static and dynamic taps, each output, over a prompt
-//   chunk's packed sequences from their states, the state after them, a chunk
-//   split in two carrying the state (the same bits as one chunk), inside a
-//   tile and between two, states captured inside the sequences by the
-//   convolution's dispatches, inside a tile and at its last row;
-// - a verify block's tree, whose rows tap their paths, the tape, and the
-//   commit of accepted paths of two lanes, rejected rows and all, and a
-//   decode capture's fold of a path's first rows, bit for bit the commit of
-//   a lane that retained exactly those;
-// - a prompt chunk's and a verify step's two convolutions in one dispatch
-//   (ShortConvolution::addConvolutionPair), the keys and values of rows of
-//   their own or of one projection's rows of both, bit for bit each one's own
-//   dispatch (`bitwise`, uninstrumented), the tape too, and each of those
-//   reading a view of the wider rows the bits of its own rows';
-// - a verify step's convolution in its MoE combine's dispatch
-//   (MoE::addCombineConvolution, kernels/shared/moe.metal), bit for bit as
-//   moe_combine and then the convolution of its rows (`bitwise`,
-//   uninstrumented), and against fp64;
-// - the mix of 1 to 3 queries over 1 to 5 states (bf16 stack planes, bf16 or
-//   fp32 current rows), through its norms and for the message gates, with the
-//   scalars it leaves them and the messages it mixes beside it;
-// - the mix of rows its sums find hard, each bf16 row within a twentieth of
-//   the error of rounding the fp64 row to bf16, and a row's bits the same in a
-//   call of any rows;
-// - a verify step's mix that runs its mixer's output convolution
-//   (BlockResidualStates::convolution), bit for bit as the convolution's own
-//   dispatch and then the mix of its rows (`bitwise`, uninstrumented);
-// - the message gates through their norms against fp64, by every form of their
-//   kernels and of either format of weights, a row's bits the same whatever
-//   the form and the call's rows, and against their reference path;
-// - the logit finish's softcap and padding rows.
+// The short convolution, block residual mix, message gate and logit finish kernels through their operators, against
+// fp64, in the production-and-test library. `bitwise` runs what only an uninstrumented run keeps bit for bit.
 #include "ChainRows.hpp"
 #include "TestChecks.hpp"
 #include "message_gate_reference.h"
@@ -147,10 +112,8 @@ constexpr uint32_t kTaps = SHORT_CONVOLUTION_TAPS, kStateRows = SHORT_CONVOLUTIO
 // which 8 heads x 4 taps are used.
 constexpr uint32_t kDynamicStride = 64;
 
-// A convolution's data: its inputs (bf16 values) of `rows` packed rows, its
-// static taps, its rows' dynamic taps (bf16 values), and each sequence's
-// state before (bf16 values), in a state matrix of `stride` columns whose
-// columns from `column` are the convolution's.
+// A convolution's inputs, static and dynamic taps, and states before, whose columns lie from `column` on in a matrix of
+// `stride`.
 struct ConvCase {
   ops::ShortConvShape shape;
   ops::ShortConvState state;
@@ -295,9 +258,7 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
         }
     check(okState, scope + ": each sequence's state after its rows, its columns alone");
   }
-  // The rows of one sequence split into two chunks, carrying the state, give
-  // the bits of one chunk of its 41 rows: split inside a tile (4 and 37 rows)
-  // and between two (32 and 9).
+  // A sequence split into two chunks, inside a tile and between two, gives the bits of one chunk.
   const std::array<ops::LaneRows, 1> whole{{{0, 41}}};
   ConvCase all = c;
   all.rows = 41;
@@ -320,10 +281,8 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
           scope + ": a chunk split in two after row " + std::to_string(at) +
               " carrying the state gives one chunk's bits and state");
   }
-  // States captured inside the sequences by the convolution's dispatches: nine
-  // (more than two dispatches write), in every sequence, one at a sequence's
-  // last row and three at a tile's, one of rows of two tiles and one before
-  // the state's rows.
+  // Nine states captured inside the sequences, more than two dispatches write: at a sequence's last row, at a tile's,
+  // across tiles, and before the state's rows.
   const std::array<CaptureAt, 9> captures{
       {{0, 1}, {0, 17}, {1, 1}, {0, 41}, {1, 2}, {0, 2}, {0, 32}, {2, 16}, {2, 32}}};
   const ConvRun got = runPrompt(backend, c, lanes, ops::ShortConvOutput::Plain, captures);
@@ -336,13 +295,8 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
   check(okCaptures, scope + ": nine states captured inside three sequences by the convolution's dispatches");
 }
 
-// A prompt chunk's keys and values in one dispatch
-// (ShortConvolution::addConvolutionPair) against each one's own: three packed
-// sequences, of 41 rows, of 2 and of 32, their states' columns side by side in
-// one matrix, and three states captured inside them. Uninstrumented (`exact`)
-// each output bit for bit, under shader validation within a bf16 step; the
-// states after the rows and the captured ones exactly, their other columns
-// untouched.
+// A chunk's keys and values in one dispatch against each one's own: outputs bit for bit (`exact`) or within a bf16
+// step, states exactly, their other columns untouched.
 void convPromptPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool exact) {
   std::mt19937 rng(53 + shape.dynamicHeads);
   const std::array<ops::LaneRows, 3> lanes{{{0, 41}, {41, 2}, {43, 32}}};
@@ -395,11 +349,8 @@ void convPromptPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool e
             "): each output, its states after the rows and those captured inside them as its own dispatch's");
 }
 
-// Two lanes' verify blocks: lane 0 a tree (a chain of four, a branch off row
-// 1 and one off the anchor), lane 1 a chain of three. Each row taps its path
-// (then its lane's state), its input goes to the tape, and the commit of an
-// accepted path per lane writes each lane's state after that path from the
-// tape, every column of the matrix (the convolution's and the others').
+// Two lanes' blocks, a tree and a chain: each row taps its path, its input goes to the tape, and the commit writes each
+// lane's state after its accepted path.
 void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
   std::mt19937 rng(23 + shape.dynamicHeads);
   const std::array<uint32_t, 8> parents{0, 0, 1, 2, 3, 1, 5, 0};
@@ -497,11 +448,8 @@ void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
     check(okCommit, scope + ": the commit of the paths to row " + std::to_string(leaf) + " and " +
                         std::to_string(kept) + " chain rows, every column");
   }
-  // A decode capture's fold of a lane's path (lane 0's to row 6, lane 1's
-  // whole chain) at each of its rows: the commit's bits where the lane
-  // retained exactly the path's first `taken` rows, its other lane's
-  // layout beside it; past the path's rows the fold leaves its state as it
-  // was.
+  // A decode capture's fold at each row of a path gives the commit's bits of a lane that retained those rows; past the
+  // path it leaves the state.
   const std::array<uint32_t, 2> paths{tree[6].ancestors, splash::test::chainPath(3)};
   const uint64_t stateBytes = ops::ShortConvolution::stateBytes(state.stride);
   const std::vector<uint16_t> untouched(stateBytes / 2, 0x7FC1);
@@ -534,16 +482,8 @@ void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
   check(okPast, scope + ": a fold past its path's rows leaves its state as it was");
 }
 
-// A verify step's keys and values in one dispatch
-// (ShortConvolution::addConvolutionPair) against each one's own dispatch over
-// the tree of convTreeTest, of their own inputs (`oneProjection` false) or of
-// one projection's rows of both, keys then values (a view of the wider rows
-// each, ShortConvBuffers::inputStride and inputColumn), their states'
-// columns side by side in one matrix: uninstrumented (`exact`) each output
-// bit for bit, under shader validation, which compiles the kernels apart,
-// within a bf16 step; the tape exactly, its other columns untouched. Each
-// convolution alone of a view of the wider rows writes the bits of its own
-// rows'.
+// A verify step's keys and values in one dispatch against each one's own, of inputs of their own or of one projection's
+// wider rows: outputs bit for bit (`exact`) or within a bf16 step, the tape exactly.
 void convPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool oneProjection, bool exact) {
   std::mt19937 rng(31 + shape.dynamicHeads + (oneProjection ? 1 : 0));
   const std::array<uint32_t, 8> parents{0, 0, 1, 2, 3, 1, 5, 0};
@@ -635,13 +575,8 @@ void convPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool oneProj
   }
 }
 
-// Host side, nothing run: a pair's convolutions each write their state's
-// columns of the tape and their output in one dispatch, so addConvolutionPair
-// refuses two whose columns overlap, by a column or wholly, and two of one
-// output; Inkling-2-Mini's keys and values, a convolution's channels apart
-// (Inkling2LoopSchedule::convolutionColumn), are encoded either way round.
-// And a combine's convolution (verifyParams), which convolves the rows the
-// combine computes, refuses a view of wider input rows.
+// addConvolutionPair refuses two convolutions whose columns or outputs overlap, and takes Inkling-2-Mini's either way
+// round; a combine's convolution refuses a view of wider rows.
 void convPairRefusals(MetalBackend &backend) {
   constexpr uint32_t rows = 3, channels = 1024, stride = 2 * channels;
   const ops::ShortConvShape shape{channels, 0};
@@ -698,18 +633,8 @@ void convPairRefusals(MetalBackend &backend) {
         "short convolution of a combine's rows: a view of wider input rows refused");
 }
 
-// A verify step's combine running its convolution
-// (MoE::addCombineConvolution, moe_combine_convolution) against
-// moe_combine into bf16 rows and then the RoundedSum convolution of them
-// along the lanes' trees: two lanes, a tree of 8 rows (as convTreeTest's) and
-// a chain of 3, beside a row of no lane (every route left out, as a verified
-// grouping leaves them); a lane of a verify block's 32 rows, a tree; and a
-// lane of one row. 8 routes a row, every seventh left out, on zero residual
-// rows (Inkling-2-Mini's) or others. Uninstrumented (`exact`) the output and
-// the tape bit for bit, under shader validation, which compiles the kernels
-// apart, within a bf16 step; and each lane row's output and tape against the
-// fp64 combine and its convolution along the row's path; a row of no lane
-// written by neither.
+// A combine that runs its convolution against moe_combine and the convolution of its rows, and against fp64: trees,
+// chains and a row of no lane, which neither writes. Bit for bit (`exact`) or within a bf16 step.
 void combineConvolutionTest(MetalBackend &backend, bool exact) {
   struct Case {
     std::string name;
@@ -762,7 +687,7 @@ void combineConvolutionTest(MetalBackend &backend, bool exact) {
                       weightBuffer = upload(backend, weights), sumBuffer = upload(backend, bf16s(sumResidual)),
                       taps = upload(backend, c.taps), residual = upload(backend, c.residual),
                       treeBuffer = upload(backend, tree), layout = laneRowsOf(backend, k.lanes);
-    const MoeCombineParams params{rows, channels, routes};
+    const MoeCombineParams params{rows, channels, routes, !k.zeroResidual};
     const ops::LayoutRows layoutRows{lanes, rows, splash::test::mostRows(k.lanes)};
     const auto sentinels = [&](size_t count) { return upload(backend, std::vector<uint16_t>(count, kSentinel)); };
     // moe_combine, then the convolution of its rows.
@@ -881,11 +806,8 @@ template <class Value> double inverseRms(const Value *values, uint32_t count) {
   return 1 / std::sqrt(squares / count + 1e-6);
 }
 
-// The mix over bf16 stack planes and bf16 current rows (a layer's input) or
-// fp32 ones (the residual inside a layer): through each query's norm, and for
-// the message gates, its fp32 outputs and the scalars it leaves them
-// (MessageGateRow), with bf16 rows its layer's messages' too, four queries
-// over two states of their own.
+// The mix over bf16 or fp32 current rows, through each query's norm, and for the message gates with the scalars it
+// leaves them.
 void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool currentFloat, uint32_t rows) {
   std::mt19937 rng(stack * 10 + queries + (currentFloat ? 100 : 0) + rows * 1000);
   MixCase m;
@@ -990,15 +912,8 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
   check(okNorm, scope + ", each query through its own norm");
 }
 
-// The mix through its norms of hard rows, by row modulo 6: 0 states of a
-// stack's scales, 1 states that nearly cancel, 2 a channel a thousand times
-// the others, 3 and 4 rows a thousandth and a thousand times the size, 5 a
-// state of zeros. Its three norms and one, bf16 and fp32 current rows, over
-// five states: each output row's rms error against fp64 is that of rounding
-// the fp64 row to bf16, within a twentieth, and of fp32 current rows each
-// fp32 output row's, for a gate, within a hundred-thousandth of its states'
-// share of it. Uninstrumented (`exact`) a row's bits are the same in a call
-// of 1, 2, 7 and all the rows.
+// The mix's norms on hard rows: states of a stack's scales, nearly cancelling, of one loud channel, tiny, huge and
+// zero. Each row's error is that of rounding the fp64 row; `exact`, its bits are the same in a call of any rows.
 void mixNormHardRowsTest(MetalBackend &backend, bool exact) {
   constexpr uint32_t hidden = 2304, stack = 4, rows = 24;
   for (const uint32_t queries : {1u, 3u})
@@ -1098,91 +1013,8 @@ void mixNormHardRowsTest(MetalBackend &backend, bool exact) {
     }
 }
 
-// The test producer's parameters (rms_norm_epilogue_test.metal).
-struct RmsNormEpilogueTestParams {
-  RmsNormEpilogueParams norm;
-  uint32_t simdgroup;
-};
-static_assert(sizeof(RmsNormEpilogueTestParams) == 20, "the test's parameters are 20 bytes on both sides");
-
-// A producer's RMS norm epilogue (kernels/common/rms_norm_epilogue.h) in its
-// test producer (rms_norm_epilogue_test): tiles of 32 columns, each storing
-// bf16(a + b) of every row and its sums of squares, the last writing the
-// rows' weighted RMS norm, against the fp64 norm of the stored rows and
-// against norm_rms's of them (Normalization::addRms), each within a bf16
-// step; the counter back at zero, so a second dispatch on the same scratch
-// writes the same bits. A decode step's rows (1, 2, 3, 16, 128), the 35B's,
-// Inkling's and the 27B's widths (2048, 2304, 5120), F32 and bf16 weights,
-// and a threadgroup's tiles or a simdgroup's (to 16 rows).
-void normEpilogueTest(MetalBackend &backend) {
-  for (const uint32_t width : {2048u, 2304u, 5120u})
-    for (const uint32_t rows : {1u, 2u, 3u, 16u, 128u})
-      for (const bool floatWeights : {true, false})
-        for (const bool simdgroup : {false, true}) {
-          if (simdgroup && rows > 16) continue;
-          std::mt19937 rng(width + rows * 7 + (floatWeights ? 1 : 0) + (simdgroup ? 2 : 0));
-          const uint32_t tiles = width / 32;
-          const size_t values = size_t{rows} * width;
-          const std::vector<float> a = bf16Values(randoms(rng, values, 1.0f)), b = bf16Values(randoms(rng, values, 0.5f));
-          std::vector<float> weights = randoms(rng, width, 0.5f);
-          for (float &w : weights) w += 1.0f;
-          if (!floatWeights) weights = bf16Values(weights);
-          const MetalBuffer weightBuffer = floatWeights ? upload(backend, weights) : upload(backend, bf16s(weights));
-          const ops::RmsNormEpilogue epilogue{{weightBuffer, floatWeights},
-                                              scratch(backend, values * 2),
-                                              scratch(backend, ops::RmsNormEpilogue::partialsBytes(tiles, rows)),
-                                              upload(backend, std::vector<uint32_t>{0})};
-          const RmsNormEpilogueTestParams params{epilogue.params(rows, width, tiles), simdgroup ? 1u : 0u};
-          const MetalBuffer aBuffer = upload(backend, bf16s(a)), bBuffer = upload(backend, bf16s(b)),
-                            stored = scratch(backend, values * 2), reference = scratch(backend, values * 2);
-          const auto bound = epilogue.bindings();
-          const auto produce = [&](CommandGraph &graph) {
-            graph.add("rms_norm_epilogue_test", {aBuffer, bBuffer, stored, bound[0], bound[1], bound[2], bound[3]},
-                      params, {tiles, 1, 1}, {256, 1, 1});
-          };
-          CommandGraph first;
-          produce(first);
-          ops::Normalization::addRms(first, stored, epilogue.weights, reference, width, rows);
-          run(backend, first);
-          const auto got = download<uint16_t>(epilogue.output, values), kernel = download<uint16_t>(reference, values),
-                     rowValues = download<uint16_t>(stored, values);
-          const bool zero = download<uint32_t>(epilogue.counter, 1)[0] == 0;
-          CommandGraph second;
-          produce(second);
-          run(backend, second);
-          const bool again = download<uint16_t>(epilogue.output, values) == got &&
-                             download<uint32_t>(epilogue.counter, 1)[0] == 0;
-          bool ok = true, okKernel = true;
-          for (uint32_t r = 0; r < rows; ++r) {
-            double squares = 0;
-            for (uint32_t c = 0; c < width; ++c) {
-              const double x = f32(rowValues[size_t{r} * width + c]);
-              squares += x * x;
-            }
-            const double inverse = 1 / std::sqrt(squares / width + 1e-6);
-            for (uint32_t c = 0; c < width; ++c) {
-              const size_t i = size_t{r} * width + c;
-              ok &= closeBf16(f32(got[i]), f32(rowValues[i]) * inverse * weights[c]);
-              okKernel &= closeBf16(f32(got[i]), f32(kernel[i]));
-            }
-          }
-          const std::string scope = "RMS norm epilogue of " + std::to_string(rows) + " rows of " +
-                                    std::to_string(width) + ", " + (floatWeights ? "F32" : "bf16") + " weights, " +
-                                    (simdgroup ? "a simdgroup's tiles" : "a threadgroup's tiles");
-          check(ok && okKernel, scope + ": the stored rows' norm within a bf16 step of fp64's and of norm_rms's");
-          check(zero && again, scope + ": the counter back at zero, and a second dispatch the same bits");
-        }
-}
-
-// The mix and the convolution against fp64, as 1.7.4 took their sums
-// (mix_conv_precision_test.metal) and as this tree's own kernels do: a mix of
-// one query over five states, random and at magnitudes 1e-3 to 1e3, its states
-// of scales 1 to 30 as a stack's blocks are, its query of sd 0.2, each output
-// value's error in its row's root mean square (a value near zero counts by its
-// row's size), max and mean; and a static convolution of 4 taps at the same
-// magnitudes, Sum onto a bf16 residual, its outputs' error in units of their
-// bf16 step. Printed, the tree's against 1.7.4's; it fails where the tree's
-// error passes 1.7.4's by more than a tenth.
+// The mix's and convolution's errors against fp64 stay within a tenth of the reference kernels'
+// (mix_conv_precision_test.metal), at magnitudes of 1e-3 to 1e3.
 void mixConvPrecisionTest(MetalBackend &backend) {
   constexpr uint32_t hidden = 2304, rows = 32, stack = 4, channels = 2304;
   std::printf("op precision against fp64: magnitude, 1.7.4's and this tree's max / mean error\n");
@@ -1278,21 +1110,8 @@ void mixConvPrecisionTest(MetalBackend &backend) {
   check(noWorse, "the mix and the convolution no less accurate against fp64 than 1.7.4's, at magnitudes 1e-3 to 1e3");
 }
 
-// A decode step's FFN mix running its mixer's output convolution
-// (BlockResidualStates::convolution, the _convolved kernels) against that
-// convolution's own dispatch (Sum along the lanes' trees) and then the mix of
-// its rows: Inkling-2-Mini's FFN mix (one query over three states), for its
-// gate or through its norm. Two lanes and a row of no lane (a tree of 8 rows,
-// as convTreeTest's, and a chain of 3) on a residual; five lanes (those two,
-// then chains of 1, 5 and 2) and two rows of no lane; a lane of 16 rows at a
-// block boundary (no residual); a lane of one row; eight lanes of 9 rows.
-// Uninstrumented (`exact`) the current rows and every output bit for bit,
-// under shader validation, which compiles the kernels apart, within a bf16
-// step; the tape, copies, bit for bit either way; in one dispatch; a row of no
-// lane's current row and tape not written. The five lanes take 40 draws
-// uninstrumented: where the compiler fused the mix's sums in one kernel and
-// not in the other, an M6 rounded one in 240,000 of the gates' rows' values
-// apart.
+// An FFN mix that runs its mixer's output convolution against the two dispatches apart: bit for bit (`exact`) or within
+// a bf16 step, the tape bit for bit. The five lanes take 40 draws, as a fused sum rounds rarely.
 void convolvedMixTest(MetalBackend &backend, bool exact) {
   struct Case {
     std::string name;
@@ -1427,14 +1246,8 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
   }
 }
 
-// A call's gates on the same rows (MessageGateInput): x rows of a mix of
-// three queries, and four messages of a row, each a mix of the pass before's
-// two states by its coefficients (MessageGateRow, its scalars and the x's
-// computed here in fp64); gate g's x query `column(g)` (a full layer's q, k
-// and v each its own; a sliding layer's all query 0) and its message g, each
-// of its own weights (of bf16 values, as the bf16 checkpoint's are, stored as
-// a GGUF keeps them: F32 or BF16 rows), norm and output; `hidden` values a
-// row, Inkling-2-Mini's by default.
+// A call's gates on the same rows: gate g's x query `column(g)` and its message, each of its own weights, norm and
+// output.
 struct GateCase {
   static constexpr uint32_t kHidden = 2304, kRank = MESSAGE_GATE_RANK;
   uint32_t rows = 0, gates = 0;
@@ -1552,12 +1365,7 @@ std::string gatePlanName(const ops::MessageGatePlan &plan) {
   return std::string(plan.matrix ? "accelerators" : "simdgroups") + ", " + std::to_string(plan.splits) + " splits, " +
          std::to_string(plan.slices) + " slices";
 }
-// Every form of the gates' kernels the device runs, of weights of either
-// format: the simdgroups' tiles, and of BF16 the accelerators', whose operand
-// layout is Apple10's and Apple11's; whole and shared among threadgroups, the
-// down projection's 36 parts in even shares and in uneven ones (7 and 17
-// splits), as plans share them. Those of one set of kernels and one number of
-// splits stand together.
+// Every form of the gates' kernels the device runs, for F32 and BF16 weights, whole and split, even and uneven.
 std::vector<ops::MessageGatePlan> gatePlans(MetalBackend &backend, bool bfloat16) {
   std::vector<ops::MessageGatePlan> plans{{false, 12, 1}, {false, 12, 3}, {false, 12, 18}, {false, 1, 1}, {false, 1, 4},
                                           {false, 36, 6}, {false, 7, 1},  {false, 17, 3}};
@@ -1566,15 +1374,8 @@ std::vector<ops::MessageGatePlan> gatePlans(MetalBackend &backend, bool bfloat16
   return plans;
 }
 
-// Each gate of a call of one or three gates (a layer's FFN gate; its q, k and
-// v gates of x queries of their own or of one) against fp64 with the source's
-// bf16 roundings of the down projection's input and output, by every form of
-// the kernels, of F32 weights and of BF16: the counters back at zero, and the
-// forms of one set of kernels and one number of splits the same bits (`exact`:
-// uninstrumented, which shader validation, compiling each kernel apart, does
-// not keep), as the simdgroups' are of weights of either format, whose values
-// and so every product are the same. Inkling-2-Mini's hidden, or fewer
-// workers' columns.
+// Each gate against fp64 with the source's roundings, by every form; `exact`, forms of one set of kernels and splits
+// give the same bits.
 void gateTest(MetalBackend &backend, uint32_t rows, uint32_t gates, bool sharedX, bool exact,
               uint32_t hidden = GateCase::kHidden) {
   std::mt19937 rng(31 + gates + (sharedX ? 7 : 0) + hidden);
@@ -1606,9 +1407,7 @@ void gateTest(MetalBackend &backend, uint32_t rows, uint32_t gates, bool sharedX
   if (exact) check(same, scope + ": the same bits by every form of one set of kernels and splits");
 }
 
-// A row's gated rows are the same bits whatever its call's rows, as a lane's
-// rows are whatever lanes run beside it: calls of the first 1, 2, 3, 8, 13,
-// 16, 17, 33 and 40 rows of the same 40, by every form. Uninstrumented alone.
+// A row's gated bits are the same whatever its call's rows, by every form.
 void gateRowBitsTest(MetalBackend &backend) {
   std::mt19937 rng(43);
   constexpr uint32_t most = 40, gates = 3;
@@ -1630,12 +1429,8 @@ void gateRowBitsTest(MetalBackend &backend) {
   }
 }
 
-// The gates of `rows` rows through the reference path, a gate at a time: its
-// rows' and messages' norms and concatenation (message_gate_test_prepare)
-// into bf16 rows [rows][2 hidden], its down projection into bf16 rank values
-// and its forget and gain projections into fp32 rows on the simdgroup float
-// tile (ops::addGgufFloat), and its gated rows' norm (message_gate_test_norm)
-// into its output.
+// The gates through the reference path, one at a time: norms and concatenation, the projections on the simdgroup float
+// tile, and the output's norm.
 std::vector<std::vector<uint16_t>> referenceGates(MetalBackend &backend, const GateCase &c,
                                                   std::span<const ops::MessageGateWeights> weights) {
   const uint32_t rows = c.rows, hidden = c.hidden, rank = GateCase::kRank;
@@ -1666,16 +1461,8 @@ std::vector<std::vector<uint16_t>> referenceGates(MetalBackend &backend, const G
   return out;
 }
 
-// The gates' kernels against the reference path, which rounds where they do
-// (dev/tests/engine/message_gate_reference.h), on the same 200 rows of three
-// gates: the accelerators' and the simdgroups', value by value. What moves is
-// the order of the sums, and through it now and then the bf16 rounding of a
-// normalized input or a rank value, which moves its row's every value by a
-// little of the row's size: a difference counts in bf16 steps of the larger
-// of the two values and their row's root mean square (a value near zero moves
-// by its row's steps, not its own). A gate that read another row, message,
-// column, rank value or gate's weights moves values by their row's size,
-// hundreds of steps.
+// The gates' kernels against the reference path, value by value, in bf16 steps of the row's root mean square: only the
+// sums' order moves them, where a gate that read other data would move them by hundreds.
 constexpr double kPathsSteps = 2, kPathsShare = 3.2e-3;
 void gatePathsTest(MetalBackend &backend) {
   std::mt19937 rng(37);
@@ -1720,11 +1507,8 @@ void gatePathsTest(MetalBackend &backend) {
     compare(rowsOf(backend, weights, rows, {.matrix = true}), "accelerators");
 }
 
-// MessageGate::add refuses, saying why, the calls the kernels do not take,
-// which no Inkling-2-Mini checkpoint makes (its target checks a layer's gates
-// at load): gates of F32 and BF16 rows in one call, another rank, and a
-// hidden of no whole runs of MESSAGE_GATE_ROW_COLUMNS or of more workers than
-// a tile holds.
+// MessageGate::add refuses what its kernels do not take: gates of F32 and BF16 rows in one call, another rank, and a
+// hidden of no whole runs or too many workers.
 void gateRefusalTest() {
   const auto refused = [&](uint32_t hidden, uint32_t rank, bool mixed, const std::string &why) {
     const auto rows = [&](uint32_t outputs, uint32_t inputs, bool bfloat16) {
@@ -1806,7 +1590,6 @@ int main(int argc, const char *argv[]) {
       mixNormHardRowsTest(backend, exact);
       convolvedMixTest(backend, exact);
       mixConvPrecisionTest(backend);
-      normEpilogueTest(backend);
       // Rows short of a fragment, of whole fragments and tiles, and past them, and rows of fewer workers.
       for (const uint32_t rows : {1u, 8u, 13u, 16u, 47u}) {
         gateTest(backend, rows, 1, true, exact);

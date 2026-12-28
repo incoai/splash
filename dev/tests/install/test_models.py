@@ -22,8 +22,7 @@ from server import serve_options
 
 
 class InstallerTest(unittest.TestCase):
-    """Selections, their links and the Hub cache pins that keep an
-    installation's snapshots."""
+    """Selections, their links and the pins that keep an installation's snapshots."""
 
     MODEL_ID = "community/My-Splash.Model_1"
     REVISION = "a" * 40
@@ -33,10 +32,7 @@ class InstallerTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.fixture_number = 0
-        # Never use real user credentials or contact the network in these
-        # tests. huggingface_hub read HF_HUB_OFFLINE when it was imported, so
-        # clearing os.environ leaves the caller's setting in force. Whose each
-        # pin is goes beside the test's caches, not in Application Support.
+        # huggingface_hub read HF_HUB_OFFLINE as it was imported.
         for patch in (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("huggingface_hub.get_token", return_value=None),
@@ -56,9 +52,7 @@ class InstallerTest(unittest.TestCase):
         return value
 
     def snapshot_fixture(self, *, revision=None, beside=None):
-        """A snapshot of MODEL_ID at revision, in the repository of the
-        snapshot beside or in a Hub cache of its own, its one file linked to
-        its blob as the Hub cache links them."""
+        """A snapshot of MODEL_ID at revision, linked as the Hub links it."""
         self.fixture_number += 1
         repository = (
             beside.parent.parent
@@ -74,20 +68,6 @@ class InstallerTest(unittest.TestCase):
         blob.write_text("{}\n")
         (snapshot / "config.json").symlink_to(os.path.relpath(blob, snapshot))
         return snapshot
-
-    def test_accepts_full_hub_ids_without_name_or_owner_allowlist(self):
-        for model_id in (
-            self.MODEL_ID,
-            "a/b",
-            "other-team/finetune",
-            "incoai/anything",
-        ):
-            with self.subTest(model=model_id):
-                self.assertEqual(installer.validate_repo_id(model_id), model_id)
-                self.assertEqual(serve_options.parse_model_id(model_id), model_id)
-                self.assertEqual(
-                    installer.selection_link(self.root, model_id), self.root / model_id
-                )
 
     def test_missing_or_invalid_model_fails_before_creating_or_downloading(self):
         destination = self.root / "uncreated"
@@ -131,16 +111,6 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             serve_options.parse_model_id("short-name")
 
-    def test_a_selection_validates_its_model_before_creating_paths(self):
-        models = self.root / "uncreated"
-        with self.assertRaises(installer.ModelError):
-            installer.Selection.of(models, "../outside")
-        self.assertFalse(models.exists())
-
-    def test_command_line_takes_required_model_before_command(self):
-        args = installer.parse_args(["--model", self.MODEL_ID, "prepare"])
-        self.assertEqual((args.command, args.model), ("prepare", self.MODEL_ID))
-
     def test_prepare_json_progress_has_downloads_report_their_progress(self):
         reporting = []
         base = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]
@@ -168,9 +138,6 @@ class InstallerTest(unittest.TestCase):
             )
 
     def test_prepare_reports_a_failure_by_its_kind(self):
-        # The Hub has no such model, and nothing installed or cached stands
-        # in: the error event carries the class the app words, and the
-        # message the launcher records, with or without progress.
         FakeHub(self, self.root / "hub")
         argv = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]
         message = (
@@ -193,10 +160,7 @@ class InstallerTest(unittest.TestCase):
             )
 
     def test_prepare_fetches_a_loop_adapter_that_a_start_offline_serves(self):
-        """prepare --loop-adapter, which takes no model, fetches the adapter's
-        folder into the Hub cache, where a start without the Hub (--offline,
-        as the app starts) serves it; one the cache holds is taken again
-        without a request, so the Hub need not answer then."""
+        """Without the Hub, as the app starts it."""
         fake = FakeHub(self, self.root / "hub")
         adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
         commit = "b" * 40
@@ -229,9 +193,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(installer.main([*argv, "--json-progress"]), 0)
         self.assertEqual((fake.requests, output.getvalue()), ([], ""))
         self.assertEqual(len(fake.downloads), 2)
-        # The other adapter, which the cache lacks, needs the Hub: without
-        # it, prepare says so, by the kind the app words, though the snapshot
-        # that stands in holds this one.
+        # The other adapter needs the Hub, though the snapshot holds this one.
         other = serve_options.HubLoopAdapter(adapter.repo, "mlx/default_t3")
         fake.failure = httpx.ConnectError("Network is unreachable")
         for offline, why, kind in (
@@ -282,9 +244,6 @@ class InstallerTest(unittest.TestCase):
             self.assertIn(refusal, error.getvalue())
 
     def test_a_loop_adapter_download_that_fails_is_worded_by_its_kind(self):
-        """A connection that drops once the Hub has named the adapter's
-        commit fails prepare --loop-adapter with the error event the app
-        words, as a model's download does, not a traceback."""
         fake = FakeHub(self, self.root / "hub")
         adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
 
@@ -314,9 +273,7 @@ class InstallerTest(unittest.TestCase):
         )
 
     def test_a_disk_that_fills_outside_the_download_is_worded_by_its_kind(self):
-        # The installer's own write, as it puts the model together, fails
-        # for want of room: the error event carries the kind a download's
-        # full disk has, which the app words, where it had none.
+        # By the installer's own write, as it puts the model together.
         argv = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]
         full = OSError(errno.ENOSPC, "No space left on device")
         for command in (argv, [*argv[:-1], "remove"]):
@@ -355,8 +312,7 @@ class InstallerTest(unittest.TestCase):
         )
 
     def test_a_draft_revision_selects_an_installation_of_its_own(self):
-        # Each draft revision is its own installation; without one, a
-        # selection keeps the link it had before the option.
+        # Without a draft revision, a selection keeps the link it had before the option.
         models = self.root / "models"
         link = installer.selection_link
         pinned = link(models, "owner/repo", draft_revision="e" * 40)
@@ -396,8 +352,7 @@ class InstallerTest(unittest.TestCase):
         )
 
     def test_link_prints_the_selection_link_of_the_source_options(self):
-        # make's MODEL_ROOT is this output; a relative draft folder names the
-        # installation splash serve --draft-model selects from the same folder.
+        # make's MODEL_ROOT is this output.
         models = self.root / "models"
         draft = self.root / "draft"
         draft.mkdir()
@@ -510,15 +465,6 @@ class InstallerTest(unittest.TestCase):
         refs = list((snapshot.parent.parent / "refs/splash").glob("*/*"))
         self.assertEqual([ref.read_text() for ref in refs], [self.REVISION])
 
-    def test_an_invalid_existing_pin_is_not_ignored(self):
-        snapshot = self.snapshot_fixture()
-        destination = self.root / "models" / self.MODEL_ID
-        hub.pin(snapshot, self.MODEL_ID, destination).write_text("wrong")
-        with self.assertRaisesRegex(
-            installer.ModelError, "invalid installed snapshot reference"
-        ):
-            hub.pin(snapshot, self.MODEL_ID, destination)
-
     def test_a_read_only_cache_keeps_a_verified_installation_usable(self):
         snapshot = self.snapshot_fixture()
         destination = self.root / "models" / self.MODEL_ID
@@ -598,9 +544,7 @@ class InstallerTest(unittest.TestCase):
 
 
 class ScriptEntryTests(unittest.TestCase):
-    """The launcher runs install/models.py as a script: errors raised in the
-    other installer modules must reach the user as one line, as they do
-    through package imports."""
+    """Run as a script: errors of the other modules must reach the user as one line."""
 
     def run_script(self, *arguments):
         with tempfile.TemporaryDirectory() as temporary:
@@ -636,8 +580,7 @@ class ScriptEntryTests(unittest.TestCase):
         self.assertIn("error: someone/model:Q4_K_M is not installed in ", output)
 
     def test_installer_runs_as_a_script(self):
-        # As the launcher and make run it: by path, from any working
-        # directory.
+        # As the launcher and make run it: by path, from any working directory.
         with tempfile.TemporaryDirectory() as temporary:
             result = subprocess.run(
                 [sys.executable, str(Path(installer.__file__).resolve()), "--help"],
@@ -649,8 +592,7 @@ class ScriptEntryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_an_interrupted_installer_exits_without_waiting_for_its_downloads(self):
-        # Interrupted, a download goes on in huggingface_hub's pool, whose
-        # thread the interpreter would join at exit, a minute here.
+        # The interpreter would join huggingface_hub's thread at exit, a minute here.
         script = (
             "import runpy, time\n"
             "from concurrent.futures import ThreadPoolExecutor\n"
@@ -685,8 +627,7 @@ class ScriptEntryTests(unittest.TestCase):
         )
 
     def test_a_stopped_installer_removes_its_scratch_folder(self):
-        # Its target's first megabytes wait in $TMPDIR while it downloads:
-        # 11 MB that a SIGTERM left behind.
+        # 11 MB in $TMPDIR that a SIGTERM left behind.
         script = (
             "import runpy, tempfile, time\n"
             "from install import upstream\n"

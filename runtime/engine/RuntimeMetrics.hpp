@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -16,23 +15,10 @@
 
 namespace splash::engine {
 
-// What held requests before their first tokens, by TtftPart.
+// In TtftPart order.
 inline constexpr std::string_view kTtftPartNames[] = {"own_prefill", "claim_wait", "decode", "other_prefill",
                                                       "unit_wait", "rest"};
 static_assert(std::size(kTtftPartNames) == kTtftParts);
-
-// Most recently completed real batch of one work kind. Status queries during
-// GPU work retain this sample until the next same-kind batch completes.
-struct RuntimeBatchMetricsSnapshot {
-  bool valid = false;
-  uint32_t width = 0;
-  uint32_t inputTokens = 0;
-  uint32_t outputTokens = 0;
-  uint32_t draftedTokens = 0;
-  uint32_t acceptedDraftTokens = 0;
-  double wallMilliseconds = 0.0;
-  double tokensPerSecond = 0.0;
-};
 
 struct RuntimeMetricsSnapshot {
   double ttftP50Milliseconds = 0.0;
@@ -41,90 +27,53 @@ struct RuntimeMetricsSnapshot {
   double itlP50Milliseconds = 0.0;
   double itlP95Milliseconds = 0.0;
   uint32_t itlSamples = 0;
-  // Every gap a request saw between two of its token events after its first:
-  // the wall time from one TokensEvent to the next, undivided by the tokens
-  // the event carries (the ITL divides), whatever ran meanwhile (commands of
-  // other lanes, suspensions and replays, a constrained lane's mask round
-  // trip). Lifetime; quantiles within a factor of two, maximum exact.
+  // Between a request's token events, undivided by their tokens. Quantiles within a factor of two, maximum exact.
   model::LatencyStats decodeGap;
-  // Each request's time to its first token by what held it (TtftPart
-  // order, as kTtftPartNames names them), which sum to its TTFT. Lifetime;
-  // quantiles within a factor of two, maximum exact.
+  // In TtftPart order; a request's parts sum to its TTFT. Lifetime, as decodeGap.
   std::array<model::LatencyStats, engine::kTtftParts> ttftParts{};
   double prefillTokensPerSecond = 0.0;
   double decodeTokensPerSecond = 0.0;
-  // Lifetime native batch counters. Consumers take two status snapshots and
-  // subtract them to measure one isolated workload without conflating TTFT
-  // with transport latency.
+  // Lifetime counters: the difference of two snapshots measures one workload.
   uint64_t prefillInputTokens = 0;
   double prefillWallMilliseconds = 0.0;
   uint64_t decodeOutputTokens = 0;
   double decodeWallMilliseconds = 0.0;
-  // The engine's time for its decode commands, each from the previous
-  // command's retirement, or the end of the pause after it (Engine::
-  // setGpuShare), or its plan after idleness, to its own: the GPU command
-  // plus the host work around it.
+  // Each command from the previous one's retirement, or its own plan after idleness, to its retirement.
   double decodeCycleMilliseconds = 0.0;
   uint64_t draftedTokens = 0;
   uint64_t acceptedDraftTokens = 0;
   double draftAcceptanceRate = 0.0;
   uint64_t capacityFailures = 0;
   uint64_t metalFailures = 0;
-  RuntimeBatchMetricsSnapshot currentPrefillBatch;
-  RuntimeBatchMetricsSnapshot currentDecodeBatch;
 };
 
-// Single-owner metrics accumulator for the native event loop. It stores a
-// bounded latency window and lifetime throughput/correctness counters and
-// emits the snapshot consumed by runtimeStatusJson().
+// The native event loop's metrics, owned by it alone: a bounded latency window and lifetime counters.
 class RuntimeMetrics final {
 public:
-  // TTFT and ITL samples the percentiles cover, by default.
+  // TTFT and ITL samples the percentiles cover.
   static constexpr uint32_t kLatencyWindow = 4096;
-
-  explicit RuntimeMetrics(uint32_t latencyWindow = kLatencyWindow);
 
   void tokens(double submittedMilliseconds,
               std::optional<double> previousTokenMilliseconds,
               uint32_t count, double nowMilliseconds);
-  // A first token's TTFT by what held the request, its parts summing to it.
   void ttftParts(const engine::TtftParts &parts);
-  void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
-                      uint32_t outputTokens, uint32_t draftedTokens,
-                      uint32_t acceptedDraftTokens, double wallMilliseconds,
-                      double cycleMilliseconds);
-  void capacityFailed();
-  void metalFailed();
+  void batchCompleted(const CompletedBatch &batch);
+  void capacityFailed() { ++counted_.capacityFailures; }
+  void metalFailed() { ++counted_.metalFailures; }
 
   [[nodiscard]] RuntimeMetricsSnapshot snapshot() const;
 
 private:
-  void append(std::deque<double> &samples, double value);
+  static void append(std::deque<double> &samples, double value);
   static double percentile(const std::deque<double> &samples, double fraction);
 
-  uint32_t latencyWindow_ = 0;
   std::deque<double> ttftMilliseconds_;
   std::deque<double> itlMilliseconds_;
   model::LatencyHistogram decodeGaps_;
   std::array<model::LatencyHistogram, engine::kTtftParts> ttftParts_;
-  uint64_t prefillTokens_ = 0;
-  uint64_t decodeTokens_ = 0;
-  double prefillWallMilliseconds_ = 0.0;
-  double decodeWallMilliseconds_ = 0.0;
-  double decodeCycleMilliseconds_ = 0.0;
-  uint64_t draftedTokens_ = 0;
-  uint64_t acceptedDraftTokens_ = 0;
-  uint64_t capacityFailures_ = 0;
-  uint64_t metalFailures_ = 0;
-  RuntimeBatchMetricsSnapshot currentPrefillBatch_;
-  RuntimeBatchMetricsSnapshot currentDecodeBatch_;
+  // The lifetime counters alone; snapshot() adds the quantiles and rates.
+  RuntimeMetricsSnapshot counted_;
 };
-
-inline RuntimeMetrics::RuntimeMetrics(uint32_t latencyWindow)
-    : latencyWindow_(latencyWindow) {
-  if (!latencyWindow_)
-    throw std::invalid_argument("the latency window must hold a sample");
-}
 
 inline void RuntimeMetrics::tokens(
     double submittedMilliseconds,
@@ -156,50 +105,26 @@ inline void RuntimeMetrics::ttftParts(const engine::TtftParts &parts) {
   }
 }
 
-inline void RuntimeMetrics::batchCompleted(
-    WorkKind kind, uint32_t width, uint32_t inputTokens,
-    uint32_t outputTokens, uint32_t draftedTokens,
-    uint32_t acceptedDraftTokens, double wallMilliseconds,
-    double cycleMilliseconds) {
-  if (!width || !std::isfinite(wallMilliseconds) || wallMilliseconds < 0.0 ||
-      !std::isfinite(cycleMilliseconds) || cycleMilliseconds < 0.0 ||
-      acceptedDraftTokens > draftedTokens) {
+inline void RuntimeMetrics::batchCompleted(const CompletedBatch &batch) {
+  if (!batch.width || !std::isfinite(batch.wallMilliseconds) || batch.wallMilliseconds < 0.0 ||
+      !std::isfinite(batch.cycleMilliseconds) || batch.cycleMilliseconds < 0.0 ||
+      batch.acceptedDraftTokens > batch.draftedTokens) {
     throw std::invalid_argument("invalid completed batch metrics");
   }
-  RuntimeBatchMetricsSnapshot current{
-      true,          width,         inputTokens, outputTokens,
-      draftedTokens, acceptedDraftTokens, wallMilliseconds, 0.0,
-  };
-  if (kind == WorkKind::Prefill) {
-    prefillTokens_ += inputTokens;
-    prefillWallMilliseconds_ += wallMilliseconds;
-    if (wallMilliseconds > 0.0)
-      current.tokensPerSecond = double(inputTokens) * 1000.0 / wallMilliseconds;
-    currentPrefillBatch_ = current;
+  if (batch.kind == WorkKind::Prefill) {
+    counted_.prefillInputTokens += batch.inputTokens;
+    counted_.prefillWallMilliseconds += batch.wallMilliseconds;
   } else {
-    decodeTokens_ += outputTokens;
-    decodeWallMilliseconds_ += wallMilliseconds;
-    decodeCycleMilliseconds_ += cycleMilliseconds;
-    draftedTokens_ += draftedTokens;
-    acceptedDraftTokens_ += acceptedDraftTokens;
-    if (wallMilliseconds > 0.0)
-      current.tokensPerSecond = double(outputTokens) * 1000.0 / wallMilliseconds;
-    currentDecodeBatch_ = current;
+    counted_.decodeOutputTokens += batch.outputTokens;
+    counted_.decodeWallMilliseconds += batch.wallMilliseconds;
+    counted_.decodeCycleMilliseconds += batch.cycleMilliseconds;
+    counted_.draftedTokens += batch.draftedTokens;
+    counted_.acceptedDraftTokens += batch.acceptedDraftTokens;
   }
-}
-
-inline void RuntimeMetrics::capacityFailed() {
-  if (capacityFailures_ != std::numeric_limits<uint64_t>::max())
-    ++capacityFailures_;
-}
-
-inline void RuntimeMetrics::metalFailed() {
-  if (metalFailures_ != std::numeric_limits<uint64_t>::max())
-    ++metalFailures_;
 }
 
 inline RuntimeMetricsSnapshot RuntimeMetrics::snapshot() const {
-  RuntimeMetricsSnapshot result;
+  RuntimeMetricsSnapshot result = counted_;
   result.ttftP50Milliseconds = percentile(ttftMilliseconds_, 0.50);
   result.ttftP95Milliseconds = percentile(ttftMilliseconds_, 0.95);
   result.ttftSamples = static_cast<uint32_t>(ttftMilliseconds_.size());
@@ -209,36 +134,17 @@ inline RuntimeMetricsSnapshot RuntimeMetrics::snapshot() const {
   result.decodeGap = decodeGaps_.snapshot();
   for (size_t part = 0; part < engine::kTtftParts; ++part)
     result.ttftParts[part] = ttftParts_[part].snapshot();
-  if (prefillWallMilliseconds_ > 0.0) {
-    result.prefillTokensPerSecond =
-        double(prefillTokens_) * 1000.0 / prefillWallMilliseconds_;
-  }
-  if (decodeWallMilliseconds_ > 0.0) {
-    result.decodeTokensPerSecond =
-        double(decodeTokens_) * 1000.0 / decodeWallMilliseconds_;
-  }
-  result.prefillInputTokens = prefillTokens_;
-  result.prefillWallMilliseconds = prefillWallMilliseconds_;
-  result.decodeOutputTokens = decodeTokens_;
-  result.decodeWallMilliseconds = decodeWallMilliseconds_;
-  result.decodeCycleMilliseconds = decodeCycleMilliseconds_;
-  result.draftedTokens = draftedTokens_;
-  result.acceptedDraftTokens = acceptedDraftTokens_;
-  if (draftedTokens_) {
-    result.draftAcceptanceRate =
-        double(acceptedDraftTokens_) / double(draftedTokens_);
-  }
-  result.capacityFailures = capacityFailures_;
-  result.metalFailures = metalFailures_;
-  result.currentPrefillBatch = currentPrefillBatch_;
-  result.currentDecodeBatch = currentDecodeBatch_;
+  if (result.prefillWallMilliseconds > 0.0)
+    result.prefillTokensPerSecond = double(result.prefillInputTokens) * 1000.0 / result.prefillWallMilliseconds;
+  if (result.decodeWallMilliseconds > 0.0)
+    result.decodeTokensPerSecond = double(result.decodeOutputTokens) * 1000.0 / result.decodeWallMilliseconds;
+  if (result.draftedTokens)
+    result.draftAcceptanceRate = double(result.acceptedDraftTokens) / double(result.draftedTokens);
   return result;
 }
 
 inline void RuntimeMetrics::append(std::deque<double> &samples, double value) {
-  if (!std::isfinite(value) || value < 0.0)
-    return;
-  if (samples.size() == latencyWindow_)
+  if (samples.size() == kLatencyWindow)
     samples.pop_front();
   samples.push_back(value);
 }
@@ -249,9 +155,7 @@ inline double RuntimeMetrics::percentile(const std::deque<double> &samples,
     return 0.0;
   std::vector<double> sorted(samples.begin(), samples.end());
   std::sort(sorted.begin(), sorted.end());
-  const size_t index =
-      static_cast<size_t>(std::ceil(fraction * sorted.size())) - 1;
-  return sorted[std::min(index, sorted.size() - 1)];
+  return sorted[static_cast<size_t>(std::ceil(fraction * sorted.size())) - 1];
 }
 
 } // namespace splash::engine
