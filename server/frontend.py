@@ -683,11 +683,10 @@ class Frontend:
         """A /v1/score request: its messages rendered exactly as Chat renders
         them, the assistant prefix after the generation prompt, and its
         labels' single tokens in that position (scoring.py). A model that
-        opens its reasoning itself (chat_format.think_start_ids), which a
-        request's effort leaves reasoning, would open it where the generation
-        prompt ends: there an empty think block in its format's own marks
-        (think_open, think_close) comes first, after which it answers, unless
-        the prefix opens the think block itself."""
+        opens its reasoning itself, which a request's effort leaves reasoning,
+        would open it where the generation prompt ends: there comes first what
+        starts its answer (chat_format.answer_start), an empty think block and
+        the answer's frame, unless the prefix opens the think block itself."""
         try:
             options = scoring.validate_options(body, index=index)
         except scoring.ScoreRequestError as error:
@@ -710,10 +709,9 @@ class Frontend:
                 )
             prefix = options.assistant_prefix
             chat_format = self.chat_format
-            if chat_format.think_start_ids and not prefix.startswith(
-                chat_format.think_open
-            ):
-                prefix = chat_format.think_open + chat_format.think_close + prefix
+            reasoning = chat_format.think_open.removeprefix(chat_format.prompt_opens)
+            if not prefix.startswith(reasoning):
+                prefix = chat_format.answer_start + prefix
             text = rendered.text + prefix
             ids = list(rendered.tokens)
             if prefix:

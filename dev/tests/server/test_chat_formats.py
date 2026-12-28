@@ -1903,8 +1903,12 @@ class PromptTests(unittest.TestCase):
             systemone = scoring.prepare_systemone(
                 frontend, {"model": "test-model", "state": {}, **question}, **how
             )
+            score = frontend.prepare_score(
+                {"model": "test-model", "messages": [ASK], "labels": ["A", "B"]},
+                deadline=fixtures.FOREVER,
+            )
             tail = family.encode(tail)
-            for job in (judgment, systemone[0][2]):
+            for job in (judgment, systemone[0][2], score):
                 with self.subTest(tail=tail):
                     self.assertEqual(list(job.prompt_tokens[-len(tail) :]), tail)
                     self.assertEqual(len(job.score_tokens), 2)

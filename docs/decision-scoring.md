@@ -48,11 +48,12 @@ readout.
    the same calls Chat uses, so the template, reasoning default, images and
    tokens are identical. A prompt that opens a think block is refused, because
    the answer would sit inside it. A model that opens its reasoning itself
-   (Flint: its template has no thinking switch, `/status` `reasoning_switch`
-   false) would open it right after the generation prompt, so an empty think
-   block, `<think></think>`, comes first, as `/v1/judgments` and
-   `/v1/systemone` read their slots after it; a prefix that starts with
-   `<think>` replaces it. The assistant prefix is appended to the rendered
+   (Flint, Inkling 2, Mistral 5 and Muse Glimmer: `/status` `reasoning_switch`
+   false) would open it right after the generation prompt, so what starts its
+   answer comes first (`ChatFormat.answer_start`): an empty think block, for
+   Flint `<think></think>`, and the answer's frame where its turn has messages,
+   as `/v1/judgments` and `/v1/systemone` read their slots after them; a prefix
+   that starts with `<think>` replaces them. The assistant prefix is appended to the rendered
    text, and the result must extend Chat's tokens unchanged.
 3. **Labels.** Each label must be exactly one token in its position: the
    prompt text plus prefix plus label must tokenize as the prompt tokens plus
@@ -195,8 +196,8 @@ Fields:
   agent's requests do.
 - `reasoning_effort` and `chat_template_kwargs`: as in Chat. The server's
   `--default-reasoning-effort` applies, and thinking must end up disabled.
-- `assistant_prefix`: optional text after the assistant turn's opening (after
-  the empty think block for a model that opens its reasoning itself).
+- `assistant_prefix`: optional text where the model's answer starts (after an
+  empty think block for a model that opens its reasoning itself).
 - `labels`: two or more labels, each one token in that position, or
   `label_token_ids`, which overrides the text labels.
 - `temperature`: optional, default 1. It divides only the label logits used
