@@ -222,6 +222,18 @@ class PromptTests(unittest.TestCase):
         self.assertIn(SETTINGS % "low", text)
         self.assertTrue(text.endswith("[/INST][THINK][/THINK]"), text)
 
+    def test_a_score_asks_a_template_that_takes_none_for_none(self):
+        _, _, text = scoring.encode_prompt(
+            family().app.prompt_tokenizer,
+            "{{ reasoning_effort }}",
+            [user("Yes?")],
+            (),
+            chat_format=family().chat_format,
+            admit=lambda count: None,
+            checkpoint=lambda: None,
+        )
+        self.assertTrue(text.startswith("none"), text)
+
     def test_an_image_is_refused(self):
         part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
         with self.assertRaisesRegex(APIError, "image input is not supported"):

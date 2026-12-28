@@ -4,10 +4,12 @@ import unittest
 from pathlib import Path
 
 from dev.tests.install.test_gguf_hy4 import VOCABULARY, tokenizer
+from dev.tests.server.test_quoted_tokens import served
 from dev.tests.tool_output import Reader
 from server import constraints, tool_schema
 from server.chat_format import HY4, HY4_OPENSOURCE, with_tokenizer_chat_format
 from server.chat_templates import ChatTemplates, render_chat_template, template_options
+from server.dialects import scoring
 from server.protocol import ReadyEvent
 
 SCHEMA = {
@@ -145,6 +147,20 @@ class Hy4FormatTests(unittest.TestCase):
                 self.assertIn(f"reasoning_effort:{native}", prompt)
                 close = HY4.think_close if effort == "none" else ""
                 self.assertTrue(prompt.endswith(HY4.think_open + close))
+
+    def test_a_score_is_read_past_an_empty_block_of_reasoning(self):
+        app = next(family for family in served() if family.name == "hy4").app
+        _, _, text = scoring.encode_prompt(
+            app.prompt_tokenizer,
+            app.chat_templates.select(None).source,
+            MESSAGES,
+            (),
+            chat_format=HY4,
+            admit=lambda count: None,
+            checkpoint=lambda: None,
+        )
+        self.assertIn("reasoning_effort:no_think", text)
+        self.assertTrue(text.endswith(HY4.think_open + HY4.think_close), text)
 
     def test_tool_calls_render_constrain_and_parse_with_suffixed_tags(self):
         messages = MESSAGES + [
