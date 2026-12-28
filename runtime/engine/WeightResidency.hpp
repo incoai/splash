@@ -44,6 +44,8 @@ public:
   void waiterFailed() noexcept;
   // Gives back the parts restored so far; the next restore starts over.
   void abandon();
+  // Whether a release would take the weights now: held, the engine idle, and, with an idle time given, once it reaches idleReleaseMilliseconds. The engine asks before an idle release whose cache write-back has not landed yet, so that the release waits for it without releasing.
+  [[nodiscard]] bool releaseDue(bool engineIdle, std::optional<double> idleMilliseconds) const noexcept;
   // With the engine's idle time only once it reaches idleReleaseMilliseconds; without it, on request, at once.
   [[nodiscard]] bool release(bool engineIdle, std::optional<double> idleMilliseconds);
   [[nodiscard]] WeightsSnapshot snapshot() const noexcept;

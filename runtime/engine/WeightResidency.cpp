@@ -57,8 +57,12 @@ void WeightResidency::abandon() {
           "the next request restores them");
 }
 
+bool WeightResidency::releaseDue(bool engineIdle, std::optional<double> idleMilliseconds) const noexcept {
+  return held() && engineIdle && (!idleMilliseconds || *idleMilliseconds >= config_.idleReleaseMilliseconds);
+}
+
 bool WeightResidency::release(bool engineIdle, std::optional<double> idleMilliseconds) {
-  if (!held() || !engineIdle || (idleMilliseconds && *idleMilliseconds < config_.idleReleaseMilliseconds))
+  if (!releaseDue(engineIdle, idleMilliseconds))
     return false;
   config_.weights->release();
   if (idleMilliseconds)

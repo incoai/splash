@@ -229,7 +229,12 @@ scratch (the arenas, which hold nothing between requests), the expert store and
 the Neural Engine program. Views of released memory stay valid handles, and a
 command that uses one fails. The engine gives back the prefix cache too, after
 writing it to the SSD cache where that takes writes ([memory
-rules](#memory-rules)).
+rules](#memory-rules)). The idle release waits for that write-back:
+`Engine::releaseIdleWeights` defers while `flushRestorePointsForRelease` has
+not landed the restore points, so the drain of a released engine takes only
+units whose copies landed, and a sleep between the idle timeout and the
+release loses nothing. Where the cache takes no more writes the flush drops
+the points and the release goes at once.
 
 The next request waits while `ReleasableMemory` restores all of it in that
 order:
