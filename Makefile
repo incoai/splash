@@ -15,7 +15,7 @@ INSTALL_LOCK = $(VENV).install.lock
 ANNOUNCE_INSTALL_WAIT = /usr/bin/lockf -s -k -t 0 "$(INSTALL_LOCK)" true \
 	|| echo "Another setup of $(VENV) is running; waiting..."
 REQUIREMENTS := install/requirements.txt
-PYTHON_CANDIDATES ?= python3.13 python3 python3.12 python3.14
+PYTHON_CANDIDATES ?= python3.13 python3 python3.12 python3.14 python3.15
 BUILD_ID_PYTHON ?= python3
 SPLASH_MAKEFILE := $(abspath $(firstword $(MAKEFILE_LIST)))
 MODEL ?=
@@ -125,7 +125,7 @@ install-environment:
 _install-environment:
 	@set -eu; \
 	if test -f "$(VENV)/pyvenv.cfg" && test -x "$(PYTHON)" \
-		&& "$(PYTHON)" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 15) and sys.prefix != sys.base_prefix))' \
+		&& "$(PYTHON)" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 16) and sys.prefix != sys.base_prefix))' \
 			>/dev/null 2>&1 \
 		&& "$(PYTHON)" -m pip --version >/dev/null 2>&1; then \
 		:; \
@@ -135,13 +135,13 @@ _install-environment:
 			command -v "$$candidate" >/dev/null 2>&1 || continue; \
 			base=$$("$$candidate" -c 'import os, sys; path = os.path.join(sys.base_prefix, "bin", "python%d.%d" % sys.version_info[:2]); print(path if os.path.exists(path) else getattr(sys, "_base_executable", sys.executable))') \
 				|| continue; \
-			"$$base" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 15)))' \
+			"$$base" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 16)))' \
 				>/dev/null 2>&1 || continue; \
 			bootstrap=$$base; \
 			break; \
 		done; \
 		test -n "$$bootstrap" || { \
-			echo "error: Python 3.12, 3.13, or 3.14 is required" >&2; \
+			echo "error: Python 3.12, 3.13, 3.14, or 3.15 is required" >&2; \
 			exit 1; \
 		}; \
 		if test -L "$(VENV)"; then \

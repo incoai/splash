@@ -69,6 +69,7 @@ class CompletionTests(unittest.TestCase):
             "python3.12",
             "python3.13",
             "python3.14",
+            "python3.15",
             "curl",
             "wget",
             "uv",
