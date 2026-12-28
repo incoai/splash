@@ -162,10 +162,13 @@ struct Runtime: Sendable {
         return environment
     }
 
-    /// The login shell's settings an app doesn't get (`takesShellSetting`), and no others; none after `limit`.
+    /// How long the app waits for the login shell, whose startup files can take many seconds.
+    nonisolated static let shellLimit = Duration.seconds(15)
+
+    /// The login shell's settings an app doesn't get (`takesShellSetting`), and no others; nil where `limit` cut it short.
     @MainActor
     static func readShellSettings(_ shell: Shell, environment: [String: String] = ProcessInfo.processInfo.environment,
-                                  limit: Duration = .seconds(5)) async -> [String: String] {
+                                  limit: Duration = shellLimit) async -> [String: String]? {
         var ends: [Int32] = [-1, -1]
         guard pipe(&ends) == 0 else { return [:] }
         // Neither end goes to another program the app starts; the shell gets the writing end as
@@ -190,8 +193,8 @@ struct Runtime: Sendable {
         for await code in ended { status = code }
         timer.cancel()
         let data = output.finish()
-        guard status == 0 else { return [:] }
-        return shellSettings(in: data, between: marker)
+        if status == 0 { return shellSettings(in: data, between: marker) }
+        return (try? await timer.value) == nil ? [:] : nil
     }
 
     /// Those of the Hugging Face tools, the proxies, the caches' folder and Splash's data folder.

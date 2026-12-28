@@ -130,8 +130,8 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
                                                : sconv + "_sconv.conv.weight")}};
     return {{.name = p + (names == OMlx ? sconv + "_static" : sconv + (names == Release ? "_sconv.static_w"
                                                                                           : "_sconv.static_weight")),
-             .transposed = true,
-             .reversed = true}};
+             .order = {.reversed = true},
+             .transposed = true}};
   }
   if (rest == "attn_rel_bias.weight")
     return {{.name = p + (names == Release   ? "attn.rel_logits_proj.proj"
@@ -243,7 +243,6 @@ std::vector<SectionSource> sources(const SafetensorsCheckpoint &checkpoint, Name
 
 SafetensorsTargetPlan safetensorsTargetPlan(const Inkling2LoopLayout &layout) {
   return {.layerImages = layout.weightLayers,
-          .firstMoeLayer = 0,
           .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const Names names = namesOf(checkpoint);
             return SafetensorsTargetPlan::Images{

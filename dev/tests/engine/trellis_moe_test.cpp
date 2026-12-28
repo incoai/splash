@@ -414,6 +414,44 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   return live;
 }
 
+// A streamed block's experts, those resident beside the load and the loaded ones after it, give the bits of a block
+// that holds them all, with every expert resident, half of them, or none.
+void checkStreamed(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified, bool staged) {
+  struct Stream final : MoeExpertStream {
+    void addLoad(metal::CommandGraph &, std::span<const MoeLoadPart>, uint32_t,
+                 std::span<const std::function<void()>> beside) const override {
+      for (const auto &resident : beside) resident();
+    }
+    bool whole() const override { return false; }
+  } stream;
+  MoeConfig config = selectMoe(KernelCalibration::of(backend.capabilities()), Int8Activations::On, StepKind::Decode,
+                               block.shape, block.weights.router.formatId, rows);
+  if (staged) config.trellisStaged = true, config.trellisWide = false;
+  const MoePlan plan = MoE::plan(block.shape, rows, config);
+  const auto output = [&](const BlockMoeWeights &weights) {
+    const MoeBuffers b = buffersFor(backend, plan, verified ? rows / 16 : 0);
+    metal::CommandGraph graph;
+    test::addMoeStep(graph, b, weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *bytes = static_cast<const uint8_t *>(b.output.contents());
+    return std::vector<uint8_t>(bytes, bytes + b.output.sizeBytes());
+  };
+  const std::vector<uint8_t> whole = output(block.weights);
+  const uint32_t experts = block.shape.experts;
+  for (const uint32_t resident : {experts, experts / 2, 0u}) {
+    BlockMoeWeights weights = block.weights;
+    weights.stream = &stream;
+    weights.loadSlotTable = block.weights.slotTable;
+    weights.slotTable = test::sharedBuffer(backend, experts * sizeof(uint32_t));
+    for (uint32_t expert = 0; expert < experts; ++expert)
+      static_cast<uint32_t *>(weights.slotTable.contents())[expert] =
+          expert * 5 % experts < resident ? static_cast<const uint32_t *>(weights.loadSlotTable.contents())[expert]
+                                          : MOE_SLOT_ABSENT;
+    require(output(weights) == whole, std::to_string(rows) + (staged ? " staged rows with " : " rows with ") +
+                                          std::to_string(resident) + " experts resident differ from a block's own");
+  }
+}
+
 // The arenas hold what a step's kernels write, counted from its routes and not from MoE::plan's sizes.
 void checkArena(const metal::MetalBackend &backend) {
   const ExecutionPlans plans(backend.capabilities(), Int8Activations::On);
@@ -584,6 +622,10 @@ int main(int argc, char **argv) {
                                         std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
         static_cast<void>(check(backend, *block, rows, false, false, MoeExpertTile::M32, true));
     }
+    for (const bool tile : {false, true})
+      for (const auto &[block, rows, verified] :
+           {std::tuple{&small, 1u, false}, std::tuple{&wide, 64u, true}, std::tuple{&wide, 129u, false}})
+        checkStreamed(backend, *block, rows, verified, tile);
     // Staged as on a device without the matrix tile: column sums, and fragments that end in 8 and in 16 rows.
     const Block fine = makeBlock(backend, 1024, 8, 2, TrellisT4, TrellisT6, 5);
     uint32_t staged[5] = {};

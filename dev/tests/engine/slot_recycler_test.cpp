@@ -1,11 +1,11 @@
 // The order in which a store's slots are recycled (model::SlotRecycler, ARC).
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/SlotRecycler.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <iostream>
 #include <map>
 #include <new>
 #include <set>
@@ -28,6 +28,8 @@ using splash::test::rejects;
 using splash::test::require;
 
 namespace {
+
+constexpr std::string_view testArea = "slot-recycler";
 
 // The slots of a store's experts, as the store keeps them: a load routes
 // experts, those resident are touched, the others claim slots.
@@ -83,7 +85,7 @@ struct Arena final {
   }
 };
 
-void neverTakesTheLoadsOwn() {
+TEST(NeverTakesTheLoadsOwn) {
   SlotRecycler slots(8);
   std::set<uint32_t> taken;
   for (uint64_t expert = 0; expert < 8; ++expert) taken.insert(slots.claim(expert, 1, false));
@@ -99,7 +101,7 @@ void neverTakesTheLoadsOwn() {
   rejects([&] { static_cast<void>(slots.claim(13, 2, false)); }, "fewer slots", "a load took a slot of its own");
 }
 
-void freeSlotsFirst() {
+TEST(FreeSlotsFirst) {
   SlotRecycler slots(4);
   for (uint64_t load = 1; load <= 4; ++load) static_cast<void>(slots.claim(load, load, false));
   slots.free(2);
@@ -110,7 +112,7 @@ void freeSlotsFirst() {
   require(taken.size() == 4, "a reset left a slot held");
 }
 
-void findsWhatItHolds() {
+TEST(FindsWhatItHolds) {
   SlotRecycler slots(2);
   const uint32_t first = slots.claim(10, 1, false);
   slots.touch(first, 2, false);
@@ -131,7 +133,7 @@ void findsWhatItHolds() {
 
 // Ghosts stay within the slot count, a resize to fewer slots trims them, and scans and resets leave
 // none.
-void countsItsGhosts() {
+TEST(CountsItsGhosts) {
   Arena arena(16);
   for (uint64_t load = 0; load < 50; ++load) {
     // Keys used again and again beside fresh ones, which T1 recycles.
@@ -150,7 +152,7 @@ void countsItsGhosts() {
   require(scans.ghosts() == 0, "a scan's claims left ghosts");
 }
 
-void resizes() {
+TEST(Resizes) {
   SlotRecycler slots(4);
   for (uint64_t key = 0; key < 4; ++key) static_cast<void>(slots.claim(key, 1, false));
   // More slots: the load that holds every slot takes the new ones, and the
@@ -186,7 +188,7 @@ void resizes() {
 
 // A compaction evicts T1's oldest keys past its target and moves keys past the slots into the
 // lowest free slots, keeping T2's order.
-void compactsInRecencyOrder() {
+TEST(CompactsInRecencyOrder) {
   Arena arena(8);
   std::vector<uint64_t> keys{0, 1, 2, 3, 4, 5, 6, 7};
   static_cast<void>(arena.route(keys, false));
@@ -218,7 +220,7 @@ void compactsInRecencyOrder() {
 
 // With T1 at its target, a compaction evicts T2's oldest keys, and a ghost
 // T1 gave up stays one in the fewer slots.
-void compactsAtTheTarget() {
+TEST(CompactsAtTheTarget) {
   SlotRecycler slots(4);
   for (uint64_t key = 0; key < 4; ++key) require(slots.claim(key, 1, false) == key, "a fresh claim moved");
   slots.touch(0, 2, false);
@@ -248,7 +250,7 @@ void compactsAtTheTarget() {
 
 // Repeated compactions keep as many keys as fit, nothing past the slots and ghosts within ARC's
 // bounds; a compaction to zero empties it.
-void compactionsKeepTheBounds() {
+TEST(CompactionsKeepTheBounds) {
   Arena arena(64);
   uint64_t fresh = 0;
   const auto loads = [&](uint32_t count) {
@@ -293,7 +295,7 @@ void compactionsKeepTheBounds() {
 
 // A compaction straight to fewer slots keeps the keys chunk-at-a-time compactions keep, moving each
 // key at most once.
-void compactsToTheFloorOnce() {
+TEST(CompactsToTheFloorOnce) {
   for (const uint64_t held : {64u, 48u}) {
     Arena once(64), steps(64);
     for (Arena *arena : {&once, &steps}) {
@@ -324,7 +326,7 @@ void compactsToTheFloorOnce() {
   }
 }
 
-void aScanSparesTheFrequent() {
+TEST(AScanSparesTheFrequent) {
   Arena arena(6);
   const std::vector<uint64_t> frequent{0, 1, 2};
   static_cast<void>(arena.route(frequent, false));
@@ -334,7 +336,7 @@ void aScanSparesTheFrequent() {
   require(arena.route(frequent, false) == 3, "a long chunk's scan evicted experts decode steps route again");
 }
 
-void aRoutedCoreOutlivesMoreLanes() {
+TEST(ARoutedCoreOutlivesMoreLanes) {
   // Six layers' ten core experts every cycle beside two fresh ones, then eight, more than the arena holds.
   Arena arena(100);
   uint64_t fresh = 1000;
@@ -357,7 +359,7 @@ void aRoutedCoreOutlivesMoreLanes() {
   }
 }
 
-void claimsAllocateNothing() {
+TEST(ClaimsAllocateNothing) {
   // 32 keys used again and again and 16 of 56 others in turn, with scans and freed slots between.
   std::vector<std::vector<uint64_t>> loads(400);
   for (size_t load = 0; load < loads.size(); ++load) {
@@ -380,7 +382,7 @@ void claimsAllocateNothing() {
 }
 
 // Even while T1 is at or below its target, unpinned Scan slots are evicted before T2 in both replace() and compact().
-void scansEvictBeforeFrequentAtTarget() {
+TEST(ScansEvictBeforeFrequentAtTarget) {
   SlotRecycler slots(6);
   for (uint64_t key = 0; key < 6; ++key) static_cast<void>(slots.claim(key, 1, false));
   for (uint64_t key = 0; key < 4; ++key) slots.touch(*slots.find(key), 2, false);
@@ -415,7 +417,7 @@ void scansEvictBeforeFrequentAtTarget() {
 }
 
 // FIFO Scan retains the trailing looped window across passes, refreshes FIFO on scan touches, and leaves no ghosts.
-void scanFifoRetainsLoopedWindow() {
+TEST(ScanFifoRetainsLoopedWindow) {
   Arena arena(18);
   // Pass 0 across prefix blocks 0..5 and 16 looped blocks 6..21 (22 blocks total in 18 slots).
   for (uint64_t block = 0; block <= 21; ++block) static_cast<void>(arena.route({block}, true));
@@ -447,26 +449,4 @@ void scanFifoRetainsLoopedWindow() {
 
 } // namespace
 
-int main() {
-  try {
-    neverTakesTheLoadsOwn();
-    freeSlotsFirst();
-    findsWhatItHolds();
-    countsItsGhosts();
-    resizes();
-    compactsInRecencyOrder();
-    compactsAtTheTarget();
-    compactionsKeepTheBounds();
-    compactsToTheFloorOnce();
-    aScanSparesTheFrequent();
-    aRoutedCoreOutlivesMoreLanes();
-    claimsAllocateNothing();
-    scansEvictBeforeFrequentAtTarget();
-    scanFifoRetainsLoopedWindow();
-  } catch (const std::exception &error) {
-    std::cerr << "slot_recycler_test: FAIL: " << error.what() << '\n';
-    return 1;
-  }
-  std::cout << "slot_recycler_test: PASS\n";
-  return 0;
-}
+int main(int argc, char **argv) { return splash::test::runTests("slot-recycler", argc, argv); }

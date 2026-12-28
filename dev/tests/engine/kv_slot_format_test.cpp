@@ -169,8 +169,10 @@ void testPitchRule() {
 
 // A part keeps its spans in order as one segment, unpadded.
 void testUnspillableLayouts() {
+  constexpr kv::Reads kTokens = kv::Reads::SelectedTokens;
   for (const kv::Layout &layout : {kv::Layout{16, 4, 256}, kv::Layout{10, 2, 256, kv::Format::BFloat16},
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
+                                   kv::Layout{8, 1, 256, kv::Format::Int8, 128, true, 0, 0, kTokens, 1},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
                                    kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
                                    // 39 windowed layers take three pages of one format, and ten where the 13 full
@@ -183,7 +185,8 @@ void testUnspillableLayouts() {
     for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
       block += layout.forLayer(layer).bytesPerLayerPage();
     const bool windowed = layout.components() != kv::componentBit(kv::Component::Base);
-    const uint64_t base = windowed ? uint64_t{layout.pageSlots()} * layout.bytesPerLayerPage() : block;
+    const uint64_t base =
+        windowed ? uint64_t{layout.pageSlots()} * layout.bytesPerLayerPage() : block + layout.indexBytesPerModelPage();
     require(format.version() == 0 && format.payloadBytes() == base &&
                 format.segments() == std::vector<uint64_t>{base} &&
                 (!windowed || (format.payloadBytes(kv::Component::Window) == block - base &&
@@ -205,6 +208,7 @@ void testUnspillableLayouts() {
           for (const std::span<std::byte> tensor : pages.layerSpans(blockOf(layout, 0)[layout.blockPage(layer)], layer))
             if (!tensor.empty())
               expected.push_back(tensor);
+    for (const std::span<std::byte> index : pages.indexSpans(0)) expected.push_back(index);
     require(std::ranges::equal(spans, expected,
                                [](auto left, auto right) {
                                  return left.data() == right.data() && left.size() == right.size();
@@ -219,7 +223,8 @@ void testUnspillableLayouts() {
     }
     for (const uint32_t page : blockOf(layout, 1)) {
       const uint32_t part = page - layout.blockPages();
-      const uint64_t used = layout.usedSlots(part) * layout.forPage(part).bytesPerLayerPage();
+      const uint64_t used =
+          layout.usedSlots(part) * layout.forPage(part).bytesPerLayerPage() + layout.indexBytesPerModelPage();
       require(zero(pages.page(page).subspan(used)), "a whole restore wrote a window unit's padding");
     }
     rejects([&] { static_cast<void>(format.indexRange()); }, "has no block records",

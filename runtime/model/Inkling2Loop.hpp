@@ -194,7 +194,7 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
                           .logitSoftcap = 30.0F,
                           .vocabularyTokens = 200'058,
                           // The residual before an application, not the mixes its norms read.
-                          .draftReadsLayerInputs = true,
+                          .draftReads = DraftReads::LayerInputs,
                           .draftEmbeddingNorm = true,
                           .ffnKind = QwenFfnKind::SparseMoe,
                           .experts = 128,

@@ -1,5 +1,4 @@
-"""The shared fakes against the classes they stand in for: code that catches every error
-can hide a fake's missing method."""
+"""Code that catches every error can hide a fake's missing method."""
 
 import unittest
 

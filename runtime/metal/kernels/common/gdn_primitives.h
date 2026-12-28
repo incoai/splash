@@ -92,8 +92,33 @@ inline vec<float, N> gdn_conv_tokens(GdnConvRows rows, float4 weights, uint chan
   return vec<float, N>(vec<bfloat, N>(splash_silu(value)));
 }
 
-// beta = sigmoid(b), decay = exp(a_scale * softplus(bf16(a + dt_bias))), the softplus rounded to bf16 as the
-// reference does.
+// What gives a key of 128 values of these squares length one, and a query 1 / sqrt(128). The epsilon joins the whole
+// sum, not one of its parts, so that every kernel makes the same keys.
+inline float gdn_qk_scale(float squares, bool query) {
+#pragma clang fp reassociate(off)
+  return rsqrt(squares + SPLASH_GDN_QK_EPSILON) * (query ? 0.08838834765f : 1.0f);
+}
+
+// That factor as a power of two and a rest in [1, 2). A query or a key is a bf16 vector times the factor: the kernels
+// hold the vector times the power, which rounds nothing, and take the rest in fp32 together with the token's gates.
+struct GdnLength {
+  float power, rest;
+  GdnLength(float scale) {
+    const uint bits = as_type<uint>(scale);
+    power = as_type<float>(bits & 0x7f800000u);
+    rest = as_type<float>((bits & 0x007fffffu) | 0x3f800000u);
+  }
+};
+
+// exp(rate softplus(x)). A rate of thousands, or a state kept over thousands of tokens, takes a softplus near zero to
+// its last bits, so log(1 + e) is corrected for what 1 + e rounds off.
+inline float gdn_decay(float x, float rate) {
+#pragma clang fp reassociate(off)
+  const float e = precise::exp(-abs(x)), u = 1.0f + e, log1p = u == 1.0f ? e : precise::log(u) * (e / (u - 1.0f));
+  return precise::exp(rate * (max(x, 0.0f) + log1p));
+}
+
+// beta = sigmoid(b), decay = exp(a_scale * softplus(a + dt_bias)).
 struct GdnGates {
   bfloat beta;
   float decay;
@@ -106,13 +131,7 @@ inline GdnGates gdn_gates(device const bfloat *packed_row,
   float b = float(packed_row[b_offset + head]);
   GdnGates gates;
   gates.beta = bfloat(splash_sigmoid(b));
-  bfloat x = bfloat(float(packed_row[a_offset + head]) + float(dt_bias[head]));
-  float xf = float(x);
-  bfloat softplus =
-      bfloat(max(xf, 0.0f) +
-             fast::log2(1.0f + fast::exp2(-1.44269504089f * abs(xf))) *
-                 0.69314718056f);
-  gates.decay = fast::exp(a_scale[head] * float(softplus));
+  gates.decay = gdn_decay(float(packed_row[a_offset + head]) + float(dt_bias[head]), a_scale[head]);
   return gates;
 }
 
