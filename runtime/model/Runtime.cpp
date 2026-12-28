@@ -387,6 +387,8 @@ struct Runtime::Impl {
   std::unordered_map<uint64_t, Request> requests;
   // Sized for the largest image staged when it was built; reclaimable once no image waits and no start holds it.
   std::shared_ptr<ops::ImageEncoder> vision;
+  // Engine time when deferred vision weights first became idle; reset whenever an image needs encoding.
+  std::optional<double> visionIdleSinceMilliseconds;
   // The image whose first blocks an image unit ran, and the encoder whose arena holds its rows since.
   struct PartEncoded final {
     std::weak_ptr<ImageRows> rows;
@@ -939,7 +941,7 @@ struct Runtime::Impl {
     if (!bytes)
       return laneAdmission(stateLane, {});
     const AwakeClock::time_point started = AwakeClock::now();
-    if (!model.expertStore()->returnLoan(states.admission()))
+    if (ExpertStore *store = model.expertStore(); store && !store->returnLoan(states.admission()))
       return laneAdmission(stateLane, metal::AllocationFailure::EngineBudget);
     metal::AllocationResult loaded;
     try {
@@ -995,9 +997,11 @@ struct Runtime::Impl {
         encodePatches = std::max(encodePatches, span.gridHeight * span.gridWidth);
       staged.push_back({span, std::move(rows)});
     }
-    if (encodePatches)
+    if (encodePatches) {
+      visionIdleSinceMilliseconds.reset();
       if (const StateAdmission loaded = loadVision(stateLane); !loaded.granted())
         return loaded;
+    }
     const uint64_t encoderBytes =
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
             ? ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
@@ -1058,6 +1062,43 @@ struct Runtime::Impl {
       const std::shared_ptr<ImageRows> rows = entry.second.lock();
       return rows && !rows->encoded;
     });
+  }
+
+  // Whether deferred vision weights or a returned expert loan wait to return to their idle state.
+  [[nodiscard]] bool needsVisionReclaim() const {
+    if (!model.images) return false;
+    if (model.images->deferredHeld()) return true;
+    const ExpertStore *store = model.expertStore();
+    return model.images->deferredBytes() && store && store->loanReturned();
+  }
+
+  [[nodiscard]] bool wantsVisionReclaim(double now) {
+    if (!needsVisionReclaim() || !visionIdle() || (vision && vision.use_count() > 1)) {
+      visionIdleSinceMilliseconds.reset();
+      return false;
+    }
+    if (backend.commandInFlight())
+      return false;
+    if (!visionIdleSinceMilliseconds)
+      visionIdleSinceMilliseconds = now;
+    return now - *visionIdleSinceMilliseconds >= Model::kVisionIdleMilliseconds;
+  }
+
+  bool reclaimIdleVision(double now, bool reclaimLoan) {
+    if (!wantsVisionReclaim(now))
+      return false;
+    if (vision && vision.use_count() == 1)
+      vision.reset();
+    const uint64_t releasedBytes = model.images->deferredHeld() ? model.images->releaseDeferred() : 0;
+    if (releasedBytes)
+      logLine("Vision tower released after ",
+              static_cast<uint64_t>((now - *visionIdleSinceMilliseconds) / 1000.0),
+              " s without an image, ", releasedBytes >> 20, " MiB.");
+    ExpertStore *store = model.expertStore();
+    const bool reclaimed = !store || !store->loanReturned() || (reclaimLoan && store->reclaimLoan(admitDeferred));
+    if (!needsVisionReclaim())
+      visionIdleSinceMilliseconds.reset();
+    return releasedBytes != 0 || reclaimed;
   }
 
   // Whether the item's rows reach the image, which is not encoded.
@@ -3319,6 +3360,7 @@ std::unique_ptr<ModelBatchTicket> Runtime::encodeImages(std::span<const BatchIte
     return nullptr;
   if (!impl->vision)
     throw std::logic_error("image request has no vision encoder");
+  impl->visionIdleSinceMilliseconds.reset();
   // An image in parts goes on first, as another one's rows would replace its own in the arena.
   std::ranges::stable_partition(images, [&](const Image &image) { return image.rows == partly; });
   const ops::VisionLayout &layout = impl->model.vision.tensors.layout;
@@ -3860,6 +3902,14 @@ CommandLimits Runtime::commandLimits() const noexcept {
 bool Runtime::readIdle() {
   ExpertStore *store = impl_->model.expertStore();
   return store && store->fillFree();
+}
+
+bool Runtime::wantsVisionReclaim(double nowMilliseconds) {
+  return impl_->wantsVisionReclaim(nowMilliseconds);
+}
+
+bool Runtime::reclaimIdleVision(double nowMilliseconds, bool reclaimLoan) {
+  return impl_->reclaimIdleVision(nowMilliseconds, reclaimLoan);
 }
 
 CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes) const {

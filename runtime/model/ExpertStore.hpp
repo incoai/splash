@@ -75,6 +75,10 @@ public:
   // Ends the loan; false while a command or a load is under way, and throws once the store failed. Its chunks stay
   // where `admit` grants their bytes anew and one chunk's more.
   [[nodiscard]] bool returnLoan(const metal::AllocationAdmission &admit);
+  // Whether a loan was given back and not taken back into the floor yet.
+  [[nodiscard]] bool loanReturned() const;
+  // Takes the loan back into the floor under `admit`; false while unavailable or if `admit` refuses its missing chunks.
+  [[nodiscard]] bool reclaimLoan(const metal::AllocationAdmission &admit);
   // Takes back the next elastic chunk, its slots free, under `admit`; a refusal leaves it released.
   [[nodiscard]] metal::AllocationResult growTowardCap(const metal::AllocationAdmission &admit);
   // The bytes a store of these blocks allocates besides its chunks.

@@ -100,7 +100,8 @@ struct LoadedModel final {
   }
   [[nodiscard]] uint64_t unheldVisionBytes() const {
     if (!images || !images->deferredBytes()) return 0;
-    return images->deferredBytes() - expertStore()->stats().loanBytes;
+    const ExpertStore *store = expertStore();
+    return images->deferredBytes() - (store ? store->stats().loanBytes : 0);
   }
   // Null unless a table streams.
   [[nodiscard]] SparseRowStore *streamedTable() const noexcept {

@@ -347,11 +347,18 @@ void testReservedImages(MetalBackend &backend, const std::filesystem::path &root
             "a deferred image's failed write did not come from its load");
     require(waits(), "a deferred image whose write failed kept its memory, or waits no more");
     unreadable = false;
-    require(images.loadDeferred(splash::test::admitAll) && !images.deferredBytes() && deferred.contents() &&
-                std::memcmp(deferred.contents(), expected.data(), sizeof(expected)) == 0,
+    require(images.loadDeferred(splash::test::admitAll) && !images.deferredBytes() && images.deferredHeld() &&
+                deferred.contents() && std::memcmp(deferred.contents(), expected.data(), sizeof(expected)) == 0,
             "a deferred image was not written");
+    require(images.releaseDeferred() >= fileBytes && waits() && !images.deferredHeld() &&
+                images.releaseDeferred() == 0 && backend.memoryStats().allocatedBytes == baseline + fileBytes,
+            "releasing a deferred image did not free only its memory or return it to waiting");
+    require(images.loadDeferred(splash::test::admitAll) && !images.deferredBytes() && images.deferredHeld() &&
+                deferred.contents() && std::memcmp(deferred.contents(), expected.data(), sizeof(expected)) == 0,
+            "a deferred image did not reload identically after releaseDeferred");
     images.release();
-    require(backend.memoryStats().allocatedBytes == baseline, "a released deferred image kept its memory");
+    require(backend.memoryStats().allocatedBytes == baseline && !images.deferredHeld(),
+            "a released deferred image kept its memory");
     splash::test::restoreWeights(images);
     require(waits() && payload.contents(), "a restore wrote the deferred image or left another out");
 }

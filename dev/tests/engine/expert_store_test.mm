@@ -1635,6 +1635,119 @@ int streamedLoanOfTwoSizes(MetalBackend &backend, const MoeShape &shape, const s
   return failures;
 }
 
+// A returned loan comes back into the floor across partial and full elastic regrowth, rolls back cleanly on refusal,
+// and can be given back again for a later image.
+int streamedLoanReclaimCycle(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  std::mt19937 rng(247);
+  if (shape.experts < 256) return 0;
+  const Model big = makeModel(backend, shape, Q80, true, rng), small = makeModel(backend, shape, Q5K, true, rng);
+  ExpertFile bigFile(big, directory / "reclaim-big.bin"), smallFile(small, directory / "reclaim-small.bin");
+  StreamedBlocks blocks = bigFile.blocks;
+  blocks.blocks.insert(blocks.blocks.end(), smallFile.blocks.blocks.begin(), smallFile.blocks.blocks.end());
+  blocks.checks.push_back(smallFile.blocks.checks.front());
+  const auto bytes = [&](uint64_t slots) { return arenaBytes(big, slots) + arenaBytes(small, slots); };
+  ExpertStoreOptions options = storeOptions(bytes(shape.experts + shape.experts / 4) + kSpareBytes, blocks, shape);
+  // Leave enough elastic headroom so regrowth can reach both partial and full loan floor coverage.
+  options.floorShare = 0.5;
+  options.lentBytes = bytes(shape.experts / 2);
+  options.loanBytes = bytes(shape.experts / 4);
+  options.elasticChunkBytes = arenaBytes(small, shape.experts / 8);
+  ExpertStore store(backend, blocks, shape, options);
+  const Model *models[] = {&big, &big, &small, &small};
+  std::array<BlockMoeWeights, 4> streamed{big.weights, big.weights, small.weights, small.weights};
+  for (uint32_t block = 0; block < 4; ++block) store.bind(block, streamed[block]);
+  int failures = 0;
+  const auto fail = [&](const std::string &what) {
+    printf("  loan reclaim cycle %s FAIL\n", what.c_str());
+    ++failures;
+  };
+  const StepPlan plan = prefillStep(shape, kRaggedChunkRows);
+  Buffers b;
+  const auto run = [&](const std::string &when) {
+    for (uint32_t block = 0; block < 4; ++block) {
+      freshRows(backend, b, shape, rng);
+      const std::vector<uint16_t> want = runWeights(backend, models[block]->weights, b, plan);
+      if (runWeights(backend, streamed[block], b, plan) != want ||
+          !slotsHoldTheirExperts(*models[block], streamed[block], b, plan.plan))
+        fail(when + ", block " + std::to_string(block) + ": output or slots differ from the resident experts'");
+    }
+  };
+  const auto refuse = [](uint64_t, const std::function<void()> &) -> AllocationResult {
+    return splash::metal::AllocationFailure::HostPressure;
+  };
+  const auto admitAll = [](uint64_t, const std::function<void()> &allocate) -> AllocationResult {
+    allocate();
+    return {};
+  };
+  const ExpertStoreStats initial = store.stats();
+  if (!initial.loanBytes || store.loanReturned() || initial.floorBytes >= initial.capBytes)
+    fail("fixture: expected both loan chunks and elastic chunks above floor");
+  run("initial");
+
+  // 1. Return loan, partially regrow one elastic chunk, verify refusal leaves store intact, then reclaim loan.
+  if (!store.returnLoan(refuse) || !store.loanReturned() || store.stats().loanBytes)
+    fail("first returnLoan did not clear loanBytes");
+  if (!store.growTowardCap(admitAll))
+    fail("partial elastic growTowardCap after returnLoan did not admit");
+  const ExpertStoreStats partial = store.stats();
+  if (partial.chunks >= initial.chunks)
+    fail("fixture: one elastic grow already covered the whole loan floor");
+  const uint64_t beforeRefusalAllocated = backend.memoryStats().allocatedBytes;
+  if (store.reclaimLoan(refuse))
+    fail("reclaimLoan succeeded when admission refused");
+  const ExpertStoreStats afterRefusal = store.stats();
+  if (!store.loanReturned() || afterRefusal.loanBytes || afterRefusal.chunks != partial.chunks ||
+      afterRefusal.floorBytes != partial.floorBytes || afterRefusal.capChunks != partial.capChunks ||
+      backend.memoryStats().allocatedBytes != beforeRefusalAllocated)
+    fail("refused reclaimLoan mutated store layout or leaked Metal memory");
+  run("after refused reclaimLoan");
+
+  if (!store.reclaimLoan(admitAll))
+    fail("reclaimLoan after partial regrowth failed");
+  const ExpertStoreStats reclaimedPartial = store.stats();
+  if (store.loanReturned() || reclaimedPartial.loanBytes != initial.loanBytes ||
+      reclaimedPartial.floorBytes != initial.floorBytes || reclaimedPartial.capChunks != initial.capChunks ||
+      reclaimedPartial.chunks != initial.chunks || reclaimedPartial.slots != initial.slots)
+    fail("partial-regrow reclaimLoan did not restore initial loan bounds");
+  if (!store.fillFree())
+    fail("fillFree did not populate reclaimed loan slots");
+  run("after partial-regrow reclaimLoan");
+
+  // 2. Return loan again, regrow all the way to withoutLoan cap (past withLoan floor), then reclaim loan.
+  if (!store.returnLoan(refuse) || !store.loanReturned() || store.stats().loanBytes)
+    fail("second returnLoan did not clear loanBytes");
+  while (store.stats().growUnitBytes) {
+    if (!store.growTowardCap(admitAll)) {
+      fail("full elastic growTowardCap after second returnLoan failed");
+      break;
+    }
+  }
+  const ExpertStoreStats full = store.stats();
+  if (full.chunks < initial.chunks)
+    fail("fixture: full regrowth did not reach withLoan floor (" + std::to_string(full.chunks) + " vs " +
+         std::to_string(initial.chunks) + ")");
+  run("after full elastic regrowth");
+  const uint64_t beforeFullReclaimAllocated = backend.memoryStats().allocatedBytes;
+  if (!store.reclaimLoan(admitAll))
+    fail("reclaimLoan after full regrowth failed");
+  const ExpertStoreStats reclaimedFull = store.stats();
+  if (store.loanReturned() || reclaimedFull.loanBytes != initial.loanBytes ||
+      reclaimedFull.floorBytes != initial.floorBytes || reclaimedFull.capChunks != initial.capChunks ||
+      reclaimedFull.chunks != full.chunks || reclaimedFull.liveBytes != full.liveBytes ||
+      reclaimedFull.slots != full.slots || backend.memoryStats().allocatedBytes != beforeFullReclaimAllocated)
+    fail("full-regrow reclaimLoan changed live chunks or re-allocated live memory");
+  run("after full-regrow reclaimLoan");
+
+  // 3. Returning the loan once more still drops cleanly back to withoutLoan.
+  if (!store.returnLoan(refuse) || !store.loanReturned() || store.stats().loanBytes ||
+      store.stats().floorBytes != partial.floorBytes)
+    fail("third returnLoan after full-regrow reclaimLoan failed");
+  run("after third returnLoan");
+  printf("loan reclaim cycle (partial + refusal rollback + full regrowth, loan %llu bytes): %s\n",
+         (unsigned long long)initial.loanBytes, failures ? "FAIL" : "ok");
+  return failures;
+}
+
 // BF16 and Q8_0 experts whose gate and up a checkpoint fuses in one tensor (experts.gate_up_proj), and BF16 ones whose
 // file's data starts on an odd byte.
 int streamedFusedExperts(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
@@ -2399,6 +2512,7 @@ int main(int argc, const char *argv[]) {
                     streamedStartsAtItsFloor(backend, shape, directory.path(), shape.experts / 8) +
                     streamedStartsAtItsFloor(backend, shape, directory.path(), shape.experts / 4) +
                     streamedLoanOfTwoSizes(backend, shape, directory.path()) +
+                    streamedLoanReclaimCycle(backend, shape, directory.path()) +
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
                     streamedSourceChanges(argv[1], shape, directory.path());

@@ -813,6 +813,12 @@ public:
   }
   uint32_t idleReads = 0;
   bool readIdle() override { return idleReads && idleReads--; }
+  std::function<bool(double)> wantsVisionReclaimHook;
+  std::function<bool(double, bool)> reclaimIdleVisionHook;
+  bool wantsVisionReclaim(double now) override { return wantsVisionReclaimHook && wantsVisionReclaimHook(now); }
+  bool reclaimIdleVision(double now, bool reclaimLoan) override {
+    return reclaimIdleVisionHook && reclaimIdleVisionHook(now, reclaimLoan);
+  }
   uint64_t releaseIdleBuffer(bool keepLane) noexcept override {
     keptLane = keepLane;
     poolStates(std::exchange(*evictedStateBytes, 0));

@@ -266,8 +266,39 @@ void testAToolsStoreIsItsSize(const RuntimeResourcesConfig &config) {
   require(loaded.expertStore()->restore(test::admitAll), "a tool's store did not come back");
   const uint64_t held = backend.memoryStats().allocatedBytes;
   tools::loadVision(loaded);
-  require(backend.memoryStats().allocatedBytes == held + unheld && !loaded.images->deferredBytes(),
+  require(backend.memoryStats().allocatedBytes == held + unheld && !loaded.images->deferredBytes() &&
+              loaded.images->deferredHeld() && loaded.expertStore()->loanReturned(),
           "a tool loaded the vision tower beside the memory its expert store held for it");
+  const auto deferredCopy = [&] {
+    const auto contents = loaded.images->contents();
+    const std::span<const uint8_t> bytes = contents.back().bytes;
+    return std::vector<uint8_t>(bytes.begin(), bytes.end());
+  };
+  const std::vector<uint8_t> firstVision = deferredCopy();
+  const uint64_t releasedVision = loaded.images->releaseDeferred();
+  require(releasedVision >= firstVision.size() && !loaded.images->deferredHeld() &&
+              loaded.images->deferredBytes() == firstVision.size() &&
+              loaded.unheldVisionBytes() == firstVision.size() && loaded.expertStore()->loanReturned(),
+          "releasing the deferred vision tower did not return it to waiting");
+  const metal::MetalMemoryStats afterRelease = backend.refreshMemoryStats();
+  MemoryGovernor governor(
+      backend,
+      std::max(afterRelease.allocatedBytes, afterRelease.deviceCurrentAllocatedBytes) + firstVision.size() +
+          2ULL * kGiB,
+      kGiB, kGiB, [] { return std::optional<HostMemory>(HostMemory{64 * kGiB, 64 * kGiB}); }, 0);
+  governor.setUnheld([&loaded] { return loaded.unheldVisionBytes(); });
+  {
+    const test::ClaimScope floor(governor, ClaimClass::Floor);
+    require(loaded.expertStore()->reclaimLoan(governor.unheldAdmission()),
+            "reclaiming the expert loan under unheldAdmission failed");
+  }
+  require(!loaded.expertStore()->loanReturned() && loaded.expertStore()->stats().loanBytes == store.loanBytes &&
+              loaded.unheldVisionBytes() == unheld && backend.refreshMemoryStats().allocatedBytes == held,
+          "reclaiming the expert loan did not restore loanBytes, unheldVisionBytes and allocatedBytes");
+  tools::loadVision(loaded);
+  require(backend.memoryStats().allocatedBytes == held + unheld && !loaded.images->deferredBytes() &&
+              loaded.images->deferredHeld() && deferredCopy() == firstVision,
+          "a second load of the vision tower did not restore identical bytes after loan reclaim");
 }
 
 // A tool that plans its streamed parts holds what splash serve does without an SSD cache. Returns the start.
@@ -2683,6 +2714,287 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
           "the first image did not find the tower's memory, or its load changed the charge or paid for more");
 }
 
+// Writes a two-block Muse Glimmer GGUF vision tower whose dimensions the compiled vision kernels run.
+void writeTwoBlockVisionGguf(const std::filesystem::path &path, const ops::VisionLayout &layout) {
+  namespace test_gguf = splash::test::gguf;
+  using gguf_fixtures::ggmlType;
+  const uint32_t f32 = ggmlType("F32"), bf16 = ggmlType("BF16"), q41 = ggmlType("Q4_1"), q80 = ggmlType("Q8_0");
+  std::vector<test_gguf::Tensor> tensors;
+  const auto add = [&](std::string name, std::vector<uint64_t> dims, uint32_t type, test_gguf::Bytes data = {}) {
+    uint64_t elements = 1;
+    for (uint64_t dim : dims) elements *= dim;
+    if (data.empty())
+      data.resize(elements / model::ggmlTypeTraits(type)->blockElements * model::ggmlTypeTraits(type)->blockBytes);
+    tensors.push_back({std::move(name), std::move(dims), type, std::move(data)});
+  };
+  const auto ones = [](uint64_t count) {
+    test_gguf::Bytes bytes(count * 4);
+    const float one = 1.0F;
+    for (uint64_t i = 0; i < count; ++i) std::memcpy(bytes.data() + i * 4, &one, 4);
+    return bytes;
+  };
+  const uint64_t hidden = layout.hiddenSize, ffn = layout.intermediateSize, projector = layout.projectorHiddenSize;
+  const auto norm = [&](const std::string &name) {
+    add(name + ".weight", {hidden}, f32, ones(hidden));
+    add(name + ".bias", {hidden}, f32);
+  };
+  add("v.patch_embd.weight", {14, 14, 3, hidden}, f32);
+  add("v.patch_embd.weight.1", {14, 14, 3, hidden}, f32);
+  add("v.position_embd.weight", {hidden, 1024}, f32, ones(hidden * 1024));
+  norm("v.pre_ln");
+  for (uint32_t block = 0; block < layout.depth; ++block) {
+    const std::string p = "v.blk." + std::to_string(block) + ".";
+    norm(p + "ln1");
+    norm(p + "ln2");
+    for (const char *name : {"attn_q", "attn_k", "attn_out"}) add(p + name + ".weight", {hidden, hidden}, q41);
+    add(p + "attn_v.weight", {hidden, hidden}, q80);
+    add(p + "ffn_up.weight", {hidden, ffn}, q41);
+    add(p + "ffn_down.weight", {ffn, hidden}, q80);
+    for (const char *name : {"attn_q", "attn_k", "attn_v", "attn_out", "ffn_down"}) add(p + name + ".bias", {hidden}, f32);
+    add(p + "ffn_up.bias", {ffn}, f32);
+  }
+  norm("v.post_ln");
+  const uint64_t merged = layout.mergedHiddenSize;
+  add("mm.0.weight", {merged, projector}, bf16);
+  add("mm.1.weight", {projector, projector}, bf16);
+  add("mm.2.weight", {projector, layout.outputHiddenSize}, bf16);
+  test_gguf::Key mean{"clip.vision.image_mean", test_gguf::kArray, {}},
+      deviation{"clip.vision.image_std", test_gguf::kArray, {}};
+  for (test_gguf::Key *key : {&mean, &deviation}) {
+    test_gguf::append<uint32_t>(key->value, test_gguf::kFloat32);
+    test_gguf::append<uint64_t>(key->value, 3);
+    for (int channel = 0; channel < 3; ++channel) test_gguf::append<float>(key->value, 0.5F);
+  }
+  const std::vector<test_gguf::Key> keys{
+      test_gguf::stringKey("general.architecture", "clip"),
+      test_gguf::stringKey("clip.vision.projector_type", "muse-glimmer-1.5"),
+      test_gguf::uint32Key("clip.vision.projection_dim", layout.outputHiddenSize),
+      test_gguf::uint32Key("clip.vision.patch_size", layout.patchSize),
+      test_gguf::uint32Key("clip.vision.embedding_length", layout.hiddenSize),
+      test_gguf::uint32Key("clip.vision.feed_forward_length", layout.intermediateSize),
+      test_gguf::uint32Key("clip.vision.block_count", layout.depth),
+      test_gguf::uint32Key("clip.vision.attention.head_count", layout.heads),
+      test_gguf::uint32Key("clip.vision.spatial_merge_size", layout.spatialMerge),
+      test_gguf::uint32Key("clip.vision.image_size", layout.positionGridSide * layout.patchSize * layout.spatialMerge),
+      test_gguf::float32Key("clip.vision.attention.layer_norm_epsilon", 1e-5F),
+      test_gguf::boolKey("clip.use_gelu", true),
+      mean,
+      deviation};
+  std::filesystem::create_directories(path.parent_path());
+  test::writeFile(path, test_gguf::file(keys, tensors));
+}
+
+// Deferred vision weights stay held while an image encodes in parts, release after the idle window, give their memory
+// back to the expert loan once pressure permits, and reload byte-for-byte on the next image.
+void testVisionIdleReleaseAndLoanReclaim(const char *metallibPath) {
+  metal::MetalBackend backend(metallibPath);
+  const auto makeGovernor = [&](const model::LoadedModel &loaded, uint64_t extra) {
+    const metal::MetalMemoryStats baseMemory = backend.refreshMemoryStats();
+    const uint64_t limit = std::max(baseMemory.allocatedBytes, baseMemory.deviceCurrentAllocatedBytes) + extra +
+                           2ULL * kGiB;
+    auto governor = std::make_unique<MemoryGovernor>(
+        backend, limit, kGiB, kGiB,
+        [] { return std::optional<HostMemory>(HostMemory{64 * kGiB, 64 * kGiB}); }, 0);
+    governor->setUnheld([&loaded] { return loaded.unheldVisionBytes(); });
+    return governor;
+  };
+  const auto deferredImageCopy = [](const model::LoadedModel &loaded) {
+    const auto contents = loaded.images->contents();
+    const std::span<const uint8_t> bytes = contents.back().bytes;
+    return std::vector<uint8_t>(bytes.begin(), bytes.end());
+  };
+
+  // Phase 1: Streamed MoE + deferred vision + expert loan lifecycle (loadDeferred -> Critical release -> Normal
+  // reclaimLoan -> second loadDeferred with byte-for-byte parity and exact unheldVisionBytes/loanBytes accounting).
+  {
+    const test::TemporaryDirectory root("splash-vision-loan");
+    const RuntimeResourcesConfig moe = moeConfig(metallibPath, root.path(), test::SyntheticFill::Hashed);
+    const model::StreamableWeights weights =
+        model::streamableWeights(moe.modelRoot, moe.model, {.streamExperts = true});
+    const uint64_t expertMemory = (weights.expertMinimumBytes + weights.expertBytes) / 2;
+    const ops::ExecutionPlans operators(backend.capabilities(), moe.model.activations(ops::Int8Activations::Off));
+    const model::LoadedModel loaded = model::loadModel(
+        backend, moe.modelRoot, moe.model,
+        {.expertMemoryBytes = expertMemory, .readers = std::make_shared<model::SsdReaders>(model::kSsdReaders)});
+    model::ExpertStore *store = loaded.expertStore();
+    require(store && loaded.images && loaded.images->deferredBytes() && store->stats().loanBytes,
+            "vision loan fixture did not stream experts with a deferred vision loan");
+    const uint64_t initialDeferred = loaded.images->deferredBytes();
+    const uint64_t initialLoan = store->stats().loanBytes;
+    const uint64_t initialUnheld = loaded.unheldVisionBytes();
+    const std::unique_ptr<MemoryGovernor> governor = makeGovernor(loaded, initialDeferred);
+    const kv::Layout kvLayout = loaded.targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extent = kvLayout.maximumExtentPages();
+    kv::PageStorage kvPages(backend, governor->allocationAdmission(), kvLayout, extent, extent);
+    {
+      const test::ClaimScope setup(*governor, ClaimClass::Floor);
+      require(static_cast<bool>(kvPages.allocateExtent(0)), "could not allocate fixture KV extent");
+    }
+    model::QwenStateStorage states(backend, governor->allocationAdmission(),
+                                   loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    model::RuntimeContext context{backend, loaded, kvPages, states, operators};
+    context.lanes = 1;
+    context.admitDeferred = governor->unheldAdmission();
+    const std::unique_ptr<model::RuntimeModel> runtime = model::createRuntime(std::move(context));
+    const uint64_t initialOwnBytes = backend.refreshMemoryStats().allocatedBytes + loaded.unheldVisionBytes();
+    require(!loaded.images->deferredHeld() && !store->loanReturned() && !runtime->wantsVisionReclaim(0.0),
+            "idle vision reclaim triggered before any image loaded the tower");
+
+    const std::vector<uint32_t> prompt(8, 7);
+    const std::array<ImageSpan, 1> image1{{{0, 1, 2, 2, 139, 431}}};
+    const std::vector<uint8_t> pixels(image1[0].pixelBytes(moe.model.vision.patchSize), 0x42);
+    const ModelRequest req1{.id = 1, .prompt = prompt, .images = image1, .imagePixels = pixels, .maxNewTokens = 1};
+    {
+      const test::ClaimScope start(*governor, ClaimClass::Start);
+      // Small synthetic Qwen vision layout fails kernel specialization after loadVision() succeeds.
+      rejects([&] { static_cast<void>(runtime->begin(req1)); }, "vision kernels are specialized",
+              "synthetic Qwen vision start did not reach encoder check after loading deferred vision");
+    }
+    require(loaded.images->deferredHeld() && !loaded.images->deferredBytes() && store->loanReturned() &&
+                !store->stats().loanBytes && !loaded.unheldVisionBytes(),
+            "first image start did not load deferred vision and return the expert loan");
+    const std::vector<uint8_t> firstTowerBytes = deferredImageCopy(loaded);
+    require(firstTowerBytes.size() == initialDeferred, "first loaded deferred image had unexpected size");
+
+    require(!runtime->wantsVisionReclaim(10'000.0) &&
+                !runtime->wantsVisionReclaim(10'000.0 + model::Model::kVisionIdleMilliseconds - 1.0) &&
+                runtime->wantsVisionReclaim(10'000.0 + model::Model::kVisionIdleMilliseconds),
+            "vision idle timer did not wait the full idle interval");
+    {
+      const test::ClaimScope floor(*governor, ClaimClass::Floor);
+      require(runtime->reclaimIdleVision(10'000.0 + model::Model::kVisionIdleMilliseconds, false),
+              "Critical pass did not release deferred vision weights");
+    }
+    require(!loaded.images->deferredHeld() && loaded.images->deferredBytes() == initialDeferred &&
+                store->loanReturned() && !store->stats().loanBytes && loaded.unheldVisionBytes() == initialDeferred,
+            "Critical pass did not leave vision released and expert loan deferred");
+    require(runtime->wantsVisionReclaim(10'500.0 + model::Model::kVisionIdleMilliseconds),
+            "pending expert loan reclaim stopped retrying after Critical release");
+    {
+      const test::ClaimScope floor(*governor, ClaimClass::Floor);
+      require(runtime->reclaimIdleVision(10'500.0 + model::Model::kVisionIdleMilliseconds, true),
+              "Normal pass did not reclaim the expert loan");
+    }
+    static_cast<void>(backend.refreshMemoryStats());
+    require(!store->loanReturned() && store->stats().loanBytes == initialLoan &&
+                loaded.unheldVisionBytes() == initialUnheld &&
+                backend.memoryStats().allocatedBytes + loaded.unheldVisionBytes() == initialOwnBytes &&
+                !runtime->wantsVisionReclaim(200'000.0),
+            "reclaimed loan did not restore initial loanBytes, unheldVisionBytes and ownBytes");
+
+    const std::array<ImageSpan, 1> image2{{{0, 1, 2, 2, 999, 777}}};
+    const ModelRequest req2{.id = 2, .prompt = prompt, .images = image2, .imagePixels = pixels, .maxNewTokens = 1};
+    {
+      const test::ClaimScope start(*governor, ClaimClass::Start);
+      rejects([&] { static_cast<void>(runtime->begin(req2)); }, "vision kernels are specialized",
+              "second image start did not reload deferred vision");
+    }
+    require(loaded.images->deferredHeld() && !loaded.images->deferredBytes() && store->loanReturned() &&
+                !store->stats().loanBytes && !loaded.unheldVisionBytes() &&
+                deferredImageCopy(loaded) == firstTowerBytes,
+            "second image did not reload identical vision weights after idle release and loan reclaim");
+  }
+
+  // Phase 2: Real GPU two-block Muse Glimmer vision partial-encode guard (!visionIdle() resets the idle timer while
+  // waiting and between encode blocks; after encode finishes, idle reclaim releases both arena and deferred weights).
+  {
+    const test::TemporaryDirectory root("splash-vision-partial");
+    const model::MuseGlimmerLayout target = gguf_fixtures::museGlimmerLayout(2048, 1024, 1024);
+    const std::vector<splash::test::gguf::Tensor> tensors =
+        gguf_fixtures::museGlimmerTensors(target, gguf_fixtures::museGlimmerTypes());
+    std::filesystem::create_directories(root.path() / "target");
+    gguf_fixtures::writeMuseGlimmerGguf(root.path() / "target" / "model.gguf", tensors, target);
+    constexpr std::array<uint32_t, 2> draftReads{1, 3};
+    const model::DFlashDraftLayout draft = model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024,
+                                                              target.rotaryTheta, draftReads, {}, target.rmsEpsilon);
+    test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", test::draftTensors(draft));
+    ops::VisionLayout vision = ops::visionLayout(target.visionTower, target.hiddenSize);
+    vision.depth = 2;
+    vision.projectorHiddenSize = 128;
+    writeTwoBlockVisionGguf(root.path() / "vision" / "mmproj.gguf", vision);
+
+    model::ModelDescriptor descriptor = model::makeModelDescriptor(
+        "vision-partial-test", target, draft, vision, model::TargetSource::Gguf, model::VisionSource::Gguf);
+    descriptor.sourceIdentity = "synthetic";
+    model::LoadedModel loaded = model::loadModel(backend, root.path(), descriptor);
+    // Re-load the vision tower as deferred on a fresh WeightImages so partial GPU encodes exercise deferred release.
+    loaded.images = std::make_shared<model::WeightImages>(backend, descriptor.sourceIdentity);
+    const auto visionLoader = model::planVisionLoader(root.path(), descriptor);
+    loaded.vision = model::loadVisionWeights(backend, *loaded.images, visionLoader.get(), true);
+    const uint64_t initialDeferred = loaded.images->deferredBytes();
+    require(initialDeferred && !loaded.images->deferredHeld(), "deferred vision tower did not start waiting");
+
+    const ops::ExecutionPlans operators(backend.capabilities(), descriptor.activations(ops::Int8Activations::Off));
+    const std::unique_ptr<MemoryGovernor> governor = makeGovernor(loaded, initialDeferred);
+    const kv::Layout kvLayout = loaded.targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extent = kvLayout.maximumExtentPages();
+    kv::PageStorage kvPages(backend, governor->allocationAdmission(), kvLayout, extent, extent);
+    {
+      const test::ClaimScope setup(*governor, ClaimClass::Floor);
+      require(static_cast<bool>(kvPages.allocateExtent(0)), "could not allocate partial-encode KV extent");
+    }
+    model::QwenStateStorage states(backend, governor->allocationAdmission(),
+                                   loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    model::RuntimeContext context{backend, loaded, kvPages, states, operators};
+    context.lanes = 1;
+    context.admitDeferred = governor->unheldAdmission();
+    const std::unique_ptr<model::RuntimeModel> runtime = model::createRuntime(std::move(context));
+
+    const std::vector<uint32_t> prompt(8, 7);
+    const std::array<ImageSpan, 1> image1{{{0, 1, 2, 2, 139, 431}}};
+    const std::vector<uint8_t> pixels(image1[0].pixelBytes(vision.patchSize), 0x42);
+    const ModelRequest req1{.id = 1, .prompt = prompt, .images = image1, .imagePixels = pixels, .maxNewTokens = 1};
+    {
+      const test::ClaimScope start(*governor, ClaimClass::Start);
+      require(runtime->begin(req1).granted(), "Muse Glimmer image request did not start");
+    }
+    require(loaded.images->deferredHeld() && runtime->telemetry().visionArenaBytes > 0,
+            "image start did not load deferred vision and allocate vision arena");
+    const std::vector<uint8_t> firstTowerBytes = deferredImageCopy(loaded);
+
+    const std::array<BatchItem, 1> batch1{{{.requestId = 1, .tokenCount = 8, .promptOffset = 0}}};
+    require(!runtime->wantsVisionReclaim(1'000.0) &&
+                !runtime->wantsVisionReclaim(1'000.0 + model::Model::kVisionIdleMilliseconds),
+            "vision reclaim fired while an image awaited encoding");
+    std::unique_ptr<ModelBatchTicket> part1 = runtime->encodeImages(batch1, 1e-6, {});
+    require(part1 != nullptr, "first partial encode unit did not start");
+    static_cast<void>(part1->wait());
+    require(runtime->encodesImage(1) && !runtime->wantsVisionReclaim(200'000.0) &&
+                !runtime->wantsVisionReclaim(200'000.0 + model::Model::kVisionIdleMilliseconds),
+            "vision reclaim fired while an image was partly encoded");
+    while (std::unique_ptr<ModelBatchTicket> rest = runtime->encodeImages(batch1, 250.0, {}))
+      static_cast<void>(rest->wait());
+    require(!runtime->encodesImage(1), "image encoding did not finish");
+    runtime->end(1);
+
+    require(!runtime->wantsVisionReclaim(300'000.0) &&
+                !runtime->wantsVisionReclaim(300'000.0 + model::Model::kVisionIdleMilliseconds - 1.0) &&
+                runtime->wantsVisionReclaim(300'000.0 + model::Model::kVisionIdleMilliseconds),
+            "vision idle timer did not start fresh after partial encoding completed");
+    {
+      const test::ClaimScope floor(*governor, ClaimClass::Floor);
+      require(runtime->reclaimIdleVision(300'000.0 + model::Model::kVisionIdleMilliseconds, true),
+              "idle vision reclaim did not release arena and deferred weights");
+    }
+    require(!loaded.images->deferredHeld() && loaded.images->deferredBytes() == initialDeferred &&
+                !runtime->telemetry().visionArenaBytes && !runtime->wantsVisionReclaim(400'000.0),
+            "idle vision reclaim left arena or deferred weights held");
+
+    const std::array<ImageSpan, 1> image2{{{0, 1, 2, 2, 999, 777}}};
+    const ModelRequest req2{.id = 2, .prompt = prompt, .images = image2, .imagePixels = pixels, .maxNewTokens = 1};
+    {
+      const test::ClaimScope start(*governor, ClaimClass::Start);
+      require(runtime->begin(req2).granted(), "second Muse Glimmer image request did not start");
+    }
+    require(loaded.images->deferredHeld() && deferredImageCopy(loaded) == firstTowerBytes,
+            "second image did not reload identical deferred vision tower");
+    const std::array<BatchItem, 1> batch2{{{.requestId = 2, .tokenCount = 8, .promptOffset = 0}}};
+    while (std::unique_ptr<ModelBatchTicket> unit = runtime->encodeImages(batch2, 250.0, {}))
+      static_cast<void>(unit->wait());
+    runtime->end(2);
+  }
+}
+
 // A budget where the scratch would run a request fewer starts without it. A relaunch decides as the first start did.
 void testJoinedExpertsCostNoRequestItsPlace(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-joined-places");
@@ -2912,6 +3224,7 @@ int main(int argc, char **argv) {
         testAutomaticExpertMemory(moe);
         testVerifyRows(argv[1], moe);
         testStreamedRuntimeBoundary(moe);
+        testVisionIdleReleaseAndLoanReclaim(argv[1]);
         RuntimeResourcesConfig streamed = moe;
         streamed.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
         testLedgerAccountsSumToTheBackend(streamed);
