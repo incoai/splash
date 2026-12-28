@@ -75,7 +75,7 @@ enum class LinearEpilogue : uint8_t {
 };
 enum class LinearTile : uint8_t {
   GgufStaged,       // dequantizes the weights into threadgroup memory: Apple9's fragments, or int8 matmuls; optional K splits
-  GgufPrefill,      // the same for bf16 matmuls of any rows, in row groups of 48 and 32; unsplit
+  GgufPrefill,      // the same for bf16 matmuls of any rows, in row groups of 48 and 32; K splits for few columns
   GgufRegister,     // bf16 8x8 matrix operations over an activation table, up to kMaximumRegisterRows
   GgufPrefillInt8,  // int8 activations against the weights' exact codes; not exact, K splits in one threadgroup
   GgufColumn,       // at most GGUF_COLUMN_ROWS rows as a GEMV in registers
