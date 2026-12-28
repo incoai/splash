@@ -678,14 +678,14 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
            std::to_string(100.0 * error) + "% RMS from a full chunk's");
   }
   const auto started = AwakeClock::now();
-  const double error = split->verify(model.layers, chunk.ffn, chunk.hidden);
+  const double error = split->verify(model.layers, chunk.ffn, chunk.hidden).error;
   std::cout << "  " << model.name << ": verified in " << millisecondsSince(started) << " ms, " << 100.0 * error
             << "% from the GPU alone on the Neural Engine's part\n";
   if (split->retired()) fail(model.name + ": verify stopped the split: " + split->reason());
   // Both forms of gate and up, the one this chip does not run too.
   for (const bool blocks : {false, true}) {
     const std::unique_ptr<AneFfn> form = splitOf(backend, model, kShares, kBothRows, blocks);
-    const double formError = form->verify(model.layers, chunk.ffn, chunk.hidden);
+    const double formError = form->verify(model.layers, chunk.ffn, chunk.hidden).error;
     std::cout << "  " << model.name << ", gate and up " << (blocks ? "in blocks" : "whole") << ": " << 100.0 * formError
               << "% from the GPU alone on the Neural Engine's part\n";
   }
@@ -922,7 +922,7 @@ void postNormed(MetalBackend &backend, const Linear &linear) {
       fail(model.name + ": two steps computed other rows than their halves in one step each, " +
            std::to_string(100.0 * difference(halves, twoSteps).first) + "% RMS");
   }
-  const double error = two->verify(model.layers, buffers.ffn, buffers.hidden);
+  const double error = two->verify(model.layers, buffers.ffn, buffers.hidden).error;
   std::cout << "  " << model.name << ": verified, " << 100.0 * error
             << "% from the GPU alone on the Neural Engine's part\n";
   if (two->retired()) fail(model.name + ": verify stopped the split: " + two->reason());

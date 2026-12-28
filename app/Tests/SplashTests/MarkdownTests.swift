@@ -48,8 +48,7 @@ extension TranscriptTests {
     @Test func aTablesColumnIsNeverNarrowerThanItsLongestWord() async throws {
         let heights = try await drawn("""
             const box = document.createElement('div')
-            // As narrow as the chat's column at the window's least size, where the two wide
-            // columns take the room (the property, as the page's policy refuses a style attribute).
+            // As narrow as the chat's column at the window's least size.
             box.style.width = '520px'
             document.body.append(box)
             const wide = "Annotations are evaluated lazily, which speeds a module's import. ".repeat(3)
@@ -66,8 +65,7 @@ extension TranscriptTests {
     @Test func aTableThatStreamsNeverShowsItsBars() async throws {
         let counts = try await drawn("""
             const box = document.createElement('div')
-            // Of each text as it streams: how many tables it draws, whether a bar shows, and how
-            // many blocks; then the last text, whole.
+            // How many tables each text draws as it streams, whether a bar shows, and how many blocks.
             const stream = (text, live = true) => {
               markdown.draw(box, text, live)
               return [box.querySelectorAll('table').length, box.textContent.includes('|') ? 1 : 0, box.children.length]

@@ -68,17 +68,13 @@ def prepare_local_model(
     one name, the name's whole file before its split parts, beside any
     vision projector named mmproj.
     draft: the directory of a DFlash2 draft (config.json and safetensors
-    weights) trained for the target's family; Hy4-flash's DFly2 GGUF file
-    (dev/tools/hy4_dfly_gguf.py); for a Hy4-flash GGUF without an MTP block,
-    another Hy4-flash GGUF that holds one, a file or any part of a split
-    GGUF, whose block the target then drafts with, or a pair of the two;
-    or, for Hy4-flash, "none" (models.NO_DRAFT) to decode without one, as
-    it does without a draft named; any other family refuses "none"
-    (upstream.refuse_draft_selection).
-    Without one, the draft released for the family is taken from the Hugging
-    Face cache (HF_HUB_CACHE), at the commit last recorded there for its
-    default branch, as `hf download REPO` and `splash serve` record it; where
-    the cache lacks it, a draft the family named before that the cache holds
+    weights) trained for the target's family. For Hy4-flash, its DFly2 GGUF
+    file, another Hy4-flash GGUF whose MTP block a target without one drafts
+    with, a pair of the two, or "none". Without one, the draft
+    released for the family is taken from the Hugging Face cache
+    (HF_HUB_CACHE), at the commit last recorded there for its default
+    branch, as `hf download REPO` and `splash serve` record it; where the
+    cache lacks it, a draft the family named before that the cache holds
     (Qwen4-35B-A3B's RadixArk/Qwen4-35B-A3B-Dflash2), which a printed line
     names.
     mmproj: a GGUF target's vision projector, a GGUF file, with which it

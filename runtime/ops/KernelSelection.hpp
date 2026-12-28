@@ -44,6 +44,8 @@ struct UnitFormats final {
 // Only prefill: under On a decode step takes neither the int8 prefill tile nor the int8 expert passes.
 [[nodiscard]] bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
                                     StepKind step) noexcept;
+// Whether the int8 prefill tile takes the segment on this device.
+[[nodiscard]] bool int8PrefillTakes(const KernelCalibration &calibration, const QuantizedSegment &segment) noexcept;
 // Each partition needs whole rotation blocks and whole 128-input PQ2_0 blocks.
 [[nodiscard]] bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept;
 [[nodiscard]] LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations,
@@ -89,10 +91,13 @@ struct Int8PrefillThreadgroup final {
 [[nodiscard]] uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept;
 // MoeShape::int8Routes for these blocks.
 [[nodiscard]] uint32_t moeInt8Routes(std::span<const BlockMoeWeights *const> blocks) noexcept;
+// MoeShape::codedIntermediate for them.
+[[nodiscard]] bool moeCodedIntermediate(std::span<const BlockMoeWeights *const> blocks) noexcept;
 // Whether most of the routed expert tensors are in grid lookup formats; one plan per step serves every block.
 [[nodiscard]] bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept;
-// moeInt8Routes where every block's passes all take int8 rows, and where only some do.
-inline constexpr uint32_t kInt8PassRoutesPerExpert = 6, kInt8GateUpRoutesPerExpert = 24;
+// moeInt8Routes where every block's passes all take int8 rows, where only some do, and of ungated blocks.
+inline constexpr uint32_t kInt8PassRoutesPerExpert = 6, kInt8GateUpRoutesPerExpert = 24,
+                          kInt8UngatedRoutesPerExpert = 2;
 [[nodiscard]] MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations,
                                   StepKind step, const MoeShape &shape, uint32_t routerFormat,
                                   uint32_t rows) noexcept;

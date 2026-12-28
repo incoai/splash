@@ -120,6 +120,7 @@ protocol::ProtocolLimits protocolLimitsFor(
                         (model::ExecutionLimits::targetVerifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
   limits.videoPool = capabilities.videoPool;
+  limits.imageRowBreaks = capabilities.imageRowBreaks;
   limits.imageRowNewlines = capabilities.imageRowNewlines;
   return limits;
 }
@@ -368,22 +369,6 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
     config.nativeLoop.engine.maxContext = std::min(relaunchContext, planContext);
   } else if (!config.nativeLoop.engine.maxContext) {
     config.nativeLoop.engine.maxContext = resources->aneFfnOutcome().context;
-  } else if (config.nativeLoop.engine.maxContext > planContext) {
-    // --max-memory only ever lowers this Mac's own budget; the room of the SSD cache bounds a context whose KV spills.
-    const auto &budget = resources->memoryPlan().breakdown();
-    const protocol::ShortfallBound bound =
-        budget.contextBounds.bound() == "disk"
-            ? protocol::ShortfallBound::Disk
-            : memoryBound(budget.configuredMemoryLimitBytes, budget.hardBudgetBytes);
-    base.kind = protocol::StartFailureKind::ContextBudget;
-    base.shortfall = protocol::StartShortfall{.bound = bound, .planContextTokens = planContext};
-    fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
-         "--max-context " + std::to_string(config.nativeLoop.engine.maxContext) +
-             " exceeds the " + std::to_string(planContext) + " tokens the model and " +
-             (bound == protocol::ShortfallBound::Disk        ? "the SSD cache's room for its KV"
-              : bound == protocol::ShortfallBound::MaxMemory ? "--max-memory"
-                                                             : "this Mac's memory") +
-             " allow; omit it or pass at most " + std::to_string(planContext));
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;

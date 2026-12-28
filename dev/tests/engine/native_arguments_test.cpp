@@ -120,16 +120,16 @@ void testServerCommandLines(const char *path) {
       {"disk", [](NativeArguments &read) { read.resources.cacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.resources.cacheDiskWritesPerDay = 200 * kGiB; }},
       {"history_spacing", [](NativeArguments &read) { read.resources.cacheHistorySpacingTokens = 16384; }},
-      {"persistent_auto", [](NativeArguments &read) { read.resources.persistentCache = true; }},
+      {"persistent_auto", [](NativeArguments &read) { read.resources.persistentCacheKey = "/srv/data/thinking.key"; }},
       {"persistent",
        [](NativeArguments &read) {
          read.resources.cacheDisk = {.bytes = 5 * kGiB};
-         read.resources.persistentCache = true;
+         read.resources.persistentCacheKey = "/srv/data/thinking.key";
        }},
       {"persistent_dir",
        [](NativeArguments &read) {
          read.resources.cacheDisk = {.bytes = 5 * kGiB};
-         read.resources.persistentCache = true;
+         read.resources.persistentCacheKey = "/srv/data/thinking.key";
          read.resources.cacheRoot = "/srv/cache";
        }},
       {"bf16", [](NativeArguments &read) { read.resources.kvFormat = kv::Format::BFloat16; }},
@@ -239,7 +239,7 @@ void testServerCommandLines(const char *path) {
            a.cacheDisk.automatic == b.cacheDisk.automatic && a.cacheDisk.bytes == b.cacheDisk.bytes &&
            a.cacheDiskWritesPerDay == b.cacheDiskWritesPerDay &&
            a.cacheHistorySpacingTokens == b.cacheHistorySpacingTokens &&
-           a.persistentCache == b.persistentCache && a.cacheRoot == b.cacheRoot &&
+           a.persistentCacheKey == b.persistentCacheKey && a.cacheRoot == b.cacheRoot &&
            a.kvFormat == b.kvFormat && a.stateFormat == b.stateFormat &&
            a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
            a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
@@ -418,12 +418,12 @@ void testRefusals() {
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
-  refuses({"auto", "auto", "--persistent-cache", "yes"}, "--persistent-cache requires on or off");
-  refuses({"auto", "auto", "0", "--persistent-cache", "on"},
+  refuses({"auto", "auto", "--persistent-cache", ""}, "--persistent-cache requires a key file");
+  refuses({"auto", "auto", "0", "--persistent-cache", "/srv/data/thinking.key"},
           "--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   refuses({"auto", "auto", "5368709120", "--cache-dir", "/srv/cache"},
-          "--cache-dir requires --persistent-cache on");
-  refuses({"auto", "auto", "5368709120", "--persistent-cache", "on", "--cache-dir", ""},
+          "--cache-dir requires --persistent-cache");
+  refuses({"auto", "auto", "5368709120", "--persistent-cache", "/srv/data/thinking.key", "--cache-dir", ""},
           "--cache-dir requires a directory");
   refuses({"auto", "auto", "5G"},
           "MAX_CACHE_DISK_BYTES must be a nonnegative integer");

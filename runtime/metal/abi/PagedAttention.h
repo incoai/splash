@@ -202,12 +202,13 @@ struct SplashAttentionChunkParams {
   uint32_t entry_shift;  // place_sequence holds an entry per 1 << entry_shift places
   uint32_t pass;
   uint32_t pass_pages;   // the last pass reads every page left
+  uint32_t turns;        // of a rotated format, whose rows every split leaves to the reduce, which turns them back
   // Only a sequence of a single split takes more than one.
   uint8_t passes[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint8_t place_sequence[SPLASH_ATTENTION_CHUNK_ENTRIES];
 };
 
-static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 16 + SPLASH_MAXIMUM_BATCH_WIDTH +
+static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 20 + SPLASH_MAXIMUM_BATCH_WIDTH +
                                                         SPLASH_ATTENTION_CHUNK_ENTRIES,
               "Chunk attention parameters are the same size on both sides");
 static_assert(sizeof(SplashAttentionChunkParams) <= 4096, "a dispatch binds its parameters inline");
@@ -221,6 +222,21 @@ struct SplashKvPathCommitParams {
 
 static_assert(sizeof(SplashKvPathCommitParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Path commit parameters are the same size on both sides");
+
+// Expands a rotated format's pages to INT8's layout for a pass of a prompt chunk's parts. The stage starts with a page
+// table of `table_bytes`; from the next page index's boundary on, page p of the history lies at p % stage_pages.
+struct SplashKvExpandParams {
+  SplashKvLayer pool;
+  uint32_t first_page;
+  uint32_t stage_pages;
+  uint32_t table_bytes;
+  uint32_t kv_heads;
+  uint32_t head_dimension;
+  uint32_t key_bits;
+  uint32_t value_bits;
+};
+
+static_assert(sizeof(SplashKvExpandParams) == 36, "KV expand parameters are 36 bytes on both sides");
 
 // Copies pages of one layer to a staging that holds that layer alone. Entries of SPLASH_KV_PAGE_ABSENT are left to the
 // reads that fill them. The bytes are a page's of one tensor; scale_bytes is 0 for BF16.

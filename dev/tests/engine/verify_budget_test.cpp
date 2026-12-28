@@ -2,6 +2,7 @@
 // (model::StepCosts, model::CostLine), each against an independent computation of the same rule.
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
+#include "TestRegistry.hpp"
 #include "model/Model.hpp"
 #include "model/DraftKept.hpp"
 #include "model/StepCosts.hpp"
@@ -13,7 +14,6 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
-#include <iostream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -33,6 +33,8 @@ using splash::test::rejects;
 using splash::test::require;
 
 namespace {
+
+constexpr std::string_view testArea = "verify-budget";
 
 constexpr uint32_t kPositions = VerifyBudget::kPositions;
 constexpr uint32_t kParameters = 1 + kPositions;
@@ -131,7 +133,7 @@ struct Generator final {
   }
 };
 
-void startsAtThePrior() {
+TEST(StartsAtThePrior) {
   const VerifyBudget budget;
   require(budget.acceptance(false) == VerifyBudget::kPrior && budget.acceptance(true) == VerifyBudget::kPrior,
           "a new budget is not the prior");
@@ -139,7 +141,7 @@ void startsAtThePrior() {
 
 // A walk that selected 11 at the anchor's row, 14 at row 1 and 16 at row 4: a row without a valid probability or cap,
 // off the path or under a row past the selections gets no label.
-void treeLabelsOfAWalk() {
+TEST(TreeLabelsOfAWalk) {
   constexpr uint16_t kRoot = SPLASH_TREE_ROOT;
   const std::vector<uint32_t> tokens{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
   const std::vector<splash::ops::TreeRow> rows{{1, kRoot, 0}, {3, 0, 1},   {5, 0, 1},   {11, 1, 2},
@@ -174,7 +176,7 @@ void treeLabelsOfAWalk() {
 }
 
 // Each policy's refit follows its own lanes' labels alone, and one whose lanes labeled nothing keeps its model.
-void policiesFitApart() {
+TEST(PoliciesFitApart) {
   VerifyBudget budget;
   VerifyBudget::Lane greedy{false, {}}, sampled{true, {}};
   for (uint32_t position = 0; position < kPositions; ++position) {
@@ -198,7 +200,7 @@ void policiesFitApart() {
           "a refit of the greedy lanes' labels moved the sampled lanes' model");
 }
 
-void fitsTheLabels() {
+TEST(FitsTheLabels) {
   Generator generator;
   generator.truth = {0.85, 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2};
   VerifyBudget budget;
@@ -256,10 +258,8 @@ void fitsTheLabels() {
               " against " + std::to_string(cold.intercepts[0]) + ")");
 }
 
-// A draft's own prior (Hy4's MTP block's): both policies' models start from it, and
-// their refits are held to it, not to kPrior: a handful of labels stays near
-// it.
-void aDraftsOwnPrior() {
+// Both policies' models start from the draft's own prior, Hy4's MTP block's here, and their refits are held to it.
+TEST(ADraftsOwnPrior) {
   VerifyBudget budget(VerifyBudget::kMtpPrior);
   require(budget.acceptance(false) == VerifyBudget::kMtpPrior &&
               budget.acceptance(true) == VerifyBudget::kMtpPrior,
@@ -281,7 +281,7 @@ void aDraftsOwnPrior() {
           "a few labels moved an intercept they do not reach from the prior");
 }
 
-void invalidInputs() {
+TEST(InvalidInputs) {
   VerifyBudget budget;
   const VerifyBudget::Lane lane;
   rejects([&] { budget.observe({}); }, "invalid verify budget cycle", "an empty cycle was observed");
@@ -355,7 +355,7 @@ constexpr uint32_t kClasses[] = {1, 3, 9, 17, 25, 33, 49};
 
 // A rising table measures each class of more than one row at its first rows and its last; a dense table at its last
 // rows alone.
-void risingPoints() {
+TEST(RisingPoints) {
   struct Expected final {
     uint32_t first, last, cap;
     bool rises;
@@ -384,7 +384,7 @@ constexpr uint32_t kFineClasses[] = {1,  3,  9,  17, 25,  33,  41,  49,  57,  65
 
 // A class between two of one tile takes no step of the start's: its points cost the line between the measured ones
 // about them, of the same cap and kind. The first and last of those are measured whatever their class.
-void betweenPoints() {
+TEST(BetweenPoints) {
   struct Expected final {
     uint32_t lanes;
     bool rising;
@@ -458,7 +458,7 @@ void betweenPoints() {
 
 // A point's cost is the median of its replays, and a lane count is measured once every point has one. A table is stale
 // where its largest step costs more than StepCosts::kStale past that step's replays now.
-void replaysMedian() {
+TEST(ReplaysMedian) {
   StepCosts costs(kLanes, kClasses, 64, false);
   for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     require(!costs.measured(lanes), "a table measured nothing and was measured");
@@ -494,7 +494,7 @@ void replaysMedian() {
 
 // The step of a measured table by brute force over every T the lanes' chances fill: the best assignment's expected
 // tokens per cost, the fewest rows among equals.
-void choiceOverTheTable() {
+TEST(ChoiceOverTheTable) {
   constexpr uint32_t kBlock = StepCosts::kWideCap, kNarrow = StepCosts::kNarrowCap;
   std::mt19937_64 random(0x57e9a1);
   std::uniform_real_distribution<double> unit(0.0, 1.0);
@@ -653,7 +653,7 @@ void choiceOverTheTable() {
 // The line gives its costs back to other tables of the same classes; a table of other rows or caps, of a cost not
 // above none, or of a point short or one more changes nothing, and the others in its line count. An unmeasured lane
 // count has no text.
-void recallsTheTable() {
+TEST(RecallsTheTable) {
   const StepCosts measured = measuredTable(kClasses, 64, false, [](uint32_t lanes, const StepCosts::Point &p) {
     return 10.0 + lanes + 0.25 * p.last + (p.cap == StepCosts::kWideCap ? 0.125 : 0.0);
   });
@@ -681,7 +681,7 @@ void recallsTheTable() {
 
 // The cost of passes over history, k: the decayed least-squares slope of the walls less their price on each lane's own
 // passes, never below none, a stall counted at twice its predicted cost.
-void contextPerPass() {
+TEST(ContextPerPass) {
   const auto table = [] {
     return measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) {
       return p.last <= 8 ? 10.0 : 12.0;
@@ -777,7 +777,7 @@ void contextPerPass() {
 
 // A cycle takes the step of the most expected tokens per cost among those priced within its time, passes over history
 // included, and its anchors where none is, whatever they cost. A lane count no table prices takes eight rows a lane.
-void cycleWithinItsTime() {
+TEST(CycleWithinItsTime) {
   StepCosts costs =
       measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) { return 10.0 + p.last; });
   const std::vector<std::vector<float>> sure(4, std::vector<float>(StepCosts::kWideCap - 1, 1.0F));
@@ -834,7 +834,7 @@ void cycleWithinItsTime() {
 
 // Before its lane count is measured, a cycle takes eight rows a lane at the narrow cap, no more than the chances fill
 // nor the table's rows; lanes without a chance past their anchors take those alone.
-void unmeasuredAndBounds() {
+TEST(UnmeasuredAndBounds) {
   const StepCosts unmeasured(kLanes, kClasses, 32, false);
   for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     const std::vector<std::vector<float>> sure(lanes, std::vector<float>(StepCosts::kWideCap - 1, 1.0F)),
@@ -859,7 +859,7 @@ void unmeasuredAndBounds() {
 
 // A lane's chances: its tree's and its lookup chain's, largest first, at most a block's rows past its anchor and its
 // tree's depth.
-void laneChancesBound() {
+TEST(LaneChancesBound) {
   constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS;
   require(VerifyBudget::laneChances(std::vector<float>{0.9F, 0.5F, 0.2F}, std::vector<float>{0.8F, 0.6F},
                                     kBlock - 1) == std::vector<float>{0.9F, 0.8F, 0.6F, 0.5F, 0.2F},
@@ -914,7 +914,7 @@ constexpr uint32_t kStreamedClasses[] = {1, 2, 3, 4, 9, 16, 17, 25};
 
 // The cost line of a streamed-expert target's cycles, recomputed from the samples, and its floor: the line's slope, at
 // most the cycles' time a row, times their tokens per ms. Constrained cycles keep their own.
-void costLineFitsTheSamples() {
+TEST(CostLineFitsTheSamples) {
   require(CostLine::seed(1, 8) == 1.0 && CostLine::seed(2, 2) == 0.5 &&
               std::fabs(CostLine::seed(2, 6) - 0.66) < 1e-12 &&
               std::fabs(CostLine::seed(4, 12) - 0.57) < 1e-12,
@@ -971,7 +971,7 @@ void costLineFitsTheSamples() {
 
 // A streamed-expert target's step: every 32nd cycle eight rows a lane at no floor, else the last rows of the class that
 // holds the anchors and the chances at least the floor. A stall counts at twice its price or the mean.
-void costLineChoosesItsSteps() {
+TEST(CostLineChoosesItsSteps) {
   constexpr uint32_t kNarrow = StepCosts::kNarrowCap;
   // The last rows of the class of a step of `rows` rows.
   const auto classEnd = [](uint32_t rows) {
@@ -1111,7 +1111,7 @@ void costLineChoosesItsSteps() {
 
 // The steps no costs choose: under --verify-rows all eight rows a lane, no more than each lane holds; and a forced
 // step, at the cap it names, else at the one its rows need.
-void stepsOfNoCost() {
+TEST(StepsOfNoCost) {
   const std::vector<uint32_t> holds{3, 16, 1, 9};
   const splash::ops::StepRows all = StepCosts::block(holds);
   require(all.lanes == 4 && all.rows == 3 + 8 + 1 + 8 && all.laneCap == StepCosts::kNarrowCap,
@@ -1131,7 +1131,7 @@ void stepsOfNoCost() {
 
 // Tables of no, unsorted or later-starting classes or of no rows, a table past the startup runway, replays of no point,
 // a point short or no time, and lane counts outside a batch are refused.
-void invalidSteps() {
+TEST(InvalidSteps) {
   for (const std::vector<uint32_t> &classes :
        {std::vector<uint32_t>{}, std::vector<uint32_t>{3, 9}, std::vector<uint32_t>{1, 9, 3}})
     rejects([&] { StepCosts costs(kLanes, classes, 64, false); }, "invalid step classes",
@@ -1192,15 +1192,9 @@ void invalidSteps() {
   }
 }
 
-// A padded table (a Hy4 target's, StepCosts::choose) weighs the steps past
-// the rows the lanes' chances fill, each at all of their expected tokens:
-// Hy4-flash nace Q3_K_M's one lane, whose 9 rows at the wide cap measured
-// below its 8 at the narrow, takes 9 for DFly2's 7 drafts where an unpadded
-// table takes 8; a table whose 9 rows cost more (AngelSlim's), or chances
-// that fill a cheaper step (3 drafts), keep the chances' step; and two lanes
-// of 7 drafts each, whose padded steps cost more, keep the unpadded table's
-// step (15 rows at the narrow cap).
-void paddedSteps() {
+// A padded table (a Hy4 target's) also weighs the steps past the rows that the lanes' chances fill, each at all of their
+// expected tokens: where 9 rows measured below 8, one lane of 7 drafts takes 9.
+TEST(PaddedSteps) {
   constexpr uint32_t kHy4Classes[] = {1, 2, 3, 9, 16, 17, 25, 33, 49};
   // A padded table also measures its lanes' anchors alone, `anchors` ms.
   const auto measured = [&](bool padded, uint32_t lanes, std::vector<double> costs, double anchors = 0.0) {
@@ -1241,11 +1235,9 @@ void paddedSteps() {
   require(step(measured(false, 2, two), {rare, rare}).rows > 2, "an unpadded table measured the anchors alone");
 }
 
-// A DFly lane's own kept drafts (DraftKept): before a cycle, the prior's
-// chance; its cycles' counts move a position's chance toward what the target
-// kept there, only where the step verified the draft under kept ones; and a
-// position no step reaches fades back to the prior's.
-void draftKept() {
+// A DFly lane's own kept drafts move a position's chance from the prior's toward what the target kept there, only where
+// a step verified the draft under kept ones; a position that no step reaches fades back.
+TEST(DraftKeptChances) {
   using splash::model::DraftKept;
   DraftKept kept;
   for (uint32_t position = 0; position < 9; ++position)
@@ -1316,6 +1308,7 @@ void measuredWidths() {
     }
   }
 }
+TEST(MeasuredWidths) { measuredWidths(); }
 
 // A width between two measured ones or past the widest takes the step its own table would, its lanes priced at the
 // slope between the nearest two. One those cannot price takes eight rows a lane.
@@ -1412,10 +1405,11 @@ void pricesBetweenMeasuredWidths() {
   for (const uint32_t lanes : {9U, 12U, 16U, 17U, 40U, 64U})
     pastTheWidest(cheaper, 8, lanes);
 }
+TEST(PricesBetweenMeasuredWidths) { pricesBetweenMeasuredWidths(); }
 
 // A measured lane count's residual: the decayed mean of its cycles' walls, at most twice their predicted costs, less
 // those costs. Other lane counts have none, and k learns from measured widths alone.
-void stepResiduals() {
+TEST(StepResiduals) {
   using splash::model::ExecutionLimits;
   constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 257, 385};
   // Up to 16 of 64 lanes measured, each step of a width at 10 ms and 1 more
@@ -1456,7 +1450,7 @@ void stepResiduals() {
 }
 
 // Past four lanes a cost line's seed is four lanes' shape at as many rows a lane, at 64 lanes too.
-void costLinePastEightLanes() {
+TEST(CostLinePastEightLanes) {
   for (const uint32_t lanes : {9U, 33U, 64U})
     for (const uint32_t perLane : {1U, 2U, 3U, 8U})
       require(CostLine::seed(lanes, perLane * lanes) == CostLine::seed(4, perLane * 4),
@@ -1469,37 +1463,4 @@ void costLinePastEightLanes() {
 
 } // namespace
 
-int main() {
-  try {
-    startsAtThePrior();
-    treeLabelsOfAWalk();
-    policiesFitApart();
-    fitsTheLabels();
-    aDraftsOwnPrior();
-    invalidInputs();
-    replaysMedian();
-    risingPoints();
-  betweenPoints();
-    choiceOverTheTable();
-    unmeasuredAndBounds();
-    laneChancesBound();
-    recallsTheTable();
-    contextPerPass();
-    cycleWithinItsTime();
-    costLineFitsTheSamples();
-    costLineChoosesItsSteps();
-    stepsOfNoCost();
-    paddedSteps();
-    draftKept();
-    invalidSteps();
-    measuredWidths();
-    pricesBetweenMeasuredWidths();
-    stepResiduals();
-    costLinePastEightLanes();
-  } catch (const std::exception &error) {
-    std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';
-    return 1;
-  }
-  std::cout << "verify_budget_test: PASS\n";
-  return 0;
-}
+int main(int argc, char **argv) { return splash::test::runTests("verify-budget", argc, argv); }

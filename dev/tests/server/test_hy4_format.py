@@ -4,10 +4,12 @@ import unittest
 from pathlib import Path
 
 from dev.tests.install.test_gguf_hy4 import VOCABULARY, tokenizer
+from dev.tests.server.test_quoted_tokens import served
 from dev.tests.tool_output import Reader
 from server import constraints, tool_schema
 from server.chat_format import HY4, HY4_OPENSOURCE, with_tokenizer_chat_format
 from server.chat_templates import ChatTemplates, render_chat_template, template_options
+from server.dialects import scoring
 from server.protocol import ReadyEvent
 
 SCHEMA = {
@@ -72,7 +74,9 @@ class Hy4FormatTests(unittest.TestCase):
             public.chat_template = public.chat_template.replace(
                 "['max', 'high', 'low', 'no_think']", "['max', 'high', 'no_think']"
             )
-            templates = ChatTemplates(public, chat_format=fmt)
+            templates = ChatTemplates(
+                public, efforts=fmt.efforts, names=fmt.template_names
+            )
             self.assertEqual(templates.select(None).reasoning["default"], "high")
             self.assertEqual(
                 templates.select(None).reasoning["efforts"], ["high", "max"]
@@ -90,7 +94,8 @@ class Hy4FormatTests(unittest.TestCase):
                             add_generation_prompt=True,
                         ),
                     },
-                    chat_format=fmt,
+                    efforts=fmt.efforts,
+                    names=fmt.template_names,
                 )
                 self.assertIn("reasoning_effort:high", prompt)
             prompt, _ = render_chat_template(
@@ -103,12 +108,15 @@ class Hy4FormatTests(unittest.TestCase):
                     add_generation_prompt=True,
                 )
                 | {"tokenize": False},
-                chat_format=fmt,
+                efforts=fmt.efforts,
+                names=fmt.template_names,
             )
             self.assertTrue(prompt.endswith("<think:opensource></think:opensource>"))
 
     def test_embedded_template_reasoning_effort_aliases(self):
-        templates = ChatTemplates(self.tokenizer, chat_format=HY4)
+        templates = ChatTemplates(
+            self.tokenizer, efforts=HY4.efforts, names=HY4.template_names
+        )
         self.assertEqual(
             templates.select(None).reasoning["efforts"], ["low", "high", "max"]
         )
@@ -133,11 +141,26 @@ class Hy4FormatTests(unittest.TestCase):
                     self.tokenizer,
                     MESSAGES,
                     options | {"tokenize": False},
-                    chat_format=HY4,
+                    HY4.efforts,
+                    HY4.template_names,
                 )
                 self.assertIn(f"reasoning_effort:{native}", prompt)
                 close = HY4.think_close if effort == "none" else ""
                 self.assertTrue(prompt.endswith(HY4.think_open + close))
+
+    def test_a_score_is_read_past_an_empty_block_of_reasoning(self):
+        app = next(family for family in served() if family.name == "hy4").app
+        _, _, text = scoring.encode_prompt(
+            app.prompt_tokenizer,
+            app.chat_templates.select(None).source,
+            MESSAGES,
+            (),
+            chat_format=HY4,
+            admit=lambda count: None,
+            checkpoint=lambda: None,
+        )
+        self.assertIn("reasoning_effort:no_think", text)
+        self.assertTrue(text.endswith(HY4.think_open + HY4.think_close), text)
 
     def test_tool_calls_render_constrain_and_parse_with_suffixed_tags(self):
         messages = MESSAGES + [
@@ -159,7 +182,8 @@ class Hy4FormatTests(unittest.TestCase):
             self.tokenizer,
             messages,
             {"tokenize": False, "tools": TOOLS},
-            chat_format=HY4,
+            HY4.efforts,
+            HY4.template_names,
         )
         self.assertIn(CALL, rendered)
         for choice, text in (("required", CALL), ("auto", "Checking." + CALL)):

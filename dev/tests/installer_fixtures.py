@@ -1,14 +1,11 @@
-"""What the installer tests share: model and draft repositories, GGUF
-headers, selections, Hub errors, and FakeHub, the stand-in for the Hugging
-Face Hub that the upstream and GGUF tests install from. The installer checks
-a model's configuration with the engine, build/splash, which make
-test-python builds."""
+"""Model repositories, GGUF headers, selections and a stand-in of the Hub."""
 
 import dataclasses
 import hashlib
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -32,12 +29,13 @@ QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
 INKLING = families.named("Inkling-2-Mini")
 MUSE_GLIMMER = families.named("Muse-Glimmer-1.5-30B")
+NEMOCHONK = families.named("NemoChonk-Nano-95B-A7B")
 # The families of a fixture of the config the installer derives from their
 # GGUF (gguf_config): their gguf-config.json, beside the release's
 # config.json (Muse Glimmer's), or else their config.json, that config or the
 # release's where it holds the keys of that one (Inkling 2's); an MLX
 # config.json of one is mlx-config.json.
-GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER)
+GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER, NEMOCHONK)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
 # An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
 # from its GGUF, beside its MLX mlx-config.json, or the release's, beside the
@@ -63,9 +61,7 @@ PROCESSOR = {
 
 
 def family_config(family, name="config.json"):
-    """The family's fixture configuration at name: its MLX config.json,
-    draft/config.json, its DFlash2 draft's, gguf-metadata.json or
-    gguf-tensors.json."""
+    """The family's fixture of that name."""
     return json.loads((CONFIGS / family.name.lower() / name).read_text())
 
 
@@ -80,6 +76,8 @@ def safetensors_tensors(family):
     (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
     (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7),
+    NemoChonk-Nano-95B-A7B's
+    mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp (61c1d01de54b),
     and the releases whose config.json the family's fixture is:
     Inkling-2-Mini's, thinkingmachines/Inkling-2-Mini (fcd43a4241eb), and
     Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e)."""
@@ -98,20 +96,13 @@ def mlx_config(family):
 
 
 def gguf_config(family):
-    """The path of a GGUF_CONFIGS family's fixture of the config the
-    installer derives from its GGUF: its gguf-config.json where it keeps one,
-    else its config.json."""
+    """The config the installer derives from the family's GGUF."""
     derived = CONFIGS / family.name.lower() / "gguf-config.json"
     return derived if derived.exists() else derived.with_name("config.json")
 
 
 def qwen_tower(family, prefix, quantized=None):
-    """The tensors of the Qwen vision tower of family's MLX configuration
-    (mlx_config), name: (dtype, shape), under prefix, each the engine binds
-    (VisionLoader.cpp qwenPlan) in BF16; with quantized, the suffix of the
-    scales a quantized module keeps beside its packed weight (.scales,
-    .weight_scale or .weight_scale_inv), every linear module's weight packed
-    beside them, as MLX's affine modules with .scales."""
+    """The Qwen tower's tensors; `quantized` is the suffix of its scales."""
     vision = mlx_config(family)["vision_config"]
     hidden, side = vision["hidden_size"], vision["patch_size"]
     merged = hidden * vision["spatial_merge_size"] ** 2
@@ -155,11 +146,7 @@ def qwen_tower(family, prefix, quantized=None):
 
 
 def mlx_target(root, family, *, changes=None):
-    """An MLX repository of family's target: its MLX config.json, with
-    changes to its text model's keys (text_config, or a flat config's own),
-    tokenizer files and weights: one shard's header of every tensor of the
-    language model of a real checkpoint of the family's
-    (safetensors_tensors), without their data."""
+    """family's MLX target, with `changes` to its text model's config."""
     root.mkdir(parents=True, exist_ok=True)
     target = mlx_config(family)
     (target["text_config"] if "text_config" in target else target).update(changes or {})
@@ -173,12 +160,7 @@ def mlx_target(root, family, *, changes=None):
 
 
 def mlx_shards(root, family, shards, rest, tower=None):
-    """family's MLX target at root (mlx_target) split into an index's shards
-    in place of its one model.safetensors: each tensor shards names in the
-    shard it names (a tower's, of no language model tensor, as tower gives
-    its dtype and shape, else one BF16 value), and every other tensor of the
-    language model (safetensors_tensors) in the shard rest, each shard the
-    header of its tensors without their data."""
+    """family's MLX target split into `shards`, the other tensors in `rest`."""
     (root / "model.safetensors").unlink()
     language = safetensors_tensors(family)
     tensors = (tower or {}) | language
@@ -194,9 +176,7 @@ def mlx_shards(root, family, shards, rest, tower=None):
         )
 
 
-# A tokenizer release (families.TokenizerRelease) the tests give a family:
-# its repository at a commit, whose tiktoken tokenizer is TIKTOKEN_FILES, and
-# whose tokenizers add the tokens ADDED_TOKENS.
+# A tokenizer release the tests give a family (families.TokenizerRelease).
 ADDED_TOKENS = {"9": {"content": "<|im_end|>", "special": True}}
 TIKTOKEN_FILES = {
     "tiktoken.model": b"tiktoken",
@@ -217,10 +197,7 @@ RELEASE_TEMPLATE = "{{ messages }}"
 
 
 def tiktoken_target(root, family, files=None):
-    """An MLX repository of family's target that holds only a tiktoken
-    tokenizer, as a checkpoint of Qwen4's release that leaves out
-    tokenizer-compat/ does: TIKTOKEN_FILES, but for files (name -> bytes,
-    or None to leave one out)."""
+    """family's MLX target with a tiktoken tokenizer alone; `files` change it."""
     mlx_target(root, family)
     (root / "tokenizer.json").unlink()
     (root / "tokenizer_config.json").unlink()
@@ -231,8 +208,7 @@ def tiktoken_target(root, family, files=None):
 
 
 def tokenizer_release(root):
-    """RELEASE's repository: its tiktoken tokenizer at its root, and a
-    transformers tokenizer, whole, in tokenizer-compat/."""
+    """RELEASE's repository, with a whole tokenizer in tokenizer-compat/."""
     compat = root / "tokenizer-compat"
     compat.mkdir(parents=True)
     for name, content in TIKTOKEN_FILES.items():
@@ -261,8 +237,7 @@ def borrowing(test, family=DENSE, release=RELEASE):
 
 
 def draft_dir(root, family, **changes):
-    """A DFlash2 release of family's draft: its config.json, with changes
-    (dotted keys), and weights."""
+    """A release of family's draft, with `changes` to its config by dotted keys."""
     root.mkdir(parents=True, exist_ok=True)
     draft = family_config(family, "draft/config.json")
     for key, value in changes.items():
@@ -276,8 +251,7 @@ def draft_dir(root, family, **changes):
     return root
 
 
-# The GGUF specification's token types (llama_token_type), stated
-# independently of the reader under test.
+# llama_token_type, stated apart from the reader under test.
 NORMAL, UNKNOWN, CONTROL, USER_DEFINED, UNUSED, BYTE = 1, 2, 3, 4, 5, 6
 # GGML tensor types (ggml_type).
 GGML = {
@@ -293,6 +267,7 @@ GGML = {
     "Q5_K": 13,
     "Q6_K": 14,
     "IQ2_XXS": 16,
+    "IQ2_XS": 17,
     "IQ3_XXS": 18,
     "IQ1_S": 19,
     "IQ4_NL": 20,
@@ -310,8 +285,7 @@ GGML = {
 
 
 def write_gguf(path, values, tensors=()):
-    """A GGUF header of the values and the tensors' (name, GGML type), each
-    tensor 256 values without data: the metadata reader reads no more."""
+    """A GGUF header of `values` and `tensors`' (name, GGML type), without data."""
     table = [(name, [256], kind, b"") for name, kind in tensors]
     return fixture_files.write_gguf(path, values, table)
 
@@ -325,7 +299,9 @@ def tensor_table(family=MOE, tensors="gguf-tensors.json"):
     766911a6b7369840a91dbcd95f9f997acaab6cd6), Qwen4-35B-A3B's the two parts of
     unsloth/Qwen4-35B-A3B-GGUF's UD-Q4_K_M (revision
     a1d33fca9a3f7cab8a959f600ff3afb9a02d3aa3), its MTP layer in the first and
-    its n-gram table in the second, whose headers alone were read."""
+    its n-gram table in the second, whose headers alone were read, and
+    NemoChonk-Nano-95B-A7B's ISTA-DASLab's IQ3_XXS (revision
+    e91443894077fb5c48c426c242fe05e277bf9137)."""
     return [
         (name, extents, GGML[kind])
         for name, (kind, extents) in family_config(family, tensors).items()
@@ -333,16 +309,13 @@ def tensor_table(family=MOE, tensors="gguf-tensors.json"):
 
 
 def write_target(path, values, tensors):
-    """A GGUF header of the values and the tensors' (name, extents, GGML
-    type) without data, as tensor_table lists them."""
+    """A GGUF header of `values` and of tensors as tensor_table lists them."""
     table = [(name, extents, kind, b"") for name, extents, kind in tensors]
     return fixture_files.write_gguf(path, values, table)
 
 
 def fixture(*, native=False, family=MOE, metadata="gguf-metadata.json"):
-    """A GGUF's metadata of family's (Qwen3.6-35B-A3B's by default): its
-    architecture's (of the fixture `metadata`) and a tokenizer's, native=True
-    of Qwen's vocabulary size."""
+    """A GGUF's metadata of family's; `native` with Qwen's whole vocabulary."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet())
     tokens += ["ab", "<|endoftext|>", "<|im_end|>", "<think>", "<|im_start|>"]
     types = [NORMAL] * 257 + [CONTROL, CONTROL, USER_DEFINED, CONTROL]
@@ -382,22 +355,19 @@ def vision_fixture():
     }
 
 
-# ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository: a build's first part at the
-# root, and its last part, the n-gram table every build shares, in ngram/ at
-# BF16 and Q8_0.
+# A build's first part at the root; its last, the n-gram table all share, in ngram/.
 ISTA = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 ISTA_FIRST = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
 ISTA_TABLES = {t: f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("BF16", "Q8_0")}
 
 
 def ista_qwen4(root):
-    """ISTA at root: the IQ3_XXS build's first part, of the Qwen4-35B-A3B
-    fixture's tensors but its n-gram table, and the table at each type."""
+    """ISTA at root: the IQ3_XXS build's first part and the table at each type."""
     tensors = tensor_table(QWEN4)
     [table] = [t for t in tensors if t[0] == "per_layer_token_embd.weight"]
     split = {"split.count": 2, "split.tensors.count": len(tensors)}
     (root / "ngram").mkdir(parents=True)
-    first = fixture(native=True, family=QWEN4) | split | {"split.no": 0}
+    first = fixture(family=QWEN4) | split | {"split.no": 0}
     write_target(root / ISTA_FIRST, first, [t for t in tensors if t != table])
     for kind, name in ISTA_TABLES.items():
         last = [(table[0], table[1], GGML[kind])]
@@ -412,11 +382,26 @@ def linked_table(link):
 
 
 def prepared_towers(test):
-    """The engine's preparation of each tower the test installs (its
-    vision-check, upstream.check_vision), which the fixtures' towers, a few
-    tensors' headers, would fail: accepted until the test ends. A test of
-    the check patches upstream.check_vision again, or calls it."""
+    """Accept every tower: the fixtures' are a few tensors' headers."""
     test.enterContext(mock.patch.object(upstream, "check_vision"))
+
+
+def small_vocabularies(test):
+    """Have the engine check the fixtures' small vocabulary as the whole one."""
+    check = upstream._model_check
+
+    def checked(target_format, vision_format, config, headers, draft):
+        if target_format == "gguf":
+            values = json.loads(Path(config).read_text())
+            text = values.get("text_config", values)
+            if text["vocab_size"] < 300:
+                text["vocab_size"] = 248320
+                folder = Path(test.enterContext(tempfile.TemporaryDirectory()))
+                config = folder / "config.json"
+                config.write_text(json.dumps(values))
+        return check(target_format, vision_format, config, headers, draft)
+
+    test.enterContext(mock.patch.object(upstream, "_model_check", checked))
 
 
 def selection(root, model=MODEL, **options):
@@ -439,18 +424,8 @@ def link_by_path(link):
     link.symlink_to(built)
 
 
-# How a folder of models is named otherwise than when they were installed.
-OTHER_NAMES = {
-    "letter case": lambda folder: folder.with_name(folder.name.swapcase()),
-    "mount point": lambda folder: Path("/System/Volumes/Data", *folder.parts[1:]),
-    "renamed": lambda folder: folder.rename(folder.with_name("renamed")),
-}
-
-
 def http_error(status, kind=HfHubHTTPError, missing="Revision"):
-    """A Hub refusal of status, as huggingface_hub raises it: kind, by the
-    Hub's error code (RepositoryNotFoundError for a repository it does not
-    have, RevisionNotFoundError for a revision its repository lacks)."""
+    """A Hub refusal of `status`, as huggingface_hub raises it."""
     request = httpx.Request("GET", "https://huggingface.co/api/models/owner/model")
     return kind(
         f"{status} Client Error.\n\n{missing} Not Found for url: {request.url}.",
@@ -459,8 +434,7 @@ def http_error(status, kind=HfHubHTTPError, missing="Revision"):
 
 
 def missing_repository():
-    """The Hub's answer, to a signed-in request, for a repository it does not
-    have."""
+    """The Hub's answer to a signed-in request for a repository it does not have."""
     return http_error(404, RepositoryNotFoundError, "Repository")
 
 
@@ -476,12 +450,7 @@ def listing(directory):
 
 
 class FakeHub:
-    """The Hub as huggingface_hub presents it to the installer: repositories
-    whose branches name commits, and downloads that fill the test's Hub cache
-    as huggingface_hub does, with snapshots of only the files requested, each
-    a link to its blob (link_blob). It patches huggingface_hub for the test's
-    duration, and keeps the records of whose each pin is beside the test's
-    Hub cache (pin_owners), not in the account's Application Support."""
+    """The Hub as huggingface_hub presents it; its downloads fill the cache."""
 
     def __init__(self, test, cache):
         self.cache = cache
@@ -587,8 +556,7 @@ class FakeHub:
 
 
 def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
-    """A FakeHub publishing MODEL at commit on main and the DFlash2 draft
-    released for each family that has one at DRAFT_COMMIT on main."""
+    """A FakeHub of MODEL at `commit` and each released draft at DRAFT_COMMIT."""
     fake = FakeHub(test, cache)
     fake.publish(MODEL, commit, lambda p: mlx_target(p, target))
     for family in families.FAMILIES:
@@ -600,24 +568,20 @@ def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
 
 
 def blob_id(path):
-    """The name of the file at path in a Hub cache's blobs/, as FakeHub lists
-    it: its Git blob SHA-1, the Hub's blob ID of a file outside LFS. Files of
-    the same content share one blob."""
+    """The Git blob SHA-1 the Hub names the file at `path` by."""
     data = path.read_bytes()
     return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
 
 
 def link_blob(entry, blob):
-    """Make entry, a file of a snapshot, a relative symbolic link to blob, as
-    huggingface_hub links a snapshot's files to their blobs."""
+    """Link `entry`, a snapshot's file, to `blob` as huggingface_hub does."""
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.unlink(missing_ok=True)
     entry.symlink_to(os.path.relpath(blob, entry.parent))
 
 
 def cached_snapshot(cache, repo_id, commit, build):
-    """repo_id at commit as a download leaves it in the Hub cache: a snapshot
-    of only the files downloaded, each a link to its blob."""
+    """repo_id at `commit` as a download leaves it in the Hub cache."""
     snapshot = cache / hub.folder_name(repo_id) / "snapshots" / commit
     built = build(snapshot)
     blobs = snapshot.parent.parent / "blobs"
@@ -631,8 +595,7 @@ def cached_snapshot(cache, repo_id, commit, build):
 
 
 def blob_bytes(cache, repo_id=None):
-    """The bytes of the blobs in the Hub cache, of repo_id's or every
-    repository's."""
+    """The bytes of the blobs in the Hub cache, of repo_id's or every repository's."""
     folders = [cache / hub.folder_name(repo_id)] if repo_id else cache.glob("models--*")
     return sum(
         blob.stat().st_size
@@ -646,6 +609,5 @@ def pins(cache):
 
 
 def pin_owners(cache):
-    """Where a test whose Hub cache is cache keeps the records of whose each
-    pin is (hub.PIN_OWNERS)."""
+    """Where the test keeps the records of whose each pin is (hub.PIN_OWNERS)."""
     return cache.parent / "pin-owners"

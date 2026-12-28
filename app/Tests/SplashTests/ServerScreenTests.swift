@@ -193,9 +193,45 @@ extension ServerScreenTests {
         try await waitFor(state.server.answers, "the actual recovery")
     }
 
+    /// As by a server whose connections are all in use as it becomes ready.
+    @Test func aRefusedQuestionForTheModelsAbilitiesIsAskedAgain() async throws {
+        let fake = try FakeRuntime("splash-models-overloaded", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        state.options["--port"] = String(fake.port)
+        for name in ["loaded", "warm", "overload-models"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try await waitFor(state.server.acceptsImages, "the abilities")
+        #expect(!FileManager.default.fileExists(atPath: fake.root.appending(path: "overload-models").path))
+        #expect(state.server.phase == .ready && state.server.reasoning?.efforts == ["low", "medium", "high"])
+    }
+
+    /// Every status of a start repeats what it deleted.
+    @Test func aDeletedPlainCacheIsToldOfOnce() async throws {
+        let fake = try FakeRuntime("splash-plain-deleted", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let server = Server(runtime: Runtime(root: fake.root), log: fake.root.appending(path: "server.log"),
+                            defaults: .kept(in: fake.root))
+        defer { server.stop() }
+        for name in ["loaded", "warm", "plain-deleted"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        server.start("example/Model", settings: ServeSettings(values: ["--port": String(fake.port)]))
+        try await waitFor(server.plainCacheDeleted == 12_400_000_000, "the deletion the status tells of")
+        server.dismissPlainCacheDeleted()
+        try "off".write(to: fake.root.appending(path: "cache-off"), atomically: true, encoding: .utf8)
+        try await waitFor(server.cacheOff == "off", "the next status")
+        #expect(server.plainCacheDeleted == 0)
+        server.stop()
+        try await waitFor(server.phase == .stopped, "the stop")
+    }
+
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {
-        let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
-        let failed = try #require(RequestEntry("12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))
+        let started = try #require(RequestEntry("2026-12-25 12:00:00 Started · request 7 · input 1,200 · cached 0"))
+        let failed = try #require(RequestEntry("2026-12-25 12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))
         #expect(failed.request == 7 && failed.message == "request_timeout · POST /v1/chat/completions")
         var rows = ServedRequest.taking(started, at: .now, into: [])
         rows = ServedRequest.taking(failed, at: .now, into: rows)
@@ -203,9 +239,9 @@ extension ServerScreenTests {
     }
 
     @Test func aRetryLineEndsTheFailedRunsRow() throws {
-        let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
-        let retried = try #require(RequestEntry("12:00:03 Retry · request 7 · after the engine restart"))
-        let rerun = try #require(RequestEntry("12:00:09 Started · request 8 · input 1,200 · cached 0"))
+        let started = try #require(RequestEntry("2026-12-25 12:00:00 Started · request 7 · input 1,200 · cached 0"))
+        let retried = try #require(RequestEntry("2026-12-25 12:00:03 Retry · request 7 · after the engine restart"))
+        let rerun = try #require(RequestEntry("2026-12-25 12:00:09 Started · request 8 · input 1,200 · cached 0"))
         #expect(retried.outcome == .retried && retried.request == 7)
         var rows = ServedRequest.taking(started, at: .now, into: [])
         rows = ServedRequest.taking(retried, at: .now, into: rows)
@@ -217,7 +253,7 @@ extension ServerScreenTests {
 extension ServerScreenTests {
     /// The rows stop at the latest 1,000 and hold refused requests too.
     @Test func theRequestsRowCountsTheRequestsAnswered() throws {
-        let refused = try #require(RequestEntry("12:00:01 Error · not_found · HEAD /api/hello"))
+        let refused = try #require(RequestEntry("2026-12-25 12:00:01 Error · not_found · HEAD /api/hello"))
         var rows = (1...ServedRequest.kept).map { ServedRequest(id: $0, time: "12:00:00", stage: .answering(1)) }
         rows[0].end = refused
         let activity = Server.Activity(served: 1500, generated: 2_000_000, read: 9_000_000)
@@ -286,8 +322,7 @@ extension ServerScreenTests {
         return Data(bytes: try #require(picture.bitmapData), count: rows * picture.bytesPerRow)
     }
 
-    /// An app with enough models that the screen is taller than the window, two of them speech models the
-    /// runtime does not serve; `families` is the runtime's report, as JSON.
+    /// Enough models that the screen is taller than the window, two of them speech models.
     static func launchedWithModels(
         _ fake: FakeRuntime,
         families: String = #"{"Qwen3.8-27B": {"unusable": []}, "Qwen3.6-35B-A3B": {"unusable": []}, "Flint": {"unusable": []}}"#
@@ -406,8 +441,7 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// Pictures before `change`, ten times after it, `interval` seconds apart, and once two in a row
-    /// compare the `same`, for which it holds the main thread at most 10 s.
+    /// Pictures before `change` and ten after it; two in a row compare the `same`.
     static func pictures(of window: NSWindow, every interval: TimeInterval = 0.03,
                          same: ((NSBitmapImageRep, NSBitmapImageRep) -> Bool)? = nil,
                          through change: () -> Void) async throws
@@ -462,8 +496,7 @@ extension ServerScreenTests {
         return window
     }
 
-    /// Flint without Text only and the thinking options, serving at most its window; the Qwen families
-    /// stretch theirs with YaRN.
+    /// Flint serves at most its window; the Qwen families stretch theirs with YaRN.
     static let realisticFamilies = {
         let flint = ServeSettingsTests.flint.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let moe = ServeSettingsTests.moe.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
@@ -997,8 +1030,7 @@ struct ServerPictures {
     }
 }
 
-/// A switch of models drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`, at 0 to 100% and 200% of
-/// `settle`, for people to review.
+/// A switch of models drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`, for people to review.
 @MainActor
 @Suite(.serialized, .enabled(if: Snapshot.directory != nil))
 struct ServerSwitchPictures {

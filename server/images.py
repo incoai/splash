@@ -9,7 +9,9 @@ import re
 import struct
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import MappingProxyType
 
 from .lru import LRUCache
@@ -21,6 +23,13 @@ INKLING_PATCH = 20
 INKLING_FACTOR = INKLING_PATCH * MERGE
 MUSE_PATCH = 14
 MUSE_FACTOR = MUSE_PATCH * MERGE
+PIXTRAL_PATCH = 14
+PIXTRAL_FACTOR = PIXTRAL_PATCH * MERGE
+# The longer side of the largest image, a larger one's once it is resized.
+PIXTRAL_SIDE = 1540
+# The normalization of its pixels, which the engine applies.
+PIXTRAL_MEAN = (0.48145466, 0.4578275, 0.40821073)
+PIXTRAL_STD = (0.26862954, 0.26130258, 0.27577711)
 # The checkerboard Inkling's preprocessing composites a transparent image onto.
 CHECKERBOARD = 8
 CHECKERBOARD_GREYS = (204, 153)
@@ -31,9 +40,9 @@ MAX_PIXELS = 4_194_304
 # The longer side over the shorter, at most (Qwen2-VL's smart resize).
 MAX_ASPECT = 200
 # Bounds the work of a full-resolution decode, whatever the resized budget.
-MAX_SOURCE_PIXELS = 32 * 1024 * 1024
-# A larger JPEG decodes reduced, though its decoder still visits every block.
-MAX_JPEG_SOURCE_PIXELS = 2 * MAX_SOURCE_PIXELS
+MAX_SOURCE_PIXELS = 64 * 1024 * 1024
+# A JPEG past this decodes reduced, though its decoder still visits every block.
+MAX_FULL_JPEG_PIXELS = MAX_SOURCE_PIXELS // 2
 # Each scan visits every block, however few bytes it holds: pixels bound only one.
 MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
@@ -64,14 +73,25 @@ class PreparedImage:
     frames: int = 1
     # The side of the square of merged cells the tower averages into one token.
     pool: int = 1
-    # Whether the tower ends each merged row with a newline token.
-    newline: bool = False
+    # Whether the format's image_break stands between two rows of tokens.
+    row_breaks: bool = False
+    # Whether the tower ends each row of tokens with one of its own.
+    row_newlines: bool = False
 
     @property
     def tokens(self) -> int:
-        """Merged language tokens the image occupies."""
+        """Language tokens the image occupies."""
         side = MERGE * self.pool
-        return (self.grid_height // side) * (self.grid_width // side + self.newline)
+        rows = self.grid_height // side
+        columns = self.grid_width // side + self.row_newlines
+        return rows * columns + (rows - 1) * self.row_breaks
+
+    def placeholders(self, pad: int, separator: int | None) -> list[int]:
+        """Those tokens in a prompt, separator between two rows."""
+        if not self.row_breaks:
+            return [pad] * self.tokens
+        row = [pad] * (self.grid_width // (MERGE * self.pool))
+        return row + ([separator] + row) * (self.grid_height // (MERGE * self.pool) - 1)
 
 
 # Taken beside the standard alphabet: whitespace and the URL-safe characters.
@@ -129,8 +149,7 @@ def round_to_factor(side: int) -> int:
 
 
 def round_half_up(side: int) -> int:
-    """To whole merge units, at least one, as llama.cpp's calc_size_preserved_ratio
-    rounds."""
+    """To whole merge units, at least one, as llama.cpp rounds."""
     return max(FACTOR, math.floor(side / FACTOR + 0.5) * FACTOR)
 
 
@@ -191,32 +210,20 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
         raise ImageError(UNPROCESSABLE)
     decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
     pixels = decoded.height * decoded.width
-    if pixels <= MAX_SOURCE_PIXELS:
-        sides = size(decoded.height, decoded.width)
-        if decoded.mode == "I;16":
-            # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
-            decoded = decoded.point(lambda value: value / 256)
-        return decoded, sides
-    # A multi-picture JPEG (MPO) decodes its first picture.
-    if decoded.format not in ("JPEG", "MPO"):
+    if pixels > MAX_SOURCE_PIXELS:
         raise ImageError(
             f"source image exceeds the pixel limit: {pixels} pixels > "
-            f"{MAX_SOURCE_PIXELS} for a {decoded.format} image, "
-            f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG"
+            f"{MAX_SOURCE_PIXELS}"
         )
-    if pixels > MAX_JPEG_SOURCE_PIXELS:
-        raise ImageError(
-            f"source image exceeds the pixel limit: {pixels} pixels > "
-            f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG image"
-        )
-    # The blocks visited are bounded, not the scans or the pixels alone.
-    if scans * pixels > MAX_JPEG_SCANS * MAX_SOURCE_PIXELS:
-        raise ImageError(UNPROCESSABLE)
     height, width = size(decoded.height, decoded.width)
-    decoded.draft("RGB", (width, height))
-    # Pillow decodes a JPEG it cannot draft at its full size.
-    if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-        raise ImageError(UNPROCESSABLE)
+    if jpeg and pixels > MAX_FULL_JPEG_PIXELS:
+        # The blocks visited are bounded, not the scans or the pixels alone.
+        if scans * pixels > MAX_JPEG_SCANS * MAX_FULL_JPEG_PIXELS:
+            raise ImageError(UNPROCESSABLE)
+        decoded.draft("RGB", (width, height))
+    elif decoded.mode == "I;16":
+        # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
+        decoded = decoded.point(lambda value: value / 256)
     return decoded, (height, width)
 
 
@@ -225,14 +232,30 @@ def _upright(decoded):
     from PIL import ExifTags, ImageOps
 
     stored = decoded.size
+    # Outside the try: Pillow raises a decode error only once.
+    decoded.load()
     try:
-        decoded.load()
         orientation = decoded.getexif().get(ExifTags.Base.Orientation)
         ImageOps.exif_transpose(decoded, in_place=True)
     except Exception:
         # A malformed tag leaves the stored orientation.
         return decoded.size != stored
     return orientation in (5, 6, 7, 8)
+
+
+@contextmanager
+def _decoding(payload, size):
+    """The image upright, the height and width that `size` gives it, and whether it was
+    turned. Whatever else fails in the block is UNPROCESSABLE."""
+    try:
+        decoded, sides = _open(payload, size)
+        with decoded:
+            turned = _upright(decoded)
+            yield decoded, *(reversed(sides) if turned else sides), turned
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
 
 
 def digest(grid_height, grid_width, pixels, content=None):
@@ -245,48 +268,37 @@ def digest(grid_height, grid_width, pixels, content=None):
     return struct.unpack_from("<QQ", digest.digest())
 
 
-def prepare(
-    payload: bytes,
-    max_pixels: int = MAX_PIXELS,
-    *,
-    min_pixels: int = MIN_PIXELS,
-    rounding: Callable[[int], int] = round_to_factor,
-    resample: str = "BICUBIC",
-    newline: bool = False,
-) -> PreparedImage:
-    """Decode, convert to RGB, resize into the grid by the PIL filter named `resample`,
-    and digest the pixels."""
+def _on_white(decoded):
+    """An image in RGB, a transparent one composited: its hidden pixels usually store black."""
     from PIL import Image
 
-    try:
-        decoded, (height, width) = _open(
-            payload,
-            lambda height, width: smart_resize(
-                height, width, max_pixels, min_pixels, rounding
-            ),
-        )
-        with decoded:
-            if _upright(decoded):
-                height, width = width, height
-            if decoded.has_transparency_data:
-                # As Qwen's preprocessing: transparent pixels usually store black.
-                rgba = decoded.convert("RGBA")
-                image = Image.new("RGB", rgba.size, (255, 255, 255))
-                image.paste(rgba, mask=rgba)
-            else:
-                image = decoded.convert("RGB")
-            if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling[resample])
-            pixels = image.tobytes()
-    except ImageError:
-        raise
-    except Exception as error:
-        raise ImageError(UNPROCESSABLE) from error
+    if not decoded.has_transparency_data:
+        # To convert an image in RGB would copy it.
+        return decoded if decoded.mode == "RGB" else decoded.convert("RGB")
+    rgba = decoded.convert("RGBA")
+    image = Image.new("RGB", rgba.size, (255, 255, 255))
+    image.paste(rgba, mask=rgba)
+    return image
+
+
+def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """An image as Qwen's processor resizes it."""
+    return _resized(payload, partial(smart_resize, max_pixels=max_pixels), "BICUBIC")
+
+
+def _resized(payload, size, resample) -> PreparedImage:
+    """Decode, convert to RGB, resize to `size` by the PIL filter `resample`, and digest
+    the pixels."""
+    from PIL import Image
+
+    with _decoding(payload, size) as (decoded, height, width, _):
+        image = _on_white(decoded)
+        if (image.height, image.width) != (height, width):
+            image = image.resize((width, height), Image.Resampling[resample])
+        pixels = image.tobytes()
     grid_height, grid_width = height // PATCH, width // PATCH
     digest_lo, digest_hi = digest(grid_height, grid_width, pixels)
-    return PreparedImage(
-        grid_height, grid_width, pixels, digest_lo, digest_hi, newline=newline
-    )
+    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
 
 
 # The min_pixels of Hy4-flash's processor_config.json.
@@ -294,15 +306,14 @@ HY4_MIN_PIXELS = 4_096
 
 
 def prepare_hy4(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """As llama.cpp's hy_v4_flash preprocessing resizes."""
-    return prepare(
-        payload,
-        max_pixels,
+    """An image as llama.cpp's hy_v4_flash preprocessing resizes it."""
+    size = partial(
+        smart_resize,
+        max_pixels=max_pixels,
         min_pixels=HY4_MIN_PIXELS,
         rounding=round_half_up,
-        resample="LANCZOS",
-        newline=True,
     )
+    return replace(_resized(payload, size, "LANCZOS"), row_newlines=True)
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -360,31 +371,22 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     """An image as Inkling 2 takes it; the encoder reads its zero padding as -1."""
     from PIL import Image
 
-    try:
-        decoded, (height, width) = _open(
-            payload, lambda height, width: inkling_size(height, width, max_pixels)
+    size = partial(inkling_size, max_pixels=max_pixels)
+    with _decoding(payload, size) as (decoded, height, width, _):
+        # Resized before it is composited, so that the squares keep their 8 pixels.
+        transparent = decoded.has_transparency_data
+        image = decoded.convert("RGBA" if transparent else "RGB")
+        if (image.height, image.width) != (height, width):
+            image = image.resize((width, height), Image.Resampling.BILINEAR)
+        if transparent:
+            image = composite_on_checkerboard(image)
+        grid_height = math.ceil(height / INKLING_FACTOR) * MERGE
+        grid_width = math.ceil(width / INKLING_FACTOR) * MERGE
+        canvas = Image.new(
+            "RGB", (grid_width * INKLING_PATCH, grid_height * INKLING_PATCH)
         )
-        with decoded:
-            if _upright(decoded):
-                height, width = width, height
-            # Resized before it is composited, so that the squares keep their 8 pixels.
-            transparent = decoded.has_transparency_data
-            image = decoded.convert("RGBA" if transparent else "RGB")
-            if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling.BILINEAR)
-            if transparent:
-                image = composite_on_checkerboard(image)
-            grid_height = math.ceil(height / INKLING_FACTOR) * MERGE
-            grid_width = math.ceil(width / INKLING_FACTOR) * MERGE
-            canvas = Image.new(
-                "RGB", (grid_width * INKLING_PATCH, grid_height * INKLING_PATCH)
-            )
-            canvas.paste(image, (0, 0))
-            pixels = canvas.tobytes()
-    except ImageError:
-        raise
-    except Exception as error:
-        raise ImageError(UNPROCESSABLE) from error
+        canvas.paste(image, (0, 0))
+        pixels = canvas.tobytes()
     digest_lo, digest_hi = digest(grid_height, grid_width, pixels, (height, width))
     return PreparedImage(
         grid_height,
@@ -448,24 +450,84 @@ def prepare_muse(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
         )
         return tuple(map(max, *sizes))
 
-    try:
-        decoded, _ = _open(payload, size)
-        with decoded:
-            if _upright(decoded):
-                stored.reverse()
-            height, width = muse_size(*stored, max_pixels)
-            image = decoded.convert("RGB")
-            if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling.LANCZOS)
-            pixels = image.tobytes()
-    except ImageError:
-        raise
-    except Exception as error:
-        raise ImageError(UNPROCESSABLE) from error
+    with _decoding(payload, size) as (decoded, _, _, turned):
+        height, width = muse_size(*(reversed(stored) if turned else stored), max_pixels)
+        image = decoded.convert("RGB")
+        if (image.height, image.width) != (height, width):
+            image = image.resize((width, height), Image.Resampling.LANCZOS)
+        pixels = image.tobytes()
     grid_height, grid_width = height // MUSE_PATCH, width // MUSE_PATCH
     digest_lo, digest_hi = digest(grid_height, grid_width, pixels)
     return PreparedImage(
         grid_height, grid_width, pixels, digest_lo, digest_hi, MUSE_PATCH
+    )
+
+
+def pixtral_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
+    """The size in whole 28-pixel tokens that cover the image, its longer side at most
+    PIXTRAL_SIDE, or less where the tokens would exceed the budget."""
+    tokens = max_patches(max_pixels) // (MERGE * MERGE)
+    for side in range(PIXTRAL_SIDE, 0, -PIXTRAL_FACTOR):
+        ratio = max(height, width) / side
+        if ratio > 1:
+            sides = [max(round(edge / ratio), 1) for edge in (height, width)]
+        else:
+            sides = [height, width]
+        rows, columns = (math.ceil(edge / PIXTRAL_FACTOR) for edge in sides)
+        if rows * columns <= tokens:
+            break
+    return rows * PIXTRAL_FACTOR, columns * PIXTRAL_FACTOR
+
+
+def average_rows(values, size: int):
+    """values, uint8 or float32, resampled to `size` rows, each the mean of the part of
+    the rows it covers, as OpenCV's INTER_AREA."""
+    import numpy as np
+
+    source = len(values)
+    # Where each new row begins: a row of values, and how far into it.
+    first, past = np.divmod(np.arange(size + 1) * source, size)
+    share = (past / size).astype(np.float32).reshape(-1, *[1] * (values.ndim - 1))
+    cut = values[np.minimum(first, source - 1)] * share
+    sums = np.add.reduceat(values, first[:-1], axis=0, dtype=np.float32)
+    # reduceat gives a run of no rows its first one.
+    sums[first[1:] == first[:-1]] = 0
+    return (sums + cut[1:] - cut[:-1]) * np.float32(size / source)
+
+
+def average(values, height: int, width: int):
+    """values resampled to a size, the longer side first: the shorter one may grow, at
+    the length that the longer one then has."""
+    import numpy as np
+
+    if values.shape[1] > values.shape[0]:
+        return average(values.swapaxes(0, 1), width, height).swapaxes(0, 1)
+    # In strips, as numpy sums bytes from a copy of them all in floats.
+    strips = np.array_split(values, values.shape[1] // 256 + 1, axis=1)
+    columns = np.hstack([average_rows(strip, height) for strip in strips])
+    return average_rows(columns.swapaxes(0, 1), width).swapaxes(0, 1)
+
+
+def prepare_pixtral(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """An image as mistral-common 2 prepares it for Mistral 5, rounded to 8 bits."""
+    import numpy as np
+
+    size = partial(pixtral_size, max_pixels=max_pixels)
+    with _decoding(payload, size) as (decoded, height, width, _):
+        values = np.asarray(_on_white(decoded))
+        if values.shape[:2] != (height, width):
+            values = np.rint(average(values, height, width))
+        pixels = values.astype(np.uint8).tobytes()
+    grid_height, grid_width = height // PIXTRAL_PATCH, width // PIXTRAL_PATCH
+    digest_lo, digest_hi = digest(grid_height, grid_width, pixels)
+    return PreparedImage(
+        grid_height,
+        grid_width,
+        pixels,
+        digest_lo,
+        digest_hi,
+        PIXTRAL_PATCH,
+        row_breaks=True,
     )
 
 
@@ -497,6 +559,7 @@ HY4_IMAGES = ImageFormat(
 )
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 MUSE_IMAGES = ImageFormat("muse", MUSE_PATCH, prepare_muse, temporal_patch=2)
+PIXTRAL_IMAGES = ImageFormat("pixtral", PIXTRAL_PATCH, prepare_pixtral)
 
 
 class ImageCache:

@@ -2,8 +2,10 @@
 calls. Imports only the standard library, as the installer and the launcher read it."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
+from pathlib import Path
 from types import MappingProxyType
 
 # The tags of Qwen's and Flint's templates, each one token of their tokenizers.
@@ -22,6 +24,15 @@ def named_effort(name):
     return name if name in REASONING_EFFORTS else None
 
 
+def known_effort(effort, known):
+    """The least of `known`, a model's own efforts, that is no less than `effort`, or its
+    greatest; `effort` itself where the model states none, or where it is no effort."""
+    if not known or effort not in REASONING_EFFORTS:
+        return effort
+    enough = REASONING_EFFORTS[REASONING_EFFORTS.index(effort) :]
+    return next((own for own in known if own in enough), known[-1])
+
+
 # Escaped in this order, & first, and undone in reverse.
 _ATTRIBUTE_ESCAPES = (
     ("&", "&amp;"),
@@ -35,7 +46,8 @@ _ATTRIBUTE_ESCAPES = (
 @dataclass(frozen=True, kw_only=True)
 class ToolCallSyntax:
     """How a family's chat template lays out a tool call. "tags" arguments each have
-    tags of their own; "json" arguments are one object that also names the function."""
+    tags of their own; "json" arguments are one object that also names the function;
+    "object" arguments are one object, with which a call that nothing closes ends."""
 
     name_open: str
     name_close: str
@@ -46,6 +58,8 @@ class ToolCallSyntax:
     arguments_close: str
     # Whether each of its tags is a token of the family's tokenizer, which grammars then write.
     tags_are_tokens: bool
+    # The token of name_close where grammars cannot name it by its text.
+    name_close_id: int | None = None
     call_tag: str = TOOL_CALL_OPEN
     call_close: str = TOOL_CALL_CLOSE
     arguments: str = "tags"
@@ -85,6 +99,8 @@ class ToolCallSyntax:
     @property
     def header_close(self):
         """What must follow a function's name for the message to be a call, if anything."""
+        if self.arguments == "object":
+            return self.name_close
         if not self.block_open:
             return ""
         close = self.name_close + self.block_open
@@ -194,6 +210,21 @@ INKLING2_JSON = ToolCallSyntax(
     json_name_key="name",
     json_arguments_key="args",
 )
+# Mistral 5's: a name, then the arguments' object to the call's end.
+TEKKEN_CALLS = ToolCallSyntax(
+    name_open="",
+    name_close="[ARGS]",
+    name_close_id=32,
+    key_open="",
+    key_close="",
+    value_open="",
+    value_close="",
+    arguments_close="",
+    tags_are_tokens=True,
+    call_tag="[TOOL_CALLS]",
+    call_close="",
+    arguments="object",
+)
 # Muse Glimmer's: a message to the function, whose block of text tags names it again.
 MUSE_ATEM = ToolCallSyntax(
     name_open="assistant to=",
@@ -233,6 +264,9 @@ class ChatFormat:
     think_header_ids: tuple[int, ...] = ()
     # Whether the model may reason again after text; otherwise think_open after text is text.
     reasoning_returns: bool = False
+    # The least thinking budget. A model that never answers without a block of reasoning
+    # writes its reasoning as the answer where it may open none.
+    least_budget: int = 0
     # What opens each block of the answer's text, the answer's own first; none where the
     # answer is the text outside other blocks.
     text_frames: tuple[str, ...] = ()
@@ -249,8 +283,20 @@ class ChatFormat:
     stop_closes: bool = False
     call_open_id: int
     call_syntax: ToolCallSyntax
+    # Whether clients keep only nine letters and digits of its calls' ids, which then begin
+    # with the call's number in the turn.
+    short_call_ids: bool = False
+    # Whether a turn's tool results stand in the order of its calls, as nothing else in them
+    # tells whose they are.
+    results_by_call: bool = False
     # Whether a request's reasoning effort or enable_thinking reaches the model.
     reasoning_switch: bool
+    # The efforts the model knows, least first, which every other is served as (known_effort)
+    # whatever the template takes; empty where that is the template's to say.
+    efforts: tuple[str, ...] = ()
+    # The file here whose chat template serves every model of the family; None where each
+    # model's own does.
+    template_file: str | None = None
     # Whether a call may open inside the reasoning, which then goes on after it;
     # otherwise a call's opening there is reasoning text.
     calls_in_reasoning: bool
@@ -265,11 +311,15 @@ class ChatFormat:
     # What opens a message of a role outside a prompt's head: the user's, the assistant's and a tool
     # result's. The head, the system messages and tools, ends where the first of these begins.
     turn_openings: tuple[str, ...]
+    # What may close the message before the assistant's, where nothing opens the assistant's own.
+    turn_follows: tuple[str, ...] = ()
     # The placeholder token for one image, widened to the image's tokens; None without images.
     image_pad: str | None
     # The tokens the server sets around an image; empty where the template writes its own.
     image_open: str = ""
     image_close: str = ""
+    # The token between two rows of an image's, for a tower whose images have row breaks.
+    image_break: str = ""
     # The placeholder token for one video, widened to its temporal groups, each after
     # its time in seconds. None, and the rest empty, for a format without video.
     video_pad: str | None = None
@@ -277,15 +327,17 @@ class ChatFormat:
     video_separator: str = ""
     video_close: str = ""
     video_timestamp: str = ""
-    # What its template renders for an effort it rejects; None for
-    # chat_templates.REASONING_EFFORT_ALIASES.
-    effort_aliases: MappingProxyType | None = field(default=None, hash=False)
-    # The template's name for a request's template variable, where it reads another.
-    template_variable_aliases: MappingProxyType = field(
-        default=MappingProxyType({}), hash=False
-    )
+    # The template's own names, by the server's, of an effort it rejects, a variable or THINK_END.
+    template_names: Mapping[str, str] = field(default=MappingProxyType({}), hash=False)
     # The same format with its control tokens spelled otherwise (with_tokenizer_chat_format).
     spellings: tuple["ChatFormat", ...] = ()
+
+    @property
+    def template(self):
+        """The source of template_file, or None."""
+        if self.template_file is None:
+            return None
+        return Path(__file__).with_name(self.template_file).read_text()
 
     @property
     def call_mark(self):
@@ -305,11 +357,6 @@ class ChatFormat:
         tags alone. No client receives that text, and no stop string is searched for in it."""
         parts = {part for frame in self.frames for part in self.tag_parts(frame)}
         return None if parts <= set(self.visible_tags) else self.call_syntax.call_tag
-
-    @property
-    def reasoning_header(self):
-        """The header text of the reasoning's message, or None where its frame holds none."""
-        return None if self.header_tag is None else self.tag_parts(self.think_open)[1]
 
     def call_is_frame(self, name):
         """Whether a call of tool `name` would read as one of the format's frames, so
@@ -378,14 +425,6 @@ class ChatFormat:
     def budget_start_ids(self):
         """The tokens by which a thinking budget finds reasoning that the model opens itself."""
         return self.think_start_ids or self.think_header_ids
-
-    @property
-    def answer_opening(self):
-        """What the generation prompt writes after prompt_opens to start the model in its answer,
-        where a request turns its reasoning off; empty where the prompt begins no message."""
-        return (
-            self.text_frames[0][len(self.prompt_opens) :] if self.prompt_opens else ""
-        )
 
 
 # The Qwen families'. The generation prompt opens the think block when the request thinks.
@@ -488,17 +527,42 @@ MUSE_GLIMMER = ChatFormat(
     video_close="<|vid_end|>",
     video_timestamp="Time: {timestamp:.1f}s",
 )
+# Mistral 5's. A turn is bare text with an optional block of reasoning before it, and calls
+# after it. The model opens the reasoning, and a call may end it.
+NEMOCHONK = ChatFormat(
+    stop_tokens=("</s>",),
+    think_open="[THINK]",
+    think_close="[/THINK]",
+    think_end_id=35,
+    think_start_ids=(34,),
+    least_budget=1,
+    call_open_id=9,
+    call_syntax=TEKKEN_CALLS,
+    short_call_ids=True,
+    results_by_call=True,
+    reasoning_switch=True,
+    efforts=("low", "high", "max"),
+    template_file="nemochonk.jinja",
+    calls_in_reasoning=True,
+    opens_own_message=True,
+    message_boundary="</s>",
+    turn_openings=("[INST]", "[TOOL_RESULTS]"),
+    turn_follows=("[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"),
+    image_pad="[IMG]",
+    image_close="[IMG_END]",
+    image_break="[IMG_BREAK]",
+)
 
 
-def _hy4(suffix, effort_aliases, spellings=()):
-    """Hy4-flash's, whose tokenizers end the name of each control token with `suffix`.
-    Its generation prompt opens the think block when the request thinks and closes it when
-    it does not, and a turn's calls are one block of GLM-4.7's argument tags."""
+def _hy4(suffix, efforts, spellings=()):
+    """Hy4-flash's, whose control tokens all end in `suffix`. The generation prompt opens the
+    reasoning, or closes it at once, and a turn's calls are one block."""
     stop = f"<｜hy_end:{suffix}｜>"
+    think_close = f"</think:{suffix}>"
     return ChatFormat(
         stop_tokens=(stop,),
         think_open=f"<think:{suffix}>",
-        think_close=f"</think:{suffix}>",
+        think_close=think_close,
         think_end_id=120030,
         think_start_ids=(),
         call_open_id=120033,
@@ -517,34 +581,27 @@ def _hy4(suffix, effort_aliases, spellings=()):
             calls_close=f"</tool_calls:{suffix}>",
         ),
         reasoning_switch=True,
-        # Its model closes its reasoning before it calls a tool.
+        efforts=efforts,
         calls_in_reasoning=False,
         message_boundary=stop,
         turn_openings=tuple(
             f"<｜hy_start:{suffix}｜>{role}" for role in ("user", "assistant", "tool")
         ),
-        # Its template writes image start, pad and end tokens for an image.
         image_pad=f"<｜hy_image▁pad:{suffix}｜>",
-        effort_aliases=MappingProxyType(effort_aliases),
-        template_variable_aliases=MappingProxyType(
-            {"preserve_thinking": "preserved_thinking"}
+        template_names=MappingProxyType(
+            {
+                "none": "no_think",
+                "preserve_thinking": "preserved_thinking",
+                THINK_END: think_close,
+            }
         ),
         spellings=spellings,
     )
 
 
-# Hy4-flash's template knows low, high (its default), max and no_think, its
-# thinking switched off; the open-source export's high, max and no_think.
-_HY4_EFFORT_ALIASES = {
-    "none": "no_think",
-    "minimal": "low",
-    "medium": "high",
-    "xhigh": "max",
-}
-HY4_OPENSOURCE = _hy4(
-    "opensource", _HY4_EFFORT_ALIASES | {"minimal": "high", "low": "high"}
-)
-HY4 = _hy4("6124c78e", _HY4_EFFORT_ALIASES, spellings=(HY4_OPENSOURCE,))
+# The open-source export's template knows no low.
+HY4_OPENSOURCE = _hy4("opensource", ("none", "high", "max"))
+HY4 = _hy4("6124c78e", ("none", "low", "high", "max"), spellings=(HY4_OPENSOURCE,))
 
 
 def with_tokenizer_chat_format(chat_format, tokenizer):

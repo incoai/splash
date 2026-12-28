@@ -4,6 +4,7 @@
 #include "MoeFixture.hpp"
 #include "MuseGlimmerCheckpoints.hpp"
 #include "MuseGlimmerFixtures.hpp"
+#include "NemoChonkFixtures.hpp"
 #include "MoeStep.hpp"
 #include "OqhFixture.hpp"
 #include "TestAdmission.hpp"
@@ -31,6 +32,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <tuple>
 #include <utility>
 
@@ -76,7 +78,7 @@ std::vector<uint8_t> slice(const std::vector<uint8_t> &bytes, uint64_t offset, u
 void loadImages(MetalBackend &backend, model::WeightImages &images, const std::filesystem::path &path,
                 const model::QwenTargetDimensions &geometry,
                 model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0) {
-  const model::GgufTargetPlan plan{geometry.layers, geometry.leadingDenseLayers,
+  const model::GgufTargetPlan plan{geometry.layers,
                                    [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
                                      return model::gguf::planImages(file, architecture(geometry), geometry, options);
                                    }};
@@ -99,6 +101,17 @@ preparedImages(MetalBackend &backend, const std::filesystem::path &path, const m
   model::WeightImages images(backend, "fixture");
   loadImages(backend, images, path, geometry, weights);
   return bytesOf(images);
+}
+
+// Each image of a plan, as written, by its digest.
+std::vector<std::string> digestsOf(MetalBackend &backend, const std::vector<model::gguf::Image> &plans) {
+  std::vector<std::string> digests;
+  for (const model::gguf::Image &plan : plans) {
+    const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "image");
+    model::writeGgufImage(backend, image, plan);
+    digests.push_back(model::weightDigest(model::contentsOf(image)));
+  }
+  return digests;
 }
 
 std::vector<model::gguf::Image> planned(const std::filesystem::path &path,
@@ -1013,16 +1026,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
 void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::path &directory) {
   using model::gguf::Float16Weights;
   const model::MuseGlimmerLayout g = museGlimmerLayout(256, 256, 256);
-  // Each image of a plan, as written, by its digest.
-  const auto written = [&](const std::vector<model::gguf::Image> &plans) {
-    std::vector<std::string> digests;
-    for (const model::gguf::Image &plan : plans) {
-      const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "muse-image");
-      model::writeGgufImage(backend, image, plan);
-      digests.push_back(model::weightDigest(model::contentsOf(image)));
-    }
-    return digests;
-  };
+  const auto written = [&](const std::vector<model::gguf::Image> &plans) { return digestsOf(backend, plans); };
   for (const MuseGlimmerForm form : kMuseGlimmerForms) {
     const std::string kind = weightsName(form);
     const bool bf16 = form == MuseGlimmerForm::Bf16;
@@ -2602,16 +2606,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   gguf.push_back({"output.weight", {hidden, vocabulary}, model::ggml::kBF16, headBytes});
   gguf.push_back({"token_embd.weight", {hidden, vocabulary}, model::ggml::kBF16, tableBytes});
 
-  // Each image of a plan, as written, by its digest.
-  const auto written = [&](const std::vector<model::gguf::Image> &plans) {
-    std::vector<std::string> digests;
-    for (const model::gguf::Image &plan : plans) {
-      const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "inkling2-image");
-      model::writeGgufImage(backend, image, plan);
-      digests.push_back(model::weightDigest(model::contentsOf(image)));
-    }
-    return digests;
-  };
+  const auto written = [&](const std::vector<model::gguf::Image> &plans) { return digestsOf(backend, plans); };
   // The release's and its GGUF's images as published, which the checks after
   // the two passes compare with: the Q8_0 pass writes other images.
   std::vector<std::string> publishedRelease, publishedGguf;
@@ -2757,6 +2752,93 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
         "its other calls as BF16 rows");
 }
 
+// The converter's file and oQ's MLX conversion of one target write the same images, a head's updates side by side as
+// oQ's rows lie, and load its blocks.
+void checkNemoChonk(MetalBackend &backend, const std::filesystem::path &directory) {
+  using Names = splash::test::NemoChonkFixtureNames;
+  const model::NemoChonkLayout g{splash::test::nemoChonkFixtureSizes()};
+  const auto root = [&](Names names) { return directory / ("nemochonk-" + std::to_string(int(names))); };
+  for (const Names names : {Names::Gguf, Names::OQ}) splash::test::writeNemoChonkFixture(root(names), names);
+  const model::OpenGguf gguf(model::findTargetGgufs(root(Names::Gguf)));
+  const model::SafetensorsCheckpoint checkpoint(root(Names::OQ));
+  for (const model::gguf::Float16Weights weights :
+       {model::gguf::Float16Weights::Published, model::gguf::Float16Weights::Q8_0}) {
+    // The experts, which no two containers hold in one format here, stay out of the images.
+    const model::gguf::PlanOptions options = model::readingValues({.streamExperts = true, .weights = weights});
+    const std::vector<std::string> converted =
+        digestsOf(backend, model::ggufTargetPlan(g).images(gguf.file(), options));
+    check(digestsOf(backend, model::safetensorsTargetPlan(g).images(checkpoint, options).images) == converted,
+          std::string("a NemoChonk checkpoint by oQ's names writes its GGUF's images") +
+              (weights == model::gguf::Float16Weights::Q8_0 ? " under --weights auto" : " as published"));
+  }
+
+  model::WeightImages images(backend, "fixture");
+  model::GgufTargetLoader files(backend, images, model::findTargetGgufs(root(Names::Gguf)), model::ggufTargetPlan(g));
+  const model::NemoChonkWeights weights = model::loadTargetWeights(backend, g, files);
+  const auto *delta = std::get_if<model::NemoChonkDeltaWeights>(&weights.layers[0].mixer);
+  const auto &convolution = checkpoint.require("language_model.model.layers.0.self_attn.conv1d.weight");
+  std::vector<uint8_t> taps(convolution.bytes);
+  convolution.read(0, taps);
+  check(delta && delta->inputProjection.outputSize == g.deltaProduct.packedWidth &&
+            !std::memcmp(delta->rule.convolution.contents(), taps.data(), taps.size()) &&
+            static_cast<const float *>(delta->rule.decay.contents())[g.sizes.deltaHeads - 1] == float(-std::exp(8.0)),
+        "NemoChonk target: a delta product's inputs, its filters by head and its decays");
+  const auto *attention = std::get_if<model::NemoChonkAttentionWeights>(&weights.layers[2].mixer);
+  check(attention && attention->indexer.query.outputSize == 512 && attention->indexer.key.outputSize == 128 &&
+            attention->indexer.headWeights.outputSize == g.indexerHeads &&
+            attention->indexer.headWeights.formatId == ops::QuantizedSegment::kFloat32 &&
+            attention->indexer.keyNorm.bias.sizeBytes() == 128 * 2,
+        "NemoChonk target: an attention's indexer, its head weights F32");
+  const model::NemoChonkLayerWeights &dense = weights.layers[0], &bare = weights.layers[1], &mixing = weights.layers[2];
+  check(dense.ffn && !dense.mixture && !bare.ffn && !bare.ffnRead && mixing.ffn && mixing.mixture &&
+            !mixing.mixture->experts.gate.routed.outputSize &&
+            mixing.mixture->experts.up.routed.formatId == splash::test::nemoChonkExpertFormats(2).first &&
+            mixing.mixture->experts.down.routed.formatId == splash::test::nemoChonkExpertFormats(2).second,
+        "NemoChonk target: a dense FFN, none, and a mixture of experts without a gate");
+  // A store reads every expert, a GGUF's blocks as stored and a checkpoint's from their codes and scales.
+  const auto streams = [&](auto &&files) {
+    const std::shared_ptr<model::ExpertStore> store = model::loadTargetWeights(backend, g, files).experts;
+    while (store->fillFree()) {}
+    return store->whole() && store->stats().failure.empty();
+  };
+  const model::ExpertStoreOptions experts{.memoryBytes = 256 << 20,
+                                          .readers = std::make_shared<model::SsdReaders>(model::kSsdReaders)};
+  model::WeightImages storeImages(backend, "fixture"), checkpointImages(backend, "fixture");
+  check(streams(model::GgufTargetLoader(backend, storeImages, model::findTargetGgufs(root(Names::Gguf)),
+                                        model::ggufTargetPlan(g), {}, experts)) &&
+            streams(model::SafetensorsTargetLoader(backend, checkpointImages, root(Names::OQ),
+                                                   model::safetensorsTargetPlan(g), {}, experts)),
+        "NemoChonk target: a store of its experts, from a GGUF and from a checkpoint");
+  // The rows a streamed token table stages are those of the table as it loads.
+  const auto sameRows = [&](auto &&loaded, auto &&streamed) {
+    const model::NemoChonkWeights whole = model::loadTargetWeights(backend, g, loaded),
+                                  staged = model::loadTargetWeights(backend, g, streamed);
+    const ops::StoredRows &table = whole.tokenEmbedding.rows();
+    if (!staged.streamedTable || staged.tokenEmbedding.rows().formatId != table.formatId) return false;
+    const uint32_t rowBytes = staged.streamedTable->table().rowBytes;
+    std::vector<uint32_t> ids(g.vocabularySize), slots(ids.size());
+    for (uint32_t id = 0; id < ids.size(); ++id) ids[id] = (id * 7) % g.vocabularySize;
+    std::vector<uint8_t> rows(ids.size() * uint64_t{rowBytes});
+    staged.streamedTable->stage(ids, rows, slots, model::SparseRowUse::Prefill);
+    return std::ranges::all_of(std::views::iota(size_t{0}, ids.size()), [&](size_t at) {
+      return !std::memcmp(rows.data() + slots[at] * uint64_t{rowBytes},
+                          static_cast<const uint8_t *>(table.rows.contents()) + ids[at] * uint64_t{rowBytes}, rowBytes);
+    });
+  };
+  model::SparseRowStoreOptions table = model::streamedTableRows(g);
+  table.cacheBytes = 32 << 20;
+  table.readers = experts.readers;
+  std::array<std::unique_ptr<model::WeightImages>, 4> each;
+  for (auto &own : each) own = std::make_unique<model::WeightImages>(backend, "fixture");
+  const auto ggufPath = model::findTargetGgufs(root(Names::Gguf));
+  check(sameRows(model::GgufTargetLoader(backend, *each[0], ggufPath, model::ggufTargetPlan(g)),
+                 model::GgufTargetLoader(backend, *each[1], ggufPath, model::ggufTargetPlan(g), table)) &&
+            sameRows(model::SafetensorsTargetLoader(backend, *each[2], root(Names::OQ), model::safetensorsTargetPlan(g)),
+                     model::SafetensorsTargetLoader(backend, *each[3], root(Names::OQ), model::safetensorsTargetPlan(g),
+                                                    table)),
+        "NemoChonk target: the rows of its streamed token table, from a GGUF and from a checkpoint");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2801,6 +2883,7 @@ int main(int argc, char **argv) {
     guarded("an FP8 PLE table", [&] { checkFloat8Table(backend, directory.path()); });
     guarded("integer sources", [&] { checkIntegerSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
+    guarded("NemoChonk's checkpoints", [&] { checkNemoChonk(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",
                 failures);
     return failures ? 1 : 0;

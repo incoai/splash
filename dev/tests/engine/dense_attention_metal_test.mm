@@ -397,7 +397,8 @@ int main(int argc, char **argv) {
       const Case cases[] = {{"output planes", 72, false},
                             {"output rows", 72, true},
                             {"heads of 64", 64, true},
-                            {"heads of 96", 96, true}};
+                            {"heads of 96", 96, true},
+                            {"heads of 128", 128, true}};
       const auto runKernel = [&](const DeviceCapabilities &device, uint32_t longest) {
         std::printf("Apple%u's kernel\n", device.appleGpuFamily);
         const DenseAttention attention(device);

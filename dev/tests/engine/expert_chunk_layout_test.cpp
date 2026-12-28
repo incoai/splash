@@ -1,10 +1,10 @@
 // How a size of an expert store lays its slots out in chunks (model/ExpertChunkLayout.hpp).
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/ExpertChunkLayout.hpp"
 
 #include <algorithm>
 #include <cstdint>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -20,6 +20,8 @@ using splash::test::rejects;
 using splash::test::require;
 
 namespace {
+
+constexpr std::string_view testArea = "expert-chunk-layout";
 
 // The 35B's Q4_K experts, 512 x 2048 gate and up and 2048 x 512 down: every
 // plane fills whole regions.
@@ -91,7 +93,7 @@ ExpertChunkLayout streamed(const ExpertSlotPlanes &planes, uint32_t slots, uint3
                  slots, largest, what);
 }
 
-void floorShareAndElasticChunks() {
+TEST(FloorShareAndElasticChunks) {
   for (const auto &[planes, name] : kLayouts) {
     const uint32_t slots = planes == kWhole ? 8193 : 32771;
     const uint64_t group = alignedSlotsOf(planes);
@@ -105,7 +107,7 @@ void floorShareAndElasticChunks() {
   }
 }
 
-void elasticChunkBytes() {
+TEST(ElasticChunkBytes) {
   for (const auto &[planes, name] : kLayouts) {
     const uint32_t slots = 4099;
     const uint64_t group = alignedSlotsOf(planes);
@@ -120,7 +122,7 @@ void elasticChunkBytes() {
 }
 
 // At least the minimum in whole regions, at most the slots.
-void floorMinimum() {
+TEST(FloorMinimum) {
   for (const auto &[planes, name] : kLayouts) {
     const uint64_t group = alignedSlotsOf(planes);
     const ExpertChunkLayout raised = streamed(planes, 4096, 3999, UINT64_MAX, name);
@@ -136,7 +138,7 @@ void floorMinimum() {
 }
 
 // A largest buffer below the floor: further floor chunks hold the rest of it.
-void floorCap() {
+TEST(FloorCap) {
   for (const auto &[planes, name] : kLayouts) {
     const uint32_t slots = 4096;
     const uint64_t group = alignedSlotsOf(planes);
@@ -151,7 +153,7 @@ void floorCap() {
   }
 }
 
-void floorsAskedFor() {
+TEST(FloorsAskedFor) {
   for (const auto &[planes, name] : kLayouts) {
     const uint32_t slots = 4099;
     const uint64_t group = alignedSlotsOf(planes);
@@ -180,7 +182,7 @@ void floorsAskedFor() {
 
 // A loan adds whole chunks to the floor, nearly all it may take, beside a floor of half the slots or of all; without it
 // the size keeps its own floor and, but for the odd slots of its last chunk, its own slots.
-void loans() {
+TEST(Loans) {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t floor : {2048u, 4096u}) {
       const uint64_t group = alignedSlotsOf(planes), loan = 1400;
@@ -224,8 +226,24 @@ void loans() {
           "a loan of every slot above the floor leaves some of them outside it");
 }
 
+// Beside few slots above the floor or a small loan, chunks are still of the smallest size asked for.
+TEST(SmallestChunks) {
+  for (const auto &[planes, name] : kLayouts)
+    for (const uint32_t above : {4u, 24u, 100u})
+      for (const uint32_t loan : {0u, 8u, 60u}) {
+        const uint32_t slots = 512 + above;
+        const std::string what =
+            std::string(name) + ", " + std::to_string(above) + " slots and a loan of " + std::to_string(loan);
+        const ExpertChunkLayout layout = streamedExpertChunkLayout(planes, slots, 512, 512, UINT64_MAX,
+                                                                   kExpertElasticChunkBytes, loan, 2048, 20);
+        checked(layout, planes, slots + layout.loanSlots(), UINT64_MAX, what);
+        require(layout.floorSlots == 512 && layout.chunkSlots >= 20 && layout.loanSlots() <= loan,
+                what + ": a chunk of " + std::to_string(layout.chunkSlots) + " slots, or more lent than the loan");
+      }
+}
+
 // Slots that would take more than 47 elastic chunks take 47 larger ones.
-void largerElasticChunks() {
+TEST(LargerElasticChunks) {
   const uint32_t slots = 200000;
   const ExpertChunkLayout layout = streamed(kWhole, slots, 512, UINT64_MAX, "330 GiB");
   const uint64_t rest = slots - layout.floorSlots;
@@ -236,7 +254,7 @@ void largerElasticChunks() {
 }
 
 // The smallest buffer that holds the size in 48 chunks is taken, a byte less refused.
-void tooManyChunks() {
+TEST(TooManyChunks) {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t slots : {515u, 20000u}) {
       const std::string what = std::string(name) + ", " + std::to_string(slots) + " slots";
@@ -264,7 +282,7 @@ void tooManyChunks() {
 
 // A size of one block keeps every expert in its floor chunk alone, taken
 // under a largest buffer of its bytes exactly and refused a byte less.
-void oneBlockSizes() {
+TEST(OneBlockSizes) {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t slots : {3u, 259u, 512u}) {
       const std::string what = std::string(name) + ", one block of " + std::to_string(slots) + " slots";
@@ -279,21 +297,4 @@ void oneBlockSizes() {
 
 } // namespace
 
-int main() {
-  try {
-    floorShareAndElasticChunks();
-    elasticChunkBytes();
-    loans();
-    floorMinimum();
-    floorCap();
-    floorsAskedFor();
-    largerElasticChunks();
-    tooManyChunks();
-    oneBlockSizes();
-  } catch (const std::exception &error) {
-    std::cerr << "expert_chunk_layout_test: FAIL: " << error.what() << '\n';
-    return 1;
-  }
-  std::cout << "expert_chunk_layout_test: PASS\n";
-  return 0;
-}
+int main(int argc, char **argv) { return splash::test::runTests("expert-chunk-layout", argc, argv); }

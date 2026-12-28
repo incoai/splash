@@ -163,17 +163,8 @@ void RelativeAttention::addStore(metal::CommandGraph &graph, const RelativeAtten
   const uint64_t kvBytes = uint64_t{rows.rows} * kKvHeads * kHeadDimension * 2;
   requireBytes(layerRows.keys, kvBytes, "attention keys");
   requireBytes(layerRows.values, kvBytes, "attention values");
-  kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
-                             .first_sequence = 0,
-                             .rows = rows.rows,
-                             .trees = 0,
-                             .last_rows = 0,
-                             .kv = layer,
-                             .sequence = {},
-                             .tile_sequence = {}};
-  for (size_t s = 0; s < sequences.size(); ++s) params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
   graph.add("relative_attention_" + kernelFormat(layout) + "_store", {layerRows.keys, layerRows.values, rows.layout},
-            params, {kKvHeads, kv::pagesOf(command.mostRows), sequences.size()},
+            everyRow(sequences, command, rows, layer), {kKvHeads, kv::pagesOf(command.mostRows), sequences.size()},
             {2 * kHeadDimension, 1, 1});
   graph.addresses(pageTables);
 }

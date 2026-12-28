@@ -4,6 +4,7 @@
 #include "model/Hy4Vision.hpp"
 #include "model/InklingVision.hpp"
 #include "model/MuseGlimmerVision.hpp"
+#include "model/PixtralVision.hpp"
 #include "model/QwenVision.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/VisionPreparation.hpp"
@@ -108,7 +109,7 @@ void requireMmprojMetadata(const GgufFile &gguf, const ops::VisionLayout &layout
 
 void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &plan) {
   requireMmprojMetadata(gguf, layout);
-  vision::bindPlannedSections(gguf, {}, plan);
+  vision::bindPlannedSections(gguf, kQwenVisionFormats, plan);
 }
 
 // How a tower's image is laid out, bound to either kind of source and read back.
@@ -124,9 +125,11 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
   static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
   static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
                                            bindMuseGlimmerMmproj, readMuseGlimmerVision};
+  static constexpr TowerImage kPixtral{pixtralVisionPlan, bindPixtralCheckpoint, bindPixtralMmproj, readPixtralVision};
   // Hy4's, read from its GGUF mmproj alone.
   static constexpr TowerImage kHy4{hy4VisionPlan, nullptr, bindHy4Mmproj, readHy4Vision};
   if (layout.tower == ops::VisionTower::MuseGlimmer) return kMuseGlimmer;
+  if (layout.tower == ops::VisionTower::Pixtral) return kPixtral;
   if (layout.tower == ops::VisionTower::Hy4) return kHy4;
   return layout.tower == ops::VisionTower::Inkling ? kInkling : kQwen;
 }
@@ -205,14 +208,15 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   return result;
 }
 
-// The writer relies on these relations: padding only adds rows or columns, and patch frames, patch padding and the
-// projector's middle matrix are as in the tower's own layout.
+// The writer relies on these relations: padding only adds rows or columns, and patch frames, patch padding, the
+// projector's middle matrix and the position table's presence are as in the tower's own layout.
 void requireVisionLayout(const ops::VisionLayout &layout) {
   const ops::VisionLayout own = ops::visionLayout(layout.tower, layout.outputHiddenSize);
   const uint32_t frames = own.patchDimension / (ops::kImageChannels * own.patchSize * own.patchSize);
   if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.intermediateSize ||
       !layout.paddedIntermediateSize || !layout.mergedHiddenSize || !layout.outputHiddenSize || !layout.heads ||
-      !layout.headDimension || !layout.positionGridSide || !layout.patchSize || !layout.spatialMerge ||
+      !layout.headDimension || !layout.patchSize || !layout.spatialMerge ||
+      (own.positionGridSide != 0) != (layout.positionGridSide != 0) ||
       layout.heads * layout.headDimension != layout.hiddenSize ||
       layout.paddedIntermediateSize < layout.intermediateSize ||
       layout.mergedHiddenSize != layout.hiddenSize * layout.spatialMerge * layout.spatialMerge ||

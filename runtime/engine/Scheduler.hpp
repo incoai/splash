@@ -64,6 +64,8 @@ struct LaneShape final {
   uint32_t rowCap = std::numeric_limits<uint32_t>::max();
   // It reads spilled history.
   bool spill = false;
+  // An image of its prompt is encoded in part, which another lane's image would undo.
+  bool encodesImage = false;
   // Its request ended between its command's passes, so it runs to the last pass for no one.
   bool ended = false;
 };
@@ -82,7 +84,8 @@ struct PassProgress final {
 
 // What a plan is made from, rebuilt before each.
 struct PlanInputs final {
-  // The lanes that cannot run in it, each for want of memory: a decoder among them holds back the next prefill unit.
+  // The lanes that do not run in it: for want of memory, where a decoder holds back the next prefill unit, or as
+  // prompts may pass their image.
   std::span<const uint64_t> excluded;
   // Of the resident prefill lanes and, for admission, of the candidates.
   std::span<const LaneShape> shapes;
@@ -155,7 +158,8 @@ private:
   Sums sums_;
 };
 
-// Within the most urgent priority the fewest remaining rows lead, unless a request is overdue.
+// Within the most urgent priority the fewest remaining rows lead, unless a request is overdue or an image is encoded in
+// part.
 class Scheduler final {
 public:
   // The most lanes whose turns a request waits out before it is overdue, and the most time those take from it.
@@ -204,9 +208,13 @@ public:
   [[nodiscard]] bool abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const;
   // Whether the command between its passes yields to the request, of a higher priority than it was planned at.
   [[nodiscard]] bool yieldsTo(uint64_t requestId, const PlanInputs &in) const;
-  // The excluded lanes were blocked, not passed over, so they lose nothing.
+  // Whether the prefill may run between two image units of `requestId`: it ends its leader's prompt, or the leader has
+  // fewer rows left. A longer prompt would delay the image without being answered itself.
+  [[nodiscard]] bool passesImage(const BatchPlan &plan, uint64_t requestId, const PlanInputs &in) const;
+  // The excluded lanes do not count as overtaken: they were blocked, or prompts passed their image, whose time the
+  // engine bounds.
   void commit(const BatchPlan &plan, const PlanInputs &in);
-  // `now` is when the unit ended. A pass before the command's last consumes no rows and ends no lane.
+  // `now` is when the unit ended. A pass before the command's last and an image unit consume no rows and end no lane.
   void complete(const BatchPlan &plan, std::span<const StepResult> results,
                 const model::CommandSample &sample, double now);
   // The pass after `plan`, which may split the layers left anew by their time.
@@ -237,10 +245,11 @@ private:
     DecodeStage decodeStage = DecodeStage::Regular;
     uint64_t order = 0;
     uint64_t lastDecodeDispatch = 0;
-    // What later arrivals' turns took, less its rows' share. A turn: a prefill command and the decode cycles before it.
+    // What later arrivals' turns took, less its rows' share. A turn: a prefill command, and the decode cycles and image
+    // units before it.
     double overtaken = 0.0;
-    // The decode cycles since the last turn of its priority, which the next turn adds.
-    double waitedDecode = 0.0;
+    // Those since the last turn of its priority, which the next turn adds.
+    double sinceTurn = 0.0;
     // The prompt position up to which prefillRows counts its rows.
     uint32_t rowsCounted = 0;
     [[nodiscard]] bool promoted() const noexcept { return spec.priority != own; }
@@ -294,8 +303,8 @@ private:
   [[nodiscard]] bool withinPairs(std::span<const model::PrefillLane> lanes) const;
   // One, or for a group the fewest that each fit in the decode gap; unmeasured, a pass a layer.
   [[nodiscard]] uint32_t passesFor(std::span<const model::PrefillLane> lanes, bool group, double reads) const;
-  // The fewest passes of `layers` layers of `rows` rows that each fit in the decode gap beside `reads` milliseconds,
-  // at least one, and that the command's limits take.
+  // The fewest passes of `layers` layers of `rows` rows that each fit in the decode gap beside `reads` milliseconds and
+  // hold their experts' loads, at least one.
   [[nodiscard]] uint32_t passesOver(uint32_t layers, double layerMilliseconds, uint32_t rows,
                                     double reads = 0.0) const;
   // When the SSD will have read the table rows of each chunk of the lane's next `rows`; empty where no table streams.
@@ -346,7 +355,7 @@ private:
   // The decode dispatch order at the last prefill unit's commit.
   uint64_t prefillDispatchOrder_ = 0;
   std::optional<WorkKind> lastCommittedKind_;
-  // A prefill command as it ran, image encodes left out.
+  // A prefill command as it ran.
   struct Measured final {
     uint32_t rows = 0;
     // Of its heaviest layer, and of all its layers.

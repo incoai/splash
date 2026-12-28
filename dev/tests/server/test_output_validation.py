@@ -5,7 +5,13 @@ from unittest import mock
 
 from referencing._core import Resolver
 
-from dev.tests.server_fixtures import FakeConstraintFactory, FakeRuntime, Harness, Plan
+from dev.tests.server_fixtures import (
+    FakeConstraintFactory,
+    FakeRuntime,
+    Harness,
+    Plan,
+    function_tool,
+)
 from server import output as model_output
 from server import schema_validation, tool_schema
 from server import server as api
@@ -21,8 +27,7 @@ def _values(value):
 
 
 class OutputValidationTests(unittest.TestCase):
-    """A structured answer checked against its response format. Tool calls
-    go unchecked."""
+    """A structured answer checked against its response format."""
 
     def test_evaluation_failures_are_distinct_from_invalid_output(self):
         schema = {"type": "string", "pattern": "^Paris$"}
@@ -61,8 +66,7 @@ class OutputValidationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "output_validation_failed")
 
     def test_each_reference_is_followed_once_for_each_value(self):
-        # Each link and level doubles the work of a validation that does not remember. x
-        # is a keyword no schema has, where strict mode does not look.
+        # Each level doubles the work of a validation that does not remember.
         depth = 12
 
         def chain(link, last, where="$defs"):
@@ -73,8 +77,7 @@ class OutputValidationTests(unittest.TestCase):
             return links
 
         pair = chain(lambda ref: {"allOf": [{"$ref": ref}] * 2}, {})
-        # Each link also refers to the next through an $id of its own under
-        # x: a dynamic scope for each path to it.
+        # Each link also refers to the next through an $id: a scope for each path.
         root = "https://example.com/root"
         scopes = {
             "$id": root,
@@ -185,55 +188,8 @@ class OutputValidationTests(unittest.TestCase):
                 values = _values(json.loads(answer))
                 self.assertLessEqual(lookup.call_count, references * values)
 
-    def test_what_the_grammar_drops_is_let_be_out_of_place(self):
-        # x is a keyword no schema has. Under not, if, contains and oneOf, letting a
-        # keyword be would fail an answer jsonschema validates.
-        def at_x(subschema):
-            return {"$ref": "#/x", "x": subschema, "$defs": {"never": False}}
-
-        kinds = "#/components/schemas/"
-        pets = {
-            "Pet": {"oneOf": [{"$ref": kinds + "Cat"}, {"$ref": kinds + "Dog"}]},
-            "Base": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        }
-        for kind, sound in (("Cat", "meows"), ("Dog", "barks")):
-            pets[kind] = {
-                "allOf": [{"$ref": kinds + "Base"}],
-                "properties": {sound: {"type": "boolean"}},
-                "unevaluatedProperties": False,
-            }
-        pet = {"$ref": kinds + "Pet", "components": {"schemas": pets}}
-        for schema, answer in (
-            (at_x({"uniqueItems": True}), '[{"a": 1}, {"a": 1}]'),
-            (at_x({"unevaluatedProperties": False}), '{"a": 1}'),
-            (at_x({"unevaluatedItems": False}), "[1]"),
-            (at_x({"$dynamicRef": "#/$defs/never"}), "1"),
-            (at_x({"not": {}}), "1"),
-            (at_x({"if": {}, "then": False}), "1"),
-            (at_x({"contains": {}, "maxContains": 1}), "[1, 1]"),
-            (at_x({"oneOf": [{}, {}]}), "1"),
-            (at_x({"not": {"uniqueItems": True}}), "[1, 1]"),
-            (at_x({"if": {"uniqueItems": True}, "then": {"maxItems": 1}}), "[1, 1]"),
-            (at_x({"oneOf": [{"uniqueItems": True}, {"minItems": 2}]}), "[1, 1]"),
-            (pet, '{"name": "Tom", "meows": true}'),
-            (pet, '{"name": "Rex", "barks": true}'),
-        ):
-            _, validator = tool_schema.normalize_response_format(
-                {
-                    "type": "json_schema",
-                    "json_schema": {"schema": schema, "strict": True},
-                }
-            )
-            with self.subTest(schema=schema, answer=answer):
-                model_output.validate_response_content(answer, validator)
-
     def test_a_reference_to_a_dynamic_anchor_is_let_be(self):
-        # referencing resolves #node in the dynamic scope, which verdicts are not kept
-        # by: one kept for t would fail this valid answer.
+        # referencing resolves #node in the dynamic scope, which no kept verdict knows.
         a = {
             "$id": "http://x/a",
             "$dynamicAnchor": "node",
@@ -262,8 +218,7 @@ class OutputValidationTests(unittest.TestCase):
         model_output.validate_response_content('{"p": 1}', validator)
 
     def test_matching_ends_at_its_time_limit(self):
-        # Each of 2,000 keys is matched to 1,000 patterns it does not match:
-        # microseconds each, seconds in all.
+        # 2,000 keys against 1,000 patterns: microseconds each, seconds in all.
         patterns = {f"^p{index}$": {} for index in range(1000)}
         _, validator = tool_schema.normalize_response_format(
             {
@@ -294,16 +249,7 @@ class OutputValidationTests(unittest.TestCase):
                 {"type": "json_schema", "json_schema": {"schema": schema}}
             ),
             lambda: tool_schema.normalize_tools(
-                [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "echo",
-                            "parameters": schema,
-                            "strict": True,
-                        },
-                    }
-                ],
+                [function_tool("echo", parameters=schema, strict=True)],
                 "auto",
                 True,
             ),

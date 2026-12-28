@@ -159,7 +159,7 @@ void checkNewlines(MetalBackend &backend, std::mt19937 &random) {
   const uint32_t width = kTower.outputHiddenSize;
   for (const auto [height, gridWidth] : {std::pair{2u, 2u}, {4u, 6u}, {10u, 2u}, {2u, 14u}, {22u, 30u}}) {
     const splash::ops::ImageGrid grid{height, gridWidth};
-    const uint32_t merged = grid.mergedTokens(), rows = grid.tokens(true), mergedWidth = gridWidth / 2;
+    const uint32_t merged = grid.mergedTokens(), rows = grid.promptTokens(false, true), mergedWidth = gridWidth / 2;
     require(rows == splash::ops::ImageEncoder::embeddingRows(kTower, grid), "Hy4 image token count");
     Guarded input(backend, uint64_t{merged} * width * 2), newline(backend, uint64_t{width} * 2),
         output(backend, uint64_t{rows} * width * 2);

@@ -40,6 +40,7 @@ uint32_t quantizedFormat(std::span<const uint32_t> formats, std::string_view dty
 // In GGUF order, row length first.
 std::vector<uint64_t> tensorShape(const Section &s, uint32_t parts, uint32_t patchSize) {
   if (s.gguf == "v.patch_embd.weight") return {patchSize, patchSize, 3, s.rows};
+  if (s.kernel) return {s.kernel, s.kernel, s.columns / (s.kernel * s.kernel), s.rows};
   const uint64_t rows = s.rows / parts;
   if (s.columns == 1) return {rows};
   if (rows == 1) return {s.columns};
@@ -84,9 +85,9 @@ struct Staging {
 };
 
 // Checkpoint Q and K store the first component of every rotation pair, then every second one; the kernel reads pairs.
-uint32_t imageRow(const Section &s, uint32_t row) {
-  if (!s.splitHead) return row;
-  const uint32_t within = row % s.splitHead, half = s.splitHead / 2;
+uint32_t imageRow(const Input &in, uint32_t row) {
+  if (!in.splitHead) return row;
+  const uint32_t within = row % in.splitHead, half = in.splitHead / 2;
   return row - within + 2 * (within % half) + within / half;
 }
 
@@ -202,7 +203,7 @@ void addPlaneTasks(uint8_t *image, const Section &s, std::vector<std::function<v
           in.tensor.read(row * rowBytes, std::span(staging.source).first(count * rowBytes));
           for (uint32_t r = 0; r < count; ++r)
             for (uint32_t g = 0; g < groups; ++g) {
-              const Records to = records(part * partRows + imageRow(s, row + r), g);
+              const Records to = records(part * partRows + imageRow(in, row + r), g);
               const uint8_t *block = staging.source.data() + r * rowBytes + uint64_t{g} * format.block_bytes;
               const uint8_t *codes = block + format.meta_bytes;
               std::memcpy(to.meta, block, format.meta_bytes);
@@ -220,7 +221,7 @@ void addPlaneTasks(uint8_t *image, const Section &s, std::vector<std::function<v
         };
         for (uint32_t r = 0; r < count; ++r)
           for (uint32_t g = 0; g < groups; ++g) {
-            const Records to = records(part * partRows + imageRow(s, row + r), g);
+            const Records to = records(part * partRows + imageRow(in, row + r), g);
             write(rows.codes + (uint64_t{r} * groups + g) * rows.codeBytes, to.plane0, to.plane1);
             if (g % format.meta_groups) continue;
             const uint64_t group = uint64_t{r} * rows.rowGroups + g * kBlockValues / in.group;
@@ -251,7 +252,7 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
   const uint32_t columns = s.columns / frames, partRows = s.rows / parts;
   uint64_t widest = 0;
   for (const auto &in : s.inputs) widest = std::max(widest, sourceBytes(in.tensor, columns));
-  const uint64_t stagedRowBytes = widest + (s.patch || s.merge2x2 ? uint64_t(s.columns) * kBFloat16Bytes : 0);
+  const uint64_t stagedRowBytes = widest + (s.patch || s.kernel ? uint64_t(s.columns) * kBFloat16Bytes : 0);
   const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / stagedRowBytes, 1, partRows));
   for (uint32_t part = 0; part < parts; ++part) {
     auto *output = reinterpret_cast<uint16_t *>(image + s.offset) + uint64_t{part} * partRows * s.storedColumns;
@@ -260,7 +261,7 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
       tasks.push_back([&s, pixels, frames, columns, part, row, count, output](Staging &staging) {
         const auto convertRows = [&](const Input &in, uint16_t *to, uint32_t stride) {
           const auto target = [&](uint32_t r) {
-            return to + uint64_t{s.patch || s.merge2x2 ? r : imageRow(s, row + r)} * stride;
+            return to + uint64_t{s.patch || s.kernel ? r : imageRow(in, row + r)} * stride;
           };
           if (in.format != GGUF_FMT_COUNT) {
             const SeparateRows rows = readSeparate(in, row, count, columns, staging);
@@ -288,14 +289,14 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
               throw WeightStoreError("vision tensor " + in.name + " in " + in.tensor.file->path().string() +
                                      " is not exactly representable in BF16");
         };
-        if (s.merge2x2) {
+        if (s.kernel) {
           if (staging.values.size() < uint64_t(count) * s.columns) staging.values.resize(uint64_t(count) * s.columns);
           convertRows(s.inputs[part], staging.values.data(), s.columns);
-          const uint32_t channels = s.columns / 4;
+          const uint32_t area = s.kernel * s.kernel, channels = s.columns / area;
           for (uint32_t r = 0; r < count; ++r)
             for (uint32_t c = 0; c < s.columns; ++c)
               output[uint64_t{row + r} * s.storedColumns + c] =
-                  staging.values[uint64_t(r) * s.columns + c % channels * 4 + c / channels];
+                  staging.values[uint64_t(r) * s.columns + c % channels * area + c / channels];
         } else if (!s.patch) {
           convertRows(s.inputs[part], output, s.storedColumns);
         } else {
@@ -399,7 +400,8 @@ void placeSections(Plan &plan) {
 }
 
 void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::string_view projectorType,
-                         const ops::VisionLayout &layout, double epsilon) {
+                         const ops::VisionLayout &layout, double epsilon, const std::array<double, 3> &mean,
+                         const std::array<double, 3> &deviation) {
   const GgufMetadata &metadata = gguf.metadata();
   if (metadata.architecture() != "clip" || metadata.stringValue(typeKey) != projectorType)
     throw WeightStoreError("unsupported vision GGUF architecture");
@@ -412,14 +414,16 @@ void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::st
            {"clip.vision.attention.head_count", layout.heads},
            {"clip.vision.spatial_merge_size", layout.spatialMerge}})
     if (metadata.unsignedValue(key) != expected) throw WeightStoreError(std::string("vision metadata mismatch: ") + key);
-  // GGUF states the epsilon as an F32.
+  // GGUF states these as F32.
+  const auto same = [](double stated, double expected) {
+    return static_cast<float>(stated) == static_cast<float>(expected);
+  };
   const auto stated = metadata.floatValue("clip.vision.attention.layer_norm_epsilon");
-  if (!stated || !std::isfinite(*stated) || static_cast<float>(*stated) != static_cast<float>(epsilon))
-    throw WeightStoreError("vision LayerNorm epsilon mismatch");
-  for (const char *key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
+  if (!stated || !same(*stated, epsilon)) throw WeightStoreError("vision LayerNorm epsilon mismatch");
+  for (const auto &[key, expected] :
+       {std::pair{"clip.vision.image_mean", &mean}, std::pair{"clip.vision.image_std", &deviation}}) {
     const auto values = gguf.numericArray(key);
-    if (!values || values->size() != 3 ||
-        !std::all_of(values->begin(), values->end(), [](double x) { return x == 0.5; }))
+    if (!values || !std::ranges::equal(*values, *expected, same))
       throw WeightStoreError("vision image normalization mismatch");
   }
 }
@@ -493,7 +497,8 @@ Plan PlannedSections::plan(uint32_t depth, uint32_t patchSize) const {
   return result;
 }
 
-void bindPlannedSections(const GgufFile &gguf, std::span<const uint32_t> formats, Plan &plan) {
+void bindPlannedSections(const GgufFile &gguf, std::span<const uint32_t> formats, Plan &plan,
+                         std::string_view unread) {
   // As a refusal names them: "BF16, F16, F32 or Q8_0".
   std::vector<std::string> types{"BF16", "F16", "F32"};
   for (const uint32_t format : formats) types.push_back(typeName(format));
@@ -523,7 +528,7 @@ void bindPlannedSections(const GgufFile &gguf, std::span<const uint32_t> formats
   }
   std::string unused;
   for (const GgufTensor &t : gguf.tensors())
-    if (!used.contains(t.name)) unused += (unused.empty() ? "" : ", ") + t.name;
+    if (!used.contains(t.name) && t.name != unread) unused += (unused.empty() ? "" : ", ") + t.name;
   if (!unused.empty())
     throw WeightStoreError("mmproj tensors the vision tower does not use: " + unused + " (" +
                            gguf.source().path().string() + ")");

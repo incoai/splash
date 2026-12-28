@@ -32,7 +32,10 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
     if (contextTokens <= rows) continue;
     const uint32_t history = contextTokens - rows;
     const std::array sequence{PagedAttention::chunkParams(history, rows, kv::pagesOf(history + rows))};
-    const auto q8q = [](const std::string &pipeline) { return pipeline.find("q8q") != std::string::npos; };
+    // INT8 pages', or a rotated format's in its own tiles (r8q, rk8v4q, r4q).
+    const auto q8q = [own = "_" + kernelFormat(layout) + "q_"](const std::string &pipeline) {
+      return pipeline.find("q8q") != std::string::npos || pipeline.find(own) != std::string::npos;
+    };
     for (const AttentionVariant &variant : paged) {
       const AttentionPlan plan = attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout),
                                            StepKind::Prefill, variant);
@@ -77,7 +80,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
                                         moe->second, rows)
                             : MoeConfig{};
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles, c.trellisWide};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles, c.partedDown,
+                      c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
@@ -198,7 +202,9 @@ MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows
 }
 
 AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const {
-  return PagedAttention::workspace(kAttentionSequenceSplits, queryHeads, layout);
+  AttentionWorkspace workspace = PagedAttention::workspace(kAttentionSequenceSplits, queryHeads, layout);
+  workspace.partialsBytes += PagedAttention::stageBytes(layout, calibration().attention);
+  return workspace;
 }
 
 AttentionWorkspace ExecutionPlans::stepAttentionWorkspace(uint32_t queryHeads, kv::Layout layout,

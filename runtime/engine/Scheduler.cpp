@@ -80,7 +80,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       served = request.spec.priority;
   const auto promote = [](Request &request) {
     request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
-    request.overtaken = request.waitedDecode = 0.0;
+    request.overtaken = request.sinceTurn = 0.0;
     request.starved = 0.0;
   };
   bool promoteCommand = false;
@@ -228,7 +228,8 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
   pending.reserve(candidates.size());
   for (const auto &candidate : candidates)
     pending.push_back(unstarted(candidate));
-  std::vector<Lane> lanes;
+  // A lane whose image is encoded in part takes no part in the plan, as prompts run between its units (passesImage).
+  std::vector<Lane> lanes, encoding;
   lanes.reserve(requests_.size());
   std::vector<uint64_t> result;
   std::optional<RequestPriority> spillEnds;
@@ -237,10 +238,12 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
       continue;
     const BatchItem *const item = in.passes ? itemOf(in.passes->plan.items, id) : nullptr;
     const uint32_t processed = request.promptProcessed + (item ? item->tokenCount : 0);
-    if (processed != request.spec.prefillTokens)
-      lanes.push_back(lane(request, processed, in));
-    else if (shapeOf(id, in).spill && (!spillEnds || request.spec.priority < *spillEnds))
+    if (processed != request.spec.prefillTokens) {
+      Lane view = lane(request, processed, in);
+      (std::exchange(view.shape.encodesImage, false) ? encoding : lanes).push_back(view);
+    } else if (shapeOf(id, in).spill && (!spillEnds || request.spec.priority < *spillEnds)) {
       spillEnds = request.spec.priority;
+    }
   }
   std::vector<Lane> restoring;
   restoring.reserve(in.restoring.size());
@@ -275,6 +278,7 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
                                    return other.request != view.request && leadsBefore(other, view) &&
                                           (!ends(other) || other.shape.spill);
                                  }) ||
+             std::ranges::any_of(encoding, [&](const Lane &other) { return leadsBefore(other, view); }) ||
              std::ranges::any_of(restoring, [&](const Lane &other) { return leadsBefore(other, landed); });
     });
   } while (pending.size() != count);
@@ -301,6 +305,16 @@ std::optional<RequestPriority> Scheduler::highestRunnablePriority() const noexce
 
 bool Scheduler::yieldsTo(uint64_t id, const PlanInputs &in) const {
   return in.passes && !itemOf(in.passes->plan.items, id) && get(id).spec.priority < in.passes->priority;
+}
+
+bool Scheduler::passesImage(const BatchPlan &plan, uint64_t id, const PlanInputs &in) const {
+  const BatchItem &item = plan.items.front();
+  const Request &first = get(item.requestId), &awaiting = get(id);
+  const Lane leader = lane(first, first.promptProcessed, in);
+  Lane image = lane(awaiting, awaiting.promptProcessed, in);
+  image.shape.encodesImage = false;
+  return leadsBefore(leader, image) ||
+         (item.tokenCount == leader.remaining() && first.spec.priority == awaiting.spec.priority);
 }
 
 bool Scheduler::abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const {
@@ -454,9 +468,11 @@ uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool gr
 }
 
 uint32_t Scheduler::passesOver(uint32_t layers, double layerMilliseconds, uint32_t rows, double reads) const {
-  // The largest pass holds ceil(layers / passes) layers.
+  // The largest pass holds ceil(layers / passes) layers. A group's layer takes the command buffers of up to two loads.
+  const uint32_t loads = limits_.expertLoads ? std::max(limits_.expertLoads / 2, 1U) : layers;
+  const uint32_t most = std::min({loads, limits_.layersPerPass(rows), layers});
   const double fits = std::floor((config_.decodeGapMilliseconds - reads) / layerMilliseconds);
-  const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(std::min(layers, limits_.layersPerPass(rows)))));
+  const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(most)));
   return (layers + fit - 1) / fit;
 }
 
@@ -706,13 +722,14 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
       throw std::logic_error("batch no longer matches scheduler state");
     }
   }
-  if (in.passes ? prefill && !samePlan(plan, in.passes->plan)
+  // An image unit leaves alone what a command between its passes holds.
+  if (in.passes ? prefill && !plan.images && !samePlan(plan, in.passes->plan)
                 : plan.pass || (plan.passes > 1 && !prefill))
     throw std::logic_error("batch no longer matches scheduler state");
   const RequestPriority priority = get(plan.items.front().requestId).spec.priority;
   if (prefill)
     prefillDispatchOrder_ = decodeDispatchOrder_;
-  if (prefill && !plan.pass) {
+  if (prefill && !plan.pass && !plan.images) {
     counters_.passCommands += plan.passes > 1;
     ++counters_.prefillBatches;
     std::vector<model::PrefillLane> lanes;
@@ -766,7 +783,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       throw std::logic_error("completion request order changed");
     }
     Request &request = get(item.requestId);
-    if (prefill && plan.pass + 1 < plan.passes) {
+    if (prefill && !plan.commitsRows()) {
       // Only the last pass consumes rows: a lane that ends meanwhile stays in the command until then.
       if (result.consumedPromptTokens || result.finished)
         throw std::logic_error("prefill completion row count changed");
@@ -800,31 +817,29 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
                             return peer.phase == Phase::Decode && peer.spec.priority <= priority &&
                                    !listed(excluded_, id);
                           });
-  if (prefill) {
+  if (prefill && timed && activeContended_)
+    contendedPrefill_.add(static_cast<uint64_t>(wallMilliseconds * 1e6));
+  if (prefill && !plan.images) {
     ++counters_.prefillUnits;
-    const double rowsMilliseconds =
-        wallMilliseconds - std::clamp(sample.imageEncodeMilliseconds, 0.0, std::max(wallMilliseconds, 0.0));
     const model::LayerRange ran = model::passLayers(plan.layer, plan.passes - plan.pass, limits_.layers);
-    command_.milliseconds += rowsMilliseconds;
+    command_.milliseconds += wallMilliseconds;
     // A pass before the first attended one may hold a wait that no other has.
-    if (!command_.attended || rowsMilliseconds > command_.heaviestMilliseconds) {
-      command_.heaviestMilliseconds = rowsMilliseconds;
-      command_.layerMilliseconds = rowsMilliseconds / (ran.end - ran.first);
+    if (!command_.attended || wallMilliseconds > command_.heaviestMilliseconds) {
+      command_.heaviestMilliseconds = wallMilliseconds;
+      command_.layerMilliseconds = wallMilliseconds / (ran.end - ran.first);
     }
-    command_.timed = command_.timed && timed && rowsMilliseconds > 0.0 && sample.representative;
+    command_.timed = command_.timed && timed && sample.representative;
     command_.attended = command_.attended || ((plan.pass || !command_.reads) &&
                                               sample.work.attentionPairs >= sample.work.layerAttentionPairs);
-    if (plan.pass + 1 == plan.passes && command_.timed && !command_.led) {
+    if (plan.commitsRows() && command_.timed && !command_.led) {
       measured_ = command_;
       PrefillCost &cost = unit_.cause == UnitCause::GroupPass
                               ? groupCost_
                               : costs_[split(command_.rows)];
       cost.observe(command_.rows, command_.attentionPairs, command_.milliseconds);
     }
-    if (plan.pass + 1 == plan.passes && std::isfinite(command_.milliseconds) && command_.milliseconds > 0.0)
+    if (plan.commitsRows() && std::isfinite(command_.milliseconds) && command_.milliseconds > 0.0)
       overtake(plan, priority);
-    if (timed && activeContended_)
-      contendedPrefill_.add(static_cast<uint64_t>(wallMilliseconds * 1e6));
     if (timed) {
       const auto cause = static_cast<size_t>(unit_.cause);
       unitTimes_[cause].add(static_cast<uint64_t>(wallMilliseconds * 1e6));
@@ -835,20 +850,23 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   }
   // A lane that waits for its mask is owed nothing, as it could not have decoded.
   if (timed) {
-    if (!prefill) {
-      decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - wallMilliseconds);
+    // Decode cycles and image units count with the turn of the rows after them (overtake).
+    if (!prefill || plan.images)
       for (auto &[_, request] : requests_)
         if (request.spec.priority == priority && !request.suspended && waitsToPrefill(request))
-          request.waitedDecode += wallMilliseconds;
-    } else if (owesDecode) {
+          request.sinceTurn += wallMilliseconds;
+    if (plan.images)
+      longPromptCredit_ = std::min(0.0, longPromptCredit_ + config_.longPromptShare * wallMilliseconds);
+    if (!prefill)
+      decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - wallMilliseconds);
+    else if (owesDecode)
       decodeDebtMilliseconds_ += config_.decodeShare * wallMilliseconds;
-    }
   }
   // A unit that owes nothing sets it too, as it still lies in the gap of a decoder left out of it.
   if (prefill)
     waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
   // An earlier pass can still be discarded.
-  if (!prefill || plan.pass + 1 == plan.passes) {
+  if (!prefill || plan.commitsRows()) {
     for (const StepResult &result : results) {
       Request &request = get(result.requestId);
       // A restore handing back to decode has no new output yet: it keeps its turn through one decode.
@@ -867,7 +885,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
 }
 
 void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
-  // Lanes the plan excluded were blocked, not passed over.
+  // Lanes the plan excluded were not overtaken (commit).
   const double milliseconds = command_.milliseconds;
   uint64_t youngestServed = 0;
   for (const BatchItem &item : plan.items)
@@ -875,7 +893,7 @@ void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
   for (auto &[id, request] : requests_) {
     if (request.spec.priority != priority)
       continue;
-    const double turn = milliseconds + std::exchange(request.waitedDecode, 0.0);
+    const double turn = milliseconds + std::exchange(request.sinceTurn, 0.0);
     if (request.suspended || !waitsToPrefill(request) || listed(excluded_, id))
       continue;
     if (const BatchItem *const item = itemOf(plan.items, id))
@@ -985,6 +1003,8 @@ bool Scheduler::waitsToPrefill(const Request &request) noexcept {
 bool Scheduler::leadsBefore(const Lane &a, const Lane &b) noexcept {
   if (a.request->spec.priority != b.request->spec.priority)
     return a.request->spec.priority < b.request->spec.priority;
+  if (a.shape.encodesImage != b.shape.encodesImage)
+    return a.shape.encodesImage;
   if (a.overdue != b.overdue)
     return a.overdue;
   if (!a.overdue && a.remaining() != b.remaining())

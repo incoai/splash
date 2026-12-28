@@ -211,7 +211,7 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
   const uint pages = result.page_end - result.page_begin;
   result.pages_per_split = splash_attention_pages_per_split(pages, sequence.split_count);
   result.written = (pages + result.pages_per_split - 1) / result.pages_per_split;
-  result.writes_rows = sequence.split_count == 1;
+  result.writes_rows = sequence.split_count == 1 && !chunk.turns;
   result.slot = ulong(sequence.first_slot) + (ulong(part) * KVHeads + kv_head) * sequence.split_count *
                                                  splash_chunk_slot_stride(result.writes_rows && passes == 1);
   return result;
@@ -490,7 +490,7 @@ inline void splash_attention_chunk_split(
 #pragma unroll
     for (ushort r = 0; r < OwnRows; ++r) {
       added[r] = 0.0f;
-      largest_scale[General ? r : 0] = Quantized ? 0.0f : 1.0f;
+      largest_scale[General ? r : 0] = Quantized ? SplashChunkLeastValueScale : 1.0f;
     }
     if (held) {
 #pragma unroll
@@ -638,7 +638,7 @@ inline void splash_attention_chunk_phase(
 
 // A threadgroup of HeadDim threads per KV head and fused row, or with last_rows per fused row of the sequence's last.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool GatesAfterQueries = false,
-          class... Sinks>
+          bool Rotated = false, class... Sinks>
 inline void splash_attention_chunk_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, constant SplashAttentionChunkParams &chunk,
@@ -657,7 +657,7 @@ inline void splash_attention_chunk_reduce_phase(
   const uint head = kv_head * QueryHeadsPerKVHead + fused % QueryHeadsPerKVHead;
   // To the combine a part is a tile of SplashChunkRows rows of one query head. A row that is not written counts as one
   // past its active rows.
-  const bfloat value = splash_attention_combine_splits<1, SplashChunkRows, HeadDim>(
+  const bfloat value = splash_attention_combine_splits<1, SplashChunkRows, HeadDim, Rotated>(
       partials, statistics, output.writes ? SplashChunkRows : 0, part.written,
       part.slot / SPLASH_ATTENTION_CHUNK_CODE_SLOTS, row, thread_index, weights, group_values, (sinks + head)...);
   splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, false, GatesAfterQueries>(

@@ -8,17 +8,16 @@
 #include <functional>
 #include <limits>
 #include <optional>
-#include <span>
 #include <vector>
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::rejects;
-using splash::test::require;
-using splash::test::Weights;
+constexpr std::string_view testArea = "residency";
+
 using metal::AllocationFailure;
 
 const ReleasableMemory::Split kNoSplit{[] { return false; }, [] {}};
@@ -49,7 +48,7 @@ struct Admission final {
 
 // The residency refuses a config without the weights, their admission or a
 // positive idle release.
-void testResidencyNeedsItsWeightsAndAdmission() {
+TEST(ResidencyNeedsItsWeightsAndAdmission) {
   Weights weights;
   rejects([] { WeightResidency residency({.admit = test::admitAll}); },
           "lacks the weights or their admission", "a residency without its weights was built");
@@ -65,7 +64,7 @@ void testResidencyNeedsItsWeightsAndAdmission() {
 // The weights go only while held and the engine is idle: a release request
 // at once, the idle release once the engine has been idle for its time; never
 // during a restore.
-void testReleaseOnlyHeldWeightsOfAnIdleEngine() {
+TEST(ReleaseOnlyHeldWeightsOfAnIdleEngine) {
   Weights weights;
   WeightResidency residency(
       {.weights = &weights, .admit = test::admitAll, .idleReleaseMilliseconds = 1000.0});
@@ -86,7 +85,7 @@ void testReleaseOnlyHeldWeightsOfAnIdleEngine() {
 
 // A restore takes back an image a call; the last counts it; the snapshot
 // follows it.
-void testRestoreTakesBackAPartACall() {
+TEST(RestoreTakesBackAPartACall) {
   Weights weights;
   WeightResidency residency(
       {.weights = &weights, .admit = test::admitAll, .idleReleaseMilliseconds = 2000.0});
@@ -117,7 +116,7 @@ void testRestoreTakesBackAPartACall() {
 // and the next call tries the part again. A restore abandoned once its last
 // waiter is gone gives back what came back, and counts a failure only when a
 // request waiting for it failed at its resource wait limit.
-void testARefusedRestoreGivesTheFailure() {
+TEST(ARefusedRestoreGivesTheFailure) {
   for (const bool waiterFailed : {false, true}) {
     Weights weights;
     Admission admission;
@@ -170,7 +169,7 @@ struct Store final : model::WeightMemory {
 // Through ReleasableMemory, a store part after the images comes back in one
 // admission of its own, after the last image: the floor and its staging
 // alone (model::ExpertStore::restore), as the part takes them.
-void testTheStorePartComesBackInOneAdmissionAfterTheImages() {
+TEST(TheStorePartComesBackInOneAdmissionAfterTheImages) {
   Weights weights;
   Store store;
   ReleasableMemory memory(&weights, &store, kNoSplit);
@@ -189,7 +188,7 @@ void testTheStorePartComesBackInOneAdmissionAfterTheImages() {
 // through ReleasableMemory too, the completion notifier set on the residency
 // reaches it, and the store after the images comes back only once the last
 // image's write ended.
-void testAnImageWrittenOnItsThreadEndsBeforeTheNextPart() {
+TEST(AnImageWrittenOnItsThreadEndsBeforeTheNextPart) {
   Weights weights;
   weights.writes = true;
   Store store;
@@ -217,7 +216,7 @@ void testAnImageWrittenOnItsThreadEndsBeforeTheNextPart() {
 // its own right after the images, from whose weights it writes its
 // constants, and before the store. A runtime without one gives none, which
 // leaves the images and the store.
-void testTheStepScratchComesBackBetweenTheImagesAndTheStore() {
+TEST(TheStepScratchComesBackBetweenTheImagesAndTheStore) {
   Weights weights;
   Store store, scratch;
   scratch.floorBytes = Store::kFloorBytes / 2;
@@ -245,17 +244,5 @@ void testTheStepScratchComesBackBetweenTheImagesAndTheStore() {
 } // namespace
 
 int main(int argc, char **argv) {
-  static constexpr test::TestCase kTests[] = {
-      {"testResidencyNeedsItsWeightsAndAdmission", testResidencyNeedsItsWeightsAndAdmission},
-      {"testReleaseOnlyHeldWeightsOfAnIdleEngine", testReleaseOnlyHeldWeightsOfAnIdleEngine},
-      {"testRestoreTakesBackAPartACall", testRestoreTakesBackAPartACall},
-      {"testARefusedRestoreGivesTheFailure", testARefusedRestoreGivesTheFailure},
-      {"testTheStorePartComesBackInOneAdmissionAfterTheImages",
-       testTheStorePartComesBackInOneAdmissionAfterTheImages},
-      {"testAnImageWrittenOnItsThreadEndsBeforeTheNextPart", testAnImageWrittenOnItsThreadEndsBeforeTheNextPart},
-      {"testTheStepScratchComesBackBetweenTheImagesAndTheStore",
-       testTheStepScratchComesBackBetweenTheImagesAndTheStore},
-  };
-  const test::TestGroup groups[] = {{"residency", kTests}};
-  return test::runTests("weight-residency", groups, argc, argv);
+  return test::runTests("weight-residency", argc, argv);
 }

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace splash::model {
 
@@ -26,6 +27,9 @@ struct StreamableWeights final {
   uint64_t tableMinimumBytes = 0;
   uint64_t tableShareBytes = 0;
   uint64_t tableRowBytes = 0;
+  std::string_view tableName = "table";
+  // Whether an automatic table loads where memory holds it (engine::StreamedMemoryInputs::tableLoads).
+  bool tableLoads = false;
   // Why the table cannot stream; it is then among loadedBytes.
   std::string tableRefusal;
   // It never loads whole (Hy4's Engram table).
