@@ -162,16 +162,21 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
-  load(cur);
-  for (uint u = u0; u < u1; ++u) {
-    // Each coefficient is decoded once, and every source load is issued before the first decode waits for one.
-    constexpr uint I = (NC * S::J + 31) / 32;
-    CoefSource<F> src[I];
+  // A unit's coefficient sources load as the payloads do, during the span before. Asked for on arrival, Q8_0's took 29%
+  // of an unsplit [256 x 8192] projection's time at 8 rows (80-core M3 Ultra).
+  constexpr uint I = (NC * S::J + 31) / 32;
+  CoefSource<F> src[I];
+  const auto loadSources = [&](uint u) __attribute__((always_inline)) {
 #pragma unroll
     for (uint i = 0; i < I; ++i) {
       const uint e = lane + 32 * i;
       if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
     }
+  };
+  load(cur);
+  loadSources(u0);
+  for (uint u = u0; u < u1; ++u) {
+    // Each coefficient is decoded once.
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint i = 0; i < I; ++i) {
@@ -184,6 +189,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
       const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
       at += 2 * QUANT_TILE_ROWS;
       if (more) load(nxt);
+      if (us + 1 == S::UnitSpans && u + 1 < u1) loadSources(u + 1);
 #pragma unroll
       for (uint q = 0; q < 2; ++q) {
         bfloat2 a[2][4];
