@@ -40,6 +40,8 @@ struct ExpertStoreOptions final {
   uint64_t loanBytes = 0;
   // Keep demand reads of small decode steps as reclaimable system file pages, outside memoryBytes.
   bool fileCache = false;
+  // Drops absent routed experts on speculative decode rows up to this share of a row's routed weight; zero turns off.
+  float specDropWeight = 0.0f;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

@@ -2363,6 +2363,293 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   return ok ? 0 : 1;
 }
 
+// Speculative decode expert dropping (--expert-spec-drop-weight): 0.0 is bitwise stock, every lane's anchor row stays
+// exact even at 0.5, speculative rows skip low-weight absent reads with ~0u routes and exact weight-sum preservation.
+int streamedSpeculativeDrop(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(253);
+  int failures = 0;
+  const auto checkBfloatFinite = [](uint16_t bits) {
+    return (bits & 0x7f80u) != 0x7f80u;
+  };
+  const auto bfloatToFloat = [](uint16_t bits) {
+    const uint32_t word = uint32_t{bits} << 16;
+    float value = 0.0f;
+    std::memcpy(&value, &word, sizeof(value));
+    return value;
+  };
+  const auto floatToBfloatBits = [](float value) {
+    const __bf16 rounded = static_cast<__bf16>(value);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &rounded, sizeof(bits));
+    return bits;
+  };
+
+  // Part 1: Softmax with shared expert (routedScale = 1.0), multi-lane anchors, minMass = 0.70 greedy guard.
+  {
+    const MoeShape shape{256, 16, 4, 256};
+    const uint32_t hidden = shape.hiddenSize, stride = shape.routesPerToken(), topK = shape.expertsPerToken;
+    Model m = makeModel(backend, shape, modelFormats(shape, Q40, false, true), rng);
+    std::vector<float> router(uint64_t{shape.experts} * hidden, 0.0f);
+    const auto setCol = [&](uint32_t col, std::initializer_list<std::pair<uint32_t, float>> logits) {
+      for (uint32_t e = 0; e < shape.experts; ++e) router[uint64_t{e} * hidden + col] = -10.0f;
+      for (const auto &[expert, logit] : logits) router[uint64_t{expert} * hidden + col] = logit;
+    };
+    setCol(0, {{0, 10.0f}, {1, 9.0f}, {2, 8.0f}, {3, 5.0f}});
+    setCol(1, {{0, 10.0f}, {1, 9.8f}, {2, 9.6f}, {4, 7.5f}});
+    setCol(2, {{0, 10.0f}, {5, 8.88f}, {6, 8.70f}, {7, 8.48f}});
+    setCol(3, {{0, 10.0f}, {1, 9.8f}, {2, 9.6f}, {8, 7.5f}});
+    m.router.values = router;
+    m.router.segment = floatSegment(backend, router, shape.experts, hidden);
+    m.weights.router = m.router.segment;
+    const ExpertFile file(m, directory / "spec-drop-softmax.bin");
+
+    // Invalid specDropWeight values are refused.
+    for (const float bad : {-0.01f, 0.51f, std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity()}) {
+      ExpertStoreOptions badOpts = storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape);
+      badOpts.specDropWeight = bad;
+      splash::test::rejects([&] { ExpertStore refused(backend, file.blocks, shape, badOpts); }, "invalid expert store",
+                            "ExpertStore accepted an out-of-range specDropWeight");
+    }
+
+    const auto rowsFor = [&](Buffers &b, std::initializer_list<uint32_t> cols) {
+      freshRows(backend, b, shape, rng);
+      uint32_t row = 0;
+      for (const uint32_t col : cols) {
+        float *input = b.input.data() + uint64_t{row} * hidden;
+        std::fill_n(input, 4, 0.0f);
+        input[col] = 1.0f;
+        ++row;
+      }
+      b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+    };
+    const auto makeStore = [&](float dropWeight, std::array<BlockMoeWeights, 2> &bound) {
+      ExpertStoreOptions opts = storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape);
+      opts.specDropWeight = dropWeight;
+      auto store = std::make_unique<ExpertStore>(backend, file.blocks, shape, opts);
+      growToCap(*store);
+      bound = {m.weights, m.weights};
+      for (uint32_t block = 0; block < 2; ++block) store->bind(block, bound[block]);
+      return store;
+    };
+
+    // (a) Cold anchor-only row at specDropWeight = 0.5 never drops even tiny-weight expert 3 (w ~ 0.0045).
+    {
+      std::array<BlockMoeWeights, 2> bound;
+      auto store = makeStore(0.5f, bound);
+      Buffers b;
+      rowsFor(b, {0});
+      const StepPlan anchorOnly = decodeStep(shape, 1, 1);
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, b, anchorOnly);
+      const std::vector<uint16_t> got = runWeights(backend, bound[0], b, anchorOnly);
+      if (got != want || store->stats().uses[1].read != topK) {
+        printf("  spec-drop anchor-only: read %llu (want %u) or output differed at weight 0.5 FAIL\n",
+               (unsigned long long)store->stats().uses[1].read, topK);
+        ++failures;
+      }
+    }
+
+    // (b) 2-lane decode step (lane 0: rows 0..2, lane 1: rows 3..4; rows 5..7 unverified):
+    // row 0 (anchor): {0,1,2,3} resident; row 1 (spec): {0,1,2,4} drops 4;
+    // row 2 (spec) & row 3 (lane-1 anchor): {0,1,2,8} pins 8; row 4 (spec): {0,5,6,7} drops 6 & 7, keeps 5.
+    StepPlan multiLane{MoE::plan(shape, 8, MoeConfig{}), 2, {}};
+    multiLane.blocks[0] = {0, 3};
+    multiLane.blocks[1] = {3, 2};
+    Buffers warmBuf, stepBuf;
+    rowsFor(warmBuf, {0});
+    rowsFor(stepBuf, {0, 1, 3, 3, 2, 0, 0, 0});
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, stepBuf, multiLane);
+    const auto *resSelected = static_cast<const uint32_t *>(stepBuf.moe.scratch.selectedExperts.contents());
+    const auto *resWeights = static_cast<const float *>(stepBuf.moe.scratch.routingWeights.contents());
+    const auto *resRouteRows = static_cast<const uint32_t *>(stepBuf.moe.scratch.routeRows.contents());
+    const auto *resExpertOut = static_cast<const uint16_t *>(stepBuf.moe.scratch.expertOutput.contents());
+    const auto *resResidual = static_cast<const uint16_t *>(stepBuf.moe.residual.contents());
+    const std::vector<uint32_t> savedSelected(resSelected, resSelected + 8 * stride);
+    const std::vector<float> savedWeights(resWeights, resWeights + 8 * stride);
+    const std::vector<uint32_t> savedRouteRows(resRouteRows, resRouteRows + 8 * stride);
+    const std::vector<uint16_t> savedExpertOut(
+        resExpertOut, resExpertOut + stepBuf.moe.scratch.expertOutput.sizeBytes() / sizeof(uint16_t));
+    const std::vector<uint16_t> savedResidual(resResidual, resResidual + 8 * hidden);
+
+    // 0.0 is bitwise stock and reads all 5 absent experts {4, 5, 6, 7, 8}.
+    {
+      std::array<BlockMoeWeights, 2> bound;
+      auto stock = makeStore(0.0f, bound);
+      static_cast<void>(runWeights(backend, bound[0], warmBuf, prefillStep(shape, 1)));
+      const uint64_t beforeRead = stock->stats().uses[1].read;
+      const std::vector<uint16_t> got = runWeights(backend, bound[0], stepBuf, multiLane);
+      const uint64_t read = stock->stats().uses[1].read - beforeRead;
+      if (got != want || read != 5) {
+        printf("  spec-drop 0.0: read %llu (want 5) or output differed from resident FAIL\n",
+               (unsigned long long)read);
+        ++failures;
+      }
+    }
+
+    // 0.25 drops {4, 6, 7}, reads only {5, 8}, keeps anchors & pinned rows bitwise exact, and passes requireApart().
+    {
+      std::array<BlockMoeWeights, 2> bound;
+      auto dropped = makeStore(0.25f, bound);
+      static_cast<void>(runWeights(backend, bound[0], warmBuf, prefillStep(shape, 1)));
+      const uint64_t beforeRead = dropped->stats().uses[1].read;
+      const std::vector<uint16_t> got = runWeights(backend, bound[0], stepBuf, multiLane);
+      const uint64_t read = dropped->stats().uses[1].read - beforeRead;
+      const auto *table = static_cast<const uint32_t *>(bound[0].slotTable.contents());
+      if (read != 2 || table[4] != MOE_SLOT_ABSENT || table[6] != MOE_SLOT_ABSENT || table[7] != MOE_SLOT_ABSENT ||
+          table[5] == MOE_SLOT_ABSENT || table[8] == MOE_SLOT_ABSENT) {
+        printf("  spec-drop 0.25: read %llu (want 2) or slot table state wrong FAIL\n", (unsigned long long)read);
+        ++failures;
+      }
+      for (const uint32_t exactRow : {0u, 2u, 3u}) {
+        if (!std::equal(want.begin() + exactRow * hidden, want.begin() + (exactRow + 1) * hidden,
+                        got.begin() + exactRow * hidden)) {
+          printf("  spec-drop 0.25: anchor/pinned row %u differed from resident FAIL\n", exactRow);
+          ++failures;
+        }
+      }
+      const auto *gotWeights = static_cast<const float *>(stepBuf.moe.scratch.routingWeights.contents());
+      const auto *gotRouteRows = static_cast<const uint32_t *>(stepBuf.moe.scratch.routeRows.contents());
+      const auto checkDroppedRow = [&](uint32_t row, std::initializer_list<uint32_t> droppedExperts) {
+        float origSum = 0.0f, gotSum = 0.0f, keptSum = 0.0f;
+        const auto isDropped = [&](uint32_t e) {
+          return std::find(droppedExperts.begin(), droppedExperts.end(), e) != droppedExperts.end();
+        };
+        for (uint32_t slot = 0; slot < topK; ++slot) {
+          const uint64_t at = uint64_t{row} * stride + slot;
+          const uint32_t expert = savedSelected[at];
+          origSum += savedWeights[at];
+          gotSum += gotWeights[at];
+          if (isDropped(expert)) {
+            if (gotRouteRows[at] != ~0u || gotWeights[at] != 0.0f) {
+              printf("  spec-drop 0.25: row %u dropped expert %u not zeroed/~0u FAIL\n", row, expert);
+              ++failures;
+            }
+          } else {
+            keptSum += savedWeights[at];
+            if (gotRouteRows[at] == ~0u) {
+              printf("  spec-drop 0.25: row %u kept expert %u marked ~0u FAIL\n", row, expert);
+              ++failures;
+            }
+          }
+        }
+        // Shared slice untouched.
+        const uint64_t sharedAt = uint64_t{row} * stride + topK;
+        if (gotRouteRows[sharedAt] == ~0u || gotWeights[sharedAt] != savedWeights[sharedAt]) {
+          printf("  spec-drop 0.25: row %u shared slice modified FAIL\n", row);
+          ++failures;
+        }
+        if (std::fabs(gotSum - origSum) > 1e-5f) {
+          printf("  spec-drop 0.25: row %u weight sum %.6f != %.6f FAIL\n", row, gotSum, origSum);
+          ++failures;
+        }
+        const float scale = origSum / keptSum;
+        for (uint32_t d = 0; d < hidden; ++d) {
+          const uint16_t actual = got[uint64_t{row} * hidden + d];
+          if (!checkBfloatFinite(actual)) {
+            printf("  spec-drop 0.25: row %u dim %u produced non-finite output FAIL\n", row, d);
+            ++failures;
+            break;
+          }
+          float acc = bfloatToFloat(savedResidual[uint64_t{row} * hidden + d]);
+          for (uint32_t slot = 0; slot < stride; ++slot) {
+            const uint64_t at = uint64_t{row} * stride + slot;
+            if (slot < topK && isDropped(savedSelected[at])) continue;
+            const float w = slot < topK ? savedWeights[at] * scale : savedWeights[at];
+            acc += w * bfloatToFloat(savedExpertOut[uint64_t{savedRouteRows[at]} * hidden + d]);
+          }
+          if (actual != floatToBfloatBits(acc)) {
+            printf("  spec-drop 0.25: row %u dim %u differed from renormalized combine reference FAIL\n", row, d);
+            ++failures;
+            break;
+          }
+        }
+      };
+      checkDroppedRow(1, {4});
+      checkDroppedRow(4, {6, 7});
+    }
+  }
+
+  // Part 2: Biased sigmoid ungated (routedScale = 3.16, sharedSlices = 0): preserves origSum ~ 3.16.
+  {
+    const MoeShape shape{.hiddenSize = 256,
+                         .experts = 16,
+                         .expertsPerToken = 4,
+                         .expertIntermediateSize = 256,
+                         .router = splash::ops::MoeRouter::SigmoidNormalized,
+                         .sharedSlices = 0,
+                         .sharedGate = false,
+                         .selectionBias = true,
+                         .routedScale = 3.16f,
+                         .activation = splash::ops::ExpertActivation::ClampedSquare};
+    const uint32_t hidden = shape.hiddenSize, topK = shape.expertsPerToken;
+    Model m = makeModel(backend, shape, {Q40, Q40, Q40, Q40, Q40, Q40}, rng);
+    m.bias.assign(shape.experts, 0.0f);
+    m.weights.selectionBias = upload(backend, m.bias.data(), m.bias.size() * sizeof(float), "moe-zero-bias");
+    std::vector<float> router(uint64_t{shape.experts} * hidden, 0.0f);
+    for (uint32_t e = 0; e < shape.experts; ++e) {
+      router[uint64_t{e} * hidden + 0] = -10.0f;
+      router[uint64_t{e} * hidden + 1] = -10.0f;
+    }
+    for (const uint32_t e : {0u, 1u, 2u, 3u}) router[uint64_t{e} * hidden + 0] = 4.0f;
+    for (const uint32_t e : {0u, 1u, 2u}) router[uint64_t{e} * hidden + 1] = 4.0f;
+    router[uint64_t{4} * hidden + 1] = -2.0f;
+    m.router.values = router;
+    m.router.segment = floatSegment(backend, router, shape.experts, hidden);
+    m.weights.router = m.router.segment;
+    const ExpertFile file(m, directory / "spec-drop-sigmoid.bin");
+    ExpertStoreOptions opts = storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape);
+    opts.specDropWeight = 0.15f;
+    ExpertStore store(backend, file.blocks, shape, opts);
+    growToCap(store);
+    std::array<BlockMoeWeights, 2> bound{m.weights, m.weights};
+    for (uint32_t block = 0; block < 2; ++block) store.bind(block, bound[block]);
+    const auto rowsFor = [&](Buffers &b, std::initializer_list<uint32_t> cols) {
+      freshRows(backend, b, shape, rng);
+      uint32_t row = 0;
+      for (const uint32_t col : cols) {
+        float *input = b.input.data() + uint64_t{row} * hidden;
+        std::fill_n(input, 2, 0.0f);
+        input[col] = 1.0f;
+        ++row;
+      }
+      b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+    };
+    Buffers warmBuf, stepBuf;
+    rowsFor(warmBuf, {0});
+    rowsFor(stepBuf, {0, 1});
+    static_cast<void>(runWeights(backend, bound[0], warmBuf, prefillStep(shape, 1)));
+    const StepPlan twoRows = decodeStep(shape, 1, 2);
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, stepBuf, twoRows);
+    const auto *resWeights = static_cast<const float *>(stepBuf.moe.scratch.routingWeights.contents());
+    float origSum1 = 0.0f;
+    for (uint32_t slot = 0; slot < topK; ++slot) origSum1 += resWeights[topK + slot];
+    const uint64_t beforeRead = store.stats().uses[1].read;
+    const std::vector<uint16_t> got = runWeights(backend, bound[0], stepBuf, twoRows);
+    const uint64_t read = store.stats().uses[1].read - beforeRead;
+    const auto *gotWeights = static_cast<const float *>(stepBuf.moe.scratch.routingWeights.contents());
+    const auto *gotRouteRows = static_cast<const uint32_t *>(stepBuf.moe.scratch.routeRows.contents());
+    const auto *table = static_cast<const uint32_t *>(bound[0].slotTable.contents());
+    float gotSum1 = 0.0f;
+    uint32_t zeroed = 0;
+    for (uint32_t slot = 0; slot < topK; ++slot) {
+      gotSum1 += gotWeights[topK + slot];
+      if (gotRouteRows[topK + slot] == ~0u && gotWeights[topK + slot] == 0.0f) ++zeroed;
+    }
+    const bool anchorExact = std::equal(want.begin(), want.begin() + hidden, got.begin());
+    if (read != 0 || table[4] != MOE_SLOT_ABSENT || !anchorExact || zeroed != 1 ||
+        std::fabs(gotSum1 - origSum1) > 1e-4f || std::fabs(origSum1 - shape.routedScale) > 1e-3f) {
+      printf("  spec-drop sigmoid (scale=%.2f): read=%llu anchorExact=%d zeroed=%u sum=%.4f (orig=%.4f) FAIL\n",
+             shape.routedScale, (unsigned long long)read, anchorExact ? 1 : 0, zeroed, gotSum1, origSum1);
+      ++failures;
+    }
+  }
+
+  printf("streamed experts: speculative decode drop keeps anchors exact, skips low-weight absent reads, preserves "
+         "routed weight sum and passes requireApart %s\n",
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2412,6 +2699,7 @@ int main(int argc, const char *argv[]) {
       failures += integerExpertsReadOnce(backend, directory.path());
       for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}, {257u, false}})
         failures += streamedLateReadAhead(backend, directory.path(), rows, decode);
+      failures += streamedSpeculativeDrop(backend, directory.path());
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";
         return 1;

@@ -202,6 +202,11 @@ OPTIONS = {
         {"off": "off", "on": "on"},
         ("", "auto", "ON", "true"),
     ),
+    "--expert-spec-drop-weight": values(
+        "--expert-spec-drop-weight",
+        {"0": 0.0, "0.0": 0.0, "0.1": 0.1, "0.5": 0.5},
+        ("", "-0.01", "0.51", "nan", "inf", "half"),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},
