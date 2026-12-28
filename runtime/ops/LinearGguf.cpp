@@ -217,10 +217,13 @@ void LinearPlan::requireConfiguration() const {
        c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
         "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
-  if (c.oneGateUpPass && ((c.tile != LinearTile::GgufColumn && !c.decodeInt8) || workload_.rows > kMaximumPairRows ||
-                          workload_.epilogue != LinearEpilogue::GateUp))
+  if (c.oneGateUpPass &&
+      (workload_.epilogue != LinearEpilogue::GateUp ||
+       ((c.tile == LinearTile::GgufColumn || c.decodeInt8) && workload_.rows > kMaximumPairRows) ||
+       (c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && !c.decodeInt8)))
     throw std::invalid_argument(
-        "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass");
+        "only a column or int8 staged block gate/up of up to 16 rows, or an unsplit matrix block one, runs gate and "
+        "up in one pass");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
   if (trellis_) {
@@ -244,9 +247,15 @@ void LinearPlan::requireConfiguration() const {
     return;
   }
   if (c.tile == LinearTile::GgufMatrix) {
-    if (!c.validSplits() || (c.splits > 1 && k / 32 < c.splits * GGUF_COLUMN_SPLITS) || c.oneGateUpPass)
+    // The matrix tile splits K among its simdgroups and, split, its
+    // partitions, each simdgroup of a partition at least one group; a gate/up
+    // runs as a gate pass and an up pass, or in one unsplit dispatch
+    // (gguf_matrix_p_*, which holds both tensors' sums in registers).
+    if (!c.validSplits() || (c.splits > 1 && k / 32 < c.splits * GGUF_COLUMN_SPLITS) ||
+        (c.oneGateUpPass && c.splits != 1))
       throw std::invalid_argument(
-          "the matrix block tile takes a group per simdgroup of a split, a gate/up in two passes");
+          "the matrix block tile takes a group per simdgroup of a split, a gate/up in two passes or one unsplit "
+          "dispatch");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {
@@ -847,6 +856,27 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
                   {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits}, walk},
               {uint64_t{hidden} / GGUF_COLUMN_COLUMNS * groups.groups, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
+    return;
+  }
+  if (plan.configuration().oneGateUpPass) {
+    // Gate and up in one unsplit dispatch, both tensors' same columns of
+    // their planes, of one format: gguf_matrix_p_* holds both sums in
+    // registers and writes bf16(up) * silu(bf16(gate)).
+    if (!gate || splits != 1 || segments.size() != 1 || gate->blocks().segments.size() != 1 ||
+        plan.destination() != FloatOutput::BFloat16)
+      throw std::invalid_argument(
+          "a one-pass matrix gate/up takes single segments of one format, unsplit, in bf16");
+    const auto [g, u] = onePassTensors(p, *gate);
+    if (g.layout != QuantizedSegment::Layout::Planes || u.layout != QuantizedSegment::Layout::Planes)
+      throw std::invalid_argument("a one-pass matrix gate/up takes plane-layout tensors");
+    graph.add("gguf_matrix_p" + rows,
+              {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials,
+               counters},
+              GgufMatrixPairParams{
+                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, g.columnOffset, g.kernelFormat(), 1},
+                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, u.columnOffset, u.kernelFormat(), 1}, walk},
+              {uint64_t{u.outputSize} / GGUF_COLUMN_COLUMNS * groups.groups, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&g, &u});
     return;
   }
   if (segments.size() == 1) {

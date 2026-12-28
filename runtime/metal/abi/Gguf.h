@@ -108,6 +108,14 @@ struct GgufMatrixParams {
   uint32_t walk;
 };
 static_assert(sizeof(GgufMatrixParams) == 28, "GGUF matrix parameters are 28 bytes on both sides");
+// A gate/up pair's (gguf_matrix_p_*), unsplit: the column tile's of each
+// tensor, same rows, input size and stride, of one format, then the walk.
+struct GgufMatrixPairParams {
+  GgufColumnParams gate;
+  GgufColumnParams up;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufMatrixPairParams) == 52, "GGUF matrix pair parameters are 52 bytes on both sides");
 struct GgufMatrixFusedParams {
   GgufColumnFusedParams column;
   uint32_t walk;

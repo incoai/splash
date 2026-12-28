@@ -704,6 +704,46 @@ void matrixWideQ4K(MetalBackend &backend) {
   section("Q4_K matrix decode, plain and fused 33-48 rows equal to a 64-row plan and within fp64");
 }
 
+// Gate/up in one dispatch on the matrix tile (gguf_matrix_p_*), unsplit, for
+// every format the tile takes and uniform Q4_K: bitwise the two passes at
+// every row count the tile holds, 3 to 64, over the m16, m32 and w32 row
+// groups. Q4_K, uniform Q4_K and MLX 4-bit also at wide and deep shapes.
+void matrixOnePass(MetalBackend &backend, const Linear &linear) {
+  if (!matrixRuns(linear)) {
+    section("matrix one-pass gate/up: skipped, the family does not plan the matrix tile");
+    return;
+  }
+  std::vector<Fmt> formats = tileFormats(LinearTile::GgufMatrix);
+  formats.push_back(Q4KU);
+  for (const Fmt f : formats) {
+    if (!testedFormat(f)) continue;
+    const bool wide = f == Q4K || f == Q4KU || f == fmtNamed("af4g64");
+    for (const uint32_t K : wide ? std::vector<uint32_t>{2048, 5120} : std::vector<uint32_t>{2048}) {
+      for (const uint32_t N : wide ? std::vector<uint32_t>{768, 17408} : std::vector<uint32_t>{768}) {
+        const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
+        const Projection gate = projection({&g}, N + kPadding), up = projection({&u}, N + kPadding);
+        const std::vector<float> x = activations(Inputs::Dense, 64, K);
+        for (uint32_t rows = 3; rows <= 64; ++rows) {
+          const LinearWorkload wl{{N + kPadding, K}, rows, LinearEpilogue::GateUp};
+          LinearConfig c{.tile = LinearTile::GgufMatrix, .splits = 1};
+          const LinearPlan twoPasses = Linear::plan(wl, c, FloatOutput::BFloat16);
+          c.oneGateUpPass = true;
+          const LinearPlan onePass = Linear::plan(wl, c, FloatOutput::BFloat16);
+          const std::string label = std::string(fmtName(f)) + " " + std::to_string(N) + "x" + std::to_string(K) +
+                                    " rows " + std::to_string(rows);
+          const std::vector<uint16_t> in = storageRows(x, K, rows, onePass.storageRows());
+          const Outcome two = run(backend, linear, twoPasses, up, &gate, in, {}, kPoisonNaN, N, label + " two passes");
+          const Outcome one = run(backend, linear, onePass, up, &gate, in, {}, kPoisonFinite, N, label);
+          if (!sameRows(one.output, 0, two.output, 0, rows, N + kPadding))
+            fail(label + ": differs from the two passes");
+        }
+      }
+    }
+  }
+  section("matrix one-pass gate/up: " + coveredCount(formats) + " formats at 768x2048, Q4_K, uniform Q4_K and MLX "
+          "4-bit also at 768x5120, 17408x2048 and 17408x5120, rows 3-64, bitwise the two passes");
+}
+
 // Within fp64 on the staged tiles' half weights; rows past the live ones, which hold NaN, neither read nor written.
 void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<uint32_t> &inputs = {2048u, 2304u},
                 const std::vector<Fmt> &formats = tileFormats(LinearTile::GgufStaged)) {
@@ -2704,6 +2744,7 @@ int main(int argc, char **argv) {
           fusedDecode(backend, linear, LinearTile::GgufMatrix);
           matrixWalks(backend);
           matrixWideQ4K(backend);
+          matrixOnePass(backend, linear);
         } else {
           section("matrix decode, fused and row groups: skipped, the family does not plan the matrix tile");
         }

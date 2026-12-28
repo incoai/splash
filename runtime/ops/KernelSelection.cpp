@@ -105,10 +105,15 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(n, k, unit.segments.weightBits16, cores),
             .oneGateUpPass = gateUp};
-  if (matrix)
-    return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
-                                   calibration.memoryBytesPerSecond)};
+  if (matrix) {
+    const uint32_t splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
+                                         calibration.memoryBytesPerSecond);
+    // A gate/up pair matrixOnePassPair takes runs in one dispatch where the
+    // matrix law splits K once (gguf_matrix_p_*); split, it runs as a gate
+    // pass and an up pass.
+    return {.tile = LinearTile::GgufMatrix, .splits = splits,
+            .oneGateUpPass = gateUp && unit.matrixOnePassTakes && splits == 1};
+  }
   if (registers(calibration, unit.segments, w.rows))
     return {.tile = LinearTile::GgufRegister,
             .splits = tierSplits(n / GGUF_TILE_COLUMNS, k, cores, kRegisterSplits)};
@@ -214,6 +219,14 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
   return formats;
 }
 
+bool matrixOnePassPair(const Projection &up, const Projection &gate) noexcept {
+  const std::vector<QuantizedSegment> &ups = up.blocks().segments, &gates = gate.blocks().segments;
+  if (ups.size() != 1 || gates.size() != 1) return false;
+  const QuantizedSegment &u = ups.front(), &g = gates.front();
+  return u.layout == QuantizedSegment::Layout::Planes && g.layout == QuantizedSegment::Layout::Planes &&
+         u.kernelFormat() == g.kernelFormat();
+}
+
 UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept {
   const Projection *up = projections[0], *gate = projections.size() == 2 ? projections[1] : nullptr;
   if (!up) return {};
@@ -223,6 +236,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     unit.oneFormat = segments.size() == 1 && gates.size() == 1 && !segments.front().isFloat() &&
                      segments.front().formatId == gates.front().formatId;
+    unit.matrixOnePassTakes = matrixOnePassPair(*up, *gate);
     return unit;
   }
   unit.keepDecodeMatrix = up->keepDecodeMatrix && up->destination == FloatOutput::BFloat16 && !up->planOutputs() &&

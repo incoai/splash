@@ -19,6 +19,8 @@ struct UnitFormats final {
   bool rotated = false;
   // A gate/up pair of single tensors of one format, which the one-pass kernels need.
   bool oneFormat = false;
+  // matrixOnePassPair: a gate/up pair the matrix tile runs in one unsplit dispatch.
+  bool matrixOnePassTakes = false;
   // Projection::keepDecodeMatrix of several quantized tensors. Shape-only planning covers both tiles anyway.
   bool keepDecodeMatrix = false;
   // Only over a rotated input does one int8 scale per rotation block hold each row's values evenly.
@@ -26,6 +28,9 @@ struct UnitFormats final {
   bool operator==(const UnitFormats &) const = default;
 };
 [[nodiscard]] UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept;
+// A gate/up pair of single plane-layout tensors of one format, which the matrix tile runs in one unsplit
+// dispatch (gguf_matrix_p_*).
+[[nodiscard]] bool matrixOnePassPair(const Projection &up, const Projection &gate) noexcept;
 // Of a shape alone, for arena bounds.
 [[nodiscard]] UnitFormats unitFormats(const ProjectionShape &shape) noexcept;
 

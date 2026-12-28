@@ -378,8 +378,9 @@ int main(int argc, char **argv) {
                            column == policy, {}});
         }
         if (rows <= GGUF_COLUMN_ROWS) continue;
-        // The matrix tile at every K split that keeps a group per simdgroup (a gate/up as its two passes).
-        for (uint32_t splits = 1; quads && !pairGate && splits <= LinearConfig::kMaximumSplits &&
+        // The matrix tile at every K split that keeps a group per simdgroup (a gate/up as its two passes,
+        // and, unsplit, in one dispatch: matrix S1 one-pass).
+        for (uint32_t splits = 1; quads && splits <= LinearConfig::kMaximumSplits &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits};
@@ -389,6 +390,11 @@ int main(int argc, char **argv) {
           }
           cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, destination),
                            matrix == policy, {}});
+          if (pairGate && splits == 1 && rows <= kMaximumDecodeTileRows &&
+              matrixOnePassPair(ring.front(), *pairGate)) {
+            const LinearConfig one{.tile = LinearTile::GgufMatrix, .splits = 1, .oneGateUpPass = true};
+            cases.push_back({line, "matrix S1 one-pass", Linear::plan(w, one, destination), one == policy, {}});
+          }
         }
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {

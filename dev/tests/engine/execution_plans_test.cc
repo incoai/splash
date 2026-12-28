@@ -507,10 +507,14 @@ void draftGateUpScratch() {
   const ExecutionPlans plans(m5, Int8Activations::On);
   const Projection up = planes(pairs[0]);
   const LinearPlan pair = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
+  // The pair runs in one dispatch on the matrix tile (gguf_matrix_p_*), which holds the gate sums in registers and
+  // needs no gate scratch; the arena's bound, which a shape of no formats prices as two passes, still holds the 16
+  // rows of the gate scratch a two-pass pair would write.
   require(pair.configuration().tile == LinearTile::GgufMatrix && pair.storageRows() == 16 &&
-              !pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 221184 &&
+              pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 0 &&
               plans.draftLinear().gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184,
-          "Inkling-2-Mini's draft at one lane on an M5 of 10 cores left its gate scratch's 16 rows");
+          "Inkling-2-Mini's draft at one lane on an M5 of 10 cores did not run its pair in one dispatch, or its "
+          "workspace bound left the gate scratch's 16 rows");
 }
 
 // The precision line names, for every family and GPU, only the int8 paths its plans took, and INT8 queries only where

@@ -786,7 +786,9 @@ void ggufPlans() {
               "Apple9 registers a Q2_0 projection of " + std::to_string(k) + " inputs");
     }
   }
-  // On Apple10 the matrix tile takes every format, a gate/up pair in two passes.
+  // On Apple10 the matrix tile takes every format. A gate/up pair runs in
+  // one dispatch where the matrix law splits K once and in two passes where
+  // it splits.
   require(linear.plan({{5120, 17408}, 24, LinearEpilogue::Residual},
                       blockProjection(5120, 17408, 1, GGUF_FMT_IQ2XXS)).configuration().tile == LinearTile::GgufMatrix,
           "Apple10 runs every format on the matrix tile");
@@ -809,13 +811,18 @@ void ggufPlans() {
             const bool pairs = rows <= kMaximumDecodeTileRows;
             const LinearPlan plan = m5.plan({{n, k}, rows, kNone}, p),
                              pair = pairs ? m5.plan({{n, k}, rows, kGateUp}, p, &gate) : plan;
-            const LinearScratchSize need = plan.scratchSize(), bound = m5.scratchSize(p.shape(), rows);
+            const LinearScratchSize need = plan.scratchSize(), pairNeed = pair.scratchSize(),
+                                    bound = m5.scratchSize(p.shape(), rows);
             const bool matrix = plan.configuration().tile == LinearTile::GgufMatrix;
+            // The pair plans as the plain projection, in one dispatch where it is an unsplit matrix one.
+            LinearConfig pairConfig = plan.configuration();
+            pairConfig.oneGateUpPass = pairs && matrix && pairConfig.splits == 1;
             require((matrix || plan.configuration().tile == LinearTile::GgufPrefill) &&
-                        pair.configuration() == plan.configuration() &&
+                        pair.configuration() == pairConfig &&
                         plan.storageRows() == (matrix ? matrixStorageRows(rows) : prefillStorageRows(rows)) &&
                         plan.storageRows() <= m5.storageRows(rows, p.shape()) && bound.partials >= need.partials &&
-                        bound.counters >= need.counters,
+                        bound.counters >= need.counters && bound.partials >= pairNeed.partials &&
+                        bound.counters >= pairNeed.counters,
                     "Apple10 decode storage and scratch bound hold the matrix and prefill tiles' plans");
             // The storage of a shape without formats holds any format's plan, and the bound of more rows any fewer's.
             const Linear step = gpu(10, cores, StepKind::Decode);
@@ -889,7 +896,8 @@ void ggufPlans() {
             device.plan({down.matrix, rows, LinearEpilogue::Residual}, iq).configuration();
         require((decode.tile == LinearTile::GgufStaged) == (family == 9), "GGUF decode tile default");
       }
-      // The gate runs into the gate scratch; the decode scratch bound covers the partials of either format's.
+      // A pair of one format runs in one dispatch on the unsplit matrix tile, otherwise the gate runs into the gate
+      // scratch; the decode scratch bound covers the partials of either format's.
       for (const uint32_t n : {1024U, 17408U}) {
         const LinearMatrix matrix{n, 5120};
         const Projection up = blockProjection(n, 5120, 1, GGUF_FMT_IQ2XXS),
@@ -898,8 +906,9 @@ void ggufPlans() {
         for (const uint32_t rows : {8U, 32U}) {
           const LinearWorkload gateUp{matrix, rows, LinearEpilogue::GateUp};
           const LinearPlan one = device.plan(gateUp, up, &same), two = device.plan(gateUp, up, &other);
-          require(!one.configuration().oneGateUpPass && !two.configuration().oneGateUpPass &&
-                      one.gateScratchBytes() == gateBytes(one),
+          const bool fused = one.configuration().tile == LinearTile::GgufMatrix && one.configuration().splits == 1;
+          require(one.configuration().oneGateUpPass == fused && !two.configuration().oneGateUpPass &&
+                      one.gateScratchBytes() == (fused ? 0 : gateBytes(one)),
                   "GGUF gate/up pass default");
           const LinearScratchSize bound = device.scratchSize({n, 5120}, kMaximumDecodeTileRows);
           for (const LinearPlan *plan : {&one, &two}) {
@@ -916,17 +925,27 @@ void ggufPlans() {
         }
       }
     }
-  // The 27B's pair, 17408 x 5120 in MLX 4-bit, runs the matrix tile in two passes, unsplit, on 16 to 40 cores.
+  // The 27B's pair, 17408 x 5120 in MLX 4-bit, runs the matrix tile unsplit
+  // in one dispatch on 16 to 40 cores.
   for (const uint32_t cores : {16U, 20U, 32U, 40U}) {
     const Projection up = blockProjection(17408, 5120, 1, GGUF_FMT_AF4G64),
                      gate = blockProjection(17408, 5120, 1, GGUF_FMT_AF4G64);
     const LinearConfig c =
         gpu(10, cores).plan({{17408, 5120}, 8, LinearEpilogue::GateUp}, up, &gate).configuration();
-    require(c == LinearConfig{.tile = LinearTile::GgufMatrix, .splits = 1},
-            "the 27B gate/up pair's passes on " + std::to_string(cores) + " cores");
+    require(c == LinearConfig{.tile = LinearTile::GgufMatrix, .splits = 1, .oneGateUpPass = true},
+            "the 27B gate/up pair's one dispatch on " + std::to_string(cores) + " cores");
   }
   constexpr const char *kOnePass =
-      "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass";
+      "only a column or int8 staged block gate/up of up to 16 rows, or an unsplit matrix block one, runs gate and up "
+      "in one pass";
+  rejects([&] {
+            (void)Linear::plan({{17408, 5120}, 8, LinearEpilogue::GateUp},
+                               {.tile = LinearTile::GgufMatrix, .splits = 2, .oneGateUpPass = true},
+                               FloatOutput::BFloat16);
+          },
+          "the matrix block tile takes a group per simdgroup of a split, a gate/up in two passes or one unsplit "
+          "dispatch",
+          "a split matrix pair ran in one pass");
   rejects(
       [&] {
         (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .decodeInt8 = true},
@@ -1100,7 +1119,7 @@ void ggufCoreLaws() {
                   const LinearConfig c = other.configuration();
                   const uint32_t s = c.splits;
                   require(c.tile == (registers ? LinearTile::GgufRegister : LinearTile::GgufMatrix) &&
-                              (!first || c == *first) && !c.oneGateUpPass &&
+                              (!first || c == *first) && (!c.oneGateUpPass || (gateUp && s == 1)) &&
                               other.input() == (registers ? LinearInput::Table16 : LinearInput::Plain) &&
                               other.storageRows() == (registers ? rows : matrixStorageRows(rows)),
                           "GGUF decode plan depends on the batch width");

@@ -117,6 +117,40 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   split_release(counter, tid);
 }
 
+// A gate/up pair in one dispatch on the matrix tile (LinearConfig::oneGateUpPass), unsplit: the
+// threadgroup walks the same row group and column tile of gate and up, meeting each tensor's
+// simdgroups as project does, then writes bf16(up) * silu(bf16(gate)) as the up pass does from the
+// gate scratch. Grid and walk as project's; bindings: input, the gate's planes, the up's planes,
+// output, the split partials and counters (any buffers, unused unsplit), then GgufMatrixPairParams.
+template <ushort Fragments, bool Walked>
+inline void project_pair(device const bfloat *input, Planes gate, Planes up, device bfloat *output,
+                         constant GgufMatrixPairParams &p, uint tile, uint rows_group, uint sg, uint lane,
+                         threadgroup Shared &shared) {
+  const uint K = p.gate.input_size, groups = K / 32;
+  constexpr uint kGroupRows = Fragments * GGUF_FRAGMENT_ROWS;
+  const uint row0 = rows_group * kGroupRows, live = min(p.gate.rows - row0, kGroupRows);
+  float gateOwn[Fragments][kOutputs], upOwn[Fragments][kOutputs];
+  fused_formats()(p.gate.format, [&](auto f) {
+    tile_sums<decltype(f), Fragments, Walked>(input + ulong(row0) * K, K, gate, tile * GGUF_COLUMN_COLUMNS, 0, groups,
+                                              live, sg, lane, shared, gateOwn);
+  });
+  fused_formats()(p.up.format, [&](auto f) {
+    tile_sums<decltype(f), Fragments, Walked>(input + ulong(row0) * K, K, up, tile * GGUF_COLUMN_COLUMNS, 0, groups,
+                                              live, sg, lane, shared, upOwn);
+  });
+  const uint column0 = tile * GGUF_COLUMN_COLUMNS, destination0 = p.up.out_offset + column0;
+#pragma unroll
+  for (ushort fi = 0; fi < Fragments; ++fi)
+#pragma unroll
+    for (uint o = 0; o < kOutputs; ++o) {
+      const uint index = sg * 32 + lane + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                 column = index % GGUF_COLUMN_COLUMNS, r = row0 + uint(fi) * GGUF_FRAGMENT_ROWS + row;
+      if (r >= row0 + live) continue;
+      output[ulong(r) * p.up.out_stride + destination0 + column] =
+          bfloat(float(bfloat(upOwn[fi][o])) * splash_silu(float(bfloat(gateOwn[fi][o]))));
+    }
+}
+
 struct RankedRow {
   atomic_uint floor;
   float norm;
@@ -373,6 +407,17 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
     gguf_matrix::project<EpNone, F, W, bfloat>(input, {w0, w1, meta}, input, output, partials, counters,       \
                                                segment, local, group.y, at.y, sg, lane, shared);               \
   }
+#define GGUF_MATRIX_PAIR(Name, F, W)                                                                           \
+  kernel void Name(GGUF_MATRIX_ARGS, device uchar *uw0 [[buffer(4)]], device uchar *uw1 [[buffer(5)]],        \
+                   device uchar *umeta [[buffer(6)]], device bfloat *output [[buffer(7)]], GGUF_MATRIX_SPLIT_ARGS(8), \
+                   constant GgufMatrixPairParams &p [[buffer(10)]], GGUF_MATRIX_WALK_ARGS) {                   \
+    (void)partials;                                                                                             \
+    (void)counters;                                                                                             \
+    threadgroup gguf_matrix::Shared shared;                                                                     \
+    const uint2 at = gguf_matrix::walk<F, W>(group.x, grid.x, p.up.rows, p.walk);                               \
+    gguf_matrix::project_pair<F, W>(input, {w0, w1, meta}, {uw0, uw1, umeta}, output, p, at.x, at.y, sg, lane,   \
+                                    shared);                                                                     \
+  }
 #define GGUF_MATRIX_MIX(Name, F, W)                                                                            \
   kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]],                                      \
                    device const bfloat *normalized [[buffer(5)]], constant GgufMatrixParams &p [[buffer(6)]],  \
@@ -457,6 +502,11 @@ GGUF_MATRIX_ROWS(2, true, w32)
 // Unsplit plain Q4_K projections of 33-48 rows can share one group instead of walking two.
 GGUF_MATRIX_PLAIN(gguf_matrix_a_m48, EpNone, bfloat, 3, false)
 GGUF_MATRIX_FUSED(gguf_matrix_fused_m48, 3, false)
+// A gate/up pair in one dispatch, unsplit (LinearConfig::oneGateUpPass).
+GGUF_MATRIX_PAIR(gguf_matrix_p_m16, 1, false)
+GGUF_MATRIX_PAIR(gguf_matrix_p_m32, 2, false)
+GGUF_MATRIX_PAIR(gguf_matrix_p_w32, 2, true)
+#undef GGUF_MATRIX_PAIR
 #undef GGUF_MATRIX_ROWS
 // Grid (the segments' output blocks, K partitions); _m<R> takes up to R rows, `s` stages its weights.
 #define GGUF_MATRIX_TRELLIS(Name, Out, Residual, R, Staged)                                                    \
