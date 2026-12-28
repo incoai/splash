@@ -13,6 +13,8 @@
 // --attribute off           the fused times alone
 // --ane on                  the mixers' Neural Engine split, from its least rows; the fused times alone
 // --ane-output-rows N       with it, the mixers' outputs too in commands of N rows or more; past two chunks by default
+// --ane-share X[,Y]         with it, the part of each input projection's columns, and of each output's, in [0.25, 1],
+//                           that the Neural Engine takes; all by default, and Y as X
 // --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
 // --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
 //                           back; it writes the lanes' states again, so give it one width a run
@@ -359,6 +361,19 @@ std::vector<ops::ImageGrid> parseGrids(const std::string &text) {
   return grids;
 }
 
+// --ane-share: the Neural Engine's part of the input projections' columns, and of the outputs', by default the same.
+ops::AneMixers::Shares parseShares(std::string_view value) {
+  const std::vector<std::string> parts = benchmark::itemsOf(std::string(value).c_str());
+  std::vector<double> shares;
+  for (const std::string &part : parts) {
+    size_t read = 0;
+    shares.push_back(std::stod(part, &read));
+    if (read != part.size()) throw std::invalid_argument("--ane-share takes one or two shares");
+  }
+  if (shares.empty() || shares.size() > 2) throw std::invalid_argument("--ane-share takes one or two shares");
+  return {shares.front(), shares.back()};
+}
+
 // The vision encoder as the runtime runs it for the largest of the images:
 // an arena sized for that image's patches, and each image's dispatches in
 // one command. Every image is encoded once to warm up, then `cycles` times
@@ -596,7 +611,7 @@ int main(int argc, char **argv) {
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] "
-                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--ane on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
+                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--ane on|off] [--ane-output-rows N] [--ane-share X[,Y]] [--census on|off] [--census-cycles N] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
@@ -629,6 +644,7 @@ int main(int argc, char **argv) {
       bool attribute = true, census = false, routedExperts = false, ane = false;
       uint32_t censusCycles = 8;
       std::optional<uint32_t> aneOutputRows;
+      ops::AneMixers::Shares aneShares;
       // The start's warmups (its prefill of the most rows and of each row class, with the pipelines they create,
       // and its decode warmups, which measure the step costs, StepCosts);
       // the counting prompt, or a file's token ids; and each cycle's choice
@@ -704,6 +720,8 @@ int main(int argc, char **argv) {
           censusCycles = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--ane-output-rows") {
           aneOutputRows = parseCount(value, 1, UINT32_MAX, option);
+        } else if (option == "--ane-share") {
+          aneShares = parseShares(value);
         } else if (option == "--warmup-widths") {
           warmupWidths = parseCount(value, 1, model::ExecutionLimits::maximumBatchWidth, option);
         } else if (option == "--step-rows") {
@@ -808,7 +826,7 @@ int main(int argc, char **argv) {
       std::unique_ptr<ops::AneMixers> split;
       if (ane) {
         split = std::make_unique<ops::AneMixers>(backend, model::aneMixerInputs(model), ops::AneMixers::kMinimumRows,
-                                                 std::function<bool()>{}, model::aneMixerOutputs(model));
+                                                 std::function<bool()>{}, model::aneMixerOutputs(model), aneShares);
         if (aneOutputRows) split->setOutputRows(*aneOutputRows);
         context.aneSplit = split.get();
         context.overlapsChunks = true;
@@ -924,6 +942,7 @@ int main(int argc, char **argv) {
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+      const double servedBefore = split ? split->served().milliseconds : 0.0;
       prefill(executor, lanes[0], prompt, answer);
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
@@ -939,6 +958,10 @@ int main(int argc, char **argv) {
               1.0, prefillFused);
       } else {
         std::printf("== prefill %zu rows: %.2f ms fused ==\n", prompt.size(), prefillFused * 1e3);
+        if (split)
+          std::printf("Neural Engine: %.2f ms of evaluations, shares %.3f and %.3f, %llu bytes\n",
+                      split->served().milliseconds - servedBefore, split->shares().inputs, split->shares().outputs,
+                      static_cast<unsigned long long>(split->allocatedBytes()));
       }
 
       const model::ExpertStore *experts = model.expertStore();

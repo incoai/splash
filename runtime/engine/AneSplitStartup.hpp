@@ -75,6 +75,9 @@ struct AneMixersModel final {
   std::function<AneMixersPrepared()> prepare;
   // The GPU's milliseconds over a command of `rows` rows in the first `layers` layers.
   std::function<double(uint32_t rows, uint32_t layers, ops::AneMixers *split, AneMixersForm form)> time;
+  // Leaves the split `share` of each input projection's columns, and the GPU the rest.
+  // With `trial` layers, only for timing the pair of chunks in that many first ones; 0 serves.
+  std::function<void(ops::AneMixers *split, double share, uint32_t trial)> give;
   std::function<std::optional<ops::ane_ffn::Calibration>()> recall;
   std::function<bool(const ops::ane_ffn::Calibration &calibration)> remember;
   std::function<bool()> healthy;

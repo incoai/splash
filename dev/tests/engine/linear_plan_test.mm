@@ -1991,6 +1991,25 @@ void leadingInputViews(metal::MetalBackend &backend) {
               floatRows.blocks().segments.front().plane0.sameView(
                   backend.view(floats.blocks().segments.front().plane0, uint64_t{n - 64} * wide * 4, 64 * wide * 4)),
           "a view of 64 float rows does not hold them");
+  // The last columns stay at their places in rows of the whole width, also from inside a segment on.
+  BlockWeights mixed{{wideSegment, QuantizedSegment::floats(96, wide, allocate(backend, uint64_t{96} * wide * 4))}};
+  mixed.segments[1].columnOffset = n;
+  const Projection both(n + 128, wide, mixed);
+  for (const uint32_t first : {QUANT_TILE_ROWS, n - QUANT_TILE_ROWS, n, n + QUANT_TILE_ROWS}) {
+    const Projection rest = both.columnsFrom(backend, first);
+    const QuantizedSegment &cut = rest.blocks().segments.front(), &last = rest.blocks().segments.back();
+    require(rest.outputSize == n + 128 && rest.blocks().segments.size() == (first < n ? 2 : 1) &&
+                cut.columnOffset == first && last.columnOffset + last.outputSize == n + 96 &&
+                (first < n ? cut.plane0.sameView(
+                                 backend.view(wideSegment.plane0, bytes(first)[0], bytes(n - first)[0]))
+                           : cut.plane0.sameView(backend.view(mixed.segments[1].plane0, uint64_t{first - n} * wide * 4,
+                                                              uint64_t{n + 96 - first} * wide * 4))),
+            "a view of the columns from " + std::to_string(first) + " does not hold them");
+  }
+  rejects([&] { (void)both.columnsFrom(backend, n - QUANT_TILE_ROWS / 2); }, "whole QUANT_TILE_ROWS tiles",
+          "a view of the columns from inside a tile");
+  rejects([&] { (void)both.columnsFrom(backend, n + 96); }, "holds no segment's", "a view of no columns");
+  rejects([&] { (void)gguf.columnsFrom(backend, 64); }, "not a view", "the last columns of a view of leading inputs");
   for (const Projection::RowRange range :
        {Projection::RowRange{0, QUANT_TILE_ROWS / 2}, {QUANT_TILE_ROWS / 2, QUANT_TILE_ROWS}, {0, n + QUANT_TILE_ROWS},
         {n - QUANT_TILE_ROWS, 2 * QUANT_TILE_ROWS}})

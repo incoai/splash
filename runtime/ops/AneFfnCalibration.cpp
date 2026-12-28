@@ -172,7 +172,7 @@ std::string Calibration::text() const {
   text << std::setprecision(9) << kCalibrationTag << ' ' << aneUnits << ' ' << minimumRows;
   for (const ChunkTimings::Gpu &point : gpu) text << ' ' << point.rows << ' ' << point.milliseconds;
   text << ' ' << refusals << ' ' << twoStepUnits << ' ' << mixer << ' ' << alone << ' ' << verified << ' '
-       << outputRows;
+       << outputRows << ' ' << share;
   return text.str();
 }
 
@@ -185,7 +185,7 @@ std::optional<Calibration> Calibration::parse(std::string_view text) {
   in >> tag >> calibration.aneUnits >> calibration.minimumRows;
   for (ChunkTimings::Gpu &point : calibration.gpu) in >> point.rows >> point.milliseconds;
   in >> calibration.refusals >> calibration.twoStepUnits >> calibration.mixer >> calibration.alone >>
-      calibration.verified >> calibration.outputRows;
+      calibration.verified >> calibration.outputRows >> calibration.share;
   std::string rest;
   if (!in || tag != kCalibrationTag || (in >> rest) || calibration.refusals > kRefusals) return std::nullopt;
   const auto &[low, high] = calibration.gpu;
@@ -194,7 +194,7 @@ std::optional<Calibration> Calibration::parse(std::string_view text) {
     return calibration.minimumRows || calibration.twoStepUnits || calibration.outputRows || !calibration.refusals
                ? std::nullopt
                : std::optional(Calibration{.refusals = calibration.refusals});
-  if (calibration.refusals == kRefusals) return std::nullopt;
+  if (calibration.refusals == kRefusals || !(calibration.share > 0.0 && calibration.share <= 1.0)) return std::nullopt;
   if ((!calibration.minimumRows && !calibration.twoStepUnits) || !(low.rows < high.rows) ||
       !usableMilliseconds(low.milliseconds) || !usableMilliseconds(high.milliseconds) ||
       !usableMilliseconds(calibration.alone) || !usableMilliseconds(calibration.verified) ||

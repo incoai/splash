@@ -99,6 +99,8 @@ struct Calibration final {
   double mixer = 0.0, alone = 0.0, verified = 0.0;
   // The least rows of a command whose mixers' outputs run there too, zero where the GPU keeps them.
   uint32_t outputRows = 0;
+  // The part of the mixers' input columns that runs there.
+  double share = 1.0;
 
   // In a log's words.
   [[nodiscard]] static std::string nextStart(const std::optional<Calibration> &record);

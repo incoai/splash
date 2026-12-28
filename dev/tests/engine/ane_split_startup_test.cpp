@@ -1709,6 +1709,11 @@ struct FakeMixers {
   // With the outputs too; unset for a split that takes none.
   std::function<double(uint32_t)> both;
   std::function<AneMixersPrepared()> prepare = [] { return AneMixersPrepared{nullptr, 0.0012}; };
+  // With a part of the inputs' columns; unset for a split whose time the share does not change.
+  std::function<double(uint32_t, double)> shared;
+  double share = 1.0;
+  std::vector<double> given;
+  std::vector<uint32_t> trials;
   std::optional<Calibration> stored;
   bool keeps = true, healthy = true;
   uint32_t prepared = 0;
@@ -1729,7 +1734,14 @@ struct FakeMixers {
     };
     result.time = [this](uint32_t rows, uint32_t, ops::AneMixers *, AneMixersForm form) {
       timed.push_back({rows, form});
-      return form == AneMixersForm::Alone ? alone(rows) : form == AneMixersForm::Inputs ? with(rows) : both(rows);
+      return form == AneMixersForm::Alone    ? alone(rows)
+             : form == AneMixersForm::Outputs ? both(rows)
+             : shared                         ? shared(rows, share)
+                                              : with(rows);
+    };
+    result.give = [this](ops::AneMixers *, double part, uint32_t trial) {
+      given.push_back(share = part);
+      trials.push_back(trial);
     };
     result.recall = [this] { return stored; };
     result.remember = [this](const Calibration &calibration) {
@@ -1749,6 +1761,9 @@ MixersRun run(FakeMixers &fake, double prefill = 40 * 16.0, AneSplitSetting sett
               const std::function<EngineMemoryPlanResult(uint64_t)> &plan = planMemory) {
   MixersRun result;
   fake.timed.clear();
+  fake.given.clear();
+  fake.trials.clear();
+  fake.share = 1.0;
   fake.prepared = 0;
   result.log = test::capturedStderr([&] {
     result.start = startAneMixers(fake.model(), setting, context, plan);
@@ -1844,6 +1859,61 @@ TEST(MixersOutputs) {
     require(inputs.finished.outcome.kind == Kind::Split && fake.stored->minimumRows == 512 && !fake.stored->outputRows,
             "the inputs alone do not serve where the outputs lose: " + inputs.log);
   }
+}
+
+// A Neural Engine too slow for whole inputs takes the share at which neither side waits, and one with time left is
+// never timed at a part.
+TEST(MixersShare) {
+  FakeMixers fake;
+  // The GPU saves a fifth of its time with whole inputs; the Neural Engine needs 0.3 of it and 0.9 for them.
+  fake.shared = [](uint32_t rows, double share) { return rows / 32.0 * std::max(1.0 - 0.2 * share, 0.3 + 0.9 * share); };
+  const double best = 0.7 / 1.1;
+  const MixersRun first = run(fake);
+  require(first.finished.outcome.kind == Kind::Split && near(fake.stored->share, best) && near(fake.share, best) &&
+              fake.stored->minimumRows == 512 && !fake.stored->outputRows,
+          "another share than 0.636 serves: " + std::to_string(fake.stored ? fake.stored->share : 0.0) + first.log);
+  require(first.finished.outcome.reason.starts_with(
+              "for commands of 512 rows or more, with 63.6% of their inputs' columns: 22.3 ms per 4096-row layer"),
+          "the start says " + first.finished.outcome.reason);
+  require(std::ranges::count(fake.trials, 0u) == 1 && !fake.trials.back(), "a build for a trial serves");
+  require(fake.given.size() <= 6, "the start tried " + std::to_string(fake.given.size()) + " shares");
+  static_cast<void>(run(fake));
+  require(fake.timed.size() == 1 && fake.given.size() == 1 && near(fake.share, best),
+          "a remembered start does not serve with its share");
+  // Two timings of five that something else slows down move no share.
+  fake.stored.reset();
+  uint32_t timing = 0;
+  fake.shared = [&timing](uint32_t rows, double share) {
+    const double slowed = share < 1.0 && timing++ % 5 < 2 ? 1.05 : 1.0;
+    return slowed * rows / 32.0 * std::max(1.0 - 0.2 * share, 0.3 + 0.9 * share);
+  };
+  const MixersRun noisy = run(fake);
+  require(fake.stored && near(fake.stored->share, best),
+          "slowed timings move the share to " + std::to_string(fake.stored ? fake.stored->share : 0.0) + noisy.log);
+  // Two kinds of layers, of which one starts to wait from a smaller share on.
+  fake.stored.reset();
+  fake.shared = [](uint32_t rows, double share) {
+    return rows / 64.0 * (std::max(1.0 - 0.2 * share, 0.3 + 0.9 * share) + std::max(1.0 - 0.3 * share, 0.6 * share));
+  };
+  static_cast<void>(run(fake));
+  double quickest = 1.0e9;
+  for (double share = 0.5; share <= 1.0; share += 0.01) quickest = std::min(quickest, fake.shared(4096, share));
+  require(fake.stored && fake.shared(4096, fake.stored->share) < 1.01 * quickest,
+          "bent lines lead over 1% from the quickest share");
+  // Whole inputs in time: with the outputs quicker, no other share is timed, and without outputs none is quicker.
+  fake.stored.reset();
+  fake.shared = [](uint32_t rows, double share) { return rows / 32.0 * (1.0 - 0.2 * share); };
+  static_cast<void>(run(fake));
+  require(fake.stored->share == 1.0 && fake.share == 1.0, "a part serves where the whole is quicker");
+  fake.stored.reset();
+  fake.both = [](uint32_t rows) { return rows / 48.0; };
+  static_cast<void>(run(fake));
+  require(fake.stored->share == 1.0 && fake.given.empty(), "a Neural Engine with time left was timed at a part");
+  // Half of the inputs already cost time.
+  fake = {};
+  fake.shared = [](uint32_t rows, double share) { return rows / 32.0 * (1.0 + share); };
+  const MixersRun none = run(fake);
+  require(none.finished.outcome.kind == Kind::NoGain, "a split that only loses serves: " + none.log);
 }
 
 // A share given, as each round of a benchmark gives it, serves from the rows given beside it: untimed, whatever this Mac

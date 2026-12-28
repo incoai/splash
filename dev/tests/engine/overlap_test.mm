@@ -12,6 +12,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <variant>
 #include <vector>
@@ -33,9 +34,10 @@ std::vector<uint32_t> prompt(uint32_t rows, uint32_t seed, uint32_t vocabulary) 
 class Overlap final : test::TargetHarness {
 public:
   // Past `mostRows` rows a small model of random weights leaves the finite numbers on the GPU alone too.
-  Overlap(metal::MetalBackend &backend, model::LoadedModel &model, std::string name, bool small, uint32_t mostRows)
-      : TargetHarness(backend, model, 4, ops::AneMixers::kMaximumRows), name_(std::move(name)),
-        small_(small), mostRows_(mostRows), split_(split()), executor_(contextWith(*split_)) {}
+  Overlap(metal::MetalBackend &backend, model::LoadedModel &model, std::string name, bool small, uint32_t mostRows,
+          ops::AneMixers::Shares shares)
+      : TargetHarness(backend, model, 4, ops::AneMixers::kMaximumRows), name_(std::move(name)), small_(small),
+        mostRows_(mostRows), shares_(shares), split_(split()), executor_(contextWith(*split_)) {}
 
   // A prompt computes the same bits whatever prompt takes the other chunk's turns: of other rows, whose kernels lay
   // their scratch out in other ways, and of other tokens. So nothing a turn leaves to its next lies where the other
@@ -169,6 +171,27 @@ public:
     std::cout << name_ << ": a lead before two chunks that take turns changes nothing\n";
   }
 
+  // A start sets shares until it finds the best: one set again, in programs and surfaces of a new build, computes the
+  // bits of the first.
+  void sharesSetAgainChangeNothing() {
+    for (const uint32_t rows : {2048u, 4096u, 8192u}) {
+      if (rows > mostRows_) continue;
+      const std::vector<uint32_t> own = tokens(rows, 9);
+      const std::vector<LaneLogits> first = run({own});
+      split_->setShares({shares_.inputs == 0.5 ? 0.75 : 0.5, shares_.outputs == 0.5 ? 0.75 : 0.5}, {});
+      const std::vector<LaneLogits> between = run({own});
+      split_->setShares(shares_, {});
+      for (uint32_t again = 0; again < 2; ++again) {
+        const std::vector<LaneLogits> after = run({own});
+        require(after[0].prompt == first[0].prompt,
+                name_ + ": " + std::to_string(rows) + " rows change by " + std::to_string(apart(after, first)) +
+                    " once their share is set again");
+      }
+      require(between[0].prompt != first[0].prompt, name_ + ": another share computes the same bits");
+    }
+    std::cout << name_ << ": a share set again computes the bits it did\n";
+  }
+
   // The command runs again on the GPU, and those after it run there once.
   void aFaultRunsOnTheGpu() {
     // Chunks of 256 rows run on the first program, the one with the fault.
@@ -251,7 +274,7 @@ private:
   [[nodiscard]] double limit() const { return 2.0 * rounding_ + (small_ ? 0.25 : 0.1); }
   [[nodiscard]] std::unique_ptr<ops::AneMixers> split() {
     auto split = std::make_unique<ops::AneMixers>(backend_, model::aneMixerInputs(model_), ops::AneMixers::kMinimumRows,
-                                                  std::function<bool()>{}, model::aneMixerOutputs(model_));
+                                                  std::function<bool()>{}, model::aneMixerOutputs(model_), shares_);
     // Commands on either side of these rows run in other forms, so none of the prompts compared straddles them.
     split->setOutputRows(3072);
     return split;
@@ -274,6 +297,7 @@ private:
   std::string name_;
   bool small_;
   uint32_t mostRows_;
+  ops::AneMixers::Shares shares_;
   std::unique_ptr<ops::AneMixers> split_;
   model::Runtime executor_;
   uint64_t commands_ = 0;
@@ -296,13 +320,20 @@ void check(const char *metallib, const std::filesystem::path &root, model::Model
     std::cout << name << ": SKIP (the Neural Engine takes none of its mixers' inputs)\n";
     return;
   }
-  Overlap overlap(backend, model, name, small, mostRows);
-  overlap.companyChangesNothing();
-  overlap.chunksFollowEachOther();
-  overlap.severalPromptsStraddle();
-  overlap.aCapturedStateHoldsItsRows();
-  overlap.aLeadChangesNothing();
-  overlap.aFaultRunsOnTheGpu();
+  // Each projection whole, and in parts that leave the GPU columns of the inputs, of the outputs and of both.
+  for (const ops::AneMixers::Shares shares :
+       {ops::AneMixers::Shares{1.0, 1.0}, {0.6, 0.45}, {0.3, 1.0}, {1.0, 0.8}}) {
+    std::ostringstream label;
+    label << name << " at " << shares.inputs << " and " << shares.outputs;
+    Overlap overlap(backend, model, label.str(), small, mostRows, shares);
+    overlap.companyChangesNothing();
+    overlap.sharesSetAgainChangeNothing();
+    overlap.chunksFollowEachOther();
+    overlap.severalPromptsStraddle();
+    overlap.aCapturedStateHoldsItsRows();
+    overlap.aLeadChangesNothing();
+    overlap.aFaultRunsOnTheGpu();
+  }
 }
 
 } // namespace

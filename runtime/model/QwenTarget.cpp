@@ -325,11 +325,15 @@ ops::LinearInput QwenTarget::mixerInput(const PrefillStep &step, const ops::Proj
 void QwenTarget::addMixerProjection(PrefillStep &step, const ops::Projection &projection, ops::PreparedInput normalized,
                                     const metal::MetalBuffer &projected) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
+  const ops::Linear &linear = this->linear(step);
   if (step.aneMixers && step.aneMixers->handed(step.chunk)) {
+    // Here and not behind the hand-over: the normalized rows outlive the other chunks' turns, the projected ones would
+    // need as much memory again for each chunk. The GPU has as much to do between the two either way.
+    if (const ops::Projection *const rest = step.aneMixers->rest(step.chunk))
+      linear.addProjection(step.graph, b.normalized, *rest, projected, step.rows, b.linearScratch);
     step.aneMixers->take(step.graph, step.chunk, projected);
     return;
   }
-  const ops::Linear &linear = this->linear(step);
   linear.add(step.graph,
              {.input = b.normalized, .output = projected, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
@@ -345,6 +349,19 @@ std::vector<ops::GdnPrefillCapture> QwenTarget::recurrentCaptures(const QwenTarg
   if (!sequence.endCodes.empty())
     captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
   return captures;
+}
+
+// The mixer's rows lie in scratch that the next chunk's turn writes, so the GPU projects its columns in this one.
+void QwenTarget::handMixerOutput(PrefillStep &step, const metal::MetalBuffer &rows, const BlockOutput &output) const {
+  constexpr auto side = ops::AneMixers::Side::Output;
+  step.aneMixers->hand(step.graph, step.layer, step.chunk, rows, step.rows, side);
+  const ops::Projection *const rest = step.aneMixers->rest(step.chunk, side);
+  if (!rest) return;
+  const ops::LinearScratch &scratch = step.buffers.linearScratch;
+  if (output.residual)
+    linear(step).addResidualProjection(step.graph, rows, *rest, output.residual, output.rows, step.rows, scratch);
+  else
+    linear(step).addProjection(step.graph, rows, *rest, output.rows, step.rows, scratch);
 }
 
 // A decode step scans each lane's rows along its tree into its tape, a prompt sequence's in order.
@@ -388,7 +405,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
     }
   }
   if (step.handsOutput) {
-    step.aneMixers->hand(step.graph, step.layer, step.chunk, b.gdnHidden, step.rows, ops::AneMixers::Side::Output);
+    handMixerOutput(step, b.gdnHidden, output);
     return;
   }
   linear.add(step.graph,
@@ -452,8 +469,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
        b.linearScratch, lastRows || step.handsOutput ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
   if (step.handsOutput) {
-    step.aneMixers->hand(step.graph, step.layer, step.chunk, b.attentionHidden, step.rows,
-                         ops::AneMixers::Side::Output);
+    handMixerOutput(step, b.attentionHidden, output);
     return;
   }
   // The residual is gathered into the normalized rows, which the input projection has read by now.

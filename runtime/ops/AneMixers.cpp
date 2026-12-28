@@ -28,6 +28,8 @@ constexpr auto kProgramLimit = std::chrono::seconds(210);
 constexpr double kMaximumError = 0.01;
 // An fp16 NaN, which the join flags where the engine leaves it.
 constexpr uint16_t kHalfNaN = 0x7e00;
+// A bf16 NaN, which stays where neither the engine's columns nor the GPU's are written.
+constexpr uint16_t kBfloatNaN = 0x7fc0;
 
 // The columns its segments fill; those past them are padding.
 uint32_t filled(const Projection &projection) noexcept {
@@ -79,17 +81,27 @@ std::string AneMixers::calibrationKey(std::span<const Projection *const> layers,
   return key + " int8-activations " + (linear.int8Activations() == Int8Activations::Off ? "off" : "on");
 }
 
+// Every segment of planes begins at one of its tiles, and those of plain rows come after them, so a cut at any multiple
+// of QUANT_TILE_ROWS is one that columnsFrom() takes, inside a segment or between two.
+uint32_t AneMixers::columnsOf(const Projection &projection, double share) {
+  if (!(share >= kLeastShare && share <= 1.0))
+    throw std::invalid_argument("ANE mixers split takes a share from a quarter to all of a projection's columns");
+  const uint32_t columns = filled(projection);
+  if (share == 1.0) return columns;
+  const auto tiles = static_cast<uint32_t>(std::lround(share * columns / QUANT_TILE_ROWS));
+  return std::clamp(tiles * QUANT_TILE_ROWS, std::min(columns, QUANT_TILE_ROWS), columns);
+}
+
 // The first program's half is the larger. Both are whole tiles of the weights where the columns are: on an M1 Max with
 // macOS 26.7, halves of an odd number of ANE_FFN_TILE columns made a prompt of 4,096 tokens take 35% longer.
-AneMixers::Part AneMixers::partOf(const Projection &projection, uint32_t program) noexcept {
-  const uint32_t channels = filled(projection);
-  const uint32_t tile = channels < kPrograms * QUANT_TILE_ROWS ? ANE_FFN_TILE : QUANT_TILE_ROWS;
-  const uint32_t first = (channels + kPrograms * tile - 1) / (kPrograms * tile) * tile;
-  return program ? Part{first, channels - first} : Part{0, first};
+AneMixers::Part AneMixers::partOf(uint32_t columns, uint32_t program) noexcept {
+  const uint32_t tile = columns < kPrograms * QUANT_TILE_ROWS ? ANE_FFN_TILE : QUANT_TILE_ROWS;
+  const uint32_t first = (columns + kPrograms * tile - 1) / (kPrograms * tile) * tile;
+  return program ? Part{first, columns - first} : Part{0, first};
 }
 
 template <class MakeBuffer, class MakeSurface>
-AneMixers::Memory AneMixers::allocate(std::span<const Projection *const> layers, MakeBuffer &&buffer,
+AneMixers::Memory AneMixers::allocate(std::span<const Projection *const> layers, double share, MakeBuffer &&buffer,
                                       MakeSurface &&surface) {
   const uint32_t segments = segmentsOf(layers.front()->inputSize), segment = layers.front()->inputSize / segments;
   Memory memory;
@@ -99,7 +111,8 @@ AneMixers::Memory AneMixers::allocate(std::span<const Projection *const> layers,
   }
   for (uint32_t program = 0; program < kPrograms; ++program) {
     uint32_t most = 0;
-    for (const Projection *projection : layers) most = std::max(most, partOf(*projection, program).channels);
+    for (const Projection *projection : layers)
+      most = std::max(most, partOf(columnsOf(*projection, share), program).channels);
     for (ane::Surface &output : memory.outputs[program]) output = surface(most, kChunkRows);
     for (auto &set : memory.weights[program])
       for (uint32_t s = 0; s < segments; ++s) set.push_back(surface(most, segment));
@@ -108,13 +121,13 @@ AneMixers::Memory AneMixers::allocate(std::span<const Projection *const> layers,
 }
 
 uint64_t AneMixers::plannedBytes(std::span<const Projection *const> layers,
-                                 std::span<const Projection *const> outputs) {
+                                 std::span<const Projection *const> outputs, Shares shares) {
   // The status word's page.
   uint64_t bytes = alignUp(sizeof(uint32_t));
-  for (const std::span<const Projection *const> side : {layers, outputs}) {
+  for (const auto &[side, share] : {std::pair{layers, shares.inputs}, {outputs, shares.outputs}}) {
     if (side.empty()) continue;
     static_cast<void>(allocate(
-        side,
+        side, share,
         [&](uint64_t size, const char *) {
           bytes += alignUp(size);
           return metal::MetalBuffer{};
@@ -155,29 +168,97 @@ std::string AneMixers::source(const Half &half, uint32_t channels, uint32_t rows
 }
 
 AneMixers::AneMixers(metal::MetalBackend &backend, std::span<const Projection *const> layers, uint32_t minimumRows,
-                     std::function<bool()> interrupted, std::span<const Projection *const> outputs)
-    : AneSplit(backend, "mixers", "the prefill's mixers"), minimumRows_(kMinimumRows) {
+                     std::function<bool()> interrupted, std::span<const Projection *const> outputs, Shares shares)
+    : AneSplit(backend, "mixers", "the prefill's mixers"), minimumRows_(kMinimumRows), shares_(shares) {
   setMinimumRows(minimumRows);
   status_ = backend_.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "ane mixers status");
   allocatedBytes_ += status_.allocatedBytes();
   *static_cast<uint32_t *>(status_.contents()) = 0;
-  prepare(sides_[0], layers, interrupted);
-  if (!outputs.empty()) prepare(sides_[1], outputs, interrupted);
+  for (const auto &[side, given] : {std::pair{Side::Input, layers}, {Side::Output, outputs}}) {
+    if (side == Side::Output && given.empty()) continue;
+    if (const char *reason = unsupported(given, side)) throw std::invalid_argument(reason);
+    for (const Projection *projection : given) projections_[size_t(side)].push_back(*projection);
+    prepare(side, projections_[size_t(side)], kFunctionRows, interrupted);
+  }
 }
 
-void AneMixers::prepare(Half &half, std::span<const Projection *const> layers,
+void AneMixers::setShares(Shares shares, const std::function<bool()> &interrupted) { rebuild(shares, 0, interrupted); }
+
+void AneMixers::tryShares(Shares shares, uint32_t layers, const std::function<bool()> &interrupted) {
+  if (!layers || layers > projections_.front().size())
+    throw std::invalid_argument("ANE mixers split tries a share on layers it does not have");
+  rebuild(shares, layers, interrupted);
+}
+
+void AneMixers::rebuild(Shares shares, uint32_t trial, const std::function<bool()> &interrupted) {
+  if (!jobs_.empty() || !handoff_->idle())
+    throw std::logic_error("ANE mixers split changes its shares while a command it encoded is unfinished");
+  if (retired()) throw std::runtime_error("ANE mixers split stopped (" + reason() + ")");
+  // Checked before anything goes.
+  for (const Side side : {Side::Input, Side::Output})
+    for (const Projection &projection : projections_[size_t(side)])
+      static_cast<void>(columnsOf(projection, shareOf(shares, side)));
+  const Shares before = std::exchange(shares_, shares);
+  const uint32_t tried = std::exchange(trial_, trial);
+  try {
+    for (const Side side : {Side::Input, Side::Output}) {
+      const std::vector<Projection> &layers = projections_[size_t(side)];
+      if (layers.empty() || (shareOf(shares, side) == shareOf(before, side) && trial == tried)) continue;
+      prepare(side, trial ? std::span(layers).first(trial) : std::span(layers),
+              trial ? std::span(kFunctionRows).last(1) : std::span(kFunctionRows), interrupted);
+    }
+  } catch (const std::exception &error) {
+    handoff_->retire(std::string("its programs of other shares were not built: ") + error.what());
+    throw;
+  }
+}
+
+void AneMixers::dropOutputs() {
+  if (!jobs_.empty() || !handoff_->idle())
+    throw std::logic_error("ANE mixers split drops its outputs while a command it encoded is unfinished");
+  Half &half = sides_[size_t(Side::Output)];
+  if (half.layers.empty()) return;
+  allocatedBytes_ -= half.memory.bytes;
+  elasticBytes_ -= half.memory.bytes;
+  // Their programs are the last ones.
+  programs_.resize(half.firstProgram);
+  half = {};
+  projections_[size_t(Side::Output)].clear();
+  outputRows_ = kPairRows + 1;
+}
+
+void AneMixers::prepare(Side side, std::span<const Projection> projections, std::span<const uint32_t> functionRows,
                         const std::function<bool()> &interrupted) {
-  if (const char *reason = unsupported(layers, &half == &sides_[0] ? Side::Input : Side::Output))
-    throw std::invalid_argument(reason);
+  std::vector<const Projection *> layers;
+  for (const Projection &projection : projections) layers.push_back(&projection);
+  const double share = shareOf(shares_, side);
+  // The build before goes first, so that the split never holds more than plannedBytes() of the larger.
+  Half &half = sides_[size_t(side)];
+  allocatedBytes_ -= half.memory.bytes;
+  elasticBytes_ -= half.memory.bytes;
+  if (!half.layers.empty()) {
+    const auto first = programs_.begin() + half.firstProgram;
+    programs_.erase(first, first + half.programs);
+  }
+  half = {};
   half.inputs = layers.front()->inputSize;
   half.segments = segmentsOf(half.inputs);
-  half.firstLane = &half == &sides_[0] ? 0 : kChunks * kPrograms;
+  // The inputs' programs come first.
+  half.firstProgram = side == Side::Input ? 0 : static_cast<uint32_t>(programs_.size());
+  half.firstLane = side == Side::Input ? 0 : kChunks * kPrograms;
   constexpr uint32_t held = kMostInFlight / kChunks;
   half.copies = (static_cast<uint32_t>(layers.size()) + held - 1) / held;
-  for (const Projection *projection : layers) half.layers.push_back(*projection);
-  const uint64_t bytes = allocate(half);
-  allocatedBytes_ += bytes;
-  elasticBytes_ += bytes;
+  for (const Projection *projection : layers) {
+    half.layers.push_back(*projection);
+    half.columns.push_back(columnsOf(*projection, share));
+    half.rest.push_back(half.columns.back() < filled(*projection)
+                            ? std::optional(projection->columnsFrom(backend_, half.columns.back()))
+                            : std::nullopt);
+  }
+  allocate(side);
+  allocatedBytes_ += half.memory.bytes;
+  elasticBytes_ += half.memory.bytes;
+  std::vector<std::unique_ptr<ane::Program>> made;
   half.factors.assign(half.layers.size(), 1.0f);
   const metal::MetalBuffer peaks = backend_.allocateBuffer(
       half.memory.outputs.front().front().buffer.sizeBytes() / kChunkRows * kPrograms * half.segments * sizeof(float),
@@ -186,29 +267,35 @@ void AneMixers::prepare(Half &half, std::span<const Projection *const> layers,
   for (uint32_t copy = 0; copy < half.copies; ++copy)
     for (uint32_t program = 0; program < kPrograms; ++program) {
       std::vector<uint32_t> widths;
-      for (const Projection &projection : half.layers)
-        if (const uint32_t channels = partOf(projection, program).channels;
+      for (const uint32_t columns : half.columns)
+        if (const uint32_t channels = partOf(columns, program).channels;
             std::ranges::find(widths, channels) == widths.end())
           widths.push_back(channels);
-      for (const uint32_t rows : kFunctionRows) {
+      for (const uint32_t rows : functionRows) {
         std::string text = "program(1.3)\n{\n";
         for (const uint32_t channels : widths) text += source(half, channels, rows, copy);
-        const ane::Program &loaded = *programs_.emplace_back(std::make_unique<ane::Program>(
+        const ane::Program &loaded = *made.emplace_back(std::make_unique<ane::Program>(
             text + "}\n", std::span<const uint8_t>{}, ane::Program::Limits{kProgramLimit, interrupted}));
         for (const uint32_t channels : widths)
-          half.functions.push_back({program, channels, rows, copy, static_cast<uint32_t>(programs_.size()) - 1,
+          half.functions.push_back({program, channels, rows, copy, static_cast<uint32_t>(made.size()) - 1,
                                     loaded.procedure(functionName(channels, rows, copy)), {}});
       }
     }
+  half.programs = static_cast<uint32_t>(made.size());
+  programs_.insert(programs_.begin() + half.firstProgram, std::make_move_iterator(made.begin()),
+                   std::make_move_iterator(made.end()));
+  if (Half &outputs = sides_[size_t(Side::Output)]; side == Side::Input && !outputs.layers.empty())
+    outputs.firstProgram = half.programs;
   bind(half);
 }
 
-uint64_t AneMixers::allocate(Half &half) {
+void AneMixers::allocate(Side side) {
+  Half &half = sides_[size_t(side)];
   uint64_t allocated = 0;
   std::vector<const Projection *> layers;
   for (const Projection &projection : half.layers) layers.push_back(&projection);
   half.memory = allocate(
-      layers,
+      layers, shareOf(shares_, side),
       [&](uint64_t bytes, const char *label) {
         metal::MetalBuffer made = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
         allocated += made.allocatedBytes();
@@ -219,12 +306,12 @@ uint64_t AneMixers::allocate(Half &half) {
         allocated += made.buffer.allocatedBytes();
         return made;
       });
-  return allocated;
+  half.memory.bytes = allocated;
 }
 
 void AneMixers::bind(Half &half) {
   for (Function &function : half.functions) {
-    const ane::Program &program = *programs_[function.loaded];
+    const ane::Program &program = *programs_[half.firstProgram + function.loaded];
     for (uint32_t set = 0; set < 2; ++set) {
       function.bindings[set].clear();
       for (uint32_t chunk = 0; chunk < kChunks; ++chunk) {
@@ -249,9 +336,10 @@ void AneMixers::freeElastic() noexcept {
 }
 
 void AneMixers::allocateElastic() {
-  for (Half &half : sides_) {
+  for (const Side side : {Side::Input, Side::Output}) {
+    Half &half = sides_[size_t(side)];
     if (half.layers.empty()) continue;
-    static_cast<void>(allocate(half));
+    allocate(side);
     bind(half);
   }
 }
@@ -262,7 +350,7 @@ float AneMixers::factorOf(const Half &half, uint32_t layer, const metal::MetalBu
   uint32_t count = 0;
   for (uint32_t program = 0; program < kPrograms; ++program)
     for (const ane::Surface &weights : half.memory.weights[program][layer & 1]) {
-      const uint32_t channels = partOf(half.layers[layer], program).channels;
+      const uint32_t channels = partOf(half.columns[layer], program).channels;
       graph.add("ane_mixer_peaks_f16",
                 {weights.buffer, backend_.view(peaks, count * sizeof(float), channels * sizeof(float))},
                 AneMixerRowsParams{half.inputs / half.segments, channels,
@@ -321,7 +409,7 @@ void AneMixers::addWeights(metal::CommandGraph &graph, const Half &half, uint32_
   const bool apart = commandChunks_ > 2;
   const uint32_t width = half.inputs / half.segments;
   for (uint32_t program = 0; program < kPrograms; ++program) {
-    const Part part = partOf(half.layers[layer], program);
+    const Part part = partOf(half.columns[layer], program);
     for (const QuantizedSegment &source : half.layers[layer].blocks().segments) {
       const uint32_t first = std::max(part.first, source.columnOffset),
                      end = std::min(part.first + part.channels, source.columnOffset + source.outputSize);
@@ -378,15 +466,23 @@ void AneMixers::hand(metal::CommandGraph &graph, uint32_t layer, uint32_t chunk,
   if (!stages) graph.wait(handoff_->event(half.staged->lane), half.staged->ready);
   for (uint32_t program = 0; program < kPrograms; ++program) {
     const uint32_t lane = firstLane + program;
-    const Function &called = function(half, program, partOf(half.layers[layer], program).channels, rows, copy);
+    const Function &called = function(half, program, partOf(half.columns[layer], program).channels, rows, copy);
     const uint64_t ready = handoff_->next(lane);
     if (stages && !program) half.staged = Staged{layer, lane, ready};
     graph.signal(handoff_->event(lane), ready);
     pending.done[program] = handoff_->next(lane);
     // The inputs' jobs alone count a command's rows, once a layer.
-    jobs_.push_back({programs_[called.loaded].get(), called.bindings[layer & 1][chunk], lane,
-                     side == Side::Input ? called.rows / kPrograms : 0, ready, pending.done[program]});
+    jobs_.push_back({programs_[half.firstProgram + called.loaded].get(), called.bindings[layer & 1][chunk],
+                     lane, side == Side::Input ? called.rows / kPrograms : 0, ready, pending.done[program]});
   }
+}
+
+const Projection *AneMixers::rest(uint32_t chunk, Side side) const {
+  const Half &half = sides_[size_t(side)];
+  const std::optional<Pending> &pending = half.pending.at(chunk);
+  if (!pending) throw std::logic_error("ANE mixers split has no rest of rows it did not hand over");
+  const std::optional<Projection> &rest = half.rest[pending->layer];
+  return rest ? &*rest : nullptr;
 }
 
 void AneMixers::take(metal::CommandGraph &graph, uint32_t chunk, const metal::MetalBuffer &projected, Side side,
@@ -402,7 +498,7 @@ void AneMixers::take(metal::CommandGraph &graph, uint32_t chunk, const metal::Me
     graph.wait(handoff_->event(half.firstLane + chunk * kPrograms + program), pending->done[program]);
   const uint32_t tiles = (pending->rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
   for (uint32_t program = 0; program < kPrograms; ++program) {
-    const Part part = partOf(projection, program);
+    const Part part = partOf(half.columns[pending->layer], program);
     const ane::Surface &from = half.memory.outputs[program][chunk];
     graph.add(residual ? "ane_mixer_join_residual" : "ane_mixer_join",
               {from.buffer, half.memory.scales[chunk], projected, status_, residual ? residual : projected},
@@ -417,7 +513,7 @@ double AneMixers::verify(const Linear &linear, const metal::MetalBuffer &normali
   Half &half = sides_[size_t(side)];
   if (retired()) throw std::runtime_error("ANE mixers split stopped (" + reason() + ")");
   auto *const inputs = static_cast<uint16_t *>(normalized.contents());
-  const auto *const outputs = static_cast<const uint16_t *>(projected.contents());
+  auto *const outputs = static_cast<uint16_t *>(projected.contents());
   if (!inputs || !outputs) throw std::invalid_argument("ANE mixers check uses rows the CPU cannot");
   // The same values each time, of a normalized row's magnitude.
   std::mt19937 random(20261226);
@@ -446,9 +542,12 @@ double AneMixers::verify(const Linear &linear, const metal::MetalBuffer &normali
           const metal::MetalBuffer &output = half.memory.outputs[program][chunk].buffer;
           std::fill_n(static_cast<uint16_t *>(output.contents()), output.sizeBytes() / sizeof(uint16_t), kHalfNaN);
         }
+        std::fill_n(outputs, uint64_t{rows} * projection.outputSize, kBfloatNaN);
         static_cast<void>(begin(rows));
         metal::CommandGraph graph;
         hand(graph, layer, chunk, normalized, rows, side);
+        if (const Projection *const part = rest(chunk, side))
+          linear.addProjection(graph, normalized, *part, projected, rows, scratch);
         take(graph, chunk, projected, side);
         static_cast<void>(commit(graph, {}).wait());
         if (!completed())

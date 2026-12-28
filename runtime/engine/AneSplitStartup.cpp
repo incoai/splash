@@ -5,6 +5,7 @@
 #include "ane/Program.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
@@ -27,6 +28,10 @@ constexpr uint32_t kCalibratedUnits = 2;
 constexpr uint32_t kTimedLayers = 5;
 // The least part of the GPU alone's time that the mixers' split must save.
 constexpr double kMinimumMixersGain = 0.05;
+// The most shares a start tries past the half, each of which macOS compiles.
+constexpr uint32_t kTriedShares = 4;
+// Of which the middle one counts: near the best share a command's time varies by up to 2.5%, as much as shares differ.
+constexpr uint32_t kShareTimings = 5;
 
 std::string grouped(uint32_t tokens) {
   std::string digits = std::to_string(tokens);
@@ -508,6 +513,34 @@ AneSplitStart startAneMixers(const AneMixersModel &model, const AneSplitSetting 
   return start;
 }
 
+// The share of a job at which a command is quickest, of a Neural Engine that the whole job keeps the GPU waiting for.
+// `gpu` and `whole` are its times without the job and with all of it there, `time` gives that of another share.
+//
+// Two lines bound a command: the GPU's own work, which shrinks with the share, and the Neural Engine's, which grows.
+// They meet at the best share. Half a job is timed for the first line. The second is not straight, as the kinds of
+// layers wait from different shares on, so it is drawn through the last two shares until one is no quicker.
+double quickestShare(double gpu, double whole, const std::function<double(double share)> &time) {
+  constexpr double half = 0.5;
+  const double saved = (gpu - time(half)) / half;
+  if (saved <= 0.0) return 1.0;
+  struct Point final {
+    double share, milliseconds;
+  };
+  Point last{1.0, whole}, best = last;
+  if (gpu - saved * half < best.milliseconds) best = {half, gpu - saved * half};
+  // As much Neural Engine time as GPU time, were the whole job's all the Neural Engine's.
+  double share = gpu / (whole + saved);
+  for (uint32_t tried = 0; tried < kTriedShares && share > half && share < last.share; ++tried) {
+    const Point next{share, time(share)};
+    if (next.milliseconds < best.milliseconds) best = next;
+    if (next.milliseconds >= last.milliseconds) break;
+    const double waits = (last.milliseconds - next.milliseconds) / (last.share - next.share);
+    share = (gpu - next.milliseconds + waits * next.share) / (waits + saved);
+    last = next;
+  }
+  return best.share;
+}
+
 AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStart &start, double prefillMilliseconds,
                                  const std::function<bool()> &cancelled) {
   if (start.outcome.kind != Kind::Pending) throw std::logic_error("the Neural Engine split was not left to set up");
@@ -593,6 +626,23 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
     Timed top = half;
     if (both && !outputsGain(half))
       top = {longest, 2.0 * half.gpu, 2.0 * half.inputs, timeWarm(longest, Form::Outputs)};
+    // Outputs that gain nothing show a Neural Engine without time left. It may be short of it for the inputs too.
+    double share = 1.0;
+    if (!both || !outputsGain(top)) {
+      both = false;
+      top = half;
+      if (prepared.split) prepared.split->dropOutputs();
+      share = quickestShare(half.gpu, half.inputs, [&](double tried) {
+        model.give(prepared.split.get(), tried, layers);
+        std::array<double, kShareTimings> timings{timeWarm(pair, Form::Inputs)};
+        std::generate(timings.begin() + 1, timings.end(), [&] { return time(pair, Form::Inputs); });
+        std::ranges::nth_element(timings, timings.begin() + kShareTimings / 2);
+        return timings[kShareTimings / 2];
+      });
+      model.give(prepared.split.get(), share, 0);
+      // Timed again, as the quickest of several is also the luckiest.
+      if (share < 1.0) top.inputs = half.inputs = timeWarm(pair, Form::Inputs);
+    }
     // The least rows from which every longer command gains, and those from which it gains most with the outputs.
     uint32_t least = 0, outputs = 0;
     const auto gains = [&](const Timed &at) {
@@ -615,7 +665,8 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
                          .mixer = layer,
                          .alone = top.gpu / layers,
                          .verified = top.inputs / layers,
-                         .outputRows = outputs};
+                         .outputRows = outputs,
+                         .share = share};
   };
   const bool recalled = record && record->aneUnits;
   if (const std::optional<std::string> reason = failed(
@@ -626,6 +677,7 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
               record.reset();
               calibrate();
             } else {
+              if (record->share < 1.0) model.give(prepared.split.get(), record->share, 0);
               // The start's last warmup runs a chunk, which this split may run in another form or not at all: the
               // pipelines of its longest command are created here.
               static_cast<void>(record->outputRows ? time(longest, Form::Outputs) : time(pair, Form::Inputs));
@@ -640,10 +692,16 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
   model.remember(*record);
   if (prepared.split) {
     prepared.split->setMinimumRows(record->minimumRows);
-    prepared.split->setOutputRows(record->outputRows ? record->outputRows : longest + 1);
+    if (record->outputRows)
+      prepared.split->setOutputRows(record->outputRows);
+    else
+      prepared.split->dropOutputs();
     prepared.split->setBreaker(ane_ffn::Breaker(record->gpu, 0.0));
   }
   return finished(Kind::Split, "for commands of " + std::to_string(record->minimumRows) + " rows or more" +
+                                   (record->share < 1.0
+                                        ? ", with " + fixed(100.0 * record->share) + "% of their inputs' columns"
+                                        : "") +
                                    (record->outputRows
                                         ? ", with their outputs from " + std::to_string(record->outputRows)
                                         : "") +

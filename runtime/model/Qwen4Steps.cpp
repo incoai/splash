@@ -75,7 +75,8 @@ uint64_t keyFixedBytes(const QwenTargetGeometry &g, bool decode) {
 
 // `pleRowBytes` is zero for a table in memory. A looped layout's tensors come last, so that the others do not move.
 std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode, bool looped) {
-  // Chunks that overlap end their turns with nothing pending but the weights of the mixer that comes next.
+  // Chunks that overlap end their turns with nothing pending but the weights of the mixer that comes next, and the
+  // columns of a mixer's output that the GPU computed beside the Neural Engine.
   const bool own = !decode && g.joinsExperts(), ownsRows = own || (!decode && g.overlapsChunks);
   const bool transient = !decode;
   const uint64_t stream = bytesFor<uint16_t>(g.streamWidth());
@@ -88,7 +89,7 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::ffnWeights, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
       {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
-      {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, own},
+      {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, ownsRows},
       {&Qwen4Scratch::ffnBranch, bytesFor<uint16_t>(g.hiddenSize), 0, own},
       {&Qwen4Scratch::pleIndices, bytesFor<uint32_t>(g.pleHeads()), 0, true},
       {&Qwen4Scratch::indexerQuery, bytesFor<float>(kIndexWidth), 0, false, transient},

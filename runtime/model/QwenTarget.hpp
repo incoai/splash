@@ -787,6 +787,9 @@ protected:
   // A mixer's input projection of the normalized rows, from the Neural Engine where the step handed them over.
   void addMixerProjection(PrefillStep &step, const ops::Projection &projection, ops::PreparedInput normalized,
                           const metal::MetalBuffer &projected) const;
+  // Hands the mixer's rows over for its output projection, of which the GPU computes the columns the Neural Engine
+  // leaves it; takeMixerOutput() writes the others.
+  void handMixerOutput(PrefillStep &step, const metal::MetalBuffer &rows, const BlockOutput &output) const;
   // Writes the mixer's output rows where the Neural Engine projects them.
   void takeMixerOutput(PrefillStep &step, const metal::MetalBuffer &output,
                        const metal::MetalBuffer &residual = {}) const {

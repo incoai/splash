@@ -159,9 +159,11 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   if (split) static_cast<void>(split->begin(total));
   for (uint32_t layer = 0; layer < kLayers; ++layer)
     for (uint32_t chunk = 0; chunk < 2; ++chunk) {
-      if (splits && split->handed(chunk))
+      if (splits && split->handed(chunk)) {
+        if (const Projection *const rest = split->rest(chunk))
+          linear.addProjection(graph, inputs[chunk], *rest, outputs[layer][chunk], rows[chunk], scratch);
         split->take(graph, chunk, outputs[layer][chunk]);
-      else
+      } else
         linear.addProjection(graph, inputs[chunk], model.projections[layer], outputs[layer][chunk], rows[chunk], scratch);
       if (splits && layer + 1 < kLayers) split->hand(graph, layer + 1, chunk, inputs[chunk], rows[chunk]);
     }
@@ -188,9 +190,10 @@ uint32_t filledColumns(const Projection &projection) {
   const QuantizedSegment &last = projection.blocks().segments.back();
   return last.columnOffset + last.outputSize;
 }
+// Of the columns before `columns`, the engine's.
 double difference(const Model &model, uint32_t layer, const std::vector<uint16_t> &expected,
-                  const std::vector<uint16_t> &got) {
-  const uint32_t stride = model.projections[layer].outputSize, columns = filledColumns(model.projections[layer]);
+                  const std::vector<uint16_t> &got, uint32_t columns) {
+  const uint32_t stride = model.projections[layer].outputSize;
   double apart = 0.0, whole = 0.0;
   for (uint64_t at = 0; at < expected.size(); ++at) {
     if (at % stride >= columns) continue;
@@ -203,9 +206,14 @@ double difference(const Model &model, uint32_t layer, const std::vector<uint16_t
 
 std::unique_ptr<AneMixers> splitOf(MetalBackend &backend, const Model &model,
                                    uint32_t minimumRows = AneMixers::kMinimumRows,
-                                   const std::vector<const Projection *> &outputs = {}) {
-  return std::make_unique<AneMixers>(backend, model.layers(), minimumRows, std::function<bool()>{}, outputs);
+                                   const std::vector<const Projection *> &outputs = {}, double share = 1.0) {
+  return std::make_unique<AneMixers>(backend, model.layers(), minimumRows, std::function<bool()>{}, outputs,
+                                     AneMixers::Shares{share, share});
 }
+std::string percent(double share) { return std::to_string(std::lround(100.0 * share)) + "%"; }
+
+// The hybrid's layers are cut inside each of their segments, of planes and of plain rows, and between every two.
+constexpr std::array kShares{0.97, 0.91, 0.75, 0.67, 0.61, 0.4, 0.25};
 
 // Each format's weights rounded to fp16, from the planes' own row and input on, and nothing past them.
 void weights(MetalBackend &backend) {
@@ -246,9 +254,9 @@ void weights(MetalBackend &backend) {
 }
 
 // A row of the split comes out as the GPU projects it, whatever its chunk's rows, its place and its company.
-void computes(MetalBackend &backend, const Linear &linear) {
-  const Model model = hybrid(backend);
-  const auto split = splitOf(backend, model);
+void computes(MetalBackend &backend, const Linear &linear, const Model &model, double share) {
+  const auto split = splitOf(backend, model, AneMixers::kMinimumRows, {}, share);
+  const std::string of = "projections at " + percent(share) + ": ";
   const std::array<MetalBuffer, 2> inputs{normalizedRows(backend, kChunkRows), normalizedRows(backend, kChunkRows)};
   std::array<std::vector<uint16_t>, kLayers> whole;
   for (const std::array<uint32_t, 2> rows :
@@ -260,25 +268,34 @@ void computes(MetalBackend &backend, const Linear &linear) {
     for (uint32_t layer = 0; layer < kLayers; ++layer)
       for (uint32_t chunk = 0; chunk < 2; ++chunk) {
         const std::vector<uint16_t> &output = got.outputs[layer][chunk];
-        const double error = difference(model, layer, gpu.outputs[layer][chunk], output);
+        const uint32_t stride = model.projections[layer].outputSize,
+                       columns = AneMixers::columnsOf(model.projections[layer], share);
+        const double error = difference(model, layer, gpu.outputs[layer][chunk], output, columns);
         if (!(error <= kMaximumError))
           fail(label + ", layer " + std::to_string(layer) + ": " + std::to_string(100.0 * error) + "% from the GPU");
+        // The GPU's columns are its own bits, and those past the segments nobody's.
+        for (uint64_t at = 0; at < output.size(); ++at)
+          if (at % stride >= columns && output[at] != gpu.outputs[layer][chunk][at])
+            return fail(label + ", layer " + std::to_string(layer) + ": column " + std::to_string(at % stride) +
+                        " of the GPU's " + std::to_string(stride - columns) + " differs from the GPU alone's");
         if (chunk || !layer) continue;
         if (whole[layer].empty()) whole[layer] = output;
         if (!std::equal(output.begin(), output.end(), whole[layer].begin()))
           fail(label + ", layer " + std::to_string(layer) + ": a row's bits follow its chunk's rows");
       }
   }
-  section("projections: within 1% of the GPU's in both chunks, the same bits in chunks of any rows");
+  section(of + "within 1% of the GPU's in both chunks, the same bits in chunks of any rows");
 
   // The same rows as the other chunk, beside other rows.
   const Forward turned = forward(backend, linear, model, split.get(), {inputs[1], inputs[0]}, {2048, 2048});
   for (uint32_t layer = 1; layer < kLayers; ++layer)
     if (turned.outputs[layer][1] != whole[layer]) fail("layer " + std::to_string(layer) + " differs as the second chunk");
-  section("projections: the same bits in either chunk");
+  section(of + "the same bits in either chunk");
 
   // The other side has surfaces, programs and lanes of its own but computes the same, in every chunk.
-  const auto sides = splitOf(backend, model, AneMixers::kMinimumRows, model.layers());
+  const auto sides = splitOf(backend, model, AneMixers::kMinimumRows, model.layers(), share);
+  const LinearScratch scratch{.input = test::sharedBuffer(backend, 1 << 20),
+                              .sums = test::sharedBuffer(backend, 1 << 20)};
   static_cast<void>(sides->begin(4 * kChunkRows));
   CommandGraph graph;
   std::array<MetalBuffer, AneMixers::kChunks> plain, added;
@@ -289,12 +306,17 @@ void computes(MetalBackend &backend, const Linear &linear) {
   const MetalBuffer residuals = upload(backend, residual);
   using Side = AneMixers::Side;
   for (const bool adds : {false, true}) {
-    for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk)
-      sides->hand(graph, 1, chunk, inputs[0], kChunkRows, Side::Output);
     for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk) {
-      MetalBuffer &to = (adds ? added : plain)[chunk] = test::sharedBuffer(backend, bytes);
-      sides->take(graph, chunk, to, Side::Output, adds ? residuals : MetalBuffer{});
+      const MetalBuffer to = (adds ? added : plain)[chunk] = test::sharedBuffer(backend, bytes);
+      sides->hand(graph, 1, chunk, inputs[0], kChunkRows, Side::Output);
+      const Projection *const rest = sides->rest(chunk, Side::Output);
+      if (rest && adds)
+        linear.addResidualProjection(graph, inputs[0], *rest, residuals, to, kChunkRows, scratch);
+      else if (rest)
+        linear.addProjection(graph, inputs[0], *rest, to, kChunkRows, scratch);
     }
+    for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk)
+      sides->take(graph, chunk, (adds ? added : plain)[chunk], Side::Output, adds ? residuals : MetalBuffer{});
   }
   if (!sides->finish(sides->commit(graph, {}).wait())) fail("the outputs' side: unusable: " + sides->reason());
   for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk) {
@@ -307,27 +329,109 @@ void computes(MetalBackend &backend, const Linear &linear) {
         return fail("a residual was not added");
     }
   }
-  section("projections: the same bits from the outputs' side in each of four chunks, added to a residual where given");
+  section(of + "the same bits from the outputs' side in each of four chunks, added once to a residual where given");
 
-  Model silent = hybrid(backend);
+  // A side built again after a command of four chunks, which stage weights apart, computes what the first build does.
+  sides->setShares({share, share == 0.5 ? 1.0 : 0.5}, {});
+  sides->setShares({share, share}, {});
+  static_cast<void>(sides->begin(4 * kChunkRows));
+  CommandGraph rebuilt;
+  std::array<MetalBuffer, kLayers> after;
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
+    after[layer] = test::sharedBuffer(backend, uint64_t{kChunkRows} * model.projections[layer].outputSize * 2);
+    sides->hand(rebuilt, layer, 0, inputs[0], kChunkRows, Side::Output);
+    if (const Projection *const rest = sides->rest(0, Side::Output))
+      linear.addProjection(rebuilt, inputs[0], *rest, after[layer], kChunkRows, scratch);
+    sides->take(rebuilt, 0, after[layer], Side::Output);
+  }
+  if (!sides->finish(sides->commit(rebuilt, {}).wait())) fail("the outputs' side built again: " + sides->reason());
+  for (uint32_t layer = 1; layer < kLayers; ++layer) {
+    const uint32_t stride = model.projections[layer].outputSize, filled = filledColumns(model.projections[layer]);
+    for (uint64_t at = 0; at < whole[layer].size(); ++at)
+      if (at % stride < filled && contents<uint16_t>(after[layer])[at] != whole[layer][at]) {
+        fail("layer " + std::to_string(layer) + " of a side built again computes other bits");
+        break;
+      }
+  }
+  section(of + "the same bits from a side built again after a command of four chunks");
+
+  // Without its outputs the split holds no more than one made without them, and its inputs compute the same bits.
+  sides->dropOutputs();
+  sides->dropOutputs();
+  if (sides->takesOutputs() || sides->mostRows() != AneMixers::kPairRows ||
+      sides->allocatedBytes() > AneMixers::plannedBytes(model.layers(), {}, {share, share}))
+    fail("without its outputs the split still holds " + std::to_string(sides->allocatedBytes()) + " bytes");
+  static_cast<void>(sides->begin(2 * kChunkRows));
+  CommandGraph alone;
+  const MetalBuffer kept = test::sharedBuffer(backend, bytes);
+  sides->hand(alone, 1, 0, inputs[0], kChunkRows);
+  if (const Projection *const rest = sides->rest(0)) linear.addProjection(alone, inputs[0], *rest, kept, kChunkRows, scratch);
+  sides->take(alone, 0, kept);
+  if (!sides->finish(sides->commit(alone, {}).wait())) fail("the inputs without the outputs: " + sides->reason());
+  for (uint64_t at = 0; at < whole[1].size(); ++at)
+    if (at % width < columns && contents<uint16_t>(kept)[at] != whole[1][at]) {
+      fail("the inputs compute other bits once the outputs are dropped");
+      break;
+    }
+  section(of + "the outputs' memory back, and the same bits from the inputs alone");
+
+  Model silent = model;
   BlockWeights zeros;
   zeros.segments.push_back(QuantizedSegment::floats(768, kInputs, filled(backend, 768 * kInputs * sizeof(float), 0)));
   silent.projections[kLayers - 1] = Projection(768, kInputs, std::move(zeros));
-  const Forward none = forward(backend, linear, silent, splitOf(backend, silent).get(), inputs, {2048, 2048});
+  const auto quiet = splitOf(backend, silent, AneMixers::kMinimumRows, {}, share);
+  const Forward none = forward(backend, linear, silent, quiet.get(), inputs, {2048, 2048});
   for (const std::vector<uint16_t> &output : none.outputs[kLayers - 1])
     if (!none.usable || !std::ranges::all_of(output, [](uint16_t value) { return !(value & 0x7FFF); }))
       fail("a layer of zeros gave values");
-  section("projections: zeros from a layer of zeros");
+  section(of + "zeros from a layer of zeros");
 
   if (!split->release()) fail("the idle split did not unload");
   split->restore();
   const Forward restored = forward(backend, linear, model, split.get(), inputs, {2048, 2048});
   for (uint32_t layer = 1; layer < kLayers; ++layer)
     if (!restored.usable || restored.outputs[layer][0] != whole[layer]) fail("another output after a release");
-  section("projections: a release and a restore change no bit");
+  section(of + "a release and a restore change no bit");
+
+  // Other parts and back, as a start that looks for the best does.
+  split->setShares({share == 0.5 ? 1.0 : 0.5, 1.0}, {});
+  const Forward other = forward(backend, linear, model, split.get(), inputs, {2048, 2048});
+  split->setShares({share, 1.0}, {});
+  const Forward again = forward(backend, linear, model, split.get(), inputs, {2048, 2048});
+  for (uint32_t layer = 1; layer < kLayers; ++layer)
+    if (!other.usable || !again.usable || other.outputs[layer][0] == whole[layer] ||
+        again.outputs[layer][0] != whole[layer])
+      fail("a share set again computes other bits, or another share the same");
+  section(of + "another share between two commands changes the bits, and the same one gives them back");
+
+  // A trial of the first layers computes them as the build that serves does, from less, and the next build is whole.
+  const uint64_t served = split->allocatedBytes();
+  split->tryShares({share, 1.0}, 2, {});
+  static_cast<void>(split->begin(2 * kChunkRows));
+  CommandGraph trial;
+  const MetalBuffer tried = test::sharedBuffer(backend, uint64_t{kChunkRows} * model.projections[1].outputSize * 2);
+  const LinearScratch room{.input = test::sharedBuffer(backend, 1 << 20), .sums = test::sharedBuffer(backend, 1 << 20)};
+  split->hand(trial, 1, 0, inputs[0], kChunkRows);
+  if (const Projection *const rest = split->rest(0)) linear.addProjection(trial, inputs[0], *rest, tried, kChunkRows, room);
+  split->take(trial, 0, tried);
+  if (!split->finish(split->commit(trial, {}).wait())) fail("a trial: unusable: " + split->reason());
+  for (uint64_t at = 0; at < whole[1].size(); ++at)
+    if (at % model.projections[1].outputSize < filledColumns(model.projections[1]) &&
+        contents<uint16_t>(tried)[at] != whole[1][at]) {
+      fail("a trial computes other bits than the build that serves");
+      break;
+    }
+  test::rejects([&] { split->tryShares({share, 1.0}, kLayers + 1, {}); }, "layers it does not have",
+                "tried a share on layers it does not have");
+  split->setShares({share, 1.0}, {});
+  const Forward served2 = forward(backend, linear, model, split.get(), inputs, {2048, 2048});
+  for (uint32_t layer = 1; layer < kLayers; ++layer)
+    if (!served2.usable || served2.outputs[layer][0] != whole[layer]) fail("another output after a trial");
+  if (split->allocatedBytes() != served) fail("a trial's memory stays");
+  section(of + "a trial of two layers computes their bits, and the same share then serves every layer");
 
   // Between commands a request may take the split's memory, through the pool the ledger sees.
-  const std::unique_ptr<AneSplit> held = splitOf(backend, model, AneMixers::kMinimumRows, model.layers());
+  const std::unique_ptr<AneSplit> held = splitOf(backend, model, AneMixers::kMinimumRows, model.layers(), share);
   bool idle = false;
   model::AneSplitPool pool(held, [&] { return idle; });
   AneMixers &elastic = *held->mixers();
@@ -365,7 +469,7 @@ void computes(MetalBackend &backend, const Linear &linear) {
                     projected = test::sharedBuffer(backend, uint64_t{kChunkRows} * 1088 * sizeof(uint16_t));
   if (const double error = split->verify(linear, normalized, projected, {}); !(error > 0.0 && error <= kMaximumError))
     fail("verify returned " + std::to_string(error));
-  section("verify: every function against the GPU's projections");
+  section("verify at " + percent(share) + ": every function and the GPU's columns against the GPU's projections");
 }
 
 // Which projections and commands it takes, and what it plans for them.
@@ -430,6 +534,27 @@ void takes(MetalBackend &backend) {
   if (longer->splits(AneMixers::kPairRows + 1)) fail("takes more than two chunks without the outputs");
   section("takes: with the outputs three or four chunks from the rows it is told");
 
+  // Each share's memory is what it plans, and less than a larger one's.
+  uint64_t more = AneMixers::plannedBytes(model.layers(), model.layers()) + 1;
+  for (const double share : {1.0, 0.75, 0.5, 0.25}) {
+    const AneMixers::Shares shares{share, share};
+    longer->setShares(shares, {});
+    const uint64_t planned = AneMixers::plannedBytes(model.layers(), model.layers(), shares);
+    if (longer->allocatedBytes() > planned || planned >= more || longer->shares() != shares)
+      fail(percent(share) + " holds " + std::to_string(longer->allocatedBytes()) + " bytes of " +
+           std::to_string(planned) + " planned, a larger share " + std::to_string(more));
+    more = planned;
+    for (const Projection &projection : model.projections)
+      if (const uint32_t columns = AneMixers::columnsOf(projection, share);
+          share < 1.0 && (columns % QUANT_TILE_ROWS || std::fabs(columns - share * filledColumns(projection)) > 32.0))
+        fail(percent(share) + " takes " + std::to_string(columns) + " columns");
+  }
+  for (const double share : {0.0, 0.24, 1.01, std::nan("")})
+    test::rejects([&] { longer->setShares({1.0, share}, {}); }, "from a quarter to all",
+                  "took a share out of its range");
+  if (longer->retired()) fail("a share out of its range stopped the split");
+  section("takes: a share of the columns in whole tiles, with the memory that it plans");
+
   const std::vector<const Projection *> first{&model.projections[0]};
   const Linear on(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
       off(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
@@ -443,6 +568,9 @@ void takes(MetalBackend &backend) {
   split->hand(graph, 1, 0, rows, 512);
   test::rejects([&] { split->hand(graph, 2, 0, rows, 512); }, "before it took", "handed a chunk over twice");
   test::rejects([&] { split->take(graph, 1, rows); }, "did not hand over", "took rows it never handed over");
+  test::rejects([&] { static_cast<void>(split->rest(1)); }, "did not hand over",
+                "has a rest of rows it was never handed");
+  test::rejects([&] { split->setShares({0.5, 0.5}, {}); }, "unfinished", "changed its shares inside a command");
   test::rejects([&] { static_cast<void>(split->commit(graph, {})); }, "did not take", "committed rows not taken");
   section("takes: each chunk's rows handed over once and taken once");
 }
@@ -465,10 +593,11 @@ void faults(MetalBackend &backend, const Linear &linear) {
   const Forward alone = forward(backend, linear, model, nullptr, inputs, {256, 256});
   for (const Fault &kind : kinds) {
     // The first program has the functions of the fewest rows; its evaluations are two a layer after the first.
-    for (const uint64_t at : {1u, 2u, 6u}) {
+    for (const auto &[at, share] : {std::pair<uint64_t, double>{1, 1.0}, {2, 1.0}, {6, 1.0}, {1, 0.75}, {6, 0.4}}) {
       ane::ProgramInstrumentation::arm(kind.arm(at));
-      const auto split = splitOf(backend, model);
-      const std::string label = std::string(kind.name) + " at evaluation " + std::to_string(at);
+      const auto split = splitOf(backend, model, AneMixers::kMinimumRows, {}, share);
+      const std::string label =
+          std::string(kind.name) + " at evaluation " + std::to_string(at) + " with " + percent(share);
       const Forward faulted = forward(backend, linear, model, split.get(), inputs, {256, 256});
       if (faulted.usable) fail(label + ": the results were usable");
       if (!split->retired() || split->splits(1024)) fail(label + ": the split did not stop");
@@ -525,7 +654,9 @@ int main(int argc, char **argv) {
       weights(backend);
     } else if (mode == "split") {
       takes(backend);
-      computes(backend, linear);
+      const Model model = hybrid(backend);
+      computes(backend, linear, model, 1.0);
+      for (const double share : kShares) computes(backend, linear, model, share);
     } else {
       faults(backend, linear);
     }

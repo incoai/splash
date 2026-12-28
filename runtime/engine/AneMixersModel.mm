@@ -23,7 +23,7 @@ AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedM
   model.unavailable = [] { return ane::unavailable(); };
   const std::vector<const ops::Projection *> outputs = model::aneMixerOutputs(loaded);
   model.plannedBytes = ops::AneMixers::plannedBytes(layers, outputs);
-  model.prepare = [&backend, &operators, layers, outputs, cancelled = std::move(cancelled), runtime] {
+  model.prepare = [&backend, &operators, layers, outputs, cancelled, runtime] {
     AneMixersPrepared prepared{
         std::make_unique<ops::AneMixers>(backend, layers, ops::AneMixers::kMinimumRows, cancelled, outputs)};
     runtime->withPrefillMixer([&](const metal::MetalBuffer &normalized, const metal::MetalBuffer &projected,
@@ -45,6 +45,13 @@ AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedM
     const double milliseconds = runtime->timePrefill(rows, timed, split);
     split->setOutputRows(outputRows);
     return milliseconds;
+  };
+  model.give = [cancelled = std::move(cancelled)](ops::AneMixers *split, double share, uint32_t trial) {
+    const ops::AneMixers::Shares shares{.inputs = share, .outputs = split->shares().outputs};
+    if (trial)
+      split->tryShares(shares, trial, cancelled);
+    else
+      split->setShares(shares, cancelled);
   };
   const std::string key = ops::AneMixers::calibrationKey(layers, operators.linear(), outputs) + " device " +
                           backend.capabilities().deviceName +
