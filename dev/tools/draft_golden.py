@@ -16,6 +16,7 @@ selector_predecessor_ids, selector_capped, selector_margin and proposals,
 prefixed by the set graded (af4g64., the draft as Splash quantizes its
 projections, by default). The draft runs with bf16 activations and KV, as the
 rules assume. Rules, per block:
+- draft and reference scores, the softcap and proposal margins must be finite;
 - top-16 sets: an id in one list alone only within the 16th logit's
   tolerance (LOGIT_TOL) of the reference's 16th logit, and none past the
   head's tokens;
@@ -78,6 +79,19 @@ def grade(lattice: dict, ref: dict, block: int, cap: float, vocabulary: int) -> 
     )
     ref_ids, ref_unary = ref["logits_topk_ids"][block], ref["logits_topk_values"][block]
     top24_ids, top24 = ref["logits_top24_ids"][block], ref["logits_top24_values"][block]
+    # Only the anchor's first predecessor row is written. Later positions use all 16.
+    for name, scores in (
+        ("unary", unary),
+        ("edges", edges[0, 0]),
+        ("edges", edges[1:]),
+        ("softcap", cap),
+        ("logits_topk_values", ref_unary),
+        ("logits_top24_values", top24),
+        ("selector_capped", ref["selector_capped"][block]),
+        ("selector_margin", ref["selector_margin"][block]),
+    ):
+        if not np.isfinite(scores).all():
+            raise ValueError(f"non-finite {name}")
     failures = []
     if (ids >= vocabulary).any():
         failures.append("a candidate past the head's tokens")
@@ -235,10 +249,15 @@ def main() -> int:
                 )
                 failed += 1
                 continue
-            lattice = json.loads(
-                (args.work / f"{name}-{anchor + 8}.draft.json").read_text()
-            )
-            result = grade(lattice, ref, block, cap, vocabulary)
+            try:
+                lattice = json.loads(
+                    (args.work / f"{name}-{anchor + 8}.draft.json").read_text()
+                )
+                result = grade(lattice, ref, block, cap, vocabulary)
+            except ValueError as error:
+                print(f"FAIL {name} block {block} (anchor {anchor}): {error}")
+                failed += 1
+                continue
             graded, equal, skipped = result["proposals"]
             print(
                 f"{'FAIL ' if result['failures'] else ''}{name} block {block} (anchor {anchor}): "
