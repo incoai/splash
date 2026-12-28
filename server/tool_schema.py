@@ -933,13 +933,14 @@ def tool_argument_schema(root, budget):
 
 
 def _lark_regex(pattern):
-    return "/" + pattern.replace("/", r"\/") + "/"
+    # A Lark regex is one line, and re.escape leaves a newline after its backslash.
+    return "/" + pattern.replace("\\\n", r"\n").replace("/", r"\/") + "/"
 
 
-def _text_rule(*tags):
-    """The TEXT lexeme: any text that spells none of `tags`."""
+def _text_rule(*tags, terminal="TEXT"):
+    """A lexeme for any text that spells none of `tags`."""
     spelled = "|".join(re.escape(tag) for tag in tags)
-    return "TEXT: /(?s:.*)/ & ~" + _lark_regex(f"(?s:.*)({spelled})(?s:.*)")
+    return f"{terminal}: /(?s:.*)/ & ~" + _lark_regex(f"(?s:.*)({spelled})(?s:.*)")
 
 
 _RAW_VALUE = "/(?s:.*)/"
@@ -993,18 +994,32 @@ def _key_tags(syntax):
     )
 
 
+def _alternate_value_ends(syntax):
+    """A shortened close ends a value only before a following tag.
+    The call's own close is a separate token, outside the text grammar."""
+    return tuple(
+        close + tag
+        for close in syntax.value_closes[1:]
+        for tag in syntax.argument_tags
+        if tag != syntax.call_close
+    )
+
+
 def _raw_value(syntax, rule):
     """The rules of a raw value with its close: text up to the close's first spelling,
     or where tags are tokens, text that does not spell the close and then its token."""
     if syntax.tags_are_tokens:
         return [f"{rule}: RAW_VALUE {syntax.value_close}"]
-    return [f"{rule}[suffix={json.dumps(syntax.value_close)}]: {_RAW_VALUE}"]
+    value = "RAW_VALUE" if _alternate_value_ends(syntax) else _RAW_VALUE
+    return [f"{rule}[suffix={json.dumps(syntax.value_close)}]: {value}"]
 
 
 def _value_terminals(syntax):
-    """The terminal that raw values read where the tags of `syntax` are tokens."""
+    """Keep raw text from spelling a closing token or a boundary that the
+    normal suffix misses when the model omits layout whitespace."""
     if not syntax.tags_are_tokens:
-        return []
+        ends = _alternate_value_ends(syntax)
+        return [_text_rule(*ends, terminal="RAW_VALUE")] if ends else []
     spelled = _lark_regex(f"(?s:.*){re.escape(syntax.value_close)}(?s:.*)")
     return [f"RAW_VALUE: {_RAW_VALUE} & ~{spelled}"]
 
@@ -1040,7 +1055,8 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
                 f"{rule}: {prefix} {rule}_value",
                 *_raw_value(syntax, f"{rule}_value"),
             ]
-    if any(syntax.value_close in text for text in listed):
+    ends = (syntax.value_close, *_alternate_value_ends(syntax))
+    if any(end in text for text in listed for end in ends):
         raise APIError(400, "tool parameter enum contains XML framing")
     # Lexing cannot back off from the text of a listed array into another's JSON.
     nested = {
