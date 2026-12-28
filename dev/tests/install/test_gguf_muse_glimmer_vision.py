@@ -185,6 +185,8 @@ class MuseGlimmerVisionConfigTests(unittest.TestCase):
             (None, tensors(table=1000), "position grid"),
             (None, tensors(frames=1), "two frames"),
             (metadata(**{"clip.use_gelu": False}), None, "architecture"),
+            # More blocks than the file has tensors.
+            (metadata(**{"clip.vision.block_count": 1000}), None, "block_count"),
         ):
             with (
                 self.subTest(message=message),

@@ -99,9 +99,9 @@ void otherRules() {
     return weights;
   };
   const ops::BlockMoeWeights both = ungated(GGUF_FMT_IQ1S, GGUF_FMT_IQ1M),
-                             down = ungated(GGUF_FMT_IQ2XXS, GGUF_FMT_IQ1S),
-                             up = ungated(GGUF_FMT_IQ1M, GGUF_FMT_IQ3S),
-                             neither = ungated(GGUF_FMT_IQ3S, GGUF_FMT_MXFP4);
+                             down = ungated(GGUF_FMT_IQ2XS, GGUF_FMT_IQ3XXS),
+                             up = ungated(GGUF_FMT_IQ3S, GGUF_FMT_IQ2S),
+                             neither = ungated(GGUF_FMT_IQ2S, GGUF_FMT_MXFP4);
   require(ops::moeInt8GateUp(both) && ops::moeInt8Down(both) && !ops::moeInt8GateUp(down) && ops::moeInt8Down(down) &&
               ops::moeInt8GateUp(up) && !ops::moeInt8Down(up) && !ops::moeInt8GateUp(neither) &&
               !ops::moeInt8Down(neither),

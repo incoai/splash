@@ -895,7 +895,7 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(relaunch(runtime.capabilities)[2], str(served))
         self.assertEqual(
             frontend.call_args.kwargs["sampling_defaults"],
-            {"temperature": 0.7, "top_p": 0.8, "top_k": 40},
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 40, "min_p": 0.0},
         )
 
     def test_main_refuses_a_directory_that_names_no_prepared_model(self):
@@ -987,13 +987,16 @@ class CustomTemplateStartupTests(unittest.TestCase):
         path = self.template("custom template.jinja", data)
         templates, tokenizer, _, status = self.start(main_args(chat_template_file=path))
         templates.assert_called_once_with(
-            tokenizer.return_value, override=data.decode(), opens_own_message=False
+            tokenizer.return_value,
+            override=data.decode(),
+            opens_own_message=False,
+            efforts=(),
         )
         self.assertEqual(self.file_lines(status), [f"Chat template file · {path}"])
         # Without one, the tokenizer's templates, and no line.
         templates, tokenizer, _, status = self.start(main_args())
         templates.assert_called_once_with(
-            tokenizer.return_value, override=None, opens_own_message=False
+            tokenizer.return_value, override=None, opens_own_message=False, efforts=()
         )
         self.assertEqual(self.file_lines(status), [])
 

@@ -133,6 +133,19 @@ class GeneratedTurnsTests(HarnessTestCase):
                     _, held = conversation.turn(message)
                     self.assert_extends(conversation, held)
 
+    def test_a_turn_is_found_where_its_template_writes_it_otherwise(self):
+        """Mistral 5's spaces a call's object in its own way."""
+        self.family = next(each for each in served() if each.name == "nemochonk")
+        [call] = CALL["tool_calls"]
+        function = call["function"] | {"arguments": '{"path":"the parser.py"}'}
+        message = CALL | {"tool_calls": [call | {"function": function}]}
+        conversation = Conversation(self, self.family)
+        held = []
+        for each in (message, ANSWER, ANSWER):
+            prompt, now = conversation.turn(each)
+            self.assertEqual(prompt[: len(held)], held)
+            held = now
+
     def test_a_changed_call_keeps_the_tokens_before_it(self):
         for self.family in served():
             chat_format = self.family.chat_format
@@ -185,7 +198,7 @@ class GeneratedTurnsTests(HarnessTestCase):
             for _ in range(20):
                 text = ""
                 for _ in range(8):
-                    text += turns.opening
+                    text += turns.opening or turns.tags[0]
                     turn = tokenizer.open_turn(text, tokenizer.encode(text), 0)
                     parts = random.choices(
                         (*["t1", " ", "\n\n", "中"] * 3, *tags), k=12

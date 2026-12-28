@@ -557,7 +557,7 @@ void precisionLineNamesWhatThePlansSelect() {
       const auto variants = model.relativeAttention();
       const std::vector<RelativeAttentionVariant> relative(variants.begin(), variants.end());
       std::vector<AttentionVariant> paged;
-      for (uint32_t a = 0; relative.empty() && a < model.kvLayout().attentionLayers; ++a) {
+      for (uint32_t a = 0; test::attendsPages(model) && a < model.kvLayout().attentionLayers; ++a) {
         const AttentionVariant v{.rotated = a >= 64 || !(model.unrotatedLayers >> a & 1),
                                  .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0,
                                  .selectedBlocks = model.indexerTopBlocks};

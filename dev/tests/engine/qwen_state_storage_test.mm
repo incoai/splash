@@ -38,7 +38,21 @@ using namespace splash::engine;
 
 namespace {
 
-constexpr model::GdnStateLayout kTargetState{48, 3, 10'240, 48, 128, 128};
+constexpr model::GdnStateLayout gdnState(uint32_t layers, uint32_t keyHeads, uint32_t valueHeads,
+                                         ops::GdnStateFormat format = ops::GdnStateFormat::Float32,
+                                         uint64_t auxiliaryBytes = 0) {
+  const uint32_t channels = (2 * keyHeads + valueHeads) * 128;
+  return {.layers = layers,
+          .convolutionHistory = 3,
+          .convolutionChannels = channels,
+          .recurrentGroups = valueHeads,
+          .recurrentRows = 128,
+          .recurrentColumns = 128,
+          .format = format,
+          .auxiliaryBytes = auxiliaryBytes,
+          .tapeLayerBytes = gdn_tape_layer_bytes(channels, (keyHeads + valueHeads) * 128, valueHeads)};
+}
+constexpr model::GdnStateLayout kTargetState = gdnState(48, 16, 48);
 constexpr model::DraftStateLayout kDraftState{5, 8, 128, 5120};
 constexpr model::CompositeStateLayout kStateLayout{kTargetState, kDraftState};
 constexpr uint64_t kStateSlotBytes = model::SlotFile::slotBytesFor(kStateLayout.cachedBytes());
@@ -209,7 +223,7 @@ void testLayoutFormulas() {
           "GDN recurrent parity formula is wrong");
   // 16 rows of convolution inputs, k and v in bf16, and the decays and betas; a cell holds every layer's after its
   // state, in whole host pages.
-  require(kTargetState.tapeLayerBytes() == 594'432 && kTargetState.tapeBytes() == 28'540'928 &&
+  require(kTargetState.tapeLayerBytes == 594'432 && kTargetState.tapeBytes() == 28'540'928 &&
               kTargetState.runningCellBytes() == kTargetState.cellBytes() + 28'540'928,
           "GDN decode tape formula is wrong");
   require(kDraftState.tensorBytes() == 4'194'304,
@@ -237,7 +251,7 @@ void testLayoutFormulas() {
               bfloat.laneBytes() == 262'209'536 && bfloat.cachedBytes() == 49'152'000,
           "bf16 state byte formula is wrong");
   constexpr model::GdnStateLayout auxiliaryOnly{.auxiliaryBytes = 1'916'928};
-  static_assert(auxiliaryOnly.valid() && !auxiliaryOnly.tapeLayerBytes() && !auxiliaryOnly.tapeBytes() &&
+  static_assert(auxiliaryOnly.valid() && !auxiliaryOnly.tapeLayerBytes && !auxiliaryOnly.tapeBytes() &&
                 auxiliaryOnly.runningCellBytes() == auxiliaryOnly.cellBytes() &&
                 auxiliaryOnly.cellBytes() == 1'916'928);
 }
@@ -247,7 +261,7 @@ void testOffloadAllocationFailure(metal::MetalBackend &backend) {
                           queryHostMemory, 0);
   // What a case's storage allocates is a start's, in its Floor claim.
   const test::ClaimScope start(governor, ClaimClass::Floor);
-  constexpr model::CompositeStateLayout layout{{1, 3, 128, 1, 128, 128},
+  constexpr model::CompositeStateLayout layout{gdnState(1, 0, 1),
                                                {1, 1, 4, 128}};
   const uint64_t slotBytes = model::SlotFile::slotBytesFor(layout.cachedBytes());
   auto budget = std::make_shared<model::DiskBudget>(3 * slotBytes);
@@ -591,7 +605,7 @@ void testASpentWriteBudgetGivesTheStagingBack(metal::MetalBackend &backend) {
 
 // A state need not fill its slot; slot_file_test checks the pages written.
 void testStateSmallerThanSlot(metal::MetalBackend &backend) {
-  constexpr model::GdnStateLayout target{1, 3, 128, 1, 128, 128};
+  constexpr model::GdnStateLayout target = gdnState(1, 0, 1);
   constexpr model::CompositeStateLayout aligned{target, {1, 1, 4, 128}};
   constexpr model::CompositeStateLayout unaligned{target, {1, 1, 1, 64}};
   static_assert(aligned.cachedBytes() % kHostPageBytes == 0 &&
@@ -740,7 +754,7 @@ void testReservations(metal::MetalBackend &backend) {
     admissions += static_cast<bool>(result);
     return result;
   };
-  constexpr model::CompositeStateLayout layout{{1, 3, 128, 1, 128, 128}, {1, 1, 4, 128}};
+  constexpr model::CompositeStateLayout layout{gdnState(1, 0, 1), {1, 1, 4, 128}};
   const uint64_t slotBytes = model::SlotFile::slotBytesFor(layout.cachedBytes());
   const uint64_t beforeStorage = backend.memoryStats().allocatedBytes;
   std::shared_ptr<model::QwenStateReservation> outlives;
@@ -1045,9 +1059,8 @@ void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
 // Captures, writes, restores and drops interleaved on four lanes: the storage tracks its bytes at every step, and
 // idleBytes() predicts what dropping the states frees.
 void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
-  constexpr model::GdnStateLayout kBf16State{48, 3, 10'240, 48, 128, 128, ops::GdnStateFormat::BFloat16};
-  constexpr model::GdnStateLayout kAuxiliaryState{36, 3, 8192, 32, 128, 128, ops::GdnStateFormat::Float32,
-                                                  2'100'003};
+  constexpr model::GdnStateLayout kBf16State = gdnState(48, 16, 48, ops::GdnStateFormat::BFloat16);
+  constexpr model::GdnStateLayout kAuxiliaryState = gdnState(36, 16, 32, ops::GdnStateFormat::Float32, 2'100'003);
   for (const model::GdnStateLayout &target : {kTargetState, kBf16State, kAuxiliaryState}) {
     const model::CompositeStateLayout layout{target, kDraftState};
     const uint64_t slot = model::SlotFile::slotBytesFor(layout.cachedBytes());

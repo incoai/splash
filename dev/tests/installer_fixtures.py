@@ -29,12 +29,13 @@ QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
 INKLING = families.named("Inkling-2-Mini")
 MUSE_GLIMMER = families.named("Muse-Glimmer-1.5-30B")
+NEMOCHONK = families.named("NemoChonk-Nano-95B-A7B")
 # The families of a fixture of the config the installer derives from their
 # GGUF (gguf_config): their gguf-config.json, beside the release's
 # config.json (Muse Glimmer's), or else their config.json, that config or the
 # release's where it holds the keys of that one (Inkling 2's); an MLX
 # config.json of one is mlx-config.json.
-GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER)
+GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER, NEMOCHONK)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
 # An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
 # from its GGUF, beside its MLX mlx-config.json, or the release's, beside the
@@ -75,6 +76,8 @@ def safetensors_tensors(family):
     (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
     (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7),
+    NemoChonk-Nano-95B-A7B's
+    mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp (61c1d01de54b),
     and the releases whose config.json the family's fixture is:
     Inkling-2-Mini's, thinkingmachines/Inkling-2-Mini (fcd43a4241eb), and
     Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e)."""
@@ -264,6 +267,7 @@ GGML = {
     "Q5_K": 13,
     "Q6_K": 14,
     "IQ2_XXS": 16,
+    "IQ2_XS": 17,
     "IQ3_XXS": 18,
     "IQ1_S": 19,
     "IQ4_NL": 20,
@@ -295,7 +299,9 @@ def tensor_table(family=MOE, tensors="gguf-tensors.json"):
     766911a6b7369840a91dbcd95f9f997acaab6cd6), Qwen4-35B-A3B's the two parts of
     unsloth/Qwen4-35B-A3B-GGUF's UD-Q4_K_M (revision
     a1d33fca9a3f7cab8a959f600ff3afb9a02d3aa3), its MTP layer in the first and
-    its n-gram table in the second, whose headers alone were read."""
+    its n-gram table in the second, whose headers alone were read, and
+    NemoChonk-Nano-95B-A7B's ISTA-DASLab's IQ3_XXS (revision
+    e91443894077fb5c48c426c242fe05e277bf9137)."""
     return [
         (name, extents, GGML[kind])
         for name, (kind, extents) in family_config(family, tensors).items()

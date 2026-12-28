@@ -135,8 +135,9 @@ struct ServeSettings: Equatable {
 
     /// The options a start of a model of `family` passes: not those it does not take, nor those at its own default.
     func usable(by family: ModelFamily) -> ServeSettings {
-        ServeSettings(values: values.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
-                      apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate)
+        let listed = Dictionary(uniqueKeysWithValues: values.map { ($0.key, family.listed($0.key, $0.value)) })
+        return ServeSettings(values: listed.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
+                             apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate)
     }
 
     /// When a selection has no record, let serve prepare it unless the family can change
@@ -312,7 +313,8 @@ struct LaunchOption: Identifiable, Sendable {
     }
 }
 
-/// What a chat template makes of the efforts: whether a request naming none thinks, those it renders apart, and its default.
+/// What a chat template makes of the efforts: whether a request naming none thinks, those it renders apart, its default, and
+/// whether none turns the thinking off.
 struct ModelReasoning: Decodable, Hashable, Sendable {
     /// Nil where the model decides.
     var thinks: Bool?
@@ -320,22 +322,28 @@ struct ModelReasoning: Decodable, Hashable, Sendable {
     var efforts: [String] = []
     /// The one of `efforts` that a request naming none gets, nil for none of them; the menus read `initial`.
     var standard: String?
+    /// False where the model thinks at every effort; nil where its record doesn't say.
+    var off: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case thinks, efforts, standard = "default"
+        case thinks, efforts, standard = "default", off
     }
 
-    /// The menus' choices, from the most effort to none; medium stands for all that render alike.
+    /// The menus' choices, from the most effort to none, where the model takes that; medium stands for all that render alike.
     var levels: [(value: String, title: String)] {
         (efforts.isEmpty ? [(value: "medium", title: "Thinking")] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
-            + [(value: "none", title: Self.title("none"))]
+            + (off == false ? [] : [(value: "none", title: Self.title("none"))])
     }
 
     /// The effort of `levels` that a request naming none gets; nil where that is none of them.
     var initial: String? { thinks == false ? "none" : efforts.isEmpty ? "medium" : standard }
 
-    /// What `levels` lists `effort` as: any that turns on a thinking that is only on or off, as medium.
-    func level(_ effort: String) -> String { efforts.isEmpty && effort != "none" ? "medium" : effort }
+    /// What `levels` lists `effort` as: any that turns on a thinking that is only on or off, as medium, and none as the
+    /// least where the model always thinks.
+    func level(_ effort: String) -> String {
+        if effort == "none" { return off == false ? efforts.first ?? effort : effort }
+        return efforts.isEmpty ? "medium" : effort
+    }
 
     static func title(_ effort: String) -> String {
         switch effort {
@@ -359,7 +367,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
-    /// `top_p`, `top_k`): its publisher's; nil for a family not known.
+    /// `top_p`, `top_k`, `min_p`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
     /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
     /// with; nil for a family not known, whose models take int8 and bf16.
@@ -394,6 +402,11 @@ struct ModelFamily: Decodable, Equatable, Sendable {
         case Self.effort: reasoning?.initial
         default: nil
         }
+    }
+
+    /// What its menu lists a `value` kept for `flag` as: for Thinking, the model's level (`ModelReasoning.level`).
+    func listed(_ flag: String, _ value: String) -> String {
+        flag == Self.effort ? reasoning?.level(value) ?? value : value
     }
 
     /// Only a model with weights that `--weights auto` loads otherwise can use `--weights`.
@@ -516,7 +529,7 @@ extension LaunchOption {
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
-            help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
+            help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B, or the token table of Mistral 5 Nano; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
         LaunchOption(
             flag: "--ple-file-cache", title: "PLE file cache",
@@ -828,8 +841,9 @@ enum Sampling {
 
     /// What `setting`'s empty field shows: the value `family` gives it, or that the model's default applies.
     static func placeholder(_ setting: Setting, _ family: ModelFamily) -> String {
-        guard main.contains(where: { $0.name == setting.name }) else { return setting.neutral }
-        guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
+        guard let value = family.sampling?[setting.name] else {
+            return main.contains { $0.name == setting.name } ? "Model’s Default" : setting.neutral
+        }
         if setting.name == "top_k", value <= 0 { return "Off" }
         return Int(exactly: value).map(String.init) ?? String(value)
     }

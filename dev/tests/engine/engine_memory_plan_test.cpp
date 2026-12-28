@@ -3,6 +3,7 @@
 #include "TestJson.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
+#include "model/NemoChonk.hpp"
 #include "TestModel.hpp"
 #include "TestRegistry.hpp"
 
@@ -596,6 +597,7 @@ struct Target final {
   // The row cache an automatic table takes at most
   // (model::StreamableWeights::tableShareBytes).
   uint64_t tableShareBytes = 0;
+  bool tableLoads = false;
 
   // Everything loaded, or the parts through stores of expertBytes and tableBytes.
   [[nodiscard]] ModelMemoryProfile profile(uint64_t expertBytes = 0, uint64_t tableBytes = 0,
@@ -620,6 +622,7 @@ struct Target final {
             .windowTokens = window,
             .experts = experts,
             .table = table,
+            .tableLoads = tableLoads,
             .tableShareBytes = tableShareBytes,
             .sparseKv = sparseKv,
             .tierWritable = true,
@@ -671,6 +674,22 @@ const Target kFlashNext{"Qwen3.8-Flash-Next",
                         {.allBytes = 28'799'139'840, .minimumBytes = 16 * kMiB},
                         test::sparseKvShape(),
                         kFlashNextTableShare};
+
+// Mistral 5 Nano in IQ3_XXS, as the 48 GB M5 Pro loads it: a request holds little KV beside a large state.
+const Target kNemoChonk{"NemoChonk-Nano-95B-A7B",
+                        2'615'672'832,
+                        509'165'568,
+                        0,
+                        {135'004'160, 498'237'440, 253'231'104},
+                        {135'004'160, 1'141'866'496, 253'231'104},
+                        0,
+                        model::NemoChonkLayout{}.kvLayout(),
+                        1'048'576,
+                        {.allBytes = 33'067'894'784, .minimumBytes = 9 * kGiB},
+                        {.allBytes = 1'610'612'736, .minimumBytes = 26 * kMiB},
+                        std::nullopt,
+                        26 * kMiB,
+                        true};
 
 StreamedMemoryPlan requirePlan(const StreamedMemoryInputs &inputs) {
   StreamedMemoryResult result = planStreamedMemory(inputs);
@@ -1209,6 +1228,34 @@ TEST(Dense35BContextGrowsWithTheBudget) {
     }
     require(streams && whole,
             std::string("the budgets on the ") + mac.name + " did not span both plans of the 35B's experts");
+  }
+}
+
+// A token table streams before an expert does, through its share alone, and loads once the whole window fits beside it:
+// no larger budget serves a shorter context.
+TEST(ATokenTableStreamsForWholeExperts) {
+  const StreamedMemoryPlan plan48 = requirePlan(kNemoChonk.inputs(k48g));
+  require(plan48.tableBytes == kNemoChonk.tableShareBytes && !plan48.expertBytes,
+          "the 48 GB Mac does not hold every expert beside the streamed token table");
+  for (const uint32_t asked : {0u, 524'288u}) {
+    bool loads = false;
+    uint32_t previous = asked ? asked : 65'536;
+    for (uint64_t budget = 20 * kGiB; budget <= hardBudget(kM5Pro); budget += 64 * kMiB) {
+      StreamedMemoryInputs inputs = kNemoChonk.inputs(kM5Pro);
+      inputs.hardBudgetBytes = budget;
+      inputs.requestedContextTokens = asked;
+      const StreamedMemoryPlan plan = requirePlan(inputs);
+      ModelMemoryProfile profile = kNemoChonk.profile(plan.expertBytes, plan.tableBytes);
+      profile.requestedContextTokens = asked;
+      const uint32_t context = test::requireMemoryPlan(deviceOf(kM5Pro), profile, budget).maximumContextTokens();
+      require(plan.tableBytes <= kNemoChonk.tableShareBytes && !(plan.expertBytes && !plan.tableBytes) &&
+                  !(loads && plan.tableBytes) && context >= (plan.tableBytes || asked ? previous : kNemoChonk.window),
+              "a budget of " + std::to_string(budget / kMiB) + " MiB serves " + std::to_string(context) +
+                  " tokens beside " + std::to_string(plan.tableBytes / kMiB) + " MiB of a streamed token table");
+      previous = context;
+      loads = !plan.tableBytes;
+    }
+    require(loads, "the token table did not load on the 64 GB Mac");
   }
 }
 

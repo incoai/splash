@@ -50,8 +50,8 @@ constexpr uint16_t kNan = 0x7FC0;
 
 std::mt19937 rng(17);
 
-constexpr DenseEpilogue kEpilogues[] = {DenseEpilogue::None, DenseEpilogue::GeluTanh, DenseEpilogue::GeluErf,
-                                        DenseEpilogue::Residual, DenseEpilogue::ScaledResidual};
+constexpr DenseEpilogue kEpilogues[] = {DenseEpilogue::None,      DenseEpilogue::GeluTanh, DenseEpilogue::GeluErf,
+                                        DenseEpilogue::SiluGated, DenseEpilogue::Residual, DenseEpilogue::ScaledResidual};
 
 std::vector<float> randomBf16(size_t count, float scale) {
   std::uniform_real_distribution<float> uniform(-scale, scale);
@@ -88,6 +88,8 @@ const char *kernelSuffix(DenseEpilogue epilogue) {
     return "_gelu_tanh";
   case DenseEpilogue::GeluErf:
     return "_gelu_erf";
+  case DenseEpilogue::SiluGated:
+    return "_silu_gated";
   case DenseEpilogue::Residual:
     return "_residual";
   case DenseEpilogue::ScaledResidual:
@@ -103,6 +105,8 @@ const char *epilogueName(DenseEpilogue epilogue) {
     return "gelu tanh";
   case DenseEpilogue::GeluErf:
     return "gelu erf";
+  case DenseEpilogue::SiluGated:
+    return "silu gated";
   case DenseEpilogue::Residual:
     return "residual";
   case DenseEpilogue::ScaledResidual:
@@ -183,11 +187,12 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
                            b = randomBf16(outputs, 0.5F);
   const std::vector<float> r = randomBf16(size_t(rows) * outputs, 1.0F);
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
-  const bool residual = scaled || epilogue == DenseEpilogue::Residual;
+  const bool residual = scaled || epilogue == DenseEpilogue::Residual, gated = epilogue == DenseEpilogue::SiluGated;
   const std::vector<float> scale = randomBf16(outputs, 0.3F);
   const size_t tail = size_t(64) * outputs;
+  // The rows a residual adds to, or the gate.
   const MetalBuffer output = residual ? f32Buffer(backend, r, tail)
-                                      : bf16Buffer(backend, std::vector<float>(size_t(rows) * outputs, 0.0F), tail);
+                                      : bf16Buffer(backend, gated ? r : std::vector<float>(size_t(rows) * outputs, 0.0F), tail);
   const DenseWeights weights{q8 ? MetalBuffer{} : bf16Buffer(backend, w), bf16Buffer(backend, b),
                              bf16Buffer(backend, scale),
                              q8 ? std::vector{quantized.segment} : std::vector<QuantizedSegment>{}};
@@ -219,13 +224,15 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
         expected = gelu(epilogue, sum);
         rounding *= 1.13; // GELU's steepest slope
       }
-      if (scaled) expected *= scale[n], magnitude *= std::fabs(scale[n]), rounding *= std::fabs(scale[n]);
-      if (residual) expected += r[size_t(m) * outputs + n];
+      const double held = r[size_t(m) * outputs + n];
+      const double factor = scaled ? scale[n] : gated ? held / (1.0 + std::exp(-held)) : 1.0;
+      expected *= factor, magnitude *= std::fabs(factor), rounding *= std::fabs(factor);
+      if (residual) expected += held;
       const size_t index = size_t(m) * outputs + n;
       const double got = residual ? static_cast<const float *>(output.contents())[index]
                                   : bf16ToFloat(static_cast<const uint16_t *>(output.contents())[index]);
       const double bound = (residual ? 0x1p-22 : 0x1p-8) * std::fabs(expected) +
-                           (scaled ? 0x1p-22 * std::fabs(r[size_t(m) * outputs + n]) : 0.0) +
+                           (scaled ? 0x1p-22 * std::fabs(held) : 0.0) +
                            inputs * 0x1p-24 * magnitude + rounding + 1e-6;
       if (!(std::fabs(got - expected) <= bound))
         return label + " [" + std::to_string(m) + "," + std::to_string(n) + "]: " + std::to_string(got) + " vs " +
@@ -315,8 +322,9 @@ void testOffsets(MetalBackend &backend, const DenseLinear &dense) {
     const size_t element = epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::ScaledResidual ? 4 : 2;
     const MetalBuffer alone = sharedBuffer(backend, size_t(rows) * outputs * element);
     const MetalBuffer packed = sharedBuffer(backend, size_t(rows + shift) * outputs * element);
-    std::memset(alone.contents(), 0, alone.sizeBytes());
-    std::memset(packed.contents(), 0, packed.sizeBytes());
+    // 0.75 in either type: what a residual adds to, and a gate.
+    std::memset(alone.contents(), 0x3F, alone.sizeBytes());
+    std::memset(packed.contents(), 0x3F, packed.sizeBytes());
     CommandGraph graph;
     dense.add(graph, weights, outputs, inputs, bf16Buffer(backend, x), alone, rows, epilogue);
     dense.add(graph, weights, outputs, inputs, bf16Buffer(backend, shifted), packed, rows + shift, epilogue);

@@ -425,7 +425,7 @@ struct ServeSettingsTests {
         let levels = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "medium", "xhigh"], standard: "xhigh"))
         // In the Chat's order, most to least and No Thinking last, the default in its own place.
         #expect(menu(levels) == ["Extra High, default", "Medium", "Low", "No Thinking"])
-        let inkling = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], standard: "high"))
+        let inkling = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], standard: "high", off: true))
         #expect(menu(inkling) == ["Extra High", "High, default", "Medium", "Low", "Minimal", "No Thinking"])
         let kept = ServeSettings(values: ["--default-reasoning-effort": "max"], apiKey: nil)
         #expect(!kept.usable(by: levels).serveArguments(model: "a/b").contains("--default-reasoning-effort"))
@@ -436,12 +436,18 @@ struct ServeSettingsTests {
         #expect(kept.usable(by: on).values.isEmpty)
         // An effort the Chat kept under another template turns it on.
         #expect(on.reasoning?.level("high") == "medium" && on.reasoning?.level("none") == "none")
+        // A model without a none is offered none; one the Chat or the option kept is its least effort.
+        let always = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "high", "max"], standard: "high", off: false))
+        #expect(menu(always) == ["Max", "High, default", "Low"])
+        #expect(always.reasoning?.level("none") == "low" && levels.reasoning?.level("none") == "none")
+        #expect(ServeSettings(values: ["--default-reasoning-effort": "none"], apiKey: nil).usable(by: always).values
+            == ["--default-reasoning-effort": "low"])
         let off = Self.moe.thinking(ModelReasoning(thinks: false, efforts: [], standard: nil))
         #expect(menu(off) == ["Thinking", "No Thinking, default"] && thinking.choices(for: off).first?.value == "medium")
         #expect(menu(Self.moe).first == "Model’s Default, default" && menu(Self.moe).count == 8)
         #expect(kept.usable(by: Self.moe).values.count == 1)
-        let record = try JSONDecoder().decode(ModelReasoning.self, from: Data(#"{"thinks": true, "efforts": ["low"], "default": "low"}"#.utf8))
-        #expect(record == ModelReasoning(thinks: true, efforts: ["low"], standard: "low"))
+        let record = try JSONDecoder().decode(ModelReasoning.self, from: Data(#"{"thinks": true, "efforts": ["low"], "default": "low", "off": false}"#.utf8))
+        #expect(record == ModelReasoning(thinks: true, efforts: ["low"], standard: "low", off: false))
     }
 
     /// What 1.7.3's one field kept reads into them, and an empty field passes nothing.
@@ -476,6 +482,8 @@ struct ServeSettingsTests {
         oversized.sampling = ["top_k": 1e100]
         #expect(Sampling.placeholder(topK, oversized) == String(1e100))
         #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
+        qwen.sampling?["min_p"] = 0.005
+        #expect(Sampling.placeholder(minP, qwen) == "0.005")
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
         // Qwen3.5-122B-A10B's temperature of 0.6, as its family's record writes it, shows as written.

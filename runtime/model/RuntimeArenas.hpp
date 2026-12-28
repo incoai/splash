@@ -156,7 +156,7 @@ struct RuntimeGeometry final {
 [[nodiscard]] inline AttentionReach attentionReach(const QwenTargetGeometry &target, uint32_t attention) noexcept {
   if (const uint32_t window = target.attentionVariant(attention).windowTokens)
     return {.windowTokens = window + 1};
-  if (target.kvLayout.reads == kv::Reads::SelectedBlocks)
+  if (target.kvLayout.reads != kv::Reads::EveryPage)
     return {.denseHistoryTokens = target.indexerTokens(),
             .selectedTokens = target.indexerTokens(),
             .blockTokens = target.indexerBlockTokens};
@@ -321,8 +321,9 @@ struct TargetArenaLayout final {
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
     const auto tensor = static_cast<TargetTensor>(index);
     if (targetTensorPhase(tensor) != TargetPhase::Carried) continue;
-    // Never live at once in a chunk: the first mix reads Hidden0, Normalized comes next, the final mix writes Hidden1.
-    if (shape.chunks > 1 && target.hyperConnected() &&
+    // Of several streams, never live at once in a chunk: the first mix reads Hidden0, Normalized comes next, the final
+    // mix writes Hidden1.
+    if (shape.chunks > 1 && !target.mixersAddToHidden() &&
         (tensor == TargetTensor::Hidden1 || tensor == TargetTensor::Normalized)) {
       layout.offsets[index] = layout.offsets[static_cast<uint32_t>(TargetTensor::Hidden0)];
       continue;
@@ -834,5 +835,11 @@ private:
   ops::LinearScratch linearScratch_;
   uint64_t bytes_ = 0;
 };
+
+// Prefill plans read plain bf16 rows; the int8 prefill tile quantizes them into the table and sums.
+[[nodiscard]] ops::LinearScratch prefillLinearScratch(const PrefillArena &arena);
+// A step's tensors of the arena, of chunk `chunk` where each chunk of a prefill group holds its own.
+[[nodiscard]] QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk);
+[[nodiscard]] QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chunk);
 
 } // namespace splash::model

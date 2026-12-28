@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from itertools import groupby
 
 from . import json_codec
 from .documents import checked_file
@@ -228,8 +230,31 @@ def normalize_messages(messages, *, vision, frames_text_parts=False, video=False
     return normalized
 
 
+def results_by_call(messages):
+    """`messages` with each run of tool results in the order of the calls before it. The
+    k-th result of an id belongs to its k-th call, any more to its last."""
+
+    def place(result):
+        own = places.get(result.get("tool_call_id"), [math.inf])
+        return own.pop(0) if len(own) > 1 else own[0]
+
+    ordered, places = [], {}
+    for role, run in groupby(messages, key=lambda message: message["role"]):
+        run = list(run)
+        if role == "tool":
+            run.sort(key=place)
+        elif role == "assistant":
+            places = {}
+            calls = (call for turn in run for call in turn.get("tool_calls", ()))
+            for index, call in enumerate(calls):
+                places.setdefault(call.get("id"), []).append(index)
+        ordered += run
+    return ordered
+
+
 def template_messages(messages):
-    """Render a call whose arguments are not an object as text, not as a call."""
+    """Render a call whose arguments are not an object as text, not as a call, for a
+    format that writes them one by one or inside an object."""
     result = []
     for message in messages:
         calls = message.get("tool_calls", [])

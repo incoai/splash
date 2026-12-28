@@ -42,6 +42,8 @@ const char *epilogueSuffix(DenseEpilogue epilogue) noexcept {
     return "_gelu_tanh";
   case DenseEpilogue::GeluErf:
     return "_gelu_erf";
+  case DenseEpilogue::SiluGated:
+    return "_silu_gated";
   case DenseEpilogue::Residual:
     return "_residual";
   case DenseEpilogue::ScaledResidual:

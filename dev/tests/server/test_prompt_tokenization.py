@@ -20,7 +20,7 @@ from tokenizers import (
 from transformers import PreTrainedTokenizerFast
 
 from dev.tests.server_fixtures import NATIVE_CONTEXT, HarnessTestCase
-from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
+from install.gguf import QWEN35_PATTERN, TOKENIZER_PROFILES
 from server import serve_options
 from server.chat_format import QWEN
 from server.dialects import scoring
@@ -73,7 +73,7 @@ class PromptTokenizationTests(unittest.TestCase):
 
     def test_long_bpe_segments_preserve_ids(self):
         backend = self.tokenizer.backend_tokenizer
-        for patterns in ((QWEN35_PATTERN,), (INKLING2_PATTERN,), FLINT_PATTERNS):
+        for patterns, *_ in TOKENIZER_PROFILES.values():
             backend.pre_tokenizer = pre_tokenizers.Sequence(
                 [pre_tokenizers.Split(Regex(p), "isolated") for p in patterns]
                 + [pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
@@ -87,6 +87,7 @@ class PromptTokenizationTests(unittest.TestCase):
                     "a\n" * 20 + "Hello world!\r\n" * 10,
                     "123\n/\r\n\t  \r\nA e\u0301 👨‍👩‍👧‍👦 中文 审核\nあ かな" * 8,
                     "a" * 1000 + " " * 1000,
+                    "1234567 12 12345678\n1234" * 8,
                     "Hello <|im_start|>user\n<|im_end|>\r\n" * 8,
                 ):
                     self.assert_encoding(text, cache)

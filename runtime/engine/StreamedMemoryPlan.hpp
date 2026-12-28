@@ -27,6 +27,8 @@ struct StreamedMemoryInputs final {
   uint32_t relaunchContextTokens = 0;
   StreamedPart experts;
   StreamedPart table;
+  // Whether an automatic table loads where a long context fits beside it.
+  bool tableLoads = false;
   // The most an automatic table's row cache takes.
   uint64_t tableShareBytes = 0;
   // The hot block cache's target, never below its floor; none: at its floor.

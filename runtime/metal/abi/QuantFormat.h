@@ -302,9 +302,15 @@ inline constexpr bool quant_moe_int8_format(uint32_t format) {
 // X(format, name token) of the ungated experts whose passes take int8 rows: a weight and its group's scale are a whole
 // byte together, so that they round nothing and scale their sums once in 256 inputs.
 #define QUANT_MOE_INT8_BLOCK_FORMATS(X) X(GGUF_FMT_IQ1S, iq1s) X(GGUF_FMT_IQ1M, iq1m)
+// And of those whose grids alone are whole bytes, with a scale for 32 inputs, by which they scale their sums.
+#define QUANT_MOE_INT8_GROUP_FORMATS(X)                                                                              \
+  X(GGUF_FMT_IQ3S, iq3s) X(GGUF_FMT_IQ3XXS, iq3xxs) X(GGUF_FMT_IQ2XXS, iq2xxs)
 #define QUANT_MOE_INT8_BLOCK_IS(F, f) || format == (F)
+inline constexpr bool quant_moe_int8_group_format(uint32_t format) {
+  return false QUANT_MOE_INT8_GROUP_FORMATS(QUANT_MOE_INT8_BLOCK_IS);
+}
 inline constexpr bool quant_moe_int8_block_format(uint32_t format) {
-  return false QUANT_MOE_INT8_BLOCK_FORMATS(QUANT_MOE_INT8_BLOCK_IS);
+  return quant_moe_int8_group_format(format) QUANT_MOE_INT8_BLOCK_FORMATS(QUANT_MOE_INT8_BLOCK_IS);
 }
 #undef QUANT_MOE_INT8_BLOCK_IS
 // The formats a vision tower's matrices come in; must match the dense kernels' QUANT_DENSE_FORMATS.

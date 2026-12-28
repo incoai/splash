@@ -570,10 +570,12 @@ SERVE_OPTIONS = (
             "rest from the SSD; off loads the whole table, 28.8 GB of "
             "Flash-Next's IQ4_NL GGUF, 11.5 GB of Qwen4-35B-A3B's "
             "(default: auto, a cache of at most the "
-            "rows of a 128K-token prompt, less where memory is short)",
+            "rows of a 128K-token prompt, less where memory is short); the same "
+            "for Mistral 5 Nano's token table, which auto loads where the "
+            "experts load and memory is left",
         ),
         engine=EngineArgument("--ple-memory"),
-        needs="ple_table",
+        needs="streamed_table",
     ),
     ServeOption(
         "--ple-file-cache",
@@ -593,7 +595,7 @@ SERVE_OPTIONS = (
             "pressure (default: auto)",
         ),
         engine=EngineArgument("--ple-file-cache"),
-        needs="ple_table",
+        needs="streamed_table",
     ),
     ServeOption(
         "--expert-memory",
@@ -820,8 +822,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, else the value that leaves the "
-            "logits unchanged)",
+            "temperature, top_p, top_k and min_p, else the value that leaves "
+            "the logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),
@@ -835,7 +837,7 @@ SERVE_OPTIONS = (
             "the request asks: "
             + ", ".join(REASONING_EFFORTS[:-1])
             + f" or {REASONING_EFFORTS[-1]}; none (or off) turns thinking off "
-            "(default: SPLASH_REASONING_EFFORT, else each request's own)",
+            "where the model can (default: SPLASH_REASONING_EFFORT, else each request's own)",
         ),
         environment="SPLASH_REASONING_EFFORT",
         needs="reasoning_switch",
@@ -1082,7 +1084,7 @@ SERVE_OPTIONS = (
             "weights in groups of 64 and GGUF Q8_0, Q5_K, Q4_K and most IQ2 "
             "to IQ4 ones (int8-activation prefill), Muse Glimmer decode, on an "
             "M5 rotated PQ2_0 decode, and attention over the INT8 KV cache (but "
-            "Muse Glimmer's); there it "
+            "Muse Glimmer's and Mistral 5's); there it "
             "also holds the residual streams of Qwen4 and Qwen3.8-Flash-Next "
             "in bf16, not fp32; bf16 does neither, for evaluations and bf16 parity "
             "(default: bf16 for Inkling-2, auto for every other model)",

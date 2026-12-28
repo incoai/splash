@@ -6,9 +6,8 @@
 #include <stdint.h>
 #endif
 
-// A threadgroup's query rows of one head and its threads, and the keys of one tile.
+// A threadgroup's query rows of one head, and the keys of one tile.
 #define SPLASH_DENSE_ATTENTION_ROWS 32u
-#define SPLASH_DENSE_ATTENTION_THREADS 128u
 #define SPLASH_DENSE_ATTENTION_KEYS 128u
 // The same of the kernel that keeps its scores in matmul2d's lanes. Each of its simdgroups owns 16 of the rows.
 #define SPLASH_DENSE_ATTENTION_LANE_ROWS 128u
@@ -18,6 +17,12 @@
 // Queries and keys are zero-padded to a multiple of 16 dimensions, the K extent a matmul takes.
 inline constexpr uint32_t splash_dense_attention_padded(uint32_t dimensions) {
   return (dimensions + 15u) / 16u * 16u;
+}
+
+// The threads of such a threadgroup: over 128, a lane would hold 32 sums of a 128-wide head's values, of which a build
+// with shader validation loses some.
+inline constexpr uint32_t splash_dense_attention_threads(uint32_t dimensions) {
+  return dimensions > 96u ? 256u : 128u;
 }
 
 // Strides are in elements; `rows` is both the query rows and the keys.

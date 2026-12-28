@@ -702,7 +702,8 @@ uint32_t takeFormats(MoeShape &shape, const std::vector<BlockMoeWeights> &blocks
   return moeRouterFormat(pointers);
 }
 
-// On Apple9 a step of at most MOE_NARROW_ROWS rows reads them in place, one of 9 to 16 gathers them onto 8-row tiles.
+// On Apple9 a step of at most MOE_NARROW_ROWS rows reads them in place, one of 9 to 16 gathers them onto 8-row tiles,
+// as experts without a gate do at any rows.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     if (family != 9) continue;
@@ -971,7 +972,7 @@ template <class Family> std::vector<RelativeAttentionVariant> relativeVariants(c
 // None for a family whose layers attend through relative attention.
 template <class Family> std::vector<AttentionVariant> attentionVariants(const Family &family) {
   std::vector<AttentionVariant> variants;
-  if (!family.relativeAttention().empty()) return variants;
+  if (!test::attendsPages(family)) return variants;
   const kv::Layout base = family.kvLayout();
   for (uint32_t a = 0; a < base.attentionLayers; ++a) {
     const AttentionVariant v{.rotated = a >= 64 || !(family.unrotatedLayers >> a & 1),
@@ -991,7 +992,7 @@ std::vector<uint32_t> verifyHistories(uint32_t lanes, uint32_t history) {
 
 void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
   model::forEachFamily([&](const auto &family) {
-    if (!family.relativeAttention().empty()) return;
+    if (!test::attendsPages(family)) return;
     const std::string f(family.family);
     const std::vector<AttentionVariant> variants = attentionVariants(family);
     const kv::Layout base = family.kvLayout();

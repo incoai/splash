@@ -921,13 +921,14 @@ void checkGdnWidths() {
   withoutGates.packedGdnWidth = shipped.convolutionDimension + shipped.attentionWidth;
   rejects([&] { sizeArenas(withoutGates); }, "invalid model runtime geometry",
           "packed GDN rows without the gates reached arena sizing");
-  // A layer's decode tape is sized as the GDN decode reads it, and is none without GDN layers.
+  // A layer's decode tape is sized as its operator reads it, and is none without recurrent layers.
   model::forEachFamily([](const auto &family) {
     model::requireQwenLayout(family);
     const model::GdnStateLayout state = family.gdnStateLayout();
-    require(family.gdnLayerCount() ? state.tapeLayerBytes() == ops::gdnTapeLayerBytes(test::gdnShape(family))
-                                   : !state.tapeBytes(),
-            "a family's state layout does not size its decode tape as the GDN decode reads it");
+    require(family.deltaProduct.heads ? state.tapeLayerBytes == ops::DeltaProduct::tapeLayerBytes(family.deltaProduct)
+            : family.gdnLayerCount()  ? state.tapeLayerBytes == ops::gdnTapeLayerBytes(test::gdnShape(family))
+                                      : !state.tapeBytes(),
+            "a family's state layout does not size its decode tape as its operator reads it");
   });
   auto strayGdn = model::FlintLayout{};
   strayGdn.gdnKeyHeads = 16;

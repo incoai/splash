@@ -263,7 +263,7 @@ class SamplingTests(HarnessTestCase):
         family = mock.Mock(sampling=families.SamplingDefaults(1.0, 0.95, 20))
         for pairs, expected in (
             # None given: the family's alone.
-            ([], {"temperature": 1.0, "top_p": 0.95, "top_k": 20}),
+            ([], {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
             # A field the family sets is replaced, one it leaves out is
             # added, and of two pairs for one name the last wins.
             (
@@ -272,6 +272,7 @@ class SamplingTests(HarnessTestCase):
                     "temperature": 0.5,
                     "top_p": 0.95,
                     "top_k": 20,
+                    "min_p": 0.0,
                     "presence_penalty": 1.5,
                 },
             ),

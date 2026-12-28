@@ -49,7 +49,8 @@ struct DeltaProductPrefillBuffers final {
   metal::MetalBuffer convolutionIn, convolutionOut;  // bf16 [3][channels]
   metal::MetalBuffer keyBlocks, outputs;             // workspace()'s
   metal::MetalBuffer recurrentIn, recurrentOut;      // [heads][64][128] in the state's format
-  metal::MetalBuffer hidden;                         // bf16 [tokens][heads * 64]
+  metal::MetalBuffer hidden;                         // bf16 [tokens - firstRead][heads * 64]
+  uint32_t firstRead = 0;                            // the rows before it only advance the state
 };
 
 struct DeltaProductDecodeBuffers final {

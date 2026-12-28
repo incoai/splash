@@ -226,7 +226,8 @@ reads the first 24 and writes nine rows, for the tokens 24 to 32, to
 A reference's residuals compare with the captures
 (`dev/tools/flint_reference.py` writes Flint's,
 `dev/tools/inkling2_reference.py` Inkling 2's and
-`dev/tools/muse_glimmer_reference.py` Muse Glimmer's, `residuals.npy`): a draft of
+`dev/tools/muse_glimmer_reference.py` Muse Glimmer's, `residuals.npy`, and
+`dev/tools/nemochonk_reference.py` Mistral 5's, each block's `mixer_input`): a draft of
 the layers to compare, such as a test draft whose `fc` reads them, makes them
 its captures.
 

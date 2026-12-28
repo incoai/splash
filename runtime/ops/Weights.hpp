@@ -282,6 +282,8 @@ public:
   bool keepDecodeMatrix = false;
   // Long chunks run each segment the int8 prefill tile takes on it, not only a projection of such segments alone.
   bool int8BySegment = false;
+  // No plan rounds its inputs to int8, whatever the setting, as its publisher does not.
+  bool bf16Inputs = false;
   // Attached by a loader.
   ProjectionLora lora;
 

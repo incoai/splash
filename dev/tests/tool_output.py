@@ -46,8 +46,10 @@ class Reader(output.OutputReader):
             if each.call_syntax is syntax
         )
         super().__init__(
-            chat_format, policy, request_id, thinking, begun, structured, streaming
+            chat_format, policy, request_id, thinking, structured, streaming
         )
+        if begun and chat_format.text_frames and not thinking:
+            self.pending = chat_format.text_frames[0]
         self.events = []
 
     def put(self, text):

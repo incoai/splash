@@ -36,6 +36,10 @@ TOKENIZERS = (
     ("unsloth/flint-GGUF", "mlx-community/flint-mixed-3-4bit"),
     ("unsloth/Inkling-2-Mini-GGUF", "mlx-community/Inkling-2-Mini-4bit"),
     ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "meta-models/Muse-Glimmer-1.5-30B"),
+    (
+        "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
+    ),
 )
 
 

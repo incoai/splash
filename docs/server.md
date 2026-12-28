@@ -168,21 +168,21 @@ Completion suggests commands, installed and suggested models
 | `--kv-format` | `int8` | How the KV cache is stored: `int8`, or `bf16` for more precision at twice the memory; 4-bit is `nvfp4` on Qwen4-35B-A3B and `q4_gs32_zpf16` on Muse Glimmer. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | How running requests' recurrent states are stored: `bf16` takes half the memory, for [many requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | How cached recurrent states are stored: `exact` keeps them unrounded, in about three times the room. See [state precision](#state-precision). |
-| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for rows of the PLE table, which stays on the SSD, e.g. `2G`; `off` loads the whole table. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for rows of the PLE table, which stays on the SSD, e.g. `2G`; `off` loads the whole table. The same for Mistral 5 Nano's token table. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | Whether macOS keeps the PLE rows read from the SSD in its file cache, outside `--max-memory`: `on`, `off`, or `auto`, only for an MLX checkpoint on a Mac of 48 GB or more. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for KV read back from the SSD, e.g. `1200M`. See [KV on the SSD](#kv-on-the-ssd). |
-| `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Chats are written to the SSD cache first, the newest before older ones, and those it cannot hold are lost: 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
+| `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Chats are written to the SSD cache first, the oldest first. A cache too small for all of them keeps the newest; once `--max-cache-disk-writes` is spent, those not yet written are lost. 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
 | `--max-cache-disk` | `auto` | Size of the SSD cache: `auto` takes a quarter of the free space, at most 32 GiB; a size such as `16G`; `0` turns it off. See [SSD cache](#ssd-cache). |
-| `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`, to spare the drive. See [SSD cache](#ssd-cache). |
+| `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day on average, e.g. `200G`, to spare the drive. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | Tokens between the points of older turns that the SSD cache keeps, from `4K`. Less makes a turn you edit or regenerate quicker, and writes more. |
 | `--persistent-cache` | Off | Keep the SSD cache across restarts, encrypted. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | The persistent cache's folder; needs `--persistent-cache`. |
 | `--served-model-name` | None | Another model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
-| `--sampling-default` | None (the served family's published `temperature`, `top_p` and `top_k`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
-| `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
+| `--sampling-default` | None (the served family's published `temperature`, `top_p`, `top_k` and `min_p`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
+| `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off where the model can. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | The most tokens a request may think, where it sets no budget itself. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends the thinking when the budget runs out, with `</think>` last. See [thinking token budget](#thinking-token-budget). |
@@ -231,6 +231,7 @@ the states fill the memory first:
 | Qwen3.6-35B-A3B | 200 MiB | 140 MiB |
 | Qwen3.8-27B | 394 MiB | 250 MiB |
 | Muse Glimmer 1.5 | 47 MiB, and at least 85 MB of KV | the same |
+| Mistral 5 Nano | 129 MiB | 104 MiB |
 
 Where memory holds fewer requests than `--max-concurrent-requests`, the others
 wait. The start then says how many run at once, at the full context and at 4K,
@@ -341,13 +342,13 @@ The budget covers Metal's memory, not the whole process.
 The budget goes to the weights first, then to the KV of a context. A MoE model
 whose experts do not fit beside 64K tokens of context keeps some of them on the
 SSD ([streamed experts](#streamed-experts)), so a long `--max-context` can make it
-slower. A dense model gets the context that is left. If the model does not fit,
-the start prints a memory breakdown and stops before it loads anything.
+slower. A dense model gets the context that is left. If the model does not fit, the
+start prints a memory breakdown and stops before it loads anything.
 
 The context limit
 is the model's native window, 256K tokens for the Qwen families and Flint,
-1,048,576 for Qwen4-35B-A3B and Muse Glimmer and 1,010,000 for Inkling 2, when
-the budget holds it beside the weights and,
+1,048,576 for Qwen4-35B-A3B, Muse Glimmer and Mistral 5 Nano and 1,010,000 for
+Inkling 2, when the budget holds it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) of a dense model, and
 otherwise what the budget holds. `--max-context` sets it, such as
@@ -401,6 +402,9 @@ the rows a request needs are read into a cache in memory.
   refused, and one that holds the whole table loads it.
 - `--ple-memory off` loads the whole table. So do a GGUF whose table is NVFP4 or
   rotated, for which a size is refused.
+
+Mistral 5 Nano has no such table, but its token table, 1.6 GB, is read the same way:
+`auto` keeps it on the SSD until every expert and the longest context fit beside it.
 
 `--ple-file-cache` decides whether macOS keeps the rows read in its file cache,
 from which a later server finds them too. The pages lie outside `--max-memory`;
@@ -475,9 +479,9 @@ and 0.035 at 8K, 32K and 122K tokens, against 0.010, 0.013 and 0.016). Tests wit
 a right answer showed no clear loss up to 122K; longer contexts were not measured.
 
 On M5 and later Macs, INT8 KV also rounds the attention's queries to INT8 over
-longer histories, except on Muse Glimmer. First tokens at 32K to 64K come 4 to 7%
-sooner, at 1.37 times the KL of INT8 KV alone on Qwen3.8-27B. `--activations bf16`
-turns that off.
+longer histories, except on Muse Glimmer and Mistral 5. First tokens at 32K to 64K
+come 4 to 7% sooner, at 1.37 times the KL of INT8 KV alone on Qwen3.8-27B.
+`--activations bf16` turns that off.
 
 The [SSD cache](#ssd-cache) keeps every format as it is, and each has its own
 [persistent cache](#persistent-cache).
@@ -489,7 +493,7 @@ On M5 and later Macs `--activations auto` rounds activations to int8 in:
 - prompt chunks of more than 64 rows, through weights in
   [these formats](internals.md#int8-activation-prefill), and longer ones through
   a MoE model's experts;
-- attention over [INT8 KV](#kv-cache-precision), except Muse Glimmer's;
+- attention over [INT8 KV](#kv-cache-precision), except Muse Glimmer's and Mistral 5's;
 - on an M5, decode steps and prompt chunks of up to 64 rows of Ternary-Bonsai;
 - every step of Muse Glimmer's INT4-Q4_K GGUF and MLX 4- and 5-bit files in
   groups of 64.
@@ -510,27 +514,29 @@ bf16, not fp32.
 | Qwen4-35B-A3B UD-Q2_K_XL | 16% of prompts' time, 4K to 98K tokens (32-core M5 Max) | 6.9e-3 | 5.7e-3 |
 | Qwen3.8-Flash-Next UD-Q2_K_XL | 1% where its experts stream from the SSD (36 GB M5 Max) | 5.9e-3 | 5.2e-3 |
 | Flint UD-Q4_K_XL | 15% of prompts' time, 4K to 24K tokens (32-core M5 Max) | 7.6e-2 | 6.0e-2 |
+| Mistral 5 Nano IQ3_XXS | 6% of prompts of 8K tokens, 4% of 30K, some of its experts streaming (16-core M5 Pro) | 4.4e-3 | 4.3e-3 |
 | Inkling-2 UD-IQ3_XXS, `bf16` by default | 10-12% of prompts of 1.4K to 8K (12-core M6) | not measured; UD-Q4_K_M's, its experts in bf16, 0.14 after 4K tokens and 0.29 after 32K | |
 
-KL is how far, on average, `auto` moves the next tokens from `bf16`'s; `bf16`'s
-own, how far another cut of the prefill does. The true tokens stayed as likely on
-Muse Glimmer, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Flint
+KL is how far, on average, `auto` moves the next tokens from `bf16`'s; `bf16`'s own, how
+far another cut of the prefill does. Mistral 5 Nano's is from the model with the 8-bit
+inputs its publisher serves, which `bf16` is as far from. The true tokens stayed as
+likely on Muse Glimmer, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Flint
 ([measurements](internals.md#auto-against-bf16)); Qwen3.5-122B-A10B was not
 measured.
 
 Muse Glimmer's publisher trained its INT4 weights, not its other files, with INT8
 inputs. Pass `--activations bf16` for evaluations, and beside a [LoRA
-adapter](models.md#lora-adapters) on Muse Glimmer's attention, where rounding can
-take much of the adapter's change away. A few steps stay rounded under `bf16`: two
-of [sparse attention](internals.md#sparse-attention) over long histories, and the
+adapter](models.md#lora-adapters) on Muse Glimmer's attention, where rounding can take
+much of the adapter's change away. A few steps stay rounded under `bf16`: two of
+[sparse attention](internals.md#sparse-attention) over long histories, Mistral 5's
+[ranking of tokens](internals.md#attention-over-selected-tokens) past 2,048, and the
 Neural Engine's (`--disable-ane`). Each setting has its own [persistent
-cache](#persistent-cache), and the start's `Runtime precision` line names what
-runs.
+cache](#persistent-cache), and the start's `Runtime precision` line names what runs.
 
 ### State precision
 
-The Qwen models carry a recurrent state beside their KV. Two options set how it
-is stored; restart to switch:
+The Qwen models and Mistral 5 Nano carry a recurrent state beside their KV. Two
+options set how it is stored; restart to switch:
 
 - `--state-format bf16` rounds the state of running requests and halves its
   recurrent part, so that memory runs [more requests at
@@ -577,11 +583,12 @@ conversation last.
 **Writes.** While memory is not short, the cache writes only before `--idle-release`
 frees that memory, for a request whose [KV goes to the SSD](#kv-on-the-ssd), or
 where it is [persistent](#persistent-cache). To spare the drive,
-`--max-cache-disk-writes 200G` caps what it writes a day, at most a quarter of that
-at once. While the budget is spent, nothing more is written: a conversation that
-leaves memory loses its newest turns and computes them again. Only a request whose
-KV goes to the SSD writes past it. Look at `disk.written_last_day_bytes` in
-`/status` to choose a budget.
+`--max-cache-disk-writes 200G` caps what it writes a day on average, at most a
+quarter of that at once; every start of the engine begins with that quarter. While
+the budget is spent, nothing more is written: a conversation that leaves memory loses
+its newest turns and computes them again. Only a request whose KV goes to the SSD
+writes past it. Look at `disk.written_last_day_bytes` in `/status` to choose a
+budget.
 
 **Older turns.** A turn you regenerate or edit starts again from the nearest point
 kept, one every `--cache-history-spacing` tokens (8K).
@@ -612,9 +619,10 @@ can open; set another place with `--cache-dir`. Time Machine leaves the folder o
 where Splash created it. To delete the cache, stop the server and delete the folder.
 
 - Each model has a cache of its own, and so does each setting that changes its
-  results: `--weights`, `--kv-format`, `--cached-states`, `--activations bf16`, a
-  `--max-context` past 256K, a LoRA or loop adapter. All share the one limit:
-  caches no server uses go first, the least recently used first.
+  results: `--weights`, `--kv-format`, `--cached-states`, `--activations bf16`,
+  `--disable-ane` on a dense model, a `--max-context` past 256K, a LoRA or loop
+  adapter. All share the one limit: caches no server uses go first, the least
+  recently used first. Servers that run at once each keep to a limit of their own.
 - Every start deletes caches nobody used for 14 days, and at once the unencrypted
   ones of 1.9.2 and older, unless a server holds them; of these the log and the Mac
   app say how much went. It looks in the default folder and in the one that
@@ -719,6 +727,7 @@ already downloaded: installed models keep using their files where they are.
 | `~/Library/Caches/Splash/prefix-cache` (`--cache-dir`) | The [persistent cache](#persistent-cache), encrypted, with `--persistent-cache` only. |
 | `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache) without `--persistent-cache`, encrypted, unlisted and gone when the engine exits. It follows `TMPDIR`, not `--cache-dir`. |
 | Other files in `$TMPDIR` | The PDFs and videos of a request, the pages rendered from the PDFs and the frames of the videos, in plain text while the request uses them. They are then deleted; the drive can keep their blocks until it reuses them. |
+| `splash-ane` in macOS's cache directory of your user (`getconf DARWIN_USER_CACHE_DIR`) | The Neural Engine's programs for your models, which can take a few GB, and what Splash measured of them on this Mac. You may delete it while no server runs; the next start makes and measures them again. |
 | `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces) in plain text, with `SPLASH_CRASH_TRACE=1` only. |
 | Pi's `models.json` (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and the Hermes profile (`~/.hermes/profiles/splash`, or `splash-<port>`) | The settings `splash pi` and `splash hermes` write ([agent launchers](#agent-launchers)). Agents keep their sessions in their own folders. |
 
@@ -760,7 +769,7 @@ every request:
 
 - `--default-reasoning-effort` (`SPLASH_DEFAULT_REASONING_EFFORT`) sets the effort
   of Chat and Responses requests that name none. A request's own effort wins.
-  Messages requests do not reason unless their `thinking` asks for it.
+  Messages requests are at `none` unless their `thinking` asks for reasoning.
 - `--reasoning-effort` (`SPLASH_REASONING_EFFORT`) sets the effort of every Chat,
   Responses and Messages request, whatever it asks. Use it where a client asks for
   thinking itself, as coding agents do on every turn.
@@ -778,19 +787,16 @@ as `reasoning_effort_aliases`.
 | Qwen3.8 | `low`, `medium`, `xhigh` | `xhigh` | No reasoning |
 | Qwen4 | `low`, `high`, `xhigh` | `high` | No reasoning |
 | Qwen3.6 | On or off | On | No reasoning |
-| Muse Glimmer 1.5 | `low`, `medium`, `high`, `xhigh` | `xhigh` | No reasoning without tools (below) |
+| Muse Glimmer 1.5 | `low`, `medium`, `high`, `xhigh` | `xhigh` | Reasons at `low` |
 | Inkling 2 | All, told to the model as a level | 0.9 | Still reasons briefly |
 | Flint | None | The model decides each turn | The model decides |
+| Mistral 5 | `low`, `high`, `max` | `high` | Reasons at `low` |
 
-A model that still reasons at `none` needs room for it in the output limit, or a
-[thinking budget](#thinking-token-budget).
-
-Muse Glimmer's template tells the model the effort too, in the system message
-it always writes, and cannot turn its reasoning off; Splash does. At `none`, or
-with `enable_thinking: false` or a [thinking budget](#thinking-token-budget) of 0,
-the model answers at once where it has no tool to call. With tools, `none` still
-lets it reason for a few tokens, which the response leaves out but its usage
-counts; a budget of 0 lets it reason not at all, and refuses `ignore_eos`.
+Muse Glimmer's and Mistral 5's publishers give no way to turn the reasoning off,
+so `none` and `enable_thinking: false` are served as `low`. A model that still
+reasons at `none` needs room for it in the output limit, or a
+[thinking budget](#thinking-token-budget), which can be 0; Mistral 5 then still opens
+its reasoning for one token, as it does not answer without.
 
 To turn thinking off for every request:
 
@@ -809,11 +815,12 @@ the app offer as a menu: `thinks`, whether a request without an effort reasons;
 `efforts`, those besides `none` that make a difference (`low`, `medium` and
 `xhigh` for Qwen3.8; `low`, `high` and
 `xhigh` for Qwen4; none for Qwen3.6, whose template switches reasoning on and
-off alike at every effort); and `default`, the one of them a request without
+off alike at every effort); `default`, the one of them a request without
 an effort renders like, `--default-reasoning-effort` in place of the
-template's. Where a request's effort decides nothing, as for Flint or under
-`--reasoning-effort`, `thinks` is `null` and `efforts` empty; `/status` then names
-the server's effort as `reasoning_effort`.
+template's; and `off`, whether the model has a `none` of its own, which Mistral 5
+and Muse Glimmer have not. Where a request's effort decides nothing, as for Flint
+or under `--reasoning-effort`, `thinks` is `null` and `efforts` empty; `/status`
+then names the server's effort as `reasoning_effort`.
 
 A Chat or Messages request can also send `chat_template_kwargs`, which outrank the
 effort and Messages' `thinking`: `{"enable_thinking": false}` turns reasoning off,
@@ -846,16 +853,16 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --thinking-token-budget 1200
   budget; unset, thinking has no cap. Text completions refuse a budget with 400.
 - `--thinking-end-text TEXT` (or `SPLASH_THINKING_END_TEXT`) is the server's
   thinking end: text without the template's special tokens, then `</think>` as
-  its own token, at most 64 tokens in all. For Inkling 2 and Muse Glimmer,
-  whose `<|end_message|>` and `<|eom|>` close their thinking, the `</think>`
-  stands for that close, so that one text ends every model's thinking, as the
-  app passes it to each.
+  its own token, at most 64 tokens in all. For Mistral 5, Inkling 2 and Muse
+  Glimmer, whose `[/THINK]`, `<|end_message|>` and `<|eom|>` close their thinking,
+  the `</think>` stands for that close, so that one text ends every model's
+  thinking, as the app passes it to each.
   The server checks the text with the model's tokenizer when it starts, and
-  stops with an error on one that breaks these rules; an Inkling 2, Flint or
-  Muse Glimmer model the app starts leaves such a text out instead, with a
-  warning line,
-  and ends its thinking at its close, as the app passes its one text to every
-  model. Unset, the thinking ends with the close the model's chat template writes.
+  stops with an error on one that breaks these rules; a Mistral 5, Inkling 2, Flint
+  or Muse Glimmer model the app starts leaves such a text out instead, with a
+  warning line, and ends its thinking at its close, as the app passes its one text
+  to every model. Unset, the thinking ends with the close the model's chat template
+  writes.
   A sentence that turns to the answer, as above, helps a model that would go on
   planning in its answer.
 
@@ -866,7 +873,7 @@ and by more where the model opens a tool call while it thinks. The engine takes 
 `<tool_call>` token for the end of the thinking, and reasoning can go on past it.
 
 A budget applies where generation starts in a thinking block, and where the
-model opens its thinking itself, as Flint (`<think>`), Inkling 2
+model opens its thinking itself, as Flint (`<think>`), Mistral 5 (`[THINK]`), Inkling 2
 (`<|content_thinking|>`, after `<|message_model|>`) and Muse Glimmer (a
 message's header, `<|start|>assistant to=self<|message|>`) do. Flint reasons
 only where its output begins, and the budget caps that block. Inkling 2 and
@@ -896,10 +903,9 @@ thinking may otherwise go on to the end of the context. In the Mac app, open
 Output under a [grammar](api.md#tool-calls), such as a required or strict tool or
 a response format, never ends inside thinking anyway. A request that starts
 outside thinking or ignores its stop tokens, selects as without it, as does
-every request of Inkling 2, Flint and Muse Glimmer, whose models open their own
-reasoning. A
-step of speculative decoding keeps no token past the close, whose next tokens
-are selected again.
+every request of Mistral 5, Inkling 2, Flint and Muse Glimmer, whose models open
+their own reasoning. A step of speculative decoding keeps no token past the close,
+whose next tokens are selected again.
 
 `/status` reports under `strict_thinking` the mode, the `requests` it held and
 those the output limit ended while they still thought
@@ -988,7 +994,8 @@ again, and the Neural Engine's share of the work is measured again. Muse Glimmer
 - The log's lines start with the date, not the time alone.
 
 **Back to 1.9.2.** It starts with an empty cache, writes it unencrypted, and cannot
-read the encrypted one, which it deletes after 14 days.
+read the encrypted one, which it deletes after 14 days. Mistral 5 Nano does not load
+there, and a Qwen model with a Q8_0 projector only with `--language-only`.
 
 **To 1.9.2.**
 

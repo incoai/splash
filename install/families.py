@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -15,8 +15,21 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import (
+    FLINT,
+    INKLING2,
+    MUSE_GLIMMER,
+    NEMOCHONK,
+    QWEN,
+    ChatFormat,
+)
+from server.images import (
+    INKLING_IMAGES,
+    MUSE_IMAGES,
+    PIXTRAL_IMAGES,
+    QWEN_IMAGES,
+    ImageFormat,
+)
 from server.videos import MUSE_VIDEO, VideoFormat
 
 from . import gguf, models
@@ -30,6 +43,7 @@ class SamplingDefaults:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float = 0.0
 
 
 # What Qwen publishes with every model of its families here but Qwen3.5-122B-A10B, with
@@ -47,6 +61,8 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
+# What Mistral 5 Nano's GGUF releases state (general.sampling.temp, top_p, top_k, min_p).
+NEMOCHONK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
 
 
 @dataclass(frozen=True)
@@ -183,6 +199,16 @@ FAMILIES = (
         text_fallback=True,
         video_format=MUSE_VIDEO,
     ),
+    # Mistral 5 Nano. Some of its MLX conversions leave its tower out.
+    ModelFamily(
+        "NemoChonk-Nano-95B-A7B",
+        "tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
+        NEMOCHONK,
+        NEMOCHONK_SAMPLING,
+        image_format=PIXTRAL_IMAGES,
+        projector_type=gguf.PIXTRAL_PROJECTOR,
+        text_fallback=True,
+    ),
 )
 
 
@@ -220,11 +246,7 @@ def option_report(engine_facts):
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
             "kv_formats": engine["kv_formats"],
-            "sampling": {
-                "temperature": family.sampling.temperature,
-                "top_p": family.sampling.top_p,
-                "top_k": family.sampling.top_k,
-            },
+            "sampling": asdict(family.sampling),
         }
     return report
 

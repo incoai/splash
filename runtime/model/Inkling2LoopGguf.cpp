@@ -188,7 +188,6 @@ std::vector<gguf::Section> inkling2::headSections(const Inkling2LoopLayout &layo
 
 GgufTargetPlan ggufTargetPlan(const Inkling2LoopLayout &layout) {
   return {.layerImages = layout.weightLayers,
-          .firstMoeLayer = 0,
           .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
             const GgufLayout &gguf = ggufLayout(file);
             requireMetadata(file, layout, gguf);

@@ -289,7 +289,8 @@ class ServerReasoningEffortTests(unittest.TestCase):
                 _, _, payload = harness.request("GET", "/v1/models")
                 reasoning = json.loads(payload)["data"][0]["reasoning"]
                 self.assertEqual(
-                    reasoning == {"thinks": None, "efforts": [], "default": None},
+                    reasoning
+                    == {"thinks": None, "efforts": [], "default": None, "off": False},
                     effort is not None,
                 )
 

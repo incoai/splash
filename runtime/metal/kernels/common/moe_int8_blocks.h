@@ -203,7 +203,7 @@ inline void moe_int8_block_sums(thread const MoeInt8Tile<Fragments> &x, uint inp
 #pragma unroll
         for (ushort k = 0; k < 8; ++k) int8_put(right, 4 * k, q[k % 4][k / 4]);
 #pragma unroll
-        for (ushort k = 0; k < 4 * Fragments; ++k) int8_put(left, 4 * k, a.rows[k / 4][k % 2][2 * b + k / 2 % 2]);
+        for (ushort k = 0; k < 4 * Fragments; ++k) int8_put(left, 4 * k, a.rows[k / 4][k % 2][b + k / 2 % 2 * 2]);
         if (b == 0 && i == 0) op_set.run(left, right, total); else op_add.run(left, right, total);
       }
     }

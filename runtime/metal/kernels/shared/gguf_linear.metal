@@ -462,6 +462,7 @@ template [[host_name("gguf_prefill_q80_u_streams_branch")]] kernel decltype(gguf
   GGUF_PREFILL_DENSE(F, f, , DenseNone, bfloat)                                                                    \
   GGUF_PREFILL_DENSE(F, f, _gelu_tanh, DenseGeluTanh, bfloat)                                                      \
   GGUF_PREFILL_DENSE(F, f, _gelu_erf, DenseGeluErf, bfloat)                                                        \
+  GGUF_PREFILL_DENSE(F, f, _silu_gated, DenseSiluGated, bfloat)                                                    \
   GGUF_PREFILL_DENSE(F, f, _residual, DenseResidual, float)                                                        \
   GGUF_PREFILL_DENSE(F, f, _scaled_residual, DenseScaledResidual, float)
 QUANT_DENSE_FORMATS(GGUF_PREFILL_DENSE_FORMAT)

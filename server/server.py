@@ -783,7 +783,6 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.tool_policy,
                 job.public_id,
                 job.thinking,
-                job.answering,
                 structured=job.response_validator is not None,
                 streaming=streaming,
             )
@@ -794,8 +793,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 if kind == "tool":
                     if on_tool_delta is not None:
                         on_tool_delta(value)
-                # The request turned reasoning off, so none of it is sent.
-                elif kind == "content" or not job.reasoning_withheld:
+                else:
                     read[kind].append(value)
                     if on_text is not None:
                         on_text(kind, value)
@@ -829,15 +827,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if at_length and reader.reasoning and not reader.in_call:
             self.app.backend.thinking_counts.add(("thinking_open_at_length",))
             self._report(job, "Thinking", "open at the output limit")
-        # The client receives neither a call that was still held nor reasoning it turned off.
-        unseen = job.reasoning_withheld and reader.reasoning
+        # The client does not receive a call that was still held.
         return Collected(
             "".join(read["reasoning_content"]),
             content,
             calls,
             result,
             reader.reasoning,
-            cut=reader.call_streams if reader.in_call else at_length and not unseen,
+            cut=reader.call_streams if reader.in_call else at_length,
             called=bool(calls) and not (at_length or reader.in_call),
         )
 
@@ -1447,8 +1444,9 @@ def main():
         )
         chat_templates = ChatTemplates(
             tokenizer,
-            override=custom,
+            override=custom or family.chat_format.template,
             opens_own_message=family.chat_format.opens_own_message,
+            efforts=family.chat_format.efforts,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # By default a budget ends thinking as the template closes it, so that the next

@@ -274,7 +274,8 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
   validate(selected);
   const std::array<const Projection *, 2> projections{&p, gate};
-  LinearConfig selection = selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections));
+  LinearConfig selection = selectProjection(calibration_, p.bf16Inputs ? Int8Activations::Off : int8Activations_, step_,
+                                            selected, unitFormats(projections));
   // Only the prefill tiles can run a view of leading inputs.
   if (p.planeInputs() && selection.tile != LinearTile::GgufPrefillInt8) selection = {.tile = LinearTile::GgufPrefill};
   LinearPlan plan(w, selection, p.destination);

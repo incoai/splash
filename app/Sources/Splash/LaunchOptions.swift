@@ -331,7 +331,8 @@ private struct OptionRow: View {
                         OptionLabel(title: option.title, help: option.help)
                     }
                 case .choice(_, _, let custom):
-                    let chosen = Binding(get: { value.wrappedValue == family.standard(option.flag) ? nil : value.wrappedValue },
+                    let listed = value.wrappedValue.map { family.listed(option.flag, $0) }
+                    let chosen = Binding(get: { listed == family.standard(option.flag) ? nil : listed },
                                          set: { value.wrappedValue = $0 })
                     ChoicePicker(title: option.title, help: option.help, choices: option.choices(for: family), custom: custom,
                                  family: family, takes: takes, value: chosen)

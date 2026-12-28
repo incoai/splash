@@ -5,6 +5,7 @@
 #include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/moe_formats.h"
 #include "metal/kernels/common/moe_int8_blocks.h"
+#include "metal/kernels/common/moe_int8_groups.h"
 #include "metal/kernels/common/moe_int8_walk.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
 
@@ -227,7 +228,17 @@ kernel void moe_expert_int8_up(device const char *codes [[buffer(0)]], device co
       values[coord.y + offset.y][(simd_group * kMoeBlockColumns + coord.x + offset.x) / 4] = v;
     }
   };
-  moe_int8_block_tile<F, MoeSignedRows>(codes, blocks, up.input_size, tile.rows, s, column0, lane, row_at, store);
+  if constexpr (quant_moe_int8_group_format(F))
+    // The table takes the simdgroup's own columns, which the tile fills last: the room of both would not fit.
+    moe_int8_group_tile<typename QuantFormatOf<F>::type, MoeSignedRows>(
+        codes, blocks, up.input_size, tile.rows, s, column0, lane,
+        reinterpret_cast<threadgroup float *>(values[0]) + simd_group * kMoeBlockColumns, MOE_INT8_BLOCK, row_at,
+        [&](uint row, uint column, float v) {
+          reinterpret_cast<threadgroup float *>(values[row])[simd_group * kMoeBlockColumns + column] =
+              Activation::value(v * scale);
+        });
+  else
+    moe_int8_block_tile<F, MoeSignedRows>(codes, blocks, up.input_size, tile.rows, s, column0, lane, row_at, store);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint row = simd_group; row < tile.rows; row += MOE_INT8_BLOCK / kMoeBlockColumns)
     moe_store_block([&](ushort q) { return values[row][q]; }, p, output, tile.first_row + row, group.x, lane);
@@ -245,6 +256,8 @@ kernel void moe_expert_int8_block_down(device const char *codes [[buffer(0)]],
                                        uint2 group [[threadgroup_position_in_grid]],
                                        ushort lane [[thread_index_in_simdgroup]],
                                        ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tables[GGUF_TILE_COLUMNS / kMoeBlockColumns][MOE_INT8_MOST_INPUTS / MOE_INT8_BLOCK + 2]
+                          [kMoeBlockColumns];
   constant MoeGgufExpertParams &down = p.down;
   const uint t = moe_first_tile(tile_count, down.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, down.tiles)) return;
@@ -269,7 +282,16 @@ kernel void moe_expert_int8_block_down(device const char *codes [[buffer(0)]],
             bfloat(sums[e / kMoeBlockElements][e % kMoeBlockElements] * scale);
     }
   };
-  moe_int8_block_tile<F, MoeUnsignedRows>(codes, blocks, down.input_size, tile.rows, s, column0, lane, row_at, store);
+  if constexpr (quant_moe_int8_group_format(F)) {
+    moe_int8_group_tile<typename QuantFormatOf<F>::type, MoeUnsignedRows>(
+        codes, blocks, down.input_size, tile.rows, s, column0, lane, tables[simd_group][0], kMoeBlockColumns,
+        row_at,
+        [&](uint row, uint column, float v) {
+          (output + ulong(tile.first_row + row) * down.output_size + column0)[column] = bfloat(v * scale);
+        });
+  } else {
+    moe_int8_block_tile<F, MoeUnsignedRows>(codes, blocks, down.input_size, tile.rows, s, column0, lane, row_at, store);
+  }
 }
 #define MOE_INT8_BLOCK_KERNELS(F, f)                                                                             \
   template [[host_name("moe_expert_int8_" #f "_up_s0_relu2c16")]] kernel                                         \
@@ -277,4 +299,5 @@ kernel void moe_expert_int8_block_down(device const char *codes [[buffer(0)]],
   template [[host_name("moe_expert_int8_" #f "_down_s0")]] kernel decltype(moe_expert_int8_block_down<F>)        \
       moe_expert_int8_block_down<F>;
 QUANT_MOE_INT8_BLOCK_FORMATS(MOE_INT8_BLOCK_KERNELS)
+QUANT_MOE_INT8_GROUP_FORMATS(MOE_INT8_BLOCK_KERNELS)
 #undef MOE_INT8_BLOCK_KERNELS

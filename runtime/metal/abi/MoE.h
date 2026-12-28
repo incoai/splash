@@ -236,8 +236,10 @@ struct MoeInt8Block {
 };
 #define MOE_INT8_BLOCK 256u
 #define MOE_INT8_RUN 64u
+// The most inputs of an ungated pass on int8 rows.
+#define MOE_INT8_MOST_INPUTS 4096u
 inline constexpr uint32_t moe_int8_position(uint32_t k) {
-  return (k & 36u) | (k & 8u) << 1 | (k & 16u) >> 1 | (k & 1u) << 1 | (k & 2u) >> 1;
+  return (k & 32u) + (k / 4 % 4) * 8 + (k / 16 % 2) * 4 + ((k & 1u) << 1 | (k & 2u) >> 1);
 }
 
 // polls: the loads of its tile's word after which a down threadgroup hands its work to the tile's

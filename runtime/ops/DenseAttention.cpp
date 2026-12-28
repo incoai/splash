@@ -52,7 +52,7 @@ void DenseAttention::add(metal::CommandGraph &graph, const DenseAttentionTensors
     graph.add((lanes_ ? "dense_attention_lanes_" : "dense_attention_") + std::to_string(dimensions),
               {from(tensors.queries), from(tensors.keys), from(tensors.values), from(tensors.output)}, params,
               {roundUp(rows, tile) / tile, std::min(run, heads - first), 1},
-              {lanes_ ? SPLASH_DENSE_ATTENTION_LANE_THREADS : SPLASH_DENSE_ATTENTION_THREADS, 1, 1});
+              {lanes_ ? SPLASH_DENSE_ATTENTION_LANE_THREADS : splash_dense_attention_threads(dimensions), 1, 1});
   }
 }
 

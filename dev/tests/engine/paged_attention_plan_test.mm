@@ -3098,6 +3098,7 @@ void checkKernels(metal::MetalBackend &backend) {
   std::set<std::tuple<uint32_t, uint32_t, bool, kv::Format, bool>> checked;
   model::forEachFamily([&](const auto &family) {
     const bool relative = !family.relativeAttention().empty();
+    if (!relative && !test::attendsPages(family)) return;
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
       const kv::Layout layout = test::attentionGeometry(family).layout(facts.format);

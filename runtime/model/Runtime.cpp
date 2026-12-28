@@ -201,62 +201,11 @@ ops::Projection withoutLora(const ops::Projection &head) {
   return result;
 }
 
-// Prefill plans read plain bf16 rows; the int8 prefill tile quantizes them into the table and sums.
-ops::LinearScratch prefillScratch(const PrefillArena &arena) {
-  return {.input = arena.get(PrefillTensor::LinearTable),
-          .sums = arena.get(PrefillTensor::LinearSums),
-          .partials = arena.get(PrefillTensor::LinearPartials),
-          .counters = arena.get(PrefillTensor::LinearCounters),
-          .rotated = arena.get(PrefillTensor::LinearRotated),
-          .loraDown = arena.get(PrefillTensor::LinearLoraDown),
-          .loraRows = arena.get(PrefillTensor::LinearLoraRows)};
-}
-
 DFlashPrefillBuffers draftPrefillBuffers(const PrefillArena &arena, uint32_t chunk) {
-  return {arena.get(PrefillTensor::Captured, chunk), prefillScratch(arena),
+  return {arena.get(PrefillTensor::Captured, chunk), prefillLinearScratch(arena),
           arena.get(PrefillTensor::ContextProjected), arena.get(PrefillTensor::ContextHidden),
           arena.get(PrefillTensor::ContextKv), arena.get(PrefillTensor::DraftRopeCos, chunk),
           arena.get(PrefillTensor::DraftRopeSin, chunk)};
-}
-
-QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk) {
-  QwenTargetPrefillBuffers buffers;
-  const auto t = [&](TargetTensor tensor) { return target.get(tensor, chunk); };
-  buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
-  buffers.normalized = t(TargetTensor::Normalized);
-  buffers.gdnPacked = t(TargetTensor::GdnPacked);
-  buffers.gdnKeyRows = t(TargetTensor::GdnKeyRows);
-  buffers.gdnValues = t(TargetTensor::GdnValues);
-  buffers.gdnDecay = t(TargetTensor::GdnDecay);
-  buffers.gdnBeta = t(TargetTensor::GdnBeta);
-  buffers.recurrent = t(TargetTensor::Recurrent);
-  buffers.gdnHidden = t(TargetTensor::GdnHidden);
-  buffers.gdnOutput = t(TargetTensor::GdnOutput);
-  buffers.denseIntermediate = t(TargetTensor::Intermediate);
-  buffers.fullPacked = t(TargetTensor::FullPacked);
-  buffers.fullQueries = t(TargetTensor::FullQueries);
-  buffers.attentionPartials = t(TargetTensor::AttentionPartials);
-  buffers.attentionStatistics = t(TargetTensor::AttentionStatistics);
-  buffers.attentionSplits = t(TargetTensor::AttentionSplits);
-  buffers.windowedAttentionSplits = t(TargetTensor::WindowedAttentionSplits);
-  buffers.attentionHidden = t(TargetTensor::AttentionHidden);
-  buffers.attentionOutput = t(TargetTensor::AttentionOutput);
-  buffers.ropeCos = t(TargetTensor::RopeCos);
-  buffers.ropeSin = t(TargetTensor::RopeSin);
-  buffers.moe = target.moeScratch(chunk);
-  buffers.transient = t(TargetTensor::Transient);
-  return buffers;
-}
-
-// Tensors asked for without `chunk` are shared by the group's chunks.
-QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chunk) {
-  QwenTargetPrefillBuffers buffers = targetBuffers(arena.target(), chunk);
-  buffers.linearScratch = prefillScratch(arena);
-  buffers.captured = arena.get(PrefillTensor::Captured, chunk);
-  buffers.denseGateScratch = arena.get(PrefillTensor::GateIntermediate);
-  buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
-  buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
-  return buffers;
 }
 
 } // namespace
@@ -1897,7 +1846,7 @@ struct Runtime::Impl {
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
-    {
+    if (!targetModel->stagesDraftTokens()) {
       CommandGraph tail;
       tail.prepareAlternates();
       encodeDraftAhead(tail, entries, std::span(positions).first(width));
@@ -2080,7 +2029,8 @@ struct Runtime::Impl {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
                       chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
                       p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
-        targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows);
+        targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows,
+                                  ops::StepKind::Prefill);
       }
       for (uint32_t s = 0; s < chunk.sequences.size(); ++s) {
         const PrefillSequence &sequence = chunk.sequences[s];
@@ -2766,7 +2716,8 @@ struct Runtime::Impl {
   }
 
   // Commits each lane's auxiliary state. The GDN state folds the retained rows in the lane's next step instead.
-  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes, const ops::StepRows &step) {
+  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes,
+                               std::span<const ModelBatchItem> items, const ops::StepRows &step) {
     if (lanes.empty() || lanes.size() > kLaneCount)
       throw std::invalid_argument("invalid target state commit batch");
     const uint32_t width = static_cast<uint32_t>(lanes.size());
@@ -2779,6 +2730,7 @@ struct Runtime::Impl {
       buffers.auxiliaryIn.push_back(states.current(entry.stateLane).auxiliary);
       buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
       buffers.indexTables.push_back(laneTables(entry.stateLane).index);
+      buffers.positions.push_back(static_cast<uint32_t>(items[lane].logicalPosition));
     }
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
@@ -2829,7 +2781,7 @@ struct Runtime::Impl {
     encodeTargetVerifyBatchPolicy(graph, entries, step);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
-    encodeTargetStateCommit(graph, entries, step);
+    encodeTargetStateCommit(graph, entries, items, step);
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
@@ -2848,7 +2800,8 @@ struct Runtime::Impl {
                                decodeArena->lanesRows(TargetTensor::RopeCos, step.lanes),
                                decodeArena->lanesRows(TargetTensor::RopeSin, step.lanes), step,
                                geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs);
-    targetModel->addEmbedding(graph, tokens, decodeArena->lanesRows(TargetTensor::Hidden0, step.lanes), step.rows);
+    targetModel->addEmbedding(graph, tokens, decodeArena->lanesRows(TargetTensor::Hidden0, step.lanes), step.rows,
+                              ops::StepKind::Decode);
   }
 
   // Emits a stop token or the last budgeted token at once, saving a cycle that would only echo it. The engine is
@@ -3744,6 +3697,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   for (Impl::DecodeLaneResult &lane : lanes)
     lane.drafted = drafted;
+  // The GPU derives the next draft's tokens, and a streamed token table's rows wait for the host.
+  ahead = ahead && !impl_->targetModel->stagesDraftTokens();
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
@@ -4110,7 +4065,8 @@ void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchI
 
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
-  // Relative attention variants, or without any each attention layer's paged one.
+  // Relative attention variants, or without any each attention layer's paged one; attention over single tokens takes no
+  // INT8 queries.
   const std::vector<ops::RelativeAttentionVariant> relative = std::visit(
       [](const auto &layout) {
         const auto variants = layout.relativeAttention();
@@ -4119,7 +4075,8 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
       impl_->geometry.layout);
   std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  for (uint32_t layer = 0; relative.empty() && layer < target.kvLayout.attentionLayers; ++layer)
+  const bool pages = relative.empty() && target.kvLayout.reads != kv::Reads::SelectedTokens;
+  for (uint32_t layer = 0; pages && layer < target.kvLayout.attentionLayers; ++layer)
     if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
       paged.push_back(target.attentionVariant(layer));
   const std::string description = impl_->operators.activationsDescription(

@@ -421,6 +421,8 @@ void prefillInt8Rule() {
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
   Projection apart = mixed;
   apart.int8BySegment = true;
+  Projection exact = af4;
+  exact.bf16Inputs = true;
   const std::array<uint32_t, 3> lookupFormats{GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, GGUF_FMT_Q4K},
       halfFormats{GGUF_FMT_IQ3S, GGUF_FMT_Q80, GGUF_FMT_NVFP4};
   const Projection lookup = blockProjection(12288, 5120, lookupFormats),
@@ -440,6 +442,9 @@ void prefillInt8Rule() {
     const LinearWorkload noFormats{{5120, 17408}, 2048, LinearEpilogue::None};
     require(linear.plan(noFormats).configuration() == bf16.plan(noFormats).configuration(),
             "int8 activations changed a prefill plan of no formats");
+    require(linear.plan(exact, 2048).configuration() == bf16.plan(af4, 2048).configuration() &&
+                (linear.plan(af4, 2048).configuration() == bf16.plan(af4, 2048).configuration()) == !int8,
+            "a projection of bf16 inputs took the int8 tile, or none does");
     for (const uint32_t rows : {33U, 64U, 65U, 128U, 2048U})
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
                                         {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},

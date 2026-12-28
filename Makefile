@@ -252,6 +252,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/DeltaProduct.cpp \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/MuseGlimmerVision.cpp \
+	runtime/ops/PixtralVision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/Trellis.cpp \
@@ -339,8 +340,14 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/MuseGlimmerGguf.cpp \
 	runtime/model/MuseGlimmerSafetensors.cpp \
 	runtime/model/MuseGlimmerTarget.cpp \
+	runtime/model/NemoChonk.cpp \
+	runtime/model/NemoChonkGguf.cpp \
+	runtime/model/NemoChonkSafetensors.cpp \
+	runtime/model/NemoChonkSteps.cpp \
+	runtime/model/NemoChonkTarget.cpp \
 	runtime/model/InklingVision.cpp \
 	runtime/model/MuseGlimmerVision.cpp \
+	runtime/model/PixtralVision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \

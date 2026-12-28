@@ -115,9 +115,10 @@ struct MoeShape final {
   }
   // An ungated block's BlockMoeWeights::gate is empty.
   [[nodiscard]] constexpr bool gated() const noexcept { return activation == ExpertActivation::SwiGlu; }
-  // Its passes' rows are whole blocks of the int8 passes without a gate.
+  // Its passes' rows are whole blocks of the int8 passes without a gate, and no more than those hold.
   [[nodiscard]] constexpr bool wholeInt8Blocks() const noexcept {
-    return hiddenSize % MOE_INT8_BLOCK == 0 && expertIntermediateSize % MOE_INT8_BLOCK == 0;
+    return hiddenSize % MOE_INT8_BLOCK == 0 && expertIntermediateSize % MOE_INT8_BLOCK == 0 &&
+           hiddenSize <= MOE_INT8_MOST_INPUTS && expertIntermediateSize <= MOE_INT8_MOST_INPUTS;
   }
   bool operator==(const MoeShape &) const = default;
 };

@@ -60,8 +60,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Reasoning follows the model’s default. In Chat, use `"reasoning_effort": "none"`
-to disable it on models with a thinking switch. Flint decides for itself, and
-Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
+to disable it on models with a thinking switch. Flint decides for itself,
+Inkling-2-Mini may still reason briefly, and Mistral 5 Nano always reasons. In
+Anthropic Messages, use `thinking`.
 
 [Reasoning settings](docs/server.md#default-reasoning-effort) ·
 [Tool calls](docs/api.md#tool-calls) ·

@@ -79,7 +79,9 @@ void DeltaProduct::addPrefill(metal::CommandGraph &graph, const metal::MetalBack
   requireBytes(buffers.recurrentIn, recurrentBytes(shape, state), "delta product recurrent state");
   requireBytes(buffers.recurrentOut, recurrentBytes(shape, state), "delta product next recurrent state");
   requireBytes(buffers.outputs, hiddenBytes(shape, tokens), "delta product output");
-  requireBytes(buffers.hidden, hiddenBytes(shape, tokens), "delta product hidden");
+  if (buffers.firstRead >= tokens) throw std::invalid_argument("a delta product outputs no row");
+  const uint32_t readRows = tokens - buffers.firstRead;
+  requireBytes(buffers.hidden, hiddenBytes(shape, readRows), "delta product hidden");
   requireBytes(buffers.keyBlocks, workspace(shape, tokens).keyBlocks, "delta product key block");
   const StateCodecShape cached = cachedShape(shape, state, codes);
   uint32_t previous = 0;
@@ -126,11 +128,14 @@ void DeltaProduct::addPrefill(metal::CommandGraph &graph, const metal::MetalBack
     begin = end;
   }
   const uint32_t rowTasks = (shape.outputWidth() - 1) / DELTA_PRODUCT_GATE_VALUES + 1;
-  const GDNGatePrefillParams params{0, tokens};
-  const metal::DispatchSize groups{(uint64_t{tokens} * rowTasks - 1) / kGateSimdgroups + 1, 1, 1},
+  const GDNGatePrefillParams params{0, readRows};
+  const metal::DispatchSize groups{(uint64_t{readRows} * rowTasks - 1) / kGateSimdgroups + 1, 1, 1},
       threads{32 * kGateSimdgroups, 1, 1};
-  graph.add("delta_product_gate", {buffers.outputs, buffers.packed, weights.norm.buffer, buffers.hidden}, params, groups,
-            threads);
+  const metal::MetalBuffer outputs =
+      backend.view(buffers.outputs, hiddenBytes(shape, buffers.firstRead), hiddenBytes(shape, readRows));
+  const metal::MetalBuffer packed = backend.view(
+      buffers.packed, uint64_t{buffers.firstRead} * shape.packedWidth * 2, packedBytes(shape, readRows));
+  graph.add("delta_product_gate", {outputs, packed, weights.norm.buffer, buffers.hidden}, params, groups, threads);
   specialize(graph, shape);
 }
 

@@ -48,6 +48,10 @@ constexpr Projection kProjections[] = {{"patch", 1152, 1536, DenseEpilogue::Resi
                                        {"output", 1152, 1152, DenseEpilogue::Residual, false},
                                        {"up", 4352, 1152, DenseEpilogue::GeluTanh, false},
                                        {"down", 1152, 4352, DenseEpilogue::Residual, false},
+                                       {"pixtral qkv", 6144, 2048, DenseEpilogue::None, false},
+                                       {"pixtral output", 2048, 2048, DenseEpilogue::Residual, false},
+                                       {"pixtral up", 6144, 2048, DenseEpilogue::SiluGated, false},
+                                       {"pixtral down", 2048, 6144, DenseEpilogue::Residual, false},
                                        {"merger up", 4608, 4608, DenseEpilogue::GeluErf, true},
                                        {"merger 2048", 2048, 4608, DenseEpilogue::None, true},
                                        {"merger 5120", 5120, 4608, DenseEpilogue::None, true}};
@@ -59,6 +63,7 @@ const char *suffix(DenseEpilogue epilogue) {
   case DenseEpilogue::None: return "";
   case DenseEpilogue::GeluTanh: return "_gelu_tanh";
   case DenseEpilogue::GeluErf: return "_gelu_erf";
+  case DenseEpilogue::SiluGated: return "_silu_gated";
   case DenseEpilogue::Residual: return "_residual";
   case DenseEpilogue::ScaledResidual: return "_scaled_residual";
   }

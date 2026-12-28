@@ -13,6 +13,7 @@ the formats below:
 | Qwen3.6-35B-A3B | as Qwen3.8-27B | Text, images |
 | Qwen3.5-122B-A10B | as Qwen3.8-27B | Text, images |
 | Muse Glimmer 1.5 | 1,048,576 tokens | Text, images, video |
+| [Mistral 5 Nano](#mistral-5-nano) (NemoChonk-Nano-95B-A7B) | 1,048,576 tokens | Text, images |
 | Inkling 2 | 1,010,000 tokens | Text, images |
 | Flint | 256K | Text |
 
@@ -46,21 +47,22 @@ Qwen3.6-35B-A3B, Ornith-1.5-122B as Qwen3.5-122B-A10B.
 
 `install/families.py` names the draft trained for each family (incoai's, but
 Muse Glimmer's, its publisher's own,
-`meta-models/Muse-Glimmer-1.5-30B-assistant`;
+`meta-models/Muse-Glimmer-1.5-30B-assistant`, and Mistral 5 Nano's,
+`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`).
 
 For contributors, a family in the code:
 
 A layout type (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
-`Inkling2Loop.hpp`, `MuseGlimmer.hpp` in `runtime/model/`) is an architecture,
-whose code its families share, and each family is a value of it in one list,
-`model::kFamilies` (`ModelDescriptor.hpp`): another size of an architecture is
-one more value there.
+`Inkling2Loop.hpp`, `MuseGlimmer.hpp`, `NemoChonk.hpp` in `runtime/model/`) is an
+architecture, whose code its families share, and each family is a value of it in one
+list, `model::kFamilies` (`ModelDescriptor.hpp`): another size of an architecture is one
+more value there.
 
 A Qwen config holds its text model under `text_config`; Flint's is flat, its
 keys at the top level, which the check reads only for a model type whose configs
-are flat (a layout type's `flatConfig`). A `text_config` that names no model
+are flat (a layout type's `flatModelTypes`). A `text_config` that names no model
 type is its checkpoint's text model, of the config's own model type with `_text`
 after it. So `ddalcu/Inkling-2-Mini-MLX-8bit`, whose sub-configurations name no
 type, loads.
@@ -77,6 +79,36 @@ Muse Glimmer 1.5 loads from a GGUF ([GGUF targets](#gguf-targets)) or from its
 publisher's checkpoints and their MLX conversions ([Muse Glimmer's
 checkpoints](#muse-glimmers-checkpoints)), and serves its whole window. Three of
 four layers read only the last 2,048 tokens, the fourth all of them.
+
+### Mistral 5 Nano
+
+Mistral 5 Nano (family `NemoChonk-Nano-95B-A7B`) loads from GGUFs and from MLX
+checkpoints. Which file fits which Mac:
+
+| File | Size | Suggested from | Experts in memory there |
+| --- | ---: | ---: | --- |
+| `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS` | 27 GB | 36 GB | All with `--language-only`; else about four in five once it has read an image |
+| `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | 37 GB | 48 GB | All with `--language-only`; else nearly nine in ten once it has read an image |
+| `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`, whose experts are Mistral's own MXFP4 | 58 GB | 96 GB | All |
+
+The others [stream from the SSD](server.md#streamed-experts), as they do on smaller
+Macs: by their memory plans UD-IQ2_XXS runs from 24 GB and IQ3_XXS from 32 GB, each on
+the next smaller size with `--language-only`. UD-IQ2_XXS loses most in Chinese. LM
+Studio's and unsloth's larger files load too, but we have not run them. MLX conversions
+under Mistral's own names (`"model_type": "nemochonk"`) are refused.
+
+With images on 36 and 48 GB three short requests run at once by default, two of 16K
+tokens or one of 32K; [a set size for the experts](server.md#streamed-experts) makes it
+four.
+
+It takes text and [images](#vision); a source without its vision tower serves text.
+Its MTP head is not loaded: with the draft it writes code and edits faster. A request
+holds little KV, 5.2 KB a token, but a state of 129 MiB.
+
+Prompts read through INT8 rows on M5 and later ([activation
+precision](server.md#activation-precision)) where Mistral serves 8-bit inputs too: in
+attention, the FFNs and the experts, of these only in the IQ1 formats. The delta products
+and the projections around the experts stay in BF16, as Mistral's.
 
 ### Starts and installations
 
@@ -265,6 +297,7 @@ reads the 16-bit values.
 - Inkling 2: all ten quants of `unsloth/Inkling-2-Mini-GGUF` load, UD-IQ1_S to
   UD-Q8_K_XL. The files in its `Mainline_Support/`, named `.gguf_file`, load only
   from a local copy renamed to `.gguf` ([local model files](#local-model-files)).
+- Mistral 5: a file that also holds the MTP layer loads without it.
 - Flint: files as llama.cpp writes them from release b11803. RecursiveSI's int4
   GGUF is refused, as its token table is F32.
 - Rotated GGUFs load in [PQ2_0](#pq2_0) only.
@@ -294,8 +327,8 @@ the PLE table.
 | Qwen4-35B-A3B `BF16` GGUF, without its PLE table | 65.8 GiB | 35.2 GiB |
 | Qwen3.8-27B BF16 release | 50.5 GiB | 27.8 GiB |
 
-The automatic memory budget is 26.0 GiB on a 36 GB Mac, 35.5 GiB on a 48 GB one and
-49.5 GiB on a 64 GB one. Before the download, the installer says when the weights
+The automatic memory budget is 27.1 GiB on a 36 GB Mac, 36.4 GiB on a 48 GB one and
+50.8 GiB on a 64 GB one. Before the download, the installer says when the weights
 as stored take more than that, and whether `--weights auto` (**Weights: Auto** in
 the app) makes them fit. A MoE model that does not fit [streams its
 experts](server.md#streamed-experts); a dense one does not load. The app shows the
@@ -362,19 +395,23 @@ For those who train one. A draft's `config.json` states its layers, intermediate
 size, rotary base and the target layers it reads
 (`dflash_config.target_layer_ids`, ascending, at most eight). Its hidden size and
 vocabulary are its target's. It has 32 query and 8 KV heads of 128 (16 and 2 for
-Qwen4-35B-A3B), a selector of rank 256 with 16 candidates, a window of 2,048 tokens
-in every layer, and was trained on blocks of at least 8 rows. `is_causal` says
-whether a block's rows see only the rows before them. A Flint draft names a
-reserved special token, 150019 to 150143, as its `dflash_config.mask_token_id`.
+Qwen4-35B-A3B and Mistral 5), a selector of rank 256 with 16 candidates, a window of
+2,048 tokens in every layer, and was trained on blocks of at least 8 rows.
+`is_causal` says whether a block's rows see only the rows before them. A Flint draft
+names a reserved special token, 150019 to 150143, as its
+`dflash_config.mask_token_id`.
 
 How a draft reads its target is its target's family's, as its drafts' producer
-captured it (`QwenTargetDimensions`): at each id the rows that target layer
-writes, or, for a family whose drafts read layer inputs
-(`draftReadsLayerInputs`), the rows passed into the layer, as the layer before
+captured it (`QwenTargetDimensions`'s `draftReads`): at each id the rows that
+target layer writes, or, for a family whose drafts read layer inputs
+(`DraftReads::LayerInputs`), the rows passed into the layer, as the layer before
 wrote them, and at the id past its layers the final norm's rows the head reads
-(`dflash_config.capture_final_norm`). `dflash_config.target_hidden_reduction` says
-how a model with hyper-connections gives its rows: `stream_mean` for
-Qwen3.8-Flash-Next, `next_layer_mix` for Qwen4-35B-A3B, `none` for the others.
+(`dflash_config.capture_final_norm`). Mistral 5's ids count its mixers and FFNs in
+their order, 0 to 71; a draft reads the normed input of a mixer
+(`DraftReads::MixerInputs`), and the final norm's rows at 72.
+`dflash_config.target_hidden_reduction` says how a model with hyper-connections gives
+its rows: `stream_mean` for Qwen3.8-Flash-Next, `next_layer_mix` for Qwen4-35B-A3B,
+`none` for the others.
 A value a configuration leaves out (`capture_final_norm`,
 `embedding_normalization`, `valid_vocab_size`, `target_hidden_reduction`) is the
 target's; one that names another is refused. Inkling 2's states the head's softcap
@@ -425,14 +462,14 @@ with the model:
   in Muse Glimmer's packed INT4, whatever the format of the text model. MXFP4,
   MXFP8, NVFP4 and FP8 towers are refused.
 - **GGUF repositories** hold it in a file named `mmproj`. Splash takes the one made
-  for the family, by its type: `qwen3vl_merger`, `inkling2v` or
-  `muse-glimmer-1.5`; BF16 before F32 and F16, then Q8_0 and, for Muse Glimmer,
+  for the family, by its type: `qwen3vl_merger`, `inkling2v`, `muse-glimmer-1.5` or
+  Mistral 5's `pixtral`; BF16 before F32 and F16, then Q8_0 and, for Muse Glimmer,
   Q4_1. For a local GGUF name it with `--mmproj`.
 
 `--language-only` leaves the tower out and saves its memory. Flint has none.
 
 Where Splash cannot load the tower, a Qwen model is refused, naming
-`--language-only`, while Inkling 2 and Muse Glimmer serve text, and the
+`--language-only`, while Inkling 2, Muse Glimmer and Mistral 5 serve text, and the
 installation records why. Muse Glimmer's NVFP4 release is such a model, as are
 GGUFs with a projector of the older type `muse-glimmer`, bartowski's and djinnn's
 of 1.5 among them; `--mmproj` with a `muse-glimmer-1.5` one cures a local copy. An
@@ -448,11 +485,18 @@ What a model makes of an image, under `--max-image-pixels` (4,194,304):
 | Qwen families | Resized to the limit and the grid of the tower, 32 × 32 pixels a token | 4,096 tokens, about 600 MiB while it is read |
 | Inkling 2 | Its own size, padded to whole tokens of 40 × 40 pixels; a 1000 × 620 screenshot takes 400. Only a larger one than limit / 256 patches of 20 × 20 is resized | 4,096 tokens, about 6.5 megapixels, 500 MiB |
 | Muse Glimmer | Resized to whole tokens of 28 × 28 pixels, at most limit / 1,024. One too narrow for a row of tokens returns 400 | 4,096 tokens |
+| Mistral 5 | Its longer side at most 1,540 pixels, then each side stretched to whole tokens of 28 × 28, with a token more after each row | 3,080 tokens, 403 MB |
 
 Inkling 2 sees a transparent image over a checkerboard. The largest image takes
-1.3 s on a 32-core M5 Max and 4.6 s on a 12-core M6 with Qwen4-35B-A3B. It is encoded
-in parts of about [`--decode-gap`](server.md#prompts-beside-running-requests), between
-which replies being written go on and shorter prompts without new images are read.
+1.3 s on a 32-core M5 Max and 4.6 s on a 12-core M6 with Qwen4-35B-A3B, and 1.9 and
+4.4 s with Mistral 5. It is encoded in parts of about
+[`--decode-gap`](server.md#prompts-beside-running-requests), between which replies
+being written go on and shorter prompts without new images are read.
+
+Mistral 5's images are resized as mistral-common 2.0.0rc1 does, the version its own
+server asks for, by the mean of the area each new pixel covers, but in 8 bits. Its
+tower is the Pixtral encoder and takes 3.1 GiB, which hold experts until the first
+image.
 
 **Video** (Muse Glimmer, [Chat only](api.md#images-and-pdfs)). Splash takes two
 frames a second, at most 600, spread over a longer video, and joins them in pairs.
@@ -472,8 +516,8 @@ names the `hf download` that fetches them. Any other checkpoint without a
 templates](#custom-chat-templates).
 
 GGUFs must state one of these tokenizers: `gpt2/qwen35`, `gpt2/qwen4`,
-`gpt2/flint`, `gpt2/inkling2` or `gpt2/llama4`. Muse Glimmer's GGUFs state either
-of the last two; its
+`gpt2/flint`, `gpt2/tekken-num3` (Mistral 5's), `gpt2/inkling2` or `gpt2/llama4`. Muse
+Glimmer's GGUFs state either of the last two; its
 vocabulary holds no piece whole that its merges do not make, so the two
 encode its texts alike. Unknown profiles, malformed metadata
 and automatic EOS insertion are rejected, with no cross-repository
@@ -547,22 +591,35 @@ Splash reads reasoning and tool calls in the format of the model's family:
   text, one to `user` the answer, one to `commentary` text beside calls, and one to
   a tool its call, `<atem:function_calls>`, `<atem:invoke name="NAME">`,
   `<atem:parameter name="KEY">VALUE</atem:parameter>` and their closes. A call to
-  `read.read` counts as one to the declared `read`. `<|end_of_text|>` and
-  `<|eot|>` stop.
+  `read.read`, `read.command` or `read.` counts as one to the declared `read`.
+  `<|end_of_text|>` and `<|eot|>` stop.
+- Mistral 5: the model opens its reasoning itself, `[THINK]` to `[/THINK]`; after the
+  text come the calls, `[TOOL_CALLS]NAME[ARGS]{...}`, which nothing closes. A call may
+  end the reasoning it opens in. `</s>` stops.
 
 A reply's reasoning after text stays in its place in Messages and Responses, and
 joins the rest in Chat's `reasoning_content`.
 
 A format also states the
 special token after which prompt tokenization reuses a cached prompt's tokens,
-`<|im_end|>`, `<|assistant|>`, `<|end_message|>` or `<|eot|>`. Startup checks
+`<|im_end|>`, `<|assistant|>`, `<|end_message|>`, `<|eot|>` or `</s>`. Startup checks
 that the tokenizer encodes each as the format has it, and that it can keep its
 added tokens out of a request's text.
 
 The templates of Flint, Inkling 2 and Muse Glimmer render as shipped. Muse
 Glimmer's always writes a system message, with the request's own system text, its
 tools, the JSON schema of its response format, its effort and the recipients the
-model may write to. The efforts are under [default reasoning
+model may write to.
+
+Mistral 5's prompts come from a template of Splash's own, `server/nemochonk.jinja`,
+whatever the model's files hold: Mistral defines them in code (mistral-common), and
+the files' templates differ from it, or are missing. It renders what mistral-common
+does, the response format's JSON schema included, with these differences: leading
+system messages are one; a later one is told as the user's, as after a system message
+the model often leaves out its reasoning or a call's opening; and `json_object` asks
+for an object, not an object or an array.
+
+The efforts are under [default reasoning
 effort](server.md#default-reasoning-effort), and what a budget cuts under [thinking
 token budget](server.md#thinking-token-budget).
 

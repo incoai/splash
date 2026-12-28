@@ -1035,6 +1035,13 @@ class UpstreamTest(unittest.TestCase):
             moe | {"memory_budget_bytes": 128 * gib},
             dense | {"memory_budget_bytes": 51 * gib},
             moe | {"quantizable_weights": False, "memory_budget_bytes": on_36},
+            # Mistral 5 Nano's IQ3_XXS, which auto makes 12 MB less.
+            {
+                "family": "NemoChonk-Nano-95B-A7B",
+                "quantizable_weights": True,
+                "weight_bytes": {"original": 37_338_742_784, "auto": 37_326_553_088},
+                "memory_budget_bytes": on_36,
+            },
             moe,
             {"family": DENSE.name, "memory_budget_bytes": on_36},
         ):

@@ -98,7 +98,7 @@ struct Cell final {
 
   explicit Cell(const GdnShape &shape, GdnStateFormat format = GdnStateFormat::Float32)
       : layout{kLayers, splash::model::kGdnConvolutionTaps - 1, shape.convolutionDimension,
-               shape.valueHeads, shape.headDimension, shape.headDimension, format},
+               shape.valueHeads, shape.headDimension, shape.headDimension, format, 0, true, gdnTapeLayerBytes(shape)},
         convLayerBytes(layout.convolutionLayerBytes()),
         recurrentLayerBytes(layout.recurrentLayerBytes()),
         convBytes(layout.convolutionBytes()), bytes(layout.cellBytes()) {}

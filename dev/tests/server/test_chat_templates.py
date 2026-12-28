@@ -485,11 +485,12 @@ class ChatTemplateProbeTests(unittest.TestCase):
                     "thinks": True,
                     "efforts": ["low", "medium", "xhigh"],
                     "default": "xhigh",
+                    "off": True,
                 },
             )
         self.assertEqual(
             chat_templates.tokenizer_reasoning("/nowhere", FLINT),
-            {"thinks": None, "efforts": [], "default": None},
+            {"thinks": None, "efforts": [], "default": None, "off": False},
         )
 
     def test_reasoning_names_the_efforts_a_template_tells_apart(self):
@@ -498,9 +499,10 @@ class ChatTemplateProbeTests(unittest.TestCase):
             "thinks": True,
             "efforts": ["low", "medium", "xhigh"],
             "default": "xhigh",
+            "off": True,
         }
-        switch = {"thinks": True, "efforts": [], "default": None}
-        qwen4 = {"thinks": True, "efforts": ["low", "high", "xhigh"], "default": "high"}
+        switch = {"thinks": True, "efforts": [], "default": None, "off": True}
+        qwen4 = {**levels, "efforts": ["low", "high", "xhigh"], "default": "high"}
         for name, reasoning in (
             ("qwen36", switch),
             ("qwen36_gguf", switch),
@@ -518,7 +520,7 @@ class ChatTemplateProbeTests(unittest.TestCase):
         )
         self.assertEqual(
             ChatTemplates(chat_tokenizer(plain)).select(None).reasoning,
-            {"thinks": False, "efforts": [], "default": None},
+            {**switch, "thinks": False},
         )
         rejecting = (
             "{% set effort = reasoning_effort | default('high') %}"
@@ -528,10 +530,22 @@ class ChatTemplateProbeTests(unittest.TestCase):
             "{% if add_generation_prompt %}<|im_start|>assistant\n"
             "{% if effort != 'none' %}<think>{{ effort }}{% endif %}{% endif %}"
         )
+        two = {**levels, "efforts": ["low", "high"], "default": "high"}
         self.assertEqual(
-            ChatTemplates(chat_tokenizer(rejecting)).select(None).reasoning,
-            {"thinks": True, "efforts": ["low", "high"], "default": "high"},
+            ChatTemplates(chat_tokenizer(rejecting)).select(None).reasoning, two
         )
+        # One that tells none as low cannot turn the thinking off, whichever is its default.
+        always = rejecting.replace(
+            "{% if effort != 'none' %}<think>{{ effort }}{% endif %}",
+            "<think>{{ 'low' if effort == 'none' else effort }}",
+        )
+        for default in ("high", "low"):
+            with self.subTest(default=default):
+                template = always.replace("default('high')", f"default('{default}')")
+                self.assertEqual(
+                    ChatTemplates(chat_tokenizer(template)).select(None).reasoning,
+                    {**two, "default": default, "off": False},
+                )
         for effort, reasoning in (
             ("medium", {**levels, "default": "medium"}),
             ("high", {**levels, "default": "xhigh"}),
@@ -1335,7 +1349,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             self.assertNotIn("response_format", tokenizer.templates[-1][1])
 
     def test_the_shipped_templates_render_each_effort_as_they_did(self):
-        """None of them lacks an off switch."""
+        """Those that have an off switch."""
 
         def before(template_tokenizer, messages, options):
             effort = options.get("reasoning_effort")
@@ -1368,8 +1382,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         ]
         names = sorted(path.stem for path in FIXTURES.glob("*.jinja"))
         self.assertIn("flint", names)
-        names.remove("muse_glimmer")
-        for name in names:
+        for name in set(names) - {"muse_glimmer", "nemochonk"}:
             template_tokenizer = tokenizer(source(name))
             cases = [
                 template_options(

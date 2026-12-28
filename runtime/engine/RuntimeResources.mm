@@ -144,11 +144,11 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
             " MiB stay on the SSD; row cache of ", stats.cacheCapacityRows, " rows in ",
             store->committedBytes() / kMiB, " MiB",
             table.mode == StreamedSetting::Mode::Auto && store->committedBytes() == streamable.tableShareBytes
-                ? ", the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages"
+                ? ", the most --ple-memory auto takes"
                 : automatic(table, "--ple-memory", "the floors and the KV kept resident"),
             "; ", model::kSsdReaders, " readers.");
   } else if (streamable.tableBytes && table.mode == StreamedSetting::Mode::Auto) {
-    logLine("The PLE table loads with the weights: memory holds its ", streamable.tableBytes / kMiB,
+    logLine("The ", streamable.tableName, " loads with the weights: memory holds its ", streamable.tableBytes / kMiB,
             " MiB (--ple-memory auto).");
   }
   if (const model::ExpertStore *store = loaded.expertStore()) {
@@ -192,9 +192,9 @@ void reportVerifyRows(model::VerifyRows rows, bool streamed) {
 
 // What lanes past the default cost: larger or streamed stores, else a context shorter than that of `fewer` lanes.
 void reportLanesPastDefault(EngineMemoryPlan &plan, const std::optional<EngineMemoryPlan> &fewer,
-                            const StreamedMemoryPlan &stores, const StreamedMemoryPlan &fewerStores, uint32_t lanes,
-                            uint32_t served) {
-  const auto storeCosts = [&](const char *part, uint64_t StreamedMemoryPlan::*bytes) {
+                            const StreamedMemoryPlan &stores, const StreamedMemoryPlan &fewerStores,
+                            std::string_view tableName, uint32_t lanes, uint32_t served) {
+  const auto storeCosts = [&](std::string_view part, uint64_t StreamedMemoryPlan::*bytes) {
     const uint64_t these = stores.*bytes, those = fewerStores.*bytes;
     if (these != those)
       logLine("A concurrency limit of ", lanes, " (--max-concurrent-requests) streams the ", part, " through ",
@@ -203,7 +203,7 @@ void reportLanesPastDefault(EngineMemoryPlan &plan, const std::optional<EngineMe
     return these != those;
   };
   const bool expertsCost = storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
-  const bool tableCosts = storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
+  const bool tableCosts = storeCosts(tableName, &StreamedMemoryPlan::tableBytes);
   if (!expertsCost && !tableCosts && fewer)
     if (const uint32_t more = plan.compareDefaultLanes(*fewer, served))
       logLine("A concurrency limit of ", lanes, " (--max-concurrent-requests) leaves ", served,
@@ -596,6 +596,7 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .relaunchContextTokens = config.relaunchContext,
       .experts = {weights.expertBytes, weights.expertMinimumBytes, config.expertMemory, weights.expertWholeStoreBytes},
       .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory},
+      .tableLoads = weights.tableLoads,
       .tableShareBytes = weights.tableShareBytes,
       .hotCacheBytes = config.sparseKvMemory,
       .sparseKv = capabilities.sparseKv,
@@ -796,11 +797,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
-                                    "--ple-memory cannot stream the PLE table: " + files.weights.tableRefusal);
-      logLine("The PLE table loads with the weights: ", files.weights.tableRefusal, " (--ple-memory auto).");
+                                    "--ple-memory cannot stream the " + std::string(files.weights.tableName) + ": " +
+                                        files.weights.tableRefusal);
+      logLine("The ", files.weights.tableName, " loads with the weights: ", files.weights.tableRefusal,
+              " (--ple-memory auto).");
     }
-    reportIgnoredSetting("--ple-memory", config.pleMemory, files.weights.tableBytes, config.model.name, "PLE table",
-                         "loads with the weights");
+    reportIgnoredSetting("--ple-memory", config.pleMemory, files.weights.tableBytes, config.model.name,
+                         files.weights.tableName, "loads with the weights");
     reportIgnoredSetting("--expert-memory", config.expertMemory, files.weights.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
     inputs = inputsOf(config.lanes);
@@ -815,7 +818,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       // From what a start needs most to least.
       const std::array<std::string, 5> parts{
           "the model", "more of a " + std::to_string(requestedContextTokens) + "-token context",
-          "every routed expert", "the whole PLE table", "the Neural Engine FFN split"};
+          "every routed expert", "the whole " + std::string(files.weights.tableName), "the Neural Engine FFN split"};
       const auto held = [&](uint64_t stagingBytes) -> std::array<uint32_t, 5> {
         const std::optional<StreamedMemoryPlan> sized = planStores(stagingBytes).plan;
         if (!sized)
@@ -964,7 +967,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       reportLanesPastDefault(memoryPlan,
                              planWith(stores, weights, inputsOf(model::ExecutionLimits::defaultLanes),
                                       stateStagingBytes, memoryPlan.breakdown().aneFfnBytes).plan,
-                             stores, fewerStores, config.lanes, served);
+                             stores, fewerStores, files.weights.tableName, config.lanes, served);
     memoryPlan.noteConcurrentRequests(served);
     reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore(), stateLayout);
     const EngineMemoryBreakdown &budget = memoryPlan.breakdown();

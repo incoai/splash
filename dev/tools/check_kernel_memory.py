@@ -46,9 +46,10 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join",
+        "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join"
+        " dense_linear_*_silu_gated gguf_prefill_*_dense_silu_gated",
         "output",
-        "each thread adds to its own elements",
+        "each thread adds to or multiplies its own elements",
     ),
     (
         "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*"
@@ -60,6 +61,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
     (
         "muse_glimmer_vision_rope",
         "qk",
+        "each thread rewrites the two values of its own pair",
+    ),
+    (
+        "pixtral_vision_rope",
+        "qkv",
         "each thread rewrites the two values of its own pair",
     ),
     (

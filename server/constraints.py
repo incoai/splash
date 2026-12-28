@@ -147,6 +147,8 @@ def validate_tokenizer(tokenizer, chat_format):
         chat_format.think_close: (chat_format.think_end_id,),
         chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
     }
+    if (name_close_id := chat_format.call_syntax.name_close_id) is not None:
+        expected[chat_format.call_syntax.name_close] = (name_close_id,)
     if chat_format.budget_start_ids:
         expected[chat_format.think_open] = chat_format.budget_start_ids
     for text, token_ids in expected.items():
@@ -211,7 +213,11 @@ def check_capabilities(tokenizer, chat_format, ready):
                 "the native model serves images, but its chat template has no "
                 "image placeholder"
             )
-        images = (chat_format.image_open, chat_format.image_close)
+        images = (
+            chat_format.image_open,
+            chat_format.image_close,
+            chat_format.image_break,
+        )
         video = (
             chat_format.video_pad,
             chat_format.video_open,

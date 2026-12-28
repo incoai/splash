@@ -408,7 +408,7 @@ int printFamilies(int argc) {
       w.object(json::Key(facts.family), [&] {
         w.field("experts", facts.experts)
             .field("recurrent_state", facts.recurrentState)
-            .field("ple_table", facts.pleTable)
+            .field("streamed_table", facts.streamedTable)
             .field("sparse_kv", facts.sparseKv)
             .field("dense_ffn", facts.denseFfn)
             .field("context_tokens", facts.contextTokens)

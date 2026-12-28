@@ -961,6 +961,11 @@ def _tags(syntax, *tags):
     return json.dumps("".join(tags))
 
 
+def _token(tag, token_id):
+    """The token of `tag` as grammars name it: by its text only if that is in <>."""
+    return tag if tag.startswith("<") else f"<[{token_id}]>"
+
+
 def _written(chat_format, text):
     """`text` of the template, its visible tags as their tokens and the rest as text."""
     return " ".join(
@@ -973,10 +978,9 @@ def _function_opening(chat_format, name):
     """What follows the call's tag up to the arguments of a call of tool `name`."""
     syntax = chat_format.call_syntax
     if syntax.tags_are_tokens:
+        close = syntax.name_close and _token(syntax.name_close, syntax.name_close_id)
         return " ".join(
-            part
-            for part in (syntax.name_open, json.dumps(name), syntax.name_close)
-            if part
+            part for part in (syntax.name_open, json.dumps(name), close) if part
         )
     return _written(chat_format, syntax.function_opening(name))
 
@@ -1012,7 +1016,7 @@ def _json_arguments(schema):
 
 def _free_arguments(syntax):
     """The arguments of a tool that is not strict: any names with raw text, or any object."""
-    if syntax.arguments == "json":
+    if syntax.arguments != "tags":
         return _json_arguments({"type": "object"})
     key_open, key_close = _key_tags(syntax)
     rules = [
@@ -1112,13 +1116,13 @@ def _argument_grammar(schema, syntax):
     )
 
 
-def _reasoning(thinking, chat_format, reasoning=True):
+def _reasoning(thinking, chat_format):
     """The reasoning that may come before an answer, as the first item of the start and its
     rule. The rule takes the whitespace after it: an answer alone starts at its first token."""
     close = f"<[{chat_format.think_end_id}]>"
     if thinking:
         return "think ", f"think: TEXT {close} WS"
-    if not (chat_format.think_start_ids and reasoning):
+    if not chat_format.think_start_ids:
         return "", None
     opening = " ".join(f"<[{token}]>" for token in chat_format.think_start_ids)
     return "think? ", f"think: {opening} TEXT {close} WS"
@@ -1149,13 +1153,13 @@ def _answer_text(chat_format):
     return "texts", f"texts: ({opening} TEXT {close})*"
 
 
-def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning=True):
+def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning):
     """The turn of a format whose messages close only where another follows: its messages
     with closes between them, the last with or without. `call` is None if none may start."""
     lead, lead_rule = "", None
     if thinking or not chat_format.reasoning_returns:
         # The reasoning the prompt opened, or one block before the turn.
-        lead, lead_rule = _reasoning(thinking, chat_format, reasoning)
+        lead, lead_rule = _reasoning(thinking, chat_format)
     # The rules the start names, each once, in order.
     rules = []
 
@@ -1222,7 +1226,8 @@ def _turn_text_rule(chat_format):
 
 
 def json_grammar(schema, thinking, *, chat_format, reasoning=True):
-    """The output grammar of a request with a response schema and no tools."""
+    """The output grammar of a request without tools: its answer is JSON of `schema`, or text
+    where that is None. A turn of messages holds no reasoning without `reasoning`."""
     if chat_format.stop_closes:
         body, rules = _turn(
             chat_format,
@@ -1236,7 +1241,7 @@ def json_grammar(schema, thinking, *, chat_format, reasoning=True):
         grammar = ["%llguidance {}", f"start: {body}", *rules]
         grammar += [WHITESPACE_RULE, _turn_text_rule(chat_format)]
         return "\n".join(grammar) + "\n"
-    think, think_rule = _reasoning(thinking, chat_format, reasoning)
+    think, think_rule = _reasoning(thinking, chat_format)
     grammar = [
         "%llguidance {}",
         f"start: {think}{_answer(schema, chat_format)}",
@@ -1434,7 +1439,7 @@ def tool_grammar(
     """The output grammar of constrained tool calls, or of tools beside a response
     schema, whose JSON answer an auto choice admits instead of the calls."""
     syntax = chat_format.call_syntax
-    if syntax.arguments == "json":
+    if syntax.arguments != "tags":
         strict_arguments = {
             name: _json_arguments(
                 _object_root(_strict_tool_schema(policy.schemas[name]))
@@ -1475,9 +1480,11 @@ def tool_grammar(
         opening = _function_opening(chat_format, name)
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
-        rule = f"call_{index}: {syntax.call_tag} {opening} @{arguments}{closing}"
+        tag = _token(syntax.call_tag, chat_format.call_open_id)
+        rule = f"call_{index}: {tag} {opening} @{arguments}{closing}"
         # A turn of messages sets each call's close itself.
-        calls.append(rule if chat_format.stop_closes else f"{rule} {syntax.call_close}")
+        closes = syntax.call_close and not chat_format.stop_closes
+        calls.append(f"{rule} {syntax.call_close}" if closes else rule)
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     if chat_format.stop_closes:
         body, rules = _turn(
@@ -1496,16 +1503,20 @@ def tool_grammar(
         )
         return json.dumps({"grammars": side_grammars}, separators=(",", ":"))
     text, text_rule = _answer_text(chat_format)
+    # Text may follow a call only where something closes it.
+    more = f"({text} {call})* {text}" if syntax.call_close else f"{call}*"
     if not calls:
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
     elif policy.required or response_schema is not None:
-        body = f"{call} " + (f"({text} {call})* {text}" if policy.parallel else "WS")
+        body = f"{call} {more if policy.parallel else 'WS'}"
         if not policy.required:
             body = f"(({body}) | answer)"
+    elif policy.parallel:
+        body = more if syntax.call_close else f"{text} {more}"
     else:
-        body = f"({text} {call})* {text}" if policy.parallel else f"{text} ({call} WS)?"
-    think, think_rule = _reasoning(thinking, chat_format, reasoning)
+        body = f"{text} ({call} WS)?"
+    think, think_rule = _reasoning(thinking, chat_format)
     main = ["%llguidance {}", f"start: {think}{body}"]
     if response_schema is not None and not policy.required:
         main.append(f"answer: {_answer(response_schema, chat_format)} WS")

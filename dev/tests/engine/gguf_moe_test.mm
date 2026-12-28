@@ -1282,8 +1282,9 @@ int int8Experts(MetalBackend &backend) {
     sets.insert(sets.end(), {{"q4k", "q5k", "q80"}, {"iq3xxs", "iq4xs", "iq2xxs"}, {"q5k", "q6k", "iq4xs"}});
   // Without a gate each pass takes int8 rows by its own format, and codes the intermediate where the down pass does.
   if (!kShape.gated())
-    sets = {{"iq1s", "iq1m", "q80"},   {"iq3s", "iq1s", "q80"},  {"q4k", "iq1m", "q80"},   {"mxfp4", "iq1s", "q80"},
-            {"iq1s", "iq3xxs", "q80"}, {"iq1m", "mxfp4", "q80"}, {"iq2s", "iq2xxs", "q80"}};
+    sets = {{"iq1s", "iq1m", "q80"},   {"iq3s", "iq1s", "q80"},    {"q4k", "iq1m", "q80"},     {"mxfp4", "iq1s", "q80"},
+            {"iq1s", "iq3xxs", "q80"}, {"iq1m", "mxfp4", "q80"},   {"iq2s", "iq2xxs", "q80"}, {"iq2xxs", "iq3s", "q80"},
+            {"iq3xxs", "iq2s", "q80"}};
   for (const auto &[gateUp, down, shared] : sets) {
     const Fmt g = fmtNamed(gateUp), d = fmtNamed(down), s = fmtNamed(shared);
     const Model m = makeModel(backend, kShape, {g, g, d, s, s, s}, rng);

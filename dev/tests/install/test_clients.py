@@ -546,6 +546,15 @@ class ClientTests(unittest.TestCase):
                 {"thinks": True, "efforts": ["low", "xhigh"], "default": "xhigh"},
                 {"off": "none", "low": "low", "xhigh": "xhigh"},
             ),
+            (
+                {
+                    "thinks": True,
+                    "efforts": ["low", "high"],
+                    "default": "high",
+                    "off": False,
+                },
+                {"off": None, "low": "low", "high": "high"},
+            ),
             ({"thinks": False, "efforts": [], "default": None}, {"off": "none"}),
         ):
             model = self.pi_model(reasoning=reasoning)

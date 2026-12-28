@@ -1,5 +1,5 @@
-// vision-preparation [qwen-|inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED: prepares run_vision_preparation.py's source
-// and compares the image. vision-preparation padding DIRECTORY: checkPadding.
+// vision-preparation [qwen-|inkling-|muse-|pixtral-](safetensors|gguf) DIRECTORY EXPECTED: prepares
+// run_vision_preparation.py's source and compares the image. vision-preparation padding DIRECTORY: checkPadding.
 
 #include "TestFiles.hpp"
 #include "model/VisionLoader.hpp"
@@ -54,13 +54,15 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [qwen-|inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [qwen-|inkling-|muse-|pixtral-](safetensors|gguf) DIRECTORY EXPECTED | "
+          "padding DIRECTORY");
     std::string_view format = argv[1];
-    const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-"),
-               qwen = format.starts_with("qwen-");
-    if (inkling) format.remove_prefix(std::string_view("inkling-").size());
-    if (muse) format.remove_prefix(std::string_view("muse-").size());
-    if (qwen) format.remove_prefix(std::string_view("qwen-").size());
+    const auto taken = [&](std::string_view prefix) {
+      const bool begins = format.starts_with(prefix);
+      if (begins) format.remove_prefix(prefix.size());
+      return begins;
+    };
+    const bool qwen = taken("qwen-"), inkling = taken("inkling-"), muse = taken("muse-"), pixtral = taken("pixtral-");
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -119,6 +121,23 @@ int main(int argc, char **argv) {
                 .patchSize = 2,
                 .spatialMerge = 2,
                 .projectorHiddenSize = 64};
+    if (pixtral)
+      layout = {.tower = ops::VisionTower::Pixtral,
+                .depth = 2,
+                .hiddenSize = 64,
+                .patchDimension = 12,
+                .paddedPatchDimension = 32,
+                .intermediateSize = 128,
+                .paddedIntermediateSize = 128,
+                .mergedHiddenSize = 256,
+                .outputHiddenSize = 64,
+                .heads = 2,
+                .headDimension = 32,
+                .positionGridSide = 0,
+                .patchSize = 2,
+                .spatialMerge = 2,
+                .projectorHiddenSize = 64,
+                .rowBreaks = true};
     // The installer's check before any download refuses what a start refuses, in the same words.
     const model::VisionLoader headers(argv[2], source, layout, model::SourceContents::Headers);
     const model::VisionLoader loader(argv[2], source, layout);

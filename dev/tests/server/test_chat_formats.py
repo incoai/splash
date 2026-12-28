@@ -936,21 +936,17 @@ class MuseReadingTests(ReadingCase):
         )
 
     def test_a_stop_string_is_not_searched_for_in_a_message_s_header(self):
-        # Nor in withheld reasoning.
         family = muse()
         tags = family.chat_format.visible_tags
 
-        def search(stop, output, headers=True, withheld=False):
+        def search(stop, output, headers=True):
             pieces, met = decoded(
                 family.tokenizer,
                 [token for part in output for token in family.encode(part)],
                 stop_sequences=(stop,),
                 tags=family.chat_format.tags,
                 header_tag=family.chat_format.header_tag if headers else None,
-                begun_header="assistant" if headers else None,
-                withheld_header=(
-                    family.chat_format.reasoning_header if withheld else None
-                ),
+                in_header=headers,
             )
             return model_output.unmark("".join(pieces)), met
 
@@ -982,18 +978,6 @@ class MuseReadingTests(ReadingCase):
                     search(stop, output, headers=False),
                     (whole[: whole.index(stop)], stop),
                 )
-        self.assertEqual(search("sky", output, withheld=True), (whole, None))
-        self.assertEqual(
-            search("Looking", output, withheld=True),
-            (whole[: whole.index("Looking")], "Looking"),
-        )
-        later = (
-            *(" to=commentary", MESSAGE, "Looking.", EOM),
-            *(START, "assistant to=self", MESSAGE, "Check the sky.", EOM),
-        )
-        text = "".join(later)
-        self.assertEqual(search("sky", later, withheld=True), (text, None))
-        self.assertEqual(search("sky", later), (text[: text.index("sky")], "sky"))
 
     def test_a_recipient_spelled_in_text_is_text(self):
         # Only the tokens of <|start|> and <|message|> mark a message.
@@ -1543,28 +1527,25 @@ class GrammarTests(unittest.TestCase):
         call = muse_call("lookup", {}, "")
         answer = message("user", '{"answer":"yes"}', "")
         said = "Calling lookup as requested."
-        for choice, parallel, (effort, budget) in product(
-            ("required", "auto"),
-            (False, True),
-            (("none", None), ("low", None), ("none", 0)),
+        for choice, parallel, effort in product(
+            ("required", "auto"), (False, True), ("none", "low")
         ):
             fields = MUSE_SMOKE | {
                 "tool_choice": choice,
                 "parallel_tool_calls": parallel,
                 "reasoning_effort": effort,
-                "thinking_token_budget": budget,
             }
-            auto, thinks = choice == "auto", budget is None
+            auto = choice == "auto"
             for text, valid in (
                 (written(call), True),
                 (call, False),
                 (written(muse_call("lookup", {})), True),
-                (written(message("self", "Call it.") + call), thinks),
+                (written(message("self", "Call it.") + call), True),
                 (written(message("commentary", said) + call), False),
                 (written(message("user", said) + call), False),
                 (written(message("commentary", said, "")), False),
                 (written(answer), auto),
-                (written(message("self", "No tool.") + answer), thinks and auto),
+                (written(message("self", "No tool.") + answer), auto),
                 (written(message("commentary", said) + answer), False),
             ):
                 with self.subTest(text=text, **fields):
@@ -1883,22 +1864,26 @@ class PromptTests(unittest.TestCase):
             ChatTemplates(inkling2().tokenizer, override=INKLING2_TEMPLATE)
 
     def test_models_report_the_efforts_each_template_renders(self):
-        for family, options, thinks, efforts, default in (
-            (flint(), {"default_reasoning_effort": "high"}, None, [], None),
-            (
-                inkling2(),
-                {},
-                True,
-                ["minimal", "low", "medium", "high", "xhigh"],
-                "high",
-            ),
-            (muse(), {}, True, ["low", "medium", "high", "xhigh"], "xhigh"),
+        # Inkling 2's has a none of its own; Muse Glimmer's has none, which is served as low.
+        none = {"default_reasoning_effort": "none"}
+        told = ["minimal", "low", "medium", "high", "xhigh"]
+        for family, options, thinks, efforts, default, off in (
+            (flint(), {"default_reasoning_effort": "high"}, None, [], None, False),
+            (inkling2(), {}, True, told, "high", True),
+            (inkling2(), none, False, told, None, True),
+            (muse(), {}, True, told[1:], "xhigh", False),
+            (muse(), none, True, told[1:], "low", False),
         ):
-            with self.subTest(efforts=efforts):
+            with self.subTest(efforts=efforts, **options):
                 frontend = family.frontend(**options)
                 self.assertEqual(
                     frontend.reasoning,
-                    {"thinks": thinks, "efforts": efforts, "default": default},
+                    {
+                        "thinks": thinks,
+                        "efforts": efforts,
+                        "default": default,
+                        "off": off,
+                    },
                 )
                 self.assertFalse(frontend.reasoning_switch)
 
@@ -2285,55 +2270,39 @@ class MusePromptTests(unittest.TestCase):
 
     TOOLS = {"tools": [WEATHER]}
 
-    def test_the_log_says_how_a_request_at_none_is_served(self):
-        # Once for each of ReasoningOff's values; /status lists the alias once.
+    def test_the_log_says_once_what_none_is_served_as(self):
         frontend = muse().frontend()
         with mock.patch.object(request_frontend, "print_status") as log:
-            for fields in (
-                {},
-                {},
-                self.TOOLS,
-                {**self.TOOLS, "thinking_token_budget": 0},
-                self.TOOLS,
-            ):
+            for fields in ({}, {}, self.TOOLS):
                 prepared(frontend, reasoning_effort="none", **fields)
-        said = "Reasoning effort · none renders as low, as the chat template of "
-        said += "test-model rejects none: a request at none "
-        self.assertEqual(
-            [call.args for call in log.call_args_list],
-            [
-                (said + "writes no reasoning, as no call may start",),
-                (said + "reasons unseen at that effort, as a call may start",),
-                (said + "calls or answers without reasoning, as its budget is 0",),
-            ],
+        log.assert_called_once_with(
+            "Reasoning effort · none is served as low: "
+            "the chat template of test-model rejects none"
         )
         self.assertEqual(frontend.effort_aliases, {"none": "low"})
 
     def test_the_request_s_effort_is_told_to_the_model(self):
-        # The nearest of low, medium, high and xhigh; none renders low.
+        # The nearest of low, medium, high and xhigh; none is served as low is.
         frontend = muse().frontend()
-        for options, strength, answering in (
-            ({}, 512, False),
-            ({"reasoning_effort": "low"}, 8, False),
-            ({"reasoning_effort": "medium"}, 32, False),
-            ({"reasoning_effort": "high"}, 256, False),
-            ({"reasoning_effort": "xhigh"}, 512, False),
-            ({"reasoning_effort": "minimal"}, 8, False),
-            ({"reasoning_effort": "max"}, 512, False),
-            ({"reasoning_effort": "none"}, 8, True),
-            ({"chat_template_kwargs": {"enable_thinking": False}}, 8, True),
-            ({"enable_thinking": False}, 8, True),
+        for options, strength in (
+            ({}, 512),
+            ({"reasoning_effort": "low"}, 8),
+            ({"reasoning_effort": "medium"}, 32),
+            ({"reasoning_effort": "high"}, 256),
+            ({"reasoning_effort": "xhigh"}, 512),
+            ({"reasoning_effort": "minimal"}, 8),
+            ({"reasoning_effort": "max"}, 512),
+            ({"reasoning_effort": "none"}, 8),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, 8),
+            ({"enable_thinking": False}, 8),
         ):
             with self.subTest(**options):
                 job = prepared(frontend, **options)
                 self.assertFalse(job.thinking)
-                self.assertEqual(job.answering, answering)
                 prompt = rendered(frontend, **options)
                 self.assertIn(f"\n\nReasoning strength: {strength}.\n\n", prompt)
                 ending = START + "user" + MESSAGE + "hello" + EOT + START + "assistant"
-                self.assertTrue(
-                    prompt.endswith(ending + (" to=user" + MESSAGE) * answering)
-                )
+                self.assertTrue(prompt.endswith(ending))
         self.assertEqual(
             frontend.effort_aliases, {"minimal": "low", "max": "xhigh", "none": "low"}
         )
@@ -2419,80 +2388,6 @@ class MusePromptTests(unittest.TestCase):
         )
         self.assertEqual(stated_schema(prompt), {"type": "string"})
 
-    def test_a_request_without_reasoning_starts_in_its_answer(self):
-        # Without tools or a schema; a budget of 0 still reaches the engine.
-        frontend = muse().frontend()
-        for fields in (
-            {"reasoning_effort": "none"},
-            {"thinking_token_budget": 0},
-            {"enable_thinking": False},
-        ):
-            with self.subTest(**fields):
-                job = prepared(frontend, **fields)
-                prompt = rendered(frontend, **fields)
-                self.assertTrue(job.answering)
-                self.assertIsNone(job.constraint)
-                self.assertTrue(
-                    prompt.endswith(EOT + START + "assistant to=user" + MESSAGE)
-                )
-                self.assertEqual(list(job.prompt_tokens), muse().encode(prompt))
-                self.assertEqual(
-                    job.thinking_token_budget, fields.get("thinking_token_budget")
-                )
-
-    def test_a_request_without_reasoning_reasons_unseen_only_for_a_call(self):
-        # No grammar holds its turn but one it asks for, or a budget of 0.
-        factory = fixtures.FakeConstraintFactory()
-        frontend = muse().frontend(constraint_factory=factory)
-        tools, none = self.TOOLS, {"reasoning_effort": "none"}
-        schema = {"response_format": MUSE_SMOKE["response_format"]}
-        spent = {"thinking_token_budget": 0}
-        # Whether its grammar has a reasoning message: None without a grammar.
-        for fields, reasoning in (
-            (tools | none, None),
-            (tools | {"enable_thinking": False}, None),
-            (tools | none | {"ignore_eos": True}, None),
-            (tools | none | {"tool_choice": "required"}, True),
-            (tools | spent, False),
-            (tools | spent | {"parallel_tool_calls": False}, False),
-            (tools | none | {"tool_choice": "none"}, False),
-            (tools | spent | schema, False),
-            (schema | none, False),
-        ):
-            with self.subTest(fields=fields):
-                grammars = len(factory.grammars)
-                job = prepared(frontend, **fields)
-                prompt = rendered(frontend, **fields)
-                self.assertFalse(job.answering)
-                self.assertTrue(job.reasoning_withheld)
-                if "thinking_token_budget" not in fields:
-                    self.assertIn("\n\nReasoning strength: 8.\n\n", prompt)
-                self.assertTrue(prompt.endswith(EOT + START + "assistant"))
-                self.assertEqual(job.constraint is None, reasoning is None)
-                if reasoning is None:
-                    self.assertEqual(len(factory.grammars), grammars)
-                    continue
-                # A tool grammar's main grammar is the first of its list.
-                main = factory.grammars[-1]
-                if main.startswith("{"):
-                    main = json.loads(main)["grammars"][0]["lark_grammar"]
-                self.assertEqual('"assistant to=self"' in main, reasoning)
-        with self.assertRaisesRegex(APIError, "thinking budget of 0"):
-            prepared(frontend, ignore_eos=True, **tools, **spent)
-        # Where it reasons, its reasoning is the response's.
-        job = prepared(frontend, **tools)
-        self.assertIsNone(job.constraint)
-        self.assertFalse(job.reasoning_withheld)
-        # The server's effort of none does the same.
-        server = muse().frontend(reasoning_effort="none")
-        for fields, answering in (({}, True), (tools, False)):
-            with self.subTest(server_effort="none", fields=fields):
-                job = prepared(server, reasoning_effort="high", **fields)
-                self.assertEqual(
-                    (job.answering, job.reasoning_withheld, job.constraint),
-                    (answering, True, None),
-                )
-
     def test_a_budget_caps_its_reasoning_and_none_is_refused(self):
         # At its header (think_header_ids); strict thinking holds nothing.
         frontend = muse().frontend(
@@ -2509,6 +2404,37 @@ class MusePromptTests(unittest.TestCase):
                 self.assertFalse(job.flags & wire.RequestFlag.STRICT_THINKING)
         with self.assertRaisesRegex(APIError, "thinking_token_budget"):
             prepared(frontend, thinking_token_budget=-2)
+
+    def test_a_grammar_holds_a_turn_whose_budget_is_0(self):
+        # Muse Glimmer writes a broken header where one token of its reasoning's is forbidden.
+        family, spent = muse(), {"thinking_token_budget": 0}
+        frontend = family.frontend(constraint_factory=family.factory)
+        call = muse_call("weather", {"city": "Paris"}, "")
+        for fields in ({}, self.TOOLS, {"tool_choice": "none", **self.TOOLS}):
+            for text, valid in (
+                (written(message("user", "Sunny.", "")), True),
+                (written(call), fields == self.TOOLS),
+                (
+                    written(message("self", "Hm.") + message("user", "Sunny.", "")),
+                    False,
+                ),
+                (" to" + MESSAGE + "Sunny.", False),
+                ("", False),
+            ):
+                with self.subTest(fields=fields, text=text):
+                    constraint = prepared(frontend, **spent, **fields).constraint
+                    try:
+                        constraint.commit(family.encode(text))
+                        constraint.commit([family.ready.stop_token_ids[-1]])
+                        constraint.finish()
+                        admitted = True
+                    except ConstraintError:
+                        admitted = False
+                    self.assertEqual(admitted, valid)
+        with self.assertRaisesRegex(APIError, "thinking budget of 0"):
+            prepared(frontend, ignore_eos=True, **spent)
+        # The engine alone holds Inkling 2's, whose reasoning one token opens.
+        self.assertIsNone(prepared(inkling2().frontend(), **spent).constraint)
 
     def test_a_tool_conversation_renders_in_its_messages(self):
         frontend = muse().frontend()
@@ -2941,7 +2867,6 @@ class MuseServingTests(ServingCase):
 
     def test_chat_completions_read_each_turn(self):
         call, both = [("weather", PARIS)], "Let me look.\n\nSunny today."
-        none = {"reasoning_effort": "none", **self.TOOLS}
         for plan, expected, fields in (
             (self.CALLED, ("Check.", "Let me look.", call, "tool_calls"), self.TOOLS),
             (self.REASONED, ("Check.", "Sunny today.", [], "stop"), {}),
@@ -2953,8 +2878,12 @@ class MuseServingTests(ServingCase):
                 ("Check.", "Let me look.", [("weather", "{}")], "tool_calls"),
                 self.TOOLS,
             ),
-            # Without reasoning, what it reasons before a call is withheld.
-            (self.CALLED, ("", "Let me look.", call, "tool_calls"), none),
+            # At none it reasons too, and the client reads it.
+            (
+                self.CALLED,
+                ("Check.", "Let me look.", call, "tool_calls"),
+                {"reasoning_effort": "none", **self.TOOLS},
+            ),
         ):
             self.assert_answers(plan, expected, **fields)
 
@@ -3079,9 +3008,8 @@ class MuseServingTests(ServingCase):
                 [thought, ("text", "Sunny ")],
                 ("stop_sequence", "today"),
             ),
-            # The prompt opened the answer.
             (
-                steps(61, 62),
+                steps(60, 51, 61, 62),
                 {"stop_sequences": ["today"], "max_tokens": 64},
                 [("text", "Sunny ")],
                 ("stop_sequence", "today"),
@@ -3154,7 +3082,7 @@ class MuseServingTests(ServingCase):
 
     def test_a_title_request_answers_without_reasoning(self):
         # The app titles a chat so; the budget still reaches the engine.
-        harness = self.harness(steps(61, 62))
+        harness = self.harness(steps(60, 51, 61, 62))
         answer = harness.chat(
             max_tokens=32, reasoning_effort="none", thinking_token_budget=0
         )
@@ -3165,45 +3093,6 @@ class MuseServingTests(ServingCase):
         (frame,) = harness.frames
         self.assertEqual(frame.thinking_budget, replace(self.BUDGET, tokens=0))
         self.assertEqual(frame.flags & self.HEADER, self.HEADER)
-
-    def test_messages_after_an_opened_answer_are_read_by_their_headers(self):
-        # A later message to self is counted and withheld.
-        said = steps(56, 53, 50, 64, 52, 51, 54, 53, 50) + self.ANSWER
-        answer = self.harness(said).chat(reasoning_effort="none")
-        message = answer["choices"][0]["message"]
-        self.assertEqual(message["content"], "Let me look.\n\nSunny today.")
-        self.assertNotIn("reasoning_content", message)
-        self.assertEqual(reasoning_tokens_of(answer), 1)
-
-    def test_reasoning_before_a_call_is_withheld_from_every_api_but_counted(self):
-        # Its stop strings end nothing.
-        factory = fixtures.FakeConstraintFactory()
-        cut = fixtures.Plan(
-            self.CALLED + steps(53, 50, 64, 52, 51, 54), reason="length"
-        )
-        harness = self.harness(*[self.CALLED] * 2, cut, constraint_factory=factory)
-        answer = harness.chat(reasoning_effort="none", stop=["Check"], **self.TOOLS)
-        self.assertNotIn("reasoning_content", answer["choices"][0]["message"])
-        self.assertEqual(reasoning_tokens_of(answer), 1)
-        tool = {"name": "weather", "input_schema": SCHEMAS["weather"]}
-        answer = harness.messages(max_tokens=64, tools=[tool])
-        self.assertEqual(
-            fixtures.content_blocks(answer),
-            [("text", "Let me look."), ("tool_use", "weather")],
-        )
-        self.assertEqual(answer["stop_reason"], "tool_use")
-        # A cut in withheld reasoning cuts no block a client receives.
-        answer = harness.responses(
-            tools=[{"type": "function", **WEATHER["function"]}],
-            reasoning={"effort": "none"},
-            max_output_tokens=64,
-        )
-        self.assertEqual(
-            [(item["type"], item["status"]) for item in answer["output"]],
-            [("message", "completed"), ("function_call", "completed")],
-        )
-        self.assertEqual(answer["status"], "incomplete")
-        self.assertEqual(factory.grammars, [])
 
     def test_a_turn_is_constrained_to_what_its_request_allows(self):
         call = ("", "", [("weather", PARIS)], "tool_calls")
@@ -3233,20 +3122,12 @@ class MuseServingTests(ServingCase):
                 ],
                 (),
             ),
-            ({"thinking_token_budget": 0, **self.TOOLS}, direct, call, [], (reason,)),
-            (
-                {"thinking_token_budget": 0, **self.TOOLS},
-                steps(60, 51, 61, 62),
-                sunny,
-                [],
-                (reason,),
-            ),
             (
                 {"reasoning_effort": "none", "tool_choice": "none", **self.TOOLS},
                 steps(60, 51, 61, 62),
                 sunny,
-                [],
-                (reason,),
+                [reason],
+                (),
             ),
             # The reasoning alone comes before the call or the answer.
             (

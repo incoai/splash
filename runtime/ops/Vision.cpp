@@ -7,6 +7,7 @@
 #include "ops/DenseAttention.hpp"
 #include "ops/InklingVision.hpp"
 #include "ops/MuseGlimmerVision.hpp"
+#include "ops/PixtralVision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -117,6 +118,7 @@ ScratchArena::ScratchArena(metal::MetalBackend &backend, std::span<const uint64_
 
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
   if (layout.tower == VisionTower::MuseGlimmer) return MuseGlimmerVision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::Pixtral) return PixtralVision::scratchBytes(layout, maximumPatches);
   return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
                                               : Vision::scratchBytes(layout, maximumPatches);
 }
@@ -127,6 +129,8 @@ std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, c
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
   if (model.layout.tower == VisionTower::MuseGlimmer)
     return std::make_shared<MuseGlimmerVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::Pixtral)
+    return std::make_shared<PixtralVision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 

@@ -71,7 +71,7 @@ class TokenizerLoadingTests(unittest.TestCase):
         # Its stand-in vocabulary holds no token.
         with self.assertNoLogs("transformers", level="WARNING"):
             report = chat_templates.tokenizer_reasoning(self.folder, QWEN)
-        self.assertEqual(set(report), {"thinks", "efforts", "default"})
+        self.assertEqual(set(report), {"thinks", "efforts", "default", "off"})
 
 
 if __name__ == "__main__":
