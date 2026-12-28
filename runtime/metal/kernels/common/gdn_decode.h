@@ -4,7 +4,6 @@
 #include "metal/kernels/common/gdn_primitives.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/lane_table.h"
-#include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/state_codec.h"
 
@@ -20,7 +19,7 @@ template <uint Rows, uint Simdgroups> constexpr uint gdn_decode_passes() {
 template <uint HeadDim, uint Rows> struct GdnPendingShared {
   bfloat keys[Rows * HeadDim];
   bfloat values[Rows * HeadDim];
-  float decay[Rows];
+  float decay[Rows], length[Rows];
   bfloat beta[Rows];
 };
 
@@ -32,6 +31,8 @@ template <uint HeadDim, uint Rows> struct GdnDecodeShared {
   bfloat keys[Rows * HeadDim];
   bfloat values[HeadDim * Rows];
   bfloat rows[Rows * HeadDim];
+  // What the held queries and keys leave of their lengths (GdnLength).
+  float query_length[Rows], key_length[Rows];
   float decay[Rows];
   bfloat beta[Rows];
   uint paths[Rows];
@@ -43,7 +44,7 @@ template <uint HeadDim, uint Rows> struct GdnDecodeShared {
 struct GdnTape {
   device bfloat *inputs;
   device bfloat *kv;
-  device float *decay;
+  device float *decay, *length;
   device bfloat *beta;
 };
 
@@ -54,6 +55,7 @@ inline GdnTape gdn_tape(device uchar *tape, ulong offset) {
   return {reinterpret_cast<device bfloat *>(layer),
           reinterpret_cast<device bfloat *>(layer + gdn_tape_kv_offset(ConvDim)),
           reinterpret_cast<device float *>(layer + gdn_tape_decay_offset(ConvDim, KvWidth)),
+          reinterpret_cast<device float *>(layer + gdn_tape_length_offset(ConvDim, KvWidth, ValueHeads)),
           reinterpret_cast<device bfloat *>(
               layer + gdn_tape_beta_offset(ConvDim, KvWidth, ValueHeads))};
 }
@@ -72,6 +74,7 @@ inline void gdn_load_pending(GdnTape tape, threadgroup GdnPendingShared<HeadDim,
   }
   if (lane == 0) {
     pending.decay[token] = tape.decay[row * ValueHeads + value_head];
+    pending.length[token] = tape.length[row * ValueHeads + value_head];
     pending.beta[token] = tape.beta[row * ValueHeads + value_head];
   }
 }
@@ -155,13 +158,11 @@ inline void gdn_decode_prologue(
       q_sum += simd_sum(q[g] * q[g]);
       k_sum += simd_sum(k[g] * k[g]);
     }
-    const float q_scale = rsqrt(q_sum / HeadDim + kRmsEpsilon);
-    const float k_scale = rsqrt(k_sum / HeadDim + kRmsEpsilon);
+    const GdnLength q_length = gdn_qk_scale(q_sum, true), k_length = gdn_qk_scale(k_sum, false);
     device const bfloat *inputs = packed + computed * PackedWidth;
     for (uint g = 0; g < Groups; ++g) {
       const uint dim = 32 * g + lane;
-      const bfloat query = bfloat(float(bfloat(q[g] * q_scale)) * 0.0078125f);
-      const bfloat key = bfloat(float(bfloat(k[g] * k_scale)) * 0.08838834765f);
+      const bfloat query = bfloat(q[g] * q_length.power), key = bfloat(k[g] * k_length.power);
       // A row past the block's adds nothing to the products of its values.
       if (token < Rows)
         shared.values[dim * Rows + token] = writes ? v[g] : bfloat(0.0f);
@@ -184,6 +185,8 @@ inline void gdn_decode_prologue(
       const uint gate_index = token * ValueHeads + value_head;
       step_tape.beta[gate_index] = gates.beta;
       step_tape.decay[gate_index] = gates.decay;
+      step_tape.length[gate_index] = shared.key_length[token] = k_length.rest;
+      shared.query_length[token] = q_length.rest;
       shared.beta[token] = gates.beta;
       shared.decay[token] = gates.decay;
       shared.paths[token] = path;
@@ -241,13 +244,13 @@ inline float gdn_row_product(thread const float2 (&state)[Steps], threadgroup co
   return value + simd_shuffle_xor(value, 8);
 }
 
-// S = d S + b (v - d S k) k'. The operations are fused and ordered as written, so that every kernel that folds or
-// reads a state takes the same bits.
+// S = d S + b (v - d S k) k', k being the held key times `length`. The operations are fused and ordered as written, so
+// that every kernel that folds or reads a state takes the same bits.
 template <uint Steps>
 inline void gdn_advance_row(thread float2 (&state)[Steps], threadgroup const bfloat *key, float value, float decay,
-                            float beta) {
+                            float length, float beta) {
 #pragma clang fp reassociate(off)
-  const float delta = fma(-decay, gdn_row_product(state, key), value) * beta;
+  const float delta = fma(-decay * length, gdn_row_product(state, key), value) * (beta * length);
   for (uint step = 0; step < Steps; ++step)
     state[step] = fma(state[step], decay, gdn_row_pair<Steps>(key, step) * delta);
 }
@@ -258,7 +261,7 @@ inline void gdn_fold_rows(thread float2 (&state)[Steps], threadgroup const GdnPe
   for (uint token = 0; token < rows; ++token)
     gdn_advance_row(state, pending.keys + token * HeadDim + gdn_first_column<Steps>(at),
                     float(pending.values[token * HeadDim + value_dim]), pending.decay[token],
-                    float(pending.beta[token]));
+                    pending.length[token], float(pending.beta[token]));
 }
 
 template <uint HeadDim, uint Rows>
@@ -266,8 +269,9 @@ inline void gdn_read_chain(thread float2 (&state)[HeadDim / 8], threadgroup GdnD
                            uint rows, uint value_dim, sgmatrix::Lane at) {
   for (uint token = 0; token < rows; ++token) {
     gdn_advance_row(state, shared.keys + token * HeadDim + at.fn, float(shared.values[value_dim * Rows + token]),
-                    shared.decay[token], float(shared.beta[token]));
-    const float output = gdn_row_product(state, shared.queries + token * HeadDim + at.fn);
+                    shared.decay[token], shared.key_length[token], float(shared.beta[token]));
+    const float output =
+        shared.query_length[token] * gdn_row_product(state, shared.queries + token * HeadDim + at.fn);
     if (at.fn == 0)
       shared.rows[token * HeadDim + value_dim] = bfloat(output);
   }
@@ -354,7 +358,7 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
     const uint path = shared.paths[token];
     threadgroup const bfloat *query = shared.queries + token * HeadDim + lane * 4;
     for (uint i = 0; i < 4; ++i)
-      z[pass][i] = float(query[i]);
+      z[pass][i] = float(query[i]) * shared.query_length[token];
     for (uint up = path; up;) {
       const uint row = 31 - clz(up);
       up &= ~(1u << row);
@@ -362,10 +366,10 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
       float product = 0.0f;
       for (uint i = 0; i < 4; ++i)
         product = fma(float(key[i]), z[pass][i], product);
-      const float c = float(shared.beta[row]) * simd_sum(product);
+      const float length = shared.key_length[row], c = float(shared.beta[row]) * length * simd_sum(product);
       const float d = shared.decay[row];
       for (uint i = 0; i < 4; ++i)
-        z[pass][i] = d * fma(-c, float(key[i]), z[pass][i]);
+        z[pass][i] = d * fma(-c * length, float(key[i]), z[pass][i]);
       if (lane == row)
         coefficient[pass] = c;
     }

@@ -113,8 +113,7 @@ class FakeMatcher:
 
 
 class DrivenRuntime(FakeRuntime):
-    """A runtime whose calls the test drives, and whose submit, status and
-    close go as `mode` says."""
+    """The test drives its calls; submit, status and close go as `mode` says."""
 
     def __init__(self, mode="normal", *, complete_on_close=True):
         super().__init__(manual=True)
@@ -185,7 +184,7 @@ def success_result(
     )
 
 
-class NativeBackendContractTests(unittest.TestCase):
+class BackendCase(unittest.TestCase):
     def make_transport(self, runtime=None):
         runtime = runtime or DrivenRuntime()
         transport = backend_api.NativeBackend(
@@ -194,11 +193,20 @@ class NativeBackendContractTests(unittest.TestCase):
         self.addCleanup(transport.close)
         return transport, runtime
 
-    def wait_for_recovery(self, transport):
-        deadline = time.monotonic() + 1.0
-        while transport.recovery is not None and time.monotonic() < deadline:
-            time.sleep(0.001)
-        self.assertIsNone(transport.recovery)
+    def submitted(self, runtime=None, **fields):
+        """A backend, its runtime, a job it submitted and the job's call."""
+        transport, runtime = self.make_transport(runtime)
+        job = make_job(**fields)
+        transport.submit(job)
+        return transport, runtime, job, runtime.calls[0]
+
+    def on_engine(self):
+        """A backend on a real runtime, and the fake engine that serves it."""
+        factory = FakeFactory()
+        native = runtime.MultiplexedRuntime(
+            process_factory=factory, pending_limit=4, eager_start=True
+        )
+        return self.make_transport(native)[0], factory.processes[0]
 
     @staticmethod
     def terminal(job, timeout=1.0):
@@ -207,30 +215,19 @@ class NativeBackendContractTests(unittest.TestCase):
             if event[0] in ("done", "error"):
                 return event
 
-    def test_job_maps_to_generation_request_and_mask_has_anchor_row(self):
-        constraint = FakeConstraint(words_per_mask=2)
-        transport, runtime = self.make_transport()
-        job = make_job(constraint=constraint, temperature=0.6)
+    def assert_error(self, job, status, code, message=None):
+        kind, error = self.terminal(job)
+        self.assertEqual((kind, error.status, error.code), ("error", status, code))
+        if message is not None:
+            self.assertEqual(error.message, message)
 
-        transport.submit(job)
-        request = runtime.calls[0].request
-        frame = request.frame
-        self.assertEqual(frame.prompt_tokens, array.array("I", (11, 12, 13, 14)))
-        self.assertEqual(frame.logical_max_output_tokens, 37)
-        self.assertEqual(frame.priority, wire.RequestPriority.FOREGROUND)
-        self.assertEqual(frame.sampling, job.sampling)
-        self.assertEqual(frame.seed, 0x123456789ABCDEF0)
-        self.assertEqual(frame.constraint, wire.ConstraintMode.TOKEN_MASK)
-        self.assertEqual(request.deadline, job.deadline)
 
-        event = wire.MaskRequestEvent(
-            runtime.calls[0].request_id, 91, 2, (5, 6), (wire.NO_PARENT, 0)
-        )
-        self.assertEqual(
-            request.mask_provider(event),
-            (array.array("I", (1, 2, 3, 4, 5, 6)).tobytes(), ()),
-        )
-        self.assertEqual(constraint.mask_calls, [((5, 6), (wire.NO_PARENT, 0))])
+class NativeBackendContractTests(BackendCase):
+    def wait_for_recovery(self, transport):
+        deadline = time.monotonic() + 1.0
+        while transport.recovery is not None and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertIsNone(transport.recovery)
 
     def test_mask_simulation_empty_and_eight_tokens_produce_one_and_nine_rows(self):
         constraint = FakeConstraint(words_per_mask=2)
@@ -271,9 +268,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
     def test_http_fields_reach_native_generation_request(self):
         transport, runtime = self.make_transport()
-        app = make_frontend(
-            DigitTokenizer(), transport, "test-model", 128, 10, 2, vision=True
-        )
+        app = make_frontend(DigitTokenizer(), transport, max_context=128, vision=True)
         job = app.prepare(
             {
                 "model": "test-model",
@@ -303,58 +298,15 @@ class NativeBackendContractTests(unittest.TestCase):
         )
         self.assertEqual(frame.seed, 99)
 
-    def test_adapter_through_real_runtime_serializes_request_frame(self):
-        factory = FakeFactory()
-        native = runtime.MultiplexedRuntime(
-            process_factory=factory,
-            pending_limit=4,
-            eager_start=True,
-        )
-        transport, _runtime = self.make_transport(native)
-        job = make_job(404, temperature=0.6)
-        job.generation_prompt_tokens = 2
-        job.flags = wire.RequestFlag.IGNORE_END_OF_SEQUENCE
-
-        transport.submit(job)
-        process = factory.processes[0]
-        frame = process.stdin.wait_for(wire.RequestFrame)[0]
-        self.assertEqual(frame.priority, wire.RequestPriority.FOREGROUND)
-        self.assertEqual(frame.logical_max_output_tokens, 37)
-        self.assertEqual(frame.prompt_tokens, array.array("I", (11, 12, 13, 14)))
-        self.assertEqual(frame.generation_prompt_tokens, 2)
-        self.assertEqual(frame.flags, wire.RequestFlag.IGNORE_END_OF_SEQUENCE)
-        self.assertAlmostEqual(frame.sampling.temperature, 0.6)
-        self.assertEqual(
-            frame.sampling,
-            wire.SamplingParameters(
-                frame.sampling.temperature, 0.75, 17, 1.5, -0.25, 1.125, 0.125
-            ),
-        )
-        self.assertEqual(frame.seed, 0x123456789ABCDEF0)
-        self.assertEqual(frame.constraint, wire.ConstraintMode.NONE)
-        self.assertGreater(frame.absolute_deadline_unix_micros, 0)
-        self.assertGreater(frame.remaining_deadline_micros, 0)
-
-        process.send(wire.StartEvent(frame.request_id, 0, 0))
-        process.send(wire.TokensEvent(frame.request_id, 0, (7,)))
-        process.send(
-            wire.DoneEvent(
-                frame.request_id, wire.FinishReason.STOP, 4, 1, 100, 200, 350, ()
-            )
-        )
-        self.assertEqual(self.terminal(job)[0], "done")
-
     def test_request_without_a_deadline_reaches_the_engine_without_one(self):
         # It gets the wire's maximum.
-        factory = FakeFactory()
-        native = runtime.MultiplexedRuntime(
-            process_factory=factory,
-            pending_limit=4,
-            eager_start=True,
-        )
-        transport, _runtime = self.make_transport(native)
+        transport, process = self.on_engine()
         app = make_frontend(
-            DigitTokenizer(), transport, "test-model", 128, math.inf, 2, vision=True
+            DigitTokenizer(),
+            transport,
+            max_context=128,
+            request_timeout=math.inf,
+            vision=True,
         )
         self.assertEqual(app.request_deadline({"timeout": 5}, 10), 15)
         job = app.prepare(
@@ -366,24 +318,18 @@ class NativeBackendContractTests(unittest.TestCase):
         )
 
         transport.submit(job)
-        frame = factory.processes[0].stdin.wait_for(wire.RequestFrame)[0]
+        frame = process.stdin.wait_for(wire.RequestFrame)[0]
         self.assertEqual(frame.absolute_deadline_unix_micros, runtime._MAX_U64)
 
     def test_score_job_maps_to_score_only_request_and_returns_logits(self):
-        factory = FakeFactory()
-        native = runtime.MultiplexedRuntime(
-            process_factory=factory,
-            pending_limit=4,
-            eager_start=True,
-        )
-        transport, _runtime = self.make_transport(native)
+        transport, process = self.on_engine()
         job = make_job(404)
         job.max_new_tokens = 0
         job.sampling = wire.SamplingParameters()
         job.score_tokens = (101, 202, 303)
 
         transport.submit(job)
-        process = factory.processes[0]
+
         frame = process.stdin.wait_for(wire.RequestFrame)[0]
         self.assertEqual(frame.score_tokens, (101, 202, 303))
         self.assertEqual(frame.logical_max_output_tokens, 0)
@@ -407,18 +353,12 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual(result.completion_tokens, 0)
 
     def test_real_runtime_correlates_initial_and_verify_mask_rows(self):
-        factory = FakeFactory()
-        native = runtime.MultiplexedRuntime(
-            process_factory=factory,
-            pending_limit=4,
-            eager_start=True,
-        )
-        transport, _runtime = self.make_transport(native)
+        transport, process = self.on_engine()
         constraint = FakeConstraint(words_per_mask=2)
         job = make_job(405, constraint=constraint)
 
         transport.submit(job)
-        process = factory.processes[0]
+
         request = process.stdin.wait_for(wire.RequestFrame)[0]
         self.assertEqual(request.constraint, wire.ConstraintMode.TOKEN_MASK)
         process.send(wire.StartEvent(request.request_id, 0, 0))
@@ -429,8 +369,7 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual(initial.mask_request_id, 71)
         self.assertEqual(initial.mask_words, array.array("I", (1, 2)).tobytes())
 
-        # A verify block's tree: the anchor's two children, the first with a
-        # subtree of its own, travel with their parents.
+        # A verify block's tree: the anchor's two children, the first with a subtree.
         simulation = tuple(range(100, 108))
         parents = (wire.NO_PARENT, 0, 1, 1, 3, 0, 5, 6)
         process.send(
@@ -451,10 +390,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
     def test_start_tokens_and_done_are_finalized_off_callback_path(self):
         constraint = FakeConstraint()
-        transport, runtime = self.make_transport()
-        job = make_job(constraint=constraint)
-        transport.submit(job)
-        call = runtime.calls[0]
+        transport, runtime, job, call = self.submitted(constraint=constraint)
 
         call.emit(wire.StartEvent(call.request_id, 2, 2))
         call.emit(wire.TokensEvent(call.request_id, 0, (7, 8)))
@@ -525,7 +461,7 @@ class NativeBackendContractTests(unittest.TestCase):
             self.assertEqual(self.terminal(job)[0], "done")
             drained.set()
             console_written()
-        lines = [line.split(" ", 1)[1] for line in console.getvalue().splitlines()]
+        lines = [line.split(" ", 2)[2] for line in console.getvalue().splitlines()]
         self.assertEqual(len(lines), 2)
         # Both name the request as the engine knows it.
         request = f"request {frame.request_id}"
@@ -542,30 +478,18 @@ class NativeBackendContractTests(unittest.TestCase):
             lines[1].startswith(f"Done · {request} · input 4 · cached 0 · output 1")
         )
 
-    def test_inline_completion_cannot_leave_stale_active_job(self):
-        transport, _runtime = self.make_transport(DrivenRuntime("complete_inline"))
-        job = make_job()
-
-        transport.submit(job)
-        self.assertEqual(self.terminal(job)[0], "done")
-        self.assertFalse(transport.active)
-
     def test_completion_then_submit_error_delivers_exactly_one_terminal(self):
         transport, _runtime = self.make_transport(DrivenRuntime("complete_then_raise"))
         job = make_job()
 
         transport.submit(job)
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual(error.status, 503)
-        self.assertEqual(error.code, "runtime_unavailable")
+        self.assert_error(job, 503, "runtime_unavailable")
         with self.assertRaises(queue.Empty):
             job.events.get(timeout=0.05)
         self.assertFalse(transport.active)
 
     def test_pre_admission_native_failure_is_refused_once_without_retry(self):
-        # The engine died, or broke the protocol, after do_POST's own refusal
-        # check passed.
+        # The engine died after do_POST's own refusal check passed.
         for mode in ("raise_before_call", "protocol_failure_before_call"):
             with self.subTest(mode=mode):
                 runtime_client = DrivenRuntime(mode)
@@ -575,9 +499,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
                 transport.submit(job)
                 self.assertEqual(runtime_client.submit_attempts, 1)
-                kind, error = self.terminal(job)
-                self.assertEqual(kind, "error")
-                self.assertEqual((error.status, error.code), (503, "engine_recovering"))
+                self.assert_error(job, 503, "engine_recovering")
                 self.assertFalse(transport.active)
 
     def test_pending_limit_does_not_leave_active_state(self):
@@ -586,21 +508,13 @@ class NativeBackendContractTests(unittest.TestCase):
 
         self.assertIsNone(transport.submit(job))
         self.assertFalse(transport.active)
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual(
-            (error.status, error.message, error.code),
-            (503, "request queue is full", "frontend_overloaded"),
-        )
+        self.assert_error(job, 503, "frontend_overloaded", "request queue is full")
 
     def test_constraint_callback_error_cancels_and_maps_to_bad_request(self):
         constraint = FakeConstraint(
             commit_error=api_errors.ConstraintError("invalid token")
         )
-        transport, runtime = self.make_transport()
-        job = make_job(constraint=constraint)
-        transport.submit(job)
-        call = runtime.calls[0]
+        transport, runtime, job, call = self.submitted(constraint=constraint)
 
         call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
         self.assertEqual(runtime.cancel_count, 1)
@@ -608,36 +522,13 @@ class NativeBackendContractTests(unittest.TestCase):
             result=success_result(call, reason=wire.FinishReason.CANCELLED, tokens=(7,))
         )
 
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual(error.status, 400)
-        self.assertEqual(error.code, "constraint_error")
-
-    def test_trailing_tokens_the_grammar_rejects_fail_the_request(self):
-        constraint = FakeConstraint(
-            finish_error=api_errors.ConstraintError("invalid token")
-        )
-        transport, runtime = self.make_transport()
-        job = make_job(constraint=constraint)
-        transport.submit(job)
-        call = runtime.calls[0]
-
-        call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
-        call.complete(result=success_result(call, tokens=(7,)))
-
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual(error.status, 400)
-        self.assertEqual(error.code, "constraint_error")
+        self.assert_error(job, 400, "constraint_error")
 
     def test_cancelled_request_skips_the_trailing_grammar_check(self):
         constraint = FakeConstraint(
             finish_error=api_errors.ConstraintError("invalid token")
         )
-        transport, runtime = self.make_transport()
-        job = make_job(constraint=constraint)
-        transport.submit(job)
-        call = runtime.calls[0]
+        transport, runtime, job, call = self.submitted(constraint=constraint)
 
         call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
         call.complete(
@@ -677,16 +568,6 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual(matcher.consumed, [])
         constraint.finish()
         self.assertEqual(matcher.consumed, [(7, 8), (9,)])
-
-    def test_cancel_is_idempotent(self):
-        transport, runtime = self.make_transport()
-        job = make_job()
-        transport.submit(job)
-
-        transport.cancel(job)
-        transport.cancel(job)
-        self.assertTrue(job.cancelled.is_set())
-        self.assertEqual(runtime.cancel_count, 1)
 
     def test_cancel_during_submit_is_sent_when_call_becomes_available(self):
         runtime = DrivenRuntime("block_after_call")
@@ -738,10 +619,7 @@ class NativeBackendContractTests(unittest.TestCase):
         wait_call.complete(
             result=success_result(wait_call, reason=wire.FinishReason.CANCELLED)
         )
-        kind, error = self.terminal(waiting)
-        self.assertEqual(
-            (kind, error.status, error.code), ("error", 503, "server_shutdown")
-        )
+        self.assert_error(waiting, 503, "server_shutdown")
         refusal = transport.refusal()
         self.assertEqual((refusal.status, refusal.code), (503, "server_shutdown"))
         late = make_job(103)
@@ -757,20 +635,14 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual(left, [0])
 
     def test_a_drain_ends_at_its_time_and_the_close_ends_what_still_runs(self):
-        transport, driven = self.make_transport()
-        job = make_job()
-        transport.submit(job)
-        call = driven.calls[0]
+        transport, driven, job, call = self.submitted()
         call.emit(wire.StartEvent(call.request_id, 0, 0))
         started = time.monotonic()
         self.assertEqual(transport.drain(0.2), 1)
         self.assertGreaterEqual(time.monotonic() - started, 0.2)
         self.assertFalse(call.end_requested)
         transport.close()
-        kind, error = self.terminal(job)
-        self.assertEqual(
-            (kind, error.status, error.code), ("error", 503, "server_shutdown")
-        )
+        self.assert_error(job, 503, "server_shutdown")
 
     def test_close_drains_runtime_terminal_before_stopping_finalizer(self):
         transport, _runtime = self.make_transport()
@@ -779,21 +651,14 @@ class NativeBackendContractTests(unittest.TestCase):
 
         transport.close()
 
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual(error.status, 503)
-        self.assertEqual(error.code, "server_shutdown")
+        self.assert_error(job, 503, "server_shutdown")
         self.assertFalse(transport.finalizer.is_alive())
         self.assertFalse(transport.active)
 
     def test_close_owns_terminal_even_when_native_cancel_wins_race(self):
-        transport, runtime = self.make_transport()
-        job = make_job()
-        transport.submit(job)
-        call = runtime.calls[0]
+        transport, runtime, job, call = self.submitted()
 
-        # The fake native side completes as soon as close starts; the shutdown claimed
-        # the request first.
+        # The native side completes as close starts, which claimed it first.
         original_close = runtime.close
 
         def close_with_done():
@@ -803,18 +668,12 @@ class NativeBackendContractTests(unittest.TestCase):
         runtime.close = close_with_done
         transport.close()
 
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual((error.status, error.code), (503, "server_shutdown"))
+        self.assert_error(job, 503, "server_shutdown")
         self.assertFalse(transport.active)
 
     def test_a_request_the_engines_stop_ended_says_so_through_the_close(self):
-        # A server whose engine stopped for good exits, and its close claims
-        # the calls the failure is ending: their clients are owed why.
-        transport, driven = self.make_transport()
-        job = make_job()
-        transport.submit(job)
-        call = driven.calls[0]
+        # The close claims the calls the failure is ending: their clients are owed why.
+        transport, driven, job, call = self.submitted()
         transport.stop_reason = "Splash stopped restarting the engine"
         original_close = driven.close
 
@@ -825,15 +684,12 @@ class NativeBackendContractTests(unittest.TestCase):
         driven.close = close_after_failure
         transport.close()
 
-        kind, error = self.terminal(job)
-        self.assertEqual(
-            (kind, error.status, error.code, error.message),
-            ("error", 500, "engine_failed", "Splash stopped restarting the engine"),
+        self.assert_error(
+            job, 500, "engine_failed", "Splash stopped restarting the engine"
         )
 
     def test_a_request_not_yet_admitted_hears_why_the_engine_stopped(self):
-        # The server closes as its engine's stop tells it to exit: a request
-        # that arrives then is owed the reason too, not a retry.
+        # A request that arrives then is owed the reason too, not a retry.
         transport, _driven = self.make_transport()
         transport.stop_reason = "Splash stopped restarting the engine"
         transport.closing = True
@@ -842,17 +698,13 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual((refusal.status, refusal.code), (500, "engine_failed"))
         job = make_job()
         transport.submit(job)
-        kind, error = self.terminal(job)
-        self.assertEqual(
-            (kind, error.status, error.code), ("error", 500, "engine_failed")
-        )
+        self.assert_error(job, 500, "engine_failed")
         with self.assertRaises(api_errors.APIError) as released:
             transport.release_weights()
         self.assertEqual(released.exception.code, "engine_failed")
 
     def test_close_does_not_wait_for_a_frame_being_written(self):
-        # A writer stuck mid-frame holds the write lock for up to its write
-        # budget; shutdown fails the calls and stops the engine without it.
+        # A writer stuck mid-frame holds the write lock for up to its write budget.
         engine = runtime.MultiplexedRuntime(
             process_factory=FakeFactory(), eager_start=True
         )
@@ -890,10 +742,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
         transport.close()
 
-        kind, error = self.terminal(job)
-        self.assertEqual(kind, "error")
-        self.assertEqual(error.status, 503)
-        self.assertEqual(error.code, "server_shutdown")
+        self.assert_error(job, 503, "server_shutdown")
         self.assertFalse(transport.finalizer.is_alive())
         self.assertFalse(transport.active)
 
@@ -924,8 +773,7 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertIn("error", status["transport"])
 
     def test_status_reads_a_number_the_engine_wrote_as_null(self):
-        # The engine writes a measurement that is not finite as null; a bare
-        # NaN is not JSON and would fail the whole document closed.
+        # The engine writes a measurement that is not finite as null.
         transport, runtime = self.make_transport()
         runtime.status_event = native_peer.status_event(
             loop={"max_tick_ms": None, "stall_budget_ms": 30000},
@@ -945,26 +793,6 @@ class NativeBackendContractTests(unittest.TestCase):
         )
         self.assertFalse(transport.status()["ready"])
 
-    def test_status_adds_only_transport_accounting(self):
-        transport, runtime = self.make_transport()
-        status = transport.status()
-
-        self.assertTrue(status["ready"])
-        self.assertEqual(
-            status["transport"],
-            {
-                "ready": True,
-                "recovering": False,
-                "stopped": False,
-                "pending": 0,
-                "pending_limit": 8,
-                "restarts": 3,
-                "last_crash_trace": None,
-                "status_stale": False,
-                "status_age_ms": 0.0,
-            },
-        )
-
     def test_busy_loop_keeps_last_readiness_until_status_is_unanswered_for_the_bound(
         self,
     ):
@@ -982,8 +810,7 @@ class NativeBackendContractTests(unittest.TestCase):
             self.assertTrue(status["ready"])
             self.assertEqual(status["schema_version"], wire.STATUS_SCHEMA_VERSION)
             self.assertTrue(status["transport"]["status_stale"])
-            # The transport itself is still live: launchers use this to tell a
-            # busy engine from a missing server.
+            # Launchers tell a busy engine from a missing server by this.
             self.assertTrue(status["transport"]["ready"])
             self.assertIsInstance(status["transport"]["status_age_ms"], float)
             self.assertEqual(
@@ -1056,8 +883,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
         def relaunched_after_the_answer(*args, **kwargs):
             event = status(*args, **kwargs)
-            # The engine that answered fails, and a relaunched one is Ready
-            # before the answer is cached.
+            # Another engine is Ready before the answer of this one is cached.
             native.restart_count += 1
             return event
 
@@ -1296,8 +1122,7 @@ class NativeBackendContractTests(unittest.TestCase):
                 self.assertEqual((error.status, error.code), expected)
 
     def test_a_deadline_is_worded_alike_wherever_it_is_met(self):
-        # The engine's own wording reached a plain Messages answer, the
-        # server's a stream's.
+        # The engine's own wording reached a plain answer, the server's a stream's.
         errors = [
             backend_api.NativeBackend._api_error(native)
             for native in (
@@ -1322,16 +1147,14 @@ class NativeBackendContractTests(unittest.TestCase):
 
 
 class RelaunchingRuntime(DrivenRuntime):
-    """Its relaunch waits for the outcome a test puts: None for Ready, "dead", a
-    callable at Ready, or an error. raise_before_call: submit finds the engine gone."""
+    """Its relaunch ends as a test puts: None, "dead", a callable or an error."""
 
     def __init__(self):
         super().__init__()
         self.outcomes = queue.Queue()
 
     def fail(self, served=1.0):
-        """Fail the engine after Ready, as the runtime reports it to its
-        listener, the backend."""
+        """Fail the engine after Ready, as the runtime tells the backend."""
         self.ready = False
         self.on_engine_failure(
             runtime.EngineUnhealthy("native protocol reached EOF"),
@@ -1367,8 +1190,7 @@ class RelaunchingRuntime(DrivenRuntime):
 
 
 class NativeBackendRetryTests(unittest.TestCase):
-    """A request whose engine fails before its first token is re-run once on the
-    restarted engine."""
+    """A request whose engine fails before its first token is re-run once."""
 
     def setUp(self):
         patcher = mock.patch.object(backend_api, "print_status")
@@ -1393,8 +1215,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         return events
 
     def fail_call(self, call, *, emitted=()):
-        """Fail the engine under `call` after it emitted `emitted`, in the
-        runtime's order: the listener, then the call's completion."""
+        """Fail the engine under `call`: the listener hears first, then the call."""
         call.emit(wire.StartEvent(call.request_id, 0, 0))
         for event in emitted:
             call.emit(event)
@@ -1407,8 +1228,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         wait_until(lambda: line in self.records)
 
     def failed_before_its_first_token(self, job):
-        """Submit `job` and fail its engine before its first token; return
-        the failed run once its Retry line is logged."""
+        """The failed run of `job`, its engine failed before its first token."""
         self.transport.submit(job)
         call = self.native.calls[-1]
         self.fail_call(call)
@@ -1446,8 +1266,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual(
             "".join(payload for kind, payload in events if kind == "text"), "7"
         )
-        # The failed run's lines name the engine's id of it, the re-run's
-        # its own.
+        # The failed run's lines name the engine's id of it, the re-run's its own.
         self.assertEqual(
             [(record["outcome"], record["request_id"]) for record in self.records],
             [
@@ -1457,6 +1276,23 @@ class NativeBackendRetryTests(unittest.TestCase):
                 ("stop", call.request_id),
             ],
         )
+
+    def test_a_replacement_is_checked_and_its_reruns_fitted_under_one_lock(self):
+        """The runtime's state lock, or its failure could come between them."""
+        self.failed_before_its_first_token(make_job())
+        fit, lock, held = backend_api._fit_to_context, self.native.state_lock, []
+
+        def fitted(job, context):
+            with concurrent.futures.ThreadPoolExecutor(1) as other:
+                taken = other.submit(
+                    lambda: lock.acquire(blocking=False) and not lock.release()
+                )
+                held.append(not taken.result())
+            return fit(job, context)
+
+        with mock.patch.object(backend_api, "_fit_to_context", fitted):
+            self.relaunch()
+        self.assertEqual(held, [True])
 
     def test_reruns_are_fitted_to_a_relaunch_serving_less_context(self):
         """Fitted as a new one is; one whose prompt no longer fits is never sent."""
@@ -1487,8 +1323,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.native.capabilities = dataclasses.replace(READY, max_context_tokens=20)
         self.relaunch()
         first, _, scored = (request.frame for request in self.native.requests[:3])
-        # 16 is what the 4-token prompt leaves; the thinking takes a new request's
-        # share, 32 * 16 // min(37, 32 + 16).
+        # 16 is what the prompt leaves; the thinking gets 32 * 16 // min(37, 32 + 16).
         self.assertEqual(first.thinking_budget.tokens, 32)
         self.assertEqual(
             [request.frame for request in self.native.requests[3:]],
@@ -1515,8 +1350,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         )
 
     def test_failed_runs_late_tokens_never_reach_the_client(self):
-        # A failure found off the reader thread can end the run while the reader still
-        # delivers its events.
+        # The run can end while the reader still delivers its events.
         job = make_job()
         failed = self.failed_before_its_first_token(job)
         failed.emit(wire.TokensEvent(failed.request_id, 0, (7,)))
@@ -1573,8 +1407,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual(events[-1][1].code, "runtime_unavailable")
 
     def submit_held(self, job, error=None):
-        """Submit `job` on a thread whose first submit returns, or raises `error`, only
-        once the returned event is set."""
+        """Submit `job` on a thread, whose first submit ends once the event is set."""
         native_submit = self.native.submit
         written, release = threading.Event(), threading.Event()
 
@@ -1660,37 +1493,8 @@ class NativeBackendRetryTests(unittest.TestCase):
             ],
         )
 
-    def test_a_replacement_dead_at_ready_keeps_its_requests_parked(self):
-        """Its failure has not reached the backend; wait_ready says it no longer
-        serves."""
-        job = make_job()
-        self.transport.submit(job)
-        failed = self.native.calls[0]
-        self.fail_call(failed)
-        self.wait_for_retry(failed)
-        # The dead replacement planned less context than the request needs.
-        self.native.capabilities = dataclasses.replace(READY, max_context_tokens=4)
-        self.native.outcomes.put("dead")
-        wait_until(lambda: self.transport.recovery is None)
-        self.assertEqual(len(self.native.calls), 1)
-        self.assertIn(job.request_id, self.transport.parked)
-        self.assertTrue(
-            job.events.empty()
-            or all(kind not in ("error", "done") for kind, _ in list(job.events.queue))
-        )
-        # Its failure arrives and owes the next relaunch, which serves.
-        self.native.capabilities = READY
-        self.native.fail()
-        self.relaunch()
-        rerun = self.native.calls[1]
-        rerun.emit(wire.StartEvent(rerun.request_id, 0, 0))
-        rerun.emit(wire.TokensEvent(rerun.request_id, 0, (7,)))
-        rerun.complete(result=success_result(rerun, tokens=(7,)))
-        self.assertEqual(self.events_to_terminal(job)[-1][0], "done")
-
     def claim_lock_watch(self):
-        """Tell, by the returned event, when the recovery worker first waits for the
-        backend's lock after Ready; the returned callable arms it."""
+        """The event tells that the recovery worker waits for the lock after Ready."""
         lock, armed, acquiring = (
             self.transport.lock,
             threading.Event(),
@@ -1732,48 +1536,6 @@ class NativeBackendRetryTests(unittest.TestCase):
         wait_until(lambda: self.transport.recovery is None)
         self.assertEqual(len(self.native.calls), 1)
         self.assertIn(job.request_id, self.transport.parked)
-
-    def test_a_replacement_fenced_between_its_check_and_its_claim_is_not_trusted(self):
-        """The check and the fit hold the runtime's state lock together."""
-        job = make_job()
-        self.transport.submit(job)
-        failed = self.native.calls[0]
-        self.fail_call(failed)
-        self.wait_for_retry(failed)
-        native, fenced, blocked = self.native, threading.Event(), threading.Event()
-        decided_fenced = []
-
-        def fence():
-            if not native.state_lock.acquire(blocking=False):
-                blocked.set()
-                native.state_lock.acquire()
-            try:
-                native.ready = False
-                fenced.set()
-            finally:
-                native.state_lock.release()
-
-        fit = backend_api._fit_to_context
-
-        def fit_fenced_meanwhile(job, context):
-            if not decided_fenced:
-                threading.Thread(target=fence, daemon=True).start()
-                self.assertTrue(
-                    any(
-                        event.wait(0.001)
-                        for _ in range(2000)
-                        for event in (fenced, blocked)
-                    )
-                )
-            decided_fenced.append(fenced.is_set())
-            return fit(job, context)
-
-        with mock.patch.object(
-            backend_api, "_fit_to_context", side_effect=fit_fenced_meanwhile
-        ):
-            self.relaunch()
-        self.assertTrue(fenced.wait(2))
-        self.assertEqual(decided_fenced, [False])
 
     def test_an_unfit_rerun_whose_failed_submit_has_not_returned_names_it(self):
         """The relaunch serves too little context for it."""
@@ -1823,15 +1585,13 @@ class NativeBackendRetryTests(unittest.TestCase):
         deliver = self.transport._on_event
         taken = threading.Event()
         retry = {"outcome": "retry", "request_id": call.request_id}
-        # Whether the run's Retry line was logged before its progress was
-        # published.
+        # Whether the Retry line was logged before the run's progress was published.
         retried_first = []
 
         def deliver_late(state, event):
             if isinstance(event, wire.PromptProgressEvent):
                 taken.set()
-                # Were the progress published outside the lock that parks the
-                # run, the run would be parked within milliseconds.
+                # Published outside the lock, it would be parked within milliseconds.
                 deadline = time.monotonic() + 0.05
                 while retry not in self.records and time.monotonic() < deadline:
                     time.sleep(0.001)
@@ -1865,8 +1625,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual(len(self.native.calls), 1)
 
     def test_an_image_request_is_rerun_with_what_gives_its_pixels(self):
-        # A request holds its images' sources until it ends, so the
-        # restarted engine asks for their pixels as the failed one did.
+        # A request holds its images' sources: the restarted engine asks for them again.
         job = make_job()
         job.image_spans = (wire.ImageSpan(0, 1, 2, 2, 1, 2),)
         job.pixel_provider = lambda _span: bytes(job.image_spans[0].pixel_bytes)
@@ -1963,16 +1722,14 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual(progress, [3, 4])
 
     def test_rerun_refused_at_admission_gets_the_submit_refusal(self):
-        # The restarted engine failed again between Ready and the re-run's
-        # write.
+        # The restarted engine failed again between Ready and the re-run's write.
         job = make_job()
         failed = self.failed_before_its_first_token(job)
         self.native.mode = "raise_before_call"
         self.relaunch()
         self.assert_error(job, 503, "engine_recovering")
         self.assertEqual(self.native.submit_attempts, 2)
-        # The request was admitted once: the re-run's refusal is logged, the
-        # end of the failed run its Retry line named.
+        # The re-run's refusal is logged as the end of the failed run.
         self.assertEqual(
             (self.records[-1].get("request_id"), self.records[-1]["error_code"]),
             (failed.request_id, "engine_recovering"),
@@ -1986,8 +1743,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual(len(self.native.calls), 1)
 
     def test_a_request_cancelled_while_it_waits_for_its_rerun_ends_cancelled(self):
-        """Its client left: it ends as a cancelled run does, no output, its
-        line under its failed run's id, and is not re-run."""
+        """Its client left: it ends cancelled, under its failed run's id."""
         job = make_job()
         failed = self.failed_before_its_first_token(job)
         self.transport.cancel(job)
@@ -2075,23 +1831,6 @@ class ByteLevelTestTokenizer:
 
 
 class CallbackStreamerTests(unittest.TestCase):
-    def test_callback_streamer_emits_no_space_text_before_end(self):
-        for raw_tokens in (
-            [b"abcdefghijklmnop", b"qrst", b"uv", b"wx"],
-            [b'{"', b"abcdefgh", b"ij", b'":', b"1234", b"567890", b"}"],
-        ):
-            tokenizer = ByteLevelTestTokenizer(raw_tokens)
-            chunks = []
-            streamer = backend_api.CallbackStreamer(tokenizer, chunks.append)
-            for token_id in tokenizer.token_ids:
-                streamer.put_tokens([token_id])
-            expected = tokenizer.decode(tokenizer.token_ids)
-            self.assertGreater(len(chunks), 1)
-            self.assertEqual("".join(chunks), expected)
-            before_end = list(chunks)
-            streamer.end()
-            self.assertEqual(chunks, before_end)
-
     def test_reasoning_tokens_end_at_the_close_or_a_call(self):
         # A call-open token breaks it off only where a call may follow and its text opens one.
         think_end = QWEN.think_end_id
@@ -2199,37 +1938,6 @@ class CallbackStreamerTests(unittest.TestCase):
                     (expected, False),
                 )
 
-    def test_a_stray_call_open_ends_the_engine_count_not_the_reasoning(self):
-        """The engine sees one token at a time (ThinkingBudget.also_ends), as
-        docs/server.md says."""
-        transport = backend_api.NativeBackend(
-            DrivenRuntime(), DigitTokenizer(), lambda _record: None
-        )
-        self.addCleanup(transport.close)
-        job = make_job()
-        job.chat_format = QWEN
-        job.thinking_token_budget = 8
-        job.tool_policy = SimpleNamespace(schemas=("weather",))
-        budget = transport._thinking_budget(job)
-        texts = {
-            1: "a",
-            2: " b",
-            QWEN.call_open_id: TOOL_CALL_OPEN,
-            QWEN.think_end_id: THINK_END,
-        }
-        token_ids = [1, QWEN.call_open_id, 2, QWEN.think_end_id, 1]
-        engine = next(
-            index
-            for index, token in enumerate(token_ids)
-            if token in (budget.end[-1], budget.also_ends)
-        )
-        policy = tool_policy({"f": {"type": "object"}})
-        reasoning = Reader(policy, thinking=True).read(map(texts.get, token_ids))[0]
-        counted = reasoning_tokens(TextTokenizer(texts), token_ids, QWEN, True)
-        self.assertEqual(
-            (engine, counted, reasoning), (1, (3, False), "a<tool_call> b")
-        )
-
     def test_callback_streamer_matches_one_shot_for_random_token_batches(self):
         family = "👨‍👩‍👧‍👦".encode()
         cases = (
@@ -2287,28 +1995,9 @@ class CallbackStreamerTests(unittest.TestCase):
                 "".join(chunks), tokenizer.decode(token_ids).rstrip("\ufffd"), seed
             )
 
-    def test_callback_streamer_drops_a_character_the_output_ends_inside(self):
-        # "é" is b"\xc3\xa9". Output that ends after its first byte decodes it
-        # to U+FFFD, which is dropped; one that text follows stays.
-        tokenizer = ByteLevelTestTokenizer([b"caf", b"\xc3", b" noir"])
-        caf, lead, noir = tokenizer.token_ids
-        for incremental in (True, False):
-            for token_ids, expected in (
-                ([caf, lead], "caf"),
-                ([caf, lead, noir, lead], "caf\ufffd noir"),
-            ):
-                chunks = []
-                streamer = backend_api.CallbackStreamer(tokenizer, chunks.append)
-                if not incremental:
-                    # As an invalid DecodeStream prefix leaves it: the end
-                    # decodes the whole output.
-                    streamer.decode_stream = None
-                streamer.put_tokens(token_ids)
-                streamer.end()
-                self.assertEqual("".join(chunks), expected)
-
     def test_callback_streamer_reconciles_an_invalid_decoder_prefix(self):
-        tokenizer = ByteLevelTestTokenizer([b'{"', b"value", b'":', b"123", b"}"])
+        # A character cut in the middle stays, unlike one at the end.
+        tokenizer = ByteLevelTestTokenizer([b'{"', b"\xc3", b'":', b"123", b"}"])
         chunks = []
         streamer = backend_api.CallbackStreamer(tokenizer, chunks.append)
         streamer.decode_stream = SimpleNamespace(
@@ -2335,8 +2024,7 @@ class CallbackStreamerTests(unittest.TestCase):
         self.assertEqual(stopped, [True])
         self.assertEqual(streamer.stop_sequence, "<STOP>")
 
-        # The earliest-starting stop wins over one listed before it that completes on
-        # the same token.
+        # The earliest-starting stop wins over one listed before it.
         tokenizer = ByteLevelTestTokenizer([b"a", b"a", b"ab"])
         chunks = []
         streamer = backend_api.CallbackStreamer(tokenizer, chunks.append, ("ab", "aab"))

@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 
 @testable import Splash
@@ -116,11 +117,22 @@ extension Shell {
     static let bare = Shell(path: "/bin/zsh", arguments: ["-f"], name: "zsh")
 }
 
-extension Keychain {
-    /// A service of one test's own in the login Keychain, apart from the user's.
-    static func forTests() -> Keychain {
-        Keychain(service: "Splash Tests \(UUID().uuidString)")
-    }
+/// Keeps a test's key in memory: the login Keychain is the user's, and locked over SSH.
+final class MemoryKeychain: KeyStore {
+    private let key = Mutex<String?>(nil)
+
+    func read() -> String? { key.withLock { $0 } }
+
+    func write(_ key: String?) { self.key.withLock { $0 = key?.isEmpty == true ? nil : key } }
+}
+
+extension NSPasteboard {
+    /// Whether this session has a clipboard: over SSH, a Mac where nobody is logged in has none.
+    static let works: Bool = {
+        let own = NSPasteboard.withUniqueName()
+        defer { own.releaseGlobally() }
+        return own.setString("probe", forType: .string)
+    }()
 }
 
 extension AppState.Folders {
@@ -137,11 +149,11 @@ extension Runtime {
 }
 
 extension AppState {
-    /// An app with its chats, logs, defaults and Keychain service apart from the user's; calls with one folder share defaults.
+    /// An app with its chats, logs, defaults and key apart from the user's; calls with one folder share defaults.
     static func forTests(in folder: URL, runtime: Runtime? = nil, defaults: UserDefaults? = nil) -> AppState {
         if runtime == nil { Runtime.keepTestsData() }
         let state = AppState(runtime: runtime ?? Runtime(root: folder.appending(path: "Runtime")), folders: Folders(in: folder),
-                             keychain: .forTests(), defaults: defaults ?? .kept(in: folder), shell: { .bare })
+                             keychain: MemoryKeychain(), defaults: defaults ?? .kept(in: folder), shell: { .bare })
         state.refresh()
         return state
     }

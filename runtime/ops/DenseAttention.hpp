@@ -27,13 +27,14 @@ public:
   [[nodiscard]] static uint32_t paddedQueries(uint32_t rows) noexcept;
   // Whole tiles of 128, finite past the rows.
   [[nodiscard]] static uint32_t paddedKeys(uint32_t rows) noexcept;
-  // softmax(q k^T scale) v, every row over all `rows` keys; heads are of 64, 72 or 96 dimensions.
+  // softmax(q k^T scale) v, every row over all `rows` keys; heads are of 64, 72, 96 or 128 dimensions.
   void add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads, uint32_t dimensions,
            uint32_t rows, float scale) const;
 
 private:
   // The kernel that keeps its scores in matmul2d's lanes.
   bool lanes_;
+  uint32_t cores_;
 };
 
 } // namespace splash::ops

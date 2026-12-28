@@ -76,7 +76,8 @@ struct MoeExperts final {
 [[nodiscard]] ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &target,
                                                 const MoeExperts &experts, uint32_t block);
 
-// Reads the head and the token embedding; `before` reads what a family's head image holds before the final norm.
+// Reads the head and the token table, or opens the store of one that streams; `before` reads what a family's head image
+// holds before the final norm.
 template <class Weights, class Layout, class Files, class Before = void (*)(WeightFile &)>
 void readQwenTargetHead(Weights &result, const Layout &layout, Files &&files, const BlockTargetFormat &format,
                         Before before = [](WeightFile &) {}) {
@@ -87,11 +88,15 @@ void readQwenTargetHead(Weights &result, const Layout &layout, Files &&files, co
     result.logitsProjection = readHead(file, layout.vocabularySize, layout.hiddenSize);
     result.files.push_back(file.finish());
   }
-  {
-    WeightFile file = files.embedding();
-    result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
-    result.files.push_back(file.finish());
+  if (std::optional<TargetImages::StreamedTable> table = files.streamTable()) {
+    result.tokenEmbedding = {layout.vocabularySize, layout.hiddenSize, ops::StoredRows({}, table->format)};
+    result.streamedTable = std::move(table->store);
+    result.files.push_back(std::move(table->record));
+    return;
   }
+  WeightFile file = files.embedding();
+  result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
+  result.files.push_back(file.finish());
 }
 
 // Reads the images in file order; readFfn(file, layer weights, layer index) reads the family's FFN.
