@@ -59,7 +59,7 @@ void gridLookups() {
     return ops::moeGridLookupExperts(pointers(blocks));
   };
   for (const uint32_t format : {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1S,
-                                GGUF_FMT_IQ1M}) {
+                                GGUF_FMT_IQ1M, GGUF_FMT_IQ3S}) {
     require(lookups({block(format, format)}) && lookups({block(format, GGUF_FMT_Q4K)}),
             "experts in a grid lookup format are not taken for them");
     require(!lookups({block(format, format), block(GGUF_FMT_Q4K, GGUF_FMT_Q4K)}) &&

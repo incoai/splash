@@ -457,11 +457,13 @@ bool moeCodedIntermediate(std::span<const BlockMoeWeights *const> blocks) noexce
          });
 }
 
+// IQ3_S counts too: only the register tile's rule (gridLookup) leaves it out, as an expert pass is bound by its grid.
 bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept {
+  const auto lookup = [](uint32_t format) { return gridLookup(format) || format == GGUF_FMT_IQ3S; };
   size_t lookups = 0, tensors = 0;
   for (const BlockMoeWeights *block : blocks)
     for (const BlockExpertProjection *projection : {&block->gate, &block->up, &block->down}) {
-      lookups += gridLookup(projection->routed.formatId);
+      lookups += lookup(projection->routed.formatId);
       tensors += !projection->routed.isFloat();
     }
   return 2 * lookups > tensors;
