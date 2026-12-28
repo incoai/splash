@@ -689,7 +689,7 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
       CommandGraph graph;
       for (size_t step = 0; step < steps.size(); ++step)
         MoE::addRouting(graph, steps[step].moe, streamed[block], plans[step].plan);
-      store.addLoad(graph, parts, block,
+      store.addLoad(graph, parts, block, block == 0 ? std::optional<uint32_t>(1) : std::nullopt,
                     [&] { MoE::addResident(graph, steps[0].moe, streamed[block], plans[0].plan); });
       for (size_t step = 0; step < steps.size(); ++step) {
         if (step) MoE::addResident(graph, steps[step].moe, streamed[block], plans[step].plan);
@@ -2210,6 +2210,123 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   return ok ? 0 : 1;
 }
 
+// A looped schedule 0 -> 1 -> 2 -> 1 -> 2 -> none reads ahead its explicit nextBlock for both long-chunk and
+// decode-predicted steps, reads none of block 0 across the wrap, skips self-next and nullopt without extra host steps
+// or read-ahead, and rejects out-of-range nextBlock.
+int streamedScheduleNextBlock(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  std::mt19937 rng(251);
+  const Model m = makeModel(backend, shape, Q4K, true, rng);
+  ExpertFile file0(m, directory / "loop0.bin", false, false, 16384);
+  ExpertFile file1(m, directory / "loop1.bin");
+  ExpertFile file2(m, directory / "loop2.bin");
+  StreamedBlocks blocks;
+  blocks.blocks = {file0.blocks.blocks.front(), file1.blocks.blocks.front(), file2.blocks.blocks.front()};
+  blocks.checks = {file0.blocks.checks.front(), file1.blocks.checks.front(), file2.blocks.checks.front()};
+  struct stat stat0 {};
+  require(!stat(file0.path.c_str(), &stat0), "loop block 0 file is missing");
+  const uint64_t slots = shape.experts + 3;
+  int failures = 0;
+  const auto checkSchedule = [&](const StepPlan &step, const char *kind) {
+    const size_t useIndex = step.lanes ? 1 : 0;
+    ExpertStore store(backend, blocks, shape, storeOptions(arenaBytes(m, slots) + kSpareBytes, blocks, shape));
+    growToCap(store);
+    std::array<BlockMoeWeights, 3> streamed{m.weights, m.weights, m.weights};
+    for (uint32_t block = 0; block < 3; ++block) store.bind(block, streamed[block]);
+    Buffers b;
+    const auto runNext = [&](uint32_t block, std::optional<uint32_t> nextBlock, bool fresh) {
+      if (fresh) freshRows(backend, b, shape, rng);
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+      allocate(backend, b, step.plan);
+      std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+      verifyLanes(backend, b, step);
+      CommandGraph graph;
+      MoE::addRouting(graph, b.moe, streamed[block], step.plan);
+      const MoeLoadPart part{&b.moe, &step.plan};
+      store.addLoad(graph, {&part, 1}, block, nextBlock,
+                    [&] { MoE::addResident(graph, b.moe, streamed[block], step.plan); });
+      MoE::addRouted(graph, b.moe, streamed[block], step.plan);
+      const size_t dispatches = graph.dispatches().size();
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
+      if (!std::equal(want.begin(), want.end(), output) || !slotsHoldTheirExperts(m, streamed[block], b, step.plan)) {
+        printf("  schedule nextBlock %s block %u: output or slots differ from resident experts FAIL\n", kind, block);
+        ++failures;
+      }
+      return dispatches;
+    };
+    // 0 -> 1 -> 2 -> 1 -> 2 -> none
+    runNext(0, 1, true);
+    runNext(1, 2, true);
+    // Watch block 0's file across 2 -> 1 -> 2 -> none: zero reads of block 0 may occur.
+    gHoldAfter = 0;
+    gHoldBefore = UINT64_MAX;
+    gHeldReads = 0;
+    gHoldFile = stat0.st_ino;
+    const size_t wrapDispatches = runNext(2, 1, true);
+    const ExpertStoreStats beforeWrap = store.stats();
+    // On decode, reuse the same rows so block 2's router prediction matches block 1 exactly.
+    runNext(1, 2, !step.lanes);
+    const ExpertStoreStats afterWrap = store.stats();
+    if (afterWrap.uses[useIndex].prefetched <= beforeWrap.uses[useIndex].prefetched) {
+      printf("  schedule nextBlock %s 2 -> 1 wrap: revisit to block 1 took over no prefetched experts FAIL\n", kind);
+      ++failures;
+    }
+    runNext(2, std::nullopt, !step.lanes);
+    const uint32_t noNextSteps = loadSteps(shape, step.plan.rows(), false);
+    // Re-running block 2 with its experts resident verifies zero extra host steps and zero read-ahead for self/none.
+    std::array<size_t, 2> terminalDispatches{};
+    const std::array<std::optional<uint32_t>, 2> terminals{std::optional<uint32_t>(2), std::nullopt};
+    for (size_t i = 0; i < terminals.size(); ++i) {
+      const ExpertStoreStats before = store.stats();
+      terminalDispatches[i] = runNext(2, terminals[i], false);
+      const ExpertStoreStats after = store.stats();
+      const uint64_t steps = after.uses[useIndex].pickup.count - before.uses[useIndex].pickup.count;
+      const uint64_t ahead = after.uses[useIndex].readAhead - before.uses[useIndex].readAhead;
+      if (steps != noNextSteps || ahead != 0) {
+        printf("  schedule nextBlock %s %s: %llu host steps (want %u) and %llu read-ahead (want 0) FAIL\n", kind,
+               terminals[i] ? "self" : "nullopt", (unsigned long long)steps, noNextSteps, (unsigned long long)ahead);
+        ++failures;
+      }
+    }
+    if (step.lanes && (terminalDispatches[0] != terminalDispatches[1] || terminalDispatches[0] >= wrapDispatches)) {
+      printf("  schedule nextBlock %s: self/nullopt dispatched prediction routes (%zu/%zu vs %zu) FAIL\n", kind,
+             terminalDispatches[0], terminalDispatches[1], wrapDispatches);
+      ++failures;
+    }
+    const uint32_t block0Reads = gHeldReads.load();
+    gHoldFile = 0;
+    if (block0Reads != 0) {
+      printf("  schedule nextBlock %s 2 -> 1 -> 2 -> none: block 0 saw %u unexpected reads FAIL\n", kind, block0Reads);
+      ++failures;
+    }
+    if (!step.lanes) {
+      bool outOfRange = false;
+      try {
+        CommandGraph bad;
+        const MoeLoadPart part{&b.moe, &step.plan};
+        store.addLoad(bad, {&part, 1}, 0, 3);
+      } catch (const std::out_of_range &) {
+        outOfRange = true;
+      }
+      if (!outOfRange) {
+        printf("  schedule nextBlock out of range (3): did not throw std::out_of_range FAIL\n");
+        ++failures;
+      }
+    }
+  };
+  checkSchedule(prefillStep(shape, kRaggedChunkRows), "long-chunk");
+  uint32_t decodeRows = 8;
+  while (decodeRows > 1 && longChunk(shape, decodeRows)) decodeRows /= 2;
+  const StepPlan decode = decodeStep(shape, 1, decodeRows);
+  require(!longChunk(shape, decode.plan.rows()) && loadSteps(shape, decode.plan.rows(), true) == 1,
+          "fixture requires a one-round non-long decode step");
+  checkSchedule(decode, "decode-predicted");
+  printf("streamed experts: looped schedule 0->1->2->1->2->none wraps long-chunk and decode read-ahead to block 1 "
+         "(0 reads of block 0), skips self/nullopt, rejects out-of-range %s\n",
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2246,7 +2363,8 @@ int main(int argc, const char *argv[]) {
                     streamedLoanOfTwoSizes(backend, shape, directory.path()) +
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
-                    streamedSourceChanges(argv[1], shape, directory.path());
+                    streamedSourceChanges(argv[1], shape, directory.path()) +
+                    streamedScheduleNextBlock(backend, shape, directory.path());
       }
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);

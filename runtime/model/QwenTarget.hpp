@@ -585,10 +585,17 @@ protected:
       if (steps.front().attentionLayer != attentionLayer)
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
       const bool streams = ffn && ffn->loads();
-      if (streams)
-        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
+      if (streams) {
+        std::optional<uint32_t> nextBlock;
+        for (uint32_t next = index + 1; next < geometry_.layers; ++next)
+          if (const ops::BlockMoeWeights *after = layers.moe(next); after && after->stream == ffn->stream) {
+            nextBlock = after->streamBlock;
+            break;
+          }
+        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, nextBlock, [&] {
           ops::MoE::addResident(runs.front().graph, runs.front().ffn, *ffn, *runs.front().moe);
         });
+      }
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
         if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         if (ffn) layers.addPrefillExperts(runs[run], index);
