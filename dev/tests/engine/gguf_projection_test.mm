@@ -514,6 +514,15 @@ bool sameRows(const std::vector<uint16_t> &a, uint64_t aRow, const std::vector<u
   return std::equal(a.begin() + aRow * columns, a.begin() + (aRow + rows) * columns, b.begin() + bRow * columns);
 }
 
+// A wrong gate can round to the same output after SiLU, so check the two projections separately.
+void checkLane(const Outcome &many, const Outcome &one, uint32_t lane, uint32_t columns, const std::string &label) {
+  const uint32_t row = lane * kLaneRows;
+  if (!sameRows(many.output, row, one.output, 0, kLaneRows, columns))
+    fail(label + ": lane " + std::to_string(lane) + " differs from its one-lane projection");
+  if (!many.gate.empty() && !sameRows(many.gate, row, one.gate, 0, kLaneRows, columns))
+    fail(label + ": gate of lane " + std::to_string(lane) + " differs from its one-lane projection");
+}
+
 // The formats whose weights `tile` takes and testedFormat names, in id order, each with its partners in the whole list.
 std::vector<Fmt> tileFormats(LinearTile tile) {
   std::vector<Fmt> formats;
@@ -563,10 +572,11 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, ui
           if (epilogue == LinearEpilogue::HyperLow && !matrix) break;
           if (!takesSplits(tile, w.format, K, splits) || !takesSplits(tile, g.format, K, splits)) continue;
           mostSplits = std::max(mostSplits, splits);
-          const std::string what = std::string(fmtName(w.format)) +
-                                   (inputs == Inputs::Sparse ? " sparse " : " dense ") + epilogueName(epilogue) +
-                                   " S=" + std::to_string(splits);
           const Projection *gated = epilogue == LinearEpilogue::GateUp ? &gate : nullptr;
+          const std::string weights = gated ? std::string(fmtName(g.format)) + "/" + fmtName(w.format)
+                                            : std::string(fmtName(w.format));
+          const std::string what = weights + (inputs == Inputs::Sparse ? " sparse " : " dense ") +
+                                   epilogueName(epilogue) + " S=" + std::to_string(splits);
           std::vector<Outcome> lanesAlone;
           for (uint32_t lane = 0; lane < mostLanes; ++lane) {
             const std::vector<float> rows(x.begin() + uint64_t{lane} * kLaneRows * K,
@@ -596,8 +606,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, ui
               floatOutput(backend, linear, Linear::plan(wl, {.tile = tile, .splits = splits}, FloatOutput::Float32), up,
                           storageRows(x, K, rows, storage), out, within(dots, halfWeights), N, label);
             for (uint32_t lane = 0; lane < lanes; ++lane)
-              if (!sameRows(out.output, lane * kLaneRows, lanesAlone[lane].output, 0, kLaneRows, columns))
-                fail(label + ": lane " + std::to_string(lane) + " differs from its one-lane projection");
+              checkLane(out, lanesAlone[lane], lane, columns, label);
           }
         }
     }
@@ -1666,14 +1675,15 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (parts.size() > 1) {
       uint32_t offset = 0;
       for (const Tensor *t : parts) {
+        const std::string part = name + " " + fmtName(t->segment.kernelFormat()) + " at column " + std::to_string(offset);
         const LinearPlan own = Linear::plan({{t->N, K}, rows, epilogue}, int8, FloatOutput::BFloat16);
         const Outcome segment = run(backend, linear, own, projection({t}, t->N), nullptr,
                                     storageRows(x, K, rows, own.storageRows()), aux, kPoisonNaN, t->N,
-                                    name + " " + fmtName(t->format) + " alone");
+                                    part + " alone");
         for (uint32_t r = 0; r < rows; ++r)
           if (!std::equal(segment.output.begin() + uint64_t{r} * t->N, segment.output.begin() + uint64_t{r + 1} * t->N,
                           out.output.begin() + uint64_t{r} * columns + offset))
-            fail(name + ": " + fmtName(t->format) + "'s columns differ from its own projection's");
+            fail(part + ": row " + std::to_string(r) + " differs from the segment projected alone");
         offset += t->N;
       }
     }
@@ -1683,15 +1693,20 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       if (epilogue == LinearEpilogue::ClampedSquare) return clampedSquare(d);
       return epilogue == LinearEpilogue::UpWithGate ? d * silu(a) : d;
     };
-    std::vector<std::pair<Outcome, double>> split;
+    struct Split {
+      uint32_t count;
+      Outcome outcome;
+      double error;
+    };
+    std::vector<Split> split;
     if (rows > kMatrixGroupRows && std::ranges::all_of(formats, quant_prefill_int8_team_format))
       for (const uint32_t splits : {1u, 2u, GGUF_PREFILL_INT8_PARTS})
-        split.push_back({run(backend, teams,
-                             Linear::plan(w, {.tile = LinearTile::GgufPrefillInt8, .splits = splits},
-                                          FloatOutput::BFloat16),
-                             p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonNaN, covered,
-                             name + ", K split " + std::to_string(splits)), 0.0});
-    if (!split.empty() && split.front().first.output != out.output) fail(name + ": a last half tile changed bits");
+        split.push_back({splits, run(backend, teams,
+                                     Linear::plan(w, {.tile = LinearTile::GgufPrefillInt8, .splits = splits},
+                                                  FloatOutput::BFloat16),
+                                     p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonNaN, covered,
+                                     name + ", K split " + std::to_string(splits)), 0.0});
+    if (!split.empty() && split.front().outcome.output != out.output) fail(name + ": a last half tile changed bits");
     double err2 = 0, base2 = 0, ref2 = 0, rounded2 = 0;
     uint64_t nonfinite = 0;
     for (uint32_t r = 0; r < rows; ++r)
@@ -1709,7 +1724,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
         }
         err2 += (got - want) * (got - want);
         rounded2 += (got - output(rounded, a)) * (got - output(rounded, a));
-        for (auto &[outcome, error] : split) error += std::pow(bf16ToFloat(outcome.output[i]) - output(rounded, a), 2);
+        for (auto &s : split) s.error += std::pow(bf16ToFloat(s.outcome.output[i]) - output(rounded, a), 2);
         base2 += (tile - want) * (tile - want);
         ref2 += scale * scale;
       }
@@ -1725,9 +1740,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (!std::all_of(out.output.begin() + uint64_t{rows} * columns, out.output.end(),
                      [](uint16_t v) { return v == kUnwritten; }))
       fail(name + ": rows past the chunk written");
-    for (const auto &[outcome, error] : split)
-      if (!(std::sqrt(error / std::max(base2, 1e-30)) <= kRoundedBound))
-        fail(name + ": K split among simdgroups strays from the products of its rounded inputs");
+    for (const auto &s : split)
+      if (!(std::sqrt(s.error / std::max(base2, 1e-30)) <= kRoundedBound))
+        fail(name + ": K split " + std::to_string(s.count) + " strays from the products of its rounded inputs");
     for (const uint32_t last : {1u, 4u}) {
       if (last > rows) break;
       const LinearPlan part =
