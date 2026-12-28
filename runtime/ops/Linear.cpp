@@ -41,12 +41,12 @@ void requirePlaneViews(const Projection &p) {
   throw std::invalid_argument("a view of leading inputs takes one unrotated quantized tensor, not a view");
 }
 
-LinearInput int8TileInput(const KernelCalibration &calibration, const Projection &p) {
+LinearInput int8RowInput(const KernelCalibration &calibration, const Projection &p) {
   LinearInput layout = LinearInput::Plain;
   for (const QuantizedSegment &s : p.blocks().segments) {
     const LinearInput own =
         int8PrefillTakes(calibration, s) ? int8PrefillInput(s.kernelFormat()) : LinearInput::Plain;
-    if (own < LinearInput::Int8Tiles || (layout != LinearInput::Plain && own != layout)) return LinearInput::Plain;
+    if (own == LinearInput::Plain || (layout != LinearInput::Plain && own != layout)) return LinearInput::Plain;
     layout = own;
   }
   return layout;
@@ -281,7 +281,7 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   LinearPlan plan(w, selection, p.destination);
   plan.rotated_ = static_cast<bool>(p.rotation);
   if (selection.tile == LinearTile::GgufPrefillInt8 && !p.rotation && !p.lora)
-    plan.int8Input_ = int8TileInput(calibration_, p);
+    plan.int8Input_ = int8RowInput(calibration_, p);
   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufMatrixInt8)
     Int8PathsTaken::mark(taken_->everyStep);
   else if (taken_ && config.tile == LinearTile::GgufPrefillInt8)

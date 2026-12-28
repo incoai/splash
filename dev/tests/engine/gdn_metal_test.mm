@@ -1080,10 +1080,12 @@ void runGateCodes(MetalBackend &backend, const GdnShape &shape, bool float32, ui
   submitPrefill(backend, buffers, shape, tokens, "gate codes: ", GdnHeadOrder::Tiled);
   const MetalBuffer hidden = shared(backend, uint64_t{rows} * width * 2, "hidden rows");
   std::memcpy(data<uint16_t>(hidden) + uint64_t{kFirst} * width, buffers.hidden.contents(), uint64_t{tokens} * width * 2);
-  for (const LinearInput layout : {LinearInput::Int8Tiles, LinearInput::Int8Tiles64}) {
+  for (const LinearInput layout : {LinearInput::Int8, LinearInput::Int8Tiles, LinearInput::Int8Tiles64}) {
+    const uint64_t sumsBytes = layout >= LinearInput::Int8Tiles ? gguf_int8_tiles_sums_bytes(width, storage)
+                                                                : gguf_prefill_int8_scale_bytes(width, storage);
     const auto scratch = [&] {
       return LinearScratch{.input = shared(backend, gguf_prefill_int8_table_bytes(width, storage), "codes"),
-                           .sums = shared(backend, gguf_int8_tiles_sums_bytes(width, storage), "scales")};
+                           .sums = shared(backend, sumsBytes, "scales")};
     };
     const LinearScratch got = scratch(), want = scratch();
     CommandGraph graph;
@@ -1184,7 +1186,7 @@ void run(const std::string &metallib) {
     for (bool float32 : norms) {
       for (uint32_t tokens : {1u, 37u, 1001u, 2048u})
         runCase(backend, shape, tokens, float32);
-      runGateCodes(backend, shape, float32, 1001);
+      for (uint32_t tokens : {37u, 1001u}) runGateCodes(backend, shape, float32, tokens);
     }
     for (uint32_t tokens : {1u, 37u, 1001u}) {
       runTiledCase(backend, shape, tokens);

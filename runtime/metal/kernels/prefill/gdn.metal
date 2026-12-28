@@ -342,8 +342,8 @@ inline void gdn_gate_phase(device const bfloat *recurrent, device const bfloat *
   write(x, row, first);
 }
 
-// The gate in bf16 and, as _codes, in int8 for an output projection that alone reads its rows. W: the norm weights'
-// stored type (float: a GGUF's F32 norms, _f32).
+// The gate in bf16, in int8 row tiles (_codes), and in int8 64-group rows (_int8) for an output projection that alone
+// reads its rows. W: the norm weights' stored type (float: a GGUF's F32 norms, _f32).
 #define GDN_GATE_PREFILL_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W)                           \
   kernel void Name(device const bfloat *recurrent [[buffer(0)]], device const bfloat *packed [[buffer(1)]],            \
                    device const W *norm_weight [[buffer(2)]], device bfloat *hidden [[buffer(3)]],                     \
@@ -368,6 +368,32 @@ inline void gdn_gate_phase(device const bfloat *recurrent, device const bfloat *
         recurrent, packed, norm_weight, params.gate, group, lane, simd_group,                                          \
         [&](thread const bfloat4 (&x)[kInt8TileSpans], uint row, uint first) {                                         \
           rows.write(x, params.first_row + row, first, lane);                                                          \
+        });                                                                                                            \
+  }                                                                                                                    \
+  kernel void Name##_int8(device const bfloat *recurrent [[buffer(0)]], device const bfloat *packed [[buffer(1)]],     \
+                          device const W *norm_weight [[buffer(2)]], device char *codes [[buffer(3)]],                 \
+                          device float2 *scales [[buffer(4)]], constant GDNGateCodesParams &params [[buffer(5)]],      \
+                          uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],      \
+                          ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                      \
+    static_assert(HeadDim == 2 * GGUF_PREFILL_INT8_GROUP, "each head holds two int8 groups");                          \
+    threadgroup bfloat staged[SPLASH_GDN_GATE_HEADS / kInt8TileSpans][HeadDim];                                        \
+    threadgroup bfloat *sg_buf = staged[simd_group];                                                                   \
+    constexpr uint Width = ValueHeads * HeadDim;                                                                       \
+    gdn_gate_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth>(                                               \
+        recurrent, packed, norm_weight, params.gate, group, lane, simd_group,                                          \
+        [&](thread const bfloat4 (&x)[kInt8TileSpans], uint row, uint first) {                                         \
+          const uint r = params.first_row + row;                                                                       \
+          for (uint h = 0; h < kInt8TileSpans; ++h) {                                                                  \
+            reinterpret_cast<threadgroup bfloat4 *>(sg_buf)[lane] = x[h];                                              \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+            const uint g = (first + h) * 2 + lane / 16;                                                                \
+            const ulong group_off = ulong(r) * Width + g * GGUF_PREFILL_INT8_GROUP;                                    \
+            threadgroup const bfloat *src = sg_buf + (lane / 16) * GGUF_PREFILL_INT8_GROUP;                            \
+            Int8Rows::write([src](uint i) { return src[i]; }, true,                                                    \
+                            reinterpret_cast<device uint *>(codes + group_off),                                        \
+                            reinterpret_cast<device uint2 *>(scales) + ulong(g) * params.storage_rows + r, lane);      \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+          }                                                                                                            \
         });                                                                                                            \
   }
 
