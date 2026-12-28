@@ -134,6 +134,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a thread moves its own column of the keys of a lane's path in a layer",
     ),
     (
+        "dc_box_select",
+        "mask",
+        "a threadgroup has its row's bitmap to itself",
+    ),
+    (
         "block_indexer_select_thresh_tree block_indexer_select_gather_tree",
         "scratch",
         "a pass reads what the dispatch before it left of its row and writes beside"
