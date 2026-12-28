@@ -265,9 +265,11 @@ for both builds. For speculative decoding use `--verify-rows auto`.
 Each run takes three samples per case (`--samples 1` for a smoke test), each
 with a fresh cache salt. A failed sample stays in the JSON and fails the run.
 Comparison requires matching requests, streamed answers (including argument
-strings, ignoring call IDs), finish reasons and token counts throughout.
-It cannot check token IDs. The [release check](#release-check) rule applies to
-milliseconds per decoded token, excluding the first emission. The report also
+strings, ignoring call IDs), finish reasons, prompt and completion token counts.
+The timed `decode_tokens` count must also match. The clock starts after the
+first emission, which can contain more than one token. The client cannot
+check token IDs. The [release check](#release-check) rule applies to
+milliseconds per timed decode token. The report also
 shows tokens/s and client wall time including prompt processing. Only the
 decode comparison determines the speed check's exit status.
 

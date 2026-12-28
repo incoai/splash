@@ -129,6 +129,14 @@ class ToolEdits(unittest.TestCase):
         result = edits.compare(runs)
         self.assertEqual(result["read-only"]["baseline_tps"], 200)
         self.assertTrue(result["escaped-far"]["ms_per_decode_token"]["pass"])
+        # Same 103-token answer in all four runs. A different first emission
+        # changes which tokens the 500 ms interval covers.
+        split = [
+            [{**row, "decode_tokens": count} for row in run]
+            for run, count in zip(runs, (95, 102, 102, 95))
+        ]
+        with self.assertRaisesRegex(ValueError, "different decode_tokens"):
+            edits.compare(split)
         for change in (
             {"request": "other"},
             {"reply": "other"},

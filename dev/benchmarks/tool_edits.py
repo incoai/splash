@@ -250,7 +250,14 @@ def compare(rounds):
         rows = [row for group in groups for row in group]
         if any("error" in row for row in rows):
             raise ValueError(f"{name}: failed sample")
-        for key in ("request", "reply", "finish", "prompt_tokens", "completion_tokens"):
+        for key in (
+            "request",
+            "reply",
+            "finish",
+            "prompt_tokens",
+            "completion_tokens",
+            "decode_tokens",
+        ):
             if len({row[key] for row in rows}) != 1:
                 raise ValueError(f"{name}: different {key}")
         speed = abba.compare(
