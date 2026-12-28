@@ -1,6 +1,7 @@
 // The KV tier over host-memory pages, for the sanitizers; kv_page_tier_test covers the GPU side.
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
+#include "TestFiles.hpp"
 #include "engine/KvPageTier.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
@@ -11,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -156,7 +156,7 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
       const size_t index = files.size();
       files.push_back(std::make_shared<SlotFile>(
           SlotFile::slotBytesFor(format.payloadBytes(part)), budget,
-          SlotFile::Persistence{directory / ("slots." + std::to_string(index)), records(index), {std::byte{1}}, 8},
+          SlotFile::Persistence{directory / ("slots." + std::to_string(index)), records(index), {}, {std::byte{1}}, 8},
           SlotFile::Options{.segments = format.segments(part)}));
     }
     return files;
@@ -330,7 +330,8 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
       const std::string index = std::to_string(static_cast<int>(part));
       files.push_back(std::make_shared<SlotFile>(
           SlotFile::slotBytesFor(format.payloadBytes(part)), budget,
-          SlotFile::Persistence{directory / ("slots." + index), directory / ("records." + index), {std::byte{1}}, 8},
+          SlotFile::Persistence{
+              directory / ("slots." + index), directory / ("records." + index), {}, {std::byte{1}}, 8},
           SlotFile::Options{.segments = format.segments(part)}));
     }
     return files;
@@ -351,11 +352,7 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
       file->seal();
     }
   }
-  {
-    std::fstream window(directory / "slots.1", std::ios::in | std::ios::out | std::ios::binary);
-    window.seekp(100);
-    window.put(static_cast<char>(0x5a));
-  }
+  test::flipByte(directory / "slots.1", 100);
   {
     const std::vector<std::shared_ptr<SlotFile>> files = open();
     Tier tier(pages, format, files, readers);

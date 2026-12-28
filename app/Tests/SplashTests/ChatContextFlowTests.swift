@@ -93,19 +93,42 @@ struct ChatContextFlowTests {
         }
     }
 
-    @Test func deletingAChatForgetsItsDraft() async throws {
+    @Test func deletingAChatDeletesItsDraftWithItsFiles() async throws {
         try await withServer { fixture in
             let state = fixture.state
             let id = fixture.history.id
             state.draft.text = "Not sent"
+            state.draft.attach(pdfs: [try Showcase.pdf(pages: 2, at: fixture.root.appending(path: "documents/Plan.pdf"))])
+            try await waitFor(state.draft.attachments.count == 1, "the PDF")
+            let plan = state.draft.attachments[0].file
+            #expect(try fixture.attached() == [plan])
             state.draft.attach([try #require(NSImage(data: Showcase.picture))])
             state.delete([id])
             #expect(state.chats.conversations.isEmpty && state.chats.selection == nil && state.draft.isEmpty)
             // Attachments join in order: once the later one is kept, the deleted chat's is settled.
             state.draft.attach([try #require(NSImage(data: Showcase.picture))])
             try await waitFor(state.draft.attachments.count == 1, "the later image")
+            try await waitFor((try? fixture.attached().contains(plan)) == false, "the PDF's file to go")
             state.chats.selection = id
             #expect(state.draft.isEmpty && state.draft.attaching == 0 && state.draft.notice == nil)
+        }
+    }
+
+    @Test func deletingAChatDeletesTheFilesOfItsMessageOnTheWay() async throws {
+        try await withServer { fixture in
+            let state = fixture.state
+            state.draft.attach([try #require(NSImage(data: Showcase.picture))])
+            try await waitFor(state.draft.attachments.count == 1, "the image")
+            try fixture.hold()
+            state.sendDraft()
+            try await fixture.held()
+            #expect(state.draft.isEmpty && state.chats.conversations == [fixture.history])
+            #expect(try fixture.attached().count == 1)
+            state.delete([fixture.history.id])
+            #expect(try fixture.written().isEmpty && fixture.attached().isEmpty)
+            try await waitFor(state.chats.streaming == nil, "the stop")
+            try fixture.release()
+            #expect(state.chats.conversations.isEmpty && state.draft.isEmpty)
         }
     }
 
@@ -588,6 +611,11 @@ private final class ContextFixture {
         state.chats.flush()
         return try FileManager.default.contentsOfDirectory(at: root.appending(path: "chats"), includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }.compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }
+    }
+
+    /// The files the attachments' folder holds.
+    func attached() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: state.chats.attachments.path)
     }
 
     private func lines(_ name: String) throws -> [Substring] {

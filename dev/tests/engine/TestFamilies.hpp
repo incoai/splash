@@ -20,11 +20,16 @@ template <class Family> [[nodiscard]] ops::GdnShape gdnShape(const Family &famil
           family.convolutionDimension, family.packedGdnWidth, family.gdnSigmoidGate};
 }
 
+// Whether a family has GDN layers, not recurrent ones of another operator.
+template <class Family> [[nodiscard]] bool hasGdn(const Family &family) {
+  return family.gdnLayerCount() && !family.deltaProduct.heads;
+}
+
 // Each family's GDN shape, of the families with GDN layers.
 [[nodiscard]] inline std::vector<ops::GdnShape> familyGdnShapes() {
   std::vector<ops::GdnShape> shapes;
   model::forEachFamily([&](const auto &family) {
-    if (!family.gdnLayerCount()) return;
+    if (!hasGdn(family)) return;
     const ops::GdnShape shape = gdnShape(family);
     if (std::find(shapes.begin(), shapes.end(), shape) == shapes.end()) shapes.push_back(shape);
   });
@@ -80,6 +85,10 @@ struct AttentionGeometry final {
   return windowTokens ? std::min(splits, windowPages) : splits;
 }
 
+// Whether a family attends through ops::PagedAttention, not an operator of its own.
+template <class Family> [[nodiscard]] bool attendsPages(const Family &family) {
+  return family.relativeAttention().empty() && family.kvLayout().reads != kv::Reads::SelectedTokens;
+}
 // A family's attention geometry.
 template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const Family &family) {
   const kv::Layout layout = family.kvLayout();
@@ -90,7 +99,7 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {
     const AttentionGeometry geometry = attentionGeometry(family);
-    if (!family.relativeAttention().empty() || geometry.headDimension != 256) return;
+    if (!attendsPages(family) || geometry.headDimension != 256) return;
     if (std::find(geometries.begin(), geometries.end(), geometry) == geometries.end())
       geometries.push_back(geometry);
   });
@@ -101,7 +110,7 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 [[nodiscard]] inline std::vector<kv::Format> familyKvFormats(const AttentionGeometry &geometry) {
   kv::Formats formats = 0;
   model::forEachFamily([&](const auto &family) {
-    if (family.relativeAttention().empty() && attentionGeometry(family) == geometry) formats |= family.kvFormats;
+    if (attendsPages(family) && attentionGeometry(family) == geometry) formats |= family.kvFormats;
   });
   std::vector<kv::Format> result;
   for (const kv::FormatFacts &facts : kv::kFormatFacts)
@@ -120,13 +129,13 @@ template <class Runs> [[nodiscard]] std::vector<bool> normsOfFamilies(Runs runs)
 }
 // The norms the families of a GDN shape store.
 [[nodiscard]] inline std::vector<bool> familyNorms(const ops::GdnShape &shape) {
-  return normsOfFamilies([&](const auto &family) { return family.gdnLayerCount() && gdnShape(family) == shape; });
+  return normsOfFamilies([&](const auto &family) { return hasGdn(family) && gdnShape(family) == shape; });
 }
 // The norms the families of an attention geometry store, of those whose
 // layers attend through the shared attention.
 [[nodiscard]] inline std::vector<bool> familyNorms(const AttentionGeometry &geometry) {
   return normsOfFamilies(
-      [&](const auto &family) { return family.relativeAttention().empty() && attentionGeometry(family) == geometry; });
+      [&](const auto &family) { return attendsPages(family) && attentionGeometry(family) == geometry; });
 }
 
 } // namespace splash::test

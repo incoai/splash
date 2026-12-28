@@ -5,6 +5,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/Linear.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -18,18 +19,17 @@ struct DenseTile final {
 };
 constexpr DenseTile kEight{64, 64, 8, "dense_linear_m64n64s8"};
 constexpr DenseTile kSquare{64, 64, 4, "dense_linear_m64n64s4"};
-constexpr DenseTile kWide{64, 128, 4, "dense_linear_m64n128s4"};
+constexpr DenseTile kPair{64, 64, 2, "dense_linear_m64n64s2"};
 constexpr uint32_t kRowTile = 64;
 
-// Wide tiles read each input row once for 128 outputs, which long sums are bound by; eight simdgroups a tile keep more
-// of them in flight on a small grid.
-const DenseTile &tileOf(const KernelCalibration &calibration, uint32_t rows, uint32_t outputs,
-                        uint32_t inputs) noexcept {
+// Two simdgroups a tile, 32 rows of 64 columns each, read the least from memory for a product; more a tile keep more of
+// them in flight on a small grid.
+const DenseTile &tileOf(const KernelCalibration &calibration, uint32_t rows, uint32_t outputs) noexcept {
   const DenseTileCalibration &d = calibration.denseTile;
   // In half 64 x 64 tiles, as the thresholds count.
   const uint64_t halves = 2 * uint64_t{(rows + kRowTile - 1) / kRowTile} * (outputs / 64);
   const auto atLeast = [&](uint32_t perCore) { return halves >= uint64_t{perCore} * calibration.cores; };
-  if (inputs >= d.wideInputs && atLeast(d.wideFromHalves)) return kWide;
+  if (atLeast(d.pairFromHalves)) return kPair;
   return rows <= kRowTile || !atLeast(d.eightBelowHalves) ? kEight : kSquare;
 }
 
@@ -41,12 +41,18 @@ const char *epilogueSuffix(DenseEpilogue epilogue) noexcept {
     return "_gelu_tanh";
   case DenseEpilogue::GeluErf:
     return "_gelu_erf";
+  case DenseEpilogue::SiluGated:
+    return "_silu_gated";
   case DenseEpilogue::Residual:
     return "_residual";
   case DenseEpilogue::ScaledResidual:
     return "_scaled_residual";
   }
   return "";
+}
+
+bool storesFloat32(DenseEpilogue epilogue) noexcept {
+  return epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::ScaledResidual;
 }
 
 // What a dispatch of one of a projection's tensors takes beside its weights, from the tensor's first column on.
@@ -59,16 +65,25 @@ struct Columns final {
 
 void addFloat(metal::CommandGraph &graph, const KernelCalibration &calibration, const metal::MetalBuffer &weight,
               uint32_t outputs, const Columns &c) {
-  const DenseTile &tile = tileOf(calibration, c.rows, outputs, c.inputSize);
-  metal::BufferList buffers{c.input, weight, c.bias, c.output};
-  if (c.epilogue == DenseEpilogue::ScaledResidual) buffers.push_back(c.scale);
-  graph.add(std::string(tile.name) + epilogueSuffix(c.epilogue), std::move(buffers),
-            DenseLinearParams{c.rows, c.outputSize, c.inputSize, 0},
-            {(c.rows + tile.rows - 1) / tile.rows, outputs / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
+  const DenseTile &tile = tileOf(calibration, c.rows, outputs);
+  const DenseTileCalibration &caches = calibration.denseTile;
+  const uint32_t columns = DenseLinear::kOutputMultiple,
+                 fit = std::max(caches.cachedWeights / (c.inputSize * 2) / columns, 1U) * columns,
+                 run = c.rows < caches.runRows ? outputs : fit;
+  const uint64_t outputBytes = storesFloat32(c.epilogue) ? 4 : 2;
+  for (uint32_t first = 0; first < outputs; first += run) {
+    metal::BufferList buffers{c.input, weight.from(uint64_t{first} * c.inputSize * 2), c.bias.from(uint64_t{first} * 2),
+                              c.output.from(first * outputBytes)};
+    if (c.epilogue == DenseEpilogue::ScaledResidual) buffers.push_back(c.scale.from(uint64_t{first} * 2));
+    graph.add(std::string(tile.name) + epilogueSuffix(c.epilogue), std::move(buffers),
+              DenseLinearParams{c.rows, c.outputSize, c.inputSize, 0},
+              {(c.rows + tile.rows - 1) / tile.rows, std::min(run, outputs - first) / tile.columns, 1},
+              {tile.simdgroups * 32, 1, 1});
+  }
   // The tiles other row counts take.
   if (graph.preparesAlternates())
-    for (const DenseTile *other : {&kEight, &kSquare, &kWide})
-      if (other != &tile && (other != &kWide || c.inputSize >= calibration.denseTile.wideInputs))
+    for (const DenseTile *other : {&kEight, &kSquare, &kPair})
+      if (other != &tile && (other != &kPair || calibration.denseTile.pairFromHalves != kNever))
         graph.alternate(std::string(other->name) + epilogueSuffix(c.epilogue));
 }
 
@@ -84,10 +99,9 @@ void addPlanes(metal::CommandGraph &graph, const std::string &name, const Quanti
 DenseLinear::DenseLinear(const DeviceCapabilities &device) noexcept : calibration_(KernelCalibration::of(device)) {}
 
 // Quantized projections never take int8 inputs: rounding a vision tower's inputs so moves its embeddings too far.
-std::string DenseLinear::kernel(uint32_t rows, uint32_t outputSize, uint32_t inputSize, DenseEpilogue epilogue,
-                                uint32_t format) const {
+std::string DenseLinear::kernel(uint32_t rows, uint32_t outputSize, DenseEpilogue epilogue, uint32_t format) const {
   if (format == QuantizedSegment::kFloat32)
-    return std::string(tileOf(calibration_, rows, outputSize, inputSize).name) + epilogueSuffix(epilogue);
+    return std::string(tileOf(calibration_, rows, outputSize).name) + epilogueSuffix(epilogue);
   return std::string("gguf_prefill_") + kQuantFormats[format].name + "_dense" + epilogueSuffix(epilogue);
 }
 
@@ -95,8 +109,8 @@ uint32_t DenseLinear::paddedRows(uint32_t rows) noexcept { return (rows + kRowTi
 
 void DenseLinear::requireWeights(const DenseWeights &weights, uint32_t outputSize, uint32_t inputSize,
                                  const std::string &name) {
-  static_assert(kOutputMultiple % kWide.columns == 0 && kOutputMultiple % kEight.columns == 0 &&
-                    kOutputMultiple % kSquare.columns == 0,
+  static_assert(kOutputMultiple % kEight.columns == 0 && kOutputMultiple % kSquare.columns == 0 &&
+                    kOutputMultiple % kPair.columns == 0,
                 "an output multiple fills every tile's columns");
   if (!outputSize || outputSize % kOutputMultiple || !inputSize || inputSize % kInputMultiple)
     throw std::invalid_argument(name + " is " + std::to_string(outputSize) + " x " + std::to_string(inputSize) +
@@ -128,7 +142,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
   // The weights' owner checked them with requireWeights.
   requireBytes(input, uint64_t{paddedRows(rows)} * inputSize * 2, "dense input");
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
-  const uint64_t outputBytes = scaled || epilogue == DenseEpilogue::Residual ? 4 : 2;
+  const uint64_t outputBytes = storesFloat32(epilogue) ? 4 : 2;
   requireBytes(output, uint64_t{rows} * outputSize * outputBytes, "dense output");
   if (!weights.isQuantized())
     return addFloat(graph, calibration_, weights.weight, outputSize,
@@ -144,7 +158,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
                           rows,
                           epilogue};
     if (tensor.isFloat()) addFloat(graph, calibration_, tensor.plane0, tensor.outputSize, columns);
-    else addPlanes(graph, kernel(rows, tensor.outputSize, inputSize, epilogue, tensor.formatId), tensor, columns);
+    else addPlanes(graph, kernel(rows, tensor.outputSize, epilogue, tensor.formatId), tensor, columns);
     column += tensor.outputSize;
   }
 }

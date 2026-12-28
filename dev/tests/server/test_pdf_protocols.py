@@ -140,12 +140,9 @@ class PdfProtocolTests(unittest.TestCase):
                 {"role": "user", "content": [{"type": "input_file", **self.file}]}
             ],
         }
-        status, _, payload = harness.request("POST", "/v1/responses", body)
-        self.assertEqual(status, 200, payload)
-        response = json.loads(payload)
+        response = harness.post("/v1/responses", body)
         self.assertTrue(response["store"])
-        status, _, payload = harness.request(
-            "POST",
+        harness.post(
             "/v1/responses",
             {
                 "model": "test-model",
@@ -154,7 +151,6 @@ class PdfProtocolTests(unittest.TestCase):
                 "input": "Read the second page again.",
             },
         )
-        self.assertEqual(status, 200, payload)
         self.assertEqual([len(r.frame.image_spans) for r in runtime.requests], [2, 2])
 
     def test_unsupported_file_rejected_before_stream_or_runtime(self):
@@ -227,8 +223,7 @@ class PdfProtocolTests(unittest.TestCase):
         )
 
     def test_a_malformed_request_is_refused_before_its_pdf_renders(self):
-        # A render holds the one PDF worker for up to 30 s; a request that
-        # fails a cheap check must not wait for it.
+        # A request that fails a cheap check must not wait for the one PDF worker.
         harness = Harness(
             FakeRuntime(), tokenizer=ImagePadTokenizer(), max_context=65536
         )

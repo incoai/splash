@@ -369,7 +369,7 @@
 
   // The menu of the model's efforts, from its reasoning in /v1/models: Auto,
   // which sends none and names what the model then does, its levels from
-  // most to least, and Off. A model that decides itself whether to think
+  // most to least, and Off where it can be. A model that decides itself whether to think
   // takes no effort, and the menu hides. Until the server answers, the
   // markup's Auto and Off.
   function showEfforts(reasoning) {
@@ -378,7 +378,7 @@
     const choices = thinking.hidden ? [] : [
       ['', auto ? `Auto (${auto})` : 'Auto'],
       ...[...reasoning.efforts].reverse().map(value => [value, effortTitle(value)]),
-      ['none', 'Off'],
+      ...(reasoning.off === false ? [] : [['none', 'Off']]),
     ];
     effort.replaceChildren(...choices.map(([value, title]) => {
       const option = document.createElement('option');
@@ -389,9 +389,11 @@
     selectEffort();
   }
 
-  // The effort picked last where the menu offers it, else Auto.
+  // The effort picked last where the menu offers it, for an Off it leaves out the least effort, else Auto.
   function selectEffort() {
-    effort.value = [...effort.options].some(option => option.value === chosenEffort) ? chosenEffort : '';
+    const offered = [...effort.options].map(option => option.value);
+    const least = chosenEffort === 'none' && offered.length ? offered[offered.length - 1] : '';
+    effort.value = offered.includes(chosenEffort) ? chosenEffort : least;
   }
 
   function storageGet(key) {
@@ -1097,7 +1099,13 @@
     if (event.key !== storeKey) return;
     const newest = new Map(conversations.map(item => [item.id, item]));
     for (const item of load()) {
-      if ((newest.get(item.id)?.updated ?? 0) < item.updated) newest.set(item.id, item);
+      if ((newest.get(item.id)?.updated ?? 0) >= item.updated) continue;
+      newest.set(item.id, item);
+      // The open chat goes on from the newer copy, or its next save would drop the turns that copy adds.
+      if (item.id === activeId && !controller) {
+        messages = item.messages;
+        renderChat();
+      }
     }
     conversations = [...newest.values()].sort((a, b) => b.updated - a.updated);
     renderRecents();
