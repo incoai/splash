@@ -201,7 +201,7 @@ void NemoChonkTarget::addPrefillBeside(PrefillStep &step, uint32_t block) const 
   if (!layer.ffn) return;
   const ops::LinearPlan up = linear.plan(layer.ffn->up, rows, ops::LinearEpilogue::ClampedSquare);
   const Factors &factors = factors_[block];
-  const bool coded = up.int8Input() != ops::LinearInput::Plain;
+  const bool coded = up.int8Input() >= ops::LinearInput::Int8Tiles;
   const ops::StreamPass pass{
       .keep = factors.mixerKeep,
       .writes = {{s.mixerOutput, factors.mixerGain}},

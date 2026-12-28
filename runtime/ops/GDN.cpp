@@ -241,14 +241,21 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     return;
   }
   const auto width = static_cast<uint32_t>(valueWidth(shape));
-  if (output.layout < LinearInput::Int8Tiles || uint64_t{output.firstRow} + tokens > output.storageRows)
-    throw std::invalid_argument("a GDN gate writes int8 rows by row tiles, inside their projection's");
+  if ((output.layout != LinearInput::Int8 && output.layout < LinearInput::Int8Tiles) ||
+      uint64_t{output.firstRow} + tokens > output.storageRows)
+    throw std::invalid_argument("a GDN gate writes int8 rows inside their projection's");
+  const bool byTiles = output.layout >= LinearInput::Int8Tiles;
   requireBytes(output.scratch.input, gguf_prefill_int8_table_bytes(width, output.storageRows), "GDN output codes");
-  requireBytes(output.scratch.sums, gguf_int8_tiles_sums_bytes(width, output.storageRows), "GDN output scales");
-  graph.add(gate + "_codes",
+  requireBytes(output.scratch.sums,
+               byTiles ? gguf_int8_tiles_sums_bytes(width, output.storageRows)
+                       : gguf_prefill_int8_scale_bytes(width, output.storageRows),
+               "GDN output scales");
+  graph.add(gate + (byTiles ? "_codes" : "_int8"),
             {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, output.scratch.input,
              output.scratch.sums},
-            GDNGateCodesParams{params, output.firstRow, output.storageRows, uint32_t(output.layout)}, groups, threads);
+            GDNGateCodesParams{params, output.firstRow, output.storageRows,
+                               byTiles ? uint32_t(output.layout) : GGUF_PREFILL_INT8_GROUP},
+            groups, threads);
   graph.alternate(gate);
 }
 

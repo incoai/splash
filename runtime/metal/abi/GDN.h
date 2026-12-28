@@ -92,7 +92,7 @@ struct GDNGatePrefillParams {
 static_assert(sizeof(GDNGatePrefillParams) == 8,
               "GDN prefill gate parameters are 8 bytes on both sides");
 
-// A gate that writes int8 rows (gguf_int8_tiles_codes) from first_row on.
+// A gate that writes int8 rows (64-group or gguf_int8_tiles_codes) from first_row on.
 struct GDNGateCodesParams {
   GDNGatePrefillParams gate;
   uint32_t first_row;
