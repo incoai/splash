@@ -254,6 +254,7 @@ struct Runtime::Impl {
     uint32_t stateLane = 0;
     bool resident = false;
     bool promptComplete = false;
+    bool warmup = false;
     // Rebuilds state from emitted tokens: samples no anchor, sends the caller nothing.
     bool replayingGeneration = false;
     // The spilled blocks its command could not read; those of a prefill's earlier passes fail its last.
@@ -2884,7 +2885,8 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && lanes[lane].request->unreadableBlocks.empty();
     const auto learning = AwakeClock::now();
-    if (verifyBudget && commits && !forcedStep)
+    // Warmups run their own batches. The restore warmup decodes a synthetic anchor without forcing a step.
+    if (verifyBudget && commits && !forcedStep && !lanes.front().request->warmup)
       learnAcceptance(lanes.first(items.size()));
     const AwakeClock::duration learned = AwakeClock::now() - learning;
 
@@ -4037,6 +4039,7 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   if (anchor >= impl_->geometry.target.vocabularySize)
     throw std::logic_error("decode warmup has no non-terminal input token");
   auto &entry = impl_->request(requestId);
+  entry.warmup = true;
   entry.pendingToken = anchor;
   entry.generatedTokens = 0;
   // The lookup index must hold the forced anchor in place of the selected one.
@@ -4681,6 +4684,10 @@ void RuntimeInstrumentation::replaceCapturedRows(Runtime &runtime, std::span<con
 
 std::vector<RuntimeInstrumentation::StepChoice> RuntimeInstrumentation::takeStepChoices(Runtime &runtime) {
   return std::exchange(runtime.impl_->stepChoices, {});
+}
+
+size_t RuntimeInstrumentation::greedyAcceptanceLabels(const Runtime &runtime) {
+  return runtime.impl_->verifyBudget.value().labels(false).size();
 }
 
 std::vector<StepCosts::Point> RuntimeInstrumentation::stepPoints(const Runtime &runtime, uint32_t lanes) {

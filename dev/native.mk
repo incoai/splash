@@ -279,7 +279,8 @@ $T/relative-attention: dev/tests/engine/relative_attention_metal_test.mm $(LIB)
 $T/token-attention: dev/tests/engine/token_attention_metal_test.mm $(LIB)
 $T/rope-tables: dev/tests/engine/rope_tables_metal_test.mm $(LIB)
 $T/normalization: dev/tests/engine/normalization_metal_test.mm $(LIB)
-$T/runtime-resources: dev/tests/engine/runtime_resources_test.mm dev/tests/engine/ProtocolPeer.cpp $(LIB)
+$T/runtime-resources: dev/tests/engine/runtime_resources_test.mm dev/tests/engine/ProtocolPeer.cpp \
+	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/kv-page-tier: dev/tests/engine/kv_page_tier_test.mm
 $T/model-loading: dev/tests/engine/model_loading_test.cpp
 $T/qwen-state-storage: dev/tests/engine/qwen_state_storage_test.mm
