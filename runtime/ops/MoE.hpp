@@ -222,6 +222,8 @@ struct BlockMoeWeights final {
   bool sharedLora = false;
   // Both halves of an oQh gate_up_proj share the input transform.
   bool fusedTrellisGateUp = false;
+  // External expert backend (e.g. Fermion FV51) supplies routing and expert outputs directly.
+  bool externalExperts = false;
   [[nodiscard]] bool loads() const;
 };
 // Whether a block's passes take int8 rows: a gated one's down pass only after its gate/up pass, an ungated one's each by

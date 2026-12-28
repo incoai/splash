@@ -8,6 +8,7 @@
 #include "ops/DraftAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/Fv51.hpp"
 #include "ops/Linear.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
@@ -239,7 +240,7 @@ public:
   DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBlock, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+               ops::DraftVocabulary narrowSubset = {}, const ops::Fv51InklingWeights *fv51 = nullptr);
 
   static constexpr uint32_t kVocabularyWindow = 64;
   // Whether a lane's last kVocabularyWindow tokens, the tail of `tokens` and `anchor`, lie in `vocabulary`.
@@ -303,6 +304,8 @@ private:
   std::vector<Vocabulary> vocabularies_;
   // Each layer's key and value rows of its QKV projection, views of its planes.
   std::vector<ops::Projection> contextKvProjections_;
+  const ops::Fv51InklingWeights *fv51_ = nullptr;
+  ops::Fv51Scratch fv51Scratch_;
 };
 
 } // namespace splash::model
