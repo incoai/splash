@@ -946,6 +946,19 @@ SERVE_OPTIONS = (
         needs="vision",
     ),
     ServeOption(
+        "--vision-budget",
+        "requests",
+        dict(
+            choices=("fixed", "auto"),
+            default="fixed",
+            help="visual token budgeting for Inkling-2-Mini (default: fixed): "
+            "fixed keeps the full --max-image-pixels ceiling while honoring "
+            "explicit image_url.detail='low' at 256 tokens; auto scales token "
+            "count by edge complexity and shares budget across multiple images",
+        ),
+        needs="vision",
+    ),
+    ServeOption(
         "--request-timeout",
         "requests",
         dict(

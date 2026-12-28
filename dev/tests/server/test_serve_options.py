@@ -320,6 +320,11 @@ OPTIONS = {
         {str(images.MIN_PIXELS): images.MIN_PIXELS, "1048576": 1048576},
         (str(images.MIN_PIXELS - 1), str(images.MAX_PIXELS + 1), "-1", "many"),
     ),
+    "--vision-budget": values(
+        "--vision-budget",
+        {"fixed": "fixed", "auto": "auto"},
+        ("off", "low", "many"),
+    ),
     "--request-timeout": values(
         "--request-timeout",
         {"3600": 3600.0, "0.5": 0.5, "90s": 90.0, "30M": 1800.0, "1.5h": 5400.0},
