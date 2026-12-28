@@ -529,6 +529,10 @@ These tiles of `LinearTile` run every quantized projection:
 - The register tile feeds the codes themselves to 8 x 8 matrix operations, over
   a table of the activations. The kernel that produces the input writes this
   table beside its rows (`_table16` in the kernel names).
+  It takes both steps of a hyper-connection mix as epilogues. Its down projection
+  scales the streams too, as each of its partitions lies in one, so that one pass
+  writes the mix's rows and their table: on an 80-core M3 Ultra a decode cycle of
+  Flash-Next takes 2% less. The rows round elsewhere, at the same error.
 - The staged tile decodes weights into threadgroup memory. Its int8 form runs
   rotated PQ2_0 on Apple10.
 - The prefill tile does the same for groups of 48 rows, so a weight is decoded

@@ -35,6 +35,11 @@ inline constexpr uint64_t hyper_code_inverses(uint32_t width, uint32_t rows) {
   return hyper_code_scales(width, rows) / 8 * 9;
 }
 
+// What a mix's first step leaves of each 64-value span of a row for the register tile's down projection, which scales the
+// span's stream (hyper_connection_norm_table16_*): fp32 [rows][spans][HYPER_CONNECTION_SPAN_PARTS], the span's part of
+// each injection dot, then its sum of squares.
+#define HYPER_CONNECTION_SPAN_PARTS 8u
+
 struct HyperConnectionParams {
   uint32_t rows;
   uint32_t hidden;
