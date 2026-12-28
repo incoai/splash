@@ -82,6 +82,9 @@ tools:
   root links. While one root or record cannot be read, no file of the Hub cache
   goes. An update also leaves whole a snapshot into which another tool has
   downloaded.
+- While an installation downloads, an entry beside the assemblies, held as a
+  server's is, names the files it is going to link, such as a draft that the
+  cache has, so that a removal leaves them.
 - Selection links are relative, and assemblies and metadata are known by their
   names, so the models root can be renamed or mounted elsewhere. A GGUF's
   assembly links its metadata by an absolute path, so it is built again at its
@@ -592,7 +595,7 @@ once for each half of its inputs, and multiplies all rows at once. Up to 16 rows
 it looks the group up once: a second time made decode steps of 8 and 16 rows
 slower.
 
-In small steps both passes run in one dispatch, unless the experts stream: a
+In small steps both passes of gated experts run in one dispatch, unless they stream: a
 down threadgroup waits on a counter for its tile's gate/up threadgroups, for a
 bounded time, and otherwise leaves its work to the last of them. The rows they
 hand over go through `coherent(device)` pointers, because on a GPU of two dies a

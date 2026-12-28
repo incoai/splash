@@ -44,7 +44,7 @@ Chat Completions, text completions, Responses and Messages share these fields:
 | `priority` | `foreground`, `normal` (the default) or `background`. Higher ones run first; one that waits moves up a level every 10 seconds, so a `normal` request makes progress about every 10 s beside steady `foreground` work and a `background` one every 20 s, as long as higher ones leave it one of the `--max-concurrent-requests` places. |
 | `timeout` | Seconds the request may take from its arrival, then 504 `request_timeout`. It can only shorten `--request-timeout`. |
 | `seed` | A 64-bit integer; random when left out or `-1` ([repeating an output](#repeating-an-output)). |
-| `stop` | A string or up to four, each at most 16,384 characters. Messages takes `stop_sequences`, up to four, none of whitespace alone. A stop ends the output wherever it occurs, inside a [tool call](#tool-calls) or structured output too, which is then cut. |
+| `stop` | A string or up to four, each at most 16,384 characters. Messages takes `stop_sequences`, up to four, none of whitespace alone. A stop ends the output wherever it occurs, inside the reasoning, a [tool call](#tool-calls) or structured output too, which is then cut. |
 | `return_progress` | With `stream`: report how far the prompt is read ([streaming](#output-limits-and-streaming)). |
 | `ignore_eos` | Generate up to the output limit, for benchmarks ([output limits](#output-limits-and-streaming)). |
 | `cache_salt` | A nonempty string. Only requests with the same salt share cached prompts; use one per user to keep them apart, or a fresh one to have a prompt computed anew. Encoded images are shared all the same. `"cache_prompt": false` does not turn caching off. |
@@ -171,14 +171,15 @@ take `cache_salt`.
 | Request body | 128 MiB, or `--max-request-size`; larger returns 413. A `Content-Length` is required |
 | Bodies of all requests together | 512 MiB, or twice `--max-request-size` if more; beyond, 503. Images count until their request ends |
 | JSON nesting | 128 levels |
-| Request line and headers | 30 seconds to arrive |
+| Request line and headers | 30 seconds to arrive; past 4 KiB, 30 seconds without data |
 | Upload | 30 seconds without data, and 30 seconds plus the body at 512 KiB/s in all (286 seconds for 128 MiB); then 408 |
 | Requests at once | `--queue-size`; beyond, 503 |
 | Connections at once | `--queue-size` + 64, 96 by default; beyond, a fixed 503 `frontend_overloaded` |
 | Client that stops reading | 30 seconds, then its request ends |
 
 Besides these, the JSON of a large body can take twice its size in memory while it
-is read, and images and the model's context have limits of their own.
+is read, outside `--max-memory`, and up to 40 times its size where it is all small
+lists or objects. Images and the model's context have limits of their own.
 
 A connection carries one request: every response says `Connection: close`. A
 request ends when its client disconnects, and also when the client closes its

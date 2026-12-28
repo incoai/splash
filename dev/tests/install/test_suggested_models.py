@@ -90,6 +90,7 @@ class SuggestedModelsTests(unittest.TestCase):
         # Each name such a text gives, a family's and its fine-tune's.
         name = re.compile(r"[^,() ][^,()]*[^,() ]")
         names = set(name.findall(supported))
+        names |= {each.replace(" ", "-") for each in names}
         listed = [
             each
             for row in readme_table()

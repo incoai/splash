@@ -192,7 +192,7 @@ Completion suggests commands, installed and suggested models
 | `--max-image-pixels` | `4194304` | The most pixels an image is resized to, from 65,536 up to the default. Lower it to save memory: at the default an image takes up to about 600 MiB while it is read. See [vision](models.md#vision). |
 | `--request-timeout` | None | The most time a request may take from its arrival; a request's own `timeout` can only shorten it. |
 | `--shutdown-timeout` | `5` | Seconds running requests get to finish when the server stops, at most 15; `0` or `off` ends them at once. |
-| `--queue-size` | `auto` | Requests accepted at once, running or waiting; more get 503. `auto` is twice `--max-concurrent-requests`, at least 32; a smaller size than `--max-concurrent-requests` is raised to it. |
+| `--queue-size` | `auto` | Requests accepted at once, running or waiting, at most 3,000; more get 503. `auto` is twice `--max-concurrent-requests`, at least 32; a smaller size than `--max-concurrent-requests` is raised to it. |
 | `--max-concurrent-requests` | `4` | Requests that run at once, 1 to 64. More answer more clients together, each more slowly, and take memory. See [many requests at once](#many-requests-at-once). |
 | `--decode-share` | `0.5` | GPU time for running answers beside long prompts, per unit of the prompts' time: higher keeps the answers faster and slows the prompts, `0` alternates one command each. |
 | `--decode-gap` | `500` | The longest a prompt may hold up running answers, in milliseconds, 1 to 30,000. Lower is smoother for them and slower for the prompt. See [prompts beside running requests](#prompts-beside-running-requests). |
@@ -234,10 +234,11 @@ the states fill the memory first:
 | Mistral 5 Nano | 129 MiB | 104 MiB |
 
 Where memory holds fewer requests than `--max-concurrent-requests`, the others
-wait. The start then says how many run at once, at the full context and at 4K,
-16K and 32K tokens each, and what would hold more: a larger `--max-memory`, a
-smaller `--max-context` or `--expert-memory`, `--state-format bf16`, or
-`--language-only`. `/status` reports the same in
+wait, and so they do while other applications hold what they need. The start then
+says how many run at once, at the full context and at 4K, 16K and 32K tokens each, and
+what would hold more: a larger `--max-memory`, a smaller `--max-context` or
+`--expert-memory`, `--state-format bf16`, or `--language-only`. `/status` reports the
+same in
 [`memory_plan.budget`](api.md#status-readiness-and-metrics).
 
 For 32 requests or more on a Mac whose memory limits them:
@@ -434,12 +435,35 @@ mlx-community/Qwen3.8-Flash-Next-4bit` runs on a Mac that cannot hold its 104 GB
   back. A size below one layer's experts is refused.
 - `--expert-memory off` loads every expert, or refuses to start.
 
+Experts that all load give nothing back. Where they only just fit, requests may run
+one after another beside other applications; a store a few gigabytes smaller than the
+experts leaves room for several. One request then writes a few percent more slowly, and
+a short prompt's first token can take a tenth to a quarter longer.
+
+`auto` leaves room for one context of 64K tokens. On a model whose requests hold much
+state, as Mistral 5 Nano's 129 MiB, fewer than `--max-concurrent-requests` then run at
+once, and the next waits for one to end; the start's log says how many. A set size a
+little below what `auto` takes leaves room for more. Mistral's UD-IQ2_XXS with images on
+a 36 GB M5 Max:
+
+| | `auto` | `--expert-memory 18G` |
+| --- | ---: | ---: |
+| Requests at once of 4K, 16K and 32K tokens | 3, 2, 1 | 4, 4, 3 |
+| Context | 82K | 164K |
+| First token of the fourth of four short chats | 2.5–3.5 s | 0.4–0.5 s |
+| Four chats, in all | 190–228 tokens a second, by their texts | 220–235 |
+| First token of a 2K prompt alone | 0.55–0.58 s | 0.56–0.62 s |
+| First token of a 1540 x 1540 picture beside a reply | after the reply's end | 4.1–4.2 s |
+
+By `auto` a picture of about 1 megapixel or more waits so. With the set size, follow-ups
+of several chats also find their state in the cache more often. On 48 GB the size for IQ3_XXS is `27G`, by the memory plan; on a 24 GB M6 `7600M` did it for UD-IQ2_XXS.
+
 More memory for experts makes a streaming model write faster, so close other
 applications, or lower `--max-context` where you do not need it. A program that
 takes several gigabytes at once can make macOS swap for a moment; a smaller
 `--max-memory` keeps that room free.
 
-The first image a model with vision reads takes 0.08 to 0.45 s longer, and
+The first image a model with vision reads takes 0.08 to 0.45 s longer, up to a second with Mistral 5, and
 replies being written pause as long: until then the vision tower's memory holds
 experts.
 
@@ -514,7 +538,7 @@ bf16, not fp32.
 | Qwen4-35B-A3B UD-Q2_K_XL | 16% of prompts' time, 4K to 98K tokens (32-core M5 Max) | 6.9e-3 | 5.7e-3 |
 | Qwen3.8-Flash-Next UD-Q2_K_XL | 1% where its experts stream from the SSD (36 GB M5 Max) | 5.9e-3 | 5.2e-3 |
 | Flint UD-Q4_K_XL | 15% of prompts' time, 4K to 24K tokens (32-core M5 Max) | 7.6e-2 | 6.0e-2 |
-| Mistral 5 Nano IQ3_XXS | 6% of prompts of 8K tokens, 4% of 30K, some of its experts streaming (16-core M5 Pro) | 4.4e-3 | 4.3e-3 |
+| Mistral 5 Nano IQ3_XXS | 8-9% of prompts of 2K to 30K tokens, some of its experts streaming (16-core M5 Pro) | 4.3e-3 | 4.3e-3 |
 | Inkling-2 UD-IQ3_XXS, `bf16` by default | 10-12% of prompts of 1.4K to 8K (12-core M6) | not measured; UD-Q4_K_M's, its experts in bf16, 0.14 after 4K tokens and 0.29 after 32K | |
 
 KL is how far, on average, `auto` moves the next tokens from `bf16`'s; `bf16`'s own, how
@@ -689,7 +713,7 @@ Hugging Face cache; Splash keeps no other copy of the weights, and
 Each start asks the Hub, for at most 5 seconds, whether the model or its draft has
 a new commit on its default branch, or on the branch or tag `--revision` or
 `--draft-revision` names. It downloads only what changed and then frees the old
-commit's files.
+commit's files, but leaves a model that another program had downloaded whole.
 
 - To stay on one commit, pass its 40-digit hash as `--revision`. The model and the
   draft installed with it then never move. A 40-digit `--draft-revision` fixes the
@@ -930,7 +954,8 @@ proxy set only in macOS's settings follows those settings' exceptions.
 --permission-mode auto` selects auto mode, in which the served model also judges
 each action. That works with Claude Code 2.1.278 and later, and with 2.1.236;
 2.1.269 and 2.1.277 deny the calls. Raise its output limit with
-`CLAUDE_CODE_MAX_OUTPUT_TOKENS`.
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS`. With `--print --resume` it puts a new `git status`
+near the head of its prompt, so the server reads the whole conversation again.
 
 **Codex** gets the server's context, but holds a model its catalog does not list to
 272,000 tokens (0.153 to 0.179) and compacts at 244,800
@@ -980,8 +1005,8 @@ the key, so an agent you start without `splash` needs it in its shell.
 ## Upgrading from earlier versions
 
 The first start after an update takes longer: macOS compiles the GPU kernels
-again, and the Neural Engine's share of the work is measured again. Muse Glimmer
-1.5 took up to two minutes on an M6 and 22 s on an M5 Max.
+again, and the Neural Engine's share of the work is measured again. It took
+up to three minutes on an M6 and about 40 s on an M5 Max.
 
 **To 1.9.3.**
 
@@ -992,6 +1017,8 @@ again, and the Neural Engine's share of the work is measured again. Muse Glimmer
   snapshot can keep the files for about a day, an unencrypted external drive the
   blocks until it reuses them.
 - The log's lines start with the date, not the time alone.
+- Answers can differ slightly from 1.9.2's, also at temperature 0 and with a `seed`.
+- `--queue-size` takes at most 3,000; a start with more is refused.
 
 **Back to 1.9.2.** It starts with an empty cache, writes it unencrypted, and cannot
 read the encrypted one, which it deletes after 14 days. Mistral 5 Nano does not load

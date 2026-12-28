@@ -31,6 +31,17 @@ the formats below:
 Other methods, such as `bitsandbytes` and `hqq`, are refused by name. Splash runs no
 Python code from a repository.
 
+### More models
+
+Beside the models of the [README](../README.md#models):
+
+| Model | GGUF example | MLX example |
+| --- | --- | --- |
+| Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
+| Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
+| Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
+| Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
+
 ### The check before a download
 
 Before it downloads a weight file, Splash reads the configuration and the headers
@@ -83,7 +94,8 @@ four layers read only the last 2,048 tokens, the fourth all of them.
 ### Mistral 5 Nano
 
 Mistral 5 Nano (family `NemoChonk-Nano-95B-A7B`) loads from GGUFs and from MLX
-checkpoints. Which file fits which Mac:
+checkpoints, not from Mistral's own repository, which has a format of its own. Which
+file fits which Mac:
 
 | File | Size | Suggested from | Experts in memory there |
 | --- | ---: | ---: | --- |
@@ -93,9 +105,11 @@ checkpoints. Which file fits which Mac:
 
 The others [stream from the SSD](server.md#streamed-experts), as they do on smaller
 Macs: by their memory plans UD-IQ2_XXS runs from 24 GB and IQ3_XXS from 32 GB, each on
-the next smaller size with `--language-only`. UD-IQ2_XXS loses most in Chinese. LM
-Studio's and unsloth's larger files load too, but we have not run them. MLX conversions
-under Mistral's own names (`"model_type": "nemochonk"`) are refused.
+the next smaller size with `--language-only`. With less memory the start is refused,
+after the download. We have run the model on a 36 GB M5 Max, a 48 GB M5 Pro and a 24 GB
+M6; what the table says of 96 GB is the plan's too. UD-IQ2_XXS loses most in Chinese. LM Studio's and
+unsloth's larger files load too, but we have not run them. MLX conversions under
+Mistral's own names (`"model_type": "nemochonk"`) are refused.
 
 With images on 36 and 48 GB three short requests run at once by default, two of 16K
 tokens or one of 32K; [a set size for the experts](server.md#streamed-experts) makes it
@@ -107,8 +121,9 @@ holds little KV, 5.2 KB a token, but a state of 129 MiB.
 
 Prompts read through INT8 rows on M5 and later ([activation
 precision](server.md#activation-precision)) where Mistral serves 8-bit inputs too: in
-attention, the FFNs and the experts, of these only in the IQ1 formats. The delta products
-and the projections around the experts stay in BF16, as Mistral's.
+attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
+IQ3_S. The delta products and the projections around the experts stay in BF16, as
+Mistral's.
 
 ### Starts and installations
 

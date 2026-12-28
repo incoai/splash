@@ -2,6 +2,13 @@
 
 [Back to Splash](../README.md#performance)
 
+## Splash 1.9.3
+
+New is Mistral 5 Nano; its figures are in the
+[release notes](release-notes/1.9.3.md#mistral-5-nano). On the M5 Max and M5 Pro,
+Qwen4-35B-A3B reads and writes as fast as in the table for 1.9.2 below, and Muse
+Glimmer 1.5's INT4 GGUF gives its first token 5 to 8% sooner.
+
 ## Splash 1.9.2
 
 Tokens a second over HTTP, with no other work on the GPU:
@@ -106,7 +113,7 @@ Measured on a 24 GB M6 (12-core GPU), with each model's draft:
 | Unsloth GGUF | Decode | Context limit |
 | --- | ---: | ---: |
 | `Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 57–72 tok/s | 1,048,576 tokens |
-| `Qwen3.8-27B-GGUF:UD-IQ3_XXS` | 43.5 tok/s | 65,521 tokens (94,193 with `--language-only`) |
+| `Qwen3.8-27B-GGUF:UD-IQ3_XXS` | 43.5 tok/s | 77,809 tokens (more with `--language-only`) |
 | `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 145 tok/s | 256K tokens |
 | `Inkling-2-Mini-GGUF:UD-IQ3_XXS` | 68–79 tok/s | 189,265 tokens (230,225 with `--language-only`) |
 
@@ -119,8 +126,8 @@ Measured on a 24 GB M6 (12-core GPU), with each model's draft:
   tokens in 2.6 s, its experts all in memory.
 - **For coding agents** serve the 27B with `--language-only`: they need about 100K
   tokens, and at 64K Claude Code, whose own prompt is about 33K, compacted again and
-  again and stopped. With `--disable-ane` too the limit is 110,577 tokens, and
-  without the SSD cache (`--max-cache-disk 0`) 4,096 more.
+  again and stopped. In 1.9.2 the limit was then 94,193 tokens, and 110,577 with
+  `--disable-ane` too; 1.9.3 allows somewhat more.
 
 These models leave other applications little room. A request that cannot get memory
 waits, and fails after 30 s with `resource_timeout` only where no earlier request is
