@@ -418,6 +418,12 @@ enum Format {
         return (String(text[..<space]), String(text[text.index(after: space)...]))
     }
 
+    /// A request's time to first token, such as 31 ms or 1m 24s.
+    static func firstToken(_ duration: Double) -> String {
+        let (value, unit) = latency(.seconds(duration))
+        return unit == "ms" ? "\(value) \(unit)" : seconds(duration)
+    }
+
     /// 9.8s, 24s, 1m 24s.
     static func seconds(_ seconds: Double) -> String {
         // Rounded first, so that 9.96 s reads 10s.

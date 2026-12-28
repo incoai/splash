@@ -346,7 +346,9 @@ def print_request(record):
     ttft = latency.get("ttft_ms")
     speed = latency.get("stream_tokens_per_second")
     if ttft is not None:
-        parts.append(f"TTFT {ttft / 1000:.1f}s")
+        # Keep millisecond precision below a second. At tenths, 31 ms read as 0.0s.
+        seconds = round(ttft / 1000, 3 if ttft < 1000 else 1)
+        parts.append(f"TTFT {seconds}s")
     if speed is not None:
         parts.append(f"{speed:.1f} tok/s")
     speculation = metrics.get("speculation", {})

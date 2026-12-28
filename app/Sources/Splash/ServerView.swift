@@ -467,7 +467,7 @@ private struct RequestRow: View {
 
     private static func facts(_ end: RequestEntry) -> String {
         [end.rate.map { "\($0.formatted(.number.precision(.fractionLength(1)))) tok/s" },
-         end.firstToken.map { "first \(Format.seconds($0))" },
+         end.firstToken.map { "first \(Format.firstToken($0))" },
          end.input.map { "\($0.formatted()) in" },
          end.cached.flatMap { $0 > 0 ? "\($0.formatted()) cached" : nil }]
             .compactMap { $0 }.joined(separator: " · ")

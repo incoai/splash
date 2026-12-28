@@ -1516,7 +1516,10 @@ struct ServerTests {
         #expect(started.outcome == .started && started.request == 7 && (started.input, started.cached) == (4096, 1024))
         let done = try #require(RequestEntry(lines[1]))
         #expect(done.outcome == .done && done.request == 7 && (done.input, done.cached, done.output, done.firstToken, done.rate)
-            == (4096, 1024, 574, 0.4, 36.8))
+            == (4096, 1024, 574, 0.031, 36.8))
+        let first = try #require(done.firstToken)
+        #expect(Format.firstToken(first) == "31 ms")
+        #expect(RequestEntry("12:01:09 Done · request 7 · TTFT 0.4s")?.firstToken == 0.4)
         let cancelled = try #require(RequestEntry(lines[2]))
         #expect(cancelled.outcome == .cancelled && cancelled.request == 8 && cancelled.output == 12)
         let failed = try #require(RequestEntry(lines[3]))
@@ -2649,6 +2652,9 @@ struct OutputTests {
     @Test func formatsFiguresAndTimes() {
         #expect(Format.seconds(9.84) == "\(9.8.formatted())s" && Format.seconds(24.4) == "24s" && Format.seconds(84) == "1m 24s")
         #expect(Format.latency(.milliseconds(136)) == ("136", "ms") && Format.latency(.milliseconds(1440)) == (1.4.formatted(), "s"))
+        #expect(Format.firstToken(0.9994) == "999 ms")
+        #expect(Format.firstToken(0.9997) == Format.firstToken(1))
+        #expect(Format.firstToken(1) == Format.seconds(1) && Format.firstToken(84) == "1m 24s")
         #expect(Format.parts("4.3 GB") == ("4.3", "GB") && Format.parts("12") == ("12", nil))
         #expect(Format.whole(36.8) == "37")
     }
