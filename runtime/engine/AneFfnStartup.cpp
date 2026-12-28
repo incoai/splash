@@ -19,7 +19,7 @@ namespace ane_ffn = ops::ane_ffn;
 using Calibration = ane_ffn::Calibration;
 using Kind = AneFfnOutcome::Kind;
 
-// How much longer a recalled calibration's mixer may read than this start's before the start calibrates again.
+// How much longer than this start's a recalled calibration's timings may read before the start calibrates again.
 constexpr double kBusier = 0.1;
 // The least units a calibrated split may take, as calibration times two shares.
 constexpr uint32_t kCalibratedUnits = 2;
@@ -120,8 +120,8 @@ std::string splitReason(const AneFfnPrepared &prepared, ops::AneFfn::Shares shar
   if (rows.oneStep && rows.twoSteps) reason << " and ";
   if (rows.twoSteps)
     reason << static_cast<double>(shares.twoSteps) / units << " in two steps from " << rows.twoSteps << " rows";
-  reason << timed << ", " << fixed(100.0 * prepared.error) << "% from the GPU alone on the Neural Engine's part ("
-         << how << ")";
+  reason << timed << ", " << fixed(100.0 * prepared.verified.error)
+         << "% from the GPU alone on the Neural Engine's part (" << how << ")";
   return reason.str();
 }
 
@@ -309,27 +309,38 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
   const auto failure = [&](const std::function<void()> &step) { return failed(model, cancelled, step, refusal); };
   try {
     // The rest of the prefill's layer of a full chunk on the GPU alone, beside its FFN layer.
-    const auto mixerBeside = [&](double gpuAlone) {
-      return std::max(0.0, prefillMilliseconds / model.layers - gpuAlone);
+    const double layerNow = prefillMilliseconds / model.layers;
+    const auto mixerBeside = [&](double gpuAlone) { return std::max(0.0, layerNow - gpuAlone); };
+    // A calibration taken on a busier Mac than this one is now does not serve. Load only lengthens a timing, so one
+    // shorter than now is a quieter Mac's and serves; but load on the FFN alone shortens the mixer beside it.
+    std::string readings;
+    const auto quiet = [&](const std::string &what, double then, double now, double pace = 1.0) {
+      const std::string reading = "its " + what + ' ' + fixed(then) + " ms, " + fixed(now) + " now";
+      readings += ", " + reading;
+      if (then <= (1.0 + kBusier) * pace * now) return true;
+      logLine("The Neural Engine FFN split's calibration was taken on a busier Mac (", reading,
+              "); the start calibrates it again.");
+      return false;
     };
-    // A calibration taken on a busier Mac than this one is now does not serve.
-    if (calibration && calibration->aneUnits) {
-      const double now = mixerBeside(calibration->gpu[1].milliseconds);
-      const std::string mixers = "its mixer " + fixed(calibration->mixer) + " ms a full chunk's layer, " +
-                                 fixed(now) + " now";
-      if (calibration->mixer <= (1.0 + kBusier) * now) {
-        // Refusals count in a row: a split that serves clears them, another failure keeps the calibration.
-        AneFfnPrepared prepared;
-        if (const auto reason =
-                failure([&] { prepared = model.prepare(sharesOf(*calibration), rowsOf(*calibration), false); }))
-          return finished(Kind::Unavailable, "its remembered share's split was not prepared: " + *reason + "; " +
-                                                 keep(refusal ? ane_ffn::refused(calibration) : *calibration));
+    const auto quietGpu = [&] {
+      const double then = calibration->alone, now = model.timeAlone();
+      const double layerThen = calibration->gpu[1].milliseconds + calibration->mixer;
+      // The GPU's clock falls with its heat, for the prefill and the FFN alike.
+      return quiet("FFN on the GPU alone", then, now, std::max(1.0, layerThen / layerNow)) &&
+             quiet("mixer", layerThen - then, mixerBeside(std::min(then, now)));
+    };
+    if (calibration && calibration->aneUnits && quietGpu()) {
+      // Refusals count in a row: a split that serves clears them, another failure keeps the calibration.
+      AneFfnPrepared prepared;
+      if (const auto reason =
+              failure([&] { prepared = model.prepare(sharesOf(*calibration), rowsOf(*calibration), false); }))
+        return finished(Kind::Unavailable, "its remembered share's split was not prepared: " + *reason + "; " +
+                                               keep(refusal ? ane_ffn::refused(calibration) : *calibration));
+      if (quiet("check on the Neural Engine", calibration->verified, prepared.verified.milliseconds)) {
         if (Calibration served = *calibration; std::exchange(served.refusals, 0)) model.remember(maxAneUnits, served);
         take(prepared, *calibration);
-        return serve(std::move(prepared), *calibration, "", "set up as calibrated before, " + mixers);
+        return serve(std::move(prepared), *calibration, "", "set up as calibrated before" + readings);
       }
-      logLine("The Neural Engine FFN split's calibration was taken on a busier Mac (", mixers,
-              "); the start calibrates it again.");
     }
 
     ane_ffn::Timings timings = model.time(maxAneUnits);
@@ -406,7 +417,9 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     if (!least && !two) return noGain("no chunk of the Neural Engine split beats it by enough, " + timed);
     // The refusals recalled stay in the record until its split serves.
     Calibration made{within(chosen), least.value_or(0), chunks.gpu, calibration ? calibration->refusals : 0,
-                     within(two.value_or(0)), mixerBeside(chunks.gpu[1].milliseconds)};
+                     within(two.value_or(0)), mixerBeside(chunks.gpu[1].milliseconds),
+                     std::max(timings.low.alone, timings.gpuAlone),
+                     prepared.verified.milliseconds};
     if (unprepared)
       return finished(Kind::Unavailable, "its calibrated share's split was not prepared again: " + *unprepared + "; " +
                                              keep(refusal ? ane_ffn::refused(calibration, made) : made));

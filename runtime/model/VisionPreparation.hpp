@@ -7,6 +7,7 @@
 #include "model/GgufImage.hpp"
 #include "model/WeightSource.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -37,8 +38,9 @@ namespace splash::model::vision {
 // The name prefixes of a vision tower, its adapter and its projection in any family's checkpoint. No target's tensor
 // has one, which is how the installer tells the tower's shards from the target's.
 inline constexpr std::string_view kCheckpointPrefixes[] = {
-    "vision_tower.",         "model.visual.",           "model.vision_tower.", "visual.",
-    "model.vision_adapter.", "model.vision_projection.", "vision_adapter.",     "vision_projection."};
+    "vision_tower.",         "model.visual.",           "model.vision_tower.",   "visual.",
+    "model.vision_adapter.", "model.vision_projection.", "vision_adapter.",       "vision_projection.",
+    "multi_modal_projector.", "model.multi_modal_projector."};
 
 // A source tensor, named as in its file.
 struct Input {
@@ -50,6 +52,8 @@ struct Input {
   // then a little-endian bit string in column order.
   SourceTensor scale{}, minimum{};
   uint32_t group = 32;
+  // Interleaves the halves of each head of this many rows, as a checkpoint stores q and k. 0: as stored.
+  uint32_t splitHead = 0;
 };
 
 // A checkpoint's tower tensors by name; it records which were read.
@@ -84,8 +88,7 @@ struct Section {
   bool projection = false;
   uint32_t planeFormat = GGUF_FMT_COUNT;
   [[nodiscard]] bool quantizedPlanes() const noexcept { return planeFormat != GGUF_FMT_COUNT; }
-  // Checkpoint layouts only: interleaves each Q/K head's halves, transposes [frame, channel, pixel] patch columns.
-  uint32_t splitHead = 0;
+  // A checkpoint's: transposes [frame, channel, pixel] patch columns.
   bool frameChannelPatch = false;
   // The mmproj tensors it is written from; none for a zero bias.
   std::vector<std::string> tensors{};
@@ -125,8 +128,10 @@ struct PlannedSections {
   [[nodiscard]] Plan plan(uint32_t depth, uint32_t patchSize) const;
 };
 
-// Throws, naming it, for a tensor of a shape or format the tower does not take, or that it does not use.
-void bindPlannedSections(const GgufFile &gguf, std::span<const uint32_t> formats, Plan &plan);
+// Throws, naming it, for a tensor of a shape or format the tower does not take, or that it does not use, but for one
+// named `unread`.
+void bindPlannedSections(const GgufFile &gguf, std::span<const uint32_t> formats, Plan &plan,
+                         std::string_view unread = {});
 
 // Reads a tower's weights back, one section at a time in its plan's order. The plan must outlive it.
 class ImageReader {
@@ -146,9 +151,12 @@ private:
   std::map<std::string, std::vector<const Section *>, std::less<>> planes_;
 };
 
-// Throws, naming what differs. `typeKey`, the projector type's key, depends on the converter.
+// Throws, naming what differs. `typeKey`, the projector type's key, depends on the converter. A mean and a deviation a
+// channel, of pixels in [0, 1].
 void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::string_view projectorType,
-                         const ops::VisionLayout &layout, double epsilon);
+                         const ops::VisionLayout &layout, double epsilon,
+                         const std::array<double, 3> &mean = {0.5, 0.5, 0.5},
+                         const std::array<double, 3> &deviation = {0.5, 0.5, 0.5});
 
 // One line per section, with its load format and shape, for the image's record.
 [[nodiscard]] std::string imageFormats(const Plan &plan);

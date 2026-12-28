@@ -154,6 +154,7 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
 GGUF_COLUMN_PLAIN(gguf_column_a, EpNone, bfloat)
 GGUF_COLUMN_PLAIN(gguf_column_a_f32, EpNone, float)
 GGUF_COLUMN_PLAIN(gguf_column_l, EpHyperLow, bfloat)
+GGUF_COLUMN_PLAIN(gguf_column_c, EpClampedSquare, bfloat)
 kernel void gguf_column_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
                                 device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
                                 device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),

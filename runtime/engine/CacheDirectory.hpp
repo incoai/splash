@@ -30,9 +30,10 @@ public:
        std::chrono::milliseconds lockWait, const std::function<bool()> &cancelled = {});
   // Caches whose lock nobody holds, not even this process; oldest first. Those that cannot be read are left out.
   [[nodiscard]] static std::vector<Idle> idle(const std::filesystem::path &root) noexcept;
-  // Removes caches unused for staleAfter, except those locked by now. Failures are not reported.
-  static void removeStale(const std::vector<Idle> &caches, std::chrono::hours staleAfter) noexcept;
-  // Deletes only the cache's known files; false if someone holds the cache or has used it since.
+  // Removes caches unused for staleAfter, except those locked by now. Failures are not reported. Returns the bytes of
+  // those in plain text.
+  static uint64_t removeStale(const std::vector<Idle> &caches, std::chrono::hours staleAfter) noexcept;
+  // Deletes only the cache's known files; false if someone holds the cache or has used it since, or if a file stays.
   static bool remove(const Idle &cache) noexcept;
   ~CacheDirectory();
   CacheDirectory(const CacheDirectory &) = delete;
