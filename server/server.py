@@ -1497,6 +1497,7 @@ def main():
             sampling_defaults=_sampling_defaults(family, args),
             max_image_pixels=args.max_image_pixels,
             image_format=family.image_format,
+            vision_budget=args.vision_budget,
             video_format=video_format,
             engine_binary=args.binary,
             thinking_codec=ThinkingCodec(thinking_key),

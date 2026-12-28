@@ -1061,6 +1061,7 @@ def main_args(**overrides):
             "loop_adapter": None,
             "verify_rows": "auto",
             "max_image_pixels": images.MAX_PIXELS,
+            "vision_budget": "fixed",
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
             # The fewest a start admits beside the default lanes.

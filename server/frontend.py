@@ -20,6 +20,7 @@ from . import videos as video_input
 from .backend import Job, ReasoningRequest
 from .chat_format import REASONING_EFFORTS, known_effort, named_effort
 from .chat_messages import (
+    media_details,
     media_urls,
     normalize_messages,
     results_by_call,
@@ -156,12 +157,17 @@ def _head_tokens(messages, tools, tokens, openings):
     return 0 if end >= len(tokens) else end
 
 
+_DETAIL_NAMES = ("auto", "low", "high")
+_DETAIL_CODES = {"auto": 0, "low": 1, "high": 2}
+
+
 @dataclass(kw_only=True)
 class RenderedPrompt:
     text: str
     tokens: array
     images: list
     image_urls: list[str]
+    image_details: tuple[int, ...]
     image_positions: list[int]
     thinking: bool
     # Counted before images are expanded, which leaves it unchanged as they come earlier.
@@ -203,6 +209,7 @@ class Frontend:
         response_store,
         max_image_pixels=image_input.MAX_PIXELS,
         image_format=image_input.QWEN_IMAGES,
+        vision_budget="fixed",
         video_format=None,
         engine_binary=None,
         served_model_names=(),
@@ -274,7 +281,9 @@ class Frontend:
                 raise ValueError(f"invalid sampling default {name}={value!r}")
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
-        self.images = image_input.ImageCache(image_format.prepare, max_image_pixels)
+        self.images = image_input.ImageCache(
+            image_format.prepare, max_image_pixels, budget_mode=vision_budget
+        )
         # None where the model takes no video.
         if video_format is not None and chat_format.video_pad is None:
             raise ValueError("a format that takes video has a video placeholder")
@@ -371,15 +380,22 @@ class Frontend:
     def _prepare_images(self, messages, deadline, *, check_context=True):
         """Describe the images in the order the template renders them; their pixels are fetched later, on demand."""
         urls = media_urls(messages, "image_url")
-        if len(urls) > wire.MAX_IMAGE_SPANS:
+        details = media_details(messages, "image_url")
+        image_count = len(urls)
+        if image_count > wire.MAX_IMAGE_SPANS:
             raise ImageCountError()
         described = []
         tokens = 0
-        for url in urls:
+        adaptive = self.images._prepare is image_input.prepare_inkling
+        for url, detail in zip(urls, details, strict=True):
             # Decoding an image is slow, so check the deadline before each.
             remaining_request_time(deadline)
             try:
-                image = self.images.describe(url)
+                image = (
+                    self.images.describe(url, detail=detail, image_count=image_count)
+                    if adaptive
+                    else self.images.describe(url)
+                )
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
             tokens += image.tokens
@@ -421,9 +437,15 @@ class Frontend:
             prepared.append(video)
         return prepared
 
-    def _image_pixels(self, urls, index):
+    def _image_pixels(self, urls, details, index):
         """An image's pixels, which the engine asks for; decoded again if the cache dropped them."""
         try:
+            if self.images._prepare is image_input.prepare_inkling:
+                return self.images.prepare(
+                    urls[index],
+                    detail=_DETAIL_NAMES[details[index]],
+                    image_count=len(details),
+                ).pixels
             return self.images.prepare(urls[index]).pixels
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
@@ -521,10 +543,10 @@ class Frontend:
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans), tuple(sources)
 
-    def _span_pixels(self, urls, videos, sources, span):
+    def _span_pixels(self, urls, details, videos, sources, span):
         source = sources[span]
         if len(source) == 1:
-            return self._image_pixels(urls, source[0])
+            return self._image_pixels(urls, details, source[0])
         try:
             return videos.pixels(*source)
         except video_input.VideoError as error:
@@ -1021,6 +1043,9 @@ class Frontend:
             tokens=tokens,
             images=images,
             image_urls=media_urls(messages, "image_url"),
+            image_details=tuple(
+                _DETAIL_CODES[d] for d in media_details(messages, "image_url")
+            ),
             image_positions=positions,
             thinking=thinking,
             generation_prompt_tokens=generation_prompt_tokens,
@@ -1187,6 +1212,7 @@ class Frontend:
                 partial(
                     self._span_pixels,
                     rendered.image_urls,
+                    rendered.image_details,
                     video_input.RequestVideos(
                         self.videos, rendered.video_urls, rendered.videos, deadline
                     ),

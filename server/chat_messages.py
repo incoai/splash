@@ -46,6 +46,9 @@ def _text_content(content, apart=False):
     raise APIError(400, "message content must be text")
 
 
+VALID_IMAGE_DETAILS = ("auto", "low", "high")
+
+
 def media_urls(messages, kind):
     """The data URLs of the `kind` parts (image_url or video_url), in render order."""
     return [
@@ -57,10 +60,26 @@ def media_urls(messages, kind):
     ]
 
 
-def media_part(url, kind):
+def media_details(messages, kind):
+    """Detail hints ('auto', 'low', or 'high') of the `kind` parts, aligned with media_urls."""
+    return [
+        part[kind].get("detail", "auto")
+        if part[kind].get("detail") in VALID_IMAGE_DETAILS
+        else "auto"
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if part.get("type") == kind
+    ]
+
+
+def media_part(url, kind, detail=None):
     if not isinstance(url, str):
         raise APIError(400, f"invalid {kind.removesuffix('_url')} content part")
-    return {"type": kind, kind: {"url": url}}
+    payload = {"url": url}
+    if detail in VALID_IMAGE_DETAILS and detail != "auto":
+        payload["detail"] = detail
+    return {"type": kind, kind: payload}
 
 
 def media_content(parts, *, apart):
@@ -89,7 +108,12 @@ def _user_content(content, vision, apart, video):
             _require_vision("image", vision)
             image_url = part.get("image_url")
             url = image_url.get("url") if isinstance(image_url, dict) else image_url
-            parts.append(media_part(url, "image_url"))
+            detail = (
+                image_url.get("detail")
+                if isinstance(image_url, dict)
+                else part.get("detail")
+            )
+            parts.append(media_part(url, "image_url", detail))
         elif kind in TEXT_PARTS:
             parts.append({"type": "text", "text": _part_text(part)})
         elif kind == "file":
