@@ -1276,8 +1276,8 @@ int int8Experts(MetalBackend &backend) {
   }
   Buffers b = randomRows(backend, kMaximumRows, rng);
   // Routed gate and up, routed down, shared; the blocks of 256 inputs need whole ones.
-  std::vector<std::array<const char *, 3>> sets{{"af4g64", "af5g64", "af5g64"}, {"af3g64", "af4g64", "af4g64"},
-                                                {"iq4nl", "af5g64", "q80"}};
+  std::vector<std::array<const char *, 3>> sets{{"af4g64", "af5g64", "af5g64"}, {"af6g64", "af6g64", "af6g64"},
+                                                {"af3g64", "af4g64", "af4g64"}, {"iq4nl", "af5g64", "q80"}};
   if (kHidden % 256 == 0 && kIntermediate % 256 == 0)
     sets.insert(sets.end(), {{"q4k", "q5k", "q80"}, {"iq3xxs", "iq4xs", "iq2xxs"}, {"q5k", "q6k", "iq4xs"}});
   // Without a gate each pass takes int8 rows by its own format, and codes the intermediate where the down pass does.

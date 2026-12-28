@@ -33,6 +33,11 @@ inline uint prefill_int8_fifths(uint b) { return b | (b << 4); }
 inline uint prefill_int8_fifth(uint fifths, int odd) {
   return ((fifths << (4 - 2 * odd)) | (fifths << (19 - 2 * odd))) & 0x10101010u;
 }
+// The fifth and sixth bits of slots {0, 4, 1, 5}, or {2, 6, 3, 7} where `odd`, at bits 4..5 of each byte.
+inline uint prefill_int8_sixth(uint u, int odd) {
+  const uint v = u >> (4 * odd);
+  return ((v << 4) | (v << 18)) & 0x30303030u;
+}
 
 // Int8 rows in device memory. A row past `last` reads row `last`, which the tile never writes.
 struct Int8DeviceRows {
@@ -60,7 +65,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
   constexpr bool kAffine = quant_affine_format(F), kUniform = F == GGUF_FMT_Q4K_UNIFORM;
   constexpr int BITS = kUniform ? 4 : int(quant_affine_bits(F));
-  static_assert(BITS == 4 || (kAffine && BITS == 5), "codes of 4 bits, or an affine format's of 5");
+  static_assert(BITS == 4 || (kAffine && (BITS == 5 || BITS == 6)), "codes of 4 bits, or an affine format's of 5 or 6");
   constexpr uint T = QUANT_TILE_ROWS;
   const uint plane_groups32 = plane_input_size / 32, plane_units = plane_input_size / GGUF_PREFILL_INT8_GROUP;
   // Taken here rather than from get_multidimensional_index, which would load each element's scales alone.
@@ -87,7 +92,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const uint n_lane = column0 + coord.y;
   const ulong record = ulong(n_lane / T) * plane_groups32 * T + n_lane % T + ulong(cx >> 1) * T;
   device const uchar *wl0 = w0 + record * 16 + 8 * (cx & 1);
-  device const uchar *wl1 = w1 + record * 4 + 2 * (cx & 1);
+  device const uchar *wl1 = w1 + record * (BITS == 6 ? 8 : 4) + (BITS == 6 ? 4 : 2) * (cx & 1);
   // s and z as two bf16 in one uint.
   const uint n_run = column0 + coord.x;
   device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
@@ -152,9 +157,12 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     for (int q = 0; q < 4; ++q) {
       const int off = (q & 1) * 8 + (q >> 1) * 16;
       wv[q] = *((device const uint2 *)(wl0 + (g32 + off) * 16));
-      if (BITS == 5) {
+      if constexpr (BITS == 5) {
         const ushort b = *((device const ushort *)(wl1 + (g32 + off) * 4));
         hb[q] = uint2(prefill_int8_fifths(b & 0xFF), prefill_int8_fifths(b >> 8));
+      } else if constexpr (BITS == 6) {
+        const uint b = *((device const uint *)(wl1 + (g32 + off) * 8));
+        hb[q] = uint2(b & 0xFFFFu, b >> 16);
       }
     }
     Coefficients c;
@@ -165,7 +173,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-        if (BITS == 5) bits |= prefill_int8_fifth(hb[q][t >> 1], t & 1);
+        if constexpr (BITS == 5) bits |= prefill_int8_fifth(hb[q][t >> 1], t & 1);
+        else if constexpr (BITS == 6) bits |= prefill_int8_sixth(hb[q][t >> 1], t & 1);
         int8_put(ct_b, (q >> 1) * 8 + (q & 1) * 4, bits);
       }
       if constexpr (kUniform && !Early)

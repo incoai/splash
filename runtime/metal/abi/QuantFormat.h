@@ -260,7 +260,8 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 // X(format, name token, inputs one scale covers) of the int8 prefill tile: codes that a simdgroup reads from the
 // planes, those of them that are whole bytes, and codes that a threadgroup shares among its row tiles.
 #define QUANT_PREFILL_INT8_PLANE_FORMATS(X)                                                                         \
-  X(GGUF_FMT_AF4G64, af4g64, 64) X(GGUF_FMT_AF5G64, af5g64, 64) X(GGUF_FMT_Q4K_UNIFORM, q4ku, 256)
+  X(GGUF_FMT_AF4G64, af4g64, 64) X(GGUF_FMT_AF5G64, af5g64, 64) X(GGUF_FMT_AF6G64, af6g64, 64)                      \
+  X(GGUF_FMT_Q4K_UNIFORM, q4ku, 256)
 #define QUANT_PREFILL_INT8_BYTE_FORMATS(X) X(GGUF_FMT_AF8G64, af8g64, 64) X(GGUF_FMT_Q80, q80, 32)
 #define QUANT_PREFILL_INT8_STAGE_FORMATS(X)                                                                         \
   X(GGUF_FMT_IQ3XXS, iq3xxs, 32) X(GGUF_FMT_IQ3S, iq3s, 32) X(GGUF_FMT_IQ2XXS, iq2xxs, 32)                          \
@@ -292,7 +293,7 @@ inline constexpr uint32_t quant_prefill_int8_inputs(uint32_t format) {
 // The formats of MoE experts whose prefill passes take int8 rows. One scale for 16 inputs folds too often to gain; one
 // for 32 saves a down pass less than rounding its rows takes.
 inline constexpr bool quant_moe_int8_down_format(uint32_t format) {
-  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64;
+  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64 || format == GGUF_FMT_AF6G64;
 }
 inline constexpr bool quant_moe_int8_format(uint32_t format) {
   return quant_moe_int8_down_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_Q5K ||

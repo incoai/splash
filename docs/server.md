@@ -519,7 +519,7 @@ On M5 and later Macs `--activations auto` rounds activations to int8 in:
   a MoE model's experts;
 - attention over [INT8 KV](#kv-cache-precision), except Muse Glimmer's and Mistral 5's;
 - on an M5, decode steps and prompt chunks of up to 64 rows of Ternary-Bonsai;
-- every step of Muse Glimmer's INT4-Q4_K GGUF and MLX 4- and 5-bit files in
+- every step of Muse Glimmer's INT4-Q4_K GGUF and MLX 4-, 5- and 6-bit files in
   groups of 64.
 
 It also holds the residual streams of Qwen4-35B-A3B and Qwen3.8-Flash-Next in
