@@ -144,20 +144,6 @@ std::string qkNormKernel(std::string_view name, const CompiledAttention &compile
   return kernel;
 }
 
-kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences, const CommandRows &command,
-                             const AttentionRows &rows, SplashKvLayer layer = {}) {
-  kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
-                             .first_sequence = 0,
-                             .rows = rows.rows,
-                             .trees = rows.tree ? 1U : 0U,
-                             .last_rows = 0,
-                             .kv = layer,
-                             .sequence = {},
-                             .tile_sequence = {}};
-  for (size_t s = 0; s < sequences.size(); ++s) params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
-  return params;
-}
-
 metal::DispatchSize rowGroups(uint64_t groups, const CommandRows &command, size_t sequences) {
   return {groups, command.mostRows, sequences};
 }

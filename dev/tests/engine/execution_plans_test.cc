@@ -227,6 +227,10 @@ void decodeStepsRoundNoActivations() {
                        BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, 5120, 17408, {}, {}, {})}});
   MoeShape shape{2048, 128, 8, 768};
   shape.int8Routes = kInt8PassRoutesPerExpert;
+  const MoeShape ungated{.hiddenSize = 768, .experts = 512, .expertsPerToken = 10, .expertIntermediateSize = 4096,
+                         .router = MoeRouter::SigmoidNormalized, .sharedSlices = 0, .sharedGate = false,
+                         .int8Routes = kInt8UngatedRoutesPerExpert, .codedIntermediate = true, .selectionBias = true,
+                         .activation = ExpertActivation::ClampedSquare};
   const UnitFormats rotated{.segments = {.decodeInt8Takes = true, .weightBits16 = 34}, .rotated = true};
   for (uint32_t family : {10U, 11U}) {
     const ExecutionPlans plans(device(family), Int8Activations::On), bf16(device(family), Int8Activations::Off);
@@ -236,10 +240,33 @@ void decodeStepsRoundNoActivations() {
                     plans.decodeLinear().plan(af4, rows, epilogue).configuration() ==
                         bf16.linear().plan(af4, rows, epilogue).configuration(),
                 "a decode step's projection took the int8 prefill tile, or a chunk's did not");
-      require(plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).configuration().int8Passes == (rows >= 96) &&
-                  !plans.moe(shape, kRouterFormat, rows, StepKind::Decode).configuration().int8Passes,
-              "a decode step's MoE plan took the int8 passes, or a chunk's did not");
+      for (const auto &[experts, from] : {std::pair{shape, 96u}, std::pair{ungated, 128u}}) {
+        const auto int8 = [&](StepKind step) {
+          return plans.moe(experts, kRouterFormat, rows, step).configuration().int8Passes;
+        };
+        require(int8(StepKind::Prefill) == (rows >= from) && !int8(StepKind::Decode),
+                "a decode step's MoE plan took the int8 passes, or a chunk's did not");
+      }
+      // Codes and a fp32 scale for each 256 of them, not bf16 values.
+      const MoePlan coded = plans.moe(ungated, kRouterFormat, rows, StepKind::Prefill);
+      const uint64_t values = uint64_t{rows} * 10 * 4096, codes = values + values / MOE_INT8_BLOCK * sizeof(MoeInt8Block);
+      require(rows < 128 || coded.workspace().expertIntermediateBytes == codes,
+              "a chunk whose experts all take int8 rows holds more than their intermediate's codes");
     }
+    MoeShape narrow = ungated;
+    narrow.expertIntermediateSize = 1024;
+    const MoeConfig busy = plans.moe(narrow, kRouterFormat, 4096, StepKind::Prefill).configuration();
+    require(busy.int8Passes && busy.downColumnTiles == 1,
+            "the int8 down pass without a gate runs several column tiles in a threadgroup");
+    MoeShape wide = narrow;
+    wide.hiddenSize = 8192;
+    wide.expertsPerToken = 256;
+    const MoeConfig parted = plans.moe(wide, kRouterFormat, MOE_PARTED_DOWN_ROWS, StepKind::Decode).configuration();
+    require(parted.partedDown && parted.downColumnTiles == 1,
+            "a parted down pass runs several column tiles in a threadgroup");
+    narrow.expertIntermediateSize = 1024 + 128;
+    require(!plans.moe(narrow, kRouterFormat, 4096, StepKind::Prefill).configuration().int8Passes,
+            "ungated experts of other than whole int8 blocks took int8 rows");
     bool decodeInt8 = false;
     for (const uint32_t rows : {16U, 32U, 64U}) {
       const LinearWorkload w{{6144, 5120}, rows};
@@ -530,7 +557,7 @@ void precisionLineNamesWhatThePlansSelect() {
       const auto variants = model.relativeAttention();
       const std::vector<RelativeAttentionVariant> relative(variants.begin(), variants.end());
       std::vector<AttentionVariant> paged;
-      for (uint32_t a = 0; relative.empty() && a < model.kvLayout().attentionLayers; ++a) {
+      for (uint32_t a = 0; test::attendsPages(model) && a < model.kvLayout().attentionLayers; ++a) {
         const AttentionVariant v{.rotated = a >= 64 || !(model.unrotatedLayers >> a & 1),
                                  .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0,
                                  .selectedBlocks = model.indexerTopBlocks};

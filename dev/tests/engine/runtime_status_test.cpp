@@ -437,8 +437,8 @@ void testCleanRuntimeStatus(const char *goldenPath) {
     require(rotatedStatus.find("\"format\":\"" + std::string(kv::formatName(format)) + "\"") != std::string::npos &&
                 rotatedStatus.find("\"quantization\":\"" + std::string(quantization) + "\"") != std::string::npos &&
                 rotatedStatus.find("\"scale_type\":\"float32\"") != std::string::npos &&
-                rotatedStatus.find("\"dtype\":\"" +
-                                   std::string(kv::storageFormatName(format, false)) + "\"") != std::string::npos,
+                rotatedStatus.find("\"dtype\":\"" + std::string(rotated.identity.kvLayout.storageName()) + "\"") !=
+                    std::string::npos,
             "a rotated KV format's cache identity does not name its storage");
   }
   StatusInputs q4 = status;
@@ -552,6 +552,7 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   // An SSD cache the start asked for that its volume left off says why.
   resident.sample.engine.resources.kvTier.offReason =
       "1.3 GiB available on /System/Volumes/Data is too little beyond the 10.0 GiB it keeps free";
+  resident.sample.engine.resources.kvTier.plainDeletedBytes = 12400000000;
   resident.sample.metalHealthy = false;
   resident.sample.metalFailureReason = "command buffer \"decode\" failed:\n\tGPU timeout";
   resident.sample.pipelinesCreatedWhileServing = 2;
@@ -1159,7 +1160,7 @@ void testNoticesCarryTheTime() {
             " s (first line\nsecond line)");
   });
   require(std::regex_match(notice,
-                           std::regex("[0-9]{2}:[0-9]{2}:[0-9]{2} Weights restored in "
+                           std::regex("[0-9]{4}(-[0-9]{2}){2} [0-9]{2}(:[0-9]{2}){2} Weights restored in "
                                       "1\\.50 s \\(first line second line\\)\n")),
           "a notice did not carry the time on one line: " + notice);
 }

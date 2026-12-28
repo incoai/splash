@@ -609,25 +609,25 @@ void hyperNorms(Golden &golden, const std::string &name, const ExecutionPlans &p
 // Of bf16 and Q8_0 weights, from a 2x2 grid to the most patches.
 void denseProjections(Golden &golden, const std::string &name, const DeviceCapabilities &d, Pipelines *library) {
   struct Shape final {
-    uint32_t outputs, inputs;
+    uint32_t outputs;
     DenseEpilogue epilogue;
     const char *name;
   };
-  constexpr Shape kShapes[] = {{1024, 1280, DenseEpilogue::Residual, "patch"},
-                               {3072, 1024, DenseEpilogue::None, "qkv"},
-                               {1024, 1024, DenseEpilogue::ScaledResidual, "out"},
-                               {4096, 1024, DenseEpilogue::GeluErf, "up"},
-                               {1024, 4096, DenseEpilogue::ScaledResidual, "down"},
-                               {4096, 4096, DenseEpilogue::GeluErf, "merger-up"},
-                               {2304, 4096, DenseEpilogue::None, "merger-down"},
-                               {1024, 1024, DenseEpilogue::GeluTanh, "gelu-tanh"}};
+  constexpr Shape kShapes[] = {{1024, DenseEpilogue::Residual, "patch"},
+                               {3072, DenseEpilogue::None, "qkv"},
+                               {1024, DenseEpilogue::ScaledResidual, "out"},
+                               {4096, DenseEpilogue::GeluErf, "up"},
+                               {1024, DenseEpilogue::ScaledResidual, "down"},
+                               {4096, DenseEpilogue::GeluErf, "merger-up"},
+                               {2304, DenseEpilogue::None, "merger-down"},
+                               {1024, DenseEpilogue::GeluTanh, "gelu-tanh"}};
   const DenseLinear dense(d);
   for (const uint32_t format : {QuantizedSegment::kFloat32, GGUF_FMT_Q80}) {
     const std::string group = format == GGUF_FMT_Q80 ? "q80" : "bf16";
     Group &lines = golden.group(name, "dense-projection", group);
     for (const Shape &shape : kShapes)
       for (const uint32_t rows : {1U, 5U, 17U, 64U, 65U, 101U, 257U, 1025U, 4097U, 16385U}) {
-        const std::string kernel = dense.kernel(rows, shape.outputs, shape.inputs, shape.epilogue, format);
+        const std::string kernel = dense.kernel(rows, shape.outputs, shape.epilogue, format);
         const std::string line = std::string(shape.name) + " " + std::to_string(rows) + ": " + kernel;
         lines.add(line);
         if (library) library->kernel(name + " dense " + group + " " + line, kernel);
@@ -672,15 +672,15 @@ std::vector<MoeFormatSet> moeFormatSets() {
   return sets;
 }
 
-// A block without a shared expert has no shared segments, as a loaded one.
+// A block without a shared expert or gates has no segments of them, as a loaded one.
 std::vector<BlockMoeWeights> moeBlocks(const MoeShape &shape, const MoeFormatSet &set) {
   const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
   const uint32_t sharedN = n * shape.sharedSlices;
   std::vector<BlockMoeWeights> blocks;
   for (const BlockFormats &f : set.blocks) {
     BlockMoeWeights block;
-    block.router = QuantizedSegment::rows(f.router, shape.experts, h, {});
-    block.gate.routed = segment(f.gate, slots * n, h);
+    block.router = QuantizedSegment::rows(f.router, shape.experts, shape.routerInputs(), {});
+    if (shape.gated()) block.gate.routed = segment(f.gate, slots * n, h);
     block.up.routed = segment(f.up, slots * n, h);
     block.down.routed = segment(f.down, slots * h, n);
     if (shape.sharedSlices) {
@@ -702,7 +702,8 @@ uint32_t takeFormats(MoeShape &shape, const std::vector<BlockMoeWeights> &blocks
   return moeRouterFormat(pointers);
 }
 
-// On Apple9 a step of at most MOE_NARROW_ROWS rows reads them in place, one of 9 to 16 gathers them onto 8-row tiles.
+// On Apple9 a step of at most MOE_NARROW_ROWS rows reads them in place, one of 9 to 16 gathers them onto 8-row tiles,
+// as experts without a gate do at any rows.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     if (family != 9) continue;
@@ -713,7 +714,7 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-          test::require(plan.narrow() == (rows <= MOE_NARROW_ROWS) && plan.tileRows() == 8,
+          test::require(plan.narrow() == (shape.gated() && rows <= MOE_NARROW_ROWS) && plan.tileRows() == 8,
                         std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
                             (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                             std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
@@ -724,14 +725,13 @@ void narrowMoeSteps() {
 }
 
 // On Apple9 a decode step of up to 64 rows (32 on 8-row tiles) chains its expert passes, elsewhere any step up to
-// matrixChainedRows or gridChainedRows.
+// matrixChainedRows or gridChainedRows. Ungated experts never do: on the matrix tile their down passes of
+// partedDownFromRows to MOE_PARTED_DOWN_ROWS rows are parted.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
     const MoeCalibration &moe = plans.calibration().moe;
-    model::forEachFamily([&](const auto &f) {
-      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
-      MoeShape shape = f.moeBlockShape();
+    const auto check = [&](const std::string &name, MoeShape shape) {
       for (const bool grid : {false, true}) {
         shape.gridLookupExperts = grid;
         const uint32_t most = family < 10 ? kMaximumDecodeTileRows : grid ? moe.gridChainedRows : moe.matrixChainedRows;
@@ -739,17 +739,33 @@ void chainedMoeSteps() {
           for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
             const bool chains =
-                rows <= most && (family >= 10 || (step == StepKind::Decode &&
+                shape.gated() && rows <= most && (family >= 10 || (step == StepKind::Decode &&
                                                   (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
+            test::require(c.partedDown == (!shape.gated() && family >= 10 && rows >= moe.partedDownFromRows &&
+                                           rows <= MOE_PARTED_DOWN_ROWS),
+                          name + ": a down pass of " + std::to_string(rows) + " rows is " +
+                              (c.partedDown ? "parted" : "whole"));
             test::require(c.chainedPasses == chains,
-                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
+                          std::to_string(family) + "," + std::to_string(cores) + " " + name + ": a " +
                               (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                               std::to_string(rows) + " rows of " + (grid ? "grid lookup" : "other") + " experts on " +
                               std::to_string(unsigned(c.expertTile)) + "-row tiles runs its passes " +
                               (c.chainedPasses ? "chained" : "apart"));
           }
       }
+    };
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind == model::QwenFfnKind::SparseMoe) check(std::string(f.family), f.moeBlockShape());
     });
+    check("ungated", {.hiddenSize = 768,
+                      .experts = 512,
+                      .expertsPerToken = 10,
+                      .expertIntermediateSize = 4096,
+                      .router = MoeRouter::SigmoidNormalized,
+                      .sharedSlices = 0,
+                      .sharedGate = false,
+                      .selectionBias = true,
+                      .activation = ExpertActivation::ClampedSquare});
   }
 }
 
@@ -807,7 +823,8 @@ std::string describe(const MoePlan &plan) {
   line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.router.tile)
        << (c.router.rowsFirst ? " rows-first" : "") << " int8 " << c.int8Passes << " narrow " << plan.narrow()
        << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "")
-       << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "") << " tiles "
+       << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "")
+       << (c.partedDown ? " parted" : "") << " tiles "
        << plan.maximumTiles() << " workspace";
   for (const auto field : kMoeWorkspaceFields) line << " " << plan.workspace().*field;
   return line.str();
@@ -955,7 +972,7 @@ template <class Family> std::vector<RelativeAttentionVariant> relativeVariants(c
 // None for a family whose layers attend through relative attention.
 template <class Family> std::vector<AttentionVariant> attentionVariants(const Family &family) {
   std::vector<AttentionVariant> variants;
-  if (!family.relativeAttention().empty()) return variants;
+  if (!test::attendsPages(family)) return variants;
   const kv::Layout base = family.kvLayout();
   for (uint32_t a = 0; a < base.attentionLayers; ++a) {
     const AttentionVariant v{.rotated = a >= 64 || !(family.unrotatedLayers >> a & 1),
@@ -975,7 +992,7 @@ std::vector<uint32_t> verifyHistories(uint32_t lanes, uint32_t history) {
 
 void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
   model::forEachFamily([&](const auto &family) {
-    if (!family.relativeAttention().empty()) return;
+    if (!test::attendsPages(family)) return;
     const std::string f(family.family);
     const std::vector<AttentionVariant> variants = attentionVariants(family);
     const kv::Layout base = family.kvLayout();
@@ -1351,7 +1368,8 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("moe experts " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) {
                 const MoeConfig c = config(rows);
-                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles};
+                return std::tuple{c.expertTile,    c.int8Passes,      c.matrixTile,
+                                  c.chainedPasses, c.downColumnTiles, c.partedDown};
               },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,

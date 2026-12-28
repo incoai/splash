@@ -80,7 +80,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
                                         moe->second, rows)
                             : MoeConfig{};
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles, c.trellisWide};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles, c.partedDown,
+                      c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {

@@ -4,6 +4,7 @@
 #include "StderrLine.hpp"
 #include "model/Crc32c.hpp"
 
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@ struct SlotFile::Backing {
   std::string path;
   uint64_t slotBytes = 0;
   std::shared_ptr<DiskBudget> budget;
+  SlotKey key = randomBytes<SlotKey>();
   std::atomic<bool> failed{false};
   std::vector<uint64_t> segmentEnds;
   std::function<bool()> deferWrites;
@@ -77,9 +79,11 @@ struct SlotFile::Backing {
     return segmentEnds.empty() ? payloadBytes : segmentEnds[index];
   }
 
-  // Both count what moved in the budget's totals.
-  bool load(std::span<std::byte> chunk, off_t offset) const noexcept;
-  bool store(std::span<const std::byte> chunk, off_t offset) const noexcept;
+  // Move a chunk that starts `offset` bytes into the slot; what moved counts in the budget's totals.
+  bool load(const Slot &slot, uint64_t offset, std::span<std::byte> chunk) const noexcept;
+  // The chunk may be the start of `buffer`, which holds what goes to the file.
+  bool store(const Slot &slot, uint64_t offset, std::span<const std::byte> chunk,
+             std::span<std::byte> buffer) const noexcept;
 
   // Counts the slot's blocks, unless a failed punch left it counted.
   void back(uint64_t index) {
@@ -203,7 +207,7 @@ uint64_t totalBytes(const std::vector<Span> &spans) {
   return total;
 }
 
-// Whether the file can move the span without the worker's buffer.
+// Whether the span moves as it lies, not gathered with others in the worker's buffer.
 template <typename Span>
 bool direct(Span span) noexcept {
   return span.size() >= kChunkBytes &&
@@ -217,7 +221,7 @@ public:
     settle();
   }
   [[nodiscard]] bool done() const noexcept { return !left_; }
-  // Empty when the rest of the current span needs the buffer.
+  // Empty when the rest of the current span has to be gathered.
   [[nodiscard]] Span directRun() const noexcept {
     if (span_ == spans_.size()) return {};
     const Span rest = spans_[span_].subspan(offset_);
@@ -275,6 +279,21 @@ bool moveChunk(Span chunk, off_t offset, Io io) {
   return true;
 }
 
+// Whether `move(begin, bytes)` succeeded for every part, on several cores: one that mostly waits for the drive is
+// clocked too low to encipher at its pace.
+template <typename Move> bool inParts(size_t bytes, const Move &move) noexcept {
+  constexpr size_t kPartBytes = 128 << 10;
+  std::atomic<bool> moved{true};
+  std::atomic<bool> *const all = &moved;
+  const Move *const each = &move;
+  ::dispatch_apply((bytes + kPartBytes - 1) / kPartBytes, DISPATCH_APPLY_AUTO, ^(size_t part) {
+    const size_t begin = part * kPartBytes;
+    if (!(*each)(begin, std::min(kPartBytes, bytes - begin)))
+      all->store(false, std::memory_order_relaxed);
+  });
+  return moved.load(std::memory_order_relaxed);
+}
+
 bool writeAll(int descriptor, std::span<const std::byte> bytes, off_t offset) {
   return moveChunk(bytes, offset, [descriptor](const std::byte *data, size_t size, off_t at) {
     return ::pwrite(descriptor, data, size, at);
@@ -287,12 +306,10 @@ bool readAll(int descriptor, std::span<std::byte> bytes, off_t offset) {
   });
 }
 
-// The record file is a header, then one record per slot: RecordHead, the checksums of further segments, the label and a
-// CRC-32C of all that. An all-zero record is a free slot.
+// The record file is a header, then one record per slot: a nonce and, enciphered under it, RecordHead, the segments'
+// checksums, the label, a CRC-32C of all that and zeros. An all-zero record is a free slot.
 constexpr char kRecordsMagic[8] = {'S', 'P', 'L', 'A', 'S', 'H', 'S', 'F'};
-constexpr uint32_t kRecordsVersion = 1;
-// Its header also names the segments, after the tag.
-constexpr uint32_t kSegmentedRecordsVersion = 2;
+constexpr uint32_t kRecordsVersion = 3;
 constexpr off_t kRecordsHeaderBytes = 4096;
 constexpr uint32_t kRecordMagic = 0x53524543;
 
@@ -307,7 +324,7 @@ struct RecordsHeader final {
 
 struct RecordHead final {
   uint32_t magic;
-  uint32_t firstChecksum;
+  SlotNonce nonce;
   uint64_t payloadBytes;
 };
 
@@ -318,7 +335,7 @@ struct SegmentRun final {
 
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::is_trivially_copyable_v<RecordsHeader> && sizeof(RecordsHeader) == 32);
-static_assert(std::is_trivially_copyable_v<RecordHead> && sizeof(RecordHead) == 16);
+static_assert(std::is_trivially_copyable_v<RecordHead> && sizeof(RecordHead) == 24);
 static_assert(std::is_trivially_copyable_v<SegmentRun> && sizeof(SegmentRun) == 16);
 
 // The header, the tag and the segment runs; its checksum covers all of them.
@@ -336,7 +353,7 @@ std::vector<std::byte> recordsHeader(uint64_t slotBytes, uint32_t labelBytes,
     throw std::invalid_argument("slot file tag is too long");
   RecordsHeader header{};
   std::memcpy(header.magic, kRecordsMagic, sizeof(header.magic));
-  header.version = segmentEnds.empty() ? kRecordsVersion : kSegmentedRecordsVersion;
+  header.version = kRecordsVersion;
   header.labelBytes = labelBytes;
   header.slotBytes = slotBytes;
   header.tagBytes = static_cast<uint32_t>(tag.size() + named.size());
@@ -351,8 +368,8 @@ std::vector<std::byte> recordsHeader(uint64_t slotBytes, uint32_t labelBytes,
 
 uint64_t recordBytesFor(uint32_t labelBytes, size_t segments) noexcept {
   constexpr uint64_t alignment = 64;
-  const uint64_t bytes = sizeof(RecordHead) + (segments - 1) * sizeof(uint32_t) + uint64_t{labelBytes} +
-                         sizeof(uint32_t);
+  const uint64_t bytes = sizeof(SlotNonce) + sizeof(RecordHead) + segments * sizeof(uint32_t) +
+                         uint64_t{labelBytes} + sizeof(uint32_t);
   return (bytes + alignment - 1) / alignment * alignment;
 }
 
@@ -360,44 +377,51 @@ off_t recordOffset(uint64_t index, uint64_t recordBytes) {
   return kRecordsHeaderBytes + static_cast<off_t>(index * recordBytes);
 }
 
-std::vector<std::byte> encodeRecord(uint64_t recordBytes, uint64_t payloadBytes,
-                                    std::span<const uint32_t> checksums,
-                                    std::span<const std::byte> label) {
+// Empty without memory for the cipher.
+std::vector<std::byte> encodeRecord(const SlotKey &key, uint64_t recordBytes, const SlotRecord &slot) {
   std::vector<std::byte> record(recordBytes);
-  const RecordHead head{kRecordMagic, checksums.front(), payloadBytes};
+  const auto nonce = randomBytes<SlotNonce>();
+  const RecordHead head{kRecordMagic, slot.nonce, slot.payloadBytes};
+  std::ranges::copy(nonce, record.begin());
+  const auto rest = std::span(record).subspan(nonce.size());
   size_t written = 0;
   const auto append = [&](std::span<const std::byte> bytes) {
-    std::ranges::copy(bytes, std::span(record).subspan(written).begin());
+    std::ranges::copy(bytes, rest.subspan(written).begin());
     written += bytes.size();
   };
   append(std::as_bytes(std::span(&head, 1)));
-  append(std::as_bytes(checksums.subspan(1)));
-  append(label);
-  const uint32_t checksum = crc32c(std::span(record).first(written));
+  append(std::as_bytes(std::span(slot.checksums)));
+  append(slot.label);
+  const uint32_t checksum = crc32c(rest.first(written));
   append(std::as_bytes(std::span(&checksum, 1)));
-  return record;
+  return applyCipher(key, nonce, 0, rest, rest.data()) ? record : std::vector<std::byte>{};
 }
 
-// Nothing for a free index or a damaged record. `segmentedBytes` is the exact payload size, or zero for up to a slot.
-std::optional<SlotRecord> decodeRecord(std::span<const std::byte> record, uint32_t index,
+// Nothing for a free index, a damaged record or one under another key. Deciphers in place. `segmentedBytes` is the
+// exact payload size, or zero for up to a slot.
+std::optional<SlotRecord> decodeRecord(const SlotKey &key, std::span<std::byte> record, uint32_t index,
                                        uint32_t labelBytes, size_t segments, uint64_t slotBytes,
                                        uint64_t segmentedBytes) {
+  SlotNonce nonce;
+  std::memcpy(nonce.data(), record.data(), nonce.size());
+  const auto rest = record.subspan(nonce.size());
+  if (!applyCipher(key, nonce, 0, rest, rest.data()))
+    return std::nullopt;
   RecordHead head;
-  std::memcpy(&head, record.data(), sizeof(head));
+  std::memcpy(&head, rest.data(), sizeof(head));
   if (head.magic != kRecordMagic || !head.payloadBytes || head.payloadBytes > slotBytes ||
       (segmentedBytes && head.payloadBytes != segmentedBytes))
     return std::nullopt;
-  const size_t rest = (segments - 1) * sizeof(uint32_t);
-  const size_t covered = sizeof(head) + rest + labelBytes;
-  uint32_t checksum;
-  std::memcpy(&checksum, record.data() + covered, sizeof(checksum));
-  if (checksum != crc32c(record.first(covered)))
-    return std::nullopt;
   std::vector<uint32_t> checksums(segments);
-  checksums.front() = head.firstChecksum;
-  std::memcpy(checksums.data() + 1, record.data() + sizeof(head), rest);
-  const auto label = record.subspan(sizeof(head) + rest, labelBytes);
-  return SlotRecord{index, head.payloadBytes, std::move(checksums), {label.begin(), label.end()}};
+  const auto sums = rest.subspan(sizeof(head), std::as_bytes(std::span(checksums)).size());
+  const auto label = rest.subspan(sizeof(head) + sums.size(), labelBytes);
+  const size_t covered = sizeof(head) + sums.size() + label.size();
+  uint32_t checksum;
+  std::memcpy(&checksum, rest.data() + covered, sizeof(checksum));
+  if (checksum != crc32c(rest.first(covered)))
+    return std::nullopt;
+  std::memcpy(checksums.data(), sums.data(), sums.size());
+  return SlotRecord{index, head.payloadBytes, std::move(checksums), {label.begin(), label.end()}, head.nonce};
 }
 
 // The CRC-32C of each segment of a payload whose bytes are added in order.
@@ -449,18 +473,28 @@ uint64_t fileBytes(int descriptor, const char *what) {
 }
 } // namespace
 
-bool SlotFile::Backing::load(std::span<std::byte> chunk, off_t offset) const noexcept {
-  const ReadsInFlight::Read listed(path, static_cast<uint64_t>(offset), chunk.size());
-  return moveChunk(chunk, offset, [this](std::byte *data, size_t bytes, off_t at) {
+bool SlotFile::Backing::load(const Slot &slot, uint64_t offset, std::span<std::byte> chunk) const noexcept {
+  const off_t start = slotOffset(slot.index_, slotBytes) + static_cast<off_t>(offset);
+  const ReadsInFlight::Read listed(path, static_cast<uint64_t>(start), chunk.size());
+  return moveChunk(chunk, start, [this](std::byte *data, size_t bytes, off_t at) {
     const auto count = ::pread(descriptor, data, bytes, at);
     if (count > 0)
       budget->read_.fetch_add(count, std::memory_order_relaxed);
     return count;
-  });
+  }) && applyCipher(key, slot.nonce_, offset, chunk, chunk.data());
 }
 
-bool SlotFile::Backing::store(std::span<const std::byte> chunk, off_t offset) const noexcept {
-  return moveChunk(chunk, offset, [this](const std::byte *data, size_t bytes, off_t at) {
+bool SlotFile::Backing::store(const Slot &slot, uint64_t offset, std::span<const std::byte> chunk,
+                              std::span<std::byte> buffer) const noexcept {
+  if (!inParts(chunk.size(), [&](size_t begin, size_t bytes) {
+        return applyCipher(key, slot.nonce_, offset + begin, chunk.subspan(begin, bytes), buffer.data() + begin);
+      })) {
+    errno = ENOMEM;
+    return false;
+  }
+  const std::span<const std::byte> enciphered = buffer.first(chunk.size());
+  return moveChunk(enciphered, slotOffset(slot.index_, slotBytes) + static_cast<off_t>(offset),
+                   [this](const std::byte *data, size_t bytes, off_t at) {
     const auto count = ::pwrite(descriptor, data, bytes, at);
     if (count > 0)
       budget->written_.fetch_add(count, std::memory_order_relaxed);
@@ -539,6 +573,7 @@ void SlotFile::open(const Persistence &persistence) {
   if (!persistence.labelBytes)
     throw std::invalid_argument("a persistent slot file needs a label size");
   backing.persistent = true;
+  backing.key = persistence.key;
   backing.labelBytes = persistence.labelBytes;
   backing.recordBytes = recordBytesFor(persistence.labelBytes, backing.segments());
   backing.clearedRecord.assign(backing.recordBytes, std::byte{0});
@@ -573,7 +608,7 @@ void SlotFile::open(const Persistence &persistence) {
   CutShort cut{.path = backing.path, .fileBytes = slotFileBytes};
   for (uint64_t index = 0; index < recorded; ++index) {
     const auto record = std::span(records).subspan(index * backing.recordBytes, backing.recordBytes);
-    auto slot = decodeRecord(record, static_cast<uint32_t>(index), backing.labelBytes, backing.segments(),
+    auto slot = decodeRecord(backing.key, record, static_cast<uint32_t>(index), backing.labelBytes, backing.segments(),
                              backing.slotBytes, backing.segmentEnds.empty() ? 0 : backing.segmentEnds.back());
     if (!slot)
       continue;
@@ -695,6 +730,7 @@ std::shared_ptr<SlotFile::Slot> SlotFile::adopt(const SlotRecord &record) {
   slot->backing_ = backing_;
   slot->index_ = record.index;
   slot->payloadBytes_ = record.payloadBytes;
+  slot->nonce_ = record.nonce;
   slot->checksums_ = record.checksums;
   slot->verify_.store(true, std::memory_order_relaxed);
   slot->written_.store(true, std::memory_order_relaxed);
@@ -758,10 +794,9 @@ void SlotFile::label(std::shared_ptr<Slot> slot, std::vector<std::byte> label) {
       [slot, label = std::move(label)](std::span<std::byte>, const std::atomic<bool> &) {
         const Backing &backing = *slot->backing_;
         if (!slot->written_.load(std::memory_order_relaxed)) return false;
-        return writeAll(backing.records,
-                        encodeRecord(backing.recordBytes, slot->payloadBytes_,
-                                     slot->checksums_, label),
-                        recordOffset(slot->index_, backing.recordBytes));
+        const auto record = encodeRecord(backing.key, backing.recordBytes,
+                                         {slot->index_, slot->payloadBytes_, slot->checksums_, label, slot->nonce_});
+        return !record.empty() && writeAll(backing.records, record, recordOffset(slot->index_, backing.recordBytes));
       },
       {}));
 }
@@ -875,7 +910,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
   auto operation = submit([slot, source = std::move(source), payloadBytes](std::span<std::byte> buffer,
                                                                           const std::atomic<bool> &cancelled) {
     Backing &backing = *slot->backing_;
-    const off_t start = slotOffset(slot->index_, backing.slotBytes);
+    const uint64_t start = uint64_t{slot->index_} * backing.slotBytes;
     // A chunk waits, for a bounded time, while a decode step's reads run, unless a read of this file waits behind it.
     const auto deferred = [&backing] {
       return !backing.queuedReads.load(std::memory_order_relaxed) && backing.deferWrites();
@@ -892,6 +927,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
     };
     slot->written_.store(false, std::memory_order_relaxed);
     slot->verify_.store(false, std::memory_order_relaxed);
+    slot->nonce_ = randomBytes<SlotNonce>();
     std::optional<SegmentChecksums> checksums;
     if (backing.persistent)
       checksums.emplace(backing.segmentEnds);
@@ -921,7 +957,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
         chunk = gathered;
       }
       defer();
-      if (!backing.store(chunk, start + static_cast<off_t>(done))) {
+      if (!backing.store(*slot, done, chunk, buffer)) {
         // A full volume may have room again later, so only other errors stop the file.
         if (errno == ENOSPC || errno == EDQUOT)
           backing.budget->reportFull();
@@ -931,7 +967,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
         }
         return false;
       }
-      backing.stored(static_cast<uint64_t>(start) + done, chunk.size());
+      backing.stored(start + done, chunk.size());
       done += chunk.size();
     }
     slot->payloadBytes_ = payloadBytes;
@@ -960,23 +996,27 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
     std::optional<SegmentChecksums> checksums;
     if (verify)
       checksums.emplace(backing.segmentEnds);
-    const off_t start = slotOffset(slot->index_, backing.slotBytes);
     Pieces pieces(destination);
-    for (uint64_t done = 0; !pieces.done();) {
-      if (cancelled.load(std::memory_order_relaxed)) return false;
-      const off_t offset = start + static_cast<off_t>(done);
+    uint64_t done = 0;
+    const auto load = [&](std::span<std::byte> chunk) {
+      return inParts(chunk.size(), [&](size_t begin, size_t size) {
+        return !cancelled.load(std::memory_order_relaxed) &&
+               backing.load(*slot, done + begin, chunk.subspan(begin, size));
+      });
+    };
+    while (!pieces.done()) {
       if (const auto run = pieces.directRun(); !run.empty()) {
-        const auto chunk = run.first(kChunkBytes);
-        if (!backing.load(chunk, offset)) return false;
+        const auto chunk = run.first(run.size() / kChunkBytes * kChunkBytes);
+        if (!load(chunk)) return false;
         if (checksums)
           checksums->add(chunk);
-        pieces.skip(kChunkBytes);
-        done += kChunkBytes;
+        pieces.skip(chunk.size());
+        done += chunk.size();
         continue;
       }
       const auto chunk = buffer.first(
           pieces.gatherBytes(std::min<uint64_t>(buffer.size(), stored - done)));
-      if (!backing.load(chunk, offset)) return false;
+      if (!load(chunk)) return false;
       size_t used = 0;
       for (auto piece = pieces.next(chunk.size()); !piece.empty();
            piece = pieces.next(chunk.size() - used)) {
@@ -1020,8 +1060,7 @@ std::optional<std::span<const std::byte>> SlotFile::readAt(const Slot &slot, uin
   const uint64_t to = (end + unit - 1) / unit * unit;
   if (reinterpret_cast<std::uintptr_t>(buffer.data()) % unit || buffer.size() < to - from)
     return std::nullopt;
-  const off_t at = slotOffset(slot.index_, backing.slotBytes) + static_cast<off_t>(from);
-  if (!backing.load(buffer.first(to - from), at))
+  if (!backing.load(slot, from, buffer.first(to - from)))
     return std::nullopt;
   for (size_t index = first; verify && index <= last; ++index) {
     const uint64_t start = backing.segmentStart(index);

@@ -54,11 +54,14 @@ struct CommittedState final {
 // The rows the lane's latest step accepted, which wait on its tape for the next step to fold them in, layer by layer.
 inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states, uint32_t lane) {
   const model::GdnStateLayout &layout = states.layout().target;
-  const uint32_t convolution = layout.convolutionChannels, kv = layout.tapeKvWidth(), heads = layout.recurrentGroups;
-  const std::array<std::pair<uint64_t, uint64_t>, 4> fields{{
+  const uint32_t convolution = layout.convolutionChannels, heads = layout.recurrentGroups;
+  // k and v, where the convolution's channels are q, k and v and q is as wide as k.
+  const uint32_t kv = (convolution + heads * layout.recurrentRows) / 2;
+  const std::array<std::pair<uint64_t, uint64_t>, 5> fields{{
       {0, uint64_t{convolution} * 2},
       {gdn_tape_kv_offset(convolution), uint64_t{kv} * 2},
       {gdn_tape_decay_offset(convolution, kv), uint64_t{heads} * 4},
+      {gdn_tape_length_offset(convolution, kv, heads), uint64_t{heads} * 4},
       {gdn_tape_beta_offset(convolution, kv, heads), uint64_t{heads} * 2},
   }};
   const auto *tape = static_cast<const uint8_t *>(states.current(lane).tape.contents());
@@ -67,7 +70,7 @@ inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states
   for (uint32_t layer = 0; layer < layout.layers; ++layer)
     for (const auto &[offset, rowBytes] : fields)
       for (uint32_t path = states.metadata(lane).pendingPath; path; path &= path - 1) {
-        const uint8_t *row = tape + layer * layout.tapeLayerBytes() + offset + std::countr_zero(path) * rowBytes;
+        const uint8_t *row = tape + layer * layout.tapeLayerBytes + offset + std::countr_zero(path) * rowBytes;
         rows.insert(rows.end(), row, row + rowBytes);
       }
   return rows;

@@ -490,7 +490,7 @@ inline void splash_attention_chunk_split(
 #pragma unroll
     for (ushort r = 0; r < OwnRows; ++r) {
       added[r] = 0.0f;
-      largest_scale[General ? r : 0] = Quantized ? 0.0f : 1.0f;
+      largest_scale[General ? r : 0] = Quantized ? SplashChunkLeastValueScale : 1.0f;
     }
     if (held) {
 #pragma unroll

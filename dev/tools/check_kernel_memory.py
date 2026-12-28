@@ -46,12 +46,14 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join",
+        "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join"
+        " dense_linear_*_silu_gated gguf_prefill_*_dense_silu_gated",
         "output",
-        "each thread adds to its own elements",
+        "each thread adds to or multiplies its own elements",
     ),
     (
-        "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*",
+        "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*"
+        " stream_mix stream_mix_f32",
         "streams",
         "each thread rewrites its own elements",
     ),
@@ -59,6 +61,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
     (
         "muse_glimmer_vision_rope",
         "qk",
+        "each thread rewrites the two values of its own pair",
+    ),
+    (
+        "pixtral_vision_rope",
+        "qkv",
         "each thread rewrites the two values of its own pair",
     ),
     (
@@ -84,7 +91,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a thread rewrites the rows of its own lane",
     ),
     (
-        "attention_*_commit* relative_attention_*_commit",
+        "attention_*_commit* relative_attention_*_commit token_attention_commit_*",
         "**page_tables",
         "a thread moves its own column of the rows of a lane's path in a KV head",
     ),
@@ -104,6 +111,27 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "block_indexer_select block_indexer_select_codes block_indexer_select_tree",
         "mask",
         "a threadgroup has its row's bitmap to itself",
+    ),
+    (
+        "token_index_bound",
+        "scores",
+        "a threadgroup has its row's scores to itself",
+    ),
+    (
+        "token_index_shortlist",
+        "scores",
+        "a threadgroup reads a row's bound, which the dispatch before left, and writes beside it at places that an"
+        " atomic count gives it",
+    ),
+    (
+        "token_index_project",
+        "projected",
+        "a threadgroup rewrites its own row",
+    ),
+    (
+        "token_index_commit",
+        "**tables",
+        "a thread moves its own column of the keys of a lane's path in a layer",
     ),
     (
         "block_indexer_select_thresh_tree block_indexer_select_gather_tree",
@@ -148,6 +176,17 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "relative_attention_*",
         "hidden (fenced)",
         "a threadgroup reads back the rows it wrote",
+    ),
+    (
+        "delta_product_blocks*",
+        "blocks",
+        "a threadgroup reads back the block it wrote, or blocks of the run before,"
+        " which the last dispatch left in the other half",
+    ),
+    (
+        "delta_product_decode*",
+        "*(lanes + 3)",
+        "a threadgroup reads back the rows of its own head that it left on the tape",
     ),
     (
         "hyper_connection_combine*_norm_loaded_* hyper_connection_combine*_norm_codes_*",

@@ -1,14 +1,11 @@
 #pragma once
 
-// Named tests: each test file of a binary registers its tests as a group, and
-// the binary's main runs, selects or lists them by name.
+// TEST(name) { ... } registers a test as "area/name", its file's `testArea` or the area TEST_IN names.
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,20 +13,31 @@
 namespace splash::test {
 
 struct TestCase final {
-  std::string_view name;
-  void (*run)();   // a captureless lambda for a parameterized test
+  std::string name;
+  void (*run)();
 };
-struct TestGroup final {
-  std::string_view name;           // the file's area: "requests", "memory", ...
-  std::span<const TestCase> tests;
+// In the order their files define them.
+inline std::vector<TestCase> &testCases() {
+  static std::vector<TestCase> cases;
+  return cases;
+}
+struct Registration final {
+  Registration(std::string_view area, std::string_view name, void (*run)()) {
+    testCases().push_back({std::string(area) + '/' + std::string(name), run});
+  }
 };
 
-// Runs every test whose "group/name" contains one of --filter's comma-separated substrings (all without
-// --filter), each in its own try after beforeEach (which resets process-wide test state), printing
-// "FAIL group/name: what()" for each failure and "<program>: P passed, F failed" at the end. --list prints
-// "group/name" one per line. EXIT_SUCCESS only when at least one test ran and none failed.
-[[nodiscard]] inline int runTests(std::string_view program, std::span<const TestGroup> groups, int argc, char **argv,
-                                  void (*beforeEach)() = nullptr) {
+#define TEST_IN(area, name)                                                                                            \
+  static void name();                                                                                                  \
+  static const ::splash::test::Registration name##Registration(area, #name, name);                                     \
+  static void name()
+#define TEST(name) TEST_IN(testArea, name)
+
+// Runs every test whose name contains one of --filter's comma-separated substrings (all without --filter), each in its
+// own try after beforeEach (which resets process-wide test state), printing "FAIL area/name: what()" for each failure
+// and "<program>: P passed, F failed" at the end. --list prints the names one per line. EXIT_SUCCESS only when at least
+// one test ran and none failed.
+[[nodiscard]] inline int runTests(std::string_view program, int argc, char **argv, void (*beforeEach)() = nullptr) {
   bool list = false;
   std::vector<std::string_view> filters;
   for (int index = 1; index < argc; ++index) {
@@ -50,26 +58,24 @@ struct TestGroup final {
     }
   }
   uint32_t passed = 0, failed = 0;
-  for (const TestGroup &group : groups) {
-    for (const TestCase &test : group.tests) {
-      const std::string name = std::string(group.name) + '/' + std::string(test.name);
-      if (!filters.empty() && std::ranges::none_of(filters, [&](std::string_view filter) {
-            return name.find(filter) != std::string::npos;
-          }))
-        continue;
-      if (list) {
-        std::cout << name << '\n';
-        continue;
-      }
-      try {
-        if (beforeEach)
-          beforeEach();
-        test.run();
-        ++passed;
-      } catch (const std::exception &error) {
-        ++failed;
-        std::cerr << "FAIL " << name << ": " << error.what() << '\n';
-      }
+  for (const TestCase &test : testCases()) {
+    bool chosen = filters.empty();
+    for (const std::string_view filter : filters)
+      chosen |= test.name.find(filter) != std::string::npos;
+    if (!chosen)
+      continue;
+    if (list) {
+      std::cout << test.name << '\n';
+      continue;
+    }
+    try {
+      if (beforeEach)
+        beforeEach();
+      test.run();
+      ++passed;
+    } catch (const std::exception &error) {
+      ++failed;
+      std::cerr << "FAIL " << test.name << ": " << error.what() << '\n';
     }
   }
   if (list)

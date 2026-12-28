@@ -7,7 +7,8 @@
 
 // Moves each accepted row's K/V from the slot of its row to that of its depth, in
 // order of depth: a target is a slot only an earlier row read.
-template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
+template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor,
+          bool InBlocks = splash_kv_in_blocks<CacheElement, ValuesTokenMajor>()>
 inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint path, uint committed,
                                      SplashKvLayer kv, uint head, uint dimension) {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
@@ -15,7 +16,6 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
   using Planes = SplashKvPlanes<CacheElement>;
   constexpr uint Width = Bytes::TokenData / sizeof(typename Format::Stored);
   constexpr uint Scales = Bytes::TokenScale / sizeof(typename Format::Scale);
-  constexpr bool InBlocks = splash_kv_in_blocks<CacheElement, ValuesTokenMajor>();
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
     const uint row = ctz(rows);
@@ -56,8 +56,8 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
   }
 }
 
-// Grid {regions x KV heads, lanes}.
-#define PAGED_ATTENTION_PATH_COMMIT(Name, Heads, HeadDim, CacheElement, ValuesTokenMajor)                         \
+// Grid {regions x KV heads, lanes}; the last arguments are splash_path_commit_phase's order of values.
+#define PAGED_ATTENTION_PATH_COMMIT(Name, Heads, HeadDim, CacheElement, ...)                                     \
   kernel void Name(device const uint *paths [[buffer(0)]],                                                       \
                    constant SplashKvPathCommitParams &params [[buffer(1)]],                                      \
                    constant ulong *page_tables [[buffer(2)]],                                                    \
@@ -65,7 +65,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
                    uint thread_index [[thread_index_in_threadgroup]]) {                                          \
     using Bytes = SplashKvPageBytes<Heads, HeadDim, CacheElement>;                                               \
     const uint lane = group.y;                                                                                   \
-    splash_path_commit_phase<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
+    splash_path_commit_phase<Heads, HeadDim, CacheElement, __VA_ARGS__>(                                         \
         splash_lane_buffer<const SplashKvPage>(page_tables, lane), paths[lane],                                  \
         params.committed_tokens[lane],                                                                           \
         splash_kv_layer_of<Bytes>(params.extent_pages, group.x / Heads), group.x % Heads,                        \

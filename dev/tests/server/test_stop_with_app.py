@@ -1,5 +1,4 @@
-"""The server stops, as by SIGTERM, once the app that started it has ended
-(SPLASH_APP_PID)."""
+"""The server stops once the app that started it has ended (SPLASH_APP_PID)."""
 
 import os
 import signal
@@ -22,8 +21,7 @@ from server import server as api
 
 
 def join_watchers():
-    """Waits for the server's watches of an app (_stop_with), each of which
-    ends once its app has ended and the signal is sent."""
+    """Waits for the server's watches of an app, each of which ends with its app."""
     for thread in threading.enumerate():
         if thread.name == "stop-with-app":
             thread.join()
@@ -31,16 +29,14 @@ def join_watchers():
 
 class StopWithAppTest(unittest.TestCase):
     def end_after_test(self, app):
-        """Ends `app` after the test, waits for the watch's signal, and gives the
-        process its handlers and mask back."""
+        """Ends `app` after the test, and gives the process its handlers back."""
         keep_stop_signals(self)
         self.addCleanup(join_watchers)
         self.addCleanup(app.wait)
         self.addCleanup(app.kill)
 
     def watch(self, app):
-        """Watches `app` as the server does; the event is set by the SIGTERM
-        it sends once `app` has ended."""
+        """The event is set by the SIGTERM the watch sends once `app` has ended."""
         self.end_after_test(app)
         stopped = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
@@ -64,8 +60,7 @@ class StopWithAppTest(unittest.TestCase):
         app.wait()
         self.end_after_test(app)
 
-        # main() reads SPLASH_APP_PID before it binds: the app gone, the startup
-        # stops there.
+        # The app gone before the bind, the startup stops there.
         def bind(*_, **__):
             time.sleep(10)
             self.fail("still starting after the app ended")
@@ -80,8 +75,7 @@ class StopWithAppTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
     def test_an_app_that_ends_while_the_server_stops_leaves_the_stop_graceful(self):
-        """The app's end during a stop is not a second Ctrl+C: the engine
-        exits gracefully, a persistent cache closed."""
+        """The app's end during a stop is not a second Ctrl+C."""
         app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.end_after_test(app)
         runtime = mock.Mock()

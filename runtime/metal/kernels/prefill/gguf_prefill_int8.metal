@@ -42,24 +42,66 @@ template [[host_name("gguf_prefill_int8_quantize")]] kernel decltype(gguf_prefil
 template [[host_name("gguf_prefill_int8_quantize_by_row")]] kernel decltype(gguf_prefill_int8_quantize<false>)
     gguf_prefill_int8_quantize<true>;
 
-// The same rows by row tiles, with p.scale_inputs inputs a scale.
+// The same rows by row tiles (Int8TileRows), with p.scale_inputs inputs a scale. A lane codes the 32-group `group` of
+// rows y, y + 8, y + 16 and y + 24 of a tile, whose words lie side by side, so that only wider sums cross lanes.
 kernel void gguf_prefill_int8_quantize_tiles(device const bfloat4 *input [[buffer(0)]],
-                                             device uint *codes [[buffer(1)]], device uint *scales [[buffer(2)]],
+                                             device uint4 *codes [[buffer(1)]], device float4 *scales [[buffer(2)]],
                                              constant GgufPrefillInt8QuantizeParams &p [[buffer(3)]],
                                              uint2 tid [[threadgroup_position_in_grid]],
                                              ushort lane [[thread_index_in_simdgroup]],
-                                             ushort simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = GGUF_PREFILL_INT8_QUANTIZE_ROWS, Spans = kInt8TileSpans;
-  const uint words = p.input_size / 4, row = tid.y * Rows + simd_group % Rows,
-             first = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group / Rows * Spans;
-  if (row >= p.rows || first * 32 >= words) return;
-  bfloat4 x[Spans];
+                                             ushort y [[simdgroup_index_in_threadgroup]]) {
+  const uint groups = p.input_size / GGUF_PREFILL_INT8_TILES_GROUP, group = tid.x * 32 + lane,
+             row0 = tid.y * GGUF_PREFILL_INT8_ROWS + y;
+  if (row0 >= p.rows) return;
+  const bool live = group < groups, wide = p.scale_inputs > GGUF_PREFILL_INT8_TILES_GROUP;
+  const bool4 rows = row0 + uint4(0, 8, 16, 24) < p.rows;
+  bfloat4 x[4][8];
 #pragma unroll
-  for (uint span = 0; span < Spans; ++span) {
-    const uint word = (first + span) * 32 + lane;
-    x[span] = word < words ? input[ulong(row) * words + word] : bfloat4(0.0bf);
+  for (uint r = 0; r < 4; ++r)
+#pragma unroll
+    for (uint w = 0; w < 8; ++w)
+      x[r][w] = live && rows[r] ? input[(ulong(row0 + 8 * r) * groups + group) * 8 + w] : bfloat4(0.0bf);
+  // Each step makes a word's vector whole anew: written a component at a time across the words, macOS 26 keeps only the
+  // last one under shader validation.
+  uint4 words[8] = {};
+  float4 scale, sum;
+  bool4 finite;
+#pragma unroll
+  for (uint r = 0; r < 4; ++r) {
+    ushort4 bits = 0;
+#pragma unroll
+    for (uint w = 0; w < 8; ++w) bits = max(bits, int8_activation_magnitudes(x[r][w]));
+    ushort largest = int8_activation_largest(bits);
+    if (wide) largest = max(largest, simd_shuffle_xor(largest, 1));
+    const Int8Block block = int8_activation_block(largest);
+    int4 total = 0;
+#pragma unroll
+    for (uint w = 0; w < 8; ++w) {
+      const int4 q = int8_activation_code(float4(x[r][w]), block.inverse);
+      words[w] = select(words[w], uint4(as_type<uint>(char4(q))), uint4(0, 1, 2, 3) == r);
+      total += q;
+    }
+    int codes_sum = total.x + total.y + total.z + total.w;
+    if (wide) codes_sum += simd_shuffle_xor(codes_sum, 1);
+    scale[r] = block.scale;
+    sum[r] = block.scale * float(codes_sum);
+    finite[r] = int8_activation_finite(largest);
   }
-  Int8TileRows{codes, scales, p.input_size, p.storage_rows, p.scale_inputs}.write(x, row, first, lane);
+  float4 unit = scale;
+#pragma unroll
+  for (ushort step = 1; step < GGUF_PREFILL_INT8_TERMS; step *= 2) unit = max(unit, simd_shuffle_xor(unit, step));
+  if (!live) return;
+  unit = max(unit, 0x1p-120f);
+#pragma unroll
+  for (uint w = 0; w < 8; ++w) codes[gguf_int8_tiles_codes(groups, row0, group * 32 + 4 * w) / 16] = words[w];
+  const ulong at = gguf_int8_tiles_scale(groups, row0, group) / 4;
+  scales[at] = int8_activation_values(wide && group % 2 ? sum : scale, finite);
+  reinterpret_cast<device half4 *>(scales + gguf_prefill_int8_scale_bytes(p.input_size, p.storage_rows) / 16)[at] =
+      half4(int8_activation_values(sum, finite) / unit);
+  if (group % GGUF_PREFILL_INT8_TERMS == 0)  // zeros past the chunk's rows, as all else
+    scales[gguf_int8_tiles_units_offset(p.input_size, p.storage_rows) / 16 +
+           gguf_int8_tiles_scale(gguf_int8_tiles_units(p.input_size), row0, group / GGUF_PREFILL_INT8_TERMS) / 4] =
+        select(float4(0.0f), unit, rows);
 }
 
 // The (column, row) of threadgroup `at`: blocks of `down` rows, each walked column by column, the last its remainder.
@@ -98,6 +140,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
 #define GGUF_PREFILL_INT8_KERNELS(Tile, F, f)                                                                          \
   GGUF_PREFILL_INT8_KERNEL(Tile, F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(Tile, F, f, a_f32, EpNone, float)   \
   GGUF_PREFILL_INT8_KERNEL(Tile, F, f, r, EpResidual, bfloat)                                                          \
+  GGUF_PREFILL_INT8_KERNEL(Tile, F, f, c, EpClampedSquare, bfloat)                                                     \
   GGUF_PREFILL_INT8_KERNEL(Tile, F, f, g, EpUpWithGate, bfloat)
 #define GGUF_PREFILL_INT8_PLANES(F, f, inputs) GGUF_PREFILL_INT8_KERNELS(prefill_int8_tile, F, f)
 #define GGUF_PREFILL_INT8_BYTES(F, f, inputs) GGUF_PREFILL_INT8_KERNELS(prefill_int8_byte_tile, F, f)
@@ -136,7 +179,7 @@ kernel void gguf_prefill_int8_q80_l(
         return float4(at[0], at[next], at[2 * next], at[3 * next]);
       },
       prefill_int8_byte_weights(w0, column0, stream * groups, inputs, coord),
-      prefill_int8_byte_meta<F>(meta, column0, stream * groups, inputs, coord), groups, coord,
+      prefill_int8_byte_meta<F>(meta, column0, stream * groups, inputs, coord), groups, false, coord,
       [&](uint row, uint column, float sum) __attribute__((always_inline)) { parts[stream][row][column] = sum; });
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = stream * 32 + lane; i < Rows * kInt8FragN; i += Streams * 32) {
@@ -170,6 +213,7 @@ kernel void gguf_prefill_int8_q80_l(
 #define GGUF_PREFILL_INT8_STAGE_FORMAT(F, f, inputs)                                                                   \
   GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, a_f32, EpNone, float)   \
   GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, r, EpResidual, bfloat)                                                          \
+  GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, c, EpClampedSquare, bfloat)                                                     \
   GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, g, EpUpWithGate, bfloat)
 QUANT_PREFILL_INT8_STAGE_FORMATS(GGUF_PREFILL_INT8_STAGE_FORMAT)
 #undef GGUF_PREFILL_INT8_STAGE_FORMAT

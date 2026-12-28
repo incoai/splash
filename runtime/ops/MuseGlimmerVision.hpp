@@ -23,7 +23,7 @@ public:
 
   // Writes the projector's rows; the text model's norm of its input rows is still to be applied.
   void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
-              const metal::MetalBuffer &embeddings) const override;
+              const metal::MetalBuffer &embeddings, EncoderBlocks blocks) const override;
 
 private:
   // Where two tensors share one, the later's use must begin after the earlier's last.

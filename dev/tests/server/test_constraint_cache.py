@@ -11,8 +11,7 @@ from server import constraints
 from server import server as api
 from server.chat_format import QWEN
 
-# A grammars' table of READY's vocabulary, for factories whose matchers the
-# tests replace.
+# READY's grammars' table, for factories whose matchers the tests replace.
 TABLE = SimpleNamespace(vocab_size=READY.vocabulary_size)
 
 
@@ -24,7 +23,7 @@ def ready_for(table):
 class ConstraintCacheTests(unittest.TestCase):
     def factory(self, budget=12, validate=None):
         class Matcher:
-            def __init__(self, tokenizer, grammar, log_level):
+            def __init__(self, tokenizer, grammar, **options):
                 self.grammar = grammar
                 self.error = None if validate is None else validate(grammar)
 
@@ -51,8 +50,7 @@ class ConstraintCacheTests(unittest.TestCase):
         return constraints.ConstraintFactory(TABLE, READY)
 
     def test_table_takes_the_installations_vocabulary_and_the_formats_stops(self):
-        """The table is built before Ready, of the installation's vocabulary
-        and the chat format's stop texts."""
+        """Before Ready, of the installation's vocabulary and stop texts."""
         tokenizer, _ = grammar_tokenizers()
         fast = SimpleNamespace(
             encode=lambda text, add_special_tokens: [tokenizer.token_to_id(text)]
@@ -196,8 +194,7 @@ class ConstraintCacheTests(unittest.TestCase):
         _, guidance = grammar_tokenizers()
         factory = constraints.ConstraintFactory(guidance, ready_for(guidance))
         unsatisfiable = {"type": "array", "minItems": 5, "maxItems": 2}
-        # More grammar symbols than the compiler can index make it panic, or
-        # refuse the grammar's size.
+        # More symbols than the compiler can index make it panic, or refuse the size.
         array = {"type": "array", "maxItems": tool_schema.MAX_GRAMMAR_BOUND}
         oversized = {"properties": {f"p{i}": array for i in range(4000)}}
         for schema, reason in (
@@ -248,8 +245,9 @@ class ConstraintCacheTests(unittest.TestCase):
         class Matcher:
             builds = []
 
-            def __init__(self, tokenizer, grammar, log_level=0):
+            def __init__(self, tokenizer, grammar, log_level, limits):
                 testcase.assertEqual((tokenizer, log_level), (TABLE, 0))
+                testcase.assertIs(limits, constraints.PARSER_LIMITS)
                 self.grammar = grammar
                 self.builds.append(grammar)
 
@@ -299,7 +297,7 @@ class ConstraintCacheTests(unittest.TestCase):
         class Matcher:
             builds = 0
 
-            def __init__(self, _tokenizer, grammar, log_level=0):
+            def __init__(self, _tokenizer, grammar, **options):
                 self.grammar = grammar
                 type(self).builds += 1
 
@@ -326,7 +324,7 @@ class ConstraintCacheTests(unittest.TestCase):
 
     def test_constraint_factory_checks_prefixes_when_it_compiles(self):
         class Matcher:
-            def __init__(self, _tokenizer, grammar, log_level=0):
+            def __init__(self, _tokenizer, grammar, **options):
                 self.grammar = grammar
 
             def is_error(self):
