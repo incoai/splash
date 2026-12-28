@@ -289,10 +289,15 @@ class ReasoningTests(HarnessTestCase):
                 request_frontend._generation_prompt(
                     probed, rendered, [1, 2, 7, 8], QWEN
                 )
+
+        class Unread(list):
+            def __getitem__(self, key):
+                raise AssertionError("a long prompt's tokens were copied")
+
         # Where the model opens its message, the prompt ends with the last one.
         self.assertEqual(
             request_frontend._generation_prompt(
-                ("", ()), history, [1, 2, 7, 8], INKLING2
+                ("", ()), history, Unread([1, 2, 7, 8]), INKLING2
             ),
             (False, 0),
         )

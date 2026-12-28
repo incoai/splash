@@ -235,7 +235,7 @@ final class Server {
         remedy = nil
         let start = beginLog(log, heading: "── Starting \(model), \(Date.now.formatted(date: .abbreviated, time: .standard))")
         if portInUse(settings.port) {
-            return refuse(Self.portTaken(settings.port))
+            return refuse(Self.portTaken(settings.port, bySplash: runtime.serveLockHolder(port: settings.port) != nil))
         }
         since = .now
         step = .starting
@@ -417,9 +417,7 @@ final class Server {
         if let record, record.pid == pid, let failure = record.failure {
             return problem(failure, port: port, autoWeights: autoWeights)
         }
-        if let holder, holder != pid {
-            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced › Network and Access."
-        }
+        if let holder, holder != pid { return portTaken(port, bySplash: true) }
         return "It stopped unexpectedly. The log has the details."
     }
 
@@ -443,8 +441,9 @@ final class Server {
         }
     }
 
-    nonisolated static func portTaken(_ port: Int) -> String {
-        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
+    nonisolated static func portTaken(_ port: Int, bySplash: Bool = false) -> String {
+        (bySplash ? "Another Splash server is using port \(port). Stop it" : "Port \(port) is in use by another app. Quit that app")
+            + ", or choose another port in Launch Options › Advanced › Network and Access."
     }
 
     /// The failure in the words of the launch options; `autoWeights` where Weights: Auto is still an option.
@@ -498,6 +497,7 @@ final class Server {
     }
 
     private func follow(_ pid: pid_t) async {
+        var told = false
         while !Task.isCancelled, phase == .starting {
             if let record = runtime.serveRecord(port: settings.port), record.pid == pid {
                 // The ready record has none, so the last one stays.
@@ -506,12 +506,8 @@ final class Server {
                     step = next
                     stepSince = .now
                 } else if record.phase.started {
-                    let served = await servedModel()
+                    told = await askModel()
                     guard !Task.isCancelled, phase == .starting else { break }
-                    acceptsImages = served?.input_modalities?.contains("image") ?? false
-                    limits = served?.limits
-                    reasoning = served?.reasoning
-                    context = served?.context_length
                     // The engine may have failed as the start ended, which the record says before the first status.
                     recovering = record.phase == .recovering
                     phase = .ready
@@ -524,6 +520,7 @@ final class Server {
         while !Task.isCancelled, phase == .ready {
             if !unwatched || ContinuousClock.now - asked >= .seconds(10) {
                 asked = .now
+                if !told { told = await askModel() }
                 await askStatus()
             }
             try? await Task.sleep(for: .seconds(2))
@@ -706,12 +703,17 @@ final class Server {
         let context_length: Int?
     }
 
-    private func servedModel() async -> ServedModel? {
+    /// Whether the server said what its model can do; one whose connections are all in use refuses.
+    private func askModel() async -> Bool {
         struct Models: Decodable { let data: [ServedModel] }
-        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")),
-              let models = try? JSONDecoder().decode(Models.self, from: data)
-        else { return nil }
-        return models.data.first
+        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")), !Task.isCancelled,
+              let served = (try? JSONDecoder().decode(Models.self, from: data))?.data.first
+        else { return false }
+        acceptsImages = served.input_modalities?.contains("image") ?? false
+        limits = served.limits
+        reasoning = served.reasoning
+        context = served.context_length
+        return true
     }
 
     private func status() async -> Report? {

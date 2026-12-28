@@ -193,6 +193,22 @@ extension ServerScreenTests {
         try await waitFor(state.server.answers, "the actual recovery")
     }
 
+    /// As by a server whose connections are all in use as it becomes ready.
+    @Test func aRefusedQuestionForTheModelsAbilitiesIsAskedAgain() async throws {
+        let fake = try FakeRuntime("splash-models-overloaded", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        state.options["--port"] = String(fake.port)
+        for name in ["loaded", "warm", "overload-models"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try await waitFor(state.server.acceptsImages, "the abilities")
+        #expect(!FileManager.default.fileExists(atPath: fake.root.appending(path: "overload-models").path))
+        #expect(state.server.phase == .ready && state.server.reasoning?.efforts == ["low", "medium", "high"])
+    }
+
     /// Every status of a start repeats what it deleted.
     @Test func aDeletedPlainCacheIsToldOfOnce() async throws {
         let fake = try FakeRuntime("splash-plain-deleted", launcher: "stepped_server")

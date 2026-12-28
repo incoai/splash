@@ -26,7 +26,7 @@ final class AppState {
 
     let runtime: Runtime
     /// Where the API key is kept.
-    let keychain: Keychain
+    let keychain: any KeyStore
     /// Where the preferences and the records of what the app runs (`ChildRecord`) are kept.
     let defaults: UserDefaults
     let server: Server
@@ -68,9 +68,12 @@ final class AppState {
     private(set) var blocker: Blocker?
     /// Whether the checks of `launch` are done; nothing starts before.
     private(set) var launched = false
-    /// What `launch` waits for while it stops what an earlier run of the app left running, which
-    /// can take some seconds; the window says it under its spinner.
+    /// What `launch` waits for where it takes some seconds: a slow login shell, or the stop of what an
+    /// earlier run of the app left running; the window says it under its spinner.
     private(set) var launchWait: String?
+    /// Whether the login shell took too long at the launch (`Runtime.shellLimit`), so that none of its settings are used; the
+    /// Server page says so until dismissed.
+    var shellCutShort = false
     /// Whether the window and the menu bar's panel show; while neither does, the server's status is asked less often.
     var windowShows = true { didSet { server.unwatched = !windowShows && !panelShows } }
     @ObservationIgnored var panelShows = false { didSet { server.unwatched = !windowShows && !panelShows } }
@@ -106,7 +109,7 @@ final class AppState {
     @ObservationIgnored private var picking: String?
 
     /// None has a default, so that no test reaches the user's folders, keychain or defaults by leaving one out.
-    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell) {
+    init(runtime: Runtime, folders: Folders, keychain: any KeyStore, defaults: UserDefaults, shell: @escaping () -> Shell) {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
@@ -282,10 +285,10 @@ final class AppState {
     }
 
     /// Checks this Mac, stops what the app left running last time, and then installs the Hugging Face cache's models.
-    func launch() async {
+    func launch(shellLimit: Duration = Runtime.shellLimit) async {
         defer { launched = true }
         // The shell's Hugging Face settings, read beside the checks, for all the app runs after them.
-        let shellSettings = Task { await Runtime.readShellSettings(drawer.shell()) }
+        let shellSettings = Task { await Runtime.readShellSettings(drawer.shell(), limit: shellLimit) }
         if let reason = await runtime.unsupportedReason() {
             blocker = Blocker(title: "This Mac Can’t Run Splash", symbol: "exclamationmark.triangle", message: reason)
             return
@@ -295,7 +298,15 @@ final class AppState {
                               message: "Splash can’t run from the disk image. Drag it to your Applications folder, then open it from there.")
             return
         }
-        runtime.shellSettings.set(await shellSettings.value)
+        let slow = Task {
+            try await Task.sleep(for: .seconds(2))
+            launchWait = "Waiting for your login shell…"
+        }
+        let settings = await shellSettings.value
+        slow.cancel()
+        launchWait = nil
+        runtime.shellSettings.set(settings ?? [:])
+        shellCutShort = settings == nil
         // Every program of the runtime refuses a data folder it can't keep its data in.
         if let problem = runtime.dataProblem {
             blocker = Blocker(title: "Splash Can’t Use Its Data Folder", symbol: "folder.badge.questionmark", message: problem)

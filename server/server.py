@@ -266,6 +266,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_error(505, "HTTP version not supported")
             return False
+        # Its slot may have gone to another connection while its head was still being read.
+        if not self.server.connections.arrived(self.connection):
+            self.close_connection = True
+            return False
         # finish() drains the body if no handler reads it; without a valid length, up to
         # the most that the server accepts.
         lengths = self.headers.get_all("Content-Length", [])

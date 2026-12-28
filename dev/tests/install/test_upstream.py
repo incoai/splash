@@ -391,9 +391,18 @@ class UpstreamTest(unittest.TestCase):
         fake = fake_hub(self, self.cache)
         other = "mlx-community/Qwen3.8-27B-8bit"
         fake.publish(other, "c" * 40, lambda p: mlx_target(p, DENSE))
-        # At its commit too, it is one model.
-        for model, revision in ((MODEL, None), (MODEL, "a" * 40), (other, None)):
-            self.prepare(selection(self.root, model, revision=revision))
+        # At its commit too, and with a draft of the user's own, which stays and is not
+        # counted, it is one model.
+        own = self.root / "own"
+        draft_dir(own, DENSE)
+        files = listing(own)
+        for model, options in (
+            (MODEL, {}),
+            (MODEL, {"revision": "a" * 40}),
+            (MODEL, {"draft_model": str(own)}),
+            (other, {}),
+        ):
+            self.prepare(selection(self.root, model, **options))
         # Linked as up to 1.9.1, by the path of a folder that has moved since.
         for link in models.selection_links(self.root / "models"):
             former = Path("/former/.resolved") / link.resolve().name
@@ -421,6 +430,7 @@ class UpstreamTest(unittest.TestCase):
             (0, f"{asks}Deleted {MODEL}; {size} freed.\n"),
         )
         self.assertEqual(splash("list"), (0, kept))
+        self.assertEqual(listing(own), files)
         # Another program has deleted the target, not the draft.
         shutil.rmtree(self.cache / hub.folder_name(other))
         lacking = f"{other}  {draft}  {'c' * 12}  files missing\n"
@@ -1173,6 +1183,25 @@ class UpstreamTest(unittest.TestCase):
             "no supported model",
             selection(self.root, "user/custom", language_only=False),
         )
+
+    def test_a_release_in_its_maker_s_format_names_the_models_made_from_it(self):
+        fake = FakeHub(self, self.cache)
+
+        def release(root):
+            root.mkdir(parents=True)
+            for name in ("params.json", "tekken.json", "consolidated.safetensors"):
+                (root / name).write_text("{}")
+
+        named = "of this name: .*-GGUF:UD-IQ2_XXS from 36 GB of memory"
+        for name, refusal in (
+            ("mistralai/NemoChonk-Nano-95B-A7B-Preview", named),
+            ("user/custom", "must come from the target repository$"),
+        ):
+            with self.subTest(name=name):
+                fake.publish(name, "a" * 40, release)
+                with self.assertRaisesRegex(models.ModelError, refusal):
+                    self.prepare(selection(self.root, name))
+                self.assertEqual(fake.downloads, [])
 
     def test_a_draft_that_ships_its_mask_embedding_installs_it(self):
         # A release may ship its mask token's embedding beside its weights.
@@ -2748,6 +2777,63 @@ class UpstreamTest(unittest.TestCase):
             self.remove(plain)
         self.assertTrue(plain.link.is_symlink() and text_only.link.is_symlink())
 
+    def test_a_removal_during_a_download_leaves_what_that_links(self):
+        # The draft both models take, and the table ISTA's builds share.
+        fake = fake_hub(self, self.cache)
+        fake.publish("owner/other", "b" * 40, lambda p: mlx_target(p, DENSE))
+
+        def builds(root):
+            ista_qwen4(root)
+            first = (root / ISTA_FIRST).read_bytes()
+            (root / ISTA_FIRST.replace("IQ3_XXS", "IQ2_S")).write_bytes(first + b"\0")
+
+        fake.publish(ISTA, "a" * 40, builds)
+        fetch = fake.fetch
+        draft, table = DENSE.draft_repo + "/model.safetensors", ISTA_TABLES["BF16"]
+        for removed, model, last, shared in (
+            (MODEL, "owner/other", "model.safetensors", draft),
+            (ISTA + ":IQ2_S", ISTA + ":IQ3_XXS", ISTA_FIRST, f"{ISTA}/{table}"),
+        ):
+            first, other = selection(self.root, removed), selection(self.root, model)
+            self.prepare(first)
+            self.assertIn(shared, fake.downloads)
+            fake.downloads.clear()
+
+            def removal_first(repo_id, name, *arguments):
+                if name == last and repo_id == other.repo_id and first.link.exists():
+                    self.assertGreater(self.remove(first), 0)
+                return fetch(repo_id, name, *arguments)
+
+            with (
+                self.subTest(model=model),
+                mock.patch.object(fake, "fetch", removal_first),
+            ):
+                self.prepare(other)
+                self.assertFalse(first.link.is_symlink())
+                assembly.verify(other.link, full=True)
+                self.assertNotIn(shared, fake.downloads)
+                kept = list((self.root.resolve() / "models/.resolved").iterdir())
+                self.assertEqual(kept, [other.link.resolve()])
+                self.remove(other)
+                self.assertEqual(blob_bytes(self.cache), 0)
+
+    def test_a_file_that_goes_during_a_download_says_to_run_it_again(self):
+        # Another tool heeds no record of Splash's; the failure leaves none.
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        fetch = fake.fetch
+
+        def draft_gone(repo_id, name, *arguments):
+            if name == "model.safetensors" and repo_id == MODEL:
+                shutil.rmtree(self.cache / hub.folder_name(DENSE.draft_repo))
+            return fetch(repo_id, name, *arguments)
+
+        with mock.patch.object(fake, "fetch", draft_gone):
+            self.refuses("is gone: run this again", chosen)
+        self.assertEqual(list((self.root / "models/.resolved").iterdir()), [])
+        self.prepare(chosen)
+        assembly.verify(chosen.link, full=True)
+
     def test_an_update_frees_the_earlier_commits_files_only_it_fetched(self):
         fake, chosen = self.installed()
         earlier = fake.snapshot(MODEL, "a" * 40)
@@ -2756,17 +2842,54 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(chosen)
         self.assertFalse(earlier.exists())
 
+    def test_an_update_takes_no_file_it_read_for_another_tools(self):
+        # The manifest, the shard index and the processor, or a tiktoken tokenizer, which
+        # no assembly links.
+        fake = fake_hub(self, self.cache)
+        release = families.named("Qwen4-35B-A3B").tokenizer_release
+        tokenizer = {name: name.encode() for name, _ in release.files}
+        digests = {n: hashlib.sha256(c).hexdigest() for n, c in tokenizer.items()}
+        borrowing(self, release=dataclasses.replace(RELEASE, files=(*digests.items(),)))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+
+        def target(path):
+            vision_target(path)
+            (path / "manifest.json").write_text("{}")
+
+        def tiktoken(path):
+            tiktoken_target(path, DENSE, dict.fromkeys(TIKTOKEN_FILES) | tokenizer)
+
+        processed = [
+            "manifest.json",
+            "model.safetensors.index.json",
+            "preprocessor_config.json",
+        ]
+        for publisher, text, files in (
+            (target, False, processed),
+            (tiktoken, True, sorted(tokenizer)),
+        ):
+            model = f"owner/{publisher.__name__}"
+            fake.publish(model, "a" * 40, publisher)
+            chosen = selection(self.root, model, language_only=text)
+            self.prepare(chosen)
+            earlier = fake.snapshot(model, "a" * 40)
+            self.assertLess(set(files), set(listing(earlier)))
+            fake.publish(model, "b" * 40, publisher)
+            self.prepare(chosen)
+            with self.subTest(model=model):
+                self.assertEqual(listing(earlier), files)
+
     def test_an_update_leaves_whole_a_snapshot_another_tool_added_to(self):
-        # A file no assembly links: another tool downloaded this commit too.
+        # A file Splash never fetches: another tool downloaded this commit too.
         fake = fake_hub(self, self.cache)
         fake.publish(
             MODEL,
             "a" * 40,
-            lambda p: (mlx_target(p, DENSE) / "README.md").write_text("notes"),
+            lambda p: (mlx_target(p, DENSE) / "generation_config.json").touch(),
         )
         chosen = selection(self.root)
         self.prepare(chosen)
-        fake.hf_hub_download(MODEL, "README.md", revision="a" * 40)
+        fake.hf_hub_download(MODEL, "generation_config.json", revision="a" * 40)
         earlier = fake.snapshot(MODEL, "a" * 40)
         files = sorted(p.name for p in earlier.iterdir())
         fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))

@@ -333,8 +333,8 @@ OPTIONS = {
     # Fewer than the lanes parse, and the start raises them.
     "--queue-size": values(
         "--queue-size",
-        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3},
-        ("0", "-1", "1.5", "many"),
+        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3, "3000": 3000},
+        ("0", "-1", "1.5", "many", "3001"),
     ),
     "--max-concurrent-requests": values(
         "--max-concurrent-requests",

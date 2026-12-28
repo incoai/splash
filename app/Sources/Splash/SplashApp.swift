@@ -115,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
             exit(1)
         }
-        self.init(state: AppState(runtime: runtime, folders: .user, keychain: .app, defaults: .standard, shell: { .login }))
+        self.init(state: AppState(runtime: runtime, folders: .user, keychain: Keychain.app, defaults: .standard, shell: { .login }))
     }
 
     init(state: AppState) {

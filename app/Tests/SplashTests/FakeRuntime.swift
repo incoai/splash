@@ -49,9 +49,9 @@ struct FakeRuntime {
     /// The folder of the chats of `state`.
     var chats: URL { root.appending(path: "chats") }
 
-    /// An app's state on this runtime, with logs, defaults and a Keychain service of its own.
+    /// An app's state on this runtime, with logs, defaults and a key of its own.
     @MainActor func state() -> AppState {
-        let state = AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: .forTests(),
+        let state = AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: MemoryKeychain(),
                              defaults: .kept(in: root), shell: { .bare })
         state.refresh()
         return state

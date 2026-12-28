@@ -59,10 +59,12 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
-    /// Finish thinking was a switch in earlier versions: one kept on is Always.
+    /// Finish thinking was a switch in earlier versions: one kept on is Always. They took any Max total requests: one too
+    /// large becomes the largest.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
+        if let size = kept["--queue-size"].flatMap(Int.init), size > mostQueueSize { kept["--queue-size"] = String(mostQueueSize) }
         return ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
     }
 
@@ -181,10 +183,11 @@ struct ServeSettings: Equatable {
     }
 
     /// The requests `splash serve` runs at once by default and at the most
-    /// (`--max-concurrent-requests`), and the fewest its automatic `--queue-size` admits.
+    /// (`--max-concurrent-requests`), the fewest its automatic `--queue-size` admits and the most it takes.
     static let defaultConcurrentRequests = 4
     static let mostConcurrentRequests = 64
     static let leastQueueSize = 32
+    static let mostQueueSize = 3000
 }
 
 /// An option of the Server screen; `all` leaves out those the app sets, those of one model, and `--reasoning-effort`.
@@ -709,8 +712,8 @@ extension LaunchOption {
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
             kind: .choice(standard: "Auto", choices: [],
-                          custom: Value(prompt: "64", message: "A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
-                                        parse: whole()))),
+                          custom: Value(prompt: "64", message: "A whole number up to \(ServeSettings.mostQueueSize.formatted()); the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                                        parse: whole(upTo: ServeSettings.mostQueueSize)))),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",
@@ -922,8 +925,16 @@ enum ContextLength {
     }
 }
 
-/// Where the API key is kept: an item of the login Keychain.
-struct Keychain: Sendable {
+/// Where the API key is kept.
+protocol KeyStore: Sendable {
+    /// The key kept, or nil for none; throws where the store doesn't give it.
+    func read() throws -> String?
+    /// Keeps `key` in place of the one kept; nil or empty removes it.
+    func write(_ key: String?) throws
+}
+
+/// An item of the login Keychain, which can refuse both, as when access to it is denied.
+struct Keychain: KeyStore {
     /// The app's own.
     static let app = Keychain(service: "Splash")
 
@@ -940,8 +951,6 @@ struct Keychain: Sendable {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
     }
 
-    /// The key kept, or nil for none; throws when the Keychain doesn't give it, as when access to it
-    /// is denied.
     func read() throws -> String? {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query.merging([kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]) { $1 } as CFDictionary, &item)
@@ -950,7 +959,6 @@ struct Keychain: Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Keeps `key` in place of the one kept; nil or empty removes it.
     func write(_ key: String?) throws {
         var status: OSStatus
         if let key, !key.isEmpty {

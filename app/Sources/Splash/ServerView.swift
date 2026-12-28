@@ -56,12 +56,18 @@ private struct ServerSections: View {
             let plainCacheDeleted = state.server.plainCacheDeleted ?? 0
             if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
                 || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty
-                || plainCacheDeleted > 0 {
+                || plainCacheDeleted > 0 || state.shellCutShort {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
                                   message: "The Keychain says: \(problem) Allow Splash to use it, then try again.",
                                   action: ("Try Again", state.retryKey))
+                    }
+                    if state.shellCutShort {
+                        NoticeRow(title: "Splash couldn’t read your login shell’s settings",
+                                  message: "It took longer than \(Runtime.shellLimit.components.seconds) seconds to start. Splash uses its default folders, "
+                                      + "and no Hugging Face token or proxy the shell sets. To try again, quit Splash and open it again.",
+                                  dismiss: { state.shellCutShort = false })
                     }
                     if case .failed(let message) = state.server.phase, let model = state.server.model {
                         // Offers what its failure says would help.

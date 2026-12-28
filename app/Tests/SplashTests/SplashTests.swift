@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import Testing
 
 @testable import Splash
@@ -273,6 +274,7 @@ struct ServeSettingsTests {
         #expect(try Self.served("DEFAULT_CONCURRENT_REQUESTS") == ServeSettings.defaultConcurrentRequests)
         #expect(try Self.served("MAX_CONCURRENT_REQUESTS") == ServeSettings.mostConcurrentRequests)
         #expect(try Self.served("DEFAULT_QUEUE_SIZE") == ServeSettings.leastQueueSize)
+        #expect(try Self.served("MAX_QUEUE_SIZE") == ServeSettings.mostQueueSize)
         #expect(try Self.served("DEFAULT_CACHE_HISTORY_SPACING") == HistorySpacing.standard)
         #expect(try Self.served("MIN_CACHE_HISTORY_SPACING") == HistorySpacing.floor)
         #expect(try Self.served("LEAST_GPU_SHARE_PERCENT", in: "protocol.py") == GpuShare.least)
@@ -661,6 +663,20 @@ struct ServeSettingsTests {
         }
     }
 
+    /// Earlier versions took any number.
+    @Test func aQueueSizeKeptAboveTheLargestBecomesTheLargest() {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults.kept(in: folder)
+        for (kept, read) in [("64", "64"), ("3000", "3000"), ("3001", "3000"), ("4096", "3000")] {
+            defaults.set(["--queue-size": kept, "--port": "8100"], forKey: Preference.launchOptions)
+            #expect(ServeSettings.current(defaults).values == ["--queue-size": read, "--port": "8100"])
+        }
+        #expect(ServeSettings.current(defaults).serveArguments(model: "a/b").suffix(2) == ["--queue-size", "3000"])
+        defaults.set(["--queue-size": "0"], forKey: Preference.launchOptions)
+        #expect(ServeSettings.current(defaults).values.isEmpty)
+    }
+
     @Test func typedValuesTakeServesForms() throws {
         func custom(_ flag: String) throws -> LaunchOption.Value {
             let option = try #require(LaunchOption.all.first { $0.flag == flag })
@@ -709,9 +725,15 @@ struct ServeSettingsTests {
         #expect(origins.warning(ServeSettings(values: ["--allowed-origin": "a.example"])) == nil)
     }
 
-    /// Whether this session can write the login Keychain, which is locked over SSH.
+    /// A service of one test's own in the login Keychain, apart from the user's.
+    static func ownKeychain() -> Keychain { Keychain(service: "Splash Tests \(UUID().uuidString)") }
+
+    /// Whether this session can write the login Keychain, which is locked over SSH and not asked there.
     static let keychainWritable: Bool = {
-        let keychain = Keychain.forTests()
+        var session = SecuritySessionId(), attributes = SessionAttributeBits()
+        guard SessionGetInfo(callerSecuritySession, &session, &attributes) == errSecSuccess,
+              attributes.contains(.sessionHasGraphicAccess) else { return false }
+        let keychain = ownKeychain()
         guard (try? keychain.write("probe")) != nil else { return false }
         try? keychain.write(nil)
         return true
@@ -719,7 +741,7 @@ struct ServeSettingsTests {
 
     @Test(.enabled(if: keychainWritable, "the login Keychain is locked, as over SSH"))
     func keepsTheKeyInTheKeychain() throws {
-        let keychain = Keychain.forTests()
+        let keychain = Self.ownKeychain()
         defer { try? keychain.write(nil) }
         #expect(try keychain.read() == nil)
         try keychain.write("first")
@@ -733,28 +755,26 @@ struct ServeSettingsTests {
 
 @MainActor
 struct AppStateTests {
-    @Test(.enabled(if: ServeSettingsTests.keychainWritable, "the login Keychain is locked, as over SSH"))
-    func keepsTheKeyTheOptionsHave() throws {
-        let keychain = Keychain.forTests()
-        defer { try? keychain.write(nil) }
+    @Test func keepsTheKeyTheOptionsHave() throws {
+        let keychain = MemoryKeychain()
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-state-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        try keychain.write("first")
+        keychain.write("first")
         let state = AppState(runtime: Runtime(root: root), folders: .init(in: root.appending(path: "Chats")), keychain: keychain,
                              defaults: .kept(in: root), shell: { .bare })
         #expect(state.options.apiKey == "first" && state.keyProblem == nil)
         // Kept once typed, not at each key.
         state.options.apiKey = "second"
-        #expect(try keychain.read() == "first")
+        #expect(keychain.read() == "first")
         state.keepKey()
-        #expect(try keychain.read() == "second")
+        #expect(keychain.read() == "second")
         // A key changed elsewhere is read again.
-        try keychain.write("third")
+        keychain.write("third")
         state.readKey()
         #expect(state.options.apiKey == "third")
         state.options.apiKey = nil
         state.keepKey()
-        #expect(try keychain.read() == nil)
+        #expect(keychain.read() == nil)
     }
 
     /// No app a test builds writes in the user's Library.
@@ -1529,6 +1549,38 @@ struct ServerTests {
         defer { close(held) }
         #expect(flock(held, LOCK_EX | LOCK_NB) == 0)
         #expect(runtime.serveLockHolder(port: 8123) == 4242)
+    }
+
+    @MainActor @Test func aStartAtATakenPortSaysWhoseItIs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-port-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        try FileManager.default.createDirectory(at: runtime.locks, withIntermediateDirectories: true)
+        let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
+        /// The failure of a start while a program listens on the port, which holds the port's lock too where it is a `splash serve`.
+        func failure(splash: Bool) async throws -> Server.Phase {
+            let port = freePort()
+            let lock = runtime.locks.appending(path: "serve-\(port).lock")
+            let script = """
+                import fcntl, json, os, socket, sys, time
+                if len(sys.argv) > 2:
+                    lock = open(sys.argv[2], "w")
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    json.dump({"pid": os.getpid()}, lock)
+                    lock.flush()
+                listener = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+                time.sleep(60)
+                """
+            let other = try ChildProcess(command: ["/usr/bin/python3", "-c", script, String(port)] + (splash ? [lock.path] : []),
+                                         environment: [:], log: root.appending(path: "other.log")) { _ in }
+            defer { other.stop(SIGKILL, killAfter: .zero) }
+            try await waitFor(portInUse(port), "the listener")
+            server.start("a/b", settings: ServeSettings(values: ["--port": String(port)]))
+            return server.phase
+        }
+        #expect(try await failure(splash: true) == .failed(Server.portTaken(server.settings.port, bySplash: true)))
+        #expect(try await failure(splash: false) == .failed(Server.portTaken(server.settings.port)))
+        #expect(!server.running)
     }
 
     /// The engine's stop budget twice, the longest the server's own stop takes, as the golden both sides read holds it.

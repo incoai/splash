@@ -663,6 +663,18 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
+def suggestions(name):
+    """What a refusal of the repository name adds: the suggested models named after it, as
+    the conversions of a release in its maker's own format are."""
+    release = name.rpartition("/")[2].lower() + "-"
+    named = [
+        f"{model} from {memory} GB of memory"
+        for model, _, memory, *_ in models.suggested()
+        if model.partition("/")[2].lower().startswith(release)
+    ]
+    return f". Suggested models of this name: {', '.join(named)}" if named else ""
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, planned by the engine from its shards' headers before any
     download; without a tokenizer.json, its family's release serves the tokenizer."""
@@ -685,7 +697,7 @@ def mlx_target(repo, language_only, scratch):
         raise refusal(
             f"target repository {repo.name} is missing: {', '.join(missing)}. "
             "Configuration, tokenizer and processor must come from the target "
-            "repository"
+            "repository" + suggestions(repo.name)
         )
 
     if missing:
@@ -1313,6 +1325,7 @@ def _install(
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
         tempfile.TemporaryDirectory(prefix="splash-target-") as scratch,
+        contextlib.ExitStack() as downloading,
     ):
         if language_only is None:
             language_only = selection.language_only
@@ -1327,6 +1340,10 @@ def _install(
             draft = _resolve_draft(target.family, selection, installed, repo)
         # A file linked at two paths downloads once.
         names = set(target.files.values())
+        # Until publish pins them, a removal must leave the files this links.
+        links = repo.located(names) | draft.located(draft.files)
+        links.update(borrowed.values())
+        downloading.enter_context(assembly.keeping(selection.models_root, links))
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
         files |= borrowed
@@ -1356,14 +1373,16 @@ def _install(
                 flush=True,
             )
             target = checked
+        publishing = downloading.pop_all()
     files |= {path: downloaded[name] for path, name in target.files.items()}
-    publish(
-        selection.models_root,
-        selection.link,
-        assembly_record(selection.model, target, repo, draft, installed, tokenizer),
-        files,
-        keep_tower=keep_tower,
-    )
+    with publishing:
+        publish(
+            selection.models_root,
+            selection.link,
+            assembly_record(selection.model, target, repo, draft, installed, tokenizer),
+            files,
+            keep_tower=keep_tower,
+        )
     return draft
 
 
@@ -1537,9 +1556,7 @@ def publish(
         ):
             return assembly.selected(link)
         # A file changed since its record was taken is read again.
-        records = {
-            path: assembly.file_record(path, entry) for path, entry in records.items()
-        }
+        records = {path: _file_record(path, entry) for path, entry in records.items()}
         if base is not None:
             source, resolved, checked = base
             if assembly.selected(source) != resolved or any(
@@ -1587,6 +1604,15 @@ def publish(
     return published
 
 
+def _file_record(path, recorded=None):
+    """assembly.file_record of a source, which another tool may remove during the
+    download."""
+    try:
+        return assembly.file_record(path, recorded)
+    except FileNotFoundError:
+        raise models.ModelError(f"{path} is gone: run this again") from None
+
+
 def _file_records(previous, paths):
     """The record of each of paths, keeping the digest previous holds of one unchanged
     since."""
@@ -1594,8 +1620,7 @@ def _file_records(previous, paths):
     for entry in previous["files"].values() if previous else ():
         recorded[entry["path"]] = entry
     return {
-        path: assembly.file_record(path, recorded.get(str(path.absolute())))
-        for path in paths
+        path: _file_record(path, recorded.get(str(path.absolute()))) for path in paths
     }
 
 

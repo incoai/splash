@@ -380,6 +380,39 @@ class HttpTransportTests(HarnessTestCase):
             self.assertEqual(response.status, 200)
             response.read()
 
+    def test_a_head_that_a_thread_still_reads_gives_its_slot_to_a_new_one(self):
+        with mock.patch.object(api.FrontendServer, "control_connection_capacity", 0):
+            harness = self.harness(FakeRuntime(), queue_size=1)
+        address = harness.server.server_address
+        long = b"Host: localhost\r\nX: " + b"a" * connections.HEAD_WAIT_BYTES
+        stalled = socket.create_connection(address, timeout=2)
+        self.addCleanup(stalled.close)
+        stalled.sendall(b"GET /health HTTP/1.1\r\n" + long)
+        self._wait_for_http_active(harness.server.connections, 1)
+        time.sleep(0.05)
+        self.assertEqual(harness.request("GET", "/health")[0], 200)
+        self.assertTrue(stalled.recv(4096).startswith(b"HTTP/1.1 503"))
+        self._wait_for_http_active(harness.server.connections, 0)
+        # After a line without a version older Pythons read on for headers, newer ones
+        # answer at once: either way a new connection finds a slot.
+        versionless = socket.create_connection(address, timeout=2)
+        self.addCleanup(versionless.close)
+        versionless.sendall(b"GET /\r\nX: a")
+        time.sleep(0.05)
+        self.assertEqual(harness.request("GET", "/health")[0], 200)
+        self._wait_for_http_active(harness.server.connections, 0)
+        # Once it is whole, a long head keeps its slot as any other does.
+        upload = socket.create_connection(address, timeout=2)
+        self.addCleanup(upload.close)
+        upload.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\n" + long + b"\r\n"
+            b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+        )
+        self._wait_for_http_active(harness.server.requests, 1)
+        self.assertEqual(harness.request("GET", "/health")[0], 503)
+        self._assert_open(upload)
+        upload.close()
+
     def test_a_head_the_waiting_thread_has_yet_to_see_keeps_its_slot(self):
         with mock.patch.object(api.FrontendServer, "control_connection_capacity", 0):
             harness = self.harness(FakeRuntime(), queue_size=1)

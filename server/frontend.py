@@ -84,7 +84,8 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
     count = len(ids)
     return (
         thinking,
-        count if count < len(tokens) and tuple(tokens[-count:]) == ids else 0,
+        # Zero where the model opens its message: tokens[-0:] is the whole prompt.
+        count if 0 < count < len(tokens) and tuple(tokens[-count:]) == ids else 0,
     )
 
 

@@ -894,14 +894,15 @@ def _serve_port(argv):
 
 
 def _files(links):
-    """The bytes, by its real path, of each file here the installations at links use."""
+    """The bytes, by its real path, of each file here the installations at links use, but
+    for a LoRA adapter or draft of the user's own."""
     from . import assembly
 
     records = filter(None, map(assembly.recorded, links))
     return {
         os.path.realpath(file["path"]): file["bytes"]
         for record in records
-        for file in record["files"].values()
+        for file in assembly.source_files(record)
         if os.path.exists(file["path"])
     }
 
