@@ -201,7 +201,7 @@ Completion suggests commands, installed and suggested models
 | `--recalibrate-ane` | Off | Measure the Neural Engine's share again at this start, as when another program used it during the last measurement. |
 | `--activations` | `auto`; Inkling-2: `bf16` | On M5 and later Macs `auto` reads prompts faster by rounding activations to int8; `bf16` is more exact, for evaluations, or beside a LoRA adapter on Muse Glimmer's attention. See [activation precision](#activation-precision). |
 | `--loop-adapter` | None | Qwen4-35B-A3B: a looped adapter's folder, local or `OWNER/REPO:FOLDER`. See [loop adapters](models.md#loop-adapters). |
-| `--verify-rows` | `auto` | How many proposed tokens each step checks: `auto` the number that pays off, which is fastest; `all` up to eight a request every time, so that greedy and seeded outputs [can be repeated](api.md#repeating-an-output). |
+| `--verify-rows` | `auto` | How many proposed tokens each step checks, for all requests. Both modes can [copy proposals from earlier in the request](models.md#rows-a-cycle-verifies). `auto` the number that pays off, which is fastest; `all` up to eight a request every time, so that greedy and seeded outputs [can be repeated](api.md#repeating-an-output). |
 | `--allow-idle-sleep` | Off | Let the Mac sleep by itself while requests run. |
 
 Sizes are bytes, or a number with a `K`, `M` or `G` suffix in binary units: `28G`,

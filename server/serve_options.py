@@ -1118,8 +1118,11 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows each decode cycle verifies: all verifies up to eight rows a "
-            "request, whatever output it has left. To repeat greedy or seeded output, "
+            help="choose the verification policy for all requests. "
+            "Both modes can use prompt lookup to propose tokens copied from "
+            "earlier in the same request. With all, each cycle verifies up to "
+            "eight rows per request, whatever output it has left. "
+            "To repeat greedy or seeded output, "
             "run one request at a time with the same cached prefixes and memory to spare: "
             "a repeat the prefix cache serves can differ, so compare cold runs, "
             "each with a fresh cache_salt "
