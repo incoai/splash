@@ -92,10 +92,14 @@ public:
   // Throws std::invalid_argument for rows its shares and functions do not hold.
   void setRows(Rows rows);
 
-  // Checks every function against the GPU alone, overwriting `ffn` and `hidden`, and returns the largest error.
-  // Throws ane::Refused, which stops the split, if that passes its bound or the ANE's work fails.
-  [[nodiscard]] double verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
-                              const std::array<metal::MetalBuffer, 2> &hidden);
+  // The functions' largest error, and the milliseconds they took the Neural Engine.
+  struct Verified final {
+    double error = 0.0, milliseconds = 0.0;
+  };
+  // Checks every function against the GPU alone, overwriting `ffn` and `hidden`.
+  // Throws ane::Refused, which stops the split, if an error passes its bound or the ANE's work fails.
+  [[nodiscard]] Verified verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
+                                const std::array<metal::MetalBuffer, 2> &hidden);
 
   [[nodiscard]] Steps steps(uint32_t rows) const noexcept;
   [[nodiscard]] uint32_t firstStepRows(uint32_t rows) const override;

@@ -1,5 +1,4 @@
-"""install/paths.py: where a source checkout and a packaged install keep their data,
-with SPLASH_DATA_DIR and without."""
+"""Where a source checkout and a packaged install keep their data."""
 
 import json
 import os
@@ -41,8 +40,7 @@ class PathsTests(unittest.TestCase):
         return tree
 
     def run_paths(self, packaged, data_dir=None):
-        """paths.py as a program with the test's HOME reads it, SPLASH_DATA_DIR being
-        `data_dir`, unset for None."""
+        """paths.py as a program reads it, SPLASH_DATA_DIR being `data_dir`."""
         environment = {"HOME": str(self.home)}
         if data_dir is not None:
             environment["SPLASH_DATA_DIR"] = data_dir
@@ -89,8 +87,7 @@ class PathsTests(unittest.TestCase):
                 )
 
     def test_splash_data_dir_holds_the_models_and_key_not_the_runtime(self):
-        # Every server, an upgrade and a build must see the same locks and serve
-        # records.
+        # Every server, an upgrade and a build must see the same locks and records.
         nobody = Path(pwd.getpwnam("nobody").pw_dir)
         support = self.home / "Library/Application Support/Splash"
         runtime = {
@@ -116,8 +113,7 @@ class PathsTests(unittest.TestCase):
                     )
 
     def test_a_relative_splash_data_dir_is_refused(self):
-        # Relative, it would move with each program's working directory; a
-        # user without a home leaves it relative.
+        # Relative, it would move with each program's working directory.
         for data_dir in ("data", "./data", "data/splash", "~nosuchuser-splash/x"):
             for packaged in (False, True):
                 with self.subTest(data_dir=data_dir, packaged=packaged):

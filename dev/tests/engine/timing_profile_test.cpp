@@ -19,17 +19,13 @@
 #include <vector>
 
 using namespace splash;
+using namespace splash::test;
 
 namespace {
 
-using test::MeasuredCommand;
-using test::MeasuredPrompt;
-using test::require;
-using test::TimedWork;
-using test::TimingProfile;
+constexpr std::string_view testArea = "timing-profile";
 
-// What a profile takes for a recorded command of one lane from position 0
-// at the residency it was measured at.
+// What a profile takes for a recorded command of one lane from position 0 at the residency it was measured at.
 test::CommandTimes timesOf(const TimingProfile &profile, const MeasuredCommand &command) {
   const TimedWork work(profile);
   if (command.warmup)
@@ -50,8 +46,7 @@ std::pair<double, double> errors(const TimingProfile &profile, std::span<const M
   return {worst, sum / commands.size()};
 }
 
-// A prompt as the engine runs it on a target without passes: commands of
-// one chunk's rows from its position.
+// A prompt as the engine runs it on a target without passes: commands of one chunk's rows from its position.
 double promptMilliseconds(const TimingProfile &profile, const MeasuredPrompt &prompt) {
   const TimedWork work(profile);
   double total = 0.0;
@@ -64,33 +59,33 @@ double promptMilliseconds(const TimingProfile &profile, const MeasuredPrompt &pr
   return total;
 }
 
-// The M6 profile keeps within its fit's tolerance on the eleven commands it
-// is fitted to: worst 20 %, mean 8 %.
-void testTheM6ProfileFitsItsCommands() {
+// The M6 profile keeps within its fit's tolerance on the eleven commands it is fitted to: worst 20 %, mean 8 %.
+TEST(TheM6ProfileFitsItsCommands) {
   const auto [worst, mean] = errors(test::kM6FlashNextQ2, test::kM6FlashNextQ2Commands);
   require(worst <= 0.20 && mean <= 0.08,
           "the M6 profile's walls are off by " + std::to_string(worst) + " worst, " + std::to_string(mean) + " mean");
 }
 
 // The Studio 18G profile keeps within 10 % of each of its four commands.
-void testTheStudioProfileFitsItsCommands() {
+TEST(TheStudioProfileFitsItsCommands) {
   const auto [worst, mean] = errors(test::kStudio18GFlashNextQ2, test::kStudio18GFlashNextQ2Commands);
   require(worst <= 0.10, "the Studio profile's walls are off by " + std::to_string(worst));
   static_cast<void>(mean);
 }
 
-// The M6's 2048-row warm-up, a prompt of token 0 that routes ten experts a
-// layer, takes its recorded 3213 ms within 10 %.
-void testTheWarmupIsCalibrated() {
+// The M6's 2048-row warm-up, a prompt of token 0 that routes ten experts a layer, takes its recorded 3213 ms within 10
+// %.
+TEST(TheWarmupIsCalibrated) {
   const double wall = TimedWork(test::kM6FlashNextQ2).warmupTimes(2048).wallMilliseconds;
   require(std::abs(wall - 3213.0) <= 321.3, "the warm-up takes " + std::to_string(wall) + " ms");
 }
 
 // The part of a command's wall that its rows do not add exceeds its host wait: it is GPU work and turnaround too.
-void testTheFixedPartExceedsTheHostWait() {
+TEST(TheFixedPartExceedsTheHostWait) {
   for (const auto &[profile, commands] :
        {std::pair{&test::kM6FlashNextQ2, std::span<const MeasuredCommand>(test::kM6FlashNextQ2Commands)},
-        std::pair{&test::kStudio18GFlashNextQ2, std::span<const MeasuredCommand>(test::kStudio18GFlashNextQ2Commands)}}) {
+        std::pair{&test::kStudio18GFlashNextQ2,
+                  std::span<const MeasuredCommand>(test::kStudio18GFlashNextQ2Commands)}}) {
     for (const MeasuredCommand &command : commands) {
       if (command.rows < 300)
         continue;
@@ -105,7 +100,7 @@ void testTheFixedPartExceedsTheHostWait() {
 }
 
 // Halving the experts' residency adds the read time that compute no longer hides, to a prefill and to a decode command.
-void testHalvingTheResidencyAddsItsReadTime() {
+TEST(HalvingTheResidencyAddsItsReadTime) {
   for (const TimingProfile *profile :
        {&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2, &test::kStudio36FlashNextQ2, &test::k35BStudio18G}) {
     const double share = profile->measuredResidentShare;
@@ -122,8 +117,9 @@ void testHalvingTheResidencyAddsItsReadTime() {
             std::string(profile->name) + ": a smaller store did not cost a prefill its reads");
     const double decodeAdded = test::decodeTimes(*profile, 1, 8, share / 2, 0).wallMilliseconds -
                                test::decodeTimes(*profile, 1, 8, share, 0).wallMilliseconds;
-    const double expected = (test::decodeBytesPerToken(*profile, share / 2) - test::decodeBytesPerToken(*profile, share)) *
-                            8 / profile->decodeWeightBytesPerMillisecond;
+    const double expected =
+        (test::decodeBytesPerToken(*profile, share / 2) - test::decodeBytesPerToken(*profile, share)) * 8 /
+        profile->decodeWeightBytesPerMillisecond;
     require(decodeAdded > 0 && std::abs(decodeAdded - expected) < 1e-6,
             std::string(profile->name) + ": a smaller store did not cost a decode its reads");
   }
@@ -131,7 +127,7 @@ void testHalvingTheResidencyAddsItsReadTime() {
 
 // A target without a store waits on no host steps, and a lane's history reads lengthen its command from its first Index
 // page.
-void testAStoreLessCommandPaysItsHistoryReads() {
+TEST(AStoreLessCommandPaysItsHistoryReads) {
   const TimingProfile &profile = test::kStoreLessSpillFlashNext;
   const TimedWork work(profile);
   const auto times = [&](uint32_t indexPages) {
@@ -155,17 +151,16 @@ void testAStoreLessCommandPaysItsHistoryReads() {
 }
 
 // Routing is the measured one, and the warm-up routes ten experts a layer.
-void testRoutingIsMeasured() {
+TEST(RoutingIsMeasured) {
   const double routed = 48 * test::distinctExperts(test::kM6FlashNextQ2, 300);
-  require(std::abs(routed - 14'500.0) <= 145.0,
-          "a 300-row command routes " + std::to_string(routed) + " experts");
+  require(std::abs(routed - 14'500.0) <= 145.0, "a 300-row command routes " + std::to_string(routed) + " experts");
   require(test::distinctExperts(test::kM6FlashNextQ2, 1) == 10.0 && test::distinctExperts(test::kDense27B, 300) == 0.0,
           "routing exceeds the rows' or routes a dense target's experts");
 }
 
-// The dense 27B profile reproduces its benchmark's prompts within 1 %, and
-// Flint's within half its records' 0.1 s resolution.
-void testTheDenseAndFlintProfilesFitTheirPrompts() {
+// The dense 27B profile reproduces its benchmark's prompts within 1 %, and Flint's within half its records' 0.1 s
+// resolution.
+TEST(TheDenseAndFlintProfilesFitTheirPrompts) {
   for (const MeasuredPrompt &prompt : test::kDense27BPrompts) {
     const double wall = promptMilliseconds(test::kDense27B, prompt);
     require(std::abs(wall - prompt.wallMilliseconds) <= 0.01 * prompt.wallMilliseconds,
@@ -179,7 +174,7 @@ void testTheDenseAndFlintProfilesFitTheirPrompts() {
 }
 
 // A command's passes add up to the whole command's layers, pairs and reads.
-void testThePassesSplitTheLayersAndTheirWork() {
+TEST(ThePassesSplitTheLayersAndTheirWork) {
   for (const TimingProfile *profile : {&test::kM6FlashNextQ2, &test::kFlint}) {
     const TimedWork work(*profile);
     const model::PrefillLane lanes[] = {{.position = 70'000, .rows = 6000}, {.rows = 2000}};
@@ -200,18 +195,17 @@ void testThePassesSplitTheLayersAndTheirWork() {
                 sum.work.spilledKvReadBytes == whole.work.spilledKvReadBytes,
             std::string(profile->name) + ": the passes' work does not add up to the command's");
   }
-  // Flint: the full-attention layers compute every key, the windowed ones at
-  // most 513 a row.
+  // Flint: the full-attention layers compute every key, the windowed ones at most 513 a row.
   const model::PrefillLane deep{.position = 100'000, .rows = 2048};
   const model::CommandWork flint = TimedWork(test::kFlint).prefillWork({&deep, 1});
   require(flint.layerAttentionPairs == model::denseAttentionPairs(100'000, 2048) &&
-              flint.attentionPairs ==
-                  13 * model::denseAttentionPairs(100'000, 2048) + 36 * model::attentionPairs({.windowTokens = 513}, 100'000, 2048),
+              flint.attentionPairs == 13 * model::denseAttentionPairs(100'000, 2048) +
+                                          36 * model::attentionPairs({.windowTokens = 513}, 100'000, 2048),
           "Flint's full and windowed layers are not counted at their reach");
 }
 
 // Every pass reports the pairs of the target's heaviest attention layer, one that runs no full attention too.
-void testEveryPassReportsTheTargetsHeaviestLayer() {
+TEST(EveryPassReportsTheTargetsHeaviestLayer) {
   const model::PrefillLane lanes[] = {{.position = 70'000, .rows = 6000}, {.rows = 2000}};
   for (const TimingProfile *profile : {&test::kM6FlashNextQ2, &test::kFlint}) {
     const TimedWork work(*profile);
@@ -236,7 +230,7 @@ void testEveryPassReportsTheTargetsHeaviestLayer() {
 
 // Every profile is whole: layers that attend, residency and hits within their ranges, and costs that rise with lanes
 // and rows.
-void testEveryProfileIsWhole() {
+TEST(EveryProfileIsWhole) {
   for (const TimingProfile *profile :
        {&test::kM6FlashNextQ2, &test::kStudio18GFlashNextQ2, &test::kStudio36FlashNextQ2,
         &test::kStoreLessSpillFlashNext, &test::kDense27B, &test::kFlint, &test::k35BStudio18G}) {
@@ -245,19 +239,21 @@ void testEveryProfileIsWhole() {
             name + " lacks its layers or turnaround");
     require(profile->decodeMilliseconds[0] > 0 && profile->decodeMilliseconds[3] > profile->decodeMilliseconds[0],
             name + ": four lanes decode no slower than one");
-    require(profile->measuredResidentShare > 0 && profile->measuredResidentShare <= 1, name + ": residency out of range");
+    require(profile->measuredResidentShare > 0 && profile->measuredResidentShare <= 1,
+            name + ": residency out of range");
     if (!profile->experts.experts)
       continue;
     const double hit = test::prefillHit(*profile, profile->measuredResidentShare);
     require(hit >= 0 && hit <= 1 && test::decodeBytesPerToken(*profile, profile->measuredResidentShare) >= 0,
             name + ": hits or reads out of range");
-    require(test::distinctExperts(*profile, 300) < test::distinctExperts(*profile, 8192), name + ": routing does not rise");
+    require(test::distinctExperts(*profile, 300) < test::distinctExperts(*profile, 8192),
+            name + ": routing does not rise");
   }
 }
 
-// A ticket's sample is its times' work with its wall; a timed ticket is not
-// ready before the clock reaches its end and cannot complete before.
-void testTicketsSampleTheirWorkAndWaitForTheirEnd() {
+// A ticket's sample is its times' work with its wall; a timed ticket is not ready before the clock reaches its end and
+// cannot complete before.
+TEST(TicketsSampleTheirWorkAndWaitForTheirEnd) {
   const test::CommandTimes times{.wallMilliseconds = 40.0, .sample = {.work = {.attentionPairs = 300}}};
   const model::CommandSample sample = test::ImmediateTicket({}, times).sample();
   require(sample.work.attentionPairs == 300 && sample.wallMilliseconds == 40.0, "a ticket's sample is not its times");
@@ -271,16 +267,16 @@ void testTicketsSampleTheirWorkAndWaitForTheirEnd() {
 
 // On the harness's clock each command takes the profile's time and starts at the end of the one before, and tokens
 // arrive a decode command apart.
-void testTheHarnessClockRunsCommandsForTheirTime() {
+TEST(TheHarnessClockRunsCommandsForTheirTime) {
   test::EngineHarness harness({.timing = &test::kM6FlashNextQ2});
   harness.model.decodeFinishes = false;
   engine::EngineRequest request = harness.request(1, std::vector<uint32_t>(305, 7));
   request.maxNewTokens = 3;
   request.deadlineMilliseconds = 1e9;
-  harness.engine.submit(std::move(request));
-  harness.runUntilIdle();
+  harness.serve(std::move(request));
   const auto &commands = harness.commands();
-  require(commands.size() == 4 && commands[0].kind == WorkKind::Prefill && commands[0].rows == std::vector<uint32_t>{305},
+  require(commands.size() == 4 && commands[0].kind == WorkKind::Prefill &&
+              commands[0].rows == std::vector<uint32_t>{305},
           "the record is not the prefill and three decodes");
   const model::PrefillLane lane{.rows = 305};
   const double prefill = TimedWork(test::kM6FlashNextQ2).times({&lane, 1}, 0, 1).wallMilliseconds;
@@ -297,7 +293,7 @@ void testTheHarnessClockRunsCommandsForTheirTime() {
 
 // With a rate, a transfer lands a slot's bytes later, a restore once submitted, and the harness clock moves to the next
 // landing.
-void testTheTierLandsTransfersAtItsRate() {
+TEST(TheTierLandsTransfersAtItsRate) {
   test::EngineHarness harness({.tier = test::TierOptions{.bytesPerMillisecond = 0.5}});
   test::TestKvTier &tier = *harness.tier;
   const kv::Components base = tier.components();
@@ -316,13 +312,12 @@ void testTheTierLandsTransfersAtItsRate() {
   require(write->finish() && read->finish(), "a landed transfer failed");
   const std::unique_ptr<engine::KvTransfer> next =
       tier.demote(std::array<uint32_t, 1>{5}, slot(), base, engine::WriteClass::Reclaim, {});
-  harness.runUntil([&] { return next->ready(); }, "the next write did not land");
+  harness.runUntil("the next write did not land", [&] { return next->ready(); });
   require(harness.now() == 401.0, "the clock moved to " + std::to_string(harness.now()) + ", not the landing");
 }
 
-// Noise is seeded: one seed gives the same walls run after run, another
-// different ones.
-void testNoiseIsSeeded() {
+// Noise is seeded: one seed gives the same walls run after run, another different ones.
+TEST(NoiseIsSeeded) {
   const auto walls = [](uint64_t seed) {
     TimingProfile profile = test::kM6FlashNextQ2;
     profile.noise = 0.1;
@@ -342,23 +337,5 @@ void testNoiseIsSeeded() {
 } // namespace
 
 int main(int argc, char **argv) {
-  static constexpr test::TestCase kTests[] = {
-      {"theM6ProfileFitsItsCommands", testTheM6ProfileFitsItsCommands},
-      {"theStudioProfileFitsItsCommands", testTheStudioProfileFitsItsCommands},
-      {"theWarmupIsCalibrated", testTheWarmupIsCalibrated},
-      {"theFixedPartExceedsTheHostWait", testTheFixedPartExceedsTheHostWait},
-      {"halvingTheResidencyAddsItsReadTime", testHalvingTheResidencyAddsItsReadTime},
-      {"aStoreLessCommandPaysItsHistoryReads", testAStoreLessCommandPaysItsHistoryReads},
-      {"routingIsMeasured", testRoutingIsMeasured},
-      {"theDenseAndFlintProfilesFitTheirPrompts", testTheDenseAndFlintProfilesFitTheirPrompts},
-      {"thePassesSplitTheLayersAndTheirWork", testThePassesSplitTheLayersAndTheirWork},
-      {"everyPassReportsTheTargetsHeaviestLayer", testEveryPassReportsTheTargetsHeaviestLayer},
-      {"everyProfileIsWhole", testEveryProfileIsWhole},
-      {"ticketsSampleTheirWorkAndWaitForTheirEnd", testTicketsSampleTheirWorkAndWaitForTheirEnd},
-      {"theHarnessClockRunsCommandsForTheirTime", testTheHarnessClockRunsCommandsForTheirTime},
-      {"theTierLandsTransfersAtItsRate", testTheTierLandsTransfersAtItsRate},
-      {"noiseIsSeeded", testNoiseIsSeeded},
-  };
-  const test::TestGroup groups[] = {{"timing-profile", kTests}};
-  return test::runTests("timing-profile", groups, argc, argv, [] { test::metalStatistics() = {}; });
+  return test::runTests("timing-profile", argc, argv, [] { test::metalStatistics() = {}; });
 }

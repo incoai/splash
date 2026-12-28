@@ -109,7 +109,7 @@ MuseGlimmerVision::MuseGlimmerVision(metal::MetalBackend &backend, const VisionW
 }
 
 void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pixels,
-                               const MetalBuffer &embeddings) const {
+                               const MetalBuffer &embeddings, EncoderBlocks blocks) const {
   const VisionLayout &layout = model_.layout;
   if (!grid.valid() || grid.patches() > maximumPatches_)
     throw std::invalid_argument("image grid exceeds the vision encoder");
@@ -159,16 +159,18 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
       first += rows;
     }
 
-  graph.add("muse_glimmer_vision_patchify", {pixels, scratch(Scratch::Patches)}, frameParams, {tokens, 1, 1});
-  // The patch embedding adds to the positions, and the LayerNorm after it starts the residual stream.
-  graph.add("muse_glimmer_vision_prepare_positions",
-            {model_.positionTable, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)}, gridParams,
-            {tokens, 1, 1});
-  dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches), hidden,
-             tokens, DenseEpilogue::Residual);
-  Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon, FloatOutput::Float32);
+  if (!blocks.first) {
+    graph.add("muse_glimmer_vision_patchify", {pixels, scratch(Scratch::Patches)}, frameParams, {tokens, 1, 1});
+    // The patch embedding adds to the positions, and the LayerNorm after it starts the residual stream.
+    graph.add("muse_glimmer_vision_prepare_positions",
+              {model_.positionTable, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)}, gridParams,
+              {tokens, 1, 1});
+    dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches), hidden,
+               tokens, DenseEpilogue::Residual);
+    Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon, FloatOutput::Float32);
+  }
 
-  for (uint32_t index = 0; index < layout.depth; ++index) {
+  for (uint32_t index = blocks.first; index < blocks.end; ++index) {
     const VisionBlock &block = model_.blocks[index];
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 2 * hiddenSize, hiddenSize, normalized, queryKey, tokens);
@@ -188,6 +190,8 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
     }
   }
 
+  if (blocks.end < layout.depth)
+    return;
   // The projector's first rows reuse the v rows' space, its second ones the merger input's.
   Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
   graph.add("muse_glimmer_vision_merge", {normalized, intermediate}, frameParams, {merged, 1, 1});

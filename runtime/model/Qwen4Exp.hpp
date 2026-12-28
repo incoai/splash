@@ -160,7 +160,7 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .stopTokens = {248044, 248046},
                       .draftVocabulary = kQwenDraftVocabulary,
                       .narrowDraftVocabulary = kQwenNarrowDraftVocabulary,
-                      .draftReadsNextMix = true,
+                      .draftReads = DraftReads::NextMix,
                       .ffnKind = QwenFfnKind::SparseMoe,
                       .overlapsMixers = true,
                       .experts = 256,

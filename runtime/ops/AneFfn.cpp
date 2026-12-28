@@ -726,12 +726,13 @@ void AneFfn::fillNormalized(const metal::MetalBuffer &normalized) {
     bits[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(uniform(random)) >> 16);
 }
 
-double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
-                      const std::array<metal::MetalBuffer, 2> &hidden) {
+AneFfn::Verified AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
+                                const std::array<metal::MetalBuffer, 2> &hidden) {
   if (layers.size() != planes_.size() || layers.front().gate->outputSize != shape_.intermediate)
     throw std::invalid_argument("ANE FFN split verified on other layers than its own");
   if (handoff_->retired()) throw std::runtime_error("ANE FFN split stopped (" + handoff_->reason() + ")");
   fillNormalized(ffn.normalized);
+  Verified verified;
   // Layer l adds its FFN of the normalized rows to hidden[l & 1] into hidden[(l & 1) ^ 1].
   enum class Way : uint8_t { Gpu, GpuPart, Split };
   const auto forward = [&](Way way, uint32_t count, uint32_t rows, Steps steps) {
@@ -754,8 +755,9 @@ double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFf
     }
     if (way == Way::Split) {
       static_cast<void>(commit(graph, {}).wait());
-      if (!completed())
-        throw ane::Refused("ANE FFN split of " + std::to_string(rows) + " rows failed (" + reason() + ")");
+      const std::optional<ane::Handoff::Ran> ran = completed();
+      if (!ran) throw ane::Refused("ANE FFN split of " + std::to_string(rows) + " rows failed (" + reason() + ")");
+      verified.milliseconds += std::chrono::duration<double, std::milli>(ran->total).count();
     } else {
       static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
     }
@@ -764,7 +766,6 @@ double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFf
   // For every function, the split's difference from the GPU alone against what the ANE adds over the GPU's part.
   const uint32_t count = std::min<uint32_t>(2, shape_.layers);
   const std::vector<float> gpu = forward(Way::Gpu, count, stepRows_, Steps::One);
-  double worst = 0.0;
   for (const Steps steps : {Steps::One, Steps::Two}) {
     if (!shares_[static_cast<size_t>(steps)]) continue;
     const std::vector<float> part = forward(Way::GpuPart, count, stepRows_, steps);
@@ -784,10 +785,10 @@ double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFf
       const double error = std::sqrt(difference / contribution);
       if (!(error <= kMaximumAneError))
         fail("differs from the GPU alone's by " + std::to_string(100.0 * error) + "% of the Neural Engine's part");
-      worst = std::max(worst, error);
+      verified.error = std::max(verified.error, error);
     }
   }
-  return worst;
+  return verified;
 }
 
 } // namespace splash::ops

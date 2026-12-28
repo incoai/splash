@@ -50,6 +50,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::inkling2Draft();
   if (family == model::MuseGlimmerLayout{}.family)
     return test::museGlimmerDraft();
+  if (family == model::NemoChonkLayout{}.family)
+    return test::nemoChonkDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -77,8 +79,8 @@ std::string familyValues() {
     const model::FamilyFacts &own = facts.at(index++);
     require(own.family == family.family, std::string(family.family) + "'s facts are another family's");
     out << "family " << family.family << '\n'
-        << "facts experts " << own.experts << " recurrent-state " << own.recurrentState << " ple-table "
-        << own.pleTable << " sparse-kv " << own.sparseKv << " ane-split " << own.aneSplit << " context "
+        << "facts experts " << own.experts << " recurrent-state " << own.recurrentState << " streamed-table "
+        << own.streamedTable << " sparse-kv " << own.sparseKv << " ane-split " << own.aneSplit << " context "
         << own.contextTokens << ".." << own.maximumContextTokens << " activations " << own.activations << '\n'
         << "kv layers " << kv.attentionLayers << " heads " << kv.kvHeads << " dimension " << kv.headDimension
         << " index " << kv.indexDimension << (kv.valuesTokenMajor ? " values-token-major" : "");

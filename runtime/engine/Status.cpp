@@ -365,7 +365,7 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
     w.object("cache", [&] {
       w.field("loaded_model_layout_sha256", cacheIdentity.modelLayoutSha256)
           .field("build_id", cacheIdentity.buildId)
-          .field("dtype", kv::storageFormatName(kvFormat, cacheIdentity.kvLayout.valuesTokenMajor))
+          .field("dtype", cacheIdentity.kvLayout.storageName())
           .field("block_tokens", kv::kPageTokens)
           .field("cached_states", cacheIdentity.cachedStates)
           .field("activations", cacheIdentity.activations == ops::Int8Activations::Off ? "bf16" : "auto")
@@ -486,6 +486,9 @@ void writeDisk(json::Writer &w, const engine::EngineSnapshot &core, const Status
     // Absent while the cache is on, or set Off.
     if (!tier.offReason.empty())
       w.field("off_reason", tier.offReason);
+    // Absent unless this start deleted any.
+    if (tier.plainDeletedBytes)
+      w.field("plain_deleted_bytes", tier.plainDeletedBytes);
     const model::SlotFileDamage &damage = sample.cacheDamage;
     w.object("damage", [&] {
       w.field("checksum_failures", damage.checksumFailures).field("cut_copies", damage.cutCopies);

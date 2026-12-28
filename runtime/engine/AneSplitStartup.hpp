@@ -30,11 +30,10 @@ struct AneSplitSetting final {
   [[nodiscard]] static AneSplitSetting fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows);
 };
 
-// `error` is what AneFfn::verify returned.
 struct AneFfnPrepared final {
   std::unique_ptr<ops::AneFfn> split;
   ops::ane_ffn::ChunkTimings chunks;
-  double error = 0.0;
+  ops::AneFfn::Verified verified;
 };
 
 // The model's side of the split, as functions so that a test can stand in for it.
@@ -47,6 +46,8 @@ struct AneFfnModel final {
   uint32_t units = 0, layers = 0;
   std::function<uint64_t(uint32_t aneUnits)> plannedBytes;
   std::function<ops::ane_ffn::Timings(uint32_t most)> time;
+  // The full chunk's milliseconds a layer on the GPU alone, as time() has it.
+  std::function<double()> timeAlone;
   std::function<ops::ane_ffn::Timing(uint32_t aneUnits)> timeAt;
   std::function<AneFfnPrepared(ops::AneFfn::Shares shares, ops::AneFfn::Rows rows, bool timeChunks)> prepare;
   // This Mac's calibration of the split within `maxAneUnits` units; remember() is true once it is kept.

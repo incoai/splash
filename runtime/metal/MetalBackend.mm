@@ -151,15 +151,15 @@ constexpr uint64_t kCacheLineBytes = 128;
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
 // The most loads one awake step's spin makes, longer than nearly every step's work.
 constexpr uint32_t kHostStepWaitLoads = 1u << 18;
-// The fastest load host_step_wait makes at any GPU clock.
-constexpr std::chrono::nanoseconds kHostStepFastestLoad{220};
+// About the fastest load of host_step_wait seen, on an M6.
+constexpr std::chrono::nanoseconds kHostStepLoad{200};
 // When after its commit the spin check releases each spin; the later ones wait out a GPU busy with other work.
 constexpr std::chrono::milliseconds kHostStepCheckDelays[] = {std::chrono::milliseconds(2),
                                                               std::chrono::milliseconds(20),
                                                               std::chrono::milliseconds(100)};
-// Four times the delay at the fastest load, so a spin begun before its release still spins at it, at any clock.
+// Four delays of such loads, so a spin begun before its release still spins at it even with loads twice as fast.
 constexpr uint32_t hostStepCheckLoads(std::chrono::milliseconds delay) noexcept {
-    return static_cast<uint32_t>(4 * delay / kHostStepFastestLoad);
+    return static_cast<uint32_t>(4 * delay / kHostStepLoad);
 }
 // Byte offset where host_step_wait writes the release it saw and its loads: a cache line past the CPU's counter.
 constexpr NSUInteger kHostStepSeenOffset = 128;
@@ -303,6 +303,39 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+std::string handledError() {
+    try {
+        throw;
+    } catch (const std::exception &error) {
+        return error.what();
+    } catch (...) {
+        return "an unknown exception";
+    }
+}
+
+id<MTLCommandBuffer> newCommandBuffer(id<MTLCommandQueue> queue) {
+    id<MTLCommandBuffer> buffer = [queue commandBuffer];
+    if (!buffer) throw MetalBackendError("unable to create Metal command buffer");
+    return buffer;
+}
+
+// `overlaps`: its dispatches wait for each other at its barriers alone.
+id<MTLComputeCommandEncoder> newEncoder(id<MTLCommandBuffer> buffer, bool overlaps = false) {
+    id<MTLComputeCommandEncoder> encoder =
+        overlaps ? [buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                 : [buffer computeCommandEncoder];
+    if (!encoder) throw MetalBackendError("unable to create Metal compute encoder");
+    return encoder;
+}
+
+std::string pipelineConstants(std::span<const uint32_t> constants) {
+    std::string values;
+    for (const uint32_t value : constants)
+        values += (values.empty() ? "(" : ",") + std::to_string(value);
+    if (!values.empty()) values += ')';
+    return values;
+}
+
 // Any thread may call this: it touches no backend state, and Metal's device and library are thread-safe.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
@@ -326,14 +359,14 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
     }
     if (!function) {
         throw MetalBackendError(
-            "missing Metal function: " + std::string(name) +
+            "missing Metal function: " + std::string(name) + pipelineConstants(constants) +
             (error ? ": " + errorDescription(error) : ""));
     }
     id<MTLComputePipelineState> result =
         [device newComputePipelineStateWithFunction:function error:&error];
     if (!result) {
         throw MetalBackendError(
-            "unable to create Metal pipeline " + std::string(name) +
+            "unable to create Metal pipeline " + std::string(name) + pipelineConstants(constants) +
             ": " + errorDescription(error));
     }
     return result;
@@ -806,10 +839,8 @@ private:
                     try {
                         step.work();
                         worked = true;
-                    } catch (const std::exception &error) {
-                        steps.fail(std::string("host step failed: ") + error.what());
                     } catch (...) {
-                        steps.fail("host step failed");
+                        steps.fail("host step failed: " + handledError());
                     }
                     returned = awakeSeconds();
                     steps.ran(step, pickup, *returned);
@@ -1410,10 +1441,7 @@ struct MetalBackend::Impl {
     void noteCreated(std::string_view name, std::span<const uint32_t> constants, double milliseconds) {
         if (!serving.load(std::memory_order_relaxed)) return;
         pipelinesWhileServing.fetch_add(1, std::memory_order_relaxed);
-        std::string values;
-        for (const uint32_t value : constants)
-            values += (values.empty() ? "(" : ",") + std::to_string(value);
-        if (!values.empty()) values += ')';
+        const std::string values = pipelineConstants(constants);
         if (milliseconds >= kNoticedPipelineMs)
             logWarning("Metal created pipeline ", name, values, " while serving, in ", milliseconds,
                        " ms: no warmup of the start created it");
@@ -1583,76 +1611,9 @@ struct MetalBackend::Impl {
         return command;
     }
 
-    // The buffers a host step adds after the one it ends, in queue order.
-    struct HostStepJoin {
-        __strong id<MTLCommandBuffer> beside = nil, awake = nil, next = nil;
-    };
-
-    // Ends `command` with host step `step` and returns the buffer for the dispatches after it. That is always a new
-    // buffer: only a buffer's start makes what the CPU wrote visible to the GPU, a wait inside one does not.
-    template <class Fail>
-    id<MTLCommandBuffer> encodeHostStep(id<MTLCommandBuffer> command, std::vector<id<MTLCommandBuffer>> &leading,
-                                        std::shared_ptr<HostSteps> &steps, uint64_t sequence, const EventStep &step,
-                                        HostStepJoin &join, Fail &&failEncoding) {
-        if (!steps) {
-            steps = std::make_shared<HostSteps>();
-            steps->backend = asyncState;
-            steps->sequence = sequence;
-            steps->readyEvent = [device newSharedEvent];
-            if (!steps->readyEvent) failEncoding("unable to create Metal shared event");
-            if (hostStepSpin) steps->releases = hostStepSpin->releases;
-        }
-        const uint64_t ready = steps->steps.size() + 1;
-        [command encodeSignalEvent:steps->readyEvent value:ready];
-        HostStepJoin made;
-        if (step.beside) {
-            made.beside = [queue commandBuffer];
-            if (!made.beside) failEncoding("unable to create Metal command buffer");
-        }
-        std::optional<uint32_t> released;
-        if (step.gpu == HostStepGpu::Awake && hostStepSpin) {
-            made.awake = [queue commandBuffer];
-            if (!made.awake) failEncoding("unable to create Metal command buffer");
-            // Without this wait the spin could run ahead of the work before the step and hold it up.
-            [made.awake encodeWaitForEvent:steps->readyEvent value:ready];
-            released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads, failEncoding);
-        }
-        made.next = [queue commandBuffer];
-        if (!made.next) failEncoding("unable to create Metal command buffer");
-        steps->steps.push_back(
-            {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
-        if (made.beside) steps->lastBeside = made.beside;
-        // Nothing may fail from here to the commit: `leading` holds the buffers handed on.
-        leading.push_back(command);
-        steps->commitAfter(command, ready - 1);
-        if (step.kind == EventStep::Kind::Hold) {
-            std::lock_guard lock(steps->commitMutex);
-            steps->hold = ready;
-        } else {
-            hostStepRunner->add(steps, steps->steps.back());
-        }
-        join = made;
-        return made.beside ? made.beside : joinHostStep(join, leading, *steps);
-    }
-
-    // Call once a step's beside dispatches are encoded: hands on their buffer and the spin's, and returns the next.
-    id<MTLCommandBuffer> joinHostStep(HostStepJoin &join, std::vector<id<MTLCommandBuffer>> &leading,
-                                      HostSteps &steps) {
-        for (id<MTLCommandBuffer> buffer : {join.beside, join.awake}) {
-            if (!buffer) continue;
-            leading.push_back(buffer);
-            steps.commitAfter(buffer, steps.steps.size() - 1);
-        }
-        id<MTLCommandBuffer> next = join.next;
-        join = {};
-        return next;
-    }
-
     // Encodes one thread that spins until the release counter reaches the returned value, at most `loads` loads.
-    template <class Fail>
-    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads, Fail &&fail) {
-        id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
-        if (!encoder) fail("unable to create Metal compute encoder");
+    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads) {
+        id<MTLComputeCommandEncoder> encoder = newEncoder(buffer);
         const uint32_t release[2] = {++spin.sequence, loads};
         [encoder setComputePipelineState:spin.pipeline];
         [encoder setBuffer:spin.releases offset:0 atIndex:0];
@@ -1667,22 +1628,20 @@ struct MetalBackend::Impl {
     enum class SpinCheck : uint8_t { Seen, Unseen, Late };
 
     SpinCheck runSpinCheck(HostStepSpin &spin) {
-        const auto fail = [](std::string message) { throw MetalBackendError(std::move(message)); };
         id<MTLCommandQueue> checkQueue = [device newCommandQueue];
-        if (!checkQueue) fail("unable to create Metal command queue");
+        if (!checkQueue) throw MetalBackendError("unable to create Metal command queue");
         const auto *seen = reinterpret_cast<const uint32_t *>(
             static_cast<const uint8_t *>(spin.releases.contents) + kHostStepSeenOffset);
         for (const auto delay : kHostStepCheckDelays) {
-            id<MTLCommandBuffer> buffer = [checkQueue commandBuffer];
-            if (!buffer) fail("unable to create Metal command buffer");
-            const uint32_t value = encodeSpin(spin, buffer, hostStepCheckLoads(delay), fail);
+            id<MTLCommandBuffer> buffer = newCommandBuffer(checkQueue);
+            const uint32_t value = encodeSpin(spin, buffer, hostStepCheckLoads(delay));
             [buffer commit];
             std::this_thread::sleep_for(delay);
             const double released = awakeSeconds();
             release(spin.releases, value);
             [buffer waitUntilCompleted];
             if (buffer.status != MTLCommandBufferStatusCompleted)
-                fail("a GPU spin failed: " + errorDescription(buffer.error));
+                throw MetalBackendError("a GPU spin failed: " + errorDescription(buffer.error));
             // A spin that was not running at its release shows nothing: try again with a later release.
             if (buffer.GPUStartTime >= released || buffer.GPUEndTime <= released) continue;
             // Nor does one that saw it at its first load, as the release may have come before.
@@ -1749,19 +1708,316 @@ struct MetalBackend::Impl {
             hostStepRunner = std::make_unique<HostStepRunner>();
     }
 
-    // Encodes and commits a command whose dispatches index `tables`. With `rest` they are its first part, committed
-    // before `rest` builds the second, which goes into the same ticket.
-    CommandTicket commit(std::span<const PreparedDispatch> dispatches,
-                         std::span<const PreparedTable> tables,
-                         std::span<const EventStep> events,
-                         std::vector<std::shared_ptr<MetalAllocation>> retained,
-                         CommandCompletion completion,
-                         const std::function<Command()> &rest = {},
-                         const std::function<Command()> &tailPart = {},
-                         bool continuesTail = false,
-                         std::function<void(bool, double)> firstEnded = {}) {
-        // Take the tail only once the submission began: a command refused before then leaves it to the next one.
-        std::shared_ptr<CommandTail> continued;
+    // One command, whose buffers are handed on one by one, so that the GPU starts while the rest is still encoded.
+    struct Submission final {
+        Submission(Impl &backend, std::vector<std::shared_ptr<MetalAllocation>> retained, CommandCompletion completion)
+            : impl(backend) {
+            ticket->backend = impl.asyncState;
+            ticket->completion = std::move(completion);
+            ticket->retainedAllocations = std::move(retained);
+            ticket->sequence = impl.asyncState->beginSubmission();
+            ticket->wallStart = AwakeClock::now();
+        }
+
+        void open() { command = newCommandBuffer(impl.queue); }
+
+        // Leaves in `command` the last buffer the part's steps add, with its encoding ended.
+        void encode(const PreparedCommand &part, std::span<const EventStep> events) {
+            EncoderResidency encoderResidency(impl.encoderStamps, part.tables);
+            const bool overlaps = std::ranges::any_of(
+                part.dispatches, [](const PreparedDispatch &item) { return item.source->beside; });
+            for (size_t index = 0; index < part.dispatches.size(); ++index) {
+                encodeSteps(events, index);
+                if (!encoder) {
+                    encoder = newEncoder(command, overlaps);
+                    encoderResidency.begin(encoder);
+                } else if (overlaps && !part.dispatches[index].source->beside) {
+                    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+                encodeDispatch(part.dispatches[index], part.tables, encoderResidency);
+            }
+            encodeSteps(events, part.dispatches.size());
+            endEncoding();
+            dispatchCount += part.dispatches.size();
+        }
+
+        // The GPU runs the first part while the second is built. If it cannot be built, an empty buffer ends the
+        // command, and commit() throws why once the first part ended, in place of the completion's notice.
+        void encodeRest(const std::function<Command()> &rest, std::function<void(bool, double)> firstEnded) {
+            const bool ahead = impl.firstPartAhead() || firstEnded;
+            if (ahead) {
+                if (firstEnded)
+                    [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
+                        firstEnded(ended.status == MTLCommandBufferStatusCompleted, ended.GPUEndTime);
+                    }];
+                handOnLeading();
+            }
+            Command second;
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+            std::vector<EventStep> snapshotEvents;
+#endif
+            std::optional<PreparedCommand> prepared;
+            try {
+                second = rest();
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+                if (!impl.snapshotPipeline.empty())
+                    second = impl.withSnapshot(second, snapshotEvents).value_or(second);
+#endif
+                [[maybe_unused]] const NSUInteger buffers =
+                    checkEvents(second.events, second.dispatches.size(), ahead ? 1 : 0);
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+                impl.lastCommandBuffers = buffers;
+#endif
+                impl.prepareSteps(second.events);
+                prepared = impl.prepare(second.dispatches, second.events);
+            } catch (...) {
+                unbuilt = std::current_exception();
+                ticket->completion = {};
+            }
+            if (ahead) open();
+            if (!prepared) return;
+            ticket->retainedAllocations.insert(ticket->retainedAllocations.end(),
+                                               std::make_move_iterator(prepared->retainedAllocations.begin()),
+                                               std::make_move_iterator(prepared->retainedAllocations.end()));
+            encode(*prepared, second.events);
+        }
+
+        // Commits the last buffer, whose end completes the ticket. `continued`: the tail the command goes on from.
+        void commitLast(const std::shared_ptr<CommandTail> &continued) {
+            ticket->leadingCommands = leading;
+            if (continued) {
+                ticket->leadingCommands.insert(ticket->leadingCommands.begin(), continued->buffer);
+                ticket->continuesTail = true;
+            }
+            // The handler holds the ticket's state strongly: once a waiter gives up on the command, this keeps the
+            // retained allocations until the GPU ends.
+            const std::shared_ptr<CommandTicket::State> state = ticket;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                state->finishCommand(completed);
+            }];
+            const HostSteps *steps = ticket->hostSteps.get();
+            // Without the Hold, which the runner never takes up.
+            impl.asyncState->commitSubmission(ticket->sequence, command, dispatchCount,
+                steps ? steps->steps.size() - (steps->hold != 0) : 0,
+                [weakTicket = std::weak_ptr(ticket)](id<MTLCommandBuffer> completed) {
+                    if (const auto late = weakTicket.lock()) late->finishCommand(completed);
+                },
+                [this](id<MTLCommandBuffer> buffer) { handOn(buffer); });
+        }
+
+        // Builds and commits the command's tail. One that cannot be built is a mistake, thrown once the command ended;
+        // one that Metal gives no buffer or encoder is left out, and the next command finds none to continue.
+        void encodeTail(const std::function<Command()> &tailPart) {
+            PreparedCommand prepared;
+            try {
+                const Command built = tailPart();
+                if (!built.events.empty()) throw MetalBackendError("a command's tail has no event steps");
+                prepared = impl.prepare(built.dispatches);
+            } catch (...) {
+                unbuilt = std::current_exception();
+                return;
+            }
+            try {
+                open();
+                encode(prepared, {});
+                auto made = std::make_shared<CommandTail>();
+                made->buffer = command;
+                made->after = ticket->sequence;
+                made->hostSteps = ticket->hostSteps;
+                made->end->backend = impl.asyncState;
+                made->end->retainedAllocations = std::move(prepared.retainedAllocations);
+                const std::shared_ptr<CommandTail::End> end = made->end;
+                [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
+                    end->finish(ended);
+                }];
+                handOn(command);
+                impl.tail = std::move(made);
+            } catch (...) {
+                if (!std::exchange(impl.tailLeftOut, true))
+                    logWarning("Metal left a command's tail out (", handledError(), "): the GPU does not run its work "
+                               "behind the command; tails left out later are not logged");
+            }
+        }
+
+        // Call where the encoding's error is caught. The buffers handed on still run, so the backend keeps their
+        // allocations, and their submission, which owners read as a command in flight before they free memory.
+        void abandon() {
+            impl.markUnhealthy("Metal command encoding failed: " + handledError());
+            if (leading.empty()) {
+                impl.asyncState->releaseSubmission(ticket->sequence);
+                return;
+            }
+            // HostSteps holds the buffers weakly, so the state must keep those handed on.
+            ticket->leadingCommands = leading;
+            impl.abandonedCommands.push_back(ticket);
+        }
+
+        Impl &impl;
+        std::shared_ptr<CommandTicket::State> ticket = std::make_shared<CommandTicket::State>();
+        // Why a second part or the tail was not built.
+        std::exception_ptr unbuilt;
+
+    private:
+        // The buffers a host step adds after the one it ends, in queue order: dispatches from `at` on go into `next`.
+        struct HostStepJoin {
+            size_t at = 0;
+            __strong id<MTLCommandBuffer> beside = nil, awake = nil, next = nil;
+        };
+
+        void endEncoding() {
+            [encoder endEncoding];
+            encoder = nil;
+        }
+
+        void handOn(id<MTLCommandBuffer> buffer) {
+            if (const std::shared_ptr<HostSteps> &steps = ticket->hostSteps)
+                steps->commitAfter(buffer, steps->steps.size());
+            else
+                [buffer commit];
+        }
+
+        void handOnLeading() {
+            leading.push_back(command);
+            handOn(command);
+        }
+
+        // Encodes those of a part's remaining `events` that come before its dispatch `index`, and takes them off.
+        void encodeSteps(std::span<const EventStep> &events, size_t index) {
+            if (join.next && join.at == index) {
+                endEncoding();
+                joinHostStep();
+            }
+            for (; !events.empty() && events.front().before == index; events = events.subspan(1)) {
+                const EventStep &step = events.front();
+                endEncoding();
+                if (step.kind == EventStep::Kind::Host || step.kind == EventStep::Kind::Hold) {
+                    encodeHostStep(step);
+                    continue;
+                }
+                id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)step.event.nativeHandle();
+                if (step.kind == EventStep::Kind::Wait) {
+                    [command encodeWaitForEvent:event value:step.value];
+                    continue;
+                }
+                [command encodeSignalEvent:event value:step.value];
+                // A buffer that fails may end without its signal, and an agent waiting on that would stall until a
+                // timeout: the CPU delivers the signal instead.
+                const SharedEvent signaled = step.event;
+                const uint64_t value = step.value;
+                [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
+                    if (ended.status == MTLCommandBufferStatusError) signaled.signal(value);
+                }];
+                // Signals with no work between them end one buffer.
+                if (events.size() > 1 && events[1].before == index && events[1].kind == EventStep::Kind::Signal) continue;
+                handOnLeading();
+                open();
+            }
+        }
+
+        // Ends `command` with a host step and goes on in the buffer for the dispatches after it. That is always a new
+        // buffer: only a buffer's start makes what the CPU wrote visible to the GPU, a wait inside one does not.
+        void encodeHostStep(const EventStep &step) {
+            std::shared_ptr<HostSteps> &steps = ticket->hostSteps;
+            if (!steps) {
+                steps = std::make_shared<HostSteps>();
+                steps->backend = impl.asyncState;
+                steps->sequence = ticket->sequence;
+                steps->readyEvent = [impl.device newSharedEvent];
+                if (!steps->readyEvent) throw MetalBackendError("unable to create Metal shared event");
+                if (impl.hostStepSpin) steps->releases = impl.hostStepSpin->releases;
+            }
+            const uint64_t ready = steps->steps.size() + 1;
+            [command encodeSignalEvent:steps->readyEvent value:ready];
+            HostStepJoin made{step.before + step.beside};
+            if (step.beside) made.beside = newCommandBuffer(impl.queue);
+            std::optional<uint32_t> released;
+            if (step.gpu == HostStepGpu::Awake && impl.hostStepSpin) {
+                made.awake = newCommandBuffer(impl.queue);
+                // Without this wait the spin could run ahead of the work before the step and hold it up.
+                [made.awake encodeWaitForEvent:steps->readyEvent value:ready];
+                released = encodeSpin(*impl.hostStepSpin, made.awake, kHostStepWaitLoads);
+            }
+            made.next = newCommandBuffer(impl.queue);
+            steps->steps.push_back(
+                {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
+            if (made.beside) steps->lastBeside = made.beside;
+            // Nothing may fail from here to the commit: `leading` holds the buffers handed on.
+            leading.push_back(command);
+            steps->commitAfter(command, ready - 1);
+            if (step.kind == EventStep::Kind::Hold) {
+                std::lock_guard lock(steps->commitMutex);
+                steps->hold = ready;
+            } else {
+                impl.hostStepRunner->add(steps, steps->steps.back());
+            }
+            join = made;
+            if (made.beside) command = made.beside;
+            else joinHostStep();
+        }
+
+        // Call once a step's beside dispatches are encoded: hands on their buffer and the spin's, and takes the next.
+        void joinHostStep() {
+            HostSteps &steps = *ticket->hostSteps;
+            for (id<MTLCommandBuffer> buffer : {join.beside, join.awake}) {
+                if (!buffer) continue;
+                leading.push_back(buffer);
+                steps.commitAfter(buffer, steps.steps.size() - 1);
+            }
+            command = join.next;
+            join = {};
+        }
+
+        void encodeDispatch(const PreparedDispatch &item, std::span<const PreparedTable> tables,
+                            EncoderResidency &encoderResidency) {
+            const ComputeDispatch &dispatch = *item.source;
+            [encoder setComputePipelineState:item.pipeline];
+            // By argument table entry. The ticket and the dispatches keep the buffers alive.
+            __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
+            NSUInteger offsets[kBufferArgumentEntries];
+            for (const BufferBinding &binding : dispatch.buffers) {
+                const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
+                buffers[binding.index] = buffer.allocation->buffer;
+                offsets[binding.index] = buffer.offsetBytes;
+                encoderResidency.reach(*buffer.allocation, buffer.offsetBytes, buffer.lengthBytes);
+            }
+            // One call per run of consecutive entries.
+            for (uint32_t unbound = item.bufferIndices; unbound;) {
+                const uint32_t first = std::countr_zero(unbound);
+                const uint32_t count = std::countr_one(unbound >> first);
+                [encoder setBuffers:buffers + first offsets:offsets + first withRange:NSMakeRange(first, count)];
+                unbound &= ~(((uint32_t{1} << count) - 1) << first);
+            }
+            for (const BytesBinding &binding : dispatch.bytes)
+                [encoder setBytes:binding.data length:binding.sizeBytes atIndex:binding.index];
+            if (item.table != PreparedDispatch::kNoTable) {
+                encoderResidency.listed(item.table, dispatch.addresses.writes);
+                const PreparedTable &table = tables[item.table];
+                [encoder setBytes:table.addresses.data()
+                           length:table.addresses.size() * sizeof(uint64_t)
+                          atIndex:dispatch.addresses.index];
+            }
+            const IndirectGrid &grid = dispatch.indirectThreadgroups;
+            if (grid.buffer) {
+                const MetalBuffer::Impl &arguments = *grid.buffer.impl_;
+                [encoder dispatchThreadgroupsWithIndirectBuffer:arguments.allocation->buffer
+                                           indirectBufferOffset:arguments.offsetBytes + grid.offsetBytes
+                                          threadsPerThreadgroup:item.threads];
+            } else {
+                [encoder dispatchThreadgroups:item.groups threadsPerThreadgroup:item.threads];
+            }
+        }
+
+        __strong id<MTLCommandBuffer> command = nil;
+        std::vector<id<MTLCommandBuffer>> leading;
+        __strong id<MTLComputeCommandEncoder> encoder = nil;
+        HostStepJoin join;
+        size_t dispatchCount = 0;
+    };
+
+    // Encodes and commits a command, with its second part from `rest`, if any, under the same ticket.
+    CommandTicket commit(PreparedCommand first, std::span<const EventStep> events, CommandCompletion completion,
+                         const std::function<Command()> &rest = {}, const std::function<Command()> &tailPart = {},
+                         bool continuesTail = false, std::function<void(bool, double)> firstEnded = {}) {
         if (continuesTail) {
             if (!tail || tail->after != asyncState->lastSequence())
                 throw MetalBackendError("a command continues no tail of the command before it");
@@ -1773,290 +2029,27 @@ struct MetalBackend::Impl {
         }
         // Before the submission: a runner that cannot start leaves nothing held.
         prepareSteps(events);
-        auto ticketState = std::make_shared<CommandTicket::State>();
-        ticketState->backend = asyncState;
-        ticketState->completion = std::move(completion);
-        ticketState->retainedAllocations = std::move(retained);
-        ticketState->sequence = asyncState->beginSubmission();
-        if (continuesTail) continued = std::move(tail);
-
-        auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
-        // Why a second part or the tail was not built.
+        CommandTicket ticket;
         std::exception_ptr unbuilt;
-
-        auto wallStart = AwakeClock::now();
-        // The buffers are handed on one by one, so that the GPU starts while the rest is still encoded.
-        residency->use();
         // The serving loop's autorelease pool never drains, so what Metal autoreleases must end with this submission.
         @autoreleasepool {
-            // The buffers before `command` handed on to be committed.
-            std::vector<id<MTLCommandBuffer>> leading;
-            // A failure here marks the backend unhealthy. The buffers handed on still run, so the backend keeps their
-            // allocations, and their submission, which owners read as a command in flight before they free memory.
+            Submission submission(*this, std::move(first.retainedAllocations), std::move(completion));
+            // Only now: a command refused before its submission began leaves the tail to the next one.
+            const std::shared_ptr<CommandTail> continued = continuesTail ? std::move(tail) : nullptr;
+            residency->use();
             try {
-                id<MTLCommandBuffer> command = [queue commandBuffer];
-                if (!command) {
-                    failEncoding("unable to create Metal command buffer");
-                }
-                ticketState->wallStart = wallStart;
-                const auto commitEncoded = [&](id<MTLCommandBuffer> buffer) {
-                    if (const std::shared_ptr<HostSteps> &steps = ticketState->hostSteps)
-                        steps->commitAfter(buffer, steps->steps.size());
-                    else
-                        [buffer commit];
-                };
-                // Encodes a part and leaves in `command` the last buffer its steps add, with its encoding ended.
-                const auto encode = [&](std::span<const PreparedDispatch> dispatches,
-                                        std::span<const PreparedTable> tables,
-                                        std::span<const EventStep> events) {
-                    id<MTLComputeCommandEncoder> encoder = nil;
-                    auto step = events.begin();
-                    size_t joinAt = 0;
-                    HostStepJoin join;
-                    const auto encodeSteps = [&](size_t encoded) {
-                        if (joinAt && joinAt == encoded) {
-                            if (encoder) {
-                                [encoder endEncoding];
-                                encoder = nil;
-                            }
-                            command = joinHostStep(join, leading, *ticketState->hostSteps);
-                            joinAt = 0;
-                        }
-                        for (; step != events.end() && step->before == encoded; ++step) {
-                            if (encoder) {
-                                [encoder endEncoding];
-                                encoder = nil;
-                            }
-                            if (step->kind == EventStep::Kind::Host || step->kind == EventStep::Kind::Hold) {
-                                command = encodeHostStep(command, leading, ticketState->hostSteps,
-                                                         ticketState->sequence, *step, join, failEncoding);
-                                if (step->beside) joinAt = encoded + step->beside;
-                                continue;
-                            }
-                            id<MTLSharedEvent> event =
-                                (__bridge id<MTLSharedEvent>)step->event.nativeHandle();
-                            if (step->kind == EventStep::Kind::Wait) {
-                                [command encodeWaitForEvent:event value:step->value];
-                                continue;
-                            }
-                            [command encodeSignalEvent:event value:step->value];
-                            // A buffer that fails may end without its signal, and an agent waiting on that would stall
-                            // until a timeout: the CPU delivers the signal instead.
-                            const SharedEvent signaled = step->event;
-                            const uint64_t value = step->value;
-                            [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
-                                if (ended.status == MTLCommandBufferStatusError)
-                                    signaled.signal(value);
-                            }];
-                            // Signals with no work between them end one buffer.
-                            if (const auto next = std::next(step); next != events.end() && next->before == encoded &&
-                                                                   next->kind == EventStep::Kind::Signal)
-                                continue;
-                            leading.push_back(command);
-                            commitEncoded(command);
-                            command = [queue commandBuffer];
-                            if (!command) {
-                                failEncoding("unable to create Metal command buffer");
-                            }
-                        }
-                    };
-                    // By argument table entry. The ticket and the dispatches keep the buffers alive.
-                    __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
-                    NSUInteger offsets[kBufferArgumentEntries];
-                    EncoderResidency encoderResidency(encoderStamps, tables);
-                    for (size_t index = 0; index < dispatches.size(); ++index) {
-                        encodeSteps(index);
-                        const PreparedDispatch &item = dispatches[index];
-                        const ComputeDispatch &dispatch = *item.source;
-                        if (!encoder) {
-                            encoder = [command computeCommandEncoder];
-                            if (!encoder) {
-                                failEncoding("unable to create Metal compute encoder");
-                            }
-                            encoderResidency.begin(encoder);
-                        }
-                        [encoder setComputePipelineState:item.pipeline];
-                        for (const BufferBinding &binding : dispatch.buffers) {
-                            const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
-                            buffers[binding.index] = buffer.allocation->buffer;
-                            offsets[binding.index] = buffer.offsetBytes;
-                            encoderResidency.reach(*buffer.allocation, buffer.offsetBytes, buffer.lengthBytes);
-                        }
-                        // One call per run of consecutive entries.
-                        for (uint32_t unbound = item.bufferIndices; unbound;) {
-                            const uint32_t first = std::countr_zero(unbound);
-                            const uint32_t count = std::countr_one(unbound >> first);
-                            [encoder setBuffers:buffers + first
-                                        offsets:offsets + first
-                                      withRange:NSMakeRange(first, count)];
-                            unbound &= ~(((uint32_t{1} << count) - 1) << first);
-                        }
-                        for (const BytesBinding &binding : dispatch.bytes) {
-                            [encoder setBytes:binding.data
-                                       length:binding.sizeBytes
-                                      atIndex:binding.index];
-                        }
-                        if (item.table != PreparedDispatch::kNoTable) {
-                            encoderResidency.listed(item.table, dispatch.addresses.writes);
-                            const PreparedTable &table = tables[item.table];
-                            [encoder setBytes:table.addresses.data()
-                                       length:table.addresses.size() * sizeof(uint64_t)
-                                      atIndex:dispatch.addresses.index];
-                        }
-                        const IndirectGrid &grid = dispatch.indirectThreadgroups;
-                        if (grid.buffer) {
-                            const MetalBuffer::Impl &arguments = *grid.buffer.impl_;
-                            [encoder
-                                dispatchThreadgroupsWithIndirectBuffer:
-                                    arguments.allocation->buffer
-                                                  indirectBufferOffset:
-                                    arguments.offsetBytes + grid.offsetBytes
-                                                 threadsPerThreadgroup:item.threads];
-                        } else {
-                            [encoder dispatchThreadgroups:item.groups
-                                     threadsPerThreadgroup:item.threads];
-                        }
-                    }
-                    encodeSteps(dispatches.size());
-                    if (encoder) [encoder endEncoding];
-                };
-                encode(dispatches, tables, events);
-                size_t dispatchCount = dispatches.size();
-                if (rest) {
-                    // The GPU runs the first part while the second is built; its failure is the command's.
-                    const bool ahead = firstPartAhead() || firstEnded;
-                    if (ahead) {
-                        if (firstEnded)
-                            [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
-                                firstEnded(ended.status == MTLCommandBufferStatusCompleted, ended.GPUEndTime);
-                            }];
-                        leading.push_back(command);
-                        commitEncoded(command);
-                    }
-                    // If the second part cannot be built, an empty buffer ends the command, and the submission throws
-                    // why once the first part ended, in place of the completion's notice.
-                    Command second;
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-                    std::vector<EventStep> snapshotEvents;
-#endif
-                    std::optional<PreparedCommand> prepared;
-                    try {
-                        second = rest();
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-                        if (!snapshotPipeline.empty())
-                            second = withSnapshot(second, snapshotEvents).value_or(second);
-#endif
-                        [[maybe_unused]] const NSUInteger buffers =
-                            checkEvents(second.events, second.dispatches.size(), ahead ? 1 : 0);
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-                        lastCommandBuffers = buffers;
-#endif
-                        prepareSteps(second.events);
-                        prepared = prepare(second.dispatches, second.events);
-                    } catch (...) {
-                        unbuilt = std::current_exception();
-                        ticketState->completion = {};
-                    }
-                    if (ahead) {
-                        command = [queue commandBuffer];
-                        if (!command) {
-                            failEncoding("unable to create Metal command buffer");
-                        }
-                    }
-                    if (prepared) {
-                        ticketState->retainedAllocations.insert(
-                            ticketState->retainedAllocations.end(),
-                            std::make_move_iterator(prepared->retainedAllocations.begin()),
-                            std::make_move_iterator(prepared->retainedAllocations.end()));
-                        encode(prepared->dispatches, prepared->tables, second.events);
-                        dispatchCount += second.dispatches.size();
-                    }
-                }
-                ticketState->leadingCommands = leading;
-                if (continued) {
-                    ticketState->leadingCommands.insert(ticketState->leadingCommands.begin(), continued->buffer);
-                    ticketState->continuesTail = true;
-                }
-
-                // The handler holds the ticket's state strongly: once a waiter gives up on the command, this keeps the
-                // retained allocations until the GPU ends.
-                [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                    ticketState->finishCommand(completed);
-                }];
-                const HostSteps *steps = ticketState->hostSteps.get();
-                // Without the Hold, which the runner never takes up.
-                asyncState->commitSubmission(ticketState->sequence, command, dispatchCount,
-                    steps ? steps->steps.size() - (steps->hold != 0) : 0,
-                    [weakTicket = std::weak_ptr(ticketState)](
-                        id<MTLCommandBuffer> completed) {
-                        if (auto ticket = weakTicket.lock())
-                            ticket->finishCommand(completed);
-                    }, commitEncoded);
-                // A tail that cannot be built is a mistake, thrown once the command ended. One that Metal gives no
-                // buffer or encoder is left out: the next command finds none to continue.
-                std::optional<PreparedCommand> preparedTail;
-                if (tailPart && !unbuilt) {
-                    try {
-                        const Command built = tailPart();
-                        if (!built.events.empty()) throw MetalBackendError("a command's tail has no event steps");
-                        preparedTail = prepare(built.dispatches);
-                    } catch (...) {
-                        unbuilt = std::current_exception();
-                    }
-                }
-                if (preparedTail) {
-                    try {
-                        command = [queue commandBuffer];
-                        if (!command) failEncoding("unable to create Metal command buffer");
-                        encode(preparedTail->dispatches, preparedTail->tables, {});
-                        auto made = std::make_shared<CommandTail>();
-                        made->buffer = command;
-                        made->after = ticketState->sequence;
-                        made->hostSteps = ticketState->hostSteps;
-                        made->end->backend = asyncState;
-                        made->end->retainedAllocations = std::move(preparedTail->retainedAllocations);
-                        const std::shared_ptr<CommandTail::End> end = made->end;
-                        [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
-                            end->finish(ended);
-                        }];
-                        commitEncoded(command);
-                        tail = std::move(made);
-                    } catch (...) {
-                        if (!tailLeftOut) {
-                            tailLeftOut = true;
-                            constexpr std::string_view kLeftOut =
-                                ": the GPU does not run its work behind the command; tails left out later are not "
-                                "logged";
-                            try {
-                                throw;
-                            } catch (const std::exception &error) {
-                                logWarning("Metal left a command's tail out (", error.what(), ")", kLeftOut);
-                            } catch (...) {
-                                logWarning("Metal left a command's tail out", kLeftOut);
-                            }
-                        }
-                    }
-                }
+                submission.open();
+                submission.encode(first, events);
+                if (rest) submission.encodeRest(rest, std::move(firstEnded));
+                submission.commitLast(continued);
+                if (tailPart && !submission.unbuilt) submission.encodeTail(tailPart);
             } catch (...) {
-                std::string reason = "Metal command encoding failed";
-                try {
-                    throw;
-                } catch (const std::exception &error) {
-                    reason += std::string(": ") + error.what();
-                } catch (...) {
-                }
-                markUnhealthy(std::move(reason));
-                // HostSteps holds the buffers weakly, so the state must keep those handed on.
-                if (leading.empty()) {
-                    asyncState->releaseSubmission(ticketState->sequence);
-                } else {
-                    ticketState->leadingCommands = leading;
-                    abandonedCommands.push_back(ticketState);
-                }
+                submission.abandon();
                 throw;
             }
+            ticket = CommandTicket(std::move(submission.ticket));
+            unbuilt = submission.unbuilt;
         }
-        CommandTicket ticket(std::move(ticketState));
         // Unwinding destroys the ticket, which waits for what was handed on.
         if (unbuilt) std::rethrow_exception(unbuilt);
         return ticket;
@@ -2083,7 +2076,7 @@ struct MetalBackend::Impl {
             runSteps(index);
             const PreparedDispatch &item = command.dispatches[index];
             const CommandTiming timing =
-                commit({&item, 1}, command.tables, {}, command.retainedAllocations, {}).wait();
+                commit({{item}, command.tables, command.retainedAllocations}, {}, {}).wait();
             dispatchProfile.push_back(
                 {item.source->pipelineName, timing.gpuSeconds});
             total.gpuSeconds += timing.gpuSeconds;
@@ -2595,10 +2588,7 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
     if (impl_->dispatchProfiling)
         return impl_->submitProfiled(command.dispatches, command.events, std::move(completion));
 #endif
-    Impl::PreparedCommand prepared = impl_->prepare(command.dispatches, command.events);
-    return impl_->commit(prepared.dispatches, prepared.tables, command.events,
-                         std::move(prepared.retainedAllocations),
-                         std::move(completion));
+    return impl_->commit(impl_->prepare(command.dispatches, command.events), command.events, std::move(completion));
 }
 
 CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
@@ -2621,9 +2611,8 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const 
         return submitCommandAsync(Command{dispatches, events}, std::move(completion));
     }
 #endif
-    Impl::PreparedCommand prepared = impl_->prepare(first.dispatches);
-    return impl_->commit(prepared.dispatches, prepared.tables, {}, std::move(prepared.retainedAllocations),
-                         std::move(completion), rest, tail, continuesTail, std::move(firstEnded));
+    return impl_->commit(impl_->prepare(first.dispatches), {}, std::move(completion), rest, tail, continuesTail,
+                         std::move(firstEnded));
 }
 
 uint64_t MetalBackend::tailFollows() const noexcept { return impl_->tail ? impl_->tail->after : 0; }

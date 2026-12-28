@@ -33,11 +33,11 @@ DEFINITION = re.compile(
     re.MULTILINE,
 )
 SYMBOL = re.compile(r"@([-\w$.]+)")
-# A module's type names, plain or quoted, and the class names in its alias metadata.
+# A module's type names, plain or quoted, and the class and function names in its alias metadata.
 TYPE = r"(?:struct|class|union)\."
 TYPE_NAMES = (
     (re.compile(rf'%(?:{TYPE}[-\w$.]+|"{TYPE}[^"]*")'), "%type.defined.{}"),
-    (re.compile(r'!"_ZTS[^"]*"'), '!"_ZTS.defined.{}"'),
+    (re.compile(r'!"_Z[^"]*"'), '!"_Z.defined.{}"'),
 )
 
 

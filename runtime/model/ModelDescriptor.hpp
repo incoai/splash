@@ -6,6 +6,7 @@
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
 #include "MuseGlimmer.hpp"
+#include "NemoChonk.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "Qwen4Exp.hpp"
@@ -27,11 +28,12 @@
 namespace splash::model {
 
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
-                                  MuseGlimmerLayout>;
+                                  MuseGlimmerLayout, NemoChonkLayout>;
 
 // In the order refusals name them.
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{},  Qwen3_6MoeLayout{}, kQwen3_5_122BLayout,  Qwen4ExpLayout{},
-                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{}};
+                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{},
+                                      NemoChonkLayout{}};
 static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
                          kFamilies),
               "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
@@ -122,7 +124,7 @@ struct FamilyFacts final {
   std::string_view family;
   bool experts = false;
   bool recurrentState = false;
-  bool pleTable = false;
+  bool streamedTable = false;
   bool sparseKv = false;
   // Whether the Neural Engine may take a part of its prefill.
   bool aneSplit = false;
