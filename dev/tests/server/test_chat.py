@@ -11,8 +11,7 @@ from server import server
 NODE = shutil.which("node")
 CHAT = Path(__file__).resolve().parents[3] / "server" / "chat.html"
 
-# Execute the complete production script with a minimal DOM and controlled I/O.
-# Tests drive the registered UI handlers; no copied production handler or network.
+# Runs the page's whole script with a minimal DOM and controlled I/O.
 HARNESS = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -316,8 +315,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_api_key_field_shows_only_once_the_server_answers_401(self):
-        # Only a server started with --api-key answers 401, to /v1/models or a
-        # chat, and the field stays once the key is entered.
+        # Only a server started with --api-key answers 401.
         self.run_chat(r"""
 (async () => {
   const text = () => served(['text']);
@@ -447,8 +445,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_a_reload_keeps_pdfs_and_each_question_with_its_answer(self):
-        # A question never goes alone; an attachment that can't be kept says so in its
-        # place.
+        # An attachment the page cannot keep says so in its place.
         self.run_chat(r"""
 (async () => {
   class Storage extends Map {
@@ -572,6 +569,8 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
     // With --default-reasoning-effort none, a request that sends none does
     // not think.
     [{...QWEN38, thinks: false, default: null}, [['', 'Auto (Off)'], ...levels], 'low'],
+    // A model that always thinks has no Off.
+    [{...QWEN38, off: false}, [['', 'Auto (Extra High)'], ...levels.slice(0, 3)], 'low'],
     // The saved effort is not one of Qwen3.6's; storage keeps it for a model
     // that offers it.
     [QWEN36, [['', 'Auto'], ['none', 'Off']], ''],
@@ -584,6 +583,11 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
     assert.equal(chat.elements.effort.value, value);
     assert.equal(storage.get('splash-thinking-effort'), 'low');
   }
+  // An Off picked for another model is the least effort of one that always thinks.
+  const always = createChat(new Map([['splash-thinking-effort', 'none']]), true,
+    () => served(undefined, {...QWEN38, off: false}));
+  await flush();
+  assert.equal(always.elements.effort.value, 'low');
   // A model that decides itself whether to think hides the menu and gets no
   // effort, a saved one included.
   const flint = createChat(new Map([['splash-thinking-effort', 'low']]), true,
@@ -598,8 +602,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_default_effort_omits_reasoning_effort(self):
-        # The server's --default-reasoning-effort, or the template's default,
-        # applies until the user picks an effort.
+        # The server's default applies until the user picks an effort.
         self.run_chat(r"""
 (async () => {
   const chat = createChat();
@@ -618,8 +621,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_saves_chats_without_crypto_random_uuid(self):
-        # Browsers omit crypto.randomUUID outside secure contexts, such as a
-        # LAN address over plain HTTP (#142).
+        # Browsers omit crypto.randomUUID outside secure contexts (LAN over HTTP).
         self.run_chat(r"""
 (async () => {
   const {webcrypto} = require('node:crypto');
@@ -641,8 +643,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_saves_chats_that_exceed_the_storage_quota(self):
-        # Browser storage throws once the site holds more than a few MB, which
-        # one photo's data URL can fill.
+        # Browser storage throws past a few MB, which one photo's data URL can fill.
         self.run_chat(r"""
 (async () => {
   class Storage extends Map {
@@ -734,6 +735,14 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
   assert.equal(second.elements.chat.children[0].id, 'empty');
   await send(second, 'three');
   assert.deepEqual(saved(), ['three', 'two']);
+  // A chat open in both goes on from what the other added.
+  first.elements.recents.children[0].querySelector('.recent-open').handlers.click();
+  await send(first, 'four');
+  assert.equal(second.elements.chat.children.length, 4);
+  await send(second, 'five');
+  const [both] = JSON.parse(storage.get('splash-chats'));
+  assert.deepEqual(both.messages.filter(message => message.role === 'user').map(message => message.content),
+    ['three', 'four', 'five']);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 

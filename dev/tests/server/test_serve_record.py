@@ -11,8 +11,7 @@ from server import serve_record
 
 class ServeRecordTests(unittest.TestCase):
     def setUp(self):
-        # A record that cannot be written: its directory gone, or a directory
-        # in its place.
+        # A record that cannot be written: no directory, or a directory in its place.
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.directory / "taken.json").mkdir()
         self.unwritable = (

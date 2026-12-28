@@ -277,7 +277,12 @@ struct TranscriptTests {
         reply.text += String(repeating: " And more.", count: 200)
         #expect(try await send(live: false) == "\(paragraph)swiftlet a = 1\nlet b = 2Done.".count + 10 * 200)
         _ = try await run("document.querySelector('.copy-reply').click(); return ''")
-        #expect(try await settled({ NSPasteboard.general.string(forType: .string) ?? "" }) { $0 == reply.text } == reply.text)
+        let copied = try await settled({ NSPasteboard.general.string(forType: .string) ?? "" }) { $0 == reply.text }
+        withKnownIssue("no clipboard, as over SSH where nobody is logged in") {
+            #expect(copied == reply.text)
+        } when: {
+            !NSPasteboard.works
+        }
     }
 
     @Test func aLongThoughtShowsItsLatestLinesWhileItStreamsAndAllOnceOpened() async throws {

@@ -186,11 +186,7 @@ class ResponseTimingsTests(HarnessTestCase):
         for batches, remaining in (([[14, 15]], 0), ([[14, 15], [14, 15, 4]], 3)):
             with self.subTest(batches=batches):
                 harness = self.harness(FakeRuntime(Plan(batches)))
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(reasoning_effort="none")
-                )
-                self.assertEqual(status, 200)
-                metrics = json.loads(payload)["metrics"]
+                metrics = harness.chat(reasoning_effort="none")["metrics"]
                 self.assertEqual(metrics["decode"]["tokens"], remaining)
                 latency = metrics["request_latency"]
                 if remaining:

@@ -49,11 +49,12 @@ readout.
    tokens are identical. A score of a prompt that opens a think block is
    refused, because the answer would sit inside it; a read takes it (Reading a
    prompt, below). A model that opens its reasoning itself
-   (Flint: its template has no thinking switch, `/status` `reasoning_switch`
-   false) would open it right after the generation prompt, so an empty think
-   block, `<think></think>`, comes first, as `/v1/judgments` and
-   `/v1/systemone` read their slots after it; a prefix that starts with
-   `<think>` replaces it. The assistant prefix is appended to the rendered
+   (Flint, Inkling 2, Mistral 5 and Muse Glimmer: `/status` `reasoning_switch`
+   false) would open it right after the generation prompt, so what starts its
+   answer comes first (`ChatFormat.answer_start`): an empty think block, for
+   Flint `<think></think>`, and the answer's frame where its turn has messages,
+   as `/v1/judgments` and `/v1/systemone` read their slots after them; a prefix
+   that starts with `<think>` replaces them. The assistant prefix is appended to the rendered
    text, and the result must extend Chat's tokens unchanged.
 3. **Labels.** Each label must be exactly one token in its position: the
    prompt text plus prefix plus label must tokenize as the prompt tokens plus
@@ -196,12 +197,11 @@ Fields:
   agent's requests do.
 - `reasoning_effort` and `chat_template_kwargs`: as in Chat. The server's
   `--default-reasoning-effort` applies, and thinking must end up disabled.
-- `assistant_prefix`: optional text after the assistant turn's opening (after
-  the empty think block for a model that opens its reasoning itself).
+- `assistant_prefix`: optional text where the model's answer starts (after an
+  empty think block for a model that opens its reasoning itself).
 - `labels`: two or more labels, each one token in that position, or
-  `label_token_ids`, which overrides the text labels. A request without both
-  is a read: it prefills its prompt only and answers usage and timing
-  (Reading a prompt, below).
+  `label_token_ids`, which overrides the text labels. Without both the request
+  only reads its prompt (below).
 - `temperature`: optional, default 1. It divides only the label logits used
   for `prob`.
 - `return_top_k`: optional, 0 to 20.
@@ -243,39 +243,15 @@ curl -s http://127.0.0.1:8001/v1/score -H "Authorization: Bearer $SPLASH_API_KEY
 
 ### Reading a prompt
 
-A request without `labels` and without `label_token_ids` only reads its prompt:
-the rule underneath is that a request that asks for no output tokens reads its
-prompt, and score tokens, when it has them, add the readout at its end. A read
-renders and prefills its prompt exactly as a score would, leaves its state in
-the prefix cache as a score does, and answers with `usage` and `timing` only.
-It runs the normal plan, not split-free: it reads no logits out, so nothing of
-it depends on the requests beside it. `temperature` and `return_top_k` shape a
-score's answer, so a read with either gets a 400. A read without
-`assistant_prefix` also takes a prompt that opens a think block, as an agent's
-requests at the default effort do: it prefills the prompt as Chat sends it and
-appends nothing, not even the empty think block. A read with a prefix, which
-would follow the reasoning, is refused as a score is.
-
-A client reads ahead with it: it sends the turn it is about to send, such as
-the draft a user is typing, and the real request finds that prompt cached and
-reads only what changed. A batch may mix reads and scores. Splash's chat page
-reads its draft this way after half a second without typing, with one read at
-a time: a newer draft cancels the older read, and pressing enter on another
-text cancels it too.
-
-```bash
-curl -s http://127.0.0.1:8001/v1/score -H "Authorization: Bearer $SPLASH_API_KEY" \
-  -H 'Content-Type: application/json' -d '{
-  "messages": [{"role": "user", "content": "Draft the reply: my flight is delayed again"}],
-  "reasoning_effort": "none"
-}'
-```
-
-```json
-{"object": "score", "model": "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL",
- "usage": {"prompt_tokens": 42, "cached_tokens": 0},
- "timing": {"queue_ms": 0.3, "prefill_ms": 18.2, "total_ms": 18.5}}
-```
+A request without `labels` and `label_token_ids` is a read. It prefills its
+prompt split-free as a score does, leaves the state in the prefix cache, and
+answers with `usage` and `timing` alone. So a client can send a draft while the
+user types, and the request that follows reads only what changed: on an M3 Ultra
+a prompt of 7,602 tokens gave its first token after 53 ms instead of about 2 s.
+Without an `assistant_prefix` a read takes the prompt as Chat sends it, a think
+block it opens included, and adds no empty one. `temperature` and `return_top_k` shape a score's answer, so a read with
+either gets a 400. Splash's chat page reads its draft after half a second
+without typing, one read at a time.
 
 ### Choice by letter
 
@@ -308,8 +284,7 @@ together. Prompts that share their beginning, such as our product against
 1–3 candidates, are prefilled once up to the shared boundary: the engine lets
 later requests wait for the first one's state there (`waiting_prefix`). The
 response is `{"object": "list", "data": [ ...one score result per request ]}`;
-items may mix reads and scores, and a read's entry holds its `usage` and
-`timing` only.
+items may mix reads and scores.
 
 ### `POST /v1/decisions`
 

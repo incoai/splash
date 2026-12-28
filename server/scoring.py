@@ -2,16 +2,17 @@
 
 A score request renders its messages exactly as /v1/chat/completions does
 (same chat template, reasoning effort, images and tokenization), appends
-`assistant_prefix` after the assistant turn's opening (after an empty think
-block for a model that opens its reasoning itself), and reads the final
-position's logits at its labels' single tokens in one native prefill, with
-no decoding. The native result also carries the position's log-sum-exp over
-the whole vocabulary and its highest logits, from which full-vocabulary log
-probabilities, the labels' probability mass and the top tokens follow.
+`assistant_prefix` where the model's answer starts (after an empty think
+block for a model that opens its reasoning itself, and the answer's own frame
+where its turn has messages), and reads the final position's logits at its
+labels' single tokens in one native prefill, with no decoding. The native
+result also carries the position's log-sum-exp over the whole vocabulary and
+its highest logits, from which full-vocabulary log probabilities, the labels'
+probability mass and the top tokens follow.
 
 A request without `labels` and without `label_token_ids` is a read: it
-prefills the prompt only, running the normal plan, and answers with usage
-and timing — a client warms the prefix cache with what it is about to send.
+prefills the prompt only, on the split-free plan of a score, and answers with
+usage and timing — a client warms the prefix cache with what it is about to send.
 
 See docs/decision-scoring.md for the design and the API.
 """

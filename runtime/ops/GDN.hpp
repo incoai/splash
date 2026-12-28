@@ -6,6 +6,7 @@
 #include "ops/LaneTable.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/RecurrentWorkspace.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -165,6 +166,16 @@ struct GdnOutputCodes final {
 
 class GDN final {
 public:
+  [[nodiscard]] static constexpr RecurrentWorkspace workspace(const GdnShape &shape, uint64_t rows) noexcept {
+    const uint64_t blockRows = gdnScratchRows(rows), values = uint64_t{shape.valueHeads} * shape.headDimension;
+    return {.packed = rows * shape.packedWidth * 2,
+            .keyBlocks = blockRows * 2 * shape.keyHeads * shape.headDimension * 2,
+            .solutions = blockRows * values * 2,
+            .decay = rows * gdn_gate_values(shape.keyHeads, shape.valueHeads) * 4,
+            .beta = rows * shape.valueHeads * 2,
+            .outputs = rows * values * 2,
+            .hidden = rows * values * 2};
+  }
   // Captures must ascend. Each ends a run of the scan, where a bf16 state or a scan in blocks rounds as a prefill that
   // ends there would. Without `codes` a capture holds the state as it is; with them the scan goes on from the codes
   // decoded, as a request restored from them does.

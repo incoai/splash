@@ -1,4 +1,5 @@
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/Model.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
@@ -7,7 +8,6 @@
 #include <array>
 #include <cstdlib>
 #include <initializer_list>
-#include <iostream>
 #include <stdexcept>
 #include <vector>
 
@@ -15,6 +15,8 @@ using namespace splash;
 using benchmark::draftContextRows;
 
 namespace {
+
+constexpr std::string_view testArea = "draft-context-plan";
 
 using splash::test::rejects;
 using splash::test::require;
@@ -48,7 +50,7 @@ uint32_t resets(const DraftContextPlan &plan) {
       [](const DraftCaptureSpan &span) { return span.resetDraftState; }));
 }
 
-void testColdLengths() {
+TEST(ColdLengths) {
   constexpr std::array<uint32_t, 12> lengths{0,  1,    7,    8,    31,   32,
                                              33, 2047, 2048, 2049, 4096, 10000};
   for (uint32_t length : lengths) {
@@ -60,7 +62,7 @@ void testColdLengths() {
   }
 }
 
-void testPartialHit() {
+TEST(PartialHit) {
   {
     const auto plan = activePlan(4096, 5000);
     require(plan.captureSpans.size() == 1, "short suffix lost capture span");
@@ -87,7 +89,7 @@ void testPartialHit() {
   }
 }
 
-void testFinalFullBlockBound() {
+TEST(FinalFullBlockBound) {
   const auto plan = cachedPlan(0, 10000, {9984});
   require(plan.captureSpans.size() == 1,
           "nearby final boundaries should share one capture span");
@@ -105,7 +107,7 @@ void testFinalFullBlockBound() {
           "Page32-aligned prompt lost a required draft-context row");
 }
 
-void testBenchmarkWorkIncludesRecoveryPoints() {
+TEST(BenchmarkWorkIncludesRecoveryPoints) {
   const uint32_t interval = engine::kPrefillCheckpointTokens;
   using benchmark::expectedDraftContextRows;
   // No checkpoint within one prefill chunk of an end: not 8192 before 9984, nor 12288 before 14080.
@@ -121,7 +123,7 @@ void testBenchmarkWorkIncludesRecoveryPoints() {
           "benchmark changed disabled, short, or exact-hit draft work");
 }
 
-void testJunctionDistancesAndReservation() {
+TEST(JunctionDistancesAndReservation) {
   {
     const auto plan = cachedPlan(4096, 7000, {5000});
     require(
@@ -155,7 +157,7 @@ void testJunctionDistancesAndReservation() {
   }
 }
 
-void testJunctionAndLatestReplayAreBothMaterialized() {
+TEST(JunctionAndLatestReplayAreBothMaterialized) {
   const auto plan = cachedPlan(0, 10000, {4096, 9984});
   require(plan.boundaries.size() == 3,
           "two cache states and active end were not retained");
@@ -171,7 +173,7 @@ void testJunctionAndLatestReplayAreBothMaterialized() {
           "two-boundary draft work attribution is wrong");
 }
 
-void testCompactDispatchCaptures() {
+TEST(CompactDispatchCaptures) {
   const auto plan = cachedPlan(0, 7000, {4096});
   const auto first = draftCaptureSpansForDispatch(plan, 2000, 4000);
   require(first.size() == 1 && first[0].absoluteBegin == 2048 &&
@@ -190,7 +192,7 @@ void testCompactDispatchCaptures() {
       "two-span compact capture layout is wrong");
 }
 
-void testFourRaggedLanes() {
+TEST(FourRaggedLanes) {
   constexpr std::array<uint32_t, 4> lengths{33, 2047, 2049, 10000};
   uint64_t capturedRows = 0;
   for (uint32_t length : lengths)
@@ -199,7 +201,7 @@ void testFourRaggedLanes() {
           "ragged lanes shared or padded draft capture rows");
 }
 
-void testSparseCheckpointWindowsAndShortResume() {
+TEST(SparseCheckpointWindowsAndShortResume) {
   const auto plan =
       cachedPlan(0, 33001, {8192, 16384, 24576, 32768, 32992});
   require(plan.captureSpans.size() == 4 && plan.boundaries.size() == 6,
@@ -224,7 +226,7 @@ void testSparseCheckpointWindowsAndShortResume() {
   }
 }
 
-void testCheckpointWindowsAcrossSmallDispatches() {
+TEST(CheckpointWindowsAcrossSmallDispatches) {
   const std::array plans{
       cachedPlan(0, 12321, {4096, 8192, 12288, 12320}),
       cachedPlan(8192, 14337, {8224, 10272, 14336}),
@@ -265,7 +267,7 @@ void testCheckpointWindowsAcrossSmallDispatches() {
 }
 
 // A restored ring is continued exactly when the first boundary is within one window of the restore.
-void testRestoresDraftStateFlag() {
+TEST(RestoresDraftStateFlag) {
   constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
   for (const auto &[plan, restores] :
        {std::pair{activePlan(4096, 4096 + window - 1), true},
@@ -281,7 +283,7 @@ void testRestoresDraftStateFlag() {
     require(!plan.restoresDraftState, "cold plan claimed a restored draft ring");
 }
 
-void testInvalidInputs() {
+TEST(InvalidInputs) {
   const auto plan = activePlan(0, 4096);
   rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, 2049); },
           "invalid target-prefill dispatch range", "oversized dispatch was accepted");
@@ -292,24 +294,4 @@ void testInvalidInputs() {
 
 } // namespace
 
-int main() {
-  try {
-    testColdLengths();
-    testPartialHit();
-    testFinalFullBlockBound();
-    testBenchmarkWorkIncludesRecoveryPoints();
-    testJunctionDistancesAndReservation();
-    testJunctionAndLatestReplayAreBothMaterialized();
-    testCompactDispatchCaptures();
-    testFourRaggedLanes();
-    testSparseCheckpointWindowsAndShortResume();
-    testCheckpointWindowsAcrossSmallDispatches();
-    testRestoresDraftStateFlag();
-    testInvalidInputs();
-    std::cout << "draft context plan tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "draft context plan tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("draft-context-plan", argc, argv); }

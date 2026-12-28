@@ -334,7 +334,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 } // namespace gguf_matrix
 
 // Grid (column tiles x row groups, K partitions). _m16, _m32 and _m48 take up to that many rows, _w32 walks pairs of
-// fragments; _r adds the residual, _g the gate, _u the hyper-connection mix, _l stores a mix's low step.
+// fragments; _r adds the residual, _g the gate, _u the hyper-connection mix, _l stores a mix's low step, _c the clamped square.
 #define GGUF_MATRIX_ARGS                                                                                       \
   device const bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],   \
       device uchar *meta [[buffer(3)]]
@@ -386,6 +386,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   GGUF_MATRIX_PLAIN(gguf_matrix_a_##R, EpNone, bfloat, F, W)                                                   \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_f32_##R, EpNone, float, F, W)                                                \
   GGUF_MATRIX_PLAIN(gguf_matrix_l_##R, EpHyperLow, bfloat, F, W)                                               \
+  GGUF_MATRIX_PLAIN(gguf_matrix_c_##R, EpClampedSquare, bfloat, F, W)                                          \
   GGUF_MATRIX_AUX(gguf_matrix_r_##R, EpResidual, F, W)                                                         \
   GGUF_MATRIX_AUX(gguf_matrix_g_##R, EpUpWithGate, F, W)                                                       \
   GGUF_MATRIX_MIX(gguf_matrix_u_##R, F, W)                                                                     \

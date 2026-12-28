@@ -4,6 +4,7 @@
 // requests, the loops that tick an engine, and their common fixtures.
 
 #include "GovernedHost.hpp"
+#include "MemoryPasses.hpp"
 #include "TestCache.hpp"
 #include "TestChecks.hpp"
 #include "TestEngine.hpp"
@@ -127,20 +128,98 @@ inline bool idle(const engine::Engine &engine) {
          !engine.commandInFlight();
 }
 
-inline engine::EngineRequest request(uint64_t id, const std::vector<uint32_t> &prompt) {
+// What a test's request asks for beside its prompt; its deadline is in milliseconds.
+struct RequestTerms final {
+  uint32_t output = 1;
+  double deadline = 10'000;
+  engine::RequestPriority priority = engine::RequestPriority::Normal;
+};
+inline engine::EngineRequest request(uint64_t id, const std::vector<uint32_t> &prompt, RequestTerms terms = {}) {
   engine::EngineRequest result;
   result.id = id;
+  result.priority = terms.priority;
   result.prompt = prompt;
-  result.maxNewTokens = 1;
-  result.deadlineMilliseconds = 10000;
+  result.maxNewTokens = terms.output;
+  result.deadlineMilliseconds = terms.deadline;
   return result;
 }
+
+// The request with an image, its pixels left out where `omitted`.
+inline engine::EngineRequest withImage(engine::EngineRequest value, const ImageSpan &image, bool omitted = false) {
+  value.images = {image};
+  value.images[0].pixelsOmitted = omitted;
+  if (!omitted)
+    value.imagePixels.assign(image.pixelBytes(ops::kImagePatchPixels), 1);
+  return value;
+}
+
+// An image 8 tokens in, and its pixels.
+inline constexpr ImageSpan kImage{8, 16, 8, 8, 0x1111, 0x2222};
+inline const std::vector<uint8_t> kPixels(kImage.pixelBytes(ops::kImagePatchPixels), 1);
 
 // Every engine test holds the engine to PageStorage's rule: no extent is
 // released while a command is in flight.
 inline void guardReleases(test::TestKvStorage &storage, const engine::Engine &engine) {
   storage.commandInFlight = [&engine] { return engine.commandInFlight(); };
 }
+
+inline void runUntilIdle(engine::Engine &engine) {
+  for (uint32_t step = 0; step < 32 && !idle(engine); ++step) {
+    static_cast<void>(engine.tick(step + 1));
+  }
+  require(idle(engine), "engine did not reach idle");
+}
+
+// Ticks on from `now` until done() holds.
+inline void tickUntil(engine::Engine &engine, double &now, const char *message, const std::function<bool()> &done) {
+  for (uint32_t step = 0; step < 1000 && !done(); ++step)
+    static_cast<void>(engine.tick(now++));
+  require(done(), message);
+}
+inline void tickUntilIdle(engine::Engine &engine, double &now) {
+  tickUntil(engine, now, "engine did not reach idle", [&] { return idle(engine); });
+}
+inline void tickUntilIdle(engine::Engine &engine, double &&from) { tickUntilIdle(engine, from); }
+
+// Ticks at each millisecond from `from` to `to`.
+inline void tickThrough(engine::Engine &engine, double from, double to) {
+  for (double now = from; now <= to; ++now)
+    static_cast<void>(engine.tick(now));
+}
+
+inline constexpr uint32_t kDefaultLanes = model::ExecutionLimits::defaultLanes;
+
+// A test's KV storage: its pages, the bytes of each and the pages of an extent.
+struct BarePages final {
+  BarePages(uint32_t pages, uint64_t bytes = 4096, uint32_t extent = 4) : count(pages), bytes(bytes), extent(extent) {}
+  uint32_t count;
+  uint64_t bytes;
+  uint32_t extent;
+};
+
+// An engine on the fake model that a test ticks itself. With a tier, its cache keeps within an ample disk quota.
+// auto &[storage, pool, cache, model, events, engine] = bare;
+struct BareEngine final {
+  explicit BareEngine(BarePages pages, uint32_t lanes = kDefaultLanes, engine::EngineConfig config = {},
+                      TestKvTier *tier = nullptr)
+      : storage(pages.count, pages.bytes, pages.extent), pool(storage, 0),
+        cache(pool, tier, tier ? ampleDiskBudget() : nullptr), model(lanes),
+        engine(engineConfig(std::move(config)), cache, model, events) {
+    guardReleases(storage, engine);
+  }
+  // Submits the requests in order and runs until all ended.
+  template <typename... Requests> void serve(Requests &&...requests) {
+    (engine.submit(std::forward<Requests>(requests)), ...);
+    runUntilIdle(engine);
+  }
+
+  TestKvStorage storage;
+  engine::KvPool pool;
+  engine::Cache cache;
+  Executor model;
+  Events events;
+  engine::Engine engine;
+};
 
 // Ticks until every prompt (65 tokens of its request id) has published a
 // state, then holds a lookup on each, which keeps its state resident.
@@ -162,21 +241,6 @@ inline uint64_t stateAt(engine::Cache &cache, const std::vector<uint32_t> &token
   probe.push_back(9);
   const engine::CacheLookup lookup = cache.lookup(probe, {});
   return lookup.resumeBoundary() == length ? lookup.state->kvBlock() : 0;
-}
-
-inline void runUntilIdle(engine::Engine &engine) {
-  for (uint32_t step = 0; step < 32 && !idle(engine); ++step) {
-    static_cast<void>(engine.tick(step + 1));
-  }
-  require(idle(engine), "engine did not reach idle");
-}
-
-// Ticks on from `now` until done() holds.
-inline void tickUntil(engine::Engine &engine, double &now, const std::function<bool()> &done,
-                      const char *message) {
-  for (uint32_t step = 0; step < 1000 && !done(); ++step)
-    static_cast<void>(engine.tick(now++));
-  require(done(), message);
 }
 
 // The states a request's prefill steps captured, as (boundary, end of the
@@ -288,16 +352,15 @@ struct Spilling {
             .windowPages = 1,
             .groupPages = pages.groupPages};
   }
-  // A request whose prompt is `pages` whole pages of `token` and one token
-  // more, which may generate `output` tokens.
+  // A request whose prompt is `pages` whole pages of `token` and one token more.
+  static engine::EngineRequest prompt(uint64_t id, uint32_t token, uint32_t pages, RequestTerms terms) {
+    return request(id, std::vector<uint32_t>(pages * engine::KvCache::pageTokens + 1, token), terms);
+  }
   static engine::EngineRequest prompt(uint64_t id, uint32_t token, uint32_t pages, uint32_t output) {
-    engine::EngineRequest result =
-        request(id, std::vector<uint32_t>(pages * engine::KvCache::pageTokens + 1, token));
-    result.maxNewTokens = output;
-    return result;
+    return prompt(id, token, pages, {.output = output});
   }
   // Ticks on, landing the tier's transfers after each tick, until done().
-  void runUntil(const std::function<bool()> &done, const char *message) {
+  void runUntil(const char *message, const std::function<bool()> &done) {
     for (uint32_t step = 0; step < 2000 && !done(); ++step) {
       static_cast<void>(engine.tick(now++));
       tier.complete();
@@ -305,8 +368,37 @@ struct Spilling {
     require(done(), message);
   }
   void runUntilIdle() {
-    runUntil([&] { return idle(engine); }, "the requests did not end");
+    runUntil("the requests did not end", [&] { return idle(engine); });
   }
+  // Submits the requests in order and runs until all ended.
+  template <typename... Requests> void serve(Requests &&...requests) {
+    (engine.submit(std::forward<Requests>(requests)), ...);
+    runUntilIdle();
+  }
+  // Ticks `ticks` times, landing the tier's transfers after each.
+  void run(uint32_t ticks) {
+    for (uint32_t tick = 0; tick < ticks; ++tick) {
+      static_cast<void>(engine.tick(now++));
+      tier.complete();
+    }
+  }
+  // Submits the request and runs until it generated `tokens`.
+  void decode(engine::EngineRequest request, size_t tokens = 1) {
+    const uint64_t id = request.id;
+    engine.submit(std::move(request));
+    runUntil("the request did not decode", [&] { return events.outputs[id].size() >= tokens; });
+  }
+  void cancel(std::initializer_list<uint64_t> ids) {
+    for (const uint64_t id : ids)
+      engine.cancel(id, 0.0);
+    runUntilIdle();
+  }
+  // No request failed, and this one generated its `tokens`.
+  [[nodiscard]] bool decoded(uint64_t id, uint32_t tokens) const {
+    return events.failures.empty() && events.usage.contains(id) && events.usage.at(id).second == tokens;
+  }
+  [[nodiscard]] engine::ResourceWaitSnapshot waits() const { return engine.resourceWaitSnapshot(now); }
+  [[nodiscard]] engine::SpillRequestsSnapshot counts() const { return engine.snapshot().spill; }
   // An ungoverned fixture's Spill lane, whose reads take no memory, grows at
   // the memory wall, the pool holding no more Full extents than it does now,
   // until its growth has released some of its pages whose copies landed in
@@ -314,7 +406,7 @@ struct Spilling {
   void releaseAtTheWall(uint64_t id) {
     const auto wall = static_cast<uint32_t>(storage.allocatedBytes() / storage.bytesPerPage(kv::PageForm::Full));
     const uint32_t budget = std::exchange(storage.budgetPages, wall);
-    runUntil([&] { return cache.holdsIndexPages(id); }, "the lane released none of its pages at the wall");
+    runUntil("the lane released none of its pages at the wall", [&] { return cache.holdsIndexPages(id); });
     storage.budgetPages = budget;
   }
   // A governed fixture's engine may hold `bytes` in all: other memory
@@ -350,23 +442,6 @@ struct Spilling {
   double now = 1;
 };
 
-// Caches `count` one-page blocks, each under a state written to disk: their
-// pages stay resident, and evicting one starts a demotion whose page comes
-// back when the copy lands.
-inline void cacheBlocksUnderDiskStates(engine::Cache &cache, uint32_t count) {
-  auto transfer = std::make_shared<OffloadControl>();
-  transfer->ready = true;
-  for (uint64_t id = 900; id < 900 + count; ++id) {
-    std::vector<uint32_t> prompt(32, static_cast<uint32_t>(id));
-    cache.beginRequest(id);
-    require(cache.ensureTokens(id, 32).granted(), "fixture KV failed");
-    const auto block = test::publishBlocks(cache, id, prompt, 32);
-    cache.publishCompositeState(block, std::make_shared<OffloadState>(transfer), false);
-    cache.endRequest(id);
-    require(stateStep(cache).gave() && cache.pollTransfers(), "state was not demoted");
-  }
-}
-
 // States reach the disk tier by demotion only: the fixture publishes a RAM
 // state and reclaims it while nothing else is in RAM.
 inline void demoteState(engine::Cache &cache, uint64_t block) {
@@ -376,6 +451,31 @@ inline void demoteState(engine::Cache &cache, uint64_t block) {
   require(stateStep(cache).gave() && cache.pollTransfers() &&
               cache.snapshot().stateCache.bytes == 0,
           "fixture state did not move to disk");
+}
+
+// Caches the prompt's whole pages under a state on the SSD.
+inline void cacheUnderDiskState(engine::Cache &cache, std::span<const uint32_t> prompt, uint64_t id = 999) {
+  const auto tokens = static_cast<uint32_t>(prompt.size() / engine::KvCache::pageTokens * engine::KvCache::pageTokens);
+  cache.beginRequest(id);
+  require(cache.ensureTokens(id, tokens).granted(), "fixture KV failed");
+  demoteState(cache, publishBlocks(cache, id, prompt, tokens));
+  cache.endRequest(id);
+}
+
+// The same, the pages on the SSD alone.
+inline void cacheOnDisk(engine::Cache &cache, TestKvTier &tier, std::span<const uint32_t> prompt) {
+  cacheUnderDiskState(cache, prompt);
+  for (size_t page = 0; page < prompt.size() / engine::KvCache::pageTokens; ++page) {
+    require(evictStep(cache).gave(), "a page was not written");
+    tier.complete();
+    require(cache.pollTransfers(), "a written page did not land");
+  }
+}
+
+// `count` one-page blocks under states on the SSD: evicting one starts a demotion whose page comes back as it lands.
+inline void cacheBlocksUnderDiskStates(engine::Cache &cache, uint32_t count) {
+  for (uint64_t id = 900; id < 900 + count; ++id)
+    cacheUnderDiskState(cache, std::vector<uint32_t>(32, static_cast<uint32_t>(id)), id);
 }
 
 } // namespace splash::test

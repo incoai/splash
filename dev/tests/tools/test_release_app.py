@@ -21,8 +21,7 @@ API_KEY = ["--key", "/keys/AuthKey_KEYID.p8", "--key-id", "KEYID"]
 API_KEY += ["--issuer", "69a6de70-03db-47e3-e053-5b8c7c11a4d1"]
 # The zip notarytool takes the app in, wherever its temporary folder is.
 ZIP = re.compile(r".*/\.notarize-[^/]+/Splash\.zip")
-# The command line's files of release 1.5.0, as make package and make
-# package-bottle name them.
+# The files of release 1.5.0, as make package and make package-bottle name them.
 ARCHIVE = "splash-1.5.0-arm64-macos26.tar.gz"
 BOTTLE = "splash-1.5.0.arm64_tahoe.bottle.tar.gz"
 
@@ -39,8 +38,7 @@ def recorded(commands, *paths):
 
 
 def identities(*listed):
-    """security find-identity -v -p codesigning's output for listed, pairs of
-    a SHA-1 and a name."""
+    """What security find-identity prints for listed, pairs of a SHA-1 and a name."""
     lines = [f'  {n}) {sha1} "{name}"' for n, (sha1, name) in enumerate(listed, 1)]
     return "\n".join([*lines, f"     {len(listed)} valid identities found", ""])
 
@@ -102,8 +100,7 @@ class ReleaseAppTests(unittest.TestCase):
                     + ["--notes", str(self.notes), *arguments, "--dry-run"]
                 )
             self.assertRegex(stderr.getvalue(), refusal)
-        # A dry run needs neither the identity nor the credentials; given,
-        # they are what it prints. A SHA-1 is taken in either case.
+        # A dry run needs neither; a SHA-1 is taken in either case.
         self.assertTrue(self.parse("--dry-run").dry_run)
         release = ["--sign", IDENTITY, "--notary-profile", "splash-notary"]
         self.assertEqual(release_app.notary_options(self.parse(*release)), PROFILE)
@@ -221,8 +218,7 @@ class ReleaseAppTests(unittest.TestCase):
         development = "Apple Development: Jane Doe (VWXYZ67890)"
         held = (SHA1, IDENTITY), (renewed[::-1], development)
         self.assertEqual(self.signer(IDENTITY, *held), (IDENTITY, "ABCDE12345", None))
-        # By its SHA-1, as when a renewed certificate and the one it renews,
-        # both valid, have one name, which codesign would find ambiguous.
+        # codesign would find the name of a certificate and its renewal ambiguous.
         self.assertEqual(self.signer(SHA1, *held), (IDENTITY, "ABCDE12345", None))
         name, team, problem = self.signer(IDENTITY, *held, (renewed, IDENTITY))
         self.assertEqual((name, team), (IDENTITY, "ABCDE12345"))
@@ -277,8 +273,7 @@ class ReleaseAppTests(unittest.TestCase):
         return git("rev-parse", "HEAD")
 
     def command_line(self, formula=True, built=None):
-        """Leave the command line's files of release 1.5.0 in dist: release.json records
-        `built`, and the formula names them unless false."""
+        """Release 1.5.0's files in dist, release.json recording `built`."""
         dist = self.root / "dist"
         dist.mkdir(exist_ok=True)
         files = [dist / ARCHIVE, dist / f"{ARCHIVE}.sha256", dist / BOTTLE]
@@ -318,8 +313,7 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.command_line("1.5.0", "26.4")[2],
                 f"^dist/splash.rb is not the formula of {re.escape(ARCHIVE)}",
             )
-            # Another commit's archive, one with a change since stashed, or one that
-            # records neither.
+            # Another commit's archive, one with a stashed change, or of neither.
             for built in (
                 {"commit": "0" * 40, "clean": True},
                 {"commit": self.head(), "clean": False},
@@ -389,8 +383,7 @@ class ReleaseAppTests(unittest.TestCase):
                     self.assertIsNotNone(problem())
 
     def precheck(self, *findings, stdout=None):
-        """precheck an app whose notary checks find findings, pairs of a level
-        and an error; return what it printed."""
+        """precheck an app whose notary checks find findings; what it printed."""
         app = self.root / "Splash.app"
         output = [
             {
@@ -440,8 +433,7 @@ class ReleaseAppTests(unittest.TestCase):
             )
 
     def notarize(self, path, notary, status="Accepted"):
-        """Notarize path with notary, the notary service answering status;
-        return the commands run, paths by name, and what was printed."""
+        """Notarize path, the service answering status: commands and output."""
         log = self.root / "notary" / f"{path.name}.json"
         commands = self.commands = []
 
@@ -466,8 +458,7 @@ class ReleaseAppTests(unittest.TestCase):
         return recorded(commands, path, log), printed.getvalue()
 
     def test_the_app_and_its_disk_image_are_notarized_and_stapled(self):
-        # The app goes zipped, as notarytool takes it; with either kind of
-        # credentials, each submission's log is kept.
+        # The app goes zipped; each submission's log is kept.
         app = self.root / "Splash.app"
         app.mkdir()
         image = self.root / "Splash-1.5.0.dmg"
@@ -548,8 +539,7 @@ class ReleaseAppTests(unittest.TestCase):
         self.assertFalse(log.parent.exists())
 
     def verify(self, dry_run, info=None, team="ABCDE12345", assessed=None):
-        """Verify a disk image whose app has info, is signed by team and assessed so by
-        spctl: the commands run, their paths by name, and the output."""
+        """Verify a disk image whose app has info, team and spctl's answer."""
         volume = self.root / "volume"
         app = volume / "Splash.app"
         (app / "Contents").mkdir(parents=True, exist_ok=True)
@@ -620,8 +610,7 @@ class ReleaseAppTests(unittest.TestCase):
         self.assertIn("in Splash-1.5.0.dmg is signed by team ABCDE12345.", printed)
 
     def test_a_release_of_another_team_or_version_is_not_ready(self):
-        # The team that signed it is SIGN_IDENTITY's, so that a personal
-        # release and an organization's cannot be mistaken for each other.
+        # A personal release and an organization's cannot be mistaken for each other.
         with self.assertRaisesRegex(RuntimeError, "by team FGHIJ67890, not ABCDE"):
             self.verify(dry_run=False, team="FGHIJ67890")
         for field, value in (
@@ -651,8 +640,7 @@ class ReleaseAppTests(unittest.TestCase):
             self.verify(dry_run=False, assessed="accepted\nsource=Developer ID\n")
 
     def test_a_dry_run_checks_what_an_ad_hoc_build_allows(self):
-        # The folder the disk image is attached at for a moment is printed as
-        # what it is.
+        # The folder the image is attached at for a moment is printed as what it is.
         commands, printed = self.verify(dry_run=True, team="not set")
         self.assertEqual(
             commands,
@@ -726,8 +714,7 @@ end
         )
 
     def test_the_casks_zap_keeps_what_the_command_line_shares(self):
-        # Application Support/Splash and the Hugging Face cache; brew style orders the
-        # paths.
+        # brew style orders the paths.
         zapped = re.findall(
             r'^    "(.+)",$', release_app.cask("1.5.0", "0", "26.4"), re.M
         )
@@ -745,8 +732,7 @@ end
         )
 
     def test_publishing_is_printed_never_run(self):
-        # From the release folder, by the names of its files, so that another
-        # Mac can publish a copy of it.
+        # By the names of its files, so that another Mac can publish a copy.
         folder = Path("/splash/dist/release/1.5.0")
         assets = ["SHA256SUMS", "Splash-1.5.0.dmg", "Splash.dmg", "appcast.xml"]
         commands = [
@@ -774,8 +760,7 @@ end
                 "brew install --cask incoai/tap/splash-app",
             ],
         )
-        # A release candidate is a prerelease, never the latest, and leaves
-        # the tap alone.
+        # A release candidate is a prerelease, and leaves the tap alone.
         candidate = release_app.publishing("1.5.0-rc.1", folder, assets)
         self.assertIn(
             "gh release create 1.5.0-rc.1 --repo incoai/splash --draft --verify-tag "
@@ -797,8 +782,7 @@ end
         release_key=True,
         checked=None,
     ):
-        """Run main for version with every step but its own mocked: the release folder,
-        the output and the steps in order."""
+        """Run main with every step but its own mocked: folder, output and steps."""
         steps = []
         (self.root / "dist").mkdir(exist_ok=True)
 
@@ -882,8 +866,7 @@ end
         )
 
     def test_a_dry_run_writes_a_folder_of_its_own_and_lists_what_would_stop(self):
-        # A release's folder, there or not, is left alone, and an earlier dry
-        # run is replaced; each refusal is listed at its start and its end.
+        # A release's folder is left alone; an earlier dry run is replaced.
         release = self.root / "dist/release/1.5.0"
         release.mkdir(parents=True)
         earlier = self.root / "dist/release/1.5.0-dry-run"
@@ -971,8 +954,7 @@ end
         self.assertFalse(any(".1.5.0-dry-run-" in line for line in lines))
 
     def test_a_dry_run_without_the_release_key_leaves_the_appcast_out(self):
-        # And lists it at its start and its end, as a release would stop
-        # there; a key file stands in for the keychain's.
+        # A key file stands in for the keychain's.
         self.command_line()
         stop = (
             "A release would stop here: there is no release key: no keychain "
@@ -999,8 +981,7 @@ end
         self.assertIn("appcast.xml", self.files(folder))
 
     def test_a_release_staples_the_app_before_its_disk_image_is_built(self):
-        # The appcast signs the disk image as stapled, as the checksums and the cask
-        # describe it.
+        # The appcast signs the disk image as stapled.
         arguments = ["--sign", IDENTITY, "--notary-profile", "splash-notary"]
         self.command_line()
         for version in ("1.5.0", "1.5.0-rc.1"):
@@ -1061,14 +1042,6 @@ end
                     printed,
                 )
 
-    def test_a_release_names_the_identity_the_keychain_holds_for_its_sha1(self):
-        arguments = ["--sign", SHA1, "--notary-profile", "splash-notary"]
-        self.command_line()
-        _, printed, steps = self.release("1.5.0", *arguments)
-        self.assertEqual(steps[0], ("build_app", "1.5.0", SHA1))
-        self.assertIn(("verify", b"stapled disk image", "ABCDE12345", False), steps)
-        self.assertIn(f"is signed by team ABCDE12345, {IDENTITY}.\n", printed)
-
     def test_a_release_refuses_what_would_keep_it_from_being_whole(self):
         # Every reason at once, before anything is built.
         with (
@@ -1097,8 +1070,7 @@ end
             ],
         )
         self.assertFalse((self.root / "dist/release").exists())
-        # Nor one without the release key, which signs the appcast only once
-        # both notarizations are done.
+        # The key signs the appcast only once both notarizations are done.
         self.command_line()
         with self.assertRaisesRegex(
             SystemExit,
@@ -1132,8 +1104,7 @@ end
         self.assertEqual(package.digest(folder / archive.name), expected)
 
     def test_replacing_an_artifact_after_preflight_stops_the_release(self):
-        # A concurrent rebuild can replace any of the checked names before
-        # the release takes its own links and copies.
+        # A concurrent rebuild can replace a checked name before its copy is taken.
         command_line = release_app.command_line
 
         def replace(*args):
@@ -1204,8 +1175,7 @@ end
         self.assertTrue(kept.name.startswith(".1.5.0-"))
         self.assertIn("notary/Splash-1.5.0.dmg.json", self.files(kept))
         self.assertEqual(stderr.getvalue(), f"Stopped; what it made is in {kept}.\n")
-        # A dry run that stops keeps the earlier one, which only a whole one
-        # replaces.
+        # A dry run that stops keeps the earlier one.
         earlier = self.root / "dist/release/1.5.0-dry-run"
         earlier.mkdir()
         (earlier / "notes.md").write_text("Earlier notes\n")

@@ -13,8 +13,7 @@ SEQUENCES = [[5, 1, 2, 3], [7, 7, 0]]
 
 
 def dump(directory: Path, records, rows) -> Path:
-    """A logits dump of SEQUENCES with these records, (sequence, prefix), and
-    their logits rows."""
+    """A logits dump of SEQUENCES with these (sequence, prefix) records and rows."""
     directory.mkdir()
     (directory / "sequences.txt").write_text(
         "".join(" ".join(map(str, sequence)) + "\n" for sequence in SEQUENCES)
@@ -99,8 +98,7 @@ class LogitCompareTest(unittest.TestCase):
                 logit_compare.compare(reference, short)
 
     def test_records_match_by_prefix_in_any_order(self):
-        # The second prefix's two most likely tokens are swapped; a constant added to a
-        # row changes nothing.
+        # The second prefix's two likeliest are swapped; a constant changes nothing.
         rows = [list(row) for row in self.ROWS]
         swapped = [rows[2], [3.0, 0.5, 0.0, 0.0], [r + 7.0 for r in rows[0]]]
         with TemporaryDirectory() as directory:

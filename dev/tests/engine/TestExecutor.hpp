@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -67,11 +68,20 @@ private:
 };
 
 struct OffloadControl {
+  // Writes that land at once.
+  static std::shared_ptr<OffloadControl> landing() {
+    auto control = std::make_shared<OffloadControl>();
+    control->ready = true;
+    return control;
+  }
   bool ready = false;
   bool released = false;
   // Without it a state writes in place alone, as while claims keep the staging buffer from growing back.
   bool staging = true;
 };
+
+// Executor::statesLacked of a model that cannot count them.
+inline std::optional<uint32_t> uncounted() { return std::nullopt; }
 
 // A state write in flight; its disk copy is a DiskState.
 class OffloadTicket final : public StateOffload {
@@ -227,6 +237,30 @@ public:
   explicit Executor(
       uint32_t maximumLanes = model::ExecutionLimits::defaultLanes)
       : maximumLanes(maximumLanes) {}
+  // States go to an SSD that takes each at once and gives it back at once.
+  void tierStates() {
+    stateTier = OffloadControl::landing();
+    restoreControl->ready = true;
+  }
+  // While `full`, a state's buffers come only from a state the cache let go.
+  void recycleBuffersWhile(const bool &full) {
+    reservationRoom = [this, &full] {
+      if (*evictedStateBytes >= 64) {
+        *evictedStateBytes -= 64;
+        return true;
+      }
+      return !full;
+    };
+  }
+  // Request `start` is refused memory while `lane` is resident.
+  void refuseBeside(uint64_t start, uint64_t lane) {
+    beginGrowthBlocked = [this, start, lane] { return lastBeginId == start && requests.at(lane).resident; };
+  }
+  // No state stays in memory.
+  void statesOnlyOnDisk() {
+    deniedReservations = std::numeric_limits<uint32_t>::max();
+    tierStates();
+  }
 
   void checkHealth() override {
     if (healthCheck)
@@ -583,6 +617,25 @@ public:
     if (submitObserver)
       submitObserver();
     return ticket;
+  }
+  // The units left of the image ahead of a request's rows, each in commandTimes' time.
+  std::map<uint64_t, uint32_t> imageUnits;
+  uint64_t lastEncoded = 0;
+  bool awaitsImages(const BatchItem &item) const override {
+    return imageUnits.contains(item.requestId) && imageUnits.at(item.requestId);
+  }
+  bool encodesImage(uint64_t id) const override { return id == lastEncoded && imageUnits.at(id); }
+  std::unique_ptr<ModelBatchTicket> encodeImages(std::span<const BatchItem> items, double,
+                                                 std::function<void()> completion) override {
+    const auto item = std::ranges::find_if(items, [&](const BatchItem &item) { return awaitsImages(item); });
+    if (item == items.end())
+      return nullptr;
+    lastEncoded = item->requestId;
+    --imageUnits[lastEncoded];
+    const BatchPlan plan{.kind = WorkKind::Prefill, .items = {items.begin(), items.end()}, .images = true};
+    std::vector<ModelStepResult> results(items.size());
+    for (size_t lane = 0; lane < items.size(); ++lane) results[lane].requestId = items[lane].requestId;
+    return timedTicket(std::move(results), plan, {}, completion);
   }
   // A command holds groupRows rows in up to `passes` passes, and streams the history of one lane at most.
   model::CommandLimits commandLimits() const noexcept override {
@@ -981,7 +1034,7 @@ public:
   bool firstTokens = false;
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
-  // Set, each prefill command is two: the first runs until the flag is
+  // Set, each prefill command is in two parts: the first runs until the flag is
   // true, and the engine's advance() then runs the second (StagedTicket).
   std::shared_ptr<std::atomic<bool>> stagePrefillUntil;
   // The completion of the latest held command, for the test to call as

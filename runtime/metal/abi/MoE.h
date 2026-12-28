@@ -81,6 +81,11 @@ static_assert(sizeof(MoeGroupParams) == 40,
 // The most rows of a narrow step (ops::MoePlan::narrow), one 8-row matmul.
 #define MOE_NARROW_ROWS 8u
 
+// The simdgroups that share the inputs of a parted down pass's 32 columns, whole coefficient units of 256 each, and
+// the most rows of its step.
+#define MOE_DOWN_PARTS 4u
+#define MOE_PARTED_DOWN_ROWS GGUF_FRAGMENT_ROWS
+
 // Tiles [0, resident) need no load; [resident, tiles) are of experts marked MOE_SLOT_ABSENT. The
 // grids are indirect dispatch arguments; the chained passes' counters follow this in its buffer.
 struct MoeTileCount {
@@ -193,6 +198,27 @@ struct MoeGgufGateUpParams {
 static_assert(sizeof(MoeGgufGateUpParams) == 48,
               "MoE GGUF gate/up parameters are 48 bytes on both sides");
 
+// An ungated expert's first pass. The matrix tile reads grouped row g in place, from row
+// grouped_routes[g] / routes_per_row.
+struct MoeGgufUpParams {
+  struct MoeGgufExpertParams up;
+  uint32_t routes_per_row;
+};
+
+static_assert(sizeof(MoeGgufUpParams) == 36,
+              "MoE GGUF up parameters are 36 bytes on both sides");
+
+// The same where it or the down pass takes int8 rows; routes: the rows of the intermediate; coded: as in
+// MoeInt8GateUpParams.
+struct MoeInt8UpParams {
+  struct MoeGgufUpParams up;
+  uint32_t routes;
+  uint32_t coded;
+};
+
+static_assert(sizeof(MoeInt8UpParams) == 44,
+              "MoE int8 up parameters are 44 bytes on both sides");
+
 // coded: the down pass reads the intermediate as int8 codes [routes][I] with their scales after them, else as bf16.
 struct MoeInt8GateUpParams {
   struct MoeGgufGateUpParams gate_up;
@@ -201,6 +227,21 @@ struct MoeInt8GateUpParams {
 
 static_assert(sizeof(MoeInt8GateUpParams) == 52,
               "MoE int8 gate/up parameters are 52 bytes on both sides");
+
+// Rows of the ungated passes in a byte an input, codes [rows][K] and then [rows][K / MOE_INT8_BLOCK] of what they stand
+// for: a code times `scale` is the input, and a column's products of codes, scaled, lack `shift`. moe_int8_position: the
+// byte of input k of a run, the 16 that a lane multiplies side by side.
+struct MoeInt8Block {
+  float scale;
+  float shift;
+};
+#define MOE_INT8_BLOCK 256u
+#define MOE_INT8_RUN 64u
+// The most inputs of an ungated pass on int8 rows.
+#define MOE_INT8_MOST_INPUTS 4096u
+inline constexpr uint32_t moe_int8_position(uint32_t k) {
+  return (k & 32u) + (k / 4 % 4) * 8 + (k / 16 % 2) * 4 + ((k & 1u) << 1 | (k & 2u) >> 1);
+}
 
 // polls: the loads of its tile's word after which a down threadgroup hands its work to the tile's
 // last gate/up threadgroup.
@@ -235,7 +276,7 @@ struct MoeExpertLoadParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t source_planes;
-  uint32_t reserved;
+  uint32_t first_projection; // 1 where the experts have no gate; the grid starts there
 };
 
 static_assert(sizeof(MoeExpertLoadParams) == 184,

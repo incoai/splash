@@ -1,5 +1,4 @@
-"""Repository.download takes a changed weight file from an earlier commit's copy,
-fetching only what changed (delta.update)."""
+"""A changed weight file from an earlier commit's copy, fetching only what changed."""
 
 import contextlib
 import fcntl
@@ -42,8 +41,7 @@ def safetensors(path, tensors):
 
 
 TENSORS = {f"blk.{layer}.ffn.weight": tensor(layer) for layer in range(6)}
-# What the new commit changed: the last layer, rewritten whole, as Unsloth's
-# MTP update rewrote its MTP layer.
+# The last layer, rewritten whole, as Unsloth's MTP update rewrote its own.
 CHANGED = TENSORS | {"blk.5.ffn.weight": tensor(50)}
 
 
@@ -58,8 +56,7 @@ class UpdateTest(unittest.TestCase):
         self.blobs = self.cache / hub.folder_name(REPO) / "blobs"
         self.blobs.mkdir(parents=True)
         self.remote = {}
-        # Each blob of an earlier commit -> its content, which no update
-        # changes: its installation serves it until the new one is published.
+        # Each blob of an earlier commit -> its content, which no update changes.
         self.earlier = {}
         self.ranges, self.downloads = [], []
         self.stdout = io.StringIO()
@@ -90,8 +87,7 @@ class UpdateTest(unittest.TestCase):
         entry.symlink_to(os.path.relpath(blob, entry.parent))
 
     def publish(self, name, write, tensors, *, cached=TENSORS, **options):
-        """name of the tensors at COMMIT on the Hub, and of cached at EARLIER
-        in the Hub cache; the new content."""
+        """name at COMMIT on the Hub, cached at EARLIER; the new content."""
         self.cached(name, write(self.root / "earlier", cached, **options))
         self.remote[name] = write(self.root / "remote", tensors, **options)
         return self.remote[name]
@@ -117,8 +113,7 @@ class UpdateTest(unittest.TestCase):
         max_workers,
         tqdm_class=None,
     ):
-        """Each file linked from its blob, which is written first, whole,
-        unless the Hub cache has it."""
+        """Each file linked from its blob, which is written first unless it is there."""
         snapshot = self.cache / hub.folder_name(repo_id) / "snapshots" / revision
         for name in allow_patterns:
             blob = self.blobs / hashlib.sha256(self.remote[name]).hexdigest()
@@ -167,8 +162,7 @@ class UpdateTest(unittest.TestCase):
         content = self.publish(GGUF, gguf, CHANGED)
         read = self.download()
         self.assertEqual(self.downloads, [])
-        # The header and the changed tensor, its padding with it, and the
-        # windows compared of the others.
+        # The header and the changed tensor with its padding, and the windows compared.
         changed = content.index(CHANGED["blk.5.ffn.weight"])
         header = content.index(CHANGED["blk.0.ffn.weight"])
         self.assertEqual(read, header + len(content) - changed + 6 * delta.WINDOW)

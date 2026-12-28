@@ -26,7 +26,9 @@ constexpr char kFailedProbation[] = "failed-probation";
 constexpr const char *kCacheFiles[] = {"kv.slots",    "kv.records",    "kv-window.slots",
                                        "kv-window.records", "state.slots", "state.records",
                                        "splash-replies"};
-constexpr const char *kMarks[] = {kServing, kProbation, kFailedProbation, kLock};
+// Made before a cache's first file. Releases until 1.9.2 wrote theirs in plain text and without it.
+constexpr char kEncrypted[] = "encrypted";
+constexpr const char *kMarks[] = {kServing, kProbation, kFailedProbation, kEncrypted, kLock};
 
 [[noreturn]] void fail(const char *operation) {
   throw std::system_error(errno, std::generic_category(), operation);
@@ -119,19 +121,25 @@ std::optional<Taken> take(const std::filesystem::path &path, int operation) noex
   return Taken{std::move(directory), std::move(lock)};
 }
 
-// The lock's time says when it was last opened, its files' times when it last served.
+constexpr std::chrono::system_clock::time_point kNeverUsed{};
+
+// The lock's time says when it was last opened, its files' times when it last served. A cache in plain text counts as
+// never used, so the next cleanup removes it.
 std::chrono::system_clock::time_point lastUse(const Taken &taken, uint64_t &bytes) noexcept {
   struct stat status {};
   auto lastUsed = ::fstat(taken.lock.get(), &status) == 0 ? status.st_mtimespec.tv_sec : 0;
+  bool files = false;
   bytes = 0;
   for (const char *name : kCacheFiles) {
     struct stat file {};
     if (::fstatat(taken.directory.get(), name, &file, AT_SYMLINK_NOFOLLOW) == 0) {
+      files = true;
       lastUsed = std::max(lastUsed, file.st_mtimespec.tv_sec);
       bytes += static_cast<uint64_t>(file.st_blocks) * 512;
     }
   }
-  return std::chrono::system_clock::from_time_t(lastUsed);
+  const bool plain = files && !present(taken.directory.get(), kEncrypted);
+  return plain ? kNeverUsed : std::chrono::system_clock::from_time_t(lastUsed);
 }
 
 } // namespace
@@ -189,6 +197,7 @@ CacheDirectory::open(const std::filesystem::path &root, std::string_view cacheNa
   }
   if (::futimens(result->lock_, nullptr) < 0)
     fail("stamp cache directory lock");
+  result->mark(kEncrypted);
   result->uncleanExit_ = present(result->directory_, kServing);
   // The last start failed within its probation.
   if (present(result->directory_, kProbation)) {
@@ -212,7 +221,10 @@ std::vector<CacheDirectory::Idle> CacheDirectory::idle(const std::filesystem::pa
   try {
     std::error_code ignored;
     for (const auto &entry : std::filesystem::directory_iterator(root, ignored)) {
-      if (!namespaceName(entry.path().filename().string()) || !entry.is_directory(ignored))
+      const auto holds = [&](const char *name) { return std::filesystem::exists(entry.path() / name, ignored); };
+      // Another program's folder may have such a name, and to look at a cache makes its lock.
+      if (!namespaceName(entry.path().filename().string()) || !entry.is_directory(ignored) ||
+          !(holds(kLock) || std::ranges::any_of(kCacheFiles, holds)))
         continue;
       if (const std::optional<Taken> taken = take(entry.path(), LOCK_SH)) {
         Idle cache{entry.path(), {}, 0};
@@ -228,11 +240,13 @@ std::vector<CacheDirectory::Idle> CacheDirectory::idle(const std::filesystem::pa
   return result;
 }
 
-void CacheDirectory::removeStale(const std::vector<Idle> &caches, std::chrono::hours staleAfter) noexcept {
+uint64_t CacheDirectory::removeStale(const std::vector<Idle> &caches, std::chrono::hours staleAfter) noexcept {
   const auto now = std::chrono::system_clock::now();
+  uint64_t plainBytes = 0;
   for (const Idle &cache : caches)
-    if (now - cache.lastUsed >= staleAfter)
-      static_cast<void>(remove(cache));
+    if (now - cache.lastUsed >= staleAfter && remove(cache) && cache.lastUsed == kNeverUsed)
+      plainBytes += cache.bytes;
+  return plainBytes;
 }
 
 bool CacheDirectory::remove(const Idle &cache) noexcept {
@@ -240,8 +254,11 @@ bool CacheDirectory::remove(const Idle &cache) noexcept {
   uint64_t bytes = 0;
   if (!taken || lastUse(*taken, bytes) > cache.lastUsed)
     return false;
+  bool gone = true;
   for (const char *name : kCacheFiles)
-    ::unlinkat(taken->directory.get(), name, 0);
+    gone = (::unlinkat(taken->directory.get(), name, 0) == 0 || errno == ENOENT) && gone;
+  if (!gone)
+    return false;
   for (const char *name : kMarks)
     ::unlinkat(taken->directory.get(), name, 0);
   // Fails, and leaves the directory, while anything else is in it.

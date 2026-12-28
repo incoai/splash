@@ -154,8 +154,7 @@ class CrashTraceTest(unittest.TestCase):
                 self.assertEqual(len(list(directory.glob("*.json"))), 1)
 
     def test_dump_records_the_command_that_started_its_generation(self):
-        # A relaunch's command keeps the first engine's context; its replay
-        # runs that command, not the first one.
+        # The relaunch's command, which keeps the first engine's context.
         relaunch = ("splash", "serve-native", "--relaunch-context", "61433")
         with tempfile.TemporaryDirectory() as temporary:
             with mock.patch.object(
@@ -213,11 +212,10 @@ class CrashTraceTest(unittest.TestCase):
                 crash_trace.replay(path)
             spawn.assert_not_called()
 
-    def test_disabled_ring_does_not_reencode_received_frames(self):
+    def test_a_disabled_ring_encodes_no_received_frame(self):
         ring = crash_trace.CrashTraceRing(("splash", "serve-native"))
-        frame = ready_frame()
         with mock.patch.object(crash_trace.wire, "serialize_frame") as serialize:
-            ring.record_frame(1, "engine_to_client", frame)
+            ring.record_frame(1, "engine_to_client", ready_frame())
         serialize.assert_not_called()
 
     def test_fake_process_factory_has_no_machine_global_trace(self):
