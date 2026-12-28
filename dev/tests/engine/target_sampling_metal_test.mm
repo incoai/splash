@@ -7,6 +7,7 @@
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/LookupProposals.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/LaneRows.hpp"
@@ -707,6 +708,76 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
       require(batch.outputTokens()[lane * kRows + position] ==
                   expectedOutput[lane][position],
               label + ": output differs from a sequential decode");
+  }
+}
+
+// Moving a block boundary by 1 makes its last selection a proposal in the other run. Both must leave the same
+// continuation in the lookup index, including when that selection corrects a copy or ends the request.
+void lookupAcrossBlocks(MetalBackend &backend) {
+  using splash::model::LookupIndex;
+  constexpr uint32_t vocabulary = 512, anchor = 100, prefix = LookupIndex::kMinimumMatch;
+  const Sampling sampling(vocabulary);
+  const SamplingPolicy greedy{};
+  const Batch batch = makeBatch(backend, vocabulary, 1);
+  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, 1);
+  const auto count = [](const MetalBuffer &buffer) { return *static_cast<const uint32_t *>(buffer.contents()); };
+
+  // Positions start at 1 after the anchor. Continue past position 31 far enough to match again after a correction.
+  constexpr uint32_t length = 36;
+  const auto replay = [&](uint32_t width, uint32_t wrong, uint32_t stop, uint32_t budget) {
+    std::array<uint32_t, prefix + length + kRows> source;
+    std::iota(source.begin(), source.end(), anchor + 1 - prefix);
+    if (wrong)
+      source[prefix - 1 + wrong] = 300;
+    LookupIndex lookup;
+    lookup.append(source);
+    lookup.append(std::span(source).first(prefix));
+    const StopTokens stops = stop ? StopTokens{anchor + stop} : StopTokens{};
+    const uint32_t end = stop ? std::min(stop, budget) : budget;
+    uint32_t done = 0;
+    while (done < end) {
+      const std::string label = "width " + std::to_string(width) + ", wrong " + std::to_string(wrong) +
+                                ", stop " + std::to_string(stop) + ", budget " + std::to_string(budget) +
+                                ", after " + std::to_string(done);
+      const auto copy = lookup.proposals(width - 1);
+      const bool recovering = wrong && done >= wrong && done < wrong + prefix;
+      require(copy.size() == (recovering ? 0 : width - 1), label + ": wrong continuation after a verify");
+      const uint32_t rows = 1 + static_cast<uint32_t>(copy.size());
+      uint32_t *input = batch.inputTokens();
+      input[0] = lookup.tokens().back();
+      std::ranges::copy(copy, input + 1);
+      for (uint32_t row = 0; row < rows; ++row)
+        fillBest(batch, row, input[row] + 1);
+
+      batch.poison();
+      CommandGraph graph;
+      const LaneRows lane{0, rows};
+      const StepRows step = layOut(batch.buffers, {&lane, 1});
+      const uint32_t limit = std::min(rows, budget - done);
+      sampling.addVerify(graph, {&greedy, 1}, batch.buffers, step, stops, {});
+      sampling.addAcceptance(graph, acceptance, step, {&limit, 1}, stops);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+      const uint32_t matched = wrong > done ? std::min(rows - 1, wrong - done - 1) : rows - 1;
+      const uint32_t kept = count(acceptance.retainedCounts);
+      require(kept == std::min(matched + 1, end - done) &&
+                  count(acceptance.acceptedCounts) == std::min(matched, kept) &&
+                  count(acceptance.retainedRows) == splash::test::chainPath(kept),
+              label + ": wrong retained path");
+      const std::span selected(batch.outputTokens(), kept);
+      for (uint32_t i = 0; i < kept; ++i)
+        require(selected[i] == anchor + done + i + 1, label + ": selection differs from sequential decode");
+      lookup.append(selected);
+      done += kept;
+    }
+  };
+
+  for (const uint32_t width : {kRows, kRows - 1}) {
+    for (const uint32_t wrong : {0U, 15U, 16U, 17U, 24U, 31U})
+      replay(width, wrong, 0, length);
+    replay(width, 0, 16, length);
+    replay(width, 17, 17, length);
+    replay(width, 0, 0, 17);
   }
 }
 
@@ -2915,6 +2986,8 @@ int main(int argc, char **argv) {
               std::to_string(samplingMask);
       speculativeExactness(backend, samplingMask);
     }
+    stage = "lookup across verify blocks";
+    lookupAcrossBlocks(backend);
     stage = "non-finite rows";
     nonFiniteRowsSelectTheSentinel(backend);
     stage = "argmax slices";
