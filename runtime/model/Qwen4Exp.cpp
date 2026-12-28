@@ -192,6 +192,7 @@ Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout l
           if (fullAttention) layer.indexer = readIndexer(file, format, layout);
           layer.ffnHyper = readHyper(file, format, layout, true, "ffn-hyper");
           layer.ffn = readMoeBlock(file, layout, experts, index);
+          if (experts.store && layout.loop().isLoopLayer(index)) experts.store->setPasses(index, layout.loopPasses);
           if (index == layout.pleLayer) {
             Qwen4PleWeights ple;
             ple.key = format.projection(file, streams, layout.pleWidth(), "ple-key");

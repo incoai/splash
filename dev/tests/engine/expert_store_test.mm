@@ -646,6 +646,127 @@ int streamedChunkOrder(MetalBackend &backend, const MoeShape &shape, const std::
   return failures;
 }
 
+// FIFO Scan retains a looped two-block core's long-chunk experts across pass 1 while sparing warm decode T2.
+int streamedLoopedLongChunkSparesDecode(MetalBackend &backend, const MoeShape &shape,
+                                        const std::filesystem::path &directory) {
+  std::mt19937 rng(214);
+  const Model m = makeModel(backend, shape, Q4K, true, rng);
+  ExpertFile file(m, directory / "looped-scan.bin");
+  StreamedBlocks blocks = file.blocks;
+  blocks.blocks.push_back(blocks.blocks.front());
+  blocks.blocks.push_back(blocks.blocks.front());
+  Buffers decodeBuf, prefixBuf, loop1Buf, loop2Buf;
+  const StepPlan decode = decodeStep(shape, 1);
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows);
+  freshRows(backend, decodeBuf, shape, rng);
+  const std::vector<float> decodeInput = decodeBuf.input, decodeResidual = decodeBuf.residual;
+  static_cast<void>(runWeights(backend, m.weights, decodeBuf, decode));
+  const auto *selected = static_cast<const uint32_t *>(decodeBuf.moe.scratch.selectedExperts.contents());
+  std::set<uint32_t> routed;
+  for (uint32_t route = 0; route < decode.plan.rows() * shape.routesPerToken(); ++route)
+    if (selected[route] < shape.experts) routed.insert(selected[route]);
+  // Room for warm decode T2 plus the two looped blocks (1 and 2), forcing block 2 to evict prefix block 0.
+  const uint64_t slots = 2 * shape.experts + routed.size() + 3;
+  ExpertStore store(backend, blocks, shape, storeOptions(arenaBytes(m, slots) + kSpareBytes, blocks, shape));
+  growToCap(store);
+  std::array<BlockMoeWeights, 4> streamed{m.weights, m.weights, m.weights, m.weights};
+  for (uint32_t block = 0; block < 4; ++block) store.bind(block, streamed[block]);
+  int failures = 0;
+  const auto run = [&](uint32_t block, Buffers &b, const StepPlan &plan, const std::string &label) {
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, b, plan);
+    if (runWeights(backend, streamed[block], b, plan) != want) {
+      printf("  looped long-chunk scan, %s: output differs from the resident experts' FAIL\n", label.c_str());
+      ++failures;
+    }
+  };
+  const auto decodeAgain = [&](const std::string &label) {
+    decodeBuf.input = decodeInput;
+    decodeBuf.residual = decodeResidual;
+    decodeBuf.moe.input = bfloatBuffer(backend, decodeBuf.input, "moe-input");
+    decodeBuf.moe.residual = bfloatBuffer(backend, decodeBuf.residual, "moe-residual");
+    run(3, decodeBuf, decode, label);
+  };
+  // Two decode touches promote block 3's experts into T2.
+  decodeAgain("warm decode 1");
+  decodeAgain("warm decode 2");
+  const uint64_t decodeRead = store.stats().uses[1].read;
+  freshRows(backend, prefixBuf, shape, rng);
+  freshRows(backend, loop1Buf, shape, rng);
+  freshRows(backend, loop2Buf, shape, rng);
+  // Pass 0: prefix block 0, then looped blocks 1 and 2; FIFO Scan evicts block 0 and retains blocks 1 and 2.
+  run(0, prefixBuf, chunk, "prefix block 0");
+  run(1, loop1Buf, chunk, "loop block 1 pass 0");
+  run(2, loop2Buf, chunk, "loop block 2 pass 0");
+  const uint64_t prefillBeforePass1 = store.stats().uses[0].read;
+  // Pass 1 over looped blocks 1 and 2 must hit resident Scan slots with zero re-reads.
+  run(1, loop1Buf, chunk, "loop block 1 pass 1");
+  run(2, loop2Buf, chunk, "loop block 2 pass 1");
+  const uint64_t pass1Reads = store.stats().uses[0].read - prefillBeforePass1;
+  decodeAgain("decode after looped long chunks");
+  const ExpertStoreStats stats = store.stats();
+  const uint64_t decodeAgainReads = stats.uses[1].read - decodeRead;
+  if (stats.slots != slots || decodeRead != routed.size() || pass1Reads || decodeAgainReads) {
+    printf("  looped long-chunk scan: %llu slots, decode read %llu/%zu then %llu, pass-1 prefill re-read %llu FAIL\n",
+           (unsigned long long)stats.slots, (unsigned long long)decodeRead, routed.size(),
+           (unsigned long long)decodeAgainReads, (unsigned long long)pass1Reads);
+    ++failures;
+  }
+  printf("streamed experts: FIFO scan retained 2-block looped long chunk (0 pass-1 reads) and spared %zu T2 experts in "
+         "%llu slots %s\n",
+         routed.size(), (unsigned long long)slots, failures ? "FAIL" : "ok");
+  return failures;
+}
+
+// Idle fillFree() weights resident slots by each block's pass count and spills remaining slots once a looped block
+// fills; a zero pass count is refused with std::invalid_argument.
+int streamedPassWeightedFill(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  if (shape.experts < 256) return 0;
+  std::mt19937 rng(216);
+  const Model m = makeModel(backend, shape, Q4K, true, rng);
+  ExpertFile file(m, directory / "weighted-fill.bin");
+  const uint64_t slots = shape.experts + shape.experts / 2;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
+  options.floorShare = 1.0;
+  ExpertStore store(backend, file.blocks, shape, options);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  int failures = 0;
+  bool rejectedZero = false;
+  try {
+    store.setPasses(0, 0);
+  } catch (const std::invalid_argument &) {
+    rejectedZero = true;
+  }
+  if (!rejectedZero) {
+    printf("  pass-weighted fillFree: setPasses(0, 0) did not throw std::invalid_argument FAIL\n");
+    ++failures;
+  }
+  store.setPasses(1, 3);
+  const auto resident = [&](uint32_t block) {
+    const auto *table = static_cast<const uint32_t *>(streamed[block].slotTable.contents());
+    return static_cast<uint32_t>(std::count_if(table, table + shape.experts,
+                                               [](uint32_t slot) { return slot != MOE_SLOT_ABSENT; }));
+  };
+  // Sixteen fillFree() calls (128 experts, 4 full 1:3 rounds) fill block 1 to 3x block 0.
+  for (int step = 0; step < 16; ++step) require(store.fillFree(), "pass-weighted fillFree stopped early");
+  const uint32_t mid0 = resident(0), mid1 = resident(1);
+  if (mid0 != 32 || mid1 != 96) {
+    printf("  pass-weighted fillFree: after 16 calls held (%u, %u), not (32, 96) FAIL\n", mid0, mid1);
+    ++failures;
+  }
+  while (store.fillFree()) {}
+  const uint32_t end0 = resident(0), end1 = resident(1);
+  const uint64_t totalSlots = store.stats().slots;
+  if (end1 != shape.experts || end0 != totalSlots - shape.experts || store.stats().resident != totalSlots) {
+    printf("  pass-weighted fillFree: final resident (%u, %u) in %llu slots, not (%llu, %u) FAIL\n", end0, end1,
+           (unsigned long long)totalSlots, (unsigned long long)(totalSlots - shape.experts), shape.experts);
+    ++failures;
+  }
+  printf("streamed experts: pass-weighted fillFree filled (32, 96) at 1:3 then spilled to (%u, %u) in %llu slots %s\n",
+         end0, end1, (unsigned long long)totalSlots, failures ? "FAIL" : "ok");
+  return failures;
+}
+
 // The steps of one block share one load and their expert passes' scratch, as a prefill group's chunks do. The blocks
 // take turns, so each union evicts the other's experts.
 int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
@@ -2229,6 +2350,8 @@ int main(int argc, const char *argv[]) {
                shape.expertIntermediateSize);
         failures += streamedExperts(backend, shape, directory.path()) +
                     streamedChunkOrder(backend, shape, directory.path()) +
+                    streamedLoopedLongChunkSparesDecode(backend, shape, directory.path()) +
+                    streamedPassWeightedFill(backend, shape, directory.path()) +
                     streamedUnionLoads(backend, shape, directory.path()) +
                     streamedLoneBlockSize(backend, shape, directory.path()) +
                     streamedRounds(backend, shape, directory.path()) +

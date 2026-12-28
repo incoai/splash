@@ -89,6 +89,7 @@ Inkling2LoopLayerWeights readLayer(WeightFile &file, const Inkling2LoopLayout &l
   layer.ffn = readMoeBlock(file, layout, experts, index);
   layer.ffnConvolution = file.section(floatBytes(uint64_t{hidden} * taps), "ffn-convolution");
   if (layout.schedule().isLoopLayer(index)) {
+    if (experts.store) experts.store->setPasses(index, layout.loopPasses);
     Inkling2LoopMessageWeights messages;
     messages.queries = file.section(floatBytes(uint64_t{messages.gates.size()} * hidden), "message-queries");
     constexpr std::array<std::string_view, 4> kInputs{"q", "k", "v", "ffn"};

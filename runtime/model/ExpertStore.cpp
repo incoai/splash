@@ -39,7 +39,7 @@ constexpr uint64_t kPrefillPieceBytes = 1 << 20;
 constexpr unsigned kAheadReaders = 4;
 // Rows of one staging round (Impl::cycleLoad).
 constexpr uint32_t kCycleRows = 32;
-// Experts an idle store reads at once, of the block that lacks the most: a chunk that goes takes a few of every block.
+// Experts an idle store reads at once, of the block lowest in resident experts per pass.
 constexpr uint32_t kFillExperts = 8;
 // A load of at least this many routes per expert of a block routes nearly all of them.
 constexpr uint64_t kLongChunkRoutes = 3;
@@ -260,6 +260,7 @@ struct ExpertStore::Impl {
   };
   struct Block final {
     uint32_t size = 0;
+    uint32_t passes = 1;
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // kNoSlot when not resident
     uint32_t resident = 0;
@@ -293,7 +294,7 @@ struct ExpertStore::Impl {
   // Round `round` of `rounds` of a block's load; `predicted` when the step also predicted the next block's routes.
   void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, std::span<const PartTiles> parts,
             uint32_t round, uint32_t rounds, const RoutedRows &routed);
-  void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, uint32_t rows,
+  void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, bool scan,
              ExpertStoreStats::Use &use);
   [[nodiscard]] static bool cycleLoad(uint32_t rows) noexcept { return rows <= kCycleRows; }
   [[nodiscard]] bool longChunk(uint32_t rows) const noexcept {
@@ -456,10 +457,9 @@ void ExpertStore::Impl::evict(Size &size, uint32_t slot) {
 
 // Resident experts keep their slots; the others claim one each, in expert order.
 void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const MoeTileDescriptor>> parts,
-                              uint32_t rows, ExpertStoreStats::Use &use) {
+                              bool scan, ExpertStoreStats::Use &use) {
   Block &block = blocks[index];
   Size &size = sizes[block.size];
-  const bool chunk = longChunk(rows);
   ++serial;
   pendingBlock = index;
   uint32_t *loadTable = static_cast<uint32_t *>(loadTables.contents()) + uint64_t{index} * shape.experts;
@@ -471,7 +471,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       routedIn[expert] = serial;
       ++use.routed;
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
-        size.recycling.touch(slot, serial, chunk);
+        size.recycling.touch(slot, serial, scan);
         loadTable[expert] = slot;
         continue;
       }
@@ -480,7 +480,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   std::ranges::sort(pending);
   uint32_t *table = static_cast<uint32_t *>(tables.contents()) + uint64_t{index} * shape.experts;
   for (auto &[expert, slot] : pending) {
-    slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, chunk);
+    slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, scan);
     evict(size, slot);
     size.ownerBlock[slot] = index;
     size.ownerExpert[slot] = expert;
@@ -872,7 +872,7 @@ void ExpertStore::Impl::fillBlock(uint32_t index) {
   const std::span<const MoeTileDescriptor> tiles = absent;
   ExpertStoreStats::Use use;
   staged.clear();
-  route(index, {&tiles, 1}, UINT32_MAX, use);
+  route(index, {&tiles, 1}, true, use);
   stage(index, places.count, use, false);
   metal::CommandGraph graph;
   ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load,
@@ -1084,7 +1084,8 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
           throw std::runtime_error("a MoE block's tiles are out of bounds");
         partTiles.push_back({descriptors, counted->tiles});
       }
-      route(index, partTiles, rows, use);
+      // Only long prefill chunks scan; decode steps and short prefills feed ARC's T1/T2.
+      route(index, partTiles, loadUse == LoadUse::Prefill && longChunk(rows), use);
       ++use.loads;
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
@@ -1419,15 +1420,20 @@ bool ExpertStore::fillFree() {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   if (impl.fillFailed || !impl.mayShrink()) return false;
-  // A block that can take none counts as full.
-  const auto held = [&](const Impl::Block &block) {
-    return impl.sizes[block.size].recycling.freeSlots() ? block.resident : impl.shape.experts;
-  };
-  const auto fewest = std::ranges::min_element(impl.blocks, {}, held);
-  if (held(*fewest) == impl.shape.experts) return false;
+  // Prefer the non-full block with the lowest resident-per-pass share.
+  uint32_t chosen = kNoSlot;
+  for (uint32_t index = 0; index < impl.blocks.size(); ++index) {
+    const Impl::Block &block = impl.blocks[index];
+    if (!impl.sizes[block.size].recycling.freeSlots() || block.resident >= impl.shape.experts) continue;
+    if (chosen == kNoSlot ||
+        uint64_t{block.resident} * impl.blocks[chosen].passes <
+            uint64_t{impl.blocks[chosen].resident} * block.passes)
+      chosen = index;
+  }
+  if (chosen == kNoSlot) return false;
   try {
     impl.retireAhead();
-    impl.fillBlock(static_cast<uint32_t>(fewest - impl.blocks.begin()));
+    impl.fillBlock(chosen);
   } catch (const std::exception &error) {
     impl.abandon();
     impl.fillFailed = true;
@@ -1435,6 +1441,12 @@ bool ExpertStore::fillFree() {
   }
   impl.publish();
   return !impl.fillFailed;
+}
+
+void ExpertStore::setPasses(uint32_t block, uint32_t passes) {
+  if (!passes) throw std::invalid_argument("an expert block's pass count must be positive");
+  std::lock_guard lock(impl_->mutex);
+  impl_->blocks.at(block).passes = passes;
 }
 
 ExpertStoreStats ExpertStore::stats() const {

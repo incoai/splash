@@ -1,6 +1,6 @@
 #pragma once
 
-// ARC (Megiddo and Modha, FAST 2003) over a store's slots; a `chunk` load is a scan, which leaves no ghost.
+// ARC (Megiddo and Modha, FAST 2003) over a store's slots; a `chunk` load is a FIFO scan that leaves no ghost.
 // Not thread-safe: the store's mutex guards it.
 
 #include "model/SlotIndex.hpp"
@@ -41,12 +41,13 @@ public:
   [[nodiscard]] uint32_t ghosts() const noexcept { return recentGhosts_.count + frequentGhosts_.count; }
 
 private:
-  enum List : uint8_t { Free, Recent, Frequent };
-  [[nodiscard]] SlotOrder &slots(List list) noexcept { return list == Recent ? recent_ : frequent_; }
+  enum List : uint8_t { Free, Scan, Recent, Frequent };
+  [[nodiscard]] SlotOrder &slots(List list) noexcept {
+    return list == Scan ? scans_ : list == Recent ? recent_ : frequent_;
+  }
   [[nodiscard]] SlotOrder &ghosts(List list) noexcept { return list == Recent ? recentGhosts_ : frequentGhosts_; }
   void unlink(uint32_t slot);
   void append(uint32_t slot, List list);
-  void prepend(uint32_t slot, List list);
   // Not one the load uses.
   [[nodiscard]] uint32_t oldest(List list, uint64_t load) const;
   // ARC's REPLACE; `frequentGhost` when a key of B2 claims the slot.
@@ -55,15 +56,15 @@ private:
   void addGhost(uint64_t key, List list);
   void dropGhost(uint32_t ghost);
   void forgetGhosts();
-  // Before the arrays shrink: keeps ARC's bounds, |T1| + |B1| and |B1| + |B2|
+  // Before the arrays shrink: keeps ARC's bounds, |Scan| + |T1| + |B1| and |B1| + |B2|
   // at most `slots`.
   void keepGhosts(uint32_t slots);
 
-  std::vector<uint8_t> list_, scan_;
+  std::vector<uint8_t> list_;
   SlotLinks links_;
   std::vector<uint32_t> free_;
   std::vector<uint64_t> lastLoad_;
-  SlotOrder recent_, frequent_;
+  SlotOrder scans_, recent_, frequent_;
   SlotIndex<uint64_t> slotOf_, ghostOf_;
   std::vector<uint8_t> ghostList_;
   SlotLinks ghostLinks_;
