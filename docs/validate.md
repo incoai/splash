@@ -241,6 +241,38 @@ engine's; `--draft-rows` sets the block's rows (8; one lane on an M5 drafts 16).
 `python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR` grades an
 installed draft against a reference's golden vectors.
 
+### Editing a file after a tool read
+
+In the first turn, `tool_edits` replays a completed `read` call and its result,
+a generated Python file. Only the follow-up request is timed. In response to
+the user's new instruction, the model streams one `edit` call
+replacing a whole function. The client finds `oldText` exactly once, applies
+`newText` in memory and checks the entire file. Nothing it receives is executed.
+The same function appears at the end of the file or over 4096 characters from
+the end, with and without escapes. A read-only control asks for the same
+function without editing it.
+
+From one checkout, run against a local Splash server with its default API key,
+one request at a time. Keep the model, draft, served name and settings the same
+for both builds. For speculative decoding use `--verify-rows auto`.
+
+```sh
+.venv/bin/python -m dev.benchmarks.tool_edits run --port 8000 > a1.json
+# Repeat with candidate, candidate and baseline, saving b1.json, b2.json and a2.json.
+.venv/bin/python -m dev.benchmarks.tool_edits compare a1.json b1.json b2.json a2.json
+```
+
+Each run takes three samples per case (`--samples 1` for a smoke test), each
+with a fresh cache salt. A failed sample stays in the JSON and fails the run.
+Comparison requires matching requests, streamed answers (including argument
+strings, ignoring call IDs), finish reasons, prompt and completion token counts.
+The timed `decode_tokens` count must also match. The clock starts after the
+first emission, which can contain more than one token. The client cannot
+check token IDs. The [release check](#release-check) rule applies to
+milliseconds per timed decode token. The report also
+shows tokens/s and client wall time including prompt processing. Only the
+decode comparison determines the speed check's exit status.
+
 ## Speed against other engines
 
 `dev/benchmarks/speed.py` times any server that streams an OpenAI-compatible

@@ -180,6 +180,7 @@ class Stream:
         self.text: list[str] = []
         self.reasoning: list[str] = []
         self.calls: list[dict] = []
+        self.finish_reason: str | None = None
         self.usage: dict = {}
         self.metrics: dict = {}
         self.error_body = ""
@@ -223,6 +224,8 @@ class Stream:
             self.usage = event.get("usage") or self.usage
             self.metrics = event.get("metrics") or self.metrics
             for choice in event.get("choices", []):
+                if choice.get("finish_reason") is not None:
+                    self.finish_reason = choice["finish_reason"]
                 delta = choice.get("delta") or {}
                 piece, thought = delta.get("content"), delta.get("reasoning_content")
                 calls = delta.get("tool_calls") or []

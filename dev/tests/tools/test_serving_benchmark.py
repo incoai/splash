@@ -1590,8 +1590,10 @@ class ConversationScenarioTests(FilesCase):
             reasoning_event("it."),
             *call_events("call_7", "read_file", '{"part": 3}'),
         ]
-        with StreamingServer(lambda body: events) as fake:
+        end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+        with StreamingServer(lambda body: [*events, end, usage_event(10, 0)]) as fake:
             stream = clients.Stream(fake.port, "{}")
+        self.assertEqual(stream.finish_reason, "tool_calls")
         function = {"name": "read_file", "arguments": '{"part": 3}'}
         self.assertEqual(
             stream.message(),
