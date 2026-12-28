@@ -354,8 +354,8 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
 // ---- MoE experts ------------------------------------------------------------
 
 // Rows. A chained pass costs its waits and a larger kernel, which grid lookups win back only at few rows, as their
-// decode bounds them rather than memory.
-inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows = 16, kApple11GridChainedRows = 8;
+// decode bounds them rather than memory: on a 10-core M5 at one, and IQ3_XXS takes 24% more chained at 8.
+inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows = 1, kApple11GridChainedRows = 8;
 // Rows. One row's pass runs at Apple11's memory rate whole.
 inline constexpr uint32_t kApple11PartedDownFromRows = 2;
 // Rows. Apple10 keeps the narrower strips.
