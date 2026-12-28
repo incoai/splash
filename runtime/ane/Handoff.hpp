@@ -3,6 +3,7 @@
 #include "AwakeClock.hpp"
 #include "metal/MetalBackend.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +53,9 @@ public:
   [[nodiscard]] std::string reason() const;
 
 private:
+  friend struct HandoffTestAccess;
+  Handoff(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound);
+
   struct State;
   std::shared_ptr<State> state_;
 };
