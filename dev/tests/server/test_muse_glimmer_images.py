@@ -305,22 +305,19 @@ class MusePreparationTest(unittest.TestCase):
         self.assertEqual((upright.height, upright.width), (29, 20))
         self.check_against_reference(upright, payload)
 
-    def test_a_jpeg_past_the_source_limit_decodes_reduced_into_the_same_grid(self):
+    def test_a_large_jpeg_decodes_reduced_into_the_grid_of_a_png(self):
         from PIL import Image
 
-        # 36 megapixels, more than any image but a JPEG may hold, decoded at
-        # a fraction of its size that is still at least its grid's.
+        # 36 megapixels: the JPEG is decoded at a fraction of its size.
         image = Image.new("RGB", (7200, 5000), (40, 90, 200))
-        payload = encoded(image, "JPEG")
-        prepared = images.prepare_muse(payload, images.MAX_PIXELS)
         height, width = SIZES[5000, 7200]
-        self.assertEqual(
-            (prepared.grid_height, prepared.grid_width),
-            (height // images.MUSE_PATCH, width // images.MUSE_PATCH),
-        )
-        self.assertEqual(len(prepared.pixels), height * width * 3)
-        with self.assertRaisesRegex(images.ImageError, "pixel limit"):
-            images.prepare_muse(encoded(image), images.MAX_PIXELS)
+        for payload in (encoded(image, "JPEG"), encoded(image)):
+            prepared = images.prepare_muse(payload, images.MAX_PIXELS)
+            self.assertEqual(
+                (prepared.grid_height, prepared.grid_width),
+                (height // images.MUSE_PATCH, width // images.MUSE_PATCH),
+            )
+            self.assertEqual(len(prepared.pixels), height * width * 3)
 
     def test_the_digest_covers_the_grid_and_pixels(self):
         prepared = images.prepare_muse(encoded(pattern(50, 30)), images.MAX_PIXELS)

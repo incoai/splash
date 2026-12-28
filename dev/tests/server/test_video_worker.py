@@ -5,6 +5,7 @@ import errno
 import io
 import math
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,22 @@ class VideoWorkerTests(unittest.TestCase):
         self.assertEqual(taken, [(1, 2, bytes([index]) * 6) for index in (0, 2, 2)])
         self.assertIsNotNone(children[0].poll())
         self.assertFalse(document_worker._workers)
+
+    def test_a_server_of_many_connections_reads_the_decoder(self):
+        # Its pipe's descriptor is past those select.select takes.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+        held = [os.open(os.devnull, os.O_RDONLY)]
+        while held[-1] < 1024:
+            held.append(os.dup(held[0]))
+        try:
+            with self.decoder(DECODER, []):
+                _, taken = decode()
+        finally:
+            for descriptor in held:
+                os.close(descriptor)
+        self.assertEqual(len(taken), 3)
 
     def test_the_request_s_deadline_times_it_out(self):
         # Whether the decoder writes nothing or ends its output and hangs.

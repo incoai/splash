@@ -1049,18 +1049,26 @@ def remove(selection):
     root = selection.models_root
     assembly.relink(root)
     with models.installation_lock(root):
-        links = _selections_of(selection)
-        if not links:
-            raise models.ModelError(f"{selection.model} is not installed in {root}")
+        links = removable(selection)
         # The assemblies they name, which go as a deletion asks.
         removed = {assembly.selected(link) for link in links}
-        if any(assembly.is_held(path) for path in removed):
-            raise models.ModelError(
-                f"{selection.model} is being served: stop it, then remove it"
-            )
         for link in links:
             assembly.unlink_selection(link)
         return assembly.collect_garbage(root, removed=removed)
+
+
+def removable(selection):
+    """The links removing selection takes; refused without one, or while it is served."""
+    links = _selections_of(selection)
+    if not links:
+        raise models.ModelError(
+            f"{selection.model} is not installed in {selection.models_root}"
+        )
+    if any(assembly.is_held(assembly.selected(link)) for link in links):
+        raise models.ModelError(
+            f"{selection.model} is being served: stop it, then remove it"
+        )
+    return links
 
 
 def _selections_of(selection):

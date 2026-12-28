@@ -30,9 +30,9 @@ MAX_PIXELS = 4_194_304
 # The longer side over the shorter, at most (Qwen2-VL's smart resize).
 MAX_ASPECT = 200
 # Bounds the work of a full-resolution decode, whatever the resized budget.
-MAX_SOURCE_PIXELS = 32 * 1024 * 1024
-# A larger JPEG decodes reduced, though its decoder still visits every block.
-MAX_JPEG_SOURCE_PIXELS = 2 * MAX_SOURCE_PIXELS
+MAX_SOURCE_PIXELS = 64 * 1024 * 1024
+# A JPEG past this decodes reduced, though its decoder still visits every block.
+MAX_FULL_JPEG_PIXELS = MAX_SOURCE_PIXELS // 2
 # Each scan visits every block, however few bytes it holds: pixels bound only one.
 MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
@@ -172,32 +172,20 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
         raise ImageError(UNPROCESSABLE)
     decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
     pixels = decoded.height * decoded.width
-    if pixels <= MAX_SOURCE_PIXELS:
-        sides = size(decoded.height, decoded.width)
-        if decoded.mode == "I;16":
-            # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
-            decoded = decoded.point(lambda value: value / 256)
-        return decoded, sides
-    # A multi-picture JPEG (MPO) decodes its first picture.
-    if decoded.format not in ("JPEG", "MPO"):
+    if pixels > MAX_SOURCE_PIXELS:
         raise ImageError(
             f"source image exceeds the pixel limit: {pixels} pixels > "
-            f"{MAX_SOURCE_PIXELS} for a {decoded.format} image, "
-            f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG"
+            f"{MAX_SOURCE_PIXELS}"
         )
-    if pixels > MAX_JPEG_SOURCE_PIXELS:
-        raise ImageError(
-            f"source image exceeds the pixel limit: {pixels} pixels > "
-            f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG image"
-        )
-    # The blocks visited are bounded, not the scans or the pixels alone.
-    if scans * pixels > MAX_JPEG_SCANS * MAX_SOURCE_PIXELS:
-        raise ImageError(UNPROCESSABLE)
     height, width = size(decoded.height, decoded.width)
-    decoded.draft("RGB", (width, height))
-    # Pillow decodes a JPEG it cannot draft at its full size.
-    if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-        raise ImageError(UNPROCESSABLE)
+    if jpeg and pixels > MAX_FULL_JPEG_PIXELS:
+        # The blocks visited are bounded, not the scans or the pixels alone.
+        if scans * pixels > MAX_JPEG_SCANS * MAX_FULL_JPEG_PIXELS:
+            raise ImageError(UNPROCESSABLE)
+        decoded.draft("RGB", (width, height))
+    elif decoded.mode == "I;16":
+        # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
+        decoded = decoded.point(lambda value: value / 256)
     return decoded, (height, width)
 
 

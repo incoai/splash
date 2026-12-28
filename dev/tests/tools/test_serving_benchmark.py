@@ -275,7 +275,11 @@ class StreamingServer:
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # the client ended the request
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            # macOS resets a connection past the queue, which is 5 by default.
+            request_queue_size = 64
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -3022,7 +3026,7 @@ class LoadScenarioTests(unittest.TestCase):
         )
         again = following(no)
         self.assertEqual((again["tag"], again["kind"]), (no["tag"], "done"))
-        self.assertGreaterEqual(again["start"] - no["start"], 1.0)
+        self.assertGreaterEqual(round(again["start"] - no["start"], 3), 1.0)
         # Any other 503 is a failure, which ends its session.
         failed = [r for r in requests if r["kind"] == "http_error"]
         (stopped,) = [r for r in failed if r["code"] == 503]

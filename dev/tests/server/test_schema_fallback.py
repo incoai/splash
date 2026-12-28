@@ -507,24 +507,28 @@ class SchemaFallbackTests(HarnessTestCase):
                 )
                 self.assertEqual(accepted, bound > limit)
 
-    def test_decimal_steps_are_judged_as_the_grammar_judges_them(self):
-        # The grammar holds a number to a decimal multipleOf exactly; in
-        # binary floating point 19.99 / 0.01 is 1998.9999999999998.
-        for step, multiples, others in (
-            (0.01, ("19.99", "0.07", "0.29", "1.15", "19.98", "100"), ("0.075",)),
-            (0.1, ("0.3", "0.7", "2.3"), ("0.35",)),
-            (2, ("4", "100"), ("3", "4.5")),
+    def test_numbers_are_judged_as_the_grammar_judges_them(self):
+        # In binary floating point 19.99 / 0.01 is 1998.9999999999998.
+        cents = ("19.99", "0.07", "0.29", "1.15", "19.98", "100")
+        for keywords, taken, others in (
+            ({"multipleOf": 0.01}, cents, ("0.075",)),
+            ({"multipleOf": 0.1}, ("0.3", "0.7", "2.3"), ("0.35",)),
+            ({"multipleOf": 2}, ("4", "100"), ("3", "4.5")),
+            ({"multipleOf": 0.15, "maximum": 2.1}, ("2.10", "-0.15"), ("2.25",)),
+            ({"exclusiveMinimum": 0}, ("0.50", "10.0"), ("0", "0.0", "-0.5")),
+            ({"exclusiveMaximum": -5}, ("-5.50", "-6"), ("-5", "-5.0", "5.5")),
+            ({"minimum": -1, "maximum": 1}, ("-0.50", "0", "0.90"), ("-1.1",)),
         ):
             schema = {
                 "type": "object",
-                "properties": {"price": {"type": "number", "multipleOf": step}},
+                "properties": {"price": {"type": "number", **keywords}},
                 "required": ["price"],
                 "additionalProperties": False,
             }
             grammar = tool_schema.json_grammar(schema, False, chat_format=QWEN)
-            for strict, (number, multiple) in product(
+            for strict, (number, valid) in product(
                 (True, False),
-                [(number, True) for number in multiples]
+                [(number, True) for number in taken]
                 + [(number, False) for number in others],
             ):
                 _, validator = tool_schema.normalize_response_format(
@@ -534,16 +538,16 @@ class SchemaFallbackTests(HarnessTestCase):
                     }
                 )
                 answer = f'{{"price":{number}}}'
-                with self.subTest(step=step, number=number, strict=strict):
+                with self.subTest(keywords=keywords, number=number, strict=strict):
                     tokens = self.tokenizer.encode(answer).ids
                     matcher = LLMatcher(self.guidance, grammar)
                     self.assertEqual(
                         matcher.validate_tokens(tokens) == len(tokens)
                         and matcher.consume_tokens(tokens)
                         and matcher.is_accepting(),
-                        multiple,
+                        valid,
                     )
-                    if multiple:
+                    if valid:
                         model_output.validate_response_content(answer, validator)
                     else:
                         with self.assertRaises(api.APIError) as caught:

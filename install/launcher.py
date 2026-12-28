@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, or connect an installed agent to the local server."""
+"""Serve in the foreground, list or remove installed models, or connect an installed
+agent to the local server."""
 
 import argparse
 import contextlib
@@ -727,7 +728,14 @@ def parse_args(argv=None):
     )
     parser.add_argument("--version", action="version", version=_version())
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", help="list installed models and their target revisions")
+    commands.add_parser(
+        "list", help="list the installed models, their sizes and commits"
+    )
+    commands.add_parser(
+        "remove", help="delete an installed model's files that no other model uses"
+    ).add_argument(
+        "model", type=serve_options.parse_model_id, metavar="OWNER/REPO[:VARIANT]"
+    )
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
@@ -826,7 +834,7 @@ def parse_args(argv=None):
             client_args = client_args[1:]
     else:
         args = parser.parse_args(argv)
-    if args.command == "list":
+    if args.command in ("list", "remove"):
         return args
     args.explicit_port = args.port is not None
     if not args.explicit_port:
@@ -885,21 +893,62 @@ def _serve_port(argv):
         return None
 
 
-def list_models():
+def _files(links):
+    """The bytes, by its real path, of each file here the installations at links use."""
     from . import assembly
 
-    installed = set()
+    records = filter(None, map(assembly.recorded, links))
+    return {
+        os.path.realpath(file["path"]): file["bytes"]
+        for record in records
+        for file in record["files"].values()
+        if os.path.exists(file["path"])
+    }
+
+
+def list_models(args):
+    from . import assembly, upstream
+
+    assembly.relink(paths.MODELS)
+    installed, whole = {}, set()
     for link in model_artifacts.selection_links(paths.MODELS):
-        with contextlib.suppress(model_artifacts.ModelError, OSError):
-            record = assembly.verify(link)
-            revision = record["sources"]["target"]["revision"]
-            if revision is not None:
-                model_artifacts.split_model_id(record["model"])
-            installed.add((record["model"], revision or "local"))
+        record = assembly.recorded(link)
+        # Files of the user's own have no commit.
+        if record and (commit := record["sources"]["target"]["revision"]):
+            installed.setdefault(record["model"], {})[link] = commit[:12]
+            if not assembly.lacks_files(record):
+                whole.add(record["model"])
     if not installed:
         print("No installed models.")
-    for model, revision in sorted(installed):
-        print(model, revision)
+    width = max(map(len, installed), default=0)
+    for model, links in sorted(installed.items()):
+        size = upstream.gigabytes(sum(_files(links).values()))
+        commits = ", ".join(sorted(set(links.values())))
+        gone = "" if model in whole else "  files missing"
+        print(f"{model:{width}}  {size}  {commits}{gone}")
+    return 0
+
+
+def remove_model(args):
+    from . import assembly, upstream
+
+    model_artifacts.take_stop_signals()
+    assembly.relink(paths.MODELS)
+    selection = model_artifacts.Selection.of(paths.MODELS, args.model)
+    links = upstream.removable(selection)
+    installed = model_artifacts.selection_links(selection.models_root)
+    others = _files(set(installed) - set(links))
+    size = sum(size for path, size in _files(links).items() if path not in others)
+    question = (
+        f"Delete {args.model}? This removes the model's files (about "
+        f"{upstream.gigabytes(size)}) from the Hugging Face cache used by other apps "
+        "too. [y/N] "
+    )
+    print(question, end="", flush=True)
+    if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+        return 1
+    freed = upstream.remove(selection)
+    print(f"Deleted {args.model}; {upstream.gigabytes(freed)} freed.")
     return 0
 
 
@@ -914,15 +963,19 @@ def main(argv=None):
             )
         raise
     try:
-        if args.command == "list":
-            return list_models()
-        return serve(args) if args.command == "serve" else coding_client(args)
+        run = {"serve": serve, "list": list_models, "remove": remove_model}
+        return run.get(args.command, coding_client)(args)
     except LauncherError as error:
         if not error.said:
             subject = f"{error.subject}: " if error.subject else ""
             diagnostics.print_line(f"error: {subject}{error}", error=True)
         return 1
-    except (clients.ClientError, OSError, serve_record.NotRecorded) as error:
+    except (
+        clients.ClientError,
+        model_artifacts.ModelError,
+        OSError,
+        serve_record.NotRecorded,
+    ) as error:
         diagnostics.print_line(f"error: {error}", error=True)
         return 1
     except model_artifacts.Stopped as stop:

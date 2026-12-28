@@ -1440,7 +1440,7 @@ struct ServerTests {
     /// adds it, the status moves it on, its end ends it in its place, and a status from before its
     /// end leaves it ended; a line that names no request is a row of its own.
     @Test func keepsOneRowPerRequest() throws {
-        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry(text)) }
+        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry("2026-12-25 " + text)) }
         func live(_ id: Int, _ stage: LiveRequest.Stage, input: Int) -> LiveRequest {
             LiveRequest(id: id, time: "12:00:00", input: input, stage: stage)
         }
@@ -1477,7 +1477,7 @@ struct ServerTests {
     /// from a snapshot older than a row says nothing of it, as a status asked while a line starts
     /// a request; a row ended stays ended; one that lists no requests says nothing.
     @Test func aStatusSaysWhereEachRequestSeenBeforeItIs() throws {
-        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry(text)) }
+        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry("2026-12-25 " + text)) }
         func live(_ id: Int, _ stage: LiveRequest.Stage) -> LiveRequest { LiveRequest(id: id, time: "12:00:00", input: 900, stage: stage) }
         let start = Date(timeIntervalSince1970: 1_000)
         func at(_ seconds: Double) -> Date { start + seconds }
@@ -2467,6 +2467,26 @@ struct ModelFamilyTests {
         try await waitFor(state.installed.last?.family == "Flint", "the family of its preparation")
         #expect(state.installed.last?.bytes == 1000)
         #expect(!state.family(of: file.path).uses("--state-format"))
+    }
+
+    @Test func theLastModelStartsWithTheAppWhereAsked() async throws {
+        let fake = try FakeRuntime("splash-start-last", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let last = "a/Second-GGUF:Q4"
+        for model in ["a/First-GGUF:Q4", last] { try fake.install(model) }
+        /// The model that starts as the app opens.
+        func opened(_ change: (AppState) -> Void) async -> String? {
+            let state = fake.state()
+            defer { state.quit() }
+            await state.launch()
+            state.startLastModel()
+            change(state)
+            return state.server.running ? state.server.model : nil
+        }
+        #expect(await opened { $0.options["--port"] = String(fake.port); $0.selection = last } == nil)
+        #expect(await opened { $0.startsLastModel = true } == nil)
+        #expect(await opened { $0.selection = "a/Gone-GGUF:Q4" } == last)
+        #expect(await opened { _ in } == nil)
     }
 
     /// The card offers a model the options its family can use, and a start passes only those; model

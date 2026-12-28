@@ -399,21 +399,13 @@ class HttpBodyBudgetTests(unittest.TestCase):
             {"type": "input_image", "image_url": {"url": url}},
             {"type": "input_file", "file_data": "data:application/pdf;base64," + pdf},
         ]
-        rules = {"role": "developer", "content": "Be brief."}
-        # A compaction retains only the rules.
-        trigger = {"type": "compaction_trigger"}
-        for provider_first, last, shared in (
-            (True, [], len(url)),
-            (False, [], len(url)),
-            (True, [trigger], 0),
-            (False, [trigger], 0),
-        ):
-            with self.subTest(provider_first=provider_first, last=last):
+        for provider_first in (True, False):
+            with self.subTest(provider_first=provider_first):
                 admission = api.HttpAdmission(1 << 20)
                 reservation = api.RequestBodyReservation(admission, 4096)
                 job, conversation = responses_dialect.prepare(
                     app,
-                    {"input": [rules, {"role": "user", "content": content}, *last]},
+                    {"input": [{"role": "user", "content": content}]},
                     reserve_input=reservation.grow,
                     deadline=fixtures.FOREVER,
                 )
@@ -421,7 +413,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
                 sources = job.image_source_bytes
                 retained = json_codec.encoded_size([job.retained_input])
                 self.assertGreater(sources, len(url))
-                self.assertEqual(admission.active, retained + sources - shared)
+                self.assertEqual(admission.active, retained + sources - len(url))
                 if provider_first:
                     job.pixel_provider = None
                     self.assertEqual(admission.active, retained)

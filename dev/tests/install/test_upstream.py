@@ -74,6 +74,7 @@ from dev.tests.installer_fixtures import (
     tokenizer_release,
     write_target,
 )
+from dev.tests.server_fixtures import console_written, keep_stop_signals
 from install import assembly, families, hub, launcher, models, paths, upstream
 
 CHECK_VISION = upstream.check_vision  # the engine's, which tests stand in for
@@ -115,29 +116,60 @@ class UpstreamTest(unittest.TestCase):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
 
-    def test_list_reports_installed_variants_and_skips_broken_links(self):
-        def listing():
+    def test_the_command_line_lists_and_removes_installed_models(self):
+        keep_stop_signals(self)
+
+        def splash(*arguments, answer=""):
             with (
                 mock.patch.object(paths, "MODELS", self.root / "models"),
+                mock.patch.object(upstream, "gigabytes", str),
                 mock.patch.dict(os.environ, SPLASH_PORT="invalid"),
+                mock.patch("sys.stdin", io.StringIO(answer)),
                 contextlib.redirect_stdout(io.StringIO()) as output,
+                contextlib.redirect_stderr(output),
             ):
-                self.assertEqual(launcher.main(["list"]), 0)
-            return output.getvalue().splitlines()
+                status = launcher.main([*arguments])
+                console_written()
+                return status, output.getvalue()
 
-        self.assertEqual(listing(), ["No installed models."])
-        fake = FakeHub(self, self.cache)
-        commit = "a" * 40
-        fake.publish("owner/model", commit, gguf_variants)
-        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
-        first = selection(self.root, "owner/model:Q4_K_M")
-        second = selection(self.root, "owner/model:Q8_0")
-        self.prepare(second)
-        self.prepare(first)
-        self.assertEqual(listing(), [f"{s.model} {commit}" for s in (first, second)])
-        second.link.unlink()
-        second.link.symlink_to(self.root / "gone")
-        self.assertEqual(listing(), [f"{first.model} {commit}"])
+        self.assertEqual(splash("list"), (0, "No installed models.\n"))
+        fake = fake_hub(self, self.cache)
+        other = "mlx-community/Qwen3.8-27B-8bit"
+        fake.publish(other, "c" * 40, lambda p: mlx_target(p, DENSE))
+        # At its commit too, it is one model.
+        for model, revision in ((MODEL, None), (MODEL, "a" * 40), (other, None)):
+            self.prepare(selection(self.root, model, revision=revision))
+        # Linked as up to 1.9.1, by the path of a folder that has moved since.
+        for link in models.selection_links(self.root / "models"):
+            former = Path("/former/.resolved") / link.resolve().name
+            link.unlink()
+            link.symlink_to(former)
+        size, draft = (blob_bytes(self.cache, r) for r in (MODEL, DENSE.draft_repo))
+        kept = f"{other}  {size + draft}  {'c' * 12}\n"
+        listed = f"{MODEL}  {size + draft}  {'a' * 12}\n{kept}"
+        self.assertEqual(splash("list"), (0, listed))
+        # The draft, which the other model uses too, frees nothing.
+        asks = (
+            f"Delete {MODEL}? This removes the model's files (about {size}) from the "
+            "Hugging Face cache used by other apps too. [y/N] "
+        )
+        for answer in ("", "n\n"):
+            self.assertEqual(splash("remove", MODEL, answer=answer), (1, asks))
+        self.assertEqual(splash("list"), (0, listed))
+        _, held = assembly.hold(selection(self.root).link)
+        status, refusal = splash("remove", MODEL, answer="y\n")
+        self.assertEqual(status, 1)
+        self.assertRegex(refusal, f"^error: {MODEL} is being served")
+        held.close()
+        self.assertEqual(
+            splash("remove", MODEL, answer="y\n"),
+            (0, f"{asks}Deleted {MODEL}; {size} freed.\n"),
+        )
+        self.assertEqual(splash("list"), (0, kept))
+        # Another program has deleted the target, not the draft.
+        shutil.rmtree(self.cache / hub.folder_name(other))
+        lacking = f"{other}  {draft}  {'c' * 12}  files missing\n"
+        self.assertEqual(splash("list"), (0, lacking))
 
     def test_every_family_names_its_own_draft_repository(self):
         repos = [family.draft_repo for family in families.FAMILIES]

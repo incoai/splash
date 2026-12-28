@@ -525,7 +525,7 @@ class NativeBackendContractTests(unittest.TestCase):
             self.assertEqual(self.terminal(job)[0], "done")
             drained.set()
             console_written()
-        lines = [line.split(" ", 1)[1] for line in console.getvalue().splitlines()]
+        lines = [line.split(" ", 2)[2] for line in console.getvalue().splitlines()]
         self.assertEqual(len(lines), 2)
         # Both name the request as the engine knows it.
         request = f"request {frame.request_id}"

@@ -660,6 +660,14 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
   assert.equal(second.elements.chat.children[0].id, 'empty');
   await send(second, 'three');
   assert.deepEqual(saved(), ['three', 'two']);
+  // A chat open in both goes on from what the other added.
+  first.elements.recents.children[0].querySelector('.recent-open').handlers.click();
+  await send(first, 'four');
+  assert.equal(second.elements.chat.children.length, 4);
+  await send(second, 'five');
+  const [both] = JSON.parse(storage.get('splash-chats'));
+  assert.deepEqual(both.messages.filter(message => message.role === 'user').map(message => message.content),
+    ['three', 'four', 'five']);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 

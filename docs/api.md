@@ -143,7 +143,8 @@ U+0000 in any of them reaches the model as U+FFFD, as a lone surrogate does: a
 template may delete the character, and with it what kept a tag apart. A
 history tool call whose `arguments` are not a JSON object,
 such as one the output limit cut, is kept as text, so the conversation
-continues. `n` other than 1, `logprobs: true` and a `top_logprobs` return 400.
+continues. `n` other than 1, `logprobs: true`, `top_logprobs` and
+`continue_final_message: true` return 400.
 
 `POST /v1/completions` serves OpenAI's legacy text completions. `prompt` is one
 string, which the loaded tokenizer encodes as a raw prompt, adding its own
@@ -192,15 +193,18 @@ A last input item `{"type": "compaction_trigger"}`, as Codex sends to compact a
 conversation, asks for a summary to go on from. The model is shown the
 conversation with its tools as in any other turn, so the request finds what the
 turn before it left in the cache, and then a user message that asks for the
-summary; it can call no tool, and `tool_choice` and `text.format` do not apply.
-The answer is one `compaction` item, whose `encrypted_content` holds the summary
-in plain text behind the mark `splash-summary:`; an answer without a summary
-fails with `invalid_model_output`. Sent back as an input item, it is shown to the
-model as a user message with the summary, in the place it has in `input`; the
-client leaves out what it replaces. A stored response that compacted is continued
+summary; it can call no tool, and `tool_choice`, `text.format` and `stop` do not
+apply. The answer is one `compaction` item, whose `encrypted_content` holds the
+summary in plain text behind the mark `splash-summary:`; an answer without a
+summary fails with `invalid_model_output`, and a summary that the output limit
+cuts short is left out: the response is `incomplete`, its `output` empty. Sent
+back as an input item, it is shown to the model as a user message with the
+summary, in the place it has in `input`; the client leaves out what it replaces.
+A stored response that compacted is continued
 ([Responses state](#responses-state)) from its instructions, that is its system
-and developer messages and `additional_tools`, and the summary. A `compaction`
-item of another provider, which only that provider can read, returns 400.
+and developer messages and `additional_tools`, and the summary, or, without a
+summary, from the whole conversation. A `compaction` item of another provider,
+which only that provider can read, returns 400.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -702,6 +706,7 @@ not give: `["integer", "any"]` constrains no type, and
 | --- | --- | --- |
 | `integer` | `42` | `42` |
 | `integer` | `4.5` | `4.5` |
+| `number` | `2.0` | `2` |
 | `boolean` | `True` | `true` |
 | `["string", "number"]` | `12` | `12` |
 | `["string", "number"]` | `12:00` | `"12:00"` |
@@ -830,7 +835,8 @@ and every tool's arguments are framed through schema composition and local
 references, which give each parameter its types. A strict tool's framed
 arguments are closed, so that an object or an array takes nothing it does not
 declare. Its values are written in the family's tags: raw text where any string
-may be the value, whose pattern, format and length go unenforced; otherwise one
+may be the value, whose pattern, format and length go unenforced, or where
+another keyword narrows a union of listed strings and other types; otherwise one
 of the values each member of the value's union lists, as its text, or JSON of a
 member that lists none, without the keywords [the output grammar does not
 enforce](#structured-output). The framed schemas of a request's strict tools,
@@ -922,6 +928,9 @@ clients should describe their output requirements in their own messages.
 Matching one of an answer's strings to a pattern stops after 50 ms, and all of
 its matches after ten seconds of processor time: the answer then fails with
 `output_validation_failed`, a 500, or an error event in a stream.
+Within `minimum`, `maximum` or an exclusive bound a number is written without an
+exponent, and one that may not be zero is at least 1e-64 away from it. An object
+may have up to 498 optional properties in a row.
 
 Some keywords the output grammar does not enforce: `not`, `if`/`then`/`else`,
 `dependentSchemas`, `dependentRequired`, `dependencies`, `propertyNames`,
@@ -969,18 +978,16 @@ cut short or damaged, or a JPEG of more than 100 scans (libjpeg's default
 progressive scripts write at most 18) returns 400 `Could not process image`, the
 words of Anthropic's API, on which Claude Code takes the image out of the
 conversation and goes on.
-An image file may hold up to 32 MiB and 33,554,432 source pixels
+An image file may hold up to 32 MiB and 67,108,864 source pixels
 (`limits.image_source_pixels`, width times height before resizing), with an aspect ratio
 up to 200:1, and is resized to at most `--max-image-pixels` (4,194,304 by
-default). A JPEG may hold 67,108,864 (`limits.image_jpeg_source_pixels`):
-past 33,554,432 it decodes at a half, a quarter or an eighth of its size, the
-smallest still at least the size it is resized to, so its grid is the one its
-own sides give. Its scans may pass over no more blocks than 100 scans of
-33,554,432 pixels do (50 at its limit); past them, or past Pillow's own bound
-of 178,956,970 pixels, it returns 400 `Could not process image`. An image past
-its limit otherwise returns 400 `source image exceeds the pixel limit`, which
-gives its pixels and the limit. Inkling 2
-takes an image of any aspect ratio at its own size, padded to whole 40-pixel
+default). A JPEG past 33,554,432 pixels decodes at a half, a quarter or an
+eighth of its size, the smallest still at least the size it is resized to, so
+its grid is the one its own sides give. Its scans may pass over no more blocks
+than 100 scans of 33,554,432 pixels do (50 at its limit); past them, or past
+Pillow's own bound of 178,956,970 pixels, an image returns 400 `Could not
+process image`. An image past its limit otherwise returns 400 `source image
+exceeds the pixel limit`, which gives its pixels and the limit. Inkling 2 takes an image of any aspect ratio at its own size, padded to whole 40-pixel
 tokens, and resizes only an image of more patches than the cap gives
 (`--max-image-pixels` / 256: 16,384 patches at the default, which make 4,096
 tokens) ([Vision](models.md#vision)). Muse Glimmer resizes every image into
@@ -998,15 +1005,10 @@ such as `messages[2].content[1].image_url` and
 `input[2].output[1].input_image`. For Responses, only the current input can
 supply a path. Stored history and rendered PDF pages have no image path.
 
-At 150 DPI an A0 page rendered to PNG exceeds the source pixel limit. If
-your pipeline can change the render resolution, Poppler can scale the longest
-side to 5,792 pixels while preserving the aspect ratio. Even a square page
-then fits under 33,554,432 pixels. Rerendering can change the pixels the
-model sees even when its patch grid has the same dimensions. The 32 MiB
-file limit still applies.
+Poppler can render a page of any size within the limit:
 
 ```sh
-pdftoppm -png -scale-to 5792 drawing.pdf page
+pdftoppm -png -scale-to 8192 drawing.pdf page
 ```
 
 A request reaches the engine with its images' sizes and content digests and

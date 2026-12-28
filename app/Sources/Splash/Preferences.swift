@@ -18,6 +18,7 @@ enum Preference {
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).
     static let launchOptions = "launchOptions"
+    static let startsLastModel = "startsLastModel"
     /// The server and the download the app runs (`ChildRecord`), kept until they exit, to stop
     /// them on the next launch should the app quit without stopping them.
     static let serverPID = "serverPID"
@@ -524,7 +525,7 @@ extension LaunchOption {
             requires: [Requirement("Choose Auto or a size for “PLE table”.") { $0["--ple-memory"] != "off" }]),
         LaunchOption(
             flag: "--sparse-kv-memory", title: "Sparse KV cache",
-            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next and Qwen4-35B-A3B read back from the SSD; never below its floor.",
+            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next and Qwen4-35B-A3B read back from the SSD. A size below its floor is refused.",
             section: .memory, kind: .choice(standard: "Auto", choices: [], custom: size(example: "1200M")),
             requires: [ssdCache]),
     ]

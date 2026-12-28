@@ -888,7 +888,7 @@ class ServerMainTests(unittest.TestCase):
                 stack.enter_context(patch)
             api.main()
         self.assertEqual(
-            [line.partition(" ")[2] for line in log.getvalue().splitlines()],
+            [line.split(" ", 2)[2] for line in log.getvalue().splitlines()],
             [warning.strip()] * 2,
         )
         self.assertEqual(

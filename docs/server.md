@@ -171,7 +171,9 @@ write is a warning in its log, and it serves on.
 The server writes its console lines, its engine's and Python's tracebacks
 from one thread, in the order they come, so that a log of both streams, as
 `2>&1` or the app's server log, keeps that order: status and request lines go
-to stdout, errors, warnings, tracebacks and the engine's lines to stderr. A
+to stdout, errors, warnings, tracebacks and the engine's lines to stderr.
+Status, request and warning lines start with the local date and time, as
+`2026-12-25 23:59:59`. A
 stdout that stops draining therefore holds up stderr too. Output that stops
 draining, as a log pipe whose reader stalls, holds up that thread alone, never
 a request, the engine or an HTTP answer. Once 1024 lines wait, each further
@@ -1681,11 +1683,11 @@ or why long requests keep their KV in memory.
 
 ## Model storage
 
-`splash list` prints each installed model ID (including its GGUF variant)
-and target commit or `local` once, sorted by ID and revision. It checks
-the recorded files in this installation's models directory without starting
-a server or contacting the Hub. It skips broken installations and does not
-scan the Hugging Face cache for other downloads.
+`splash list` prints each installed model with the size of its files, its draft
+included, and its commit; model files of your own (`--model-dir`) are not
+installed. `splash remove MODEL` asks, then deletes a model as the app does:
+every installation of it and the files that no other model uses. It refuses
+while the model is served.
 
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
 Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for

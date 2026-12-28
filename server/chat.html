@@ -1097,7 +1097,13 @@
     if (event.key !== storeKey) return;
     const newest = new Map(conversations.map(item => [item.id, item]));
     for (const item of load()) {
-      if ((newest.get(item.id)?.updated ?? 0) < item.updated) newest.set(item.id, item);
+      if ((newest.get(item.id)?.updated ?? 0) >= item.updated) continue;
+      newest.set(item.id, item);
+      // The open chat goes on from the newer copy, or its next save would drop the turns that copy adds.
+      if (item.id === activeId && !controller) {
+        messages = item.messages;
+        renderChat();
+      }
     }
     conversations = [...newest.values()].sort((a, b) => b.updated - a.updated);
     renderRecents();

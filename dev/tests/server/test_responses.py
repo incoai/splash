@@ -1417,6 +1417,7 @@ class ResponsesTests(HarnessTestCase):
     def test_a_compaction_continues_the_prompt_and_its_item_the_session(self):
         tokenizer = FakeTokenizer()
         plans = [Plan([[1], [26, 4]]) for _ in range(3)] + [Plan([[1]])]
+        plans += [Plan([[1], [26, 4]], reason=end) for end in ("length", "stop") * 2]
         harness = self.harness(FakeRuntime(*plans), tokenizer=tokenizer)
         tools = [{"type": "function", "name": "weather", "parameters": {}}]
         hi, rules = {"role": "user", "content": "hi"}, {"content": "Be brief."}
@@ -1426,6 +1427,7 @@ class ResponsesTests(HarnessTestCase):
 
         def post(items, **extra):
             body = responses_body(input=items, tools=tools, text=text, **extra)
+            body["stop"] = ["answer"]
             status, _, payload = harness.request("POST", "/v1/responses", body)
             self.assertEqual(status, 200, payload)
             return payload, tokenizer.templates[-1]
@@ -1451,6 +1453,16 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(messages, [rules, summary, hi, asked])
         payload, _ = post([*talk, trigger], stream=True)
         self.assertEqual(response_events(payload)[-1]["type"], "response.failed")
+
+        # A summary cut short replaces nothing.
+        for stream in (True, False):
+            payload, _ = post([*talk, trigger], stream=stream)
+            events = response_events(payload) if stream else [json.loads(payload)]
+            cut = events[-1].get("response", events[-1])
+            self.assertEqual((cut["status"], cut["output"]), ("incomplete", []))
+            self.assertNotIn("response.output_item.added", str(events))
+            _, (messages, _) = post([hi, trigger], previous_response_id=cut["id"])
+            self.assertEqual(messages, [rules, hi, hi, asked])
 
     def test_a_summary_sets_the_texts_of_two_messages_apart(self):
         sequencer = BlockSequencer(chat_format=MUSE_GLIMMER)
@@ -1523,7 +1535,12 @@ class ResponsesTests(HarnessTestCase):
         )
         self.assertEqual(
             rendered[-1],
-            {"role": "tool", "tool_call_id": call["call_id"], "content": "sunny"},
+            {
+                "role": "tool",
+                "tool_call_id": call["call_id"],
+                "name": "weather",
+                "content": "sunny",
+            },
         )
 
 

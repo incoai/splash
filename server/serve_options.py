@@ -637,7 +637,7 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, the memory the plan "
+            "1200M; one below its floor is refused (default: auto, the memory the plan "
             "sets aside to read their history)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),

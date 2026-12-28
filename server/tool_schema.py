@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -111,20 +112,20 @@ class ToolPolicy:
         return self._names_by_case.get(name.casefold(), [])
 
     def declared_name(self, name, namespaces=False):
-        """The one declared tool `name` names, or None. With `namespaces`, an unmatched
-        NAMESPACE.NAME is NAME, unless another tool is in NAMESPACE, is it, or ends in both."""
+        """The one declared tool `name` names, or None. With `namespaces`, an unmatched A.B
+        is the tool that A or B names, unless they name two or another is in A or ends in both."""
         matches = self._matches(name)
-        namespace, dot, function = name.partition(".")
+        head, dot, tail = name.partition(".")
         if (
             not matches
             and namespaces
             and dot
-            and namespace.casefold() not in self._namespaces
+            and head.casefold() not in self._namespaces
         ):
-            matches = self._matches(function)
+            matches = list({*self._matches(head), *self._matches(tail)})
             letters = _letters(name)
-            ends = [tool for tool in self.names if _letters(tool).endswith(letters)]
-            if not {*self._matches(namespace), *ends} <= set(matches):
+            others = self.names.difference(matches)
+            if tail and any(_letters(tool).endswith(letters) for tool in others):
                 return None
         return matches[0] if len(matches) == 1 else None
 
@@ -155,7 +156,8 @@ class ParameterTypes:
         self._budget = [MAX_FRAMED_SCHEMA_BYTES]
 
     def of(self, name):
-        """The types of tool `name`'s declared parameters, and those of any other."""
+        """The types of tool `name`'s declared parameters, and those of any other; for a
+        strict one that lists its values, strings among others, the values by their texts."""
         if name not in self._types:
             self._types[name] = self._read(name)
         return self._types[name]
@@ -168,7 +170,12 @@ class ParameterTypes:
 
                 def read(value):
                     # A framed value is a schema of its own.
-                    return schema_types(value, value)
+                    types = schema_types(value, value)
+                    if types and "string" in types and len(types) > 1:
+                        listed, others = _value_choices(value)
+                        if not others:
+                            return listed
+                    return types
 
             else:
                 schema = _json_type_names(policy.schemas.get(name))
@@ -229,11 +236,45 @@ SCHEMA_ANNOTATIONS = {
 }
 
 
-# A model that prefers whitespace to every token allowed next would write it until
-# max_tokens. The bound still takes deep pretty printing; strings are not bounded.
+# A model that prefers whitespace, or the zeros of a number past 0, to every token allowed
+# next would write it until max_tokens. 64 still take deep pretty printing.
 MAX_WHITESPACE = 64
+LEAST_NUMBER = 1e-64
 WHITESPACE = rf"[ \t\n\r]{{0,{MAX_WHITESPACE}}}"
 WHITESPACE_RULE = f"WS: /{WHITESPACE}/"
+
+
+def _restate_bounds(node):
+    """State the bounds of `node` so that a number within them may end in 0: LLGuidance
+    1.11.0 lets none past an exclusive bound, nor one below zero in a range across it."""
+    if node.get("type") == "integer":
+        return
+    step = _keyword(node, "multipleOf", float, None)
+    limits = []
+    for sign, name in ((1, "Minimum"), (-1, "Maximum")):
+        inclusive, exclusive = name.lower(), f"exclusive{name}"
+        if isinstance(draft4 := node.get(exclusive), bool):
+            del node[exclusive]
+            if draft4 and inclusive in node:
+                node[exclusive] = node.pop(inclusive)
+        least, past = (
+            sign * _keyword(node, keyword, (int, float), -sign * math.inf)
+            for keyword in (inclusive, exclusive)
+        )
+        if 0 <= past < 1e15:
+            del node[exclusive]
+            # Two doubles on, as LLGuidance may read a bound one off: below 1e15 no integer.
+            past = math.nextafter(past, math.inf, steps=2)
+            least = max(least, past, LEAST_NUMBER)
+        elif step and least % 1:
+            # By steps of 0.25 it writes 2.5 as 2.50 alone, which a bound of 2.5 refuses.
+            least = math.nextafter(least, -math.inf, steps=2)
+        if least > -math.inf:
+            node[inclusive] = sign * least
+        limits.append(max(least, past))
+    if max(limits) > -math.inf and limits[0] < 0 and limits[1] <= 0:
+        sides = [{"type": "number", "maximum": -LEAST_NUMBER}, {"minimum": 0}]
+        node["allOf"] = [*_keyword(node, "allOf", list, []), {"anyOf": sides}]
 
 
 def _grammar_compatible_schema(schema):
@@ -245,6 +286,7 @@ def _grammar_compatible_schema(schema):
         pattern = node.pop("pattern", None)
         if isinstance(pattern, str) and grammar_enforces("pattern", pattern):
             node["pattern"] = pattern
+        _restate_bounds(node)
     # A local reference can point anywhere, so any object may be compiled as a schema.
     for node in json_objects(output):
         for keyword in GRAMMAR_BOUND_KEYWORDS:
@@ -613,55 +655,58 @@ def _type_reader(root):
     return read
 
 
-def _literal_texts(schema, root):
-    """The values of `schema` as a call's value tags write them, a string as its text
-    and any other as JSON; None when the schema does not list them all."""
-    texts = {}
+def _value_text(value):
+    """A value as a call's value tags write it: a string as its text, any other as JSON."""
+    return value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+
+
+def _value_choices(root):
+    """The values that `root` lists, by their texts, and the schemas within it that hold
+    its others. A value is among the choices of each keyword that gives some."""
+    choices = {}
 
     def read(node):
+        if id(node) in choices:
+            return choices[id(node)]
         # A node met again inside its own reading lists nothing.
-        if id(node) in texts:
-            return texts[id(node)]
-        texts[id(node)] = None
+        choices[id(node)] = {}, {} if node is False else {id(node): node}
         if not isinstance(node, dict):
-            return None
+            return choices[id(node)]
+        parts = []
         values = _enumeration(node)
         kind = node.get("type")
         kind = kind[0] if isinstance(kind, list) and len(kind) == 1 else kind
-        members = node.get("anyOf", node.get("oneOf"))
+        if values is None and kind in ("null", "boolean"):
+            values = [None] if kind == "null" else [True, False]
         if values is not None:
-            result = dict.fromkeys(
-                value
-                if isinstance(value, str)
-                else json.dumps(value, separators=(",", ":"))
-                for value in values
-            )
-        elif kind in ("null", "boolean"):
-            result = dict.fromkeys(["null"] if kind == "null" else ["true", "false"])
-        elif isinstance(members, list) and members:
-            result = {}
+            parts.append(({_value_text(value): value for value in values}, {}))
+        members = node.get("anyOf", node.get("oneOf"))
+        if isinstance(members, list) and members:
+            listed, others = {}, {}
             for member in members:
-                if (member_texts := read(member)) is None:
-                    result = None
-                    break
-                result.update(member_texts)
-        elif "$ref" in node and (target := _referenced(node, root)) is not None:
-            result = read(target)
-        else:
-            result = None
-        narrowing = node.get("allOf")
-        for member in narrowing if isinstance(narrowing, list) else ():
-            if (member_texts := read(member)) is not None:
-                result = (
-                    member_texts
-                    if result is None
-                    else {text: None for text in result if text in member_texts}
-                )
-        texts[id(node)] = result
-        return result
+                member_listed, member_others = read(member)
+                listed.update(member_listed)
+                others.update(member_others)
+            parts.append((listed, others))
+        if "$ref" in node:
+            parts.append(read(_referenced(node, root)))
+        parts += [read(member) for member in _keyword(node, "allOf", list, [])]
+        whole = [listed for listed, others in parts if not others]
+        asserted = node.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+        if whole:
+            listed = whole[0]
+            for other in whole[1:]:
+                listed = {text: listed[text] for text in listed if text in other}
+            choices[id(node)] = listed, {}
+        elif len(parts) == 1 and asserted <= {"anyOf", "oneOf", "$ref", "allOf"}:
+            listed, others = parts[0]
+            # A reference to one schema stays, as it is short.
+            if listed or len(others) > 1 or "$ref" not in node:
+                choices[id(node)] = listed, others
+        return choices[id(node)]
 
-    result = read(schema)
-    return None if result is None else list(result)
+    listed, others = read(root)
+    return listed, list(others.values())
 
 
 def _definitions(schema):
@@ -981,63 +1026,44 @@ def _free_arguments(syntax):
     return "\n".join(rules) + "\n"
 
 
-def _union_members(schema):
-    """The members of a schema that is only a union of them, else the schema itself."""
-    if isinstance(schema, dict):
-        members = schema.get("anyOf", schema.get("oneOf"))
-        others = set(schema) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
-        if isinstance(members, list) and members and others <= {"anyOf", "oneOf"}:
-            return members
-    return [schema]
-
-
 def _parameter_rules(rule, prefix, value_schema, syntax):
     """The rules of a strict tool's parameter, None when no value is possible. Its
     schema must be self-contained, as framing makes it: it is its own reference root."""
-    closing = _tags(syntax, syntax.value_close)
-    if value_schema is False:
-        return None
-    rules, choices, structured = [], [], []
-    for member in _union_members(value_schema):
-        texts = _literal_texts(member, value_schema)
-        if texts is None:
-            types = schema_types(member, value_schema)
-            if types is None or "string" in types:
-                # Any text may be the value, the listed ones among it.
-                return [
-                    f"{rule}: {prefix} {rule}_value",
-                    *_raw_value(syntax, f"{rule}_value"),
-                ]
-            structured.append(member)
-            continue
-        for text in texts:
-            if syntax.value_close in text:
-                raise APIError(400, "tool parameter enum contains XML framing")
-            if text:
-                choices.append(json.dumps(text))
-            else:
-                rules.append(f"{rule}_empty_{len(rules)}:")
-                choices.append(f"{rule}_empty_{len(rules) - 1}")
-    if structured:
-        schema = (
-            value_schema
-            if structured[0] is value_schema
-            else {
-                **{
-                    key: value
-                    for key, value in value_schema.items()
-                    if key not in ("anyOf", "oneOf")
-                },
-                "anyOf": structured,
-            }
-        )
-        choices.append(_json(schema))
+    listed, others = _value_choices(value_schema)
+    for types in map(_type_reader(value_schema), others):
+        if types is None or "string" in types:
+            return [
+                f"{rule}: {prefix} {rule}_value",
+                *_raw_value(syntax, f"{rule}_value"),
+            ]
+    if any(syntax.value_close in text for text in listed):
+        raise APIError(400, "tool parameter enum contains XML framing")
+    # Lexing cannot back off from the text of a listed array into another's JSON.
+    nested = {
+        text: value
+        for text, value in listed.items()
+        if others and isinstance(value, (list, dict))
+    }
+    if nested:
+        others.append({"enum": list(nested.values())})
+    rules = [f"{rule}_empty:"] if "" in listed else []
+    choices = [
+        json.dumps(text) if text else f"{rule}_empty"
+        for text in listed
+        if text not in nested
+    ]
+    if others:
+        if others[0] is not value_schema:
+            value_schema = {
+                key: value
+                for key, value in value_schema.items()
+                if key in SCHEMA_IDENTIFIERS
+            } | {"anyOf": others}
+        choices.append(_json(value_schema))
     if not choices:
         return None
-    return [
-        *rules,
-        f"{rule}: {prefix} ({' | '.join(dict.fromkeys(choices))}) {closing}",
-    ]
+    closing = _tags(syntax, syntax.value_close)
+    return [*rules, f"{rule}: {prefix} ({' | '.join(choices)}) {closing}"]
 
 
 def _argument_grammar(schema, syntax):

@@ -24,7 +24,7 @@ def ready_for(table):
 class ConstraintCacheTests(unittest.TestCase):
     def factory(self, budget=12, validate=None):
         class Matcher:
-            def __init__(self, tokenizer, grammar, log_level):
+            def __init__(self, tokenizer, grammar, **options):
                 self.grammar = grammar
                 self.error = None if validate is None else validate(grammar)
 
@@ -248,8 +248,9 @@ class ConstraintCacheTests(unittest.TestCase):
         class Matcher:
             builds = []
 
-            def __init__(self, tokenizer, grammar, log_level=0):
+            def __init__(self, tokenizer, grammar, log_level, limits):
                 testcase.assertEqual((tokenizer, log_level), (TABLE, 0))
+                testcase.assertIs(limits, constraints.PARSER_LIMITS)
                 self.grammar = grammar
                 self.builds.append(grammar)
 
@@ -299,7 +300,7 @@ class ConstraintCacheTests(unittest.TestCase):
         class Matcher:
             builds = 0
 
-            def __init__(self, _tokenizer, grammar, log_level=0):
+            def __init__(self, _tokenizer, grammar, **options):
                 self.grammar = grammar
                 type(self).builds += 1
 
@@ -326,7 +327,7 @@ class ConstraintCacheTests(unittest.TestCase):
 
     def test_constraint_factory_checks_prefixes_when_it_compiles(self):
         class Matcher:
-            def __init__(self, _tokenizer, grammar, log_level=0):
+            def __init__(self, _tokenizer, grammar, **options):
                 self.grammar = grammar
 
             def is_error(self):

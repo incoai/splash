@@ -156,7 +156,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         termination?.resume()
         updates.start()
-        Task { await state.launch() }
+        Task {
+            await state.launch()
+            state.startLastModel()
+        }
     }
 
     @objc private func quitAtOnce() {

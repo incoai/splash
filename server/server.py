@@ -3,6 +3,7 @@
 import argparse
 import atexit
 import errno
+import io
 import ipaddress
 import json
 import math
@@ -65,7 +66,6 @@ from .http_security import (
 from .images import (
     MAX_ASPECT,
     MAX_IMAGE_BYTES,
-    MAX_JPEG_SOURCE_PIXELS,
     MAX_SOURCE_PIXELS,
 )
 from .latency import RequestLatency
@@ -183,6 +183,26 @@ class Collected:
     called: bool = False
 
 
+class _ClientWriter(io.BufferedIOBase):
+    """What a handler writes to its client. Any error but a timeout, such as EHOSTDOWN, means
+    that the client has left: a reset, not a fault of the server."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        try:
+            self.connection.sendall(data)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            raise ConnectionResetError from error
+        return len(data)
+
+
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
@@ -198,6 +218,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
         super().setup()
         self.connection.settimeout(HTTP_IO_TIMEOUT)
+        self.wfile = _ClientWriter(self.connection)
 
     def _set_tcp_options(self, options):
         # macOS refuses TCP options on a UNIX socket.
@@ -370,7 +391,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if len(encodings) > 1 or (
             encodings and encodings[0].strip().lower() != "identity"
         ):
-            raise APIError(415, "content encoding is not supported")
+            raise APIError(
+                415,
+                "compressed request bodies are not supported; turn compression off in "
+                "the client (in TypeSafe's SDKs, set compression to false)",
+            )
         content_types = self.headers.get_all("Content-Type", [])
         content_type = self.headers.get_content_type().lower()
         if len(content_types) != 1 or not (
@@ -532,7 +557,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "images": MAX_IMAGE_SPANS,
             "image_bytes": MAX_IMAGE_BYTES,
             "image_source_pixels": MAX_SOURCE_PIXELS,
-            "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
+            "image_jpeg_source_pixels": MAX_SOURCE_PIXELS,
             "image_aspect": MAX_ASPECT,
             "pdf_bytes": MAX_PDF_BYTES,
             "pdf_pages": MAX_PAGES,
@@ -734,8 +759,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
         except BlockingIOError:
             return False
-        except (ConnectionError, TimeoutError):
-            # ETIMEDOUT: keepalive dropped the connection.
+        except OSError:
+            # A reset, keepalive's ETIMEDOUT, or a host or network out of reach.
             return True
 
     def collect(

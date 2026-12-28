@@ -842,7 +842,7 @@ naming the selection the other tables' IDs and sizes. An installation keeps the
 table it links when a start installs a new commit or assembles it again, also
 where it no longer verifies (its record names the table): one Splash 1.7.8
 made, with the Q8_0 table, downloads no BF16 table until it is removed
-(`install/models.py --model MODEL remove`) and installed again.
+(`splash remove MODEL`) and installed again.
 
 BF16 and F16 are formats of the image like the quantized ones, for the tensors a
 quantized file keeps unquantized: UD-Q8_K_XL keeps the 27B's attention

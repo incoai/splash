@@ -194,8 +194,8 @@ extension ServerScreenTests {
     }
 
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {
-        let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
-        let failed = try #require(RequestEntry("12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))
+        let started = try #require(RequestEntry("2026-12-25 12:00:00 Started · request 7 · input 1,200 · cached 0"))
+        let failed = try #require(RequestEntry("2026-12-25 12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))
         #expect(failed.request == 7 && failed.message == "request_timeout · POST /v1/chat/completions")
         var rows = ServedRequest.taking(started, at: .now, into: [])
         rows = ServedRequest.taking(failed, at: .now, into: rows)
@@ -203,9 +203,9 @@ extension ServerScreenTests {
     }
 
     @Test func aRetryLineEndsTheFailedRunsRow() throws {
-        let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
-        let retried = try #require(RequestEntry("12:00:03 Retry · request 7 · after the engine restart"))
-        let rerun = try #require(RequestEntry("12:00:09 Started · request 8 · input 1,200 · cached 0"))
+        let started = try #require(RequestEntry("2026-12-25 12:00:00 Started · request 7 · input 1,200 · cached 0"))
+        let retried = try #require(RequestEntry("2026-12-25 12:00:03 Retry · request 7 · after the engine restart"))
+        let rerun = try #require(RequestEntry("2026-12-25 12:00:09 Started · request 8 · input 1,200 · cached 0"))
         #expect(retried.outcome == .retried && retried.request == 7)
         var rows = ServedRequest.taking(started, at: .now, into: [])
         rows = ServedRequest.taking(retried, at: .now, into: rows)
@@ -217,7 +217,7 @@ extension ServerScreenTests {
 extension ServerScreenTests {
     /// The rows stop at the latest 1,000 and hold refused requests too.
     @Test func theRequestsRowCountsTheRequestsAnswered() throws {
-        let refused = try #require(RequestEntry("12:00:01 Error · not_found · HEAD /api/hello"))
+        let refused = try #require(RequestEntry("2026-12-25 12:00:01 Error · not_found · HEAD /api/hello"))
         var rows = (1...ServedRequest.kept).map { ServedRequest(id: $0, time: "12:00:00", stage: .answering(1)) }
         rows[0].end = refused
         let activity = Server.Activity(served: 1500, generated: 2_000_000, read: 9_000_000)

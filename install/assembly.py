@@ -281,6 +281,15 @@ def _source_files(record):
         yield entry
 
 
+def lacks_files(record):
+    """Whether a file the assembly was made of is gone, as the app looks for them
+    (installedModels in Runtime.swift): a start derives a GGUF's metadata again."""
+    return any(
+        "/.metadata/" not in file["path"] and not os.path.exists(file["path"])
+        for file in record["files"].values()
+    )
+
+
 def _snapshots(record):
     """(repository ID, commit) of each Hub source -> the snapshot its files lie in, by
     their paths: HF_HUB_CACHE may name another folder now."""

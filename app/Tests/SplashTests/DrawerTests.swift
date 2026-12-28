@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftTerm
 import SwiftUI
 import Testing
 
@@ -156,6 +157,16 @@ struct DrawerTests {
         func screen() -> String { String(decoding: session.view.getTerminal().getBufferAsData(), as: UTF8.self) }
         try await waitFor(screen().contains("typed-42"), seconds: 10)
         #expect(screen().components(separatedBy: "echo typed-").count == 2)
+    }
+
+    /// A host at the far end of ssh prints as a program does.
+    @Test func aProgramSetsTheClipboardButCannotReadIt() {
+        let session = TerminalSession(shell: Shell(path: "/usr/bin/true", arguments: [], name: "true"), environment: [:])
+        defer { session.end() }
+        let clipboard = Clipboard()
+        session.view.terminalDelegate = clipboard
+        session.view.feed(text: "\u{1b}]52;c;\(Data("copied".utf8).base64EncodedString())\u{7}\u{1b}]52;c;?\u{7}")
+        #expect(clipboard.copied == ["copied"] && clipboard.sent.isEmpty)
     }
 
     @Test func quittingEndsEveryShell() async throws {
@@ -782,4 +793,18 @@ extension DrawerTests {
         state.drawer.terminal = state.drawer.terminals.first?.id
         try await waitFor(scroll.contentView.bounds.minX <= 1, "the strip's start")
     }
+}
+
+/// A clipboard in place of the user's, and what a terminal sends its program.
+private final class Clipboard: TerminalViewDelegate {
+    var copied: [String] = [], sent: [String] = []
+
+    func clipboardCopy(source: TerminalView, content: Data) { copied.append(String(decoding: content, as: UTF8.self)) }
+    func clipboardRead(source: TerminalView) -> Data? { Data("a password".utf8) }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) { sent.append(String(decoding: data, as: UTF8.self)) }
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 }

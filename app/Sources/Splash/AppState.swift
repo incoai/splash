@@ -84,6 +84,9 @@ final class AppState {
             shareGpu()
         }
     }
+    var startsLastModel: Bool {
+        didSet { defaults.set(startsLastModel, forKey: Preference.startsLastModel) }
+    }
     /// The API key the Keychain holds, as last read or written.
     @ObservationIgnored private var keptKey: String?
     /// Why the Keychain didn't give or keep the API key; nothing starts until it does, so that a
@@ -109,6 +112,7 @@ final class AppState {
         self.defaults = defaults
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         options = ServeSettings.current(defaults)
+        startsLastModel = defaults.bool(forKey: Preference.startsLastModel)
         modelFiles = Self.keptModelFiles(defaults)
         downloaded = defaults.data(forKey: Preference.components).flatMap {
             try? PropertyListDecoder().decode([InstalledComponent].self, from: $0)
@@ -236,10 +240,13 @@ final class AppState {
     var selection: String? {
         get {
             access(keyPath: \.selection)
-            let picked = defaults.string(forKey: Preference.model)
-            return picked.flatMap { isInstalled($0) ? $0 : nil } ?? installed.first?.id
+            return picked ?? installed.first?.id
         }
         set { withMutation(keyPath: \.selection) { defaults.set(newValue, forKey: Preference.model) } }
+    }
+
+    private var picked: String? {
+        defaults.string(forKey: Preference.model).flatMap { isInstalled($0) ? $0 : nil }
     }
 
     /// Whether the model that runs would start otherwise with the options set now.
@@ -378,6 +385,11 @@ final class AppState {
         // A local file can have changed since the last listing. Filter the original choices
         // against the preparation actually used for the start.
         server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
+    }
+
+    /// Starts the last model picked where the user has it start with the app, and none in its place.
+    func startLastModel() {
+        if startsLastModel, let picked { start(picked) }
     }
 
     func stop() {

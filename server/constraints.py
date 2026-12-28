@@ -3,7 +3,7 @@
 import threading
 from concurrent.futures import Future, wait
 
-from llguidance import LLMatcher, LLTokenizer
+from llguidance import LLMatcher, LLParserLimits, LLTokenizer
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
 
 from .errors import APIError, ConstraintError
@@ -18,6 +18,10 @@ def guidance_tokenizer(tokenizer, **options):
     from llguidance.hf import from_tokenizer
 
     return from_tokenizer(tokenizer, **options)
+
+
+# As many optional properties as a parser row holds: past it a mask allows stop tokens alone.
+PARSER_LIMITS = LLParserLimits(step_max_items=150_000)
 
 
 class TokenConstraint:
@@ -277,7 +281,9 @@ class ConstraintFactory:
                 self.hits += 1
             return matcher
         try:
-            matcher = LLMatcher(self.tokenizer, grammar, log_level=0)
+            matcher = LLMatcher(
+                self.tokenizer, grammar, log_level=0, limits=PARSER_LIMITS
+            )
             if matcher.is_error():
                 raise _grammar_error(matcher.get_error())
             for tokens, message in prefixes() if prefixes else ():

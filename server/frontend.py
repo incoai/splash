@@ -746,6 +746,9 @@ class Frontend:
 
     def _prepare_prompt(self, body, responses_tools, *, deadline, without_slot):
         self.check_model(body)
+        # Refuse it rather than write the reply anew.
+        if body.get("continue_final_message"):
+            raise APIError(400, "continue_final_message is not supported")
         sent_effort = body.get("reasoning_effort")
         if sent_effort is not None:
             sent_effort = named_effort(sent_effort)
@@ -816,11 +819,9 @@ class Frontend:
         for message, listed in zip(later, lists[len(head) :], strict=True):
             message["tools"] = listed
         tools = declared_tools(lists)
-        # The server's default stands aside for an effort the request's template kwargs name.
+        # An effort the request's template kwargs name outranks the others, and its thinking switch goes with it.
         if (
-            sent_effort is None
-            and self.default_reasoning_effort is not None
-            and self.chat_templates.select(tools).reads_effort
+            self.chat_templates.select(tools).reads_effort
             and (named := named_effort(template_effort)) is not None
         ):
             reasoning_effort = named
@@ -887,9 +888,10 @@ class Frontend:
         """Render the prompt, the request's text quoted, and return the alias rendered for a rejected effort."""
         with self.latencies.measure("template"):
             quote = self.prompt_tokenizer.quote
-            return render_chat_template(
+            quoted = quote(messages)
+            rendered = render_chat_template(
                 self.tokenizer,
-                quote(messages),
+                quoted,
                 {
                     "tokenize": False,
                     "return_dict": False,
@@ -897,6 +899,10 @@ class Frontend:
                     **{name: quote(value) for name, value in options.items()},
                 },
             )
+            # A template's context and macros hold each other, and these, until a collection.
+            for message in quoted:
+                message.clear()
+            return rendered
 
     def _report_effort_alias(self, effort, alias, reasoning_off=None):
         """Log once that the template rejects `effort` and what is rendered instead."""

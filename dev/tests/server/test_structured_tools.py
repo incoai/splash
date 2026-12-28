@@ -333,8 +333,14 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assertIn('%json {"type":"integer"', grammar)
 
     def test_strict_values_keep_their_constraints(self):
-        # A union whose string member lists its values takes those, the other
-        # members' JSON and nothing else; a refinement of a type keeps it.
+        # At any depth a union takes its listed values and its other members' JSON alone.
+        limit = {
+            "anyOf": [
+                {"enum": ["auto", {"by": "auto"}]},
+                {"type": "integer", "minimum": 1},
+                {"type": "object", "properties": {"by": {"const": "day"}}},
+            ]
+        }
         tool = {
             "type": "function",
             "function": {
@@ -342,7 +348,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 "strict": True,
                 "parameters": {
                     "type": "object",
-                    "$defs": {"color": {"enum": ["red", "green"]}},
+                    "$defs": {"color": {"enum": ["red", "green", ""]}, "limit": limit},
                     "properties": {
                         "unit": {
                             "anyOf": [
@@ -351,14 +357,16 @@ class StructuredToolGrammarTest(unittest.TestCase):
                             ]
                         },
                         "price": {"type": "number", "minimum": 0, "maximum": 99.99},
-                        "limit": {
-                            "anyOf": [
-                                {"enum": ["auto"]},
-                                {"type": "integer", "minimum": 1},
-                            ]
-                        },
+                        "limit": limit,
+                        "nested": {"anyOf": [{"oneOf": [limit]}, {"type": "null"}]},
+                        "shared": {"allOf": [{"$ref": "#/$defs/limit"}]},
                         "count": {"allOf": [{"type": "integer"}, {"minimum": 0}]},
                         "color": {"allOf": [{"$ref": "#/$defs/color"}]},
+                        "shade": {"$ref": "#/$defs/color", "enum": ["red", "blue"]},
+                        "size": {
+                            "anyOf": [{"type": "integer"}, {"type": "null"}],
+                            "minimum": 1,
+                        },
                         "time": {"type": ["string", "number"]},
                     },
                 },
@@ -372,9 +380,13 @@ class StructuredToolGrammarTest(unittest.TestCase):
         for name, taken, refused in (
             ("price", ("99.9", "99.99", "0"), ("99.991", "100")),
             ("unit", ("celsius", "null"), ("fahrenheit", '"celsius"')),
-            ("limit", ("auto", "5"), ("banana", "0")),
+            ("limit", ("auto", "5", '{"by":"auto"}', '{"by":"day"}'), ("banana", "0")),
+            ("nested", ("auto", "5", "null", '{"by":"day"}'), ("banana", "0")),
+            ("shared", ("auto", "5", '{"by":"day"}'), ("banana", '{"by":"x"}')),
             ("count", ("3",), ("abc", "-1")),
-            ("color", ("red",), ("blue",)),
+            ("color", ("red", ""), ("blue",)),
+            ("shade", ("red",), ("green", "blue")),
+            ("size", ("1", "null"), ("0",)),
             ("time", ("12:00", "12"), ()),
         ):
             for value in taken:
@@ -999,7 +1011,7 @@ class StructuredToolProjectionTest(unittest.TestCase):
         partial_json = '{"answer":42,"marker":"<tool_call>'
         for text, content in (
             (partial_json, partial_json),
-            (" \n" + CALL[:20], " \n"),
+            (" \n" + CALL[:20], ""),
             (" ", " "),
         ):
             for size in (1, None):

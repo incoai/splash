@@ -313,7 +313,11 @@ class PackageTests(unittest.TestCase):
         source = Path(paths.__file__).read_text()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with mock.patch.object(Path, "home", return_value=root / "home"):
+            with (
+                mock.patch.object(Path, "home", return_value=root / "home"),
+                mock.patch.dict(os.environ),
+            ):
+                os.environ.pop("SPLASH_DATA_DIR", None)
                 results = []
                 for version in ("1", "2"):
                     prefix = (root / version).resolve()

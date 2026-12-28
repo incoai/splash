@@ -104,7 +104,9 @@ start after an update takes a couple of minutes
 is Ctrl+C's SIGINT to the group. When a server ends unasked, as a start that
 fails or a server that stops restarting its engine does, the app shows the
 failure its serve record names. Switching models stops one server and starts
-the next. The app starts nothing by itself: its window opens on the Server,
+the next. The app starts nothing by itself, unless **Start when Splash opens**,
+off by default among the launch options, has it start the last model picked:
+its window opens on the Server,
 where models download, start and switch, beside the Chat; the menu bar's panel
 and the Chat's composer start and switch them too. The toolbar's switch
 opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's

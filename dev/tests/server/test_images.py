@@ -237,7 +237,7 @@ class PrepareTest(unittest.TestCase):
                         load.assert_not_called()
                     self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
 
-    def test_a_jpeg_past_the_source_limit_decodes_reduced_to_its_own_grid(self):
+    def test_a_large_jpeg_decodes_reduced_to_its_own_grid(self):
         # At the smallest of its reduced sizes that is at least the resized one; its
         # grid stays that of its own sides.
         from PIL import Image, JpegImagePlugin
@@ -288,17 +288,17 @@ class PrepareTest(unittest.TestCase):
                 )
                 small = photo_bytes(64, 64)
                 with (
-                    mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64),
+                    mock.patch.object(images, "MAX_FULL_JPEG_PIXELS", 64 * 64),
                     mock.patch.object(JpegImagePlugin.JpegImageFile, "draft") as draft,
                 ):
                     prepare(small)
                 draft.assert_not_called()
 
-    def test_a_source_past_its_format_s_pixel_limit_is_refused_before_decode(self):
-        # By its own limit, or by Pillow's decompression bomb check at 300 MP.
+    def test_a_source_past_the_pixel_limit_is_refused_before_decode(self):
+        # By the limit, or by Pillow's decompression bomb check at 300 MP.
         from PIL import Image, ImageFile
 
-        png = with_header_size(png_bytes(64, 64), 6000, 8000)
+        png = with_header_size(png_bytes(64, 64), 8192, 8193)
         jpeg = with_header_size(photo_bytes(64, 64), 15000, 20000)
         for prepare in (images.prepare, images.prepare_inkling):
             with (
@@ -308,15 +308,15 @@ class PrepareTest(unittest.TestCase):
                 for payload, message, pillow_limit in (
                     (
                         png,
-                        "source image exceeds the pixel limit: 48000000 pixels > "
-                        "33554432 for a PNG image, 67108864 for a JPEG",
+                        "source image exceeds the pixel limit: 67117056 pixels > "
+                        "67108864",
                         Image.MAX_IMAGE_PIXELS,
                     ),
                     (jpeg, images.UNPROCESSABLE, Image.MAX_IMAGE_PIXELS),
                     (
                         jpeg,
                         "source image exceeds the pixel limit: 300000000 pixels > "
-                        "67108864 for a JPEG image",
+                        "67108864",
                         None,
                     ),
                 ):
@@ -328,7 +328,7 @@ class PrepareTest(unittest.TestCase):
                     self.assertEqual(str(refused.exception), message)
                 load.assert_not_called()
 
-    def test_a_jpeg_past_the_source_limit_takes_the_scans_of_one_at_it(self):
+    def test_a_large_jpeg_takes_fewer_scans(self):
         # Its decoder passes over every block once a scan.
         from PIL import Image, ImageFile
 
@@ -354,7 +354,7 @@ class PrepareTest(unittest.TestCase):
                     self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
                     self.assertEqual(load.called, decodes)
 
-    def test_a_multi_picture_jpeg_past_the_source_limit_decodes_as_its_picture(self):
+    def test_a_large_multi_picture_jpeg_decodes_as_its_picture(self):
         # A phone's Ultra HDR photo is an MPO: its picture, and a gain map after it.
         from PIL import Image
 
@@ -398,7 +398,7 @@ class PrepareTest(unittest.TestCase):
         tag[0x0112] = 6
         stored = photo_bytes(512, 511, exif=tag.tobytes())
         upright = photo_bytes(511, 512)
-        self.enterContext(mock.patch.object(images, "MAX_SOURCE_PIXELS", 256 * 256))
+        self.enterContext(mock.patch.object(images, "MAX_FULL_JPEG_PIXELS", 256 * 256))
         decoded = []
         draft = JpegImagePlugin.JpegImageFile.draft
 

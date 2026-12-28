@@ -125,12 +125,12 @@ def stop():
 def answer():
     after("answering")
     print(
-        time.strftime("%H:%M:%S") + " Started · request 1 · input 13 · cached 0",
+        time.strftime("%F %T") + " Started · request 1 · input 13 · cached 0",
         flush=True,
     )
     after("finished")
     print(
-        time.strftime("%H:%M:%S")
+        time.strftime("%F %T")
         + " Done · request 1 · input 13 · cached 0 · output 1 · TTFT 0.4s · 2.5 tok/s",
         flush=True,
     )

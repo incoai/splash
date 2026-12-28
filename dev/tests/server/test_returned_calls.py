@@ -19,7 +19,15 @@ from dev.tests.tool_output import (
     tool_policy,
 )
 from server import server as api
-from server.chat_format import GLM_ARGS, INKLING2, INKLING2_JSON, QWEN_XML
+from server.chat_format import (
+    GLM_ARGS,
+    INKLING2,
+    INKLING2_JSON,
+    MUSE_GLIMMER,
+    QWEN,
+    QWEN_XML,
+)
+from server.output import OutputReader
 from server.tool_schema import MAX_NAME_LENGTH
 
 PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
@@ -704,6 +712,22 @@ class CutCallTests(unittest.TestCase):
                     self.assertEqual(calls_of(items), ['{"city":"Pa'] if stream else [])
                     self.assertEqual(text_of(items), "Checking.")
                     self.assertEqual(end, ENDS["length"][path])
+
+    def test_output_cut_past_a_call_s_opening_is_a_cut_call(self):
+        # Qwen's tag opens nothing else; Muse Glimmer's names the call after it.
+        block = '<|message|><atem:function_calls>\n<atem:invoke name="weather">\n'
+        for chat_format, before, opening, rest in (
+            (QWEN, partial.PARIS, "<tool_call>", "\n<function=weather>\n<parameter="),
+            (MUSE_GLIMMER, "", " to=w", "eather" + block),
+        ):
+            for cut, limit in product(range(len(rest) + 1), (True, False)):
+                with self.subTest(cut=opening + rest[:cut], limit=limit):
+                    reader = OutputReader(chat_format, partial.weather_policy(), "x")
+                    events = put(reader, before + opening + rest[:cut])
+                    events += reader.finish(at_length=limit, stopped=not limit)
+                    self.assertEqual(streamed_text(events), "")
+                    self.assertEqual(len(reader.calls), bool(before))
+                    self.assertEqual(reader.rejections, ["cut"])
 
     def test_a_cut_call_is_counted_and_logged(self):
         text = "<tool_call>\n<function=weather>\n<parameter=city>\nRo"

@@ -323,7 +323,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 ["splash", ""],
-                ["serve", "list", "claude", "codex", "opencode", "hermes", "pi"],
+                "serve list remove claude codex opencode hermes pi".split(),
             ),
             (["splash", "co"], ["codex"]),
             (
@@ -694,9 +694,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 "splash ",
-                sorted(
-                    ("serve", "list", "claude", "codex", "opencode", "hermes", "pi")
-                ),
+                sorted("serve list remove claude codex opencode hermes pi".split()),
             ),
             ("splash co", ["codex"]),
             ("splash serve --model ", models),
