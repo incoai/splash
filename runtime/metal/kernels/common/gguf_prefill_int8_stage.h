@@ -91,16 +91,15 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
                                     PrefillInt8Shape p, uint column0, uint tile, uint simd_group, uint simdgroups,
                                     ushort lane, threadgroup Int8WeightStage<kInt8StageScales<F>> *stages) {
   using namespace mpp::tensor_ops;
-  constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
-                                            matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr int Scales = kInt8StageScales<F>;
+  constexpr int FragK = Scales == 1 ? 32 : kInt8FragK;
+  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, FragK, false, true, false,
                                                 matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroup> op;
   matmul2d<desc_set, execution_simdgroup> op_set;
-  auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-  auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+  auto ct_a = op_set.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto acc0 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+  auto acc1 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
   float sums[kInt8RowFrags][kInt8Elements];
 #pragma unroll
   for (int f = 0; f < kInt8RowFrags; ++f)
@@ -131,18 +130,10 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
                           meta + group / F::MetaGroups * QUANT_TILE_ROWS * F::MetaBytes, group % F::MetaGroups,
                           simd_group, simdgroups, lane);
   };
-  constexpr int Scales = kInt8StageScales<F>;
   // A product's operands: two rows, and four columns' inputs from 16 t on of the 32-group whose codes b0 and b1 are.
   const auto put = [&](uint4 b0, uint4 b1, uint2 a, int t) __attribute__((always_inline)) {
     int8_put(ct_b, 0, b0[t]), int8_put(ct_b, 4, b0[2 + t]), int8_put(ct_b, 8, b1[t]), int8_put(ct_b, 12, b1[2 + t]);
     int8_put(ct_a, 0, a.x), int8_put(ct_a, 4, a.y);
-  };
-  // Both fragments' product of the same four columns, added to their sums unless `first`.
-  const auto multiply = [&](uint4 b0, uint4 b1, uint4 a, int t, bool first) __attribute__((always_inline)) {
-    put(b0, b1, a.xy, t);
-    if (first) op_set.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc0);
-    put(b0, b1, a.zw, t);
-    if (first) op_set.run(ct_a, ct_b, acc1); else op.run(ct_a, ct_b, acc1);
   };
   struct Rows { uint4 t0, t1; float4 sa; };
   const auto rows = [&](uint h) __attribute__((always_inline)) {
@@ -165,11 +156,13 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
 #pragma clang loop unroll(disable)
       for (int h = 0; h < int(kInt8StageGroups); ++h) {
         const uint at = step * kInt8StageGroups + h;
+        if (!kInt8Ahead) next = rows(at);
+        const Rows own = next;
+        const uint4 b0 = weights[h * 64], b1 = weights[h * 64 + 1];
+        if (kInt8Ahead) next = rows(min(at + 1, groups - 1));
+        const vec<Scale, 4> s0 = of[h * 16], s1 = of[h * 16 + 4], t0 = of[h * 16 + 8], t1 = of[h * 16 + 12];
 #pragma unroll
         for (int f = 0; f < kInt8RowFrags; ++f) {
-          const Rows own = rows(at);
-          const uint4 b0 = weights[h * 64], b1 = weights[h * 64 + 1];
-          const vec<Scale, 4> s0 = of[h * 16], s1 = of[h * 16 + 4], t0 = of[h * 16 + 8], t1 = of[h * 16 + 12];
           put(b0, b1, f ? own.t0.zw : own.t0.xy, 0);
           op_set.run(ct_a, ct_b, acc0);
           put(b0, b1, f ? own.t1.zw : own.t1.xy, 1);
@@ -194,8 +187,12 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
           const uint4 b0 = weights[h * 64], b1 = weights[h * 64 + 1];
           if (kInt8Ahead) next = rows(min(at + 1, groups - 1));
           const float4 s0 = runs[h * 8], s1 = runs[h * 8 + 4];
-          multiply(b0, b1, own.t0, 0, true);
-          multiply(b0, b1, own.t1, 1, false);
+          int8_put(ct_b, 0, b0.x), int8_put(ct_b, 4, b0.z), int8_put(ct_b, 8, b1.x), int8_put(ct_b, 12, b1.z);
+          int8_put(ct_b, 16, b0.y), int8_put(ct_b, 20, b0.w), int8_put(ct_b, 24, b1.y), int8_put(ct_b, 28, b1.w);
+          int8_put(ct_a, 0, own.t0.x), int8_put(ct_a, 4, own.t0.y), int8_put(ct_a, 8, own.t1.x), int8_put(ct_a, 12, own.t1.y);
+          op_set.run(ct_a, ct_b, acc0);
+          int8_put(ct_a, 0, own.t0.z), int8_put(ct_a, 4, own.t0.w), int8_put(ct_a, 8, own.t1.z), int8_put(ct_a, 12, own.t1.w);
+          op_set.run(ct_a, ct_b, acc1);
 #pragma unroll
           for (int e = 0; e < kInt8Elements; ++e)
 #pragma unroll

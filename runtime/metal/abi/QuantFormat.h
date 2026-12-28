@@ -265,6 +265,7 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 #define QUANT_PREFILL_INT8_STAGE_FORMATS(X)                                                                         \
   X(GGUF_FMT_IQ3XXS, iq3xxs, 32) X(GGUF_FMT_IQ3S, iq3s, 32) X(GGUF_FMT_IQ2XXS, iq2xxs, 32)                          \
   X(GGUF_FMT_IQ4XS, iq4xs, 32) X(GGUF_FMT_IQ4NL, iq4nl, 32) X(GGUF_FMT_Q4K, q4k, 32) X(GGUF_FMT_Q5K, q5k, 32)        \
+  X(GGUF_FMT_Q6K, q6k, 16) X(GGUF_FMT_Q3K, q3k, 16)                                                                  \
   X(GGUF_FMT_IQ2XS, iq2xs, 16) X(GGUF_FMT_IQ2S, iq2s, 16) X(GGUF_FMT_NVFP4, nvfp4, 16)
 #define QUANT_PREFILL_INT8_IS(F, f, inputs) || format == (F)
 #define QUANT_PREFILL_INT8_INPUTS(F, f, inputs) format == (F) ? inputs##u :

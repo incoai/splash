@@ -84,13 +84,17 @@ template <class F> constant constexpr QuantInt8Pairs kQuantInt8Pairs = quant_int
 // Int8 codes to be multiplied by s: elements 4c..4c+3 in x, 16+4c..16+4c+3 in y.
 template <class F> inline uint2 quant_int8_codes(typename F::Chunk q) {
   static_assert(F::Kind == QuantCodebook || F::Kind == QuantGrid || F::Kind == QuantInt8 ||
-                    (F::Kind == QuantLinear && F::Zero == 0),
-                "codes of a codebook or a grid, or stored as they are");
+                    (F::Kind == QuantLinear && (F::Zero == 0 || F::Zero == 4 || F::Zero == 32)),
+                "codes of a codebook, a grid, or linear values representable in int8");
   if constexpr (F::Kind == QuantInt8) {
     return F::values(q);
   } else if constexpr (F::Kind == QuantLinear) {
     const uint4 pairs = F::codes(q), bytes = (pairs | (pairs >> 8)) & 0xFFFFu;
-    return bytes.xz | (bytes.yw << 16);
+    const uint2 packed = bytes.xz | (bytes.yw << 16);
+    if constexpr (F::Zero == 0) return packed;
+    else
+      return uint2(as_type<uint>(as_type<char4>(packed.x) - char(F::Zero)),
+                   as_type<uint>(as_type<char4>(packed.y) - char(F::Zero)));
   } else if constexpr (F::Kind == QuantCodebook) {
     const uchar4 p = as_type<uchar4>(F::indices(q));
     constant const ushort *pairs = kQuantInt8Pairs<F>.entries;

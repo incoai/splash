@@ -42,6 +42,9 @@ struct Int8DeviceRows {
   uint quad(uint m, uint at) const {
     return *((device const uint *)(codes + ulong(min(m, last)) * input_size + at));
   }
+  uint2 quad2(uint m, uint at) const {
+    return *((device const uint2 *)(codes + ulong(min(m, last)) * input_size + at));
+  }
   float2 scale(uint m, uint g) const { return scales[ulong(g) * storage_rows + min(m, last)]; }
 };
 
@@ -67,9 +70,9 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const int cx = coord.x >> 2;
 
-  constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, 32, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, 32, false, true, false,
                                                 matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> op;
   matmul2d<desc_set, execution_simdgroup> op_set;
@@ -94,8 +97,12 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const uint m_base = row0 + coord.y;
   // `first` sets the fragment's sums instead of adding to them.
   const auto step = [&](int f, uint at, bool first) __attribute__((always_inline)) {
-#pragma unroll
-    for (int r = 0; r < 2; ++r) int8_put(ct_a, r * 4, rows.quad(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, at));
+    const uint2 a0 = rows.quad2(m_base + f * GGUF_FRAGMENT_ROWS, at);
+    const uint2 a1 = rows.quad2(m_base + f * GGUF_FRAGMENT_ROWS + 8, at);
+    int8_put(ct_a, 0, a0.x);
+    int8_put(ct_a, 4, a1.x);
+    int8_put(ct_a, 8, a0.y);
+    int8_put(ct_a, 12, a1.y);
     if (first) {
       if (f == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
     } else {
@@ -161,17 +168,23 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     if constexpr (Early || kUniform) row_scales(g, c);
     if constexpr (Early) weight_scales(g, c);
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
+    for (int hp = 0; hp < 2; ++hp) {
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-        if (BITS == 5) bits |= prefill_int8_fifth(hb[q][t >> 1], t & 1);
-        int8_put(ct_b, (q >> 1) * 8 + (q & 1) * 4, bits);
+        uint lo = wv[q][hp] & 0x0f0f0f0fu;
+        uint hi = (wv[q][hp] >> 4) & 0x0f0f0f0fu;
+        if (BITS == 5) {
+          lo |= prefill_int8_fifth(hb[q][hp], 0);
+          hi |= prefill_int8_fifth(hb[q][hp], 1);
+        }
+        const int col = (q >> 1) * 8 + (q & 1) * 4;
+        int8_put(ct_b, col, lo);
+        int8_put(ct_b, 16 + col, hi);
       }
       if constexpr (kUniform && !Early)
-        if (t == 3) weight_scales(g, c);
+        if (hp == 1) weight_scales(g, c);
 #pragma unroll
-      for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
+      for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + hp * 8, hp == 0);
     }
     if constexpr (!Early && !kUniform) weight_scales(g, c), row_scales(g, c);
     group_fold(c);

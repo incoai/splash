@@ -13,6 +13,9 @@ struct MoeInt8Rows {
   uint quad(uint m, uint at) const {
     return *reinterpret_cast<device const uint *>(codes + (rows[(m - y) / 8] * input_size + at));
   }
+  uint2 quad2(uint m, uint at) const {
+    return *reinterpret_cast<device const uint2 *>(codes + (rows[(m - y) / 8] * input_size + at));
+  }
   float2 scale(uint m, uint g) const { return scales[rows[(m - y) / 8] * row_step + g * group_step]; }
 };
 
@@ -117,16 +120,13 @@ inline void moe_int8_walk(MoeInt8Rows x, MoeGgufSegment s, uint column0, threadg
                           thread float (&sums)[Fragments][kInt8Elements]) {
   using namespace mpp::tensor_ops;
   static_assert(F::Group == 32, "a product of 32 inputs takes one scale");
-  constexpr auto add = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
-                                           matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, 32, false, true, false,
                                            matmul2d_descriptor::mode::multiply);
-  matmul2d<add, execution_simdgroup> op_add;
   matmul2d<set, execution_simdgroup> op_set;
-  auto left = op_add.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto right = op_add.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto s0 = op_add.template get_destination_cooperative_tensor<decltype(left), decltype(right), int32_t>();
-  auto s1 = op_add.template get_destination_cooperative_tensor<decltype(left), decltype(right), int32_t>();
+  auto left = op_set.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto right = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto s0 = op_set.template get_destination_cooperative_tensor<decltype(left), decltype(right), int32_t>();
+  auto s1 = op_set.template get_destination_cooperative_tensor<decltype(left), decltype(right), int32_t>();
 #pragma unroll
   for (int f = 0; f < Fragments; ++f)
 #pragma unroll
@@ -173,17 +173,19 @@ inline void moe_int8_walk(MoeInt8Rows x, MoeGgufSegment s, uint column0, threadg
       c0 += QUANT_TILE_ROWS * F::P0;
       c1 += QUANT_TILE_ROWS * F::P1;
 #pragma unroll
-      for (int t = 0; t < 2; ++t) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) int8_put(right, 4 * j, q[j][t]);
-        const auto run = [&](int f, thread auto &total) __attribute__((always_inline)) {
-          int8_put(left, 0, a[2 * f][t]);
-          int8_put(left, 4, a[2 * f + 1][t]);
-          if (t == 0) op_set.run(left, right, total); else op_add.run(left, right, total);
-        };
-        run(0, s0);
-        if constexpr (Fragments > 1) run(1, s1);
+      for (int j = 0; j < 4; ++j) {
+        int8_put(right, 4 * j, q[j].x);
+        int8_put(right, 16 + 4 * j, q[j].y);
       }
+      const auto run = [&](int f, thread auto &total) __attribute__((always_inline)) {
+        int8_put(left, 0, a[2 * f].x);
+        int8_put(left, 4, a[2 * f + 1].x);
+        int8_put(left, 8, a[2 * f].y);
+        int8_put(left, 12, a[2 * f + 1].y);
+        op_set.run(left, right, total);
+      };
+      run(0, s0);
+      if constexpr (Fragments > 1) run(1, s1);
       const auto fold = [&](int f, thread auto &total) __attribute__((always_inline)) {
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e)
