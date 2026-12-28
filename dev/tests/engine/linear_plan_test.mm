@@ -416,6 +416,7 @@ void sideBySidePlans() {
 void prefillInt8Rule() {
   const Projection af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
   const Projection af5 = blockProjection(12288, 5120, 3, GGUF_FMT_AF5G64);
+  const Projection af6 = blockProjection(12288, 5120, 3, GGUF_FMT_AF6G64);
   const Projection q80 = blockProjection(8192, 2048, 2, GGUF_FMT_Q80);
   const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q6K};
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
@@ -447,9 +448,9 @@ void prefillInt8Rule() {
             "a projection of bf16 inputs took the int8 tile, or none does");
     for (const uint32_t rows : {33U, 64U, 65U, 128U, 2048U})
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
-                                        {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},
-                                        {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None},
-                                        {&apart, LinearEpilogue::None},
+                                        {&af6, LinearEpilogue::None}, {&af4, LinearEpilogue::UpWithGate},
+                                        {&q80, LinearEpilogue::None}, {&q80, LinearEpilogue::Residual},
+                                        {&mixed, LinearEpilogue::None}, {&apart, LinearEpilogue::None},
                                         {&lookup, LinearEpilogue::None}, {&half, LinearEpilogue::None},
                                         {&mixUp, LinearEpilogue::None}, {&mixDown, LinearEpilogue::None},
                                         {&ragged, LinearEpilogue::None}}) {
@@ -481,7 +482,7 @@ void prefillInt8Rule() {
     const Projection q4k = blockProjection(5120, 17408, 1);
     for (const StepKind step : {StepKind::Prefill, StepKind::Decode})
       for (const uint32_t rows : {1U, 32U, 33U, 128U})
-        for (const Projection *p : {&af4, &q80}) {
+        for (const Projection *p : {&af4, &af6, &q80}) {
           const Linear every(simulatedDevice(family, cores), Int8Activations::EveryStep, step),
               on(simulatedDevice(family, cores), Int8Activations::On, step);
           const LinearPlan plan = every.plan(*p, rows, LinearEpilogue::None);
@@ -490,7 +491,7 @@ void prefillInt8Rule() {
           rounded.splits = plan.configuration().splits;  // int8PrefillStacks
           const LinearScratchSize held = every.scratchSize(p->shape(), rows), own = plan.scratchSize();
           const LinearConfig expected =
-              int8 && p == &af4 ? rounded : on.plan(*p, rows, LinearEpilogue::None).configuration();
+              int8 && (p == &af4 || p == &af6) ? rounded : on.plan(*p, rows, LinearEpilogue::None).configuration();
           if (plan.configuration() != expected ||
               held.input < own.input || held.sums < own.sums ||
               (int8 && every.scratchSize(q4k.shape(), rows).input < gguf_prefill_int8_table_bytes(17408, rows)))
@@ -1397,6 +1398,7 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
            {kM5Max, 97, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 192, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
            {kM5Max, 288, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
            {kM5Max, 96, 17408, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF5G64, 1, 8},
+           {kM5Max, 96, 17408, 5120, GGUF_FMT_AF6G64, 3, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF6G64, 1, 8},
            // 12 threadgroups a core, and a column tile short of it.
            {kM5Max, 96, 12288, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 12224, 5120, GGUF_FMT_AF4G64, 1, 8},
            {kM5Max40, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max40, 96, 12288, 5120, GGUF_FMT_AF4G64, 1, 8},
@@ -1435,7 +1437,7 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
     for (const auto [columns, k] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
              {17408, 5120}, {16640, 5120}, {5120, 17408}, {5120, 6144}, {12288, 2048}, {2048, 4096}, {3072, 2304}})
       for (const uint32_t format :
-           {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80, GGUF_FMT_Q4K_UNIFORM})
+           {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF6G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80, GGUF_FMT_Q4K_UNIFORM})
         for (uint32_t rows = 65; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 400 ? 31 : 211)
           (void)dispatched(device, rows, columns, k, format);
 }

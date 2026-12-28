@@ -86,6 +86,7 @@ void otherRules() {
   sharedQ6K.up.shared.formatId = GGUF_FMT_Q6K;
   const std::vector<std::pair<std::vector<ops::BlockMoeWeights>, uint32_t>> cases{
       {{block(GGUF_FMT_AF4G64, GGUF_FMT_AF5G64), shared}, whole},
+      {{block(GGUF_FMT_AF6G64, GGUF_FMT_AF6G64)}, whole},
       {{block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64), block(oqh, oqh)}, gateUp},
       {{block(GGUF_FMT_Q4K, GGUF_FMT_Q5K)}, gateUp}, {{block(GGUF_FMT_IQ3XXS, GGUF_FMT_Q6K)}, gateUp},
       {{sharedQ80}, gateUp}, {{sharedQ6K}, 0}, {{block(GGUF_FMT_Q6K, GGUF_FMT_Q4K)}, 0},

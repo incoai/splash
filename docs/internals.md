@@ -679,20 +679,20 @@ it has at least 512 inputs and outputs and all its formats are listed for the
 tile.
 
 Three lists in `metal/abi/QuantFormat.h` compile the kernels and are the planner's rule
-(`quant_prefill_int8_inputs`): MLX affine 4- and 5-bit in groups of 64 (`af4g64`, `af5g64`) and Q4_K of
+(`quant_prefill_int8_inputs`): MLX affine 4-, 5- and 6-bit in groups of 64 (`af4g64`, `af5g64`, `af6g64`) and Q4_K of
 one scale and zero point a block (Muse Glimmer's INT4), whose codes a simdgroup reads from the planes, Q8_0 and
 `af8g64`, whose codes are whole bytes there, and Q4_K, Q5_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS and IQ4_NL, on Apple11
 also IQ2_XS, IQ2_S and NVFP4, whose codes a threadgroup [looks up](#looked-up-codes) for all of its row tiles.
 
 First `gguf_prefill_int8_quantize` writes each 64-input group of each row as int8 codes with a scale of its own, so an
 outlier costs precision only among its own inputs. Then the GEMM (`gguf_prefill_int8_<format>_<e>`,
-at every epilogue one dispatch per format over its segments) feeds the weights' 4- or 5-bit codes straight from
+at every epilogue one dispatch per format over its segments) feeds the weights' 4-, 5- or 6-bit codes straight from
 the planes into int8 `matmul2d` fragments and folds each group's affine correction once in fp32. A SwiGLU's up takes
 the codes of its gate.
 
 A tile is 32 rows by 32 columns. `af4g64` loads each group's scale and zero point with the group's codes: loaded at the
 group's fold they were a second round trip to memory every group, the
-largest part of what the tile lost to a plain int8 GEMM. `af5g64` and the MoE experts' passes below keep loading
+largest part of what the tile lost to a plain int8 GEMM. `af5g64`, `af6g64` and the MoE experts' passes below keep loading
 them at the fold, where holding them over the matmuls took more time.
 
 Threadgroups take several row tiles of a column before the next column, so that

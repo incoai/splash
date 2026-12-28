@@ -1812,8 +1812,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   }
   // Fused formats of one layout, and of several, which quantize the rows once for each.
   for (const auto [format, other] :
-       {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}, {GGUF_FMT_AF4G64, GGUF_FMT_AF8G64},
-        {GGUF_FMT_AF4G64, GGUF_FMT_Q80}, {GGUF_FMT_IQ3XXS, GGUF_FMT_Q4K}, {GGUF_FMT_IQ3XXS, GGUF_FMT_Q80}})
+       {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}, {GGUF_FMT_AF4G64, GGUF_FMT_AF6G64},
+        {GGUF_FMT_AF4G64, GGUF_FMT_AF8G64}, {GGUF_FMT_AF4G64, GGUF_FMT_Q80}, {GGUF_FMT_IQ3XXS, GGUF_FMT_Q4K},
+        {GGUF_FMT_IQ3XXS, GGUF_FMT_Q80}})
     for (const uint32_t K : {1024u, 5120u}) {
       if (!takesFormat(format)) continue;
       const Tensor a = tensor(backend, Fmt(format), 512, K), b = tensor(backend, Fmt(other), 384, K),
@@ -1832,7 +1833,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     LinearInput left = LinearInput::Int8;
   };
   for (const auto &[gateFormats, upFormat, left] :
-       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
+       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_AF6G64}, GGUF_FMT_AF6G64},
+        {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
         {{GGUF_FMT_AF4G64}, GGUF_FMT_Q80}, {{GGUF_FMT_AF8G64}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_AF8G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_Q80, LinearInput::Int8Tiles64},
@@ -1943,7 +1945,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (!walked[walk] && all)
       fail("int8 prefill: no chunk walked " + std::to_string(walk) + " row tiles");
   section("int8 prefill: " + coveredCount(tileFormats(LinearTile::GgufPrefillInt8)) +
-          " formats, af4g64 fused with af5g64, af8g64 and q80 and iq3xxs with q4k and q80, K 1280 and 5120 (q80 320 "
+          " formats, af4g64 fused with af5g64, af6g64, af8g64 and q80 and iq3xxs with q4k and q80, K 1280 and 5120 (q80 320 "
           "too), "
           "plain/residual/up-with-gate over 224-, 168-, 136- and 65-row chunks with and without outliers, 600, 260 and "
           "128 rows, 640 at K 12288 and the " +
