@@ -176,7 +176,7 @@ struct EngineMemoryPolicy {
   // Left to other applications by growth that no request in service needs, such as the cache.
   [[nodiscard]] static constexpr uint64_t
   hostSpareReserveBytes(uint64_t physicalMemoryBytes) noexcept {
-    return std::clamp<uint64_t>(physicalMemoryBytes / 100 * 7, 2 * kGiB, 7 * kGiB);
+    return std::min<uint64_t>(physicalMemoryBytes / 100 * 7, 7 * kGiB);
   }
 };
 

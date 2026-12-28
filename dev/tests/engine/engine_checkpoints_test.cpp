@@ -8,6 +8,7 @@
 #include "TestRegistry.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
+#include "engine/MemoryPlan.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -711,6 +712,82 @@ void testIdleReplyYieldsToTheNextRequestAndToReclaim() {
       require(h.events.starts.back() == (next == Next::Edited ? 16032 : 16352),
               "the continuation did not resume at its deepest matching point");
     }
+  }
+}
+
+// A 16 GiB host under warning pressure keeps both prompt and idle reply in RAM while spare memory stays above the
+// proportional spare reserve, and yields the idle reply back to one slot below it.
+void testSmallHostWarningKeepsPromptAndReplyInRam() {
+  constexpr uint64_t physical = 16 * kGiB;
+  const uint64_t reserve = EngineMemoryPolicy::hostAvailableReserveBytes(physical);
+  const uint64_t spareReserve = EngineMemoryPolicy::hostSpareReserveBytes(physical);
+  constexpr uint64_t spareAbove = 14 * kGiB / 10;
+  constexpr uint64_t spareBelow = 11 * kGiB / 10;
+  enum class FollowUp { Continue, Edit, DropBelowReserve };
+  for (const FollowUp mode : {FollowUp::Continue, FollowUp::Edit, FollowUp::DropBelowReserve}) {
+    test::EngineHarness h({.pages = 1024,
+                           .pageBytes = 16,
+                           .extentPages = 4,
+                           .tier = test::TierOptions{.capacity = 1024, .transferLimit = 8, .persistent = true},
+                           .memory = test::FakeMemory::Config{.hostBytes = physical, .otherBytes = 0},
+                           .limits = {.limitBytes = 32768,
+                                      .hostReserveBytes = reserve,
+                                      .hostSpareReserveBytes = spareReserve}});
+    h.model.lendPrefill = true;
+    h.model.laneFootprintBytes = 512;
+    h.model.decodeFinishes = false;
+    h.model.speculativeCounts[1] = {5, 4};
+    auto &memory = *h.memory;
+    const auto setSpare = [&](uint64_t spareBytes) {
+      memory.setHost(memory.hostBytes() - memory.total() - spareBytes, MemoryPressure::Warning);
+      h.governor->setPressure(MemoryPressure::Warning);
+    };
+    const auto pass = [&] {
+      h.engine.collectLandings(h.now());
+      static_cast<void>(h.governor->controlPass(h.now()));
+      h.advanceTo(h.now() + kHostSettleMilliseconds);
+      h.tier->complete();
+    };
+    setSpare(spareAbove);
+    std::vector<uint32_t> prompt(16060, 4);
+    auto turn = h.request(1, prompt);
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = 300;
+    h.engine.submit(turn);
+    h.runUntilIdle();
+    prompt.resize(16360, 42);
+    prompt.push_back(6);
+    const auto before = h.cache.probe(prompt, {});
+    require(before.cachedTokens() == 16352, "no sealed state at the reply's last page");
+    const uint64_t promptBlock = before.restoredChain()[16032 / KvCache::pageTokens - 1];
+    const uint64_t replyBlock = before.restoredChain().back();
+    for (int i = 0; i < 5; ++i)
+      pass();
+    require(h.cache.stateResident(promptBlock) && h.cache.stateResident(replyBlock) &&
+                h.cache.snapshot().stateCache.entries == 2,
+            "16 GiB warning headroom did not keep both prompt and reply in RAM");
+    if (mode == FollowUp::DropBelowReserve) {
+      setSpare(spareBelow);
+      for (int i = 0; i < 3; ++i)
+        pass();
+      require(h.cache.stateResident(promptBlock) && !h.cache.stateResident(replyBlock) &&
+                  h.cache.snapshot().stateCache.entries == 1 && h.cache.probe(prompt, {}).cachedTokens() == 16032,
+              "spare memory below the spare reserve did not yield the idle reply back to one slot");
+      continue;
+    }
+    if (mode == FollowUp::Edit)
+      std::fill(prompt.begin() + 16060, prompt.end(), 43);
+    h.engine.submit(h.request(2, prompt));
+    for (int i = 0; i < 3; ++i)
+      pass();
+    memory.setHost(0, MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    const uint32_t expected = mode == FollowUp::Edit ? 16032 : 16352;
+    require(h.events.starts.back() == expected &&
+                h.events.startsFound.back().stateSource == StateSource::Memory &&
+                h.cache.snapshot().lookup.stateDiskHits == 0 && h.model.diskReads == 0 && h.tier->restores == 0,
+            "follow-up did not resume from RAM without disk restores");
   }
 }
 
@@ -1877,6 +1954,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testAReplayPointWaitingForALandingTakesTheCheckpoint",
        testAReplayPointWaitingForALandingTakesTheCheckpoint},
       {"testIdleReplyYieldsToTheNextRequestAndToReclaim", testIdleReplyYieldsToTheNextRequestAndToReclaim},
+      {"testSmallHostWarningKeepsPromptAndReplyInRam", testSmallHostWarningKeepsPromptAndReplyInRam},
       {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
       {"testFirstReplyPageLeavesRoomForPromptEdits", testFirstReplyPageLeavesRoomForPromptEdits},
       {"testAReplyWhoseCallChangesResumesBeforeIt", testAReplyWhoseCallChangesResumesBeforeIt},
