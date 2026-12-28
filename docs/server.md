@@ -161,6 +161,7 @@ Completion suggests commands, installed and suggested models
 | `--allowed-host` | None | Another name clients may reach the server by, e.g. `mymac.local`; repeatable. |
 | `--allowed-origin` | None | A web page's or webview's origin that may call the API, e.g. `tauri://localhost`, or `'*'` for any; repeatable. |
 | `--api-key` | `SPLASH_API_KEY` or none | Require this key on every route but the chat page, `/health` and `/ready`. |
+| `--api-key-file` | None | Read the API key from a regular file on startup instead of the command line or server environment; cannot combine with `--api-key` or `SPLASH_API_KEY`. |
 | `--no-webui` | Off | Turn the chat page off. |
 | `--max-memory` | Auto | The most memory Metal may take, e.g. `28G`. Set it to leave room for other applications or a second server. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | The context limit, e.g. `100K` or `1M`. Set it for a shorter context, or to go past a Qwen model's 256K window, which turns YaRN on. See [memory and context](#memory-and-context). |
@@ -291,7 +292,11 @@ path, such as `https://example.com/splash/`, and strips the path, open it with
 its trailing slash.
 
 **API key.** `SPLASH_API_KEY` in the server's environment, or `--api-key KEY`,
-requires a key. Clients send `Authorization: Bearer KEY` or `x-api-key: KEY`; one
+requires a key. Alternatively, `--api-key-file PATH` reads the key from a regular
+file on startup without placing it in the server's arguments or environment; it
+cannot be combined with `--api-key` or `SPLASH_API_KEY`. Splash warns to stderr if
+the file is accessible by group or others; modes `0600` and `0400` do not warn.
+Clients send `Authorization: Bearer KEY` or `x-api-key: KEY`; one
 that sends both needs the key in both. Only the chat page, `/health`, `/ready`
 and browsers' `OPTIONS` requests stay public. The chat page asks for the key and
 does not store it. Without a key the server ignores any key a client sends.

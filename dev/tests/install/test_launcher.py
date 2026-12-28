@@ -453,7 +453,8 @@ class LauncherTests(unittest.TestCase):
                     self.misused(name, *arguments)
 
     def test_the_apps_launch_options_are_the_serve_options(self):
-        # The app's table (LaunchOption.all), but for the options the app sets itself.
+        # The app's table (LaunchOption.all), but for the options the app sets itself
+        # and CLI-only --api-key-file (the app stores and sends its own key).
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -471,6 +472,7 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            "--api-key-file",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
