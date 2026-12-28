@@ -668,10 +668,10 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         const ops::LinearPlan fused =
             ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
         const ops::LinearScratchSize size = plain.scratchSize();
-        const ops::LinearScratch split{{}, {}, zeroed(size.partials), zeroed(size.counters)};
+        const ops::LinearScratch split{zeroed(size.input), zeroed(size.sums), zeroed(size.partials), zeroed(size.counters)};
         const MetalBuffer gate = zeroed(uint64_t{plain.storageRows()} * width * 2);
         const MetalBuffer apart = zeroed(uint64_t{rows} * hidden * 2);
-        const MetalBuffer mixed = zeroed(uint64_t{rows} * hidden * 2);
+        const MetalBuffer mixed = zeroed(uint64_t{fused.storageRows()} * hidden * 2);
         CommandGraph graph;
         linear.add(graph, {.input = low, .output = gate, .scratch = split}, up, plain);
         ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
@@ -688,6 +688,7 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         std::cout << "  " << kQuantFormats[format].name << " [" << width << " x " << rank << "] on the "
                   << (config.tile == ops::LinearTile::GgufMatrix    ? "matrix"
                       : config.tile == ops::LinearTile::GgufPrefill ? "prefill"
+                      : config.tile == ops::LinearTile::GgufRegister ? "register"
                                                                     : "column")
                   << " tile differs at " << rows << " rows (first [" << firstDiff / hidden << ","
                   << firstDiff % hidden << "] apart=" << f32(a[firstDiff]) << " mixed=" << f32(m[firstDiff])
@@ -757,6 +758,109 @@ void hyperCodedMixTest(MetalBackend &backend) {
       ok &= same;
     }
   check(ok, "hyper mix of a chunk through int8 rows: the streams bit for bit, the rest within the rows' rounding");
+}
+
+// The register tile's low step and mix (LinearEpilogue::HyperLow and HyperMix over a table) against the plain projection
+// and the step apart (hyper_connection_low_table16, hyper_connection_mix and _mix_table16): the same table, sums and
+// rows, bit for bit (`exact`), in every format the tile takes, at one to four table tiles, and the down projection at
+// each K split it takes. Every storage row counts: the steps apart run over the padding rows too.
+void hyperRegisterTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(31);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  constexpr uint32_t kHidden = 256, kLow = 256, kWidth = kStreams * kHidden;
+  constexpr uint32_t kMostRows = 4 * GGUF_TABLE16_ROWS;
+  constexpr auto layout = ops::LinearInput::Table16;
+  const ops::HyperShape shape{kHidden, kStreams, kLow};
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  const auto projection = [&](uint32_t format, uint32_t outputs, uint32_t inputs) {
+    const auto f = gguf_reference::Fmt(format);
+    const gguf_reference::Packed planes =
+        gguf_reference::repack(f, gguf_reference::makeNative(f, outputs, inputs, rng), outputs, inputs, nullptr);
+    ops::BlockWeights blocks;
+    blocks.segments.push_back(ops::QuantizedSegment::planes(
+        format, outputs, inputs, upload(backend, planes.w0),
+        kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta)));
+    return ops::Projection(outputs, inputs, std::move(blocks));
+  };
+  const MetalBuffer normalized = upload(backend, bf16s(randoms(rng, uint64_t{kMostRows} * kWidth, 1.0f)));
+  const MetalBuffer lowRows = upload(backend, bf16s(randoms(rng, uint64_t{kMostRows} * kLow, 1.0f)));
+  bool ok = true;
+  uint32_t runs = 0, formats = 0;
+  for (uint32_t format = 0; format < std::size(kQuantFormats); ++format) {
+    if (!quant_register_tensor(format, kLow) || !quant_register_tensor(format, kWidth)) continue;
+    ++formats;
+    const ops::Projection down = projection(format, kLow, kWidth), up = projection(format, kWidth, kLow);
+    for (const uint32_t rows : {3u, 8u, 13u, 24u, 32u}) {
+      const uint32_t stored = (rows + GGUF_TABLE16_ROWS - 1) / GGUF_TABLE16_ROWS * GGUF_TABLE16_ROWS;
+      const auto table = [&](uint32_t width) {
+        return ops::LinearScratch{zeroed(ops::tableBytes(width, stored)),
+                                  zeroed(ops::tableSumsBytes(layout, width, stored)), {}, {}};
+      };
+      const auto same = [&](const ops::LinearScratch &a, const ops::LinearScratch &b, uint32_t width) {
+        return sameValues(exact, a.input, b.input, ops::tableBytes(width, stored)) &&
+               download<float>(a.sums, ops::tableSumsBytes(layout, width, stored) / 4) ==
+                   download<float>(b.sums, ops::tableSumsBytes(layout, width, stored) / 4);
+      };
+      const auto differs = [&](const char *what, uint32_t splits) {
+        ok = false;
+        std::cout << "  " << kQuantFormats[format].name << " " << what << ", " << splits << " splits, differs at " << rows
+                  << " rows\n";
+      };
+      for (uint32_t splits = 1; splits <= ops::LinearConfig::kMaximumSplits; splits *= 2) {
+        if (kWidth / quant_register_unit(format) < splits) break;
+        const ops::LinearConfig config{.tile = ops::LinearTile::GgufRegister, .splits = splits};
+        const ops::LinearMatrix matrix{kLow, kWidth};
+        const auto plain = ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+        const auto fused =
+            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperLow}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearScratchSize size = plain.scratchSize();
+        const ops::LinearScratch own{zeroed(size.input), zeroed(size.sums), zeroed(size.partials), zeroed(size.counters)};
+        const ops::LinearScratch apart = table(kLow), applied = table(kLow);
+        const MetalBuffer low = zeroed(uint64_t{stored} * kLow * 2), unused = zeroed(uint64_t{stored} * kLow * 2);
+        CommandGraph graph;
+        linear.add(graph, {.input = normalized, .output = low, .scratch = own}, down, plain);
+        ops::HyperConnection::addLow(graph, low, shape, stored, apart, layout);
+        linear.add(graph,
+                   {.input = normalized, .output = unused, .scratch = own, .nextTable = applied.input,
+                    .nextSums = applied.sums},
+                   down, fused);
+        run(backend, graph);
+        ++runs;
+        if (!same(apart, applied, kLow)) differs("low step", splits);
+      }
+      for (const bool next : {false, true}) {
+        const ops::LinearConfig config{.tile = ops::LinearTile::GgufRegister};
+        const ops::LinearMatrix matrix{kWidth, kLow};
+        const auto plain = ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+        const auto fused =
+            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearScratchSize size = plain.scratchSize();
+        const ops::LinearScratch own{zeroed(size.input), zeroed(size.sums), zeroed(size.partials), zeroed(size.counters)};
+        const ops::LinearScratch apart = table(kHidden), applied = table(kHidden);
+        const MetalBuffer gate = zeroed(uint64_t{stored} * kWidth * 2);
+        const MetalBuffer mixedApart = zeroed(uint64_t{stored} * kHidden * 2), mixed = zeroed(uint64_t{stored} * kHidden * 2);
+        CommandGraph graph;
+        linear.add(graph, {.input = lowRows, .output = gate, .scratch = own}, up, plain);
+        ops::HyperConnection::addMix(graph, normalized, gate, mixedApart, shape, stored, apart,
+                                     next ? layout : ops::LinearInput::Plain);
+        linear.add(graph,
+                   {.input = lowRows, .output = mixed, .residual = normalized, .scratch = own,
+                    .nextTable = next ? applied.input : MetalBuffer{}, .nextSums = next ? applied.sums : MetalBuffer{}},
+                   up, fused);
+        run(backend, graph);
+        ++runs;
+        if (!sameValues(exact, mixedApart, mixed, uint64_t{stored} * kHidden * 2) || !same(apart, applied, kHidden))
+          differs(next ? "mix with a table" : "mix", 1);
+      }
+    }
+  }
+  check(ok && formats, "hyper low and mix applied by the register tile: tables and rows " +
+                           std::string(exact ? "bit for bit" : "close to (instrumented)") + " the steps apart, " +
+                           std::to_string(formats) + " formats, " + std::to_string(runs) + " plans");
 }
 
 // moe_combine_vec against scalar moe_combine, skipped (~0u) routes included.
@@ -2937,6 +3041,7 @@ int main(int argc, const char *argv[]) {
         }
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
+        hyperRegisterTest(backend, true);
         moeCombineVecTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
@@ -2951,6 +3056,7 @@ int main(int argc, const char *argv[]) {
         hyperLowTest(backend, exact);
         hyperMixUpTest(backend, exact);
         hyperCodedMixTest(backend);
+        hyperRegisterTest(backend, exact);
         moeCombineVecTest(backend, exact);
         pleTest(backend);
         // Two paths of a tree with branches off row 1 and the anchor.
