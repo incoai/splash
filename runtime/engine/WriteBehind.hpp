@@ -38,6 +38,8 @@ public:
   [[nodiscard]] bool run(double now, uint64_t demandBytes, bool claimWaiting);
   // At a clean stop: copies a persistent tier's waiting points; true once none is left, at once for a temporary tier.
   [[nodiscard]] bool flush();
+  // At an idle release: copies every waiting point in a persistent or a temporary tier, so that the release's drain takes only units whose copies landed. True once none is left, and at once where the tier takes no more writes, which drops them.
+  [[nodiscard]] bool flushForRelease();
   [[nodiscard]] WriteBehindSnapshot snapshot() const noexcept;
 
 private:
@@ -53,6 +55,8 @@ private:
   [[nodiscard]] bool fallsDue(Point &point) const;
   // Counts a settled point; false while it is still in progress.
   bool settle(PersistStatus status);
+  // Copies every waiting point, newest first, due or not; true once none is left. A release flush uses it in either tier, a clean stop only in a persistent one.
+  bool stepAll(bool forRelease);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
 
   Cache &cache_;
