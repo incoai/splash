@@ -882,7 +882,11 @@ def request_fingerprint(request: RequestFrame) -> bytes:
         value = getattr(request, field.name)
         if field.name in _TOKEN_FIELDS:
             digest.update(f"{field.name}:{len(value)}:".encode())
-            digest.update(array.array("I", value))
+            digest.update(
+                value
+                if type(value) is array.array and value.typecode == "I"
+                else array.array("I", value)
+            )
         else:
             digest.update(f"{field.name}:{value!r};".encode())
     return digest.digest()

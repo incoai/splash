@@ -392,10 +392,18 @@ class CallbackStreamer:
     def end(self):
         if self.stop_sequence is not None:
             return
-        decoded = self._decode(self.token_ids)
-        handled = "".join([*self.emitted, *(text for text, _ in self.pending)])
+        tail_only = bool(self.visible and self.decode_stream is not None)
+        if tail_only:
+            # Earlier runs ended in _end_run(); only the final run stays unverified.
+            decoded = self._decode_run(self.run) if self.run else ""
+            handled = "".join(self.run_text)
+        else:
+            decoded = self._decode(self.token_ids)
+            handled = "".join([*self.emitted, *(text for text, _ in self.pending)])
         if not decoded.startswith(handled):
             raise RuntimeError("incremental tokenizer output diverged")
+        if tail_only:
+            self.run, self.run_text = [], []
         # An unfinished multi-byte character at the end decodes to U+FFFD; drop it.
         self._emit(decoded[len(handled) :].rstrip("\ufffd"))
         if self.stop_sequence is None:

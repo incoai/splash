@@ -10,7 +10,7 @@ import weakref
 from unittest import mock
 
 from dev.tests import server_fixtures as fixtures
-from server import frontend
+from server import frontend, json_codec
 from server.dialects import responses as responses_dialect
 
 
@@ -243,3 +243,100 @@ class ResponseLifecycleTests(unittest.TestCase):
         stats = store.stats()
         self.assertLessEqual(stats["bytes"], stats["budget_bytes"])
         self.assertGreater(stats["evictions"], 0)
+
+    def test_continued_responses_match_full_history_encoding_byte_for_byte(self):
+        harness = self.harness()
+        store = harness.app.response_store
+        # Empty prefix + item, non-empty + empty output, non-empty + non-empty,
+        # special Unicode/surrogates, deleted previous response, and compaction.
+        store.put({"id": "resp_empty"}, [])
+        first_input = [
+            {"type": "message", "role": "user", "content": "hi \u2028\ud800"}
+        ]
+        _, conv1 = responses_dialect.prepare(
+            harness.app,
+            {"input": first_input, "previous_response_id": "resp_empty"},
+            deadline=fixtures.FOREVER,
+            reserve_input=fixtures.reserve_unbounded,
+        )
+        # Mutating caller's input list after prepare() does not alter stored history.
+        first_input.append({"type": "message", "role": "user", "content": "mutated"})
+        output1 = [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "reply \u2029\u0085"}],
+            }
+        ]
+        responses_dialect.persist(harness.app, conv1, {"id": "resp_1"}, output1)
+        expected1 = [
+            {"type": "message", "role": "user", "content": "hi \u2028\ud800"},
+            *output1,
+        ]
+        rec1 = store.get("resp_1")
+        self.assertEqual(rec1.history_json, json_codec.encode(expected1))
+
+        # Continuation with empty output still matches even if previous is evicted mid-turn.
+        _, conv2 = responses_dialect.prepare(
+            harness.app,
+            {"input": "follow-up", "previous_response_id": "resp_1"},
+            deadline=fixtures.FOREVER,
+            reserve_input=fixtures.reserve_unbounded,
+        )
+        self.assertTrue(store.delete("resp_1"))
+        responses_dialect.persist(harness.app, conv2, {"id": "resp_2"}, [])
+        expected2 = [
+            *expected1,
+            {"type": "message", "role": "user", "content": "follow-up"},
+        ]
+        rec2 = store.get("resp_2")
+        self.assertEqual(rec2.history_json, json_codec.encode(expected2))
+
+        # Compaction falls back to full re-encoding and keeps only rules + summary.
+        _, conv3 = responses_dialect.prepare(
+            harness.app,
+            {
+                "input": [{"type": "compaction_trigger"}],
+                "previous_response_id": "resp_2",
+            },
+            deadline=fixtures.FOREVER,
+            reserve_input=fixtures.reserve_unbounded,
+        )
+        summary = [{"type": "compaction", "encrypted_content": "splash-summary:ok"}]
+        responses_dialect.persist(harness.app, conv3, {"id": "resp_3"}, summary)
+        self.assertEqual(store.get("resp_3").history_json, json_codec.encode(summary))
+
+    def test_persist_and_put_reject_malformed_splice_inputs_cleanly(self):
+        harness = self.harness()
+        store = harness.app.response_store
+        item = {"type": "message", "role": "user", "content": "kept"}
+        reply = {"type": "message", "role": "assistant", "content": "reply"}
+        expected = json_codec.encode([item, reply])
+
+        # Non-compact or non-array previous_history_json and missing added_items
+        # fall back to full encoding instead of writing malformed JSON or dropping items.
+        for index, (prefix, added) in enumerate(
+            (
+                (b" [] ", []),
+                (b"[ ]", []),
+                (b'[{"a":1}]\n', []),
+                (b'[{"a":1} ]', []),
+                (b"{}", []),
+                (b"", []),
+                (b'[{"a":1}]', None),
+            )
+        ):
+            with self.subTest(prefix=prefix, added=added):
+                conv = responses_dialect.Conversation(
+                    "resp_prev", True, [item], False, prefix, added
+                )
+                rid = f"resp_fallback_{index}"
+                responses_dialect.persist(harness.app, conv, {"id": rid}, [reply])
+                self.assertEqual(store.get(rid).history_json, expected)
+
+        with self.assertRaises(TypeError):
+            store.put({"id": "resp_missing"})
+        with self.assertRaises(TypeError):
+            store.put({"id": "resp_both"}, [], history_json=b"[]")
+        with self.assertRaises(TypeError):
+            store.put({"id": "resp_non_bytes"}, history_json="[]")

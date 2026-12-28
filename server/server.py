@@ -206,6 +206,8 @@ class _ClientWriter(io.BufferedIOBase):
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
+    _disconnect_fd = None
+    _disconnect_poller = None
 
     def setup(self):
         self.response_started = False
@@ -753,12 +755,16 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def client_disconnected(self):
         # A poll object holds no descriptor, so running out of them cannot read as a
-        # disconnect.
-        poller = select.poll()
-        poller.register(self.connection, select.POLLIN)
+        # disconnect. Reuse one per socket descriptor across the stream's events.
+        fd = self.connection.fileno()
+        if self._disconnect_fd != fd:
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            self._disconnect_fd = fd
+            self._disconnect_poller = poller
         try:
             # Drain unexpected trailing bytes, which would hide the EOF.
-            return bool(poller.poll(0)) and not self.connection.recv(
+            return bool(self._disconnect_poller.poll(0)) and not self.connection.recv(
                 65536, socket.MSG_DONTWAIT
             )
         except BlockingIOError:
