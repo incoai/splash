@@ -108,9 +108,9 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   if (matrix) {
     const uint32_t splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
                                          calibration.memoryBytesPerSecond);
-    // A gate/up pair of one matrix one-pass format runs in one dispatch
-    // where the matrix law splits K once (gguf_matrix_p_*); split, it runs
-    // as a gate pass and an up pass.
+    // A gate/up pair matrixOnePassPair takes runs in one dispatch where the
+    // matrix law splits K once (gguf_matrix_p_*); split, it runs as a gate
+    // pass and an up pass.
     return {.tile = LinearTile::GgufMatrix, .splits = splits,
             .oneGateUpPass = gateUp && unit.matrixOnePassTakes && splits == 1};
   }
