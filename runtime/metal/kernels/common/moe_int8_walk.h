@@ -57,7 +57,7 @@ template <class F> inline uint2 moe_int8_codes(device uchar *p0, device uchar *p
   } else {
     static_assert(F::Id == GGUF_FMT_IQ3XXS || F::Id == GGUF_FMT_IQ2XXS, "a format of quant_moe_int8_format");
     constant const uint2 *grid = F::Id == GGUF_FMT_IQ3XXS ? kMoeInt8IQ3XXS.words : kMoeInt8IQ2XXS.words;
-    const uint2 w = F::words(q), x = grid[w.x] | grid[w.y] << 8, s = uint2(q.signs, q.signs >> 4) & 0x00050005u,
+    const uint2 w = F::words(q), x = grid[w.x] | grid[w.y] << 8, s = uint2(q.signs, q.signs >> 8) & 0x00050005u,
                 negative = (s | s << 6) & 0x01010101u;
     return (x ^ (negative << 8) - negative) + negative;   // no byte of x is 0, so none carries
   }

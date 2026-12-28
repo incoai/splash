@@ -21,7 +21,7 @@ public:
   [[nodiscard]] uint32_t maximumPatches() const noexcept override { return maximumPatches_; }
 
   void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
-              const metal::MetalBuffer &embeddings) const override;
+              const metal::MetalBuffer &embeddings, EncoderBlocks blocks) const override;
 
 private:
   enum class Scratch : uint32_t {

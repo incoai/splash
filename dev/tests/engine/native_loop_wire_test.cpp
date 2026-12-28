@@ -23,17 +23,11 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::Executor;
-using splash::test::idle;
-using splash::test::LoopFixture;
-using splash::test::rejects;
-using splash::test::request;
-using splash::test::require;
-using splash::test::runUntilIdle;
-using splash::test::Weights;
+constexpr std::string_view testArea = "wire";
 
 protocol::RequestFrame scoreRequest(uint64_t id, uint32_t promptTokens) {
   protocol::RequestFrame result = request(id, 0);
@@ -44,7 +38,7 @@ protocol::RequestFrame scoreRequest(uint64_t id, uint32_t promptTokens) {
   return result;
 }
 
-void testPromptProgress() {
+TEST(PromptProgress) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 8192;
   LoopFixture fixture(config, {.pages = 512});
@@ -58,8 +52,7 @@ void testPromptProgress() {
     input.promptTokens.resize(4097);
     for (uint32_t i = 0; i < input.promptTokens.size(); ++i)
       input.promptTokens[i] = i + 1;
-    require(loop.receive(protocol::peer::serialize(input)),
-            "progress request failed");
+    require(loop.receive(protocol::peer::serialize(input)), "progress request failed");
   };
 
   const auto commandsReady = executor.holdCommands();
@@ -69,10 +62,8 @@ void testPromptProgress() {
     static_cast<void>(loop.tick());
   uint32_t count = 0;
   for (const auto &message : fixture.events()) {
-    if (const auto *event =
-            std::get_if<protocol::PromptProgressEvent>(&message)) {
-      require(event->processedTokens == 0,
-              "unfinished command advanced progress");
+    if (const auto *event = std::get_if<protocol::PromptProgressEvent>(&message)) {
+      require(event->processedTokens == 0, "unfinished command advanced progress");
       ++count;
     }
   }
@@ -89,16 +80,12 @@ void testPromptProgress() {
   std::unordered_map<uint64_t, bool> tokensSeen;
   uint32_t coldUpdates = 0;
   for (const auto &message : fixture.events()) {
-    if (const auto *event =
-            std::get_if<protocol::PromptProgressEvent>(&message)) {
+    if (const auto *event = std::get_if<protocol::PromptProgressEvent>(&message)) {
       require(event->requestId != 3, "default path emitted progress");
-      require(!tokensSeen[event->requestId],
-              "progress arrived after generation");
+      require(!tokensSeen[event->requestId], "progress arrived after generation");
       const bool first = !processed.contains(event->requestId);
-      require(first || event->processedTokens > processed[event->requestId],
-              "progress repeated or moved backwards");
-      require(event->processedTokens <= 4097 &&
-                  event->elapsedMicros >= elapsed[event->requestId],
+      require(first || event->processedTokens > processed[event->requestId], "progress repeated or moved backwards");
+      require(event->processedTokens <= 4097 && event->elapsedMicros >= elapsed[event->requestId],
               "progress overflow or elapsed time regression");
       if (first)
         require(event->processedTokens == (event->requestId == 1 ? 0 : 4096),
@@ -106,11 +93,9 @@ void testPromptProgress() {
       processed[event->requestId] = event->processedTokens;
       elapsed[event->requestId] = event->elapsedMicros;
       coldUpdates += event->requestId == 1;
-    } else if (const auto *event =
-                   std::get_if<protocol::TokensEvent>(&message)) {
+    } else if (const auto *event = std::get_if<protocol::TokensEvent>(&message)) {
       if (event->requestId != 3)
-        require(processed[event->requestId] == 4097,
-                "generation started before prompt progress completed");
+        require(processed[event->requestId] == 4097, "generation started before prompt progress completed");
       tokensSeen[event->requestId] = true;
     }
   }
@@ -120,10 +105,8 @@ void testPromptProgress() {
   fixture.output.clear();
   *commandsReady = false;
   submit(4, true);
-  require(loop.tick() && loop.commandInFlight(),
-          "cancel test needs pending work");
-  require(loop.receive(protocol::peer::serialize(protocol::CancelFrame{4})),
-          "cancel request failed");
+  require(loop.tick() && loop.commandInFlight(), "cancel test needs pending work");
+  require(loop.receive(protocol::peer::serialize(protocol::CancelFrame{4})), "cancel request failed");
   *commandsReady = true;
   runUntilIdle(loop);
   count = 0;
@@ -134,13 +117,12 @@ void testPromptProgress() {
     if (const auto *event = std::get_if<protocol::DoneEvent>(&message))
       cancelled = event->reason == EngineFinishReason::Cancelled;
   }
-  require(count == 1 && cancelled,
-          "cancelled prefill published further progress");
+  require(count == 1 && cancelled, "cancelled prefill published further progress");
 }
 
-// /status active_requests: a live request's phase, prompt progress, output
-// budget and age since its arrival, until it finishes.
-void testSnapshotReportsLiveRequests() {
+// /status active_requests: a live request's phase, prompt progress, output budget and age since its arrival, until it
+// finishes.
+TEST(SnapshotReportsLiveRequests) {
   engine::NativeLoopConfig config;
   LoopFixture fixture(config, {.pages = 512});
   engine::NativeRuntime &loop = fixture.loop;
@@ -152,15 +134,15 @@ void testSnapshotReportsLiveRequests() {
   const std::vector<engine::ActiveRequestSnapshot> active = loop.statusSnapshot().activeRequests;
   require(active.size() == 1 && active[0].id == 7 && active[0].phase == engine::Phase::Prefill &&
               active[0].priority == RequestPriority::Foreground && active[0].promptTokens == 65 &&
-              active[0].promptProcessed == 0 && active[0].generatedTokens == 0 &&
-              active[0].maxNewTokens == 4 && active[0].ageMilliseconds == 250.0,
+              active[0].promptProcessed == 0 && active[0].generatedTokens == 0 && active[0].maxNewTokens == 4 &&
+              active[0].ageMilliseconds == 250.0,
           "a prefilling request's progress or age is wrong");
   *commandsReady = true;
   runUntilIdle(loop);
   require(loop.statusSnapshot().activeRequests.empty(), "a finished request is still reported");
 }
 
-void testWireLifecycleAndCacheHit() {
+TEST(WireLifecycleAndCacheHit) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -169,28 +151,20 @@ void testWireLifecycleAndCacheHit() {
   fixture.clockStep = 0.25;
 
   loop.announceReady(protocol::peer::kTestReady);
-  require(loop.receive(protocol::peer::serialize(request(1))),
-          "cold request wire failed");
-  require(loop.tick() && loop.commandInFlight(),
-          "status regression requires a pending command");
-  require(
-      loop.receive(protocol::peer::serialize(protocol::StatusRequestFrame{77})),
-      "in-flight status request failed");
+  require(loop.receive(protocol::peer::serialize(request(1))), "cold request wire failed");
+  require(loop.tick() && loop.commandInFlight(), "status regression requires a pending command");
+  require(loop.receive(protocol::peer::serialize(protocol::StatusRequestFrame{77})), "in-flight status request failed");
   const auto pendingMessages = fixture.events();
-  require(loop.commandInFlight() &&
-              std::any_of(pendingMessages.begin(), pendingMessages.end(),
-                          [](const auto &message) {
-                            const auto *event =
-                                std::get_if<protocol::StatusJsonEvent>(&message);
-                            return event && event->correlationId == 77;
-                          }),
+  require(loop.commandInFlight() && std::any_of(pendingMessages.begin(), pendingMessages.end(),
+                                                [](const auto &message) {
+                                                  const auto *event = std::get_if<protocol::StatusJsonEvent>(&message);
+                                                  return event && event->correlationId == 77;
+                                                }),
           "status waited for or drained the pending command");
   runUntilIdle(loop);
-  require(loop.receive(protocol::peer::serialize(request(2))),
-          "junction request wire failed");
+  require(loop.receive(protocol::peer::serialize(request(2))), "junction request wire failed");
   runUntilIdle(loop);
-  require(loop.receive(protocol::peer::serialize(request(3))),
-          "restored request wire failed");
+  require(loop.receive(protocol::peer::serialize(request(3))), "restored request wire failed");
   runUntilIdle(loop);
   auto messages = fixture.events();
   uint32_t misses = 0;
@@ -204,28 +178,23 @@ void testWireLifecycleAndCacheHit() {
         ++misses;
       } else {
         ++hits;
-        require(start->matchedPromptTokens == 64,
-                "prefix hit did not replay one token");
+        require(start->matchedPromptTokens == 64, "prefix hit did not replay one token");
       }
-    } else if (const auto *emitted =
-                   std::get_if<protocol::TokensEvent>(&message)) {
+    } else if (const auto *emitted = std::get_if<protocol::TokensEvent>(&message)) {
       tokens += emitted->tokens.size();
     } else if (std::holds_alternative<protocol::DoneEvent>(message)) {
       ++done;
-    } else if (const auto *reported =
-                   std::get_if<protocol::StatusJsonEvent>(&message)) {
+    } else if (const auto *reported = std::get_if<protocol::StatusJsonEvent>(&message)) {
       statusSeen = reported->correlationId == 77;
     }
   }
-  require(misses == 1 && hits == 2 && executor.restored == 128,
-          "cold/latest-replay/hit classification is wrong");
-  require(tokens == 3 && done == 3 && statusSeen,
-          "native lifecycle events are incomplete");
+  require(misses == 1 && hits == 2 && executor.restored == 128, "cold/latest-replay/hit classification is wrong");
+  require(tokens == 3 && done == 3 && statusSeen, "native lifecycle events are incomplete");
 }
 
-// The request's generation prompt reaches the engine: its replay state, which
-// an identical retry resumes from, ends before it.
-void testGenerationPromptBoundsTheReplayState() {
+// The request's generation prompt reaches the engine: its replay state, which an identical retry resumes from, ends
+// before it.
+TEST(GenerationPromptBoundsTheReplayState) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -235,8 +204,7 @@ void testGenerationPromptBoundsTheReplayState() {
   for (uint64_t id : {1, 2}) {
     auto input = request(id);
     input.generationPromptTokens = 2;
-    require(loop.receive(protocol::peer::serialize(input)),
-            "generation prompt request wire failed");
+    require(loop.receive(protocol::peer::serialize(input)), "generation prompt request wire failed");
     runUntilIdle(loop);
   }
   std::vector<uint32_t> matched;
@@ -244,13 +212,12 @@ void testGenerationPromptBoundsTheReplayState() {
     if (const auto *start = std::get_if<protocol::StartEvent>(&message))
       matched.push_back(start->matchedPromptTokens);
   }
-  require(matched == std::vector<uint32_t>{0, 32},
-          "the replay state did not end before the generation prompt");
+  require(matched == std::vector<uint32_t>{0, 32}, "the replay state did not end before the generation prompt");
 }
 
 // A request's cache salt reaches the engine: the same prompt starts cold under another salt and resumes under its own.
 // A Done event reports the tokens read from blocks another request computed.
-void testCacheSaltAndDeduplicationCrossTheWire() {
+TEST(CacheSaltAndDeduplicationCrossTheWire) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -266,8 +233,8 @@ void testCacheSaltAndDeduplicationCrossTheWire() {
     input.cacheSalt = {salt, 0};
     send(input);
   }
-  // An unsalted longer prompt, then two with its first three blocks' tokens
-  // and no state there: one unsalted, one under a salt no other request uses.
+  // An unsalted longer prompt, then two with its first three blocks' tokens and no state there: one unsalted, one under
+  // a salt no other request uses.
   auto longer = request(4, 8);
   longer.promptTokens.resize(129);
   for (uint32_t i = 0; i < longer.promptTokens.size(); ++i)
@@ -289,13 +256,12 @@ void testCacheSaltAndDeduplicationCrossTheWire() {
   }
   require(matched.at(1) == 0 && matched.at(2) == 0 && matched.at(3) > 0,
           "a request's cache salt did not reach the engine");
-  require(matched.at(5) == 0 && deduplicated.at(5) > 0 && matched.at(6) == 0 &&
-              deduplicated.at(6) == 0,
+  require(matched.at(5) == 0 && deduplicated.at(5) > 0 && matched.at(6) == 0 && deduplicated.at(6) == 0,
           "a Done event did not carry the tokens read from another request's blocks");
 }
 
 // A request's flags reach the model with the rest of its request.
-void testRequestFlagsReachTheModel() {
+TEST(RequestFlagsReachTheModel) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -306,18 +272,15 @@ void testRequestFlagsReachTheModel() {
   for (uint64_t id : {1, 2}) {
     auto input = request(id);
     input.flags = id == 2 ? RequestIgnoreEndOfSequence : 0;
-    require(loop.receive(protocol::peer::serialize(input)),
-            "flagged request wire failed");
+    require(loop.receive(protocol::peer::serialize(input)), "flagged request wire failed");
     runUntilIdle(loop);
   }
-  require(executor.beganFlags ==
-              std::unordered_map<uint64_t, uint32_t>{
-                  {1, 0}, {2, RequestIgnoreEndOfSequence}},
+  require(executor.beganFlags == std::unordered_map<uint64_t, uint32_t>{{1, 0}, {2, RequestIgnoreEndOfSequence}},
           "request flags did not reach the model");
 }
 
 // Where the prompt's head ends and the tokens that open a call reach the engine, which keeps a state at each.
-void testTheHeadAndTheCallOpeningReachTheEngine() {
+TEST(TheHeadAndTheCallOpeningReachTheEngine) {
   const auto states = [](uint32_t head, engine::CallOpening opening) {
     LoopFixture fixture;
     fixture.clockStep = 0.25;
@@ -331,17 +294,18 @@ void testTheHeadAndTheCallOpeningReachTheEngine() {
     input.callOpening = opening;
     require(fixture.loop.receive(protocol::peer::serialize(input)), "a request with a call opening failed");
     const auto writes = [&](size_t steps) {
-      fixture.run([&] { return std::ranges::count_if(fixture.events(), [](const protocol::EngineEvent &event) {
-                                 return std::holds_alternative<protocol::TokensEvent>(event);
-                               }) >= std::ptrdiff_t(steps); },
-                  "the reply did not go on");
+      fixture.run("the reply did not go on", [&] {
+        return std::ranges::count_if(fixture.events(), [](const protocol::EngineEvent &event) {
+                 return std::holds_alternative<protocol::TokensEvent>(event);
+               }) >= std::ptrdiff_t(steps);
+      });
     };
     writes(40);
     fixture.executor.poisonRequest = 1;
     fixture.executor.poisonToken = 7;
     writes(50);
     fixture.executor.poisonToken.reset();
-    fixture.run([&] { return idle(fixture.loop); }, "the reply did not end");
+    fixture.run("the reply did not end", [&] { return idle(fixture.loop); });
     return fixture.cache.snapshot().stateCache.entries;
   };
   const uint32_t any = engine::kAnyToken, none = states(0, {});
@@ -350,7 +314,7 @@ void testTheHeadAndTheCallOpeningReachTheEngine() {
 }
 
 // The penalties cross the wire to the model with the rest of the sampling; greedy requests carry them too.
-void testSamplingReachesTheModel() {
+TEST(SamplingReachesTheModel) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -364,43 +328,34 @@ void testSamplingReachesTheModel() {
   sampled.sampling = {0.7f, 0.8f, 20, -0.5f, 2.0f, 0.9f, 0.05f};
   sampled.sampling.seed = 77;
   for (const auto &input : {greedy, sampled}) {
-    require(loop.receive(protocol::peer::serialize(input)),
-            "sampled request wire failed");
+    require(loop.receive(protocol::peer::serialize(input)), "sampled request wire failed");
     runUntilIdle(loop);
   }
-  require(executor.beganSampling.at(1) == greedy.sampling &&
-              executor.beganSampling.at(2) == sampled.sampling,
+  require(executor.beganSampling.at(1) == greedy.sampling && executor.beganSampling.at(2) == sampled.sampling,
           "a penalty, min_p or the seed did not reach the model");
 }
 
-// A header without the magic, and an event the engine sends itself: neither
-// is a client frame, so framing is lost and the connection closes.
-void testFatalFramingClosesConnection() {
-  const auto event = protocol::serializeEvent(protocol::StatusJsonEvent{1, "{}"},
-                                              protocol::ProtocolLimits{});
+// A header without the magic, and an event the engine sends itself: neither is a client frame, so framing is lost and
+// the connection closes.
+TEST(FatalFramingClosesConnection) {
+  const auto event = protocol::serializeEvent(protocol::StatusJsonEvent{1, "{}"}, protocol::ProtocolLimits{});
   require(static_cast<bool>(event), "status event encoding failed");
-  for (const auto &[invalid, code] :
-       {std::pair{std::vector<uint8_t>(protocol::kFrameHeaderBytes), "bad_magic"},
-        std::pair{*event.value, "unknown_frame_type"}}) {
+  for (const auto &[invalid, code] : {std::pair{std::vector<uint8_t>(protocol::kFrameHeaderBytes), "bad_magic"},
+                                      std::pair{*event.value, "unknown_frame_type"}}) {
     LoopFixture fixture({}, {.pages = 8});
     engine::NativeRuntime &loop = fixture.loop;
     require(!loop.receive(invalid), "bad frame did not close connection");
-    require(loop.connectionMustClose() && loop.engineHealthy(),
-            "protocol failure was misclassified as engine failure");
+    require(loop.connectionMustClose() && loop.engineHealthy(), "protocol failure was misclassified as engine failure");
     const auto events = fixture.events();
-    const auto *error = events.size() == 1
-                            ? std::get_if<protocol::ErrorEvent>(&events.front())
-                            : nullptr;
-    require(error &&
-                error->failureClass == protocol::FailureClass::ProtocolFatal &&
-                error->code == code,
+    const auto *error = events.size() == 1 ? std::get_if<protocol::ErrorEvent>(&events.front()) : nullptr;
+    require(error && error->failureClass == protocol::FailureClass::ProtocolFatal && error->code == code,
             "a frame that is not a client frame was not reported as fatal");
   }
 }
 
 // A request rejected while it is decoded is a request-scoped error: the frames behind it in the same read, whole or
 // cut, are still processed.
-void testRequestErrorKeepsFraming() {
+TEST(RequestErrorKeepsFraming) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   protocol::ProtocolLimits limits;
@@ -414,8 +369,7 @@ void testRequestErrorKeepsFraming() {
     std::array<uint32_t, 3> counts{};
     for (const protocol::EngineEvent &message : fixture.events()) {
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        require(error->failureClass == protocol::FailureClass::RequestError &&
-                    error->requestId == 9,
+        require(error->failureClass == protocol::FailureClass::RequestError && error->requestId == 9,
                 "rejected request was not reported as its own error");
       }
       counts[0] += std::holds_alternative<protocol::ErrorEvent>(message);
@@ -427,29 +381,26 @@ void testRequestErrorKeepsFraming() {
 
   const auto rejected = protocol::peer::serialize(request(9, 2));
   const auto first = protocol::peer::serialize(request(1));
-  const auto status =
-      protocol::peer::serialize(protocol::StatusRequestFrame{77});
+  const auto status = protocol::peer::serialize(protocol::StatusRequestFrame{77});
   std::vector<uint8_t> read = rejected;
   read.insert(read.end(), first.begin(), first.end());
   read.insert(read.end(), status.begin(), status.end());
   require(loop.receive(read), "request-scoped error closed the connection");
   runUntilIdle(loop);
-  require(events() == std::array<uint32_t, 3>{1, 1, 1},
-          "frames behind a rejected request were dropped");
+  require(events() == std::array<uint32_t, 3>{1, 1, 1}, "frames behind a rejected request were dropped");
 
   const auto second = protocol::peer::serialize(request(2));
   const size_t half = second.size() / 2;
   read = rejected;
   read.insert(read.end(), second.begin(), second.begin() + half);
-  require(loop.receive(read) &&
-              loop.receive(std::span<const uint8_t>(second).subspan(half)),
+  require(loop.receive(read) && loop.receive(std::span<const uint8_t>(second).subspan(half)),
           "cut frame behind a rejected request closed the connection");
   runUntilIdle(loop);
   require(events() == std::array<uint32_t, 3>{2, 2, 1} && loop.engineHealthy(),
           "cut frame behind a rejected request was not reassembled");
 }
 
-void testCapacityFailureHasOneTerminalFrame() {
+TEST(CapacityFailureHasOneTerminalFrame) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config, {.pages = 4, .extentPages = 1, .runwayPages = 1});
@@ -457,8 +408,7 @@ void testCapacityFailureHasOneTerminalFrame() {
   fixture.storage.budgetPages = 1;
 
   loop.announceReady(protocol::peer::kTestReady);
-  require(loop.receive(protocol::peer::serialize(request(3))),
-          "capacity request wire failed");
+  require(loop.receive(protocol::peer::serialize(request(3))), "capacity request wire failed");
   runUntilIdle(loop);
 
   uint32_t capacity = 0;
@@ -467,20 +417,16 @@ void testCapacityFailureHasOneTerminalFrame() {
   for (const protocol::EngineEvent &message : fixture.events()) {
     if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
       ++errors;
-      capacity += error->failureClass == protocol::FailureClass::RequestError &&
-                  !error->retryable &&
-                  error->code ==
-                      laneOutcomeWire(LaneOutcome::CapacityExhausted).code;
+      capacity += error->failureClass == protocol::FailureClass::RequestError && !error->retryable &&
+                  error->code == laneOutcomeWire(LaneOutcome::CapacityExhausted).code;
     }
     done += std::holds_alternative<protocol::DoneEvent>(message);
   }
-  require(capacity == 1 && errors == 1 && done == 0,
-          "capacity failure emitted more than one terminal frame");
-  require(loop.engineHealthy(),
-          "request-scoped capacity failure made the engine unhealthy");
+  require(capacity == 1 && errors == 1 && done == 0, "capacity failure emitted more than one terminal frame");
+  require(loop.engineHealthy(), "request-scoped capacity failure made the engine unhealthy");
 }
 
-void testCommandWatchdogAndPendingHealthWake() {
+TEST(CommandWatchdogAndPendingHealthWake) {
   metal::CommandWatchdog generations(120.0);
   generations.start(1, 0.0);
   generations.complete(1);
@@ -535,15 +481,13 @@ void testCommandWatchdogAndPendingHealthWake() {
       uint32_t errors = 0;
       for (const auto &message : fixture.events()) {
         if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-          require(error->requestId == 0 &&
-                      error->failureClass == protocol::FailureClass::EngineUnhealthy &&
+          require(error->requestId == 0 && error->failureClass == protocol::FailureClass::EngineUnhealthy &&
                       error->code == "metal_execution_failed",
                   "watchdog timeout lost structured engine failure");
           ++errors;
         }
       }
-      require(errors == 1 && loop.connectionMustClose() &&
-                  loop.commandInFlight() && !idle(loop),
+      require(errors == 1 && loop.connectionMustClose() && loop.commandInFlight() && !idle(loop),
               "watchdog released command ownership or emitted duplicate failures");
     }
   }
@@ -554,24 +498,21 @@ void testCommandWatchdogAndPendingHealthWake() {
           "fully idle engine retained a polling wake");
 }
 
-void testDuplicateLiveRequestClosesWithoutAmbiguousError() {
+TEST(DuplicateLiveRequestClosesWithoutAmbiguousError) {
   for (bool malformed : {false, true}) {
     protocol::ProtocolLimits limits;
     limits.maxLogicalOutputTokens = 1;
     LoopFixture fixture({}, {}, limits);
     engine::NativeRuntime &loop = fixture.loop;
     loop.announceReady(protocol::peer::kTestReady);
-    require(loop.receive(protocol::peer::serialize(request(1))) && loop.tick(),
-            "live duplicate fixture did not start");
-    require(!loop.receive(
-                protocol::peer::serialize(request(1, malformed ? 2 : 1))) &&
-                loop.connectionMustClose() && loop.statusSnapshot().submitted == 1,
+    require(loop.receive(protocol::peer::serialize(request(1))) && loop.tick(), "live duplicate fixture did not start");
+    require(!loop.receive(protocol::peer::serialize(request(1, malformed ? 2 : 1))) && loop.connectionMustClose() &&
+                loop.statusSnapshot().submitted == 1,
             "duplicate live request was accepted");
     uint32_t errors = 0;
     for (const auto &message : fixture.events()) {
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        require(error->requestId == 0 &&
-                    error->failureClass == protocol::FailureClass::ProtocolFatal,
+        require(error->requestId == 0 && error->failureClass == protocol::FailureClass::ProtocolFatal,
                 "duplicate id produced an ambiguous error for the active request");
         ++errors;
       }
@@ -582,19 +523,17 @@ void testDuplicateLiveRequestClosesWithoutAmbiguousError() {
 
 // A cancel and a new request for the same id in one input start the new request while the engine still holds the
 // cancelled one's finished entry.
-void testCancelledIdIsReusableInTheSameInput() {
+TEST(CancelledIdIsReusableInTheSameInput) {
   LoopFixture fixture;
   engine::NativeRuntime &loop = fixture.loop;
   loop.announceReady(protocol::peer::kTestReady);
-  require(loop.receive(protocol::peer::serialize(request(7, 4))) &&
-              loop.tick() && loop.tick() && !loop.commandInFlight(),
+  require(loop.receive(protocol::peer::serialize(request(7, 4))) && loop.tick() && loop.tick() &&
+              !loop.commandInFlight(),
           "the first request did not start");
-  std::vector<uint8_t> input =
-      protocol::peer::serialize(protocol::CancelFrame{7});
+  std::vector<uint8_t> input = protocol::peer::serialize(protocol::CancelFrame{7});
   const std::vector<uint8_t> again = protocol::peer::serialize(request(7));
   input.insert(input.end(), again.begin(), again.end());
-  require(loop.receive(input),
-          "a cancel and a request for one id closed the connection");
+  require(loop.receive(input), "a cancel and a request for one id closed the connection");
   runUntilIdle(loop);
   std::vector<EngineFinishReason> done;
   uint32_t errors = 0;
@@ -604,31 +543,27 @@ void testCancelledIdIsReusableInTheSameInput() {
     errors += std::holds_alternative<protocol::ErrorEvent>(message);
   }
   require(errors == 0 &&
-              done == std::vector<EngineFinishReason>{
-                          EngineFinishReason::Cancelled,
-                          EngineFinishReason::Stop},
+              done == std::vector<EngineFinishReason>{EngineFinishReason::Cancelled, EngineFinishReason::Stop},
           "a cancelled id was not reusable in the same input");
 }
 
-void testControlFailureUsesExecutionBoundary() {
+TEST(ControlFailureUsesExecutionBoundary) {
   for (bool metalFailure : {false, true}) {
     LoopFixture fixture;
     engine::NativeRuntime &loop = fixture.loop;
     loop.announceReady(protocol::peer::kTestReady);
-    require(loop.runControl([] { return true; }) && loop.engineHealthy(),
-            "ordinary deferred control work failed");
+    require(loop.runControl([] { return true; }) && loop.engineHealthy(), "ordinary deferred control work failed");
     require(!loop.runControl([&]() -> bool {
-              if (metalFailure)
-                throw metal::MetalBackendError("control test");
-              throw std::runtime_error("control test");
-            }), "failed control work requested another retry");
+      if (metalFailure)
+        throw metal::MetalBackendError("control test");
+      throw std::runtime_error("control test");
+    }),
+            "failed control work requested another retry");
     uint32_t errors = 0;
     for (const auto &message : fixture.events()) {
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        require(error->requestId == 0 &&
-                    error->failureClass == protocol::FailureClass::EngineUnhealthy &&
-                    error->code == (metalFailure ? "metal_execution_failed"
-                                                : "engine_execution_failed"),
+        require(error->requestId == 0 && error->failureClass == protocol::FailureClass::EngineUnhealthy &&
+                    error->code == (metalFailure ? "metal_execution_failed" : "engine_execution_failed"),
                 "control exception lost structured failure classification");
         ++errors;
       }
@@ -640,7 +575,7 @@ void testControlFailureUsesExecutionBoundary() {
 
 // A frame whose handling throws stops the engine as tick() does: one EngineUnhealthy event, a Metal failure named and
 // counted.
-void testFrameFailureUsesExecutionBoundary() {
+TEST(FrameFailureUsesExecutionBoundary) {
   enum class Thrown { Standard, Metal, Foreign };
   for (const Thrown thrown : {Thrown::Standard, Thrown::Metal, Thrown::Foreign}) {
     LoopFixture fixture({}, {.pages = 8});
@@ -653,18 +588,14 @@ void testFrameFailureUsesExecutionBoundary() {
       throw 42;
     };
     loop.announceReady(protocol::peer::kTestReady);
-    require(!loop.receive(protocol::peer::serialize(
-                protocol::StatusRequestFrame{77})) &&
-                !loop.engineHealthy() && loop.connectionMustClose(),
+    require(!loop.receive(protocol::peer::serialize(protocol::StatusRequestFrame{77})) && !loop.engineHealthy() &&
+                loop.connectionMustClose(),
             "a failed status frame did not stop the engine");
     uint32_t errors = 0;
     for (const auto &message : fixture.events()) {
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        require(error->requestId == 0 &&
-                    error->failureClass == protocol::FailureClass::EngineUnhealthy &&
-                    error->code == (thrown == Thrown::Metal
-                                        ? "metal_execution_failed"
-                                        : "engine_execution_failed"),
+        require(error->requestId == 0 && error->failureClass == protocol::FailureClass::EngineUnhealthy &&
+                    error->code == (thrown == Thrown::Metal ? "metal_execution_failed" : "engine_execution_failed"),
                 "a frame exception lost its engine failure classification");
         ++errors;
       }
@@ -675,7 +606,7 @@ void testFrameFailureUsesExecutionBoundary() {
 }
 
 // The loop checks its protocol limits once, when it is built; the codec and the parser rely on them.
-void testInvalidLimitsAreRejectedAtConstruction() {
+TEST(InvalidLimitsAreRejectedAtConstruction) {
   protocol::ProtocolLimits limits;
   limits.maxMaskWords = 0;
   rejects([&] { LoopFixture fixture({}, {.pages = 8}, limits); }, "limit_exceeded",
@@ -683,50 +614,48 @@ void testInvalidLimitsAreRejectedAtConstruction() {
 }
 
 // The loop refuses a config without the weights the bootstrap always gives it.
-void testLoopNeedsItsComponents() {
+TEST(LoopNeedsItsComponents) {
   test::TestKvStorage storage(8, 4096, 4);
   KvPool pool(storage, 8);
   engine::Cache cache(pool, nullptr, nullptr);
   Executor executor;
   NativeLoopConfig config{.engine = test::engineConfig()};
-  rejects([&] {
-    engine::NativeRuntime(std::move(config), cache, executor, [](std::span<const uint8_t>) {},
-                          protocol::ProtocolLimits{});
-  }, "the native engine loop lacks a component it needs", "a loop without its weights was built");
+  rejects(
+      [&] {
+        engine::NativeRuntime(
+            std::move(config), cache, executor, [](std::span<const uint8_t>) {}, protocol::ProtocolLimits{});
+      },
+      "the native engine loop lacks a component it needs", "a loop without its weights was built");
 }
 
 // The loop refuses an empty status source.
-void testStatusNeedsASource() {
+TEST(StatusNeedsASource) {
   test::TestKvStorage storage(8, 4096, 4);
   KvPool pool(storage, 8);
   engine::Cache cache(pool, nullptr, nullptr);
   Executor executor;
   Weights weights;
   engine::NativeRuntime loop(
-      {.engine = test::engineConfig(
-           {.weights = WeightResidencyConfig{.weights = &weights, .admit = test::admitAll}})},
+      {.engine = test::engineConfig({.weights = WeightResidencyConfig{.weights = &weights, .admit = test::admitAll}})},
       cache, executor, [](std::span<const uint8_t>) {}, protocol::ProtocolLimits{});
   rejects([&] { loop.serveStatus({}); }, "no status source", "an empty status source was connected");
 }
 
-// An exception while the engine admits a request is engine-fatal: nothing
-// below the engine rolls back, and the loop reports it once.
-void testAdmissionExceptionStopsTheEngineOnce() {
+// An exception while the engine admits a request is engine-fatal: nothing below the engine rolls back, and the loop
+// reports it once.
+TEST(AdmissionExceptionStopsTheEngineOnce) {
   LoopFixture fixture;
   engine::NativeRuntime &loop = fixture.loop;
   fixture.executor.beginObserver = [] { throw std::runtime_error("begin failed"); };
   loop.announceReady(protocol::peer::kTestReady);
-  require(loop.receive(protocol::peer::serialize(request(1))),
-          "admission fixture was refused");
+  require(loop.receive(protocol::peer::serialize(request(1))), "admission fixture was refused");
   require(!loop.tick() && !loop.engineHealthy() && loop.connectionMustClose(),
           "an admission exception did not stop the engine");
   uint32_t errors = 0;
   for (const auto &message : fixture.events()) {
     if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-      require(error->requestId == 0 &&
-                  error->failureClass == protocol::FailureClass::EngineUnhealthy &&
-                  error->code == "engine_execution_failed" &&
-                  error->message == "begin failed",
+      require(error->requestId == 0 && error->failureClass == protocol::FailureClass::EngineUnhealthy &&
+                  error->code == "engine_execution_failed" && error->message == "begin failed",
               "an admission exception lost its engine failure");
       ++errors;
     }
@@ -734,26 +663,23 @@ void testAdmissionExceptionStopsTheEngineOnce() {
   require(errors == 1, "an admission exception was reported more than once");
 }
 
-// A failed output write closes the connection without failing the engine:
-// the transport decides whether the peer closed or the write failed.
-void testOutputFailureClosesTheConnection() {
+// A failed output write closes the connection without failing the engine: the transport decides whether the peer closed
+// or the write failed.
+TEST(OutputFailureClosesTheConnection) {
   LoopFixture fixture({}, {.pages = 8});
   engine::NativeRuntime &loop = fixture.loop;
   loop.announceReady(protocol::peer::kTestReady);
-  fixture.writeFailure = std::system_error(EPIPE, std::generic_category(),
-                                           "write(native output)");
-  require(!loop.receive(protocol::peer::serialize(protocol::StatusRequestFrame{77})) &&
-              loop.connectionMustClose() && loop.engineHealthy() &&
-              loop.engineFailure().empty(),
+  fixture.writeFailure = std::system_error(EPIPE, std::generic_category(), "write(native output)");
+  require(!loop.receive(protocol::peer::serialize(protocol::StatusRequestFrame{77})) && loop.connectionMustClose() &&
+              loop.engineHealthy() && loop.engineFailure().empty(),
           "a failed output write failed the engine");
 }
 
-// A Ready the connection cannot carry fails the start, which serve-native
-// reports before it exits, instead of counting as announced.
-void testReadyThatCannotBeSentThrows() {
+// A Ready the connection cannot carry fails the start, which serve-native reports before it exits, instead of counting
+// as announced.
+TEST(ReadyThatCannotBeSentThrows) {
   LoopFixture fixture({}, {.pages = 8});
-  fixture.writeFailure = std::system_error(EPIPE, std::generic_category(),
-                                           "write(native output)");
+  fixture.writeFailure = std::system_error(EPIPE, std::generic_category(), "write(native output)");
   try {
     fixture.loop.announceReady(protocol::peer::kTestReady);
   } catch (const std::runtime_error &) {
@@ -762,9 +688,9 @@ void testReadyThatCannotBeSentThrows() {
   throw std::runtime_error("a Ready that was not sent counted as announced");
 }
 
-// Every path that stops the engine keeps its reason for the exit log, not
-// only the ones that report through engineError().
-void testEngineFailureNamesItsReason() {
+// Every path that stops the engine keeps its reason for the exit log, not only the ones that report through
+// engineError().
+TEST(EngineFailureNamesItsReason) {
   {
     LoopFixture fixture({}, {.pages = 8});
     engine::NativeRuntime &loop = fixture.loop;
@@ -772,30 +698,24 @@ void testEngineFailureNamesItsReason() {
     const auto frame = protocol::peer::serialize(request(1));
     // A header and one payload byte: the parser's first allocation is the payload buffer, and it fails.
     allocationFailureAfter = 0;
-    const bool received = loop.receive(std::span<const uint8_t>(
-        frame.data(), protocol::kFrameHeaderBytes + 1));
+    const bool received = loop.receive(std::span<const uint8_t>(frame.data(), protocol::kFrameHeaderBytes + 1));
     allocationFailureAfter = -1;
     uint32_t errors = 0;
     for (const auto &message : fixture.events()) {
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        require(error->failureClass ==
-                        protocol::FailureClass::EngineUnhealthy &&
-                    error->code == "allocation_failure",
+        require(error->failureClass == protocol::FailureClass::EngineUnhealthy && error->code == "allocation_failure",
                 "an inbound allocation failure lost its classification");
         ++errors;
       }
     }
-    require(!received && errors == 1 && !loop.engineHealthy() &&
-                loop.connectionMustClose(),
+    require(!received && errors == 1 && !loop.engineHealthy() && loop.connectionMustClose(),
             "an inbound allocation failure did not stop the engine");
-    require(loop.engineFailure() ==
-                "allocation_failure: allocation failed while receiving frame "
-                "payload",
+    require(loop.engineFailure() == "allocation_failure: allocation failed while receiving frame payload",
             "an inbound allocation failure left the engine failure unnamed");
   }
 }
 
-void testOutOfVocabularyTokensStayRequestScoped() {
+TEST(OutOfVocabularyTokensStayRequestScoped) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.vocabularySize = 128;
@@ -810,13 +730,11 @@ void testOutOfVocabularyTokensStayRequestScoped() {
   invalid.push_back(scoreRequest(9, 65));
   invalid.back().scoreTokens.back() = 128;
   for (const protocol::RequestFrame &frame : invalid) {
-    require(loop.receive(protocol::peer::serialize(frame)),
-            "out-of-vocabulary token closed the native connection");
+    require(loop.receive(protocol::peer::serialize(frame)), "out-of-vocabulary token closed the native connection");
   }
   auto valid = request(1);
   valid.promptTokens.back() = 127;
-  require(loop.receive(protocol::peer::serialize(valid)),
-          "valid request after invalid tokens was rejected");
+  require(loop.receive(protocol::peer::serialize(valid)), "valid request after invalid tokens was rejected");
   runUntilIdle(loop);
   uint32_t errors = 0, done = 0;
   for (const auto &message : fixture.events()) {
@@ -828,13 +746,12 @@ void testOutOfVocabularyTokensStayRequestScoped() {
     }
     done += std::holds_alternative<protocol::DoneEvent>(message);
   }
-  require(errors == invalid.size() && done == 1 && loop.engineHealthy() &&
-              loop.statusSnapshot().submitted == 1,
+  require(errors == invalid.size() && done == 1 && loop.engineHealthy() && loop.statusSnapshot().submitted == 1,
           "invalid tokens reached admission or prevented subsequent completion");
 }
 
 // The loop announces the Ready its start built (engine::readyEventFor), every field as given, once.
-void testAnnounceReadySendsTheReadyItIsGiven() {
+TEST(AnnounceReadySendsTheReadyItIsGiven) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -843,17 +760,15 @@ void testAnnounceReadySendsTheReadyItIsGiven() {
   const auto announced = fixture.events();
   require(announced.size() == 1 && announced.front() == protocol::EngineEvent{ready},
           "announceReady did not send exactly the Ready it was given");
-  rejects([&] { fixture.loop.announceReady(ready); }, "ready was already announced",
-          "a second Ready was announced");
+  rejects([&] { fixture.loop.announceReady(ready); }, "ready was already announced", "a second Ready was announced");
 }
 
-// Without vision, or past the server's per-image patch cap, an image request
-// fails by itself and the engine keeps serving.
-void testImageRequestBeyondVisionStaysRequestScoped() {
+// Without vision, or past the server's per-image patch cap, an image request fails by itself and the engine keeps
+// serving.
+TEST(ImageRequestBeyondVisionStaysRequestScoped) {
   // The image below has 64 patches.
   const std::pair<uint32_t, std::string_view> cases[] = {
-      {0, "this model is serving without vision"},
-      {32, "image has more patches than the server's pixel cap allows"}};
+      {0, "this model is serving without vision"}, {32, "image has more patches than the server's pixel cap allows"}};
   for (const auto &[maxImagePatches, expected] : cases) {
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
@@ -864,31 +779,27 @@ void testImageRequestBeyondVisionStaysRequestScoped() {
     auto image = request(9);
     image.imageSpans = {{8, 16, 8, 8, 1, 2}};
     for (const protocol::RequestFrame &frame : {image, request(1)}) {
-      require(loop.receive(protocol::peer::serialize(frame)),
-              "image request closed the native connection");
+      require(loop.receive(protocol::peer::serialize(frame)), "image request closed the native connection");
     }
     runUntilIdle(loop);
     uint32_t errors = 0, done = 0;
     for (const auto &message : fixture.events()) {
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
         require(error->requestId == 9 && error->code == "invalid_request" &&
-                    error->failureClass ==
-                        protocol::FailureClass::RequestError &&
-                    error->message == expected,
+                    error->failureClass == protocol::FailureClass::RequestError && error->message == expected,
                 "image request did not produce its own vision error");
         ++errors;
       }
       done += std::holds_alternative<protocol::DoneEvent>(message);
     }
-    require(errors == 1 && done == 1 && loop.engineHealthy() &&
-                loop.statusSnapshot().submitted == 1,
+    require(errors == 1 && done == 1 && loop.engineHealthy() && loop.statusSnapshot().submitted == 1,
             "image request reached admission or stopped the engine");
   }
 }
 
 // The loop asks for the pixels of the image a start encodes and starts once they come. Pixels of another size fail the
 // request alone; those of a request that ended are let go.
-void testTheLoopAsksForAnImagesPixels() {
+TEST(TheLoopAsksForAnImagesPixels) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -937,14 +848,14 @@ void testTheLoopAsksForAnImagesPixels() {
   runUntilIdle(loop);
   const std::optional<protocol::EngineEvent> refused = ended(10);
   require(refused && std::holds_alternative<protocol::ErrorEvent>(*refused) &&
-              std::get<protocol::ErrorEvent>(*refused).code == "invalid_image_pixels" &&
-              loop.engineHealthy() && loop.statusSnapshot().submitted == 2,
+              std::get<protocol::ErrorEvent>(*refused).code == "invalid_image_pixels" && loop.engineHealthy() &&
+              loop.statusSnapshot().submitted == 2,
           "pixels of another size did not fail their request alone");
 }
 
 // A step that retains every row and adds the terminal anchor fits one TokensEvent at the wire limit the production
 // binary derives; an event that cannot be encoded is an engine error.
-void testStepTokensFitTheWire() {
+TEST(StepTokensFitTheWire) {
   for (uint32_t limit : {model::ExecutionLimits::maximumStepTokens, 1U}) {
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
@@ -956,9 +867,7 @@ void testStepTokensFitTheWire() {
     executor.decodeTokens = model::ExecutionLimits::maximumStepTokens;
 
     loop.announceReady(protocol::peer::kTestReady);
-    require(loop.receive(
-                protocol::peer::serialize(request(5, executor.decodeTokens))),
-            "step request wire failed");
+    require(loop.receive(protocol::peer::serialize(request(5, executor.decodeTokens))), "step request wire failed");
     runUntilIdle(loop);
 
     uint32_t streamed = 0;
@@ -970,18 +879,15 @@ void testStepTokensFitTheWire() {
       } else if (const auto *done = std::get_if<protocol::DoneEvent>(&message)) {
         completion = done->completionTokens;
       } else if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        encodeErrors += error->code == "protocol_encode_failed" &&
-                        error->failureClass ==
-                            protocol::FailureClass::EngineUnhealthy;
+        encodeErrors +=
+            error->code == "protocol_encode_failed" && error->failureClass == protocol::FailureClass::EngineUnhealthy;
       }
     }
     if (limit >= executor.decodeTokens) {
-      require(streamed == executor.decodeTokens && completion == streamed &&
-                  !encodeErrors && loop.engineHealthy(),
+      require(streamed == executor.decodeTokens && completion == streamed && !encodeErrors && loop.engineHealthy(),
               "a full step with its terminal anchor did not fit one event");
     } else {
-      require(!streamed && !completion && encodeErrors == 1 && !loop.engineHealthy() &&
-                  loop.connectionMustClose(),
+      require(!streamed && !completion && encodeErrors == 1 && !loop.engineHealthy() && loop.connectionMustClose(),
               "an unencodable event was not reported as an engine error");
       require(loop.engineFailure().starts_with("protocol_encode_failed: "),
               "an unencodable event left the engine failure unnamed");
@@ -989,14 +895,13 @@ void testStepTokensFitTheWire() {
   }
 }
 
-void testScoreRequestCompletesAfterFullPrompt() {
+TEST(ScoreRequestCompletesAfterFullPrompt) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 8192;
   LoopFixture fixture(config, {.pages = 512});
   engine::NativeRuntime &loop = fixture.loop;
   loop.announceReady(protocol::peer::kTestReady);
-  require(loop.receive(protocol::peer::serialize(scoreRequest(9, 3000))),
-          "score request failed");
+  require(loop.receive(protocol::peer::serialize(scoreRequest(9, 3000))), "score request failed");
   runUntilIdle(loop);
 
   uint32_t tokensEvents = 0;
@@ -1014,15 +919,13 @@ void testScoreRequestCompletesAfterFullPrompt() {
       require(done->score.optionLogits[0] == 0.5f && done->score.optionLogits[1] == 1.5f &&
                   done->score.optionLogits[2] == 2.5f,
               "score done logits are not in request order");
-      require(done->reason == EngineFinishReason::Stop,
-              "score done reason is not stop");
+      require(done->reason == EngineFinishReason::Stop, "score done reason is not stop");
     }
   }
-  require(doneCount == 1 && tokensEvents == 0,
-          "score request did not complete without generating tokens");
+  require(doneCount == 1 && tokensEvents == 0, "score request did not complete without generating tokens");
 }
 
-void testCancelledScoreReturnsEmptyLogits() {
+TEST(CancelledScoreReturnsEmptyLogits) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -1030,12 +933,10 @@ void testCancelledScoreReturnsEmptyLogits() {
   Executor &executor = fixture.executor;
   const auto commandReady = executor.holdCommands();
   loop.announceReady(protocol::peer::kTestReady);
-  require(loop.receive(protocol::peer::serialize(scoreRequest(11, 65))),
-          "cancel-score request failed");
+  require(loop.receive(protocol::peer::serialize(scoreRequest(11, 65))), "cancel-score request failed");
   require(loop.tick() && loop.commandInFlight(), "score prefill was not held");
   protocol::CancelFrame cancel{11};
-  require(loop.receive(protocol::peer::serialize(cancel)),
-          "score cancel failed");
+  require(loop.receive(protocol::peer::serialize(cancel)), "score cancel failed");
   *commandReady = true;
   runUntilIdle(loop);
 
@@ -1043,10 +944,8 @@ void testCancelledScoreReturnsEmptyLogits() {
   for (const protocol::EngineEvent &message : fixture.events()) {
     if (const auto *done = std::get_if<protocol::DoneEvent>(&message)) {
       ++doneCount;
-      require(done->reason == EngineFinishReason::Cancelled,
-              "cancelled score did not report Cancelled");
-      require(done->score.optionLogits.empty(),
-              "cancelled score returned logits");
+      require(done->reason == EngineFinishReason::Cancelled, "cancelled score did not report Cancelled");
+      require(done->score.optionLogits.empty(), "cancelled score returned logits");
       require(done->completionTokens == 0, "cancelled score emitted tokens");
     }
   }
@@ -1055,7 +954,7 @@ void testCancelledScoreReturnsEmptyLogits() {
 
 // A request its deadline ends counts as timed out, whether the engine meets the deadline or the server cancels at or
 // after it. A cancel before the deadline is a cancel.
-void testADeadlineEndIsCountedTimedOut() {
+TEST(ADeadlineEndIsCountedTimedOut) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -1099,7 +998,7 @@ void testADeadlineEndIsCountedTimedOut() {
 
 // The server's cancel at its own deadline counts as timed out whatever time passes between the two clock reads on each
 // side, each of which takes `server` or `engine` ms of one true time.
-void testACancelAtTheServersDeadlineIsATimeout() {
+TEST(ACancelAtTheServersDeadlineIsATimeout) {
   for (const auto &[server, engine] : {std::pair{0.0, 0.0}, {0.5, 7.0}, {7.0, 0.5}}) {
     auto now = std::make_shared<double>(100.0);
     engine::NativeLoopConfig config;
@@ -1128,7 +1027,7 @@ void testACancelAtTheServersDeadlineIsATimeout() {
 }
 
 // A Stop frame ends a request that still has output budget left with one Done reporting Stop, counted completed.
-void testStopFrameEndsTheRequestAsStopped() {
+TEST(StopFrameEndsTheRequestAsStopped) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -1163,9 +1062,9 @@ void testStopFrameEndsTheRequestAsStopped() {
           "a stopped request did not end with one Done, counted completed");
 }
 
-// A request's prefill time runs from when the engine starts it, even when
-// its clock reads zero then, not from its arrival.
-void testPrefillTimeCountsFromTheStart() {
+// A request's prefill time runs from when the engine starts it, even when its clock reads zero then, not from its
+// arrival.
+TEST(PrefillTimeCountsFromTheStart) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -1174,8 +1073,7 @@ void testPrefillTimeCountsFromTheStart() {
   fixture.monotonic = -2.0;
   require(loop.receive(protocol::peer::serialize(request(1))), "request wire failed");
   fixture.monotonic = 0.0;
-  require(loop.tick() && loop.statusSnapshot().submitted == 1 && loop.commandInFlight(),
-          "the request did not start");
+  require(loop.tick() && loop.statusSnapshot().submitted == 1 && loop.commandInFlight(), "the request did not start");
   fixture.monotonic = 3.0;
   runUntilIdle(loop);
   std::optional<protocol::DoneEvent> done;
@@ -1216,17 +1114,14 @@ ScoreBesideChat runScoreBesideChat(bool invalidScore) {
 
   // Whole KV pages, so the last chunk publishes the final block, and the chat's 65 rows join the page that is left
   // (Scheduler::planPrefill): the score's last step shares its command.
-  auto scored = scoreRequest(
-      21, model::ExecutionLimits::prefillTokenBudget + KvCache::pageTokens);
+  auto scored = scoreRequest(21, model::ExecutionLimits::prefillTokenBudget + KvCache::pageTokens);
   for (uint32_t index = 0; index < scored.promptTokens.size(); ++index)
     scored.promptTokens[index] = 1000 + index;
-  require(loop.receive(protocol::peer::serialize(scored)),
-          "score request wire failed");
+  require(loop.receive(protocol::peer::serialize(scored)), "score request wire failed");
   for (uint32_t step = 0; step < 32 && !executor.prefillChunks.contains(21); ++step)
     static_cast<void>(loop.tick());
   require(executor.prefillChunks.contains(21), "the score's first chunk did not run");
-  require(loop.receive(protocol::peer::serialize(request(22))),
-          "batched chat request wire failed");
+  require(loop.receive(protocol::peer::serialize(request(22))), "batched chat request wire failed");
   runUntilIdle(loop);
 
   ScoreBesideChat result;
@@ -1236,8 +1131,7 @@ ScoreBesideChat runScoreBesideChat(bool invalidScore) {
   result.scoreChunks = executor.prefillChunks[21];
   result.widestBatch = std::ranges::max(executor.prefillWidths);
 
-  require(loop.receive(protocol::peer::serialize(request(23))),
-          "post-batch request wire failed");
+  require(loop.receive(protocol::peer::serialize(request(23))), "post-batch request wire failed");
   runUntilIdle(loop);
 
   for (const protocol::EngineEvent &message : fixture.events()) {
@@ -1245,10 +1139,8 @@ ScoreBesideChat runScoreBesideChat(bool invalidScore) {
       ++result.failures;
       result.failedRequest = error->requestId;
       result.failureCode = error->code;
-      result.requestScoped =
-          error->failureClass == protocol::FailureClass::RequestError;
-    } else if (const auto *emitted =
-                   std::get_if<protocol::TokensEvent>(&message)) {
+      result.requestScoped = error->failureClass == protocol::FailureClass::RequestError;
+    } else if (const auto *emitted = std::get_if<protocol::TokensEvent>(&message)) {
       result.scoreEmittedTokens |= emitted->requestId == 21;
       result.tokens += static_cast<uint32_t>(emitted->tokens.size());
     } else if (const auto *done = std::get_if<protocol::DoneEvent>(&message)) {
@@ -1259,50 +1151,35 @@ ScoreBesideChat runScoreBesideChat(bool invalidScore) {
   return result;
 }
 
-void testInvalidScoreFailsOneRequestAndKeepsTheBatch() {
+TEST(InvalidScoreFailsOneRequestAndKeepsTheBatch) {
   const ScoreBesideChat healthy = runScoreBesideChat(false);
   const ScoreBesideChat failed = runScoreBesideChat(true);
 
-  require(healthy.widestBatch == 2 && failed.widestBatch == 2,
-          "the score and the chat never shared one batch");
+  require(healthy.widestBatch == 2 && failed.widestBatch == 2, "the score and the chat never shared one batch");
   require(healthy.scoreChunks >= 2 && failed.scoreChunks >= 2,
           "the score prefill never chunked, so nothing isolates its last step");
-  require(healthy.failures == 0 && healthy.completions == 3 &&
-              !healthy.scoreEmittedTokens,
+  require(healthy.failures == 0 && healthy.completions == 3 && !healthy.scoreEmittedTokens,
           "the baseline score batch did not complete cleanly");
 
   require(failed.healthy, "a non-finite score logit took the whole engine down");
-  require(failed.failures == 1 && failed.requestScoped &&
-              failed.failedRequest == 21 &&
+  require(failed.failures == 1 && failed.requestScoped && failed.failedRequest == 21 &&
               failed.failureCode == "model_result_invalid",
           "the non-finite score logit was not a per-request failure");
-  require(!failed.scoreCompleted && !failed.scoreEmittedTokens,
-          "the failed score still produced a result");
+  require(!failed.scoreCompleted && !failed.scoreEmittedTokens, "the failed score still produced a result");
   require(failed.completions == 2 && failed.tokens == healthy.tokens,
           "the failed score took its batch partner or the next request along");
   require(failed.slotsReleased, "the failed score kept its model slot");
-  // Chunks before the failing one keep their blocks, exactly as they do for a
-  // cancelled request. Only the failed step must publish nothing.
-  require(failed.publishedBlocks + 1 == healthy.publishedBlocks,
-          "the failed step published its KV block");
+  // Chunks before the failing one keep their blocks, exactly as they do for a cancelled request. Only the failed step
+  // must publish nothing.
+  require(failed.publishedBlocks + 1 == healthy.publishedBlocks, "the failed step published its KV block");
 }
 
 // Only a response to the pending mask request, with one row of the configured width, reaches the model. Any other fails
 // that request alone, and one that arrives after the request ended is ignored.
-void testConstrainedMaskExchange() {
-  enum class Reply {
-    Valid,
-    WrongMaskId,
-    WrongWordCount,
-    EmptyRow,
-    Malformed,
-    AfterCancel,
-    AfterTimeout
-  };
-  for (Reply reply :
-       {Reply::Valid, Reply::WrongMaskId, Reply::WrongWordCount,
-        Reply::EmptyRow, Reply::Malformed, Reply::AfterCancel,
-        Reply::AfterTimeout}) {
+TEST(ConstrainedMaskExchange) {
+  enum class Reply { Valid, WrongMaskId, WrongWordCount, EmptyRow, Malformed, AfterCancel, AfterTimeout };
+  for (Reply reply : {Reply::Valid, Reply::WrongMaskId, Reply::WrongWordCount, Reply::EmptyRow, Reply::Malformed,
+                      Reply::AfterCancel, Reply::AfterTimeout}) {
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
     // Three mask words per token; the prompt's tokens stay in vocabulary.
@@ -1313,8 +1190,7 @@ void testConstrainedMaskExchange() {
     double &now = fixture.monotonic;
     loop.announceReady(protocol::peer::kTestReady);
     const auto send = [&](const protocol::ClientMessage &message) {
-      require(loop.receive(protocol::peer::serialize(message)),
-              "mask exchange message closed the connection");
+      require(loop.receive(protocol::peer::serialize(message)), "mask exchange message closed the connection");
     };
     auto constrained = request(7);
     constrained.priority = RequestPriority::Background;
@@ -1329,8 +1205,8 @@ void testConstrainedMaskExchange() {
       if (const auto *event = std::get_if<protocol::MaskRequestEvent>(&message))
         asked = *event;
     }
-    require(asked && asked->requestId == 7 && asked->maskRequestId &&
-                asked->wordsPerMask == 3 && asked->simulationTokens.empty(),
+    require(asked && asked->requestId == 7 && asked->maskRequestId && asked->wordsPerMask == 3 &&
+                asked->simulationTokens.empty(),
             "constrained request did not ask for one initial mask row");
 
     protocol::MaskResponseFrame response{7, asked->maskRequestId, {1, 0, 0}, {}};
@@ -1352,14 +1228,13 @@ void testConstrainedMaskExchange() {
       // The frame claims one more mask word than it carries.
       auto wire = protocol::peer::serialize(response);
       ++wire[protocol::kFrameHeaderBytes + 16];
-      require(loop.receive(wire),
-              "malformed mask response closed the connection");
+      require(loop.receive(wire), "malformed mask response closed the connection");
     } else {
       send(response);
     }
     if (reply == Reply::Valid) {
-      // Drafting starts once the first token is selected: the first cycle
-      // asks for its verify mask, a row for each draft token and the anchor.
+      // Drafting starts once the first token is selected: the first cycle asks for its verify mask, a row for each
+      // draft token and the anchor.
       std::optional<protocol::MaskRequestEvent> verify;
       for (uint32_t step = 0; step < 32 && !verify; ++step) {
         static_cast<void>(loop.tick());
@@ -1369,8 +1244,7 @@ void testConstrainedMaskExchange() {
             verify = *event;
         }
       }
-      require(verify && verify->requestId == 7 && verify->wordsPerMask == 3 &&
-                  verify->simulationTokens.size() == 8,
+      require(verify && verify->requestId == 7 && verify->wordsPerMask == 3 && verify->simulationTokens.size() == 8,
               "the first constrained cycle did not ask for its verify mask");
       protocol::MaskResponseFrame rows{7, verify->maskRequestId, {}, {}};
       for (size_t row = 0; row <= verify->simulationTokens.size(); ++row)
@@ -1387,36 +1261,29 @@ void testConstrainedMaskExchange() {
       if (const auto *event = std::get_if<protocol::DoneEvent>(&message))
         done = event->reason;
       if (const auto *error = std::get_if<protocol::ErrorEvent>(&message)) {
-        require(error->requestId == 7 &&
-                    error->failureClass == protocol::FailureClass::RequestError,
+        require(error->requestId == 7 && error->failureClass == protocol::FailureClass::RequestError,
                 "mask response failure was not the request's own error");
         errors.push_back(error->code);
         errorMessage = error->message;
       }
       maskRequests += std::holds_alternative<protocol::MaskRequestEvent>(message);
     }
-    require(maskRequests == (reply == Reply::Valid ? 2U : 1U) && loop.engineHealthy() &&
-                !loop.connectionMustClose() && !executor.requests.contains(7),
+    require(maskRequests == (reply == Reply::Valid ? 2U : 1U) && loop.engineHealthy() && !loop.connectionMustClose() &&
+                !executor.requests.contains(7),
             "mask exchange stopped the engine or kept the request's slot");
     if (reply == Reply::Valid) {
-      require(done == EngineFinishReason::Stop && errors.empty() &&
-                  executor.providedMasks == 2,
+      require(done == EngineFinishReason::Stop && errors.empty() && executor.providedMasks == 2,
               "valid masks did not let the request finish");
     } else if (reply == Reply::AfterCancel) {
-      require(done == EngineFinishReason::Cancelled && errors.empty() &&
-                  executor.providedMasks == 0,
+      require(done == EngineFinishReason::Cancelled && errors.empty() && executor.providedMasks == 0,
               "mask response after cancellation was not ignored");
     } else if (reply == Reply::AfterTimeout) {
-      require(!done && errors == std::vector<std::string>{"mask_timeout"} &&
-                  executor.providedMasks == 0,
+      require(!done && errors == std::vector<std::string>{"mask_timeout"} && executor.providedMasks == 0,
               "mask response after its timeout was not ignored");
     } else {
-      require(!done &&
-                  errors == std::vector<std::string>{"invalid_mask_response"} &&
-                  executor.providedMasks == 0,
+      require(!done && errors == std::vector<std::string>{"invalid_mask_response"} && executor.providedMasks == 0,
               "mismatched mask response did not fail only its request");
-      require(reply != Reply::Malformed ||
-                  errorMessage.starts_with("invalid_payload_length: "),
+      require(reply != Reply::Malformed || errorMessage.starts_with("invalid_payload_length: "),
               "a malformed mask response lost its decoding issue");
     }
   }
@@ -1426,7 +1293,7 @@ void testConstrainedMaskExchange() {
 
 // The GPU share takes effect at Ready, after the warmup, and so does one a GpuShare frame sets before Ready, in its
 // place; a frame after Ready sets another at once, answered as a status request is.
-void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
+TEST(TheGpuShareTakesEffectAtReadyAndByItsFrame) {
   for (const bool frameBeforeReady : {false, true}) {
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
@@ -1455,47 +1322,4 @@ void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
             "the GPU share frame was not applied and answered");
     runUntilIdle(loop);
   }
-}
-
-std::span<const test::TestCase> wireTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testWireLifecycleAndCacheHit", testWireLifecycleAndCacheHit},
-      {"testSnapshotReportsLiveRequests", testSnapshotReportsLiveRequests},
-      {"testGenerationPromptBoundsTheReplayState", testGenerationPromptBoundsTheReplayState},
-      {"testCacheSaltAndDeduplicationCrossTheWire", testCacheSaltAndDeduplicationCrossTheWire},
-      {"testRequestFlagsReachTheModel", testRequestFlagsReachTheModel},
-      {"testTheHeadAndTheCallOpeningReachTheEngine", testTheHeadAndTheCallOpeningReachTheEngine},
-      {"testSamplingReachesTheModel", testSamplingReachesTheModel},
-      {"testPromptProgress", testPromptProgress},
-      {"testCapacityFailureHasOneTerminalFrame", testCapacityFailureHasOneTerminalFrame},
-      {"testFatalFramingClosesConnection", testFatalFramingClosesConnection},
-      {"testInvalidLimitsAreRejectedAtConstruction", testInvalidLimitsAreRejectedAtConstruction},
-      {"testLoopNeedsItsComponents", testLoopNeedsItsComponents},
-      {"testStatusNeedsASource", testStatusNeedsASource},
-      {"testRequestErrorKeepsFraming", testRequestErrorKeepsFraming},
-      {"testCommandWatchdogAndPendingHealthWake", testCommandWatchdogAndPendingHealthWake},
-      {"testDuplicateLiveRequestClosesWithoutAmbiguousError", testDuplicateLiveRequestClosesWithoutAmbiguousError},
-      {"testCancelledIdIsReusableInTheSameInput", testCancelledIdIsReusableInTheSameInput},
-      {"testControlFailureUsesExecutionBoundary", testControlFailureUsesExecutionBoundary},
-      {"testAdmissionExceptionStopsTheEngineOnce", testAdmissionExceptionStopsTheEngineOnce},
-      {"testFrameFailureUsesExecutionBoundary", testFrameFailureUsesExecutionBoundary},
-      {"testOutputFailureClosesTheConnection", testOutputFailureClosesTheConnection},
-      {"testReadyThatCannotBeSentThrows", testReadyThatCannotBeSentThrows},
-      {"testEngineFailureNamesItsReason", testEngineFailureNamesItsReason},
-      {"testOutOfVocabularyTokensStayRequestScoped", testOutOfVocabularyTokensStayRequestScoped},
-      {"testAnnounceReadySendsTheReadyItIsGiven", testAnnounceReadySendsTheReadyItIsGiven},
-      {"testImageRequestBeyondVisionStaysRequestScoped", testImageRequestBeyondVisionStaysRequestScoped},
-      {"testTheLoopAsksForAnImagesPixels", testTheLoopAsksForAnImagesPixels},
-      {"testStepTokensFitTheWire", testStepTokensFitTheWire},
-      {"testScoreRequestCompletesAfterFullPrompt", testScoreRequestCompletesAfterFullPrompt},
-      {"testCancelledScoreReturnsEmptyLogits", testCancelledScoreReturnsEmptyLogits},
-      {"testStopFrameEndsTheRequestAsStopped", testStopFrameEndsTheRequestAsStopped},
-      {"testADeadlineEndIsCountedTimedOut", testADeadlineEndIsCountedTimedOut},
-      {"testACancelAtTheServersDeadlineIsATimeout", testACancelAtTheServersDeadlineIsATimeout},
-      {"testPrefillTimeCountsFromTheStart", testPrefillTimeCountsFromTheStart},
-      {"testInvalidScoreFailsOneRequestAndKeepsTheBatch", testInvalidScoreFailsOneRequestAndKeepsTheBatch},
-      {"testConstrainedMaskExchange", testConstrainedMaskExchange},
-      {"testTheGpuShareTakesEffectAtReadyAndByItsFrame", testTheGpuShareTakesEffectAtReadyAndByItsFrame},
-  };
-  return kTests;
 }

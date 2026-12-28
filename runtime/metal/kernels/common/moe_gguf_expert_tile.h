@@ -3,14 +3,22 @@
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 
+// Where a column tile's rows lie, worked out once: row_at may load a row's route, too much for each step of the walk.
+template <class Row> struct MoeColumnRows {
+  Row row[GGUF_COLUMN_ROWS];
+};
 // noinline and row_at's by-value captures work around miscompiles under shader validation: wrong staged sums on Apple9,
 // zero row pointers in the down pass on Apple10 and 11.
-template <class Formats, class RowAt>
+template <bool SumScales, class Formats, class RowAt>
 __attribute__((noinline)) void moe_column_sums(Formats formats, RowAt row_at, uint rows, uint K, MoeGgufSegment s,
                                                uint column, threadgroup half2 *table,
                                                thread float (&sums)[GGUF_COLUMN_ROWS]) {
+  MoeColumnRows<decltype(row_at(0u))> x;
+#pragma unroll
+  for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row) x.row[row] = row_at(min(row, rows - 1));
   formats(s.format, [&](auto f) {
-    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS>(row_at, rows, K, s.w0, s.w1, s.meta, column, 0, K / 32, table, sums);
+    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS, SumScales>([x](uint row) { return x.row[row]; }, rows, K, s.w0,
+                                                              s.w1, s.meta, column, 0, K / 32, table, sums);
   });
 }
 
@@ -21,9 +29,12 @@ inline auto moe_tile_input_rows(uint live) {
   else return extents<int, Rows>{};
 }
 
+struct MoePlainSum {
+  static float value(float v) { return v; }
+};
 // Projection: 0 gate, 1 up, 2 down (metal/abi/MoE.h). Threadgroup (x, y) computes 64 columns of tile y, 32 a simdgroup;
-// store(o, v) must round the fp32 sum v to bf16.
-template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Store,
+// store(o, v) must round v, the fp32 sum's Epilogue::value, to bf16.
+template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Epilogue = MoePlainSum, class Store,
           class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -50,10 +61,10 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     });
     const uint K = p.input_size;
     float sums[GGUF_COLUMN_ROWS];
-    moe_column_sums(formats, [x, K](uint row) { return x + ulong(row) * K; }, tile.rows, K, s, origin + simd_lane, tl,
-                    sums);
+    moe_column_sums<false>(formats, [x, K](uint row) { return x + ulong(row) * K; }, tile.rows, K, s,
+                           origin + simd_lane, tl, sums);
     for (uint row = 0; row < tile.rows; ++row)
-      store(out + ulong(row) * p.output_size + origin + simd_lane, sums[row] * scale);
+      store(out + ulong(row) * p.output_size + origin + simd_lane, Epilogue::value(sums[row] * scale));
     return;
   }
   const auto run = [&](auto rows) {
@@ -66,7 +77,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     // A partial tile parks its sums in the stage, which the products no longer read.
     if (tile.rows == R) {
       gguf_elements(acc, [&](uint row, uint column, float v) {
-        store(out + ulong(row) * p.output_size + origin + column, v * scale);
+        store(out + ulong(row) * p.output_size + origin + column, Epilogue::value(v * scale));
       });
       return;
     }
@@ -76,7 +87,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     // Every simdgroup of the threadgroup reaches this barrier: tile.rows is the threadgroup's.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     gguf_elements(acc, [&](uint row, uint column, float v) {
-      park[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
+      park[row * GGUF_STAGED_COLUMNS + column] = bfloat(Epilogue::value(v * scale));
     });
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint row = 0; row < tile.rows; ++row)

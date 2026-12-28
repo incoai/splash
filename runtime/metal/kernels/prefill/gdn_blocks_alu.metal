@@ -80,9 +80,11 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
     float2 residual[2], updates[2] = {}, outputs[2];
 #pragma clang loop unroll(full)
     for (uint n = 0; n < 2; ++n) {
-      const float2 decay = *reinterpret_cast<device const float2 *>(solutions->decay + 8 * n + at.fn);
-      residual[n] = fma(-decay, sums[n], gdn_conv_tokens<2>(rows, weights, channel, first + 8 * n + at.fn));
-      outputs[n] = decay * sums[2 + n];
+      device const float *decays = solutions->decays + 16 * n + at.fn / 4 * 8 + at.fn % 4;
+      const float2 key_decay = *reinterpret_cast<device const float2 *>(decays),
+                   query_decay = *reinterpret_cast<device const float2 *>(decays + 4);
+      residual[n] = fma(-key_decay, sums[n], gdn_conv_tokens<2>(rows, weights, channel, first + 8 * n + at.fn));
+      outputs[n] = query_decay * sums[2 + n];
     }
 #pragma clang loop unroll(full)
     for (uint n = 0; n < 2; ++n)

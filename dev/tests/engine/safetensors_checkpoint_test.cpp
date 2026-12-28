@@ -125,6 +125,10 @@ int main() {
     shard(root / "extra.safetensors", valid);
     rejects([&] { SafetensorsCheckpoint invalid(root); }, "duplicate source tensor: a",
             "duplicate tensor accepted");
+    // A damaged shard is named.
+    shard(root / "extra.safetensors", valid, 8);
+    rejects([&] { SafetensorsCheckpoint invalid(root); },
+            "safetensors data range is invalid: " + (root / "extra.safetensors").string(), "a cut shard was not named");
     std::filesystem::remove(root / "extra.safetensors");
     for (const auto &[header, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
              {R"({"a\u0000b":{"dtype":"U32","shape":[4],"data_offsets":[0,16]}})", "invalid tensor name"},

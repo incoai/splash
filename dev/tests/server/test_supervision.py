@@ -20,8 +20,7 @@ def start_failure(kind):
 
 class ThresholdTests(unittest.TestCase):
     def test_every_threshold_derives_from_the_engines_budgets(self):
-        """The engine's loop takes input between steps, and a step may last the
-        loop-stall budget."""
+        """A step may last the loop-stall budget."""
         thresholds = supervision.Thresholds.of(wire.SUPERVISION)
         self.assertEqual(
             (
@@ -131,13 +130,11 @@ class QuarantineTests(unittest.TestCase):
         # Refused for the hour, whatever fails next.
         self.assertEqual(quarantine.after(frozenset({b"y"})), frozenset())
         self.assertTrue(quarantine.refuses(b"x"))
-        # Only the last two failures count: y was started at the first and
-        # the third, not at two in a row.
+        # Only the last two failures count: y was not started at two in a row.
         self.assertFalse(quarantine.refuses(b"y"))
 
     def patch_clock(self):
-        """Patches the clock the quarantine reads; returns the one-element
-        list that holds its time."""
+        """Patches the quarantine's clock, whose time is the returned list's element."""
         now = [0.0]
         self.enterContext(
             mock.patch.object(
@@ -155,8 +152,7 @@ class QuarantineTests(unittest.TestCase):
         self.assertTrue(quarantine.refuses(b"x"))
         now[0] = supervision.QUARANTINE_SECONDS
         self.assertFalse(quarantine.refuses(b"x"))
-        # Let back, it is still a suspect: the next failure it is started at
-        # refuses it again, for a new hour.
+        # Let back, it is still a suspect: the next failure refuses it again.
         self.assertEqual(quarantine.after(frozenset({b"x"})), frozenset({b"x"}))
         now[0] = 2 * supervision.QUARANTINE_SECONDS - 1
         self.assertTrue(quarantine.refuses(b"x"))
@@ -176,8 +172,7 @@ class QuarantineTests(unittest.TestCase):
         self.assertTrue(quarantine.refuses(b"x"))
 
     def test_only_a_failure_a_request_may_have_caused_counts(self):
-        """A fault signal counts and a kill never does; only an engine that exited on
-        its own is judged by its code."""
+        """A fault signal counts and a kill never does."""
         for code in (
             "engine_execution_failed",
             "metal_execution_failed",
