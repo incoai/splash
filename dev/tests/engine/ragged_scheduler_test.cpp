@@ -2436,9 +2436,6 @@ TEST(APromotionStartsTheWaitOver) {
           "the promoted prompt led its new priority by the decode it waited out below it");
 }
 
-// A promoted prompt waits out units of G alone among its new priority, whatever its length.
-TEST(APromotedPromptWaitsOutUnitsOfGAlone) {
-
 // The configured starvation interval is the span promotions run on, at its
 // exact bounds (Scheduler::promoteStarved, SchedulerConfig::starvationMilliseconds):
 // beside a Foreground decode a Normal request promotes after N of accumulated
@@ -2521,6 +2518,10 @@ TEST(TheConfiguredStarvationIntervalPromotesAtItsOwnBounds) {
   require(sim.scheduler.priority(2) == RequestPriority::Foreground,
           "the committed request was not promoted again after a whole further span");
 }
+
+// A promoted prompt waits out units of G alone among its new priority, whatever its length.
+TEST(APromotedPromptWaitsOutUnitsOfGAlone) {
+
   DenseSim sim;
   measureTurns(sim);
   sim.lane(1, 0, 8 * kChunk);

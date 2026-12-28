@@ -2836,10 +2836,6 @@ TEST(NonFiniteLaterStepKeepsTheRestoredState) {
           "a failure after a finite step from the state took a state out of the cache");
 }
 
-// The engine refuses a config the bootstrap has not completed (no context window, vocabulary or governor) or whose
-// decode share is negative or not finite.
-TEST(InvalidConfigIsRefused) {
-
 // The interval the config gives the scheduler is the one that promotes: a
 // Normal request beside a Foreground lane that decodes without end runs once
 // it has starved the configured span, not the engine's default 10 s, and it
@@ -2871,6 +2867,11 @@ TEST(TheConfiguredStarvationIntervalPromotes) {
   require(s.h.longestDecodeGap(1) <= 2 * kStarvationStep,
           "the Foreground lane waited " + std::to_string(s.h.longestDecodeGap(1)) + " ms for a starved request");
 }
+
+// The engine refuses a config the bootstrap has not completed (no context window, vocabulary or governor) or whose
+// decode share is negative or not finite.
+TEST(InvalidConfigIsRefused) {
+
   test::TestKvStorage storage(1024, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
