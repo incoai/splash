@@ -38,7 +38,7 @@ uint8_t hexNibble(char value) {
 uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 
 // Bump on a change to the files, copies, labels or block identities, or a kernel fix of wrong values, not of rounding.
-constexpr uint32_t kPersistentCacheFormat = 4;
+constexpr uint32_t kPersistentCacheFormat = 5;
 constexpr auto kProbation = supervision::kProbation;
 
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,
@@ -423,6 +423,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
               << ' ' << rope.originalContextTokens << '\n';
   // Left out for auto, too. bf16 activations compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  // Left out while the Neural Engine may take its int8 share of a prompt.
+  if (identity.aneOff) canonical << "ane off\n";
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -506,6 +508,7 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
   if (DiskSpace *space = diskSpace_.get())
     cache_->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
   cache_->setDiskOff(std::move(disk.offReason));
+  cache_->setPlainDeleted(disk.plainDeletedBytes);
   // A lane's first conversion at the memory wall lands there. No claim and no idle release takes it.
   if (spill.enabled)
     if (const metal::AllocationResult runway = kvPool_->fillRunway(kv::PageForm::Index); !runway)
@@ -668,7 +671,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const uint64_t stateBytes = stateLayout.cachedBytes();
   const uint64_t diskQuotaBytes = config.cacheDisk.automatic ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
   const uint64_t cacheDiskBytes =
-      diskQuotaBytes - (config.persistentCache ? std::min(diskQuotaBytes, CacheDirectory::kRepliesBytes) : 0);
+      diskQuotaBytes - (config.persistentCacheKey.empty() ? 0 : std::min(diskQuotaBytes, CacheDirectory::kRepliesBytes));
   // One staging buffer for the tier's state writes, charged beside the weights and set aside before KV is sized.
   uint64_t stateStagingBytes = 0;
   std::string diskOffReason;
@@ -916,6 +919,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const model::GdnStateLayout &gdn = stateLayout.target;
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.aneOff = splitModel.dense && !config.aneFfn.enabled;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }

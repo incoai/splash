@@ -40,13 +40,13 @@ class ThinkingKeyTests(unittest.TestCase):
         os.environ.pop("SPLASH_DATA_DIR", None)
 
     def test_default_path_is_shared_across_instances(self):
-        with mock.patch.object(paths, "DATA", self.home / "data"):
+        path = self.home / "data/thinking.key"
+        with mock.patch.object(paths, "THINKING_KEY", path):
             key = load_thinking_key()
             codec = ThinkingCodec(key)
             signature = codec.encode("private reasoning")
             replacement = ThinkingCodec(load_thinking_key())
         self.assertEqual(replacement.decode(signature), "private reasoning")
-        path = self.home / "data/thinking.key"
         self.assertEqual(path.read_bytes(), key)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(path.stat().st_uid, os.getuid())

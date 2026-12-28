@@ -88,6 +88,8 @@ class Handler(BaseHTTPRequestHandler):
             }
             if (root / "cache-off").exists():
                 body["disk"] = {"capacity_bytes": 0, "off_reason": (root / "cache-off").read_text()}
+            if (root / "plain-deleted").exists():
+                body.setdefault("disk", {})["plain_deleted_bytes"] = 12_400_000_000
         overloaded = root / "overload-status"
         refused = self.path == "/status" and overloaded.exists()
         if refused:

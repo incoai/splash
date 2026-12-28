@@ -1684,17 +1684,23 @@ Without `--persistent-cache` the files are temporary and unlinked as they are
 created, so nothing remains after a crash. With it they stay in the cache's
 directory, each beside a file of records, for one engine at a time.
 
-All transfers bypass the page cache. States move on their file's worker. KV
-pages are read by the engine's SSD readers, several at once. A transfer runs
-beside commands: no command writes a cached page or uses a page before its read
-has landed. A failed KV write leaves the page in memory. A failed read drops the
-copy, and the request resumes from what is left. A write that fails for another
-reason than a full volume ends all writes to that file.
+Every slot and record is enciphered with AES-256 in counter mode under a random
+nonce of its own: a temporary file under a key that lives in its memory, a
+persistent one under a key derived from the server's `thinking.key`. File sizes,
+times, the model's namespace and the length of each stored reply stay visible.
 
-A persistent copy carries a CRC-32C, checked at its first reads after a restart.
-In a file whose pages are read by blocks, each block has its own. A copy that
-fails is a miss, or, where a running request reads the block, `kv_unreadable`
-for that request.
+All transfers bypass the page cache. States move on their file's worker, which
+reads and enciphers them in parts on several cores. KV pages are read by the
+engine's SSD readers, several at once. A transfer runs beside commands: no
+command writes a cached page or uses a page before its read has landed. A failed
+KV write leaves the page in memory. A failed read drops the copy, and the request
+resumes from what is left. A write that fails for another reason than a full
+volume ends all writes to that file.
+
+A persistent copy carries a CRC-32C inside its enciphered record, checked at its
+first reads after a restart. In a file whose pages are read by blocks, each block
+has its own. A copy that fails is a miss, or, where a running request reads the
+block, `kv_unreadable` for that request.
 
 ## Native protocol
 
@@ -1751,9 +1757,9 @@ past a request's end by zero, and zero times NaN is NaN. GPU faults and broken
 invariants of the engine stay fatal, and the server starts a new engine.
 
 Request logs leave out bodies. Crash traces need `SPLASH_CRASH_TRACE=1`, since
-they can hold private conversations. An engine that fails after Ready then
-leaves its last frames in `~/Library/Logs/Splash/crash/`, at most 512 frames and
-16 MiB, and the newest four traces are kept.
+they can hold private conversations in plain text. An engine that fails after
+Ready then leaves its last frames in `~/Library/Logs/Splash/crash/`, at most 512
+frames and 16 MiB, and the newest four traces are kept.
 `python -m server.crash_trace TRACE`, run from the root of the checkout, replays
 one. A frame over 16 MiB, such as a large image, is kept only as a digest, and
 its trace cannot be replayed.

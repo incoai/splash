@@ -5,6 +5,7 @@
 #include "tests/engine/TestBuffers.hpp"
 #include "tests/engine/TestChecks.hpp"
 #include "tests/engine/TestDrafts.hpp"
+#include "tests/engine/TestFiles.hpp"
 #include "tests/engine/TestPageEntries.hpp"
 
 #include "engine/MemoryGovernor.hpp"
@@ -21,7 +22,6 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -723,7 +723,7 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   std::string name = (std::filesystem::temp_directory_path() / "splash-kv-tier-XXXXXX").string();
   require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
   const std::filesystem::path directory = name;
-  const SlotFile::Persistence persistence{directory / "kv.slots", directory / "kv.records", {}, 8};
+  const SlotFile::Persistence persistence{directory / "kv.slots", directory / "kv.records", {}, {}, 8};
   const auto budget = std::make_shared<DiskBudget>(4 * slotBytes);
   std::vector<std::byte> first, second;
   {
@@ -748,11 +748,7 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   // In a spillable layout's last record.
   const uint32_t lastLayer = layout.attentionLayers - 1, lastBlock = kv::SlotFormat::kBlocksPerPage - 1;
   const uint64_t corrupted = format.version() ? format.recordRange(lastLayer, lastBlock).offset : 5;
-  {
-    std::fstream slots(directory / "kv.slots", std::ios::in | std::ios::out | std::ios::binary);
-    slots.seekp(static_cast<std::streamoff>(slotBytes + corrupted));
-    slots.put('\x7f');
-  }
+  test::flipByte(directory / "kv.slots", slotBytes + corrupted);
   static_cast<void>(fill(pages, 0, 0xdeadu));
   static_cast<void>(fill(pages, 1, 0xbeefu));
   auto file = std::make_shared<SlotFile>(slotBytes, budget, persistence, options);
@@ -806,7 +802,7 @@ void namespaceNamesTheSlotFormat() {
   }
   // A changed name orphans users' caches, so these are pinned.
   const std::string denseName = name(dense, model.stateLayout);
-  require(denseName == "615aee96cea4ae32683cf4f7085586e4",
+  require(denseName == "1c32ead7c1ff8ac9b1106538aa035063",
           "a dense layout's cache namespace changed to " + denseName + ": its caches would be emptied");
   require(name(flashNext, model.stateLayout) != "06d3cbb9e548c52d3d582ff9e5d16453" &&
               name(flashNextBf16, model.stateLayout) != "80a5feae1f55cd1b06749217aedfdae3",

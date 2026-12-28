@@ -965,7 +965,7 @@ std::vector<uint32_t> promptOfState(uint32_t block) { return std::vector<uint32_
 TEST(AdoptionTrimsToTheLimit) {
   const test::TemporaryDirectory directory("splash-adoption");
   const model::SlotFile::Persistence persistence{
-      directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
+      directory.path() / "state.slots", directory.path() / "state.records", {}, {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
   // The volume leaves less than the quota now.
   auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
@@ -984,7 +984,7 @@ TEST(AdoptionTrimsToTheLimit) {
 TEST(LowerLimitKeepsCopiesInUse) {
   const test::TemporaryDirectory directory("splash-lower-limit");
   const model::SlotFile::Persistence persistence{
-      directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
+      directory.path() / "state.slots", directory.path() / "state.records", {}, {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
   auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
   model::SlotFile file(kHostPageBytes, budget, persistence);

@@ -1374,7 +1374,7 @@ def main():
                 f"runs; it admits {admitted}",
                 error=True,
             )
-        thinking_codec = ThinkingCodec(load_thinking_key())
+        thinking_key = load_thinking_key()
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
         # `held` is never read: it keeps an installation from collecting the assembly,
@@ -1497,7 +1497,7 @@ def main():
             image_format=family.image_format,
             video_format=video_format,
             engine_binary=args.binary,
-            thinking_codec=thinking_codec,
+            thinking_codec=ThinkingCodec(thinking_key),
             response_store=dialects.responses.ResponseStore(),
             served_model_names=args.served_model_name,
             announce_served_name=args.announce_served_name,
@@ -1508,7 +1508,9 @@ def main():
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.
-        app.prompt_tokenizer.turns.persist(lambda: runtime.capabilities.replies_file)
+        app.prompt_tokenizer.turns.persist(
+            lambda: runtime.capabilities.replies_file, thinking_key
+        )
         server.app = app
         # The app takes the server as ready from this record alone.
         serve_record.ready(args.serve_record)

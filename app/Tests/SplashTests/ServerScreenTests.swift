@@ -193,6 +193,26 @@ extension ServerScreenTests {
         try await waitFor(state.server.answers, "the actual recovery")
     }
 
+    /// Every status of a start repeats what it deleted.
+    @Test func aDeletedPlainCacheIsToldOfOnce() async throws {
+        let fake = try FakeRuntime("splash-plain-deleted", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let server = Server(runtime: Runtime(root: fake.root), log: fake.root.appending(path: "server.log"),
+                            defaults: .kept(in: fake.root))
+        defer { server.stop() }
+        for name in ["loaded", "warm", "plain-deleted"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        server.start("example/Model", settings: ServeSettings(values: ["--port": String(fake.port)]))
+        try await waitFor(server.plainCacheDeleted == 12_400_000_000, "the deletion the status tells of")
+        server.dismissPlainCacheDeleted()
+        try "off".write(to: fake.root.appending(path: "cache-off"), atomically: true, encoding: .utf8)
+        try await waitFor(server.cacheOff == "off", "the next status")
+        #expect(server.plainCacheDeleted == 0)
+        server.stop()
+        try await waitFor(server.phase == .stopped, "the stop")
+    }
+
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {
         let started = try #require(RequestEntry("2026-12-25 12:00:00 Started · request 7 · input 1,200 · cached 0"))
         let failed = try #require(RequestEntry("2026-12-25 12:00:03 Error · request 7 · request_timeout · POST /v1/chat/completions"))

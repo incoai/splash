@@ -496,16 +496,52 @@ TEST(StaleNamespacesGo) {
       return cache.path == root.path() / cacheNamespace;
     });
   };
-  require(kept.size() == 3 && keptNamed(b) && keptNamed(e) && keptNamed(d),
-          "cleanup did not keep the idle namespaces in use within the stale period, or one with another's file");
+  require(kept.size() == 2 && keptNamed(b) && keptNamed(e),
+          "cleanup did not keep just the idle namespaces in use within the stale period");
   require(!std::filesystem::exists(root.path() / a) &&
               std::filesystem::exists(root.path() / b / "kv.slots") &&
               std::filesystem::exists(root.path() / c / "kv.slots") &&
               std::filesystem::exists(root.path() / d / "notes") &&
               !std::filesystem::exists(root.path() / d / "kv.slots") &&
+              !std::filesystem::exists(root.path() / d / "lock") &&
               std::filesystem::exists(root.path() / e / "kv.slots"),
           "stale namespaces were not removed exactly by their known files");
   require(CacheDirectory::idle(root.path() / "missing").empty(), "a missing root had caches");
+}
+
+// A cache of a release that wrote plain text lacks the mark and goes at the next cleanup, however new, unless a server
+// holds it. A folder without a cache's files is none.
+TEST(PlainCachesGoAtOnce) {
+  Root root;
+  const std::string plain = cacheNamespace('a'), held = cacheNamespace('b'), encrypted = cacheNamespace('c'),
+                    empty = cacheNamespace('d');
+  for (const std::string &name : {plain, held, encrypted, empty}) {
+    const auto directory = root.open(name);
+    if (name != empty)
+      touch(directory->kvRecords());
+  }
+  auto holder = root.open(held);
+  for (const std::string &name : {plain, held, empty})
+    require(std::filesystem::remove(root.path() / name / "encrypted"), "a cache was opened without its mark");
+  const auto clean = [&](std::chrono::hours staleAfter = std::chrono::hours(24 * 14)) {
+    return CacheDirectory::removeStale(CacheDirectory::idle(root.path()), staleAfter);
+  };
+  require(clean() > 0, "a cleanup did not say what it removed in plain text");
+  require(!std::filesystem::exists(root.path() / plain) && std::filesystem::exists(root.path() / held / "kv.records") &&
+              std::filesystem::exists(root.path() / encrypted / "kv.records") &&
+              std::filesystem::exists(root.path() / empty),
+          "a cleanup kept a plain cache, or took one in use, an encrypted one or an empty folder");
+  holder.reset();
+  using std::filesystem::perms;
+  std::filesystem::permissions(root.path() / held, perms::owner_read | perms::owner_exec);
+  const uint64_t locked = clean();
+  std::filesystem::permissions(root.path() / held, perms::owner_all);
+  require(locked == 0 && std::filesystem::exists(root.path() / held / "kv.records"),
+          "a plain cache that could not be deleted was told of as deleted");
+  require(clean() > 0 && !std::filesystem::exists(root.path() / held),
+          "a plain cache outlived the server that held it");
+  require(clean(std::chrono::hours(0)) == 0 && !std::filesystem::exists(root.path() / encrypted),
+          "a stale encrypted cache stayed or counted as plain");
 }
 
 // The replies file a server keeps beside the slots counts as one of its cache's files and goes with it: stale (a),
@@ -616,6 +652,23 @@ TEST(OnlyNamespacesAreCaches) {
     for (const char *file : {"lock", "kv.slots", "state.slots"})
       require(std::filesystem::exists(root.path() / name / file),
               "cleanup touched " + name + ", which is not named as a namespace");
+}
+
+// Nor one named as a namespace that holds nothing of a cache.
+TEST(AnotherProgramsFoldersStay) {
+  Root root;
+  static_cast<void>(root.open());
+  const std::filesystem::path empty = root.path() / cacheNamespace('a'), used = root.path() / cacheNamespace('b');
+  std::filesystem::create_directory(empty);
+  std::filesystem::create_directory(used);
+  touch(used / "encrypted");
+  const std::vector<CacheDirectory::Idle> idle = CacheDirectory::idle(root.path());
+  require(idle.size() == 1 && idle[0].path == root.path() / kNamespace,
+          "another program's folder was listed as a cache");
+  CacheDirectory::removeStale(idle, 0h);
+  require(std::filesystem::is_empty(empty) && std::filesystem::exists(used / "encrypted") &&
+              !std::filesystem::exists(used / "lock"),
+          "a cleanup touched another program's folder");
 }
 
 // The waiter must contend for the lock the path names now, not own the directory by the removed one.

@@ -29,6 +29,8 @@ struct DiskTier final {
   std::unique_ptr<DiskSpace> space;
   // Set when the tier is off although it had a quota.
   std::string offReason;
+  // What this start deleted of caches that 1.9.2 and older wrote in plain text.
+  uint64_t plainDeletedBytes = 0;
 };
 
 [[nodiscard]] uint64_t activeRoomBytes(const RuntimeResourcesConfig &config, uint64_t quotaBytes);

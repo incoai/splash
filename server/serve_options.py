@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
+from install import paths
+
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
@@ -765,9 +767,11 @@ SERVE_OPTIONS = (
         dict(
             action="store_true",
             default=False,
-            help="keep the SSD cache across restarts",
+            help="keep the SSD cache across restarts, encrypted",
         ),
-        engine=EngineArgument("--persistent-cache", text=_spelled("on")),
+        engine=EngineArgument(
+            "--persistent-cache", text=lambda _kept: str(paths.THINKING_KEY)
+        ),
     ),
     ServeOption(
         "--cache-dir",

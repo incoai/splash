@@ -70,6 +70,7 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/CommandCost.hpp",
         "model/ElasticPool.hpp",
         "model/LatencyHistogram.hpp",
+        "model/SlotCipher.hpp",
         "model/SlotFile.hpp",
         "model/SsdReaders.hpp",
         "model/KvCopyRead.hpp",

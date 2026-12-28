@@ -53,8 +53,10 @@ private struct ServerSections: View {
             // A model its check for updates is giving its tower or draft says so in the download's row.
             let awaitingVision = state.awaitingVision.filter { $0.id != state.installer.model }
             let awaitingDraft = state.awaitingDraft.filter { $0.id != state.installer.model }
+            let plainCacheDeleted = state.server.plainCacheDeleted ?? 0
             if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
-                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
+                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty
+                || plainCacheDeleted > 0 {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
@@ -66,6 +68,11 @@ private struct ServerSections: View {
                         NoticeRow(title: "\(state.displayName(of: model)) ran into a problem", message: message,
                                   log: .server, dismiss: state.server.dismissFailure,
                                   action: state.server.remedy.map { remedy in (remedy.title, { state.retry(model, with: remedy) }) })
+                    }
+                    if plainCacheDeleted > 0 {
+                        NoticeRow(quietSymbol: "lock", title: "Splash deleted \(Format.size(plainCacheDeleted)) of old SSD cache",
+                                  message: "Earlier versions kept it unencrypted. Your chats and models are untouched. The next reply in a long chat takes longer once.",
+                                  dismiss: state.server.dismissPlainCacheDeleted)
                     }
                     if warming { WarmupRow() }
                     if let failure = state.installer.failure {

@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from array import array
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1654,7 +1655,7 @@ def require_closed_cache(root: Path) -> None:
     require(mode == 0o700, f"the cache namespace has mode {mode:o}")
     names = {path.name for path in directory.iterdir()}
     require(
-        names - WINDOW_FILES == CACHE_FILES | {"lock"}
+        names - WINDOW_FILES == CACHE_FILES | {"encrypted", "lock"}
         and names & WINDOW_FILES in (set(), WINDOW_FILES),
         f"the closed cache holds {sorted(names)}",
     )
@@ -1665,13 +1666,23 @@ def require_closed_cache(root: Path) -> None:
             raise SmokeFailure("a stopped server still holds the cache lock") from None
 
 
+def require_enciphered_cache(root: Path, text: str, tokens: list[int]) -> None:
+    """No file under root holds the text, or eight of the tokens in a row, as it is."""
+    ids = array("I", tokens).tobytes()
+    plain = [text.encode(), *(ids[at : at + 32] for at in range(0, len(ids), 32))]
+    for path in root.rglob("*"):
+        content = path.read_bytes() if path.is_file() else b""
+        require(
+            not any(part in content for part in plain),
+            f"{path.name} holds a part of the conversation as it is",
+        )
+
+
 def run_persistent_cache(arguments) -> None:
     """A conversation's prefix, restored from disk after a clean restart."""
     nonce = uuid.uuid4().hex
-    conversation = chat_body(
-        arguments.model,
-        f"{filler(nonce, 'persistent', 100)} Reply with one short word.",
-    )
+    text = filler(nonce, "persistent", 100)
+    conversation = chat_body(arguments.model, f"{text} Reply with one short word.")
     with tempfile.TemporaryDirectory(prefix="splash-persistent-cache-") as directory:
         root = Path(directory)
         with serving(arguments, cache_dir=root) as server:
@@ -1694,8 +1705,14 @@ def run_persistent_cache(arguments) -> None:
                 points["waiting"] + points["durable"] >= 1,
                 f"the first turn left no restore point to write: {points!r}",
             )
+            code, split = request(
+                server.port, "POST", "/tokenize", {"content": text}, timeout=60
+            )
+            require(code == 200, f"/tokenize failed with HTTP {code}: {split!r}")
             server.stop()
         require_closed_cache(root)
+        middle = len(split["tokens"]) // 2
+        require_enciphered_cache(root, nonce, split["tokens"][middle : middle + 64])
         conversation["messages"] += [
             {
                 "role": "assistant",

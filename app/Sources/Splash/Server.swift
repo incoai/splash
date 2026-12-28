@@ -96,6 +96,8 @@ final class Server {
     private(set) var context: Int?
     /// Why the SSD cache asked for is off, in the engine's words; nil while it is on or set Off.
     private(set) var cacheOff: String?
+    /// The bytes a start deleted of SSD caches that earlier versions kept unencrypted, told of once: 0 once dismissed.
+    private(set) var plainCacheDeleted: Int64?
     private(set) var lanesCost: LanesCost?
     private(set) var concurrency: Concurrency?
     private(set) var acceptsImages = false
@@ -205,6 +207,8 @@ final class Server {
         remedy = nil
         phase = .stopped
     }
+
+    func dismissPlainCacheDeleted() { plainCacheDeleted = 0 }
 
     /// Stops a server that outlived the app that started it; apps before 1.6 recorded only its ID and port.
     func stopLeftover(stopping: () -> Void = {}) async {
@@ -556,6 +560,7 @@ final class Server {
         // A relaunched engine may serve less context than the first did.
         if let served = report.context { context = served }
         cacheOff = report.cacheOff
+        plainCacheDeleted = plainCacheDeleted ?? report.plainCacheDeleted
         lanesCost = report.lanesCost
         concurrency = report.concurrency
         sendShare()
@@ -585,6 +590,7 @@ final class Server {
         var recovering = false
         var context: Int?
         var cacheOff: String?
+        var plainCacheDeleted: Int64?
         var lanesCost: LanesCost?
         var concurrency: Concurrency?
         var live: [LiveRequest] = []
@@ -612,6 +618,7 @@ final class Server {
             recovering: status.transport?.recovering ?? false,
             context: status.capabilities?.max_context_tokens,
             cacheOff: status.disk?.off_reason,
+            plainCacheDeleted: status.disk?.plain_deleted_bytes,
             lanesCost: status.memory_plan?.budget.flatMap { budget in
                 guard let lanes = budget.maximum_batch_width, let more = budget.default_lanes_context_tokens,
                       more > 0, let context = status.capabilities?.max_context_tokens else { return nil }
@@ -663,7 +670,10 @@ final class Server {
         }
         struct Cache: Decodable { let reused_tokens: Int? }
         struct Memory: Decodable { let current_bytes: Int64? }
-        struct Disk: Decodable { let off_reason: String? }
+        struct Disk: Decodable {
+            let off_reason: String?
+            let plain_deleted_bytes: Int64?
+        }
         struct MemoryPlan: Decodable {
             struct Budget: Decodable {
                 struct Typical: Decodable {

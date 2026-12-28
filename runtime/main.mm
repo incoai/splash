@@ -130,7 +130,7 @@ void printUsage(std::string_view executable) {
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
       " [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--decode-gap MS] [--gpu-share PERCENT]"
-      " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
+      " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache KEY_FILE] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
@@ -188,9 +188,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.metallibPath =
       executablePath().parent_path() / "splash.metallib";
   config.resources.buildId = SPLASH_BUILD_ID;
-  if (const std::filesystem::path caches = splashCaches();
-      config.resources.cacheRoot.empty() && !caches.empty())
-    config.resources.cacheRoot = caches / "prefix-cache";
+  if (const std::filesystem::path caches = splashCaches(); !caches.empty())
+    config.resources.defaultCacheRoot = caches / "prefix-cache";
+  if (config.resources.cacheRoot.empty())
+    config.resources.cacheRoot = config.resources.defaultCacheRoot;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling = arguments.scheduling;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;

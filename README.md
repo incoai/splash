@@ -128,7 +128,7 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--activations bf16` | Use BF16 activations. |
 | `--disable-ane` | Prefill on the GPU alone. |
 | `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
-| `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
+| `--persistent-cache` | Keep the SSD cache across restarts, encrypted. Off by default. |
 
 On M5 and later Macs, Splash reads prompts with
 [INT8 activations](docs/server.md#activation-precision) where the weights allow

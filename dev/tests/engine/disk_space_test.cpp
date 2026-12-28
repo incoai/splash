@@ -309,7 +309,7 @@ TEST(FilesHoldWhatTheirSlotsCount) {
   auto budget = std::make_shared<model::DiskBudget>(quota);
   auto file = std::make_shared<model::SlotFile>(
       kMiB, budget,
-      model::SlotFile::Persistence{directory.path() / "kv.slots", directory.path() / "kv.records", {}, 8});
+      model::SlotFile::Persistence{directory.path() / "kv.slots", directory.path() / "kv.records", {}, {}, 8});
   file->finishAdoption();
   DiskSpace space(budget, kSize, {file}, reads(localVolume(500 * kGiB)), readers());
   const std::vector<std::byte> payload(kMiB, std::byte{1});

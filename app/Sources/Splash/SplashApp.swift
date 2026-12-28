@@ -147,6 +147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
         }
+        // The system's URL cache would keep the last chat, its reply and the API key on the disk in plain text.
+        URLCache.shared.removeAllCachedResponses()
+        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
         Self.catchTerminate()
         // Off the main queue, which stands still while Sparkle says that the app is up to date.
         termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())

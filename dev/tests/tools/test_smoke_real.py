@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import unittest
+from array import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -268,7 +269,7 @@ class SmokeRealTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         directory = root / "0123abcd"
         directory.mkdir(mode=0o700)
-        for name in (*smoke_real.CACHE_FILES, "lock"):
+        for name in (*smoke_real.CACHE_FILES, "encrypted", "lock"):
             (directory / name).touch()
         return directory
 
@@ -301,6 +302,18 @@ class SmokeRealTests(unittest.TestCase):
             smoke_real.fcntl.flock(held, smoke_real.fcntl.LOCK_EX)
             with self.assertRaisesRegex(smoke_real.SmokeFailure, "lock"):
                 smoke_real.require_closed_cache(directory.parent)
+
+    def test_an_enciphered_cache_holds_neither_text_nor_tokens(self):
+        directory = self.closed_cache()
+        tokens = list(range(1000, 1064))
+        smoke_real.require_enciphered_cache(directory.parent, "a marker", tokens)
+        for plain in (b"with a marker", array("I", tokens[24:32]).tobytes()):
+            with self.subTest(plain=plain):
+                (directory / "kv.records").write_bytes(b"x" * 5 + plain)
+                with self.assertRaisesRegex(smoke_real.SmokeFailure, "kv.records"):
+                    smoke_real.require_enciphered_cache(
+                        directory.parent, "a marker", tokens
+                    )
 
     def run_persistent_cache(self, changes=(), switch=True, source="disk"):
         """The scenario on scripted servers, `changes` to their status reads."""
@@ -343,6 +356,8 @@ class SmokeRealTests(unittest.TestCase):
         server = mock.Mock(port=8000)
 
         def request(port, method, path, body, *, timeout):
+            if path == "/tokenize":
+                return 200, {"tokens": list(range(2000))}
             turns.append(json.loads(json.dumps(body)))
             return 200, answers[len(turns) - 1]
 
@@ -356,10 +371,12 @@ class SmokeRealTests(unittest.TestCase):
             mock.patch.object(smoke_real, "runtime_status", side_effect=statuses),
             mock.patch.object(smoke_real, "request", request),
             mock.patch.object(smoke_real, "require_closed_cache") as closed,
+            mock.patch.object(smoke_real, "require_enciphered_cache") as enciphered,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             smoke_real.run_persistent_cache(SimpleNamespace(model="test-model"))
         self.assertEqual(server.stop.call_count, 2)
+        enciphered.assert_called_once()
         return turns, starts, closed
 
     def test_persistent_cache_scenario_restores_the_prompt_after_a_restart(self):

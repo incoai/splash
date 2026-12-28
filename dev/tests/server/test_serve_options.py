@@ -632,8 +632,9 @@ class ServeOptionsTests(unittest.TestCase):
         required = [str(package), "--model", model]
         args = api.parse_args(required)
         # As native_arguments_test.cpp reads them.
+        key = mock.patch("install.paths.THINKING_KEY", Path("/srv/data/thinking.key"))
         for name, options, arguments in native_command_lines():
-            with self.subTest(name=name):
+            with self.subTest(name=name), key:
                 self.assertEqual(
                     api._native_command(
                         api.parse_args([*required, *options]),

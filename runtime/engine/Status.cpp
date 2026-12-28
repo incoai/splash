@@ -485,6 +485,9 @@ void writeDisk(json::Writer &w, const engine::EngineSnapshot &core, const Status
     // Absent while the cache is on, or set Off.
     if (!tier.offReason.empty())
       w.field("off_reason", tier.offReason);
+    // Absent unless this start deleted any.
+    if (tier.plainDeletedBytes)
+      w.field("plain_deleted_bytes", tier.plainDeletedBytes);
     const model::SlotFileDamage &damage = sample.cacheDamage;
     w.object("damage", [&] {
       w.field("checksum_failures", damage.checksumFailures).field("cut_copies", damage.cutCopies);

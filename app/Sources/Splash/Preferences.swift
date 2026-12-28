@@ -558,7 +558,7 @@ extension LaunchOption {
             requires: [ssdCache]),
         LaunchOption(
             flag: "--persistent-cache", title: "Keep after stopping",
-            help: "Keep the SSD cache when the model stops so the next session can reuse it.",
+            help: "Keep the SSD cache, encrypted, when the model stops so the next session can reuse it.",
             section: .cache, kind: .toggle(on: true), requires: [ssdCache]),
         LaunchOption(
             flag: "--cache-dir", title: "Folder",

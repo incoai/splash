@@ -7,6 +7,7 @@
 #include "model/QwenState.hpp"
 #include "tests/engine/StateCodecReference.hpp"
 #include "tests/engine/TestChecks.hpp"
+#include "tests/engine/TestFiles.hpp"
 #include "tests/engine/TestMethodReplacement.hpp"
 #include "ops/RowCopy.hpp"
 
@@ -16,7 +17,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <future>
 #include <chrono>
@@ -638,7 +638,7 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
   require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
   const std::filesystem::path directory = name;
   const model::SlotFile::Persistence persistence{directory / "state.slots",
-                                                 directory / "state.records", {}, 8};
+                                                 directory / "state.records", {}, {}, 8};
   const auto budget = std::make_shared<model::DiskBudget>(2 * kStateSlotBytes);
   std::vector<std::vector<uint8_t>> images;
   {
@@ -663,12 +663,8 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
     file->seal();
     storage.releaseLane(0, 5);
   }
-  {
-    // The second state's slot changes after its record was written.
-    std::fstream slots(directory / "state.slots", std::ios::in | std::ios::out | std::ios::binary);
-    slots.seekp(static_cast<std::streamoff>(kStateSlotBytes + 100));
-    slots.put('\x7f');
-  }
+  // The second state's slot changes after its record was written.
+  test::flipByte(directory / "state.slots", kStateSlotBytes + 100);
   auto file = std::make_shared<model::SlotFile>(kStateSlotBytes, budget, persistence);
   model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, file);
   const std::vector<model::SlotRecord> records = file->records();

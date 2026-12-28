@@ -1,24 +1,30 @@
 """The tokens generated for replies that a client sends back as text: the tokenizer may
 split that text otherwise, and the prompt would then miss the cached KV."""
 
+import hmac
 import os
 import re
-import struct
 import sys
 import threading
 from array import array
 from dataclasses import dataclass
 from hashlib import blake2b
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from .diagnostics import print_status
 from .errors import write_all
 from .lru import LRUCache
 
 # Begins the replies file; the number is the version of what follows.
-_HEADER = b"Splash replies 1\n"
+_HEADER = b"Splash replies 2\n"
 
-# A turn's key and token count, before its tokens of four bytes each.
-_RECORD = struct.Struct("<16sI")
+# A record is the length of its rest, a nonce, and a turn's key and tokens, of four bytes
+# each, enciphered.
+_LENGTH_BYTES = 4
+_NONCE_BYTES = 12
+_KEY_BYTES = 16
 
 # Resident bytes of a cache entry beside its key and value.
 _ENTRY_BYTES = 240
@@ -141,9 +147,10 @@ class GeneratedTurns:
                     yield start, end, tokens
                 first, start = last + 1, end
 
-    def persist(self, place):
-        """Keep the turns in the file that place() names too, and take back those in it.
-        place() returns None without a persistent cache."""
+    def persist(self, place, key):
+        """Keep the turns in the file that place() names too, under a key made from `key`,
+        and take back those in it. place() returns None without a persistent cache."""
+        self.cipher = AESGCM(hmac.digest(key, b"splash replies", "sha256"))
         self.place = place
         self.follow()
 
@@ -171,14 +178,21 @@ class GeneratedTurns:
         try:
             with _opened(self.path) as file:
                 data, at = file.read(), 0
-                while at + _RECORD.size <= len(data):
-                    key, count = _RECORD.unpack_from(data, at)
-                    end = at + _RECORD.size + 4 * count
-                    if not count or end > len(data):
+                while at < len(data):
+                    nonce = at + _LENGTH_BYTES
+                    turn = nonce + _NONCE_BYTES
+                    end = nonce + int.from_bytes(data[at:nonce], "little")
+                    if end > len(data):
                         break
-                    self._put(key, array("I", data[at + _RECORD.size : end]))
+                    try:
+                        plain = self.cipher.decrypt(
+                            data[nonce:turn], data[turn:end], None
+                        )
+                    except (InvalidTag, ValueError):
+                        break
+                    self._put(plain[:_KEY_BYTES], array("I", plain[_KEY_BYTES:]))
                     at = end
-                # A turn that a crash cut short would hide every later one.
+                # What a crash cut short, or another key wrote, would hide every later turn.
                 if at < len(data):
                     file.truncate(len(_HEADER) + at)
         except OSError as error:
@@ -189,7 +203,7 @@ class GeneratedTurns:
         self.kept.put(key, tokens, size)
 
     def _append(self, parts):
-        written = b"".join(_record(*part) for part in parts)
+        written = b"".join(self._record(*part) for part in parts)
         try:
             with _opened(self.path) as file:
                 size = file.seek(0, os.SEEK_END)
@@ -201,11 +215,18 @@ class GeneratedTurns:
                     or size + len(written) > 2 * self.BUDGET_BYTES
                 ):
                     file.truncate(len(_HEADER))
-                    written = b"".join(_record(*turn) for turn in self.kept.items())
+                    written = b"".join(
+                        self._record(*turn) for turn in self.kept.items()
+                    )
                 write_all(file, written)
             self.failed = False
         except OSError as error:
             self._lost(error)
+
+    def _record(self, key, tokens):
+        nonce = os.urandom(_NONCE_BYTES)
+        rest = nonce + self.cipher.encrypt(nonce, key + tokens.tobytes(), None)
+        return len(rest).to_bytes(_LENGTH_BYTES, "little") + rest
 
     def _lost(self, error):
         if not self.failed:
@@ -264,10 +285,6 @@ def _opened(path):
 
 def _private(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW, 0o600)
-
-
-def _record(key, tokens):
-    return _RECORD.pack(key, len(tokens)) + tokens.tobytes()
 
 
 def _bytes(text):

@@ -2,9 +2,12 @@
 
 import json
 import tempfile
+from array import array
 from pathlib import Path
 from random import Random
 from unittest import mock
+
+from cryptography.fernet import Fernet
 
 from dev.tests.server.test_quoted_tokens import served
 from dev.tests.server_fixtures import FOREVER, FakeRuntime, HarnessTestCase, Plan
@@ -26,12 +29,13 @@ ANSWER = {
 CALL = {"name": "read", "arguments": {"path": "the parser.py"}}
 CALL = ANSWER | {"tool_calls": [{"id": "call_1", "type": "function", "function": CALL}]}
 CALL_IN_REASONING = CALL | {"content": ""}
+KEY = Fernet.generate_key()
 
 
 class Conversation:
     """A model that splits its replies otherwise than the tokenizer does."""
 
-    def __init__(self, case, family, path=None, messages=HEAD, **request):
+    def __init__(self, case, family, path=None, messages=HEAD, key=KEY, **request):
         self.family, self.path, self.messages = family, path, list(messages)
         self.unwritten = ""
         self.runtime = FakeRuntime()
@@ -42,7 +46,7 @@ class Conversation:
             max_context=1 << 20,
         )
         self.turns = self.harness.app.prompt_tokenizer.turns
-        self.turns.persist(lambda: self.path)
+        self.turns.persist(lambda: self.path, key)
         self.request = {
             "model": "test-model",
             "tools": TOOLS,
@@ -110,8 +114,8 @@ class GeneratedTurnsTests(HarnessTestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name, "splash-replies")
 
-    def restarted(self, before):
-        return Conversation(self, self.family, self.path, before.messages)
+    def restarted(self, before, **changes):
+        return Conversation(self, self.family, self.path, before.messages, **changes)
 
     def assert_extends(self, conversation, held):
         text = self.family.decode(conversation.text_tokens())
@@ -235,6 +239,35 @@ class GeneratedTurnsTests(HarnessTestCase):
                 self.assert_extends(self.restarted(after), held)
                 self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
+    def test_the_file_holds_no_token_as_it_is_and_nothing_for_another_key(self):
+        before = Conversation(self, self.family, self.path)
+        prompt, held = before.turn()
+        tokens = array("I", held[len(prompt) :]).tobytes()
+        self.assertGreater(len(tokens), 16)
+        written = self.path.read_bytes()
+        for at in range(0, len(tokens) - 15, 4):
+            self.assertNotIn(tokens[at : at + 16], written)
+        self.assertEqual(len(self.restarted(before).turns.kept), 1)
+        other = self.restarted(before, key=Fernet.generate_key())
+        self.assertFalse(other.turns.kept)
+        self.assertEqual(self.path.read_bytes(), b"Splash replies 2\n")
+
+    def test_a_changed_byte_loses_its_turn_and_those_after_it(self):
+        before = Conversation(self, self.family, self.path)
+        ends = []
+        for _ in range(3):
+            _, held = before.turn()
+            ends.append(self.path.stat().st_size)
+        whole = self.path.read_bytes()
+        # The second turn's last byte; the third's length, then past the file's end.
+        for at, kept in ((ends[1] - 1, 1), (ends[1] + 2, 2)):
+            with self.subTest(at):
+                written = bytearray(whole)
+                written[at] ^= 1
+                self.path.write_bytes(written)
+                self.assertEqual(len(self.restarted(before).turns.kept), kept)
+                self.assertEqual(self.path.stat().st_size, ends[kept - 1])
+
     def test_a_cached_prompt_s_digest_gives_the_keys_of_the_whole_text(self):
         before = Conversation(self, self.family, self.path, LONG)
         before.turn(CALL)
@@ -256,7 +289,7 @@ class GeneratedTurnsTests(HarnessTestCase):
                 self.assert_extends(conversation, held)
 
     def test_a_file_a_power_cut_or_another_version_left_starts_again(self):
-        for content in (b"", b"Splash repl", b"Splash replies 0\n" + b"x" * 5000):
+        for content in (b"", b"Splash repl", b"Splash replies 1\n" + b"x" * 5000):
             with self.subTest(content[:20]):
                 self.path.write_bytes(content)
                 before = Conversation(self, self.family, self.path)
