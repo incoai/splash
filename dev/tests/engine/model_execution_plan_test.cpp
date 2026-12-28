@@ -764,6 +764,10 @@ void checkShardedSelectionScratch() {
           "a target without QSA indexers reserved sharded selection's scratch");
 }
 
+uint64_t decodeBytes(const model::RuntimeGeometry &geometry, model::DecodeTensor tensor) {
+  return model::decodeTensorBytes(geometry, plansOf())[static_cast<uint32_t>(tensor)];
+}
+
 // The window a YaRN model serves, not its native one, sizes everything that follows the context.
 void checkYarnGeometry() {
   auto loaded = loadedModel<model::Qwen3_6MoeWeights>();
@@ -776,10 +780,27 @@ void checkYarnGeometry() {
   rejects([&] {
     static_cast<void>(model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32));
   }, "invalid model runtime geometry", "a geometry serving another window than the model's was accepted");
-}
-
-uint64_t decodeBytes(const model::RuntimeGeometry &geometry, model::DecodeTensor tensor) {
-  return model::decodeTensorBytes(geometry, plansOf())[static_cast<uint32_t>(tensor)];
+  // Qwen4-35B-A3B keeps 1M native (0 extra page-table bytes) and serves up to 4M with YaRN.
+  auto qwen4 = loadedModel<model::Qwen4ExpWeights>(model::kQwen4_35BLayout, test::qwen4_35bDraft());
+  const auto nativeDesc = model::servedFor(qwen4.descriptor, 1'048'576);
+  require(!nativeDesc.ropeScaling.yarn() && nativeDesc.capabilities.maximumContextTokens == 1'048'576,
+          "Qwen4-35B-A3B enabled YaRN at its 1M native window");
+  auto qwen4Native = qwen4;
+  qwen4Native.descriptor = nativeDesc;
+  const auto nativeGeom = model::RuntimeGeometry::from(qwen4Native, kv::Format::Nvfp4, ops::GdnStateFormat::Float32);
+  require(decodeBytes(nativeGeom, model::DecodeTensor::PageTable) == 32'769 * sizeof(SplashKvPage),
+          "Qwen4-35B-A3B page table grew at its 1M native window");
+  auto qwen4Yarn = qwen4;
+  qwen4Yarn.descriptor = model::servedFor(qwen4.descriptor, 4'194'304);
+  require(qwen4Yarn.descriptor.ropeScaling.yarn() && qwen4Yarn.descriptor.ropeScaling.factor == 4.0 &&
+              qwen4Yarn.descriptor.capabilities.maximumContextTokens == 4'194'304,
+          "Qwen4-35B-A3B did not enable 4x YaRN at 4M context");
+  const auto yarnGeom = model::RuntimeGeometry::from(qwen4Yarn, kv::Format::Nvfp4, ops::GdnStateFormat::Float32);
+  require(decodeBytes(yarnGeom, model::DecodeTensor::PageTable) == 131'073 * sizeof(SplashKvPage),
+          "Qwen4-35B-A3B page table did not size to 4M context");
+  rejects([&] { static_cast<void>(model::servedFor(qwen4.descriptor, 4'194'305)); },
+          "Qwen4-35B-A3B serves at most 4194304 tokens of context",
+          "Qwen4-35B-A3B accepted more than 4M context");
 }
 
 // A block-sparse target's index tables lie beside its page tables; a target without a block index has none.
@@ -787,8 +808,9 @@ void checkIndexTables() {
   const auto geometry = [](const model::LoadedModel &loaded) {
     return model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
   };
-  require(decodeBytes(geometry(loadedModel<model::Qwen4ExpWeights>()), model::DecodeTensor::IndexTable) ==
-                  model::kMaximumPageTableEntries * sizeof(SplashKvPage) &&
+  const auto flash = geometry(loadedModel<model::Qwen4ExpWeights>());
+  require(decodeBytes(flash, model::DecodeTensor::IndexTable) ==
+                  model::pageTableEntries(flash.target) * sizeof(SplashKvPage) &&
               !decodeBytes(geometry(loadedModel<model::Qwen3_8Weights>()), model::DecodeTensor::IndexTable) &&
               !decodeBytes(geometry(loadedModel<model::Qwen3_6MoeWeights>()), model::DecodeTensor::IndexTable),
           "a lane's index table is not its block index's alone");
@@ -1204,17 +1226,17 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkLaneScratch(loadedModel<model::MuseGlimmerWeights>());
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'297'920, 120'406'016},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {136'511'488, 119'619'584},
                               {464'764'928, 490'356'736, 490'356'736});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {108'920'832, 101'777'408},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {108'134'400, 100'990'976},
                               {299'270'144, 240'861'184, 240'861'184});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'888'064, 101'744'640},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'101'632, 100'958'208},
                               {320'536'576, 312'983'552, 312'983'552});
-    // PLE and the mixer share their row buffers with the block scores.
+    // PLE and the mixer share their row buffers with the block scores; 262K native saves both PageTable and IndexTable.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'249'344, 127'664'128}, {464'683'008, 398'671'872, 398'671'872});
+                              {134'676'480, 126'091'264}, {464'683'008, 398'671'872, 398'671'872});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {147'800'064, 143'425'536}, {460'718'080, 380'895'232, 380'895'232});
+                              {147'554'304, 143'179'776}, {460'718'080, 380'895'232, 380'895'232});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
                               {123'863'040, 104'251'392}, {481'427'456, 510'410'752, 510'410'752});
     checkShardedSelectionScratch();

@@ -37,7 +37,7 @@ def values(flag, accepted, refused, repeatable=False):
     )
 
 
-# Up to the runtime's KV ceiling, 1048576; K is 1024 tokens and M a million.
+# Up to the runtime's KV ceiling, 4194304; K is 1024 tokens and M a million.
 ACCEPTED_CONTEXTS = {
     "auto": None,
     "100K": 102400,
@@ -52,9 +52,13 @@ ACCEPTED_CONTEXTS = {
     "987K": 1010688,
     "1024K": 1048576,
     "1048576": 1048576,
+    "2M": 2000000,
+    "4M": 4000000,
+    "4096K": 4194304,
+    "4194304": 4194304,
 }
-# Past 1048576 tokens (1025K is 1049600), or no count of tokens.
-REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
+# Past 4194304 tokens (4097K is 4195328), or no count of tokens.
+REFUSED_CONTEXTS = ("0", "-1", "4194305", "4097K", "5M", "1.5M", "M", "bad")
 # Every shared option: accepted arguments with their value, and refused ones.
 OPTIONS = {
     # An address, which the bind checks, or a UNIX socket's path.
@@ -254,7 +258,7 @@ OPTIONS = {
             ["--cache-history-spacing=4095"],
             ["--cache-history-spacing=2K"],
             ["--cache-history-spacing=0"],
-            ["--cache-history-spacing=2M"],
+            ["--cache-history-spacing=5M"],
             ["--cache-history-spacing=auto"],
         ],
     ),

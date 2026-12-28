@@ -35,14 +35,16 @@ public:
   // buffers other than 1 or 2.
   KvHistoryStream(metal::MetalBackend &backend, metal::AllocationAdmission admission, const kv::Layout &layout,
                   uint32_t extentPages, std::shared_ptr<SsdReaders> readers, kv::SlotFormat format,
-                  uint32_t buffers);
+                  uint32_t buffers, uint32_t maxContextTokens = kv::kMaximumLogicalTokens);
   ~KvHistoryStream();
   KvHistoryStream(const KvHistoryStream &) = delete;
   KvHistoryStream &operator=(const KvHistoryStream &) = delete;
   // One buffer's page table bytes in either extent size, as the memory plan is made before the pool's.
-  [[nodiscard]] static constexpr uint64_t tableBytes(const kv::Layout &layout) {
-    return layout.mostOverExtents(
-        [](uint32_t extentPages) { return alignUp(stagedPages(extentPages) * sizeof(SplashKvPage)); });
+  [[nodiscard]] static constexpr uint64_t tableBytes(const kv::Layout &layout,
+                                                     uint32_t maxContextTokens = kv::kMaximumLogicalTokens) {
+    return layout.mostOverExtents([maxContextTokens](uint32_t extentPages) {
+      return alignUp(stagedPages(extentPages, maxContextTokens) * sizeof(SplashKvPage));
+    });
   }
 
   // Between commands: staging for `pages` pages, or a refusal with nothing changed. It stays until releaseIdle(), which
@@ -75,8 +77,9 @@ public:
 
 private:
   // One for each page of the longest sequence, in whole extents.
-  [[nodiscard]] static constexpr uint64_t stagedPages(uint32_t extentPages) noexcept {
-    constexpr uint64_t most = kv::pagesOf(uint64_t{kv::kMaximumPhysicalTokens});
+  [[nodiscard]] static constexpr uint64_t stagedPages(
+      uint32_t extentPages, uint32_t maxContextTokens = kv::kMaximumLogicalTokens) noexcept {
+    const uint64_t most = kv::pagesOf(uint64_t{maxContextTokens} + SPLASH_SPECULATIVE_SCRATCH_TOKENS);
     return (most + extentPages - 1) / extentPages * extentPages;
   }
 

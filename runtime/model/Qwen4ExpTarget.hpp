@@ -68,6 +68,8 @@ private:
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
     ops::LaneTable indexTables{};
+    ops::LaneTable superBoxes{};
+    uint32_t sboxLayerStride = 0;
     std::span<const uint32_t> indexOffsets{};
     uint32_t rangeFirst = 0;
     uint32_t rangeEnd = 0;

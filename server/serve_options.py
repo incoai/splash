@@ -23,7 +23,7 @@ from .protocol import (
 )
 
 # The longest context any model family serves; one model's may be shorter.
-MAX_CONTEXT_TOKENS = 1048576
+MAX_CONTEXT_TOKENS = 4194304
 # The suffixes of a --max-context: K is 1024 tokens, M a million.
 _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # In tokens; both must equal the engine's own values.

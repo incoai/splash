@@ -130,10 +130,10 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   }
 };
 
-// Qwen4-35B-A3B, whose native window is the runtime's, so YaRN does not stretch it.
+// Qwen4-35B-A3B: 1M native window, stretched to 4M with YaRN when requested.
 inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
     QwenHybridLayout{{.nativeContextTokens = 1'048'576,
-                      .yarnContextTokens = 0,
+                      .yarnContextTokens = 4'194'304,
                       .layers = 40,
                       .hiddenSize = 2048,
                       .vocabularySize = 248320,

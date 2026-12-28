@@ -239,6 +239,9 @@ struct QwenTargetPrefillSequence final {
   std::span<const metal::MetalBuffer> pageTables;
   // Only for a layout with an index.
   metal::MetalBuffer indexTable;
+  // For a block-indexed layout past 256K tokens: Level-2 Super-Box bounds and valid count.
+  metal::MetalBuffer superBoxes;
+  uint32_t validSuperBoxes = 0;
   std::span<const metal::MetalBuffer> convolutionIn;
   std::span<const metal::MetalBuffer> convolutionOut;
   std::span<const metal::MetalBuffer> recurrentIn;

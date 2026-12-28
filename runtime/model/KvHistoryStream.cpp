@@ -66,7 +66,8 @@ struct KvHistoryStream::Impl {
   };
 
   Impl(metal::MetalBackend &backend, metal::AllocationAdmission admission, const kv::Layout &layout,
-       uint32_t extentPages, std::shared_ptr<SsdReaders> readers, kv::SlotFormat format, uint32_t buffers);
+       uint32_t extentPages, std::shared_ptr<SsdReaders> readers, kv::SlotFormat format, uint32_t buffers,
+       uint32_t maxContextTokens);
 
   [[nodiscard]] uint32_t stagingPages() const noexcept { return extents * staging.front()->extentPages(); }
   [[nodiscard]] uint32_t extentsFor(uint32_t pages) const noexcept {
@@ -109,14 +110,14 @@ struct KvHistoryStream::Impl {
 
 KvHistoryStream::Impl::Impl(metal::MetalBackend &backend, metal::AllocationAdmission admission,
                             const kv::Layout &layout, uint32_t extentPages, std::shared_ptr<SsdReaders> readers,
-                            kv::SlotFormat format, uint32_t buffers)
+                            kv::SlotFormat format, uint32_t buffers, uint32_t maxContextTokens)
     : format(checked(layout, format, readers.get(), buffers)), readers(std::move(readers)), buffers(buffers),
       admission(admission), layerBytes(this->format.layerRange(0).bytes) {
-  const uint64_t pages = KvHistoryStream::stagedPages(extentPages);
+  const uint64_t pages = KvHistoryStream::stagedPages(extentPages, maxContextTokens);
   for (uint32_t buffer = 0; buffer < buffers; ++buffer) {
     staging.push_back(std::make_unique<kv::PageStorage>(backend, admission, oneLayer(layout),
                                                         static_cast<uint32_t>(pages), extentPages));
-    tables.push_back(backend.allocateBuffer(tableBytes(layout), metal::BufferStorage::Shared,
+    tables.push_back(backend.allocateBuffer(tableBytes(layout, maxContextTokens), metal::BufferStorage::Shared,
                                             "kv-history/table-" + std::to_string(buffer)));
   }
   counts.buffers = buffers;
@@ -207,9 +208,9 @@ void KvHistoryStream::Impl::drainLocked() noexcept {
 
 KvHistoryStream::KvHistoryStream(metal::MetalBackend &backend, metal::AllocationAdmission admission,
                                  const kv::Layout &layout, uint32_t extentPages, std::shared_ptr<SsdReaders> readers,
-                                 kv::SlotFormat format, uint32_t buffers)
+                                 kv::SlotFormat format, uint32_t buffers, uint32_t maxContextTokens)
     : impl_(std::make_shared<Impl>(backend, std::move(admission), layout, extentPages, std::move(readers),
-                                   std::move(format), buffers)) {}
+                                   std::move(format), buffers, maxContextTokens)) {}
 
 KvHistoryStream::~KvHistoryStream() {
   const std::lock_guard lock(impl_->mutex);

@@ -284,9 +284,13 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::ChainRates, bytesFor<float>(uint64_t{SPLASH_TREE_CHAIN_TOKENS} * SPLASH_TREE_AGREEMENTS));
   put(DecodeTensor::CutoffTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::PageTable,
-      bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
-  if (geometry.target.kvLayout.indexDimension)
-    put(DecodeTensor::IndexTable, bytesFor<SplashKvPage>(kMaximumPageTableEntries));
+      bytesFor<SplashKvPage>(uint64_t{pageTableEntries(geometry.target)} * geometry.target.kvLayout.blockPages()));
+  if (geometry.target.kvLayout.indexDimension) {
+    put(DecodeTensor::IndexTable, bytesFor<SplashKvPage>(pageTableEntries(geometry.target)));
+    if (const uint32_t sboxes = superBoxLayerStride(geometry.target.contextTokens()))
+      put(DecodeTensor::SuperBoxes,
+          bytesFor<BlockIndexerSuperBox>(uint64_t{sboxes} * geometry.target.kvLayout.attentionLayers));
+  }
   // One location for every entry of every attention list of a verify lane.
   if (const auto &shape = geometry.spilledKv)
     put(DecodeTensor::Locations, bytesFor<uint32_t>(
@@ -384,7 +388,7 @@ uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
 }
 
 uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages) {
-  return alignUp(checkedMultiply(bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * pages),
+  return alignUp(checkedMultiply(bytesFor<SplashKvPage>(uint64_t{pageTableEntries(geometry.target)} * pages),
                                  geometry.target.lanes, "decode tensor"));
 }
 

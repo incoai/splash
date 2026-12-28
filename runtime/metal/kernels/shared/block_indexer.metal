@@ -972,18 +972,11 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
 
 // From the anchor's block on, a verify row's bitmap names the blocks of K/V slots that hold its path's attended rows,
 // which it also writes as its row mask.
-kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
-                                      device const SplashTreeRow *tree [[buffer(1)]],
-                                      device const SplashLaneRows *lane_rows [[buffer(2)]],
-                                      device uint *mask [[buffer(3)]],
-                                      device uint *row_masks [[buffer(4)]],
-                                      device uchar *select_scratch [[buffer(5)]],
-                                      constant BlockIndexerTreeParams &p [[buffer(6)]],
-                                      uint2 group [[threadgroup_position_in_grid]],
-                                      uint tid [[thread_index_in_threadgroup]],
-                                      uint lane [[thread_index_in_simdgroup]],
-                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup RadixSelectScratch scratch;
+template <uint Threads>
+inline void indexer_select_tree(device const float *scores, device const SplashTreeRow *tree,
+                                device const SplashLaneRows *lane_rows, device uint *mask, device uint *row_masks,
+                                device uchar *select_scratch, constant BlockIndexerTreeParams &p,
+                                threadgroup RadixSelectScratch &scratch, uint2 group, uint tid, uint lane, uint sg) {
   const uint batch = group.y;
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows rows = lane_rows[batch];
@@ -1016,8 +1009,8 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
       radix_select_row<kShardThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
                                       scratch, tid, lane, sg);
   } else {
-    radix_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
-                                     scratch, tid, lane, sg);
+    radix_select_row<Threads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
+                              scratch, tid, lane, sg);
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (tid) return;
@@ -1034,4 +1027,544 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     const uint block = (anchor + ctz(rest)) / kBlock;
     bits[block / 32] |= 1u << (block % 32);
   }
+}
+
+kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
+                                      device const SplashTreeRow *tree [[buffer(1)]],
+                                      device const SplashLaneRows *lane_rows [[buffer(2)]],
+                                      device uint *mask [[buffer(3)]],
+                                      device uint *row_masks [[buffer(4)]],
+                                      device uchar *select_scratch [[buffer(5)]],
+                                      constant BlockIndexerTreeParams &p [[buffer(6)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup RadixSelectScratch scratch;
+  indexer_select_tree<kSelectThreads>(scores, tree, lane_rows, mask, row_masks, select_scratch, p, scratch, group, tid,
+                                      lane, sg);
+}
+// ============================================================================
+// Level-2 Hierarchical Super-Box QSA Index (B=64 blocks = 256 tokens = 8 pages)
+// ============================================================================
+
+constant constexpr uint kSboxBlocks = BLOCK_INDEXER_SBOX_BLOCKS;
+constant constexpr uint kSboxSelectThreads = BLOCK_INDEXER_SBOX_SELECT_THREADS;
+constant constexpr uint kSboxBits = 10u;
+constant constexpr uint kSboxBins = 1u << kSboxBits;
+constant constexpr uint kSboxMaxWords = 512u; // 512 * 32 = 16,384 super-boxes (4M tokens)
+
+static_assert(kSboxBlocks == 2u * kScoreBlocks, "a super-box spans two fine score tiles");
+static_assert(SPLASH_MAXIMUM_CONTEXT_TOKENS / (kBlock * kSboxBlocks) <= kSboxMaxWords * 32u,
+              "selected_bits covers the maximum context");
+
+// Builds outward-rounded int8 [lo, hi] + float32 scale super-boxes for new complete groups of 64 blocks.
+kernel void block_indexer_build_sbox(constant BlockIndexerBuildSboxParams &p [[buffer(0)]],
+                                     constant ulong *lanes [[buffer(1)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kDimension / 32];
+  const uint layer = group.y, batch = group.z;
+  if (!indexer_lane(batch, p.lanes)) return;
+  const uint sbox = p.start_sbox[batch] + group.x;
+  if (sbox >= p.end_sbox[batch]) return;
+  device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(lanes, batch, 2, 0);
+  device BlockIndexerSuperBox *sboxes = splash_lane_buffer<BlockIndexerSuperBox>(lanes, batch, 2, 1);
+  const uint index_offset = layer * p.index_layer_bytes;
+  const uint first_block = sbox * kSboxBlocks;
+  float lo = float(indexer_block_key(index_table, index_offset, first_block)[tid]);
+  float hi = lo;
+  for (uint j = 1; j < kSboxBlocks; ++j) {
+    const float v = float(indexer_block_key(index_table, index_offset, first_block + j)[tid]);
+    lo = min(lo, v);
+    hi = max(hi, v);
+  }
+  const float local_amax = simd_max(max(fabs(lo), fabs(hi)));
+  if (lane == 0) scratch[sg] = local_amax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float amax = 0.0f;
+  for (uint g = 0; g < kDimension / 32; ++g) amax = max(amax, scratch[g]);
+  float scale = max(amax / 127.0f, 1e-30f);
+  if (127.0f * scale < amax) scale = as_type<float>(as_type<uint>(scale) + 1u);
+  int qlo = clamp(int(floor(lo / scale)), -127, 127);
+  int qhi = clamp(int(ceil(hi / scale)), -127, 127);
+  if (float(qlo) * scale > lo && qlo > -127) --qlo;
+  if (float(qhi) * scale < hi && qhi < 127) ++qhi;
+  device BlockIndexerSuperBox *dst = sboxes + ulong(layer) * p.sbox_layer_stride + sbox;
+  dst->lo[tid] = int8_t(qlo);
+  dst->hi[tid] = int8_t(qhi);
+  if (tid == 0) {
+    dst->scale = scale;
+    dst->pad[0] = 0u;
+    dst->pad[1] = 0u;
+    dst->pad[2] = 0u;
+  }
+}
+
+// Scores every super-box using the max over all verify rows of the sound UB and midpoint ReLU sums.
+// Writes UB scores at [0, n_sboxes) and midpoint scores at [n_sboxes, 2 * n_sboxes) in row 0's score slice.
+kernel void block_indexer_score_sbox_tree(device const bfloat *queries [[buffer(0)]],
+                                          device const SplashLaneRows *lane_rows [[buffer(1)]],
+                                          device float *scores [[buffer(2)]],
+                                          constant BlockIndexerSboxTreeParams &p [[buffer(3)]],
+                                          constant ulong *lanes [[buffer(4)]],
+                                          uint3 group [[threadgroup_position_in_grid]],
+                                          uint3 groups [[threadgroups_per_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kSimdgroups = kScoreThreads / 32u;
+  constexpr uint kVecChunks = kDimension / 4u; // 32 float4 lanes
+  threadgroup bfloat4 q_tg[SPLASH_TARGET_VERIFY_ROWS * kHeads * kVecChunks];
+  threadgroup float q_l2[SPLASH_TARGET_VERIFY_ROWS * kHeads];
+  const uint batch = group.z;
+  if (!indexer_lane(batch, p.tree.lanes)) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (!lr.rows) return;
+  const uint history = p.tree.first_position[batch] / kBlock;
+  if (history <= p.sbox_threshold) return;
+  const uint n_sboxes = history / kSboxBlocks;
+  if (!n_sboxes) return;
+  const uint rows = min(uint(SPLASH_TARGET_VERIFY_ROWS), lr.rows);
+  device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(queries + ulong(lr.first) * kHeads * kDimension);
+  for (uint i = tid; i < rows * kHeads * kVecChunks; i += kScoreThreads) q_tg[i] = q_src[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint rh = sg; rh < rows * kHeads; rh += kSimdgroups) {
+    const float4 qv = float4(q_tg[rh * kVecChunks + lane]);
+    const float norm = sqrt(simd_sum(dot(qv, qv)));
+    if (lane == 0) q_l2[rh] = norm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const BlockIndexerSuperBox *sboxes =
+      splash_lane_buffer<const BlockIndexerSuperBox>(lanes, batch) + p.sbox_layer_offset;
+  device float *ub_out = scores + ulong(lr.first) * p.tree.score_stride;
+  device float *mid_out = ub_out + n_sboxes;
+  constexpr float c_d = float(kDimension + 4u) * (1.0f / 4194304.0f); // (D + 4) * 2^-22
+  const float inv_sqrt_d = rsqrt(float(kDimension));
+  const uint stride = groups.x * kSimdgroups;
+  for (uint s = group.x * kSimdgroups + sg; s < n_sboxes; s += stride) {
+    device const BlockIndexerSuperBox &sb = sboxes[s];
+    const float4 lo4 = float4(reinterpret_cast<device const char4 *>(sb.lo)[lane]);
+    const float4 hi4 = float4(reinterpret_cast<device const char4 *>(sb.hi)[lane]);
+    const float4 mid4 = 0.5f * (lo4 + hi4);
+    const float4 abs4 = max(fabs(lo4), fabs(hi4));
+    const float scale = sb.scale;
+    const float k_l2 = sqrt(simd_sum(dot(abs4, abs4))) * scale;
+    float max_ub = 0.0f;
+    float max_mid = 0.0f;
+    for (uint r = 0; r < rows; ++r) {
+      float ub_sum = 0.0f;
+      float mid_sum = 0.0f;
+      for (uint h = 0; h < kHeads; ++h) {
+        const uint rh = r * kHeads + h;
+        const float4 qv = float4(q_tg[rh * kVecChunks + lane]);
+        const float ub_part = simd_sum(dot(max(qv, 0.0f), hi4) + dot(min(qv, 0.0f), lo4));
+        const float mid_part = simd_sum(dot(qv, mid4));
+        const float ub_dot = ub_part * scale + c_d * q_l2[rh] * k_l2;
+        const float mid_dot = mid_part * scale;
+        ub_sum += max(ub_dot, 0.0f);
+        mid_sum += max(mid_dot, 0.0f);
+      }
+      max_ub = max(max_ub, ub_sum);
+      max_mid = max(max_mid, mid_sum);
+    }
+    if (lane == 0) {
+      ub_out[s] = max_ub * inv_sqrt_d;
+      mid_out[s] = max_mid * inv_sqrt_d;
+    }
+  }
+}
+
+struct IndexerSboxSelectScratch {
+  atomic_uint histogram[kSboxBins];
+  uint selected_bits[kSboxMaxWords];
+  uint simd_counts[kSboxSelectThreads / 32u];
+  uint threshold_bin;
+  uint threshold_wanted;
+  uint threshold_all;
+};
+static_assert(sizeof(IndexerSboxSelectScratch) <= 32768u, "sbox select scratch fits threadgroup memory");
+
+inline void indexer_sbox_mark_top(device const float *s, uint n, uint k, threadgroup IndexerSboxSelectScratch &x,
+                                  uint tid, uint lane, uint sg) {
+  if (!k || !n) return;
+  if (k >= n) {
+    const uint full = n / 32u;
+    for (uint w = tid; w < full; w += kSboxSelectThreads) x.selected_bits[w] = ~0u;
+    if (tid == full && (n % 32u)) x.selected_bits[full] |= (1u << (n % 32u)) - 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
+  }
+  uint prefix = 0u, prefix_mask = 0u, wanted = k;
+  bool all = false;
+  for (int high = 30; high >= 0 && !all; high -= int(kSboxBits)) {
+    const uint width = min(kSboxBits, uint(high) + 1u);
+    const uint shift = uint(high) + 1u - width;
+    const uint bins = 1u << width;
+    for (uint i = tid; i < bins; i += kSboxSelectThreads)
+      atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n; i += kSboxSelectThreads) {
+      const uint v = as_type<uint>(s[i]);
+      if ((v & prefix_mask) == prefix)
+        atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint kRun = kSboxBins / kSboxSelectThreads;
+    uint run[kRun];
+    uint local = 0u;
+    for (uint j = 0; j < kRun; ++j) {
+      const uint below = tid * kRun + j;
+      run[j] = below < bins ? atomic_load_explicit(&x.histogram[bins - 1u - below], memory_order_relaxed) : 0u;
+      local += run[j];
+    }
+    const uint inclusive = simd_prefix_inclusive_sum(local);
+    if (lane == 31u) x.simd_counts[sg] = inclusive;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = inclusive - local + radix_offset<kSboxSelectThreads>(x.simd_counts, lane, sg);
+    if (above < wanted && above + local >= wanted)
+      for (uint j = 0; j < kRun; ++j) {
+        if (above + run[j] >= wanted) {
+          x.threshold_bin = bins - 1u - (tid * kRun + j);
+          x.threshold_wanted = wanted - above;
+          x.threshold_all = run[j] == wanted - above ? 1u : 0u;
+          break;
+        }
+        above += run[j];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    prefix |= x.threshold_bin << shift;
+    prefix_mask |= (bins - 1u) << shift;
+    wanted = x.threshold_wanted;
+    all = x.threshold_all != 0u;
+  }
+  constexpr uint kSimdgroups = kSboxSelectThreads / 32u;
+  const uint words = (n + 31u) / 32u;
+  const uint per = (words + kSimdgroups - 1u) / kSimdgroups;
+  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+  uint before = 0u;
+  if (!all) {
+    uint equal = 0u;
+    for (uint w = w0; w < w1; ++w) {
+      const uint i = w * 32u + lane;
+      equal += i < n && (as_type<uint>(s[i]) & prefix_mask) == prefix ? 1u : 0u;
+    }
+    equal = simd_sum(equal);
+    if (lane == 0u) x.simd_counts[sg] = equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    before = radix_offset<kSboxSelectThreads>(x.simd_counts, lane, sg);
+  }
+  for (uint w = w0; w < w1; ++w) {
+    const uint i = w * 32u + lane;
+    const uint v = i < n ? as_type<uint>(s[i]) & prefix_mask : 0u;
+    const bool eq = i < n && v == prefix;
+    const uint eqs = uint(static_cast<simd_vote::vote_t>(simd_ballot(eq)));
+    const bool take =
+        (i < n && v > prefix) || (eq && (all || before + popcount(eqs & ((1u << lane) - 1u)) < wanted));
+    const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+    if (lane == 0u && word) x.selected_bits[w] |= word;
+    before += popcount(eqs);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Unions top UB, top midpoint, sink, and local super-boxes into a sorted compact list [count, id_0, id_1, ...].
+kernel void block_indexer_select_sbox_tree(device const float *scores [[buffer(0)]],
+                                           device const SplashLaneRows *lane_rows [[buffer(1)]],
+                                           device uint *selected_sboxes [[buffer(2)]],
+                                           constant BlockIndexerSboxTreeParams &p [[buffer(3)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerSboxSelectScratch x;
+  const uint batch = group.y;
+  if (!indexer_lane(batch, p.tree.lanes)) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (!lr.rows) return;
+  const uint history = p.tree.first_position[batch] / kBlock;
+  if (history <= p.sbox_threshold) return;
+  const uint n_sboxes = history / kSboxBlocks;
+  const uint words = (n_sboxes + 31u) / 32u;
+  for (uint w = tid; w < words; w += kSboxSelectThreads) x.selected_bits[w] = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const float *ub = scores + ulong(lr.first) * p.tree.score_stride;
+  device const float *mid = ub + n_sboxes;
+  indexer_sbox_mark_top(ub, n_sboxes, min(p.sbox_top_ub, n_sboxes), x, tid, lane, sg);
+  indexer_sbox_mark_top(mid, n_sboxes, min(p.sbox_top_mid, n_sboxes), x, tid, lane, sg);
+  if (tid == 0u) {
+    const uint sink_end = min(uint(BLOCK_INDEXER_SBOX_SINK), n_sboxes);
+    for (uint s = 0u; s < sink_end; ++s) x.selected_bits[s / 32u] |= 1u << (s % 32u);
+    const uint loc_start = n_sboxes > BLOCK_INDEXER_SBOX_LOCAL ? n_sboxes - BLOCK_INDEXER_SBOX_LOCAL : 0u;
+    for (uint s = loc_start; s < n_sboxes; ++s) x.selected_bits[s / 32u] |= 1u << (s % 32u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Compact ascending super-box IDs into selected_sboxes.
+  constexpr uint kSimdgroups = kSboxSelectThreads / 32u;
+  const uint per = (words + kSimdgroups - 1u) / kSimdgroups;
+  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+  uint my_count = 0u;
+  for (uint w = w0 + lane; w < w1; w += 32u) my_count += popcount(x.selected_bits[w]);
+  my_count = simd_sum(my_count);
+  if (lane == 0u) x.simd_counts[sg] = my_count;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device uint *out = selected_sboxes + ulong(batch) * p.sbox_list_stride;
+  if (tid == 0u) {
+    uint total = 0u;
+    for (uint g = 0u; g < kSimdgroups; ++g) total += x.simd_counts[g];
+    out[0] = min(total, uint(BLOCK_INDEXER_SBOX_MAX_SELECTED));
+  }
+  uint dst = radix_offset<kSboxSelectThreads>(x.simd_counts, lane, sg);
+  for (uint w = w0; w < w1; ++w) {
+    const uint bits = x.selected_bits[w];
+    const uint c = popcount(bits);
+    if (lane == 0u) {
+      uint at = dst;
+      for (uint rest = bits; rest && at < BLOCK_INDEXER_SBOX_MAX_SELECTED; rest &= rest - 1u, ++at)
+        out[1u + at] = w * 32u + ctz(rest);
+    }
+    dst += c;
+  }
+}
+
+// Fine scoring over the union of selected super-boxes + open tail + own tree blocks.
+template <uint TileRows>
+inline void indexer_score_sbox_fine_tree_body(
+    device bfloat *queries, device const bfloat *block_keys, device const SplashTreeRow *tree,
+    device const SplashLaneRows *lane_rows, device float *scores, device const uint *selected_sboxes,
+    constant BlockIndexerSboxTreeParams &p, constant ulong *lanes, uint3 group, uint3 groups, uint tid,
+    threadgroup IndexerStagedScoreTile<TileRows> &tile) {
+  const uint batch = group.z;
+  if (!indexer_lane(batch, p.tree.lanes)) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (!lr.rows) return;
+  const uint anchor = p.tree.first_position[batch], history = anchor / kBlock;
+  if (history <= p.sbox_threshold) {
+    indexer_score_tree_body<TileRows>(queries, block_keys, tree, lane_rows, scores, p.tree, lanes, group, groups, tid,
+                                      tile);
+    return;
+  }
+  const uint rows = min(TileRows, lr.rows);
+  if ((anchor + rows) / kBlock <= p.tree.top_blocks) return;
+  device const uint *sbox_list = selected_sboxes + ulong(batch) * p.sbox_list_stride;
+  const uint M = sbox_list[0];
+  const uint n_sboxes = history / kSboxBlocks;
+  const uint tail = history - n_sboxes * kSboxBlocks;
+  const uint compact_history = M * kSboxBlocks + tail;
+  const bool own = group.x + 1u == groups.x;
+  const uint fine_tiles = M * 2u + (tail + kScoreBlocks - 1u) / kScoreBlocks;
+  const uint2 run = own ? uint2(0u) : indexer_step_run(fine_tiles, group.x, groups.x - 1u);
+  if (!own && run.x == run.y) return;
+  if (own)
+    for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
+      const uint row = chunk / kScoreChunks;
+      uint4 data = 0;
+      if (row < rows && (anchor + tree[lr.first + row].depth) % kBlock == kBlock - 1u)
+        data = reinterpret_cast<device const uint4 *>(block_keys +
+                                                      (ulong(lr.first) + row) * kDimension)[chunk % kScoreChunks];
+      reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;
+    }
+  device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(lanes, batch);
+  const auto score_tile = [&](auto lane_queries) {
+    if (own) {
+      indexer_tile_products<TileRows, true>(lane_queries, tile.k, tile.products);
+      if (tid < rows) {
+        uint depth = 0u;
+        for (uint rest = tree[lr.first + tid].ancestors; rest; rest &= rest - 1u, ++depth)
+          if ((anchor + depth) % kBlock == kBlock - 1u)
+            scores[ulong(lr.first + tid) * p.tree.score_stride + compact_history +
+                   ((anchor + depth) / kBlock - history)] = indexer_tile_score(tile.products, tid, ctz(rest));
+      }
+      return;
+    }
+    for (uint s = run.x; s < run.y; ++s) {
+      uint real_block0, compact_block0, limit;
+      if (s < M * 2u) {
+        const uint sbox_id = sbox_list[1u + s / 2u];
+        real_block0 = sbox_id * kSboxBlocks + (s % 2u) * kScoreBlocks;
+        compact_block0 = s * kScoreBlocks;
+        limit = compact_block0 + kScoreBlocks;
+      } else {
+        const uint t_off = (s - M * 2u) * kScoreBlocks;
+        real_block0 = n_sboxes * kSboxBlocks + t_off;
+        compact_block0 = M * kSboxBlocks + t_off;
+        limit = compact_history;
+      }
+      indexer_load_index(tile.k, index_table, p.tree.index_offset, real_block0, history, tid);
+      indexer_tile_products<TileRows, true>(lane_queries, tile.k, tile.products);
+      indexer_store_scores<TileRows>(tile.products, scores, lr.first, rows, p.tree.score_stride, compact_block0, limit,
+                                     tid);
+      if (s + 1u < run.y) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+  device bfloat *lane_queries = queries + ulong(lr.first) * kHeads * kDimension;
+  if (rows == TileRows) {
+    score_tile(lane_queries);
+  } else {
+    indexer_load_queries<TileRows>(tile.q, lane_queries, rows, tid);
+    score_tile(tile.q);
+  }
+}
+
+#define INDEXER_SCORE_SBOX_FINE_TREE_KERNEL(Name, TileRows)                                                        \
+  kernel void Name(device bfloat *queries [[buffer(0)]], device const bfloat *block_keys [[buffer(1)]],            \
+                   device const SplashTreeRow *tree [[buffer(2)]],                                                 \
+                   device const SplashLaneRows *lane_rows [[buffer(3)]], device float *scores [[buffer(4)]],       \
+                   device const uint *selected_sboxes [[buffer(5)]],                                               \
+                   constant BlockIndexerSboxTreeParams &p [[buffer(6)]], constant ulong *lanes [[buffer(7)]],      \
+                   uint3 group [[threadgroup_position_in_grid]], uint3 groups [[threadgroups_per_grid]],           \
+                   uint tid [[thread_index_in_threadgroup]]) {                                                     \
+    threadgroup IndexerStagedScoreTile<TileRows> tile;                                                             \
+    indexer_score_sbox_fine_tree_body<TileRows>(queries, block_keys, tree, lane_rows, scores, selected_sboxes, p,  \
+                                                lanes, group, groups, tid, tile);                                  \
+  }
+INDEXER_SCORE_SBOX_FINE_TREE_KERNEL(block_indexer_score_sbox_fine_tree, kScoreRows)
+INDEXER_SCORE_SBOX_FINE_TREE_KERNEL(block_indexer_score_sbox_fine_tree16, SPLASH_TARGET_VERIFY_ROWS)
+#undef INDEXER_SCORE_SBOX_FINE_TREE_KERNEL
+
+// Maps compact candidate index back to its real block index and selects top_blocks.
+template <uint Threads>
+inline void indexer_select_sbox_fine_tree_body(device const float *scores, device const SplashTreeRow *tree,
+                                               device const SplashLaneRows *lane_rows, device uint *mask,
+                                               device uint *row_masks, device uchar *select_scratch,
+                                               device const uint *selected_sboxes,
+                                               constant BlockIndexerSboxTreeParams &p,
+                                               threadgroup RadixSelectScratch &x, uint2 group, uint tid, uint lane,
+                                               uint sg) {
+  const uint batch = group.y;
+  if (!indexer_lane(batch, p.tree.lanes)) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (group.x >= lr.rows) return;
+  const uint anchor = p.tree.first_position[batch], history = anchor / kBlock;
+  if (history <= p.sbox_threshold) {
+    indexer_select_tree<Threads>(scores, tree, lane_rows, mask, row_masks, select_scratch, p.tree, x, group, tid, lane,
+                                 sg);
+    return;
+  }
+  const uint row = lr.first + group.x, slot = anchor + group.x;
+  const SplashTreeRow place = tree[row];
+  const uint complete = (anchor + place.depth + 1u) / kBlock;
+  const uint words = min(p.tree.mask_words, ((slot + 1u) / kBlock + BLOCK_INDEXER_TILE_SLACK) / 32u + 1u);
+  device uint *bits = mask + ulong(row) * p.tree.mask_words;
+  device const uint *sbox_list = selected_sboxes + ulong(batch) * p.sbox_list_stride;
+  const uint M = sbox_list[0];
+  const uint n_sboxes = history / kSboxBlocks;
+  const uint tail = history - n_sboxes * kSboxBlocks;
+  const uint compact_history = M * kSboxBlocks + tail;
+  const uint cand_count = compact_history + (complete - history);
+  const auto real_block = [&](uint c) {
+    if (c < M * kSboxBlocks) return sbox_list[1u + c / kSboxBlocks] * kSboxBlocks + (c % kSboxBlocks);
+    if (c < compact_history) return n_sboxes * kSboxBlocks + (c - M * kSboxBlocks);
+    return history + (c - compact_history);
+  };
+  for (uint w = tid; w < words; w += Threads) bits[w] = 0u;
+  threadgroup_barrier(mem_flags::mem_device);
+  device atomic_uint *atomic_bits = reinterpret_cast<device atomic_uint *>(bits);
+  if (cand_count <= p.tree.top_blocks) {
+    for (uint c = tid; c < cand_count; c += Threads) {
+      const uint rb = real_block(c);
+      atomic_fetch_or_explicit(&atomic_bits[rb / 32u], 1u << (rb % 32u), memory_order_relaxed);
+    }
+  } else {
+    device const float *s = scores + ulong(row) * p.tree.score_stride;
+    constexpr uint kBins = 1u << kRadixBits;
+    constexpr uint kShift0 = 31u - kRadixBits;
+    for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = tid; c < cand_count; c += Threads)
+      atomic_fetch_add_explicit(&x.histogram[(as_type<uint>(s[c]) >> kShift0) & (kBins - 1u)], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    radix_threshold<Threads>(x, kBins, p.tree.top_blocks, tid, lane, sg);
+    const RadixThreshold threshold = x.threshold;
+    const uint bin0 = threshold.bin;
+    uint prefix = bin0 << kShift0;
+    uint prefix_mask = (kBins - 1u) << kShift0;
+    uint wanted = threshold.wanted;
+    bool all = threshold.all != 0u;
+    if (all || threshold.count <= kRadixCandidates) {
+      if (!all && tid == 0u) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint c = tid; c < cand_count; c += Threads) {
+        const uint v = as_type<uint>(s[c]);
+        const uint top = (v >> kShift0) & (kBins - 1u);
+        if (all ? top >= bin0 : top > bin0) {
+          const uint rb = real_block(c);
+          atomic_fetch_or_explicit(&atomic_bits[rb / 32u], 1u << (rb % 32u), memory_order_relaxed);
+        } else if (!all && top == bin0) {
+          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] =
+              uint2(v, real_block(c));
+        }
+      }
+      if (!all) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        radix_select_candidates<Threads>(x.candidates, atomic_load_explicit(&x.candidate_count, memory_order_relaxed),
+                                         30 - int(kRadixBits), prefix, prefix_mask, wanted, bits, x, tid, lane, sg);
+      }
+    } else {
+      for (int high = 30 - int(kRadixBits); high >= 0 && !all; high -= int(kRadixBits)) {
+        const uint width = min(kRadixBits, uint(high) + 1u), shift = uint(high) + 1u - width;
+        const uint bins = 1u << width;
+        for (uint i = tid; i < bins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = tid; c < cand_count; c += Threads) {
+          const uint v = as_type<uint>(s[c]);
+          if ((v & prefix_mask) == prefix)
+            atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        radix_threshold<Threads>(x, bins, wanted, tid, lane, sg);
+        prefix |= x.threshold.bin << shift;
+        prefix_mask |= (bins - 1u) << shift;
+        wanted = x.threshold.wanted;
+        all = x.threshold.all != 0u;
+      }
+      // Single-thread exact tie-break in strictly ascending real_block order.
+      threadgroup_barrier(mem_flags::mem_device);
+      if (tid == 0u) {
+        uint taken_eq = 0u;
+        for (uint c = 0u; c < cand_count; ++c) {
+          const uint v = as_type<uint>(s[c]) & prefix_mask;
+          if (v > prefix || (v == prefix && (all || taken_eq++ < wanted))) {
+            const uint rb = real_block(c);
+            bits[rb / 32u] |= 1u << (rb % 32u);
+          }
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid) return;
+  bits[complete / 32u] |= 1u << (complete % 32u);
+  uint attended = 0u, depth = 0u;
+  for (uint rest = place.ancestors; rest; rest &= rest - 1u, ++depth) {
+    const uint block = (anchor + depth) / kBlock;
+    if ((bits[block / 32u] >> (block % 32u)) & 1u) attended |= 1u << ctz(rest);
+  }
+  row_masks[row] = attended;
+  const uint first = anchor / kBlock;
+  for (uint w = first / 32u; w < min(words, (slot + 1u) / kBlock / 32u + 1u); ++w)
+    bits[w] &= w == first / 32u ? (1u << (first % 32u)) - 1u : 0u;
+  for (uint rest = attended; rest; rest &= rest - 1u) {
+    const uint block = (anchor + ctz(rest)) / kBlock;
+    bits[block / 32u] |= 1u << (block % 32u);
+  }
+}
+
+kernel void block_indexer_select_sbox_fine_tree(device const float *scores [[buffer(0)]],
+                                                device const SplashTreeRow *tree [[buffer(1)]],
+                                                device const SplashLaneRows *lane_rows [[buffer(2)]],
+                                                device uint *mask [[buffer(3)]],
+                                                device uint *row_masks [[buffer(4)]],
+                                                device uchar *select_scratch [[buffer(5)]],
+                                                device const uint *selected_sboxes [[buffer(6)]],
+                                                constant BlockIndexerSboxTreeParams &p [[buffer(7)]],
+                                                uint2 group [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]],
+                                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup RadixSelectScratch scratch;
+  indexer_select_sbox_fine_tree_body<kSboxSelectThreads>(scores, tree, lane_rows, mask, row_masks, select_scratch,
+                                                         selected_sboxes, p, scratch, group, tid, lane, sg);
 }

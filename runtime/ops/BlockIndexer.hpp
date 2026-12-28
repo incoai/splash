@@ -63,7 +63,29 @@ struct IndexerTreeRows final {
   BlockIndex index;
   uint32_t topBlocks = 0;
   uint32_t maskWords = 0;
-  [[nodiscard]] uint32_t scoreStride() const noexcept { return maskWords * 32; }
+  uint32_t scoreStrideOverride = 0;
+  [[nodiscard]] uint32_t scoreStride() const noexcept {
+    return scoreStrideOverride ? scoreStrideOverride : maskWords * 32;
+  }
+};
+
+struct IndexerSuperBoxBuild final {
+  LaneTable indexTables;
+  LaneTable superBoxes;
+  uint32_t layers = 0;
+  uint32_t indexLayerBytes = 0;
+  uint32_t sboxLayerStride = 0;
+  std::span<const uint32_t> startSbox;
+  std::span<const uint32_t> endSbox;
+};
+
+struct IndexerSuperBoxes final {
+  LaneTable superBoxes;
+  uint32_t layerOffset = 0;
+  metal::MetalBuffer selectedSboxes;
+  uint32_t thresholdBlocks = BLOCK_INDEXER_SBOX_THRESHOLD_BLOCKS;
+  uint32_t topUb = BLOCK_INDEXER_SBOX_TOP_UB;
+  uint32_t topMid = BLOCK_INDEXER_SBOX_TOP_MID;
 };
 
 // In every attention layer of a step. A fold names one lane and no index table.
@@ -134,11 +156,14 @@ struct BlockIndexer final {
   [[nodiscard]] static constexpr bool shardsSelection(uint64_t contextTokens) noexcept {
     return contextTokens / BLOCK_INDEXER_BLOCK > kShardedSelectBlocks;
   }
+  // Builds outward-rounded int8 [lo, hi] + float32 scale Level-2 super-boxes for [startSbox[l], endSbox[l]).
+  static void addBuildSuperBoxes(metal::CommandGraph &graph, const IndexerSuperBoxBuild &build);
   // Scores the rows against the index and against the block keys of blocks their own paths complete. `rowMasks` gets a
   // word per row, the rows of its lane's block that it attends.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {},
+                            const IndexerSuperBoxes *superBoxes = nullptr);
   // The selection of addTreeSelect alone, over scores that the rows already hold.
   static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
                           metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
