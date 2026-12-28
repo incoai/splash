@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -249,15 +250,18 @@ struct MoeLoadPart final {
 };
 
 // addLoad runs between the grouping and the expert passes: it makes the parts' experts resident and
-// writes their slots. `beside` adds dispatches that run meanwhile, on experts resident before it: a function for each
-// round of reads, as a round's staging empties only after its dispatches, and any others for the last.
+// writes their slots. `nextBlock` is the next streamed block the schedule will load, if any; `beside`
+// adds dispatches that run meanwhile, on experts resident before it: a function for each round of reads,
+// as a round's staging empties only after its dispatches, and any others for the last.
 class MoeExpertStream {
 public:
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
+                       std::optional<uint32_t> nextBlock,
                        std::span<const std::function<void()>> beside = {}) const = 0;
   // Every block's experts are resident, until memory goes back between commands: one encoded now takes no loads.
   [[nodiscard]] virtual bool whole() const = 0;
+  [[nodiscard]] virtual uint32_t blocks() const noexcept { return 0; }
 };
 
 inline bool BlockMoeWeights::loads() const { return stream && !stream->whole(); }

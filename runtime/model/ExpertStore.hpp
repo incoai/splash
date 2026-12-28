@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace splash::model {
@@ -58,8 +59,10 @@ public:
   // Points `weights` at the block's slots; its router, shared gate and selection bias, set before, predict routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
+               std::optional<uint32_t> nextBlock,
                std::span<const std::function<void()>> beside = {}) const override;
   [[nodiscard]] bool whole() const override;
+  [[nodiscard]] uint32_t blocks() const noexcept override;
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a
   // load that routes the expert repeats and reports.
   [[nodiscard]] bool fillFree();

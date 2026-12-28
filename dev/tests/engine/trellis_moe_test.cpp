@@ -418,7 +418,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
 // that holds them all, with every expert resident, half of them, or none.
 void checkStreamed(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified, bool staged) {
   struct Stream final : MoeExpertStream {
-    void addLoad(metal::CommandGraph &, std::span<const MoeLoadPart>, uint32_t,
+    void addLoad(metal::CommandGraph &, std::span<const MoeLoadPart>, uint32_t, std::optional<uint32_t>,
                  std::span<const std::function<void()>> beside) const override {
       for (const auto &resident : beside) resident();
     }
