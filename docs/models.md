@@ -658,6 +658,18 @@ splash serve --model local/qwen \
   text. An MLX model has its own tower.
 - `--revision` and `--draft-revision` do not apply, and `--mmproj` excludes
   `--language-only`. `--lora` works as for a Hub model.
+- `--ple` names a local GGUF file whose n-gram table
+  (`per_layer_token_embd.weight`) a Qwen4-35B-A3B or Qwen3.8-Flash-Next GGUF
+  target loads in place of its own, as llama.cpp's `--ple` does: a quant with an
+  IQ4_NL table serves with the Q8_0 one published beside it. The target keeps
+  all its own files, and a table file with no tensor, or with one the target
+  does not hold in the same shape, is refused.
+
+```sh
+splash serve --model local/qwen4 \
+  --model-dir /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --ple /models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+```
 
 Splash links the files and copies nothing. Each start checks them again; after you
 change one, restart.
@@ -691,6 +703,7 @@ PYTHONPATH="$ROOT" "$ROOT/python/bin/python3" -s -P -m server.server "$MODEL" \
 | `draft` | A draft's folder; by default the family's, from the Hugging Face cache. |
 | `mmproj` | A GGUF's vision projector. |
 | `lora` | A [LoRA adapter's](#lora-adapters) folder. |
+| `ple` | The GGUF file of a GGUF target's n-gram table, as `--ple` above. |
 | `language_only` | Leave the vision tower out. |
 | `models_dir` | Where prepared models are kept; by default [Splash's own folder](server.md#files-splash-writes). The server needs write access there. |
 

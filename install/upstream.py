@@ -625,9 +625,10 @@ def _gguf_target(repo, variant, language_only, scratch):
     )
 
 
-def gguf_target(repo, names, scratch, *, projector=None):
+def gguf_target(repo, names, scratch, *, projector=None, table=None):
     """The GGUF target of the files names, its configuration and headers written into
-    scratch; projector gives its vision projector's name and header."""
+    scratch; projector gives its vision projector's name and header, table names the
+    file of its n-gram table (`splash serve --ple`)."""
     # The native loader finds a split GGUF's parts by name, side by side in target/.
     linked = part_names(names)
     files = {"target/" + link: part for link, part in zip(linked, names, strict=True)}
@@ -640,6 +641,14 @@ def gguf_target(repo, names, scratch, *, projector=None):
             header = gguf.Metadata(stream, tensors=True, values=first is None)
         (target / link).write_bytes(header.raw)
         first = first or header
+    if table is not None:
+        try:
+            with repo.open(table) as stream:
+                header = gguf.Metadata(stream, tensors=True, values=False)
+        except models.ModelError as error:
+            raise models.ModelError(f"table file {table}: {error}") from None
+        (scratch / assembly.GGUF_TABLE).write_bytes(header.raw)
+        files[assembly.GGUF_TABLE] = table
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
     family = check_headers("gguf", config, target)

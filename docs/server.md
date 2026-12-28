@@ -137,7 +137,9 @@ Bash, `install/completions/_splash` for Zsh after `compinit`, or
 `install/completions/splash.fish` for fish.
 
 Completion suggests commands, installed and suggested models
-(`install/suggested-models.tsv`) and local paths, without network access.
+(`install/suggested-models.tsv`) and local paths, without network access. Paths
+complete for `--model-dir`, `--draft-model`, `--mmproj`, `--lora`, `--ple`,
+`--chat-template-file`, `--cache-dir` and `--loop-adapter`.
 
 ## Server configuration
 
@@ -151,6 +153,7 @@ Completion suggests commands, installed and suggested models
 | `--model-dir` | None | Serve a local GGUF file, or a folder with a GGUF or MLX model, without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF's vision projector; needs `--model-dir`. |
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
+| `--ple` | None | A local GGUF file whose n-gram table a GGUF target loads in place of its own; requires `--model-dir`. See [local model files](models.md#local-model-files). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
 | `--draft-model` | The family's own DFlash2 draft | Another draft, a repository or a local folder. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft's default branch | The draft's branch, tag or commit; a full commit stays fixed. |

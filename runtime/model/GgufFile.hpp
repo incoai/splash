@@ -92,11 +92,15 @@ struct GgufMetadata {
   [[nodiscard]] std::string architecture() const;
 };
 
+// The name of a GGUF target's table file (`splash serve --ple`; install/assembly.py GGUF_TABLE).
+inline constexpr std::string_view kGgufTableFile = "ple-table";
+
 class GgufFile final {
 public:
   explicit GgufFile(WeightSource &source);
   // `sources` are one file or every part of a split GGUF in split order. Of headers alone, the start of the tensor data
-  // is not set.
+  // is not set. A last source named kGgufTableFile is a GGUF of its own, each tensor of which replaces the one of
+  // that name and shape.
   explicit GgufFile(std::span<WeightSource *const> sources, SourceContents contents = SourceContents::Files);
 
   [[nodiscard]] const WeightSource &source() const noexcept { return *sources_.front(); }
@@ -110,6 +114,7 @@ public:
   [[nodiscard]] const GgufTensor &require(std::string_view name) const;
 
 private:
+  GgufFile() = default;
   void parse(WeightSource &source, uint32_t file, SourceContents contents);
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;

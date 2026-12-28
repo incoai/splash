@@ -230,7 +230,7 @@ def selection_link(
 
 
 def local_selection_link(
-    models: Path, target, draft, mmproj, language_only, lora=None
+    models: Path, target, draft, mmproj, language_only, lora=None, ple=None
 ) -> Path:
     """The selection link of a model prepared from local files, apart from every Hub
     selection's, whose hashed form is a list."""
@@ -242,6 +242,8 @@ def local_selection_link(
     }
     if lora:
         selection["lora"] = str(lora)
+    if ple:
+        selection["ple"] = str(ple)
     return _hashed_link(models, selection)
 
 

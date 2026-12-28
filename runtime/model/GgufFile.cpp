@@ -156,6 +156,12 @@ GgufFile::GgufFile(WeightSource &source) : GgufFile(std::array<WeightSource *, 1
 
 GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents contents)
     : sources_(sources.begin(), sources.end()) {
+  // The table file is parsed apart, so the split it is stamped a part of does not matter.
+  WeightSource *table = nullptr;
+  if (!sources_.empty() && sources_.back()->path().filename() == kGgufTableFile) {
+    table = sources_.back();
+    sources_.pop_back();
+  }
   if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
   for (uint32_t file = 0; file < sources_.size(); ++file) {
     try {
@@ -170,6 +176,22 @@ GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents conten
                     (sources_.size() == 1 ? " file" : " files"));
   if (metadata_.unsignedValue("split.tensors.count").value_or(tensors_.size()) != tensors_.size())
     throw GgufError("the GGUF's split files hold another number of tensors than split.tensors.count");
+  // The errors name no path: the model check reads a copy of the table file's header.
+  if (table) {
+    GgufFile held;
+    held.parse(*table, 0, contents);
+    if (held.tensors_.empty()) throw GgufError("the table file holds no tensor");
+    for (GgufTensor &tensor : held.tensors_) {
+      const auto replaced = index_.find(tensor.name);
+      if (replaced == index_.end())
+        throw GgufError("the table file holds " + tensor.name + ", which the GGUF does not");
+      if (tensors_[replaced->second].dims != tensor.dims)
+        throw GgufError("the table file holds " + tensor.name + " in another shape than the GGUF");
+      tensor.file = static_cast<uint32_t>(sources_.size());
+      tensors_[replaced->second] = std::move(tensor);
+    }
+    sources_.push_back(table);
+  }
   rotation_ = readRotation();
 }
 

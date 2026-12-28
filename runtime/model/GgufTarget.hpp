@@ -17,7 +17,7 @@
 namespace splash::model {
 
 // The one GGUF of a target directory, or every part of a split one
-// (NAME-0000K-of-0000N.gguf, K = 1..N) in split order.
+// (NAME-0000K-of-0000N.gguf, K = 1..N) in split order, then its table file (kGgufTableFile) where it has one.
 [[nodiscard]] std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory);
 
 // The images, from a GGUF's metadata with what streams: the layers' first.

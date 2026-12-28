@@ -7,7 +7,8 @@
 #include <string>
 
 namespace splash::model {
-std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory) {
+namespace {
+std::vector<std::filesystem::path> findParts(const std::filesystem::path &directory) {
   std::vector<std::filesystem::path> found;
   std::error_code error;
   for (const auto &entry : std::filesystem::directory_iterator(directory, error))
@@ -42,6 +43,13 @@ std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &
   for (size_t index = 0; index < parts.size(); ++index)
     if (parts[index].number != index + 1 || parts[index].count != parts.size()) throw GgufError(notSplit);
   return found;
+}
+} // namespace
+
+std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory) {
+  std::vector<std::filesystem::path> files = findParts(directory);
+  if (const auto table = directory / kGgufTableFile; std::filesystem::exists(table)) files.push_back(table);
+  return files;
 }
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
