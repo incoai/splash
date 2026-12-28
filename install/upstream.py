@@ -933,6 +933,13 @@ def _weight_files(repo, prefix="", exclude=None, stem="model"):
             tensor.startswith(prefix) for tensor in _safetensors_tensors(repo, whole)
         )
         names = {whole} if holds else set()
+    elif any(
+        name.startswith(stem + "-") and name.endswith(".safetensors")
+        for name in repo.files
+    ):
+        raise models.ModelError(
+            f"the checkpoint's shards need their index, {whole}.index.json"
+        )
     else:
         raise models.ModelError("model has no safetensors checkpoint")
     if unusable := sorted(

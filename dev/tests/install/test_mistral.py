@@ -14,6 +14,7 @@ from unittest import mock
 import regex
 from tokenizers import Tokenizer
 
+from dev.benchmarks import chat_prompts
 from dev.tests.installer_fixtures import (
     CONFIGS,
     NEMOCHONK,
@@ -391,6 +392,41 @@ class MistralInstallationTests(unittest.TestCase):
                 },
                 {target},
             )
+
+    def test_shards_without_their_index_name_it(self):
+        target = mistral_release(self.root / "NemoChonk-Nano-95B-A7B-Preview")
+        (target / "consolidated.safetensors.index.json").unlink()
+        with self.assertRaisesRegex(
+            models.ModelError, "need their index, consolidated.safetensors.index.json"
+        ):
+            self.quietly(
+                local.prepare_local_model,
+                target,
+                draft_dir(self.root / "draft", NEMOCHONK),
+                models_dir=self.root / "models",
+                language_only=True,
+            )
+
+    def test_the_benchmarks_chat_requests_take_the_familys_template(self):
+        # The release holds no chat template, and thinking off is its least effort.
+        prepared, _ = self.quietly(
+            local.prepare_local_model,
+            mistral_release(self.root / "NemoChonk-Nano-95B-A7B-Preview"),
+            draft_dir(self.root / "draft", NEMOCHONK),
+            models_dir=self.root / "models",
+            language_only=True,
+        )
+        tokenizer, template = chat_prompts.model_tokenizer(prepared)
+        self.assertIsNone(tokenizer.chat_template)
+        header = '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]'
+        text = chat_prompts.TEXTS[0]
+        self.assertEqual(
+            chat_prompts.render_text(tokenizer, text, template),
+            f"{header}{text}[/INST]",
+        )
+        counting = chat_prompts.encode(tokenizer, f"{header}{text}[/INST]")
+        self.assertEqual(chat_prompts.model_prompts(prepared)[0], counting)
+        self.assertEqual(chat_prompts.model_profile_tokens(prepared)[3], counting)
 
     def test_a_config_json_beside_params_makes_an_mlx_model(self):
         self.assertTrue(mistral.released(("params.json", "tekken.json")))
