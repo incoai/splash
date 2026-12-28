@@ -11,7 +11,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from tokenizers import Tokenizer, decoders, models
+from tokenizers import AddedToken, Tokenizer, decoders, models
 
 from dev.tests import native_peer
 from dev.tests.server_fixtures import (
@@ -2051,6 +2051,71 @@ class CallbackStreamerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual("".join(chunks), "a" * length + "Z")
         self.assertIsNone(streamer.stop_sequence)
+
+    def test_callback_streamer_visible_tags_match_one_shot_across_runs(self):
+        tags = (THINK_END, TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
+        tokenizer = ByteLevelTestTokenizer(
+            [b"alpha ", b"beta", b"\xf0", b"\x9f", b"\x9a", b"\x80", b"STOP"]
+        )
+        tokenizer.backend_tokenizer.add_special_tokens(
+            [
+                AddedToken(tag, normalized=False, lstrip=False, rstrip=False)
+                for tag in tags
+            ]
+        )
+        a, b, f0, f9, f9a, f80, stop_tok = tokenizer.token_ids
+        think_end, call_open, call_close = (
+            tokenizer.backend_tokenizer.token_to_id(tag) for tag in tags
+        )
+        cases = (
+            # Multi-run ending on plain text, emoji, incomplete UTF-8, and a tag.
+            ([a, think_end, call_open, b, call_close, f0, f9, f9a, f80], ()),
+            ([a, think_end, b, f0, f9], ()),
+            ([a, f0, f9, think_end, b], ()),
+            ([a, think_end, call_open, b, call_close], ()),
+            ([a, think_end, b, stop_tok, a], ("betaSTOP",)),
+        )
+        for token_ids, stops in cases:
+            with self.subTest(token_ids=token_ids, stops=stops):
+                chunks = []
+                streamer = backend_api.CallbackStreamer(
+                    tokenizer, chunks.append, stops, tags=tags
+                )
+                for token in token_ids:
+                    streamer.put_tokens([token])
+                streamer.end()
+                # A second end() is a no-op.
+                streamer.end()
+                expected = streamer._decode(token_ids).rstrip("\ufffd")
+                if stops:
+                    self.assertEqual(streamer.stop_sequence, stops[0])
+                    expected = expected.split(stops[0], 1)[0]
+                self.assertEqual("".join(chunks), expected)
+
+        # An invalid decoder prefix in an earlier run reconciles at the tag, while one
+        # in the final run still falls back to whole-output reconciliation.
+        for fail_step in (1, 3):
+            with self.subTest(fail_step=fail_step):
+                token_ids = [a, think_end, b, f0, f9, f9a, f80]
+                chunks = []
+                streamer = backend_api.CallbackStreamer(
+                    tokenizer, chunks.append, tags=tags
+                )
+                calls = 0
+                real_step = streamer.decode_stream.step
+
+                def flaky_step(backend, token_id):
+                    nonlocal calls
+                    calls += 1
+                    if calls == fail_step:
+                        raise ValueError("Invalid prefix encountered")
+                    return real_step(backend, token_id)
+
+                streamer.decode_stream = SimpleNamespace(step=flaky_step)
+                for token in token_ids:
+                    streamer.put_tokens([token])
+                streamer.end()
+                self.assertEqual("".join(chunks), streamer._decode(token_ids))
 
 
 if __name__ == "__main__":

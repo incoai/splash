@@ -354,6 +354,27 @@ class RequestContractTests(HarnessTestCase):
         self.assertFalse(handler.client_disconnected())
         self.assertTrue(handler.client_disconnected())
 
+    def test_client_disconnected_tracks_repeated_polls_and_socket_changes(self):
+        first, first_peer = socket.socketpair()
+        second, second_peer = socket.socketpair()
+        self.addCleanup(first.close)
+        self.addCleanup(first_peer.close)
+        self.addCleanup(second.close)
+        self.addCleanup(second_peer.close)
+        handler = object.__new__(api.FrontendHandler)
+        handler.connection = first
+        for _ in range(4):
+            self.assertFalse(handler.client_disconnected())
+        # Replacing the socket updates the polled descriptor without hiding EOF.
+        handler.connection = second
+        self.assertFalse(handler.client_disconnected())
+        second_peer.close()
+        self.assertTrue(handler.client_disconnected())
+        first.close()
+        handler.connection = first
+        with self.assertRaises(ValueError):
+            handler.client_disconnected()
+
     def test_descriptor_exhaustion_does_not_read_as_a_disconnect(self):
         local, peer = socket.socketpair()
         self.addCleanup(local.close)

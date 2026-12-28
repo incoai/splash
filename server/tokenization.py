@@ -345,7 +345,6 @@ class PromptTokenizer:
             segmented = (
                 self._segmentable
                 and boundary - reused_chars > _SEGMENT_CHARS
-                and QUOTE not in prefix
                 and self._fast_backend() is not None
             )
             if key is None:
@@ -362,7 +361,11 @@ class PromptTokenizer:
                         if not marker and not segmented:
                             continue
                         if prefix[start:end] != kept[start:end] or (
-                            not marker and prefix[end : end + 1] != kept[end : end + 1]
+                            not marker
+                            and (
+                                prefix[end : end + 1] != kept[end : end + 1]
+                                or prefix.startswith(QUOTE, end)
+                            )
                         ):
                             break
                         count, start = i + 1, end
@@ -426,10 +429,29 @@ class PromptTokenizer:
         turns = [turn for turn in found if turn[1] <= last]
         for start, stop, generated in (*turns, (last, None, None)):
             if segmented and start - begin > _SEGMENT_CHARS:
-                for end, tokens in _segments(
-                    self.tokenizer.backend_tokenizer, tokenizable(text[:start]), begin
-                ):
-                    yield end, tokens, True
+                if text.find(QUOTE, begin, start) < 0:
+                    for end, tokens in _segments(
+                        self.tokenizer.backend_tokenizer,
+                        tokenizable(text[begin:start]),
+                    ):
+                        yield begin + end, tokens, True
+                else:
+                    pos = begin
+                    while pos < start:
+                        end = start
+                        if start - pos > _SEGMENT_CHARS:
+                            search = pos + _SEGMENT_CHARS
+                            while cut := _SEGMENT_END.search(text, search, start):
+                                candidate = cut.end()
+                                # Never cut against QUOTE, whose underscores match \w.
+                                if not text.endswith(
+                                    QUOTE, pos, candidate
+                                ) and not text.startswith(QUOTE, candidate):
+                                    end = candidate
+                                    break
+                                search = candidate
+                        yield end, self.tokens(text[pos:end]), True
+                        pos = end
             elif start > begin:
                 yield start, self.tokens(text[begin:start]), True
             if generated is not None:

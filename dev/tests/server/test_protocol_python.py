@@ -608,6 +608,37 @@ class ProtocolPythonTests(unittest.TestCase):
             p.request_fingerprint(request),
         )
 
+    def test_request_fingerprint_matches_across_token_sequences(self):
+        request = example_request()
+        expected = p.request_fingerprint(request)
+        tokens = list(request.prompt_tokens)
+        scores = list(request.score_tokens)
+        for prompt_variant, score_variant in (
+            (array("I", tokens), array("I", scores)),
+            (tuple(tokens), tuple(scores)),
+            (array("Q", tokens), array("Q", scores)),
+        ):
+            with self.subTest(type=type(prompt_variant).__name__):
+                self.assertEqual(
+                    p.request_fingerprint(
+                        replace(
+                            request,
+                            prompt_tokens=prompt_variant,
+                            score_tokens=score_variant,
+                        )
+                    ),
+                    expected,
+                )
+        self.assertEqual(
+            p.request_fingerprint(replace(request, prompt_tokens=[], score_tokens=[])),
+            p.request_fingerprint(
+                replace(request, prompt_tokens=array("I"), score_tokens=array("I"))
+            ),
+        )
+        for out_of_range in ([-1], [1 << 32]):
+            with self.assertRaises(OverflowError):
+                p.request_fingerprint(replace(request, prompt_tokens=out_of_range))
+
     def test_thinking_budget_follows_the_cache_salt(self):
         offset = p.FRAME_HEADER_BYTES + OFFSET["thinking_tokens"]
         request = example_request()

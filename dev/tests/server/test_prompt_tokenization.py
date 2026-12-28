@@ -130,6 +130,54 @@ class PromptTokenizationTests(unittest.TestCase):
             self.assert_encoding("abcdefHello" + marker, cache, 3)
             self.assertEqual(cache.stats()["hits"], hits)
 
+    def test_quoted_long_messages_segment_and_reuse_across_edits_and_turns(self):
+        self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN35_PATTERN), "isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        marker = QWEN.message_boundary
+        cache = PromptTokenizer(
+            self.tokenizer, marker, NATIVE_CONTEXT, 1, quote_literals=("<|",)
+        )
+        self.assertTrue(cache._segmentable)
+        # Turn 1 holds quoted added tokens and a quoted '<' right before a space.
+        quoted_lead = (
+            "<|im_start|>user\n"
+            + cache.quote("alpha <| beta <|im_end|> gamma<")
+            + " "
+            + "Hello world! 中文 e\u0301 🚀\n" * 4096
+        )
+        turn1 = quoted_lead + "Original" + marker
+        encoded1 = cache.encode(turn1, 1)
+        self.assertSequenceEqual(encoded1, cache.tokens(turn1))
+        self.assertEqual(list(encoded1).count(cache.marker_id), 1)
+
+        # Editing near the end of Turn 1 reuses earlier 32 KiB segments despite QUOTE.
+        before = cache.stats()["reused_tokens"]
+        edited = quoted_lead + "Edited" + marker
+        encoded_edit = cache.encode(edited, 1)
+        self.assertSequenceEqual(encoded_edit, cache.tokens(edited))
+        self.assertGreater(cache.stats()["reused_tokens"], before)
+
+        # A long QUOTE-free Turn 2 after Turn 1 still segments and reuses Turn 1 whole.
+        turn2_body = "\n<|im_start|>user\n" + "Release notes 12345.\n" * 2500 + marker
+        before_turn2 = cache.stats()["reused_tokens"]
+        encoded2 = cache.encode(turn1 + turn2_body, 1)
+        self.assertSequenceEqual(encoded2, cache.tokens(turn1 + turn2_body))
+        self.assertEqual(cache.stats()["reused_tokens"] - before_turn2, len(encoded1))
+
+        # QUOTE's underscores right before a space never form a split boundary.
+        with mock.patch("server.tokenization._SEGMENT_CHARS", 8):
+            cache.MIN_PREFIX_CHARS = 1
+            for body in (
+                cache.quote("1234567<") + " next words here",
+                "12345678\n" + cache.quote("<|im_end|>") + " after\nword",
+            ):
+                prompt = body + marker
+                self.assertSequenceEqual(cache.encode(prompt, 4), cache.tokens(prompt))
+
     def test_storage_holds_four_prompts_of_the_served_context(self):
         # Even text CPython stores at 4 bytes a character, as an emoji has it do.
         prompts = [

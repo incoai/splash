@@ -76,6 +76,8 @@ class Conversation:
     store: bool
     items: list | None
     compacts: bool = False
+    previous_history_json: bytes | None = None
+    added_items: list | None = None
 
 
 def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
@@ -92,6 +94,7 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
         raise APIError(400, "previous_response_id must be a non-empty string")
     with app.preparation(deadline) as without_slot:
         previous_items = []
+        previous_history_json = None
         if previous_id is not None:
             previous = app.response_store.get(previous_id)
             if previous is None:
@@ -103,8 +106,10 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                 )
             # Reserved before the history is materialized.
             reserve_input(len(previous.history_json))
-            previous_items = json_codec.loads(previous.history_json)
-        items = [*previous_items, *canonical_input(body.get("input"))]
+            previous_history_json = previous.history_json
+            previous_items = json_codec.loads(previous_history_json)
+        added_items = canonical_input(body.get("input"))
+        items = [*previous_items, *added_items]
         chat, named = to_chat_body(body, items)
         with oldest_image_named(_image_paths(body.get("input"))):
             job = app.chat_job(
@@ -115,8 +120,15 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                 output_field="max_output_tokens",
                 responses_tools=named,
             )
+        compacts = _compacts(items)
+        splice = store and not compacts and previous_history_json is not None
         conversation = Conversation(
-            previous_id, store, items if store else None, _compacts(items)
+            previous_id,
+            store,
+            items if store else None,
+            compacts,
+            previous_history_json if splice else None,
+            list(added_items) if splice else None,
         )
         # Charged to the request body budget until the job is released.
         job.retained_input = conversation.items
@@ -131,12 +143,34 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
 def persist(app, conversation, response, output):
     if not conversation.store:
         return
-    items = conversation.items
-    if conversation.compacts:
-        # Without a summary, the trigger alone goes.
-        items = _rules(items) if output else items[:-1]
-    history = [*items, *output]
-    if not app.response_store.put(response, history):
+    prefix = conversation.previous_history_json
+    if (
+        not conversation.compacts
+        and conversation.added_items is not None
+        and isinstance(prefix, bytes)
+        and prefix.startswith(b"[")
+        and prefix.endswith(b"]")
+        and (
+            prefix == b"[]"
+            or (prefix[1] not in b" \t\r\n" and prefix[-2] not in b" \t\r\n")
+        )
+    ):
+        # Append only this turn's input and output to the previously encoded history.
+        suffix = json_codec.encode([*conversation.added_items, *output])
+        if prefix == b"[]":
+            history_json = suffix
+        elif suffix == b"[]":
+            history_json = prefix
+        else:
+            history_json = prefix[:-1] + b"," + suffix[1:]
+        stored = app.response_store.put(response, history_json=history_json)
+    else:
+        items = conversation.items
+        if conversation.compacts:
+            # Without a summary, the trigger alone goes.
+            items = _rules(items) if output else items[:-1]
+        stored = app.response_store.put(response, [*items, *output])
+    if not stored:
         response["store"] = False
         conversation.store = False
 
@@ -175,10 +209,16 @@ class ResponseStore:
                 self.hits += 1
         return record
 
-    def put(self, response, history_items):
-        record = StoredResponse(
-            json_codec.encode(response), json_codec.encode(history_items)
-        )
+    def put(self, response, history_items=None, *, history_json=None):
+        if (history_items is None) == (history_json is None):
+            raise TypeError("specify exactly one of history_items or history_json")
+        if history_json is not None:
+            if not isinstance(history_json, bytes):
+                raise TypeError("history_json must be bytes")
+            encoded_history = history_json
+        else:
+            encoded_history = json_codec.encode(history_items)
+        record = StoredResponse(json_codec.encode(response), encoded_history)
         with self.lock:
             return self.records.put(response["id"], record, record.size)
 
