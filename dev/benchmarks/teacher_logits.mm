@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
       std::unique_ptr<ops::AneMixers> split;
       if (ane) {
         split = std::make_unique<ops::AneMixers>(backend, model::aneMixerInputs(model), ops::AneMixers::kMinimumRows,
-                                                 std::function<bool()>{});
+                                                 std::function<bool()>{}, model::aneMixerOutputs(model));
         context.aneSplit = split.get();
         context.overlapsChunks = true;
       }

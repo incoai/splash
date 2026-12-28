@@ -547,36 +547,67 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
   }
   std::string timed;
   const uint32_t layers = std::min(kTimedLayers, model.layers);
+  using Form = AneMixersForm;
+  constexpr uint32_t pair = ops::AneMixers::kPairRows, longest = ops::AneMixers::kMaximumRows;
+  const auto time = [&](uint32_t rows, Form form) {
+    return ane_ffn::usable(model.time(rows, layers, prepared.split.get(), form));
+  };
   const auto calibrate = [&] {
-    ops::AneMixers *const split = prepared.split.get();
-    const auto with = [&](uint32_t rows) { return ane_ffn::usable(model.time(rows, layers, split)); };
-    const auto alone = [&](uint32_t rows) { return ane_ffn::usable(model.time(rows, layers, nullptr)); };
-    const auto gains = [](double split, double gpu) { return split <= (1.0 - kMinimumMixersGain) * gpu; };
-    constexpr uint32_t most = ops::AneMixers::kMaximumRows;
-    // The first evaluations wake the Neural Engine.
-    static_cast<void>(with(most));
-    double gpu = alone(most), shared = with(most);
-    shared = (shared + with(most)) / 2.0;
-    gpu = (gpu + alone(most)) / 2.0;
-    timed = fixed(shared / layers) + " ms per " + std::to_string(most) + "-row layer against " + fixed(gpu / layers) +
-            " on the GPU alone";
-    if (!gains(shared, gpu)) return;
-    // The least rows from which every larger command gains, by halves.
-    uint32_t least = most, rows = most;
-    double fewest = gpu;
-    do {
-      rows /= 2;
-      fewest = alone(rows);
-      if (!gains(with(rows), fewest)) break;
-      least = rows;
-    } while (rows > ops::AneMixers::kMinimumRows);
+    // The milliseconds of `rows` rows on the GPU alone, with the inputs on the Neural Engine and with the outputs too.
+    struct Timed final {
+      uint32_t rows = 0;
+      double gpu = 0.0, inputs = 0.0, outputs = 0.0;
+    };
+    // Whether the outputs go there too at the sizes looked at so far, longest first.
+    bool both = prepared.outputs;
+    const auto measure = [&](uint32_t rows) {
+      both = both && rows >= ops::AneMixers::kLeastOutputRows;
+      Timed size{.rows = rows};
+      size.gpu = time(rows, Form::Alone);
+      size.inputs = time(rows, Form::Inputs);
+      if (both) size.outputs = time(rows, Form::Outputs);
+      return size;
+    };
+    // A form's first command wakes the Neural Engine and touches surfaces no other has, so it is not timed.
+    const auto timeWarm = [&](uint32_t rows, Form form) {
+      static_cast<void>(time(rows, form));
+      return time(rows, form);
+    };
+    // The size that decides, there and back, so that a Mac that slows down meanwhile favors no form.
+    Timed half{.rows = pair};
+    if (both) half.outputs = timeWarm(pair, Form::Outputs);
+    half.inputs = both ? time(pair, Form::Inputs) : timeWarm(pair, Form::Inputs);
+    half.gpu = (time(pair, Form::Alone) + time(pair, Form::Alone)) / 2.0;
+    half.inputs = (half.inputs + time(pair, Form::Inputs)) / 2.0;
+    if (both) half.outputs = (half.outputs + time(pair, Form::Outputs)) / 2.0;
+    // Where a third chunk costs that size more than the outputs save, they may pay in the longest command, which
+    // without them is two of half its rows and takes as long.
+    Timed top = half;
+    if (both && half.outputs > half.inputs)
+      top = {longest, 2.0 * half.gpu, 2.0 * half.inputs, timeWarm(longest, Form::Outputs)};
+    // The least rows from which every longer command gains, and those from which it gains most with the outputs.
+    uint32_t least = 0, outputs = 0;
+    const auto gains = [&](const Timed &at) {
+      both = both && at.outputs <= at.inputs;
+      if ((both ? at.outputs : at.inputs) > (1.0 - kMinimumMixersGain) * at.gpu) return false;
+      least = at.rows;
+      if (both) outputs = std::min(at.rows, pair + 1);
+      return true;
+    };
+    timed = fixed((both ? std::min(top.inputs, top.outputs) : top.inputs) / layers) + " ms per " +
+            std::to_string(top.rows) + "-row layer against " + fixed(top.gpu / layers) + " on the GPU alone";
+    Timed last = top;
+    while (gains(last) && last.rows > ops::AneMixers::kMinimumRows)
+      last = last.rows > pair ? half : measure(last.rows / 2);
+    if (!least) return;
     record = Calibration{.aneUnits = 1,
                          .minimumRows = least,
-                         .gpu = {{{rows, fewest / layers}, {most, gpu / layers}}},
+                         .gpu = {{{last.rows, last.gpu / layers}, {top.rows, top.gpu / layers}}},
                          .refusals = 0,
                          .mixer = layer,
-                         .alone = gpu / layers,
-                         .verified = shared / layers};
+                         .alone = top.gpu / layers,
+                         .verified = top.inputs / layers,
+                         .outputRows = outputs};
   };
   const bool recalled = record && record->aneUnits;
   if (const std::optional<std::string> reason = failed(
@@ -586,9 +617,10 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
             if (!recalled) {
               record.reset();
               calibrate();
-            } else if (record->minimumRows > ops::AneMixers::kMaximumRows / ops::AneMixers::kChunks) {
-              // The start's last warmup runs a chunk, which this split does not take: its pipelines are created here.
-              static_cast<void>(model.time(ops::AneMixers::kMaximumRows, layers, prepared.split.get()));
+            } else {
+              // The start's last warmup runs a chunk, which this split may run in another form or not at all: the
+              // pipelines of its longest command are created here.
+              static_cast<void>(record->outputRows ? time(longest, Form::Outputs) : time(pair, Form::Inputs));
             }
           },
           refused))
@@ -600,9 +632,13 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
   model.remember(*record);
   if (prepared.split) {
     prepared.split->setMinimumRows(record->minimumRows);
+    prepared.split->setOutputRows(record->outputRows ? record->outputRows : longest + 1);
     prepared.split->setBreaker(ane_ffn::Breaker(record->gpu, 0.0));
   }
   return finished(Kind::Split, "for commands of " + std::to_string(record->minimumRows) + " rows or more" +
+                                   (record->outputRows
+                                        ? ", with their outputs from " + std::to_string(record->outputRows)
+                                        : "") +
                                    (timed.empty() ? "" : ": " + timed) + ", " + errorOf() + " (" +
                                    (recalled ? "set up as calibrated before in " : "calibrated in ") +
                                    secondsSince(started) + ")",

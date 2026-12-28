@@ -1670,7 +1670,9 @@ struct Runtime::Impl {
       for (uint32_t offset = 0; offset < item.tokenCount;) {
         if (!room) {
           chunks.emplace_back();
-          room = kPrefillRows;
+          // The last takes what the others, in whole tiles of their lanes, left over.
+          const bool even = split && split->mixers() && chunks.size() < split->mixers()->chunksOf(rows);
+          room = even ? split->firstStepRows(rows) : kPrefillRows;
         }
         const uint32_t left = item.tokenCount - offset;
         const uint32_t partRows = split && split->ffn() ? std::min(room, left) : chunkPartRows(room, left);
@@ -4550,7 +4552,10 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
       model.target);
 }
 
-std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
+namespace {
+
+// `pick` gives a mixer's projection.
+template <class Pick> std::vector<const ops::Projection *> aneMixerProjections(const LoadedModel &model, Pick pick) {
   std::vector<const ops::Projection *> inputs;
   if (!std::visit([](const auto &layout) { return layout.ffnKind == QwenFfnKind::SparseMoe && layout.overlapsMixers; },
                   model.descriptor.target))
@@ -4558,8 +4563,8 @@ std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
   std::visit(
       [&](const auto &weights) {
         const auto add = [&](const auto &layer) {
-          if constexpr (requires { std::visit([](const auto &mixer) { return &mixer.inputProjection; }, layer.mixer); })
-            inputs.push_back(std::visit([](const auto &mixer) { return &mixer.inputProjection; }, layer.mixer));
+          if constexpr (requires { std::visit(pick, layer.mixer); })
+            inputs.push_back(std::visit(pick, layer.mixer));
         };
         // A looped target applies some layers more than once.
         if constexpr (requires { weights.layout.loop(); }) {
@@ -4572,6 +4577,24 @@ std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
       },
       model.target);
   return inputs;
+}
+
+} // namespace
+
+std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
+  return aneMixerProjections(
+      model, [](const auto &mixer) -> decltype(static_cast<const ops::Projection *>(&mixer.inputProjection)) {
+        return &mixer.inputProjection;
+      });
+}
+
+std::vector<const ops::Projection *> aneMixerOutputs(const LoadedModel &model) {
+  std::vector<const ops::Projection *> outputs = aneMixerProjections(
+      model, [](const auto &mixer) -> decltype(static_cast<const ops::Projection *>(&mixer.outputProjection)) {
+        return &mixer.outputProjection;
+      });
+  if (ops::AneMixers::unsupported(outputs, ops::AneMixers::Side::Output)) outputs.clear();
+  return outputs;
 }
 
 void withPrefillArena(

@@ -134,7 +134,7 @@ struct RuntimeContext final {
   bool shardedSelection = true;
   // Whether a group's chunks run their experts in pairs.
   bool joinsExperts = false;
-  // Whether two chunks may take turns beside the Neural Engine's work.
+  // Whether a command's chunks may take turns beside the Neural Engine's work.
   bool overlapsChunks = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
@@ -168,6 +168,8 @@ loadModel(metal::MetalBackend &backend,
 // The input projection of each layer's mixer, in the order the layers run, of a MoE target whose layers may take
 // turns; else none.
 [[nodiscard]] std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model);
+// The same layers' output projections; empty where they stay on the GPU.
+[[nodiscard]] std::vector<const ops::Projection *> aneMixerOutputs(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.
 void withPrefillArena(
     metal::MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,

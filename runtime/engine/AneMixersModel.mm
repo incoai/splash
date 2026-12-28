@@ -21,20 +21,32 @@ AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedM
     return model;
   }
   model.unavailable = [] { return ane::unavailable(); };
-  model.plannedBytes = ops::AneMixers::plannedBytes(layers);
-  model.prepare = [&backend, &operators, layers, cancelled = std::move(cancelled), runtime] {
+  const std::vector<const ops::Projection *> outputs = model::aneMixerOutputs(loaded);
+  model.plannedBytes = ops::AneMixers::plannedBytes(layers, outputs);
+  model.prepare = [&backend, &operators, layers, outputs, cancelled = std::move(cancelled), runtime] {
     AneMixersPrepared prepared{
-        std::make_unique<ops::AneMixers>(backend, layers, ops::AneMixers::kMinimumRows, cancelled)};
+        std::make_unique<ops::AneMixers>(backend, layers, ops::AneMixers::kMinimumRows, cancelled, outputs)};
     runtime->withPrefillMixer([&](const metal::MetalBuffer &normalized, const metal::MetalBuffer &projected,
                                   const ops::LinearScratch &scratch) {
       prepared.error = prepared.split->verify(operators.linear(), normalized, projected, scratch);
+      prepared.outputs = prepared.split->takesOutputs();
+      // An output projection's rows go the other way.
+      if (prepared.outputs)
+        prepared.error =
+            std::max(prepared.error, prepared.split->verify(operators.linear(), projected, normalized, scratch,
+                                                            ops::AneMixers::Side::Output));
     });
     return prepared;
   };
-  model.time = [runtime](uint32_t rows, uint32_t timed, ops::AneMixers *split) {
-    return runtime->timePrefill(rows, timed, split);
+  model.time = [runtime](uint32_t rows, uint32_t timed, ops::AneMixers *split, AneMixersForm form) {
+    if (form == AneMixersForm::Alone) return runtime->timePrefill(rows, timed, nullptr);
+    const uint32_t outputRows = split->outputRows();
+    split->setOutputRows(form == AneMixersForm::Outputs ? 0 : ops::AneMixers::kMaximumRows + 1);
+    const double milliseconds = runtime->timePrefill(rows, timed, split);
+    split->setOutputRows(outputRows);
+    return milliseconds;
   };
-  const std::string key = ops::AneMixers::calibrationKey(layers, operators.linear()) + " device " +
+  const std::string key = ops::AneMixers::calibrationKey(layers, operators.linear(), outputs) + " device " +
                           backend.capabilities().deviceName +
                           " macos " + [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String +
                           " build " + std::string(buildId);

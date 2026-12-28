@@ -547,9 +547,10 @@ void RuntimeResources::finishAneSplit(double prefillMilliseconds, model::Runtime
     AneMixersModel mixers = aneMixersModel(*backend_, model_, operators_, buildId_, cancelled_, &runtime);
     if (mixers.layers) {
       // A timed command writes K/V, whose extents the start's audit may have released since its warmups.
-      mixers.time = [this, time = std::move(mixers.time)](uint32_t rows, uint32_t layers, ops::AneMixers *split) {
+      mixers.time = [this, time = std::move(mixers.time)](uint32_t rows, uint32_t layers, ops::AneMixers *split,
+                                                               AneMixersForm form) {
         const KvPool::RunwayHold runway(*kvPool_, kvPool_->runwayPages());
-        return time(rows, layers, split);
+        return time(rows, layers, split, form);
       };
       return engine::finishAneMixers(mixers, *aneSplitPending_, prefillMilliseconds, cancelled_);
     }

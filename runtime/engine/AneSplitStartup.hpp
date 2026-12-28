@@ -59,7 +59,11 @@ struct AneFfnModel final {
 struct AneMixersPrepared final {
   std::unique_ptr<ops::AneMixers> split;
   double error = 0.0;
+  // Whether it takes the mixers' output projections too.
+  bool outputs = false;
 };
+// Who projects a timed command's mixers' inputs and outputs: the GPU, or the Neural Engine the inputs alone, or both.
+enum class AneMixersForm : uint8_t { Alone, Inputs, Outputs };
 
 // The same of the mixers' split, of a target whose layers may take turns.
 struct AneMixersModel final {
@@ -69,8 +73,8 @@ struct AneMixersModel final {
   std::function<std::optional<std::string>()> unavailable;
   uint64_t plannedBytes = 0;
   std::function<AneMixersPrepared()> prepare;
-  // The GPU's milliseconds over a command of `rows` rows in the first `layers` layers, alone without a split.
-  std::function<double(uint32_t rows, uint32_t layers, ops::AneMixers *split)> time;
+  // The GPU's milliseconds over a command of `rows` rows in the first `layers` layers.
+  std::function<double(uint32_t rows, uint32_t layers, ops::AneMixers *split, AneMixersForm form)> time;
   std::function<std::optional<ops::ane_ffn::Calibration>()> recall;
   std::function<bool(const ops::ane_ffn::Calibration &calibration)> remember;
   std::function<bool()> healthy;

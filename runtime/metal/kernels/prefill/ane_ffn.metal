@@ -323,9 +323,11 @@ kernel void ane_mixer_pack(device const bfloat *input [[buffer(0)]], device cons
 }
 
 // The ANE's channels into the projection's columns from `channel` on. Sets `status` where a value is not finite.
+// `residual` rows, of the output's width, are added where kAdds.
+template <bool kAdds>
 kernel void ane_mixer_join(device const half *input [[buffer(0)]], device const float *scale [[buffer(1)]],
                            device bfloat *output [[buffer(2)]], device atomic_uint *status [[buffer(3)]],
-                           constant AneMixerRowsParams &params [[buffer(4)]],
+                           device const bfloat *residual [[buffer(4)]], constant AneMixerRowsParams &params [[buffer(5)]],
                            uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half staged[ANE_FFN_TILE * ANE_FFN_TILE];
   const uint column = tile.x * ANE_FFN_TILE, row = tile.y * ANE_FFN_TILE + lane;
@@ -339,12 +341,21 @@ kernel void ane_mixer_join(device const half *input [[buffer(0)]], device const 
   bool finite = true;
   if (row < params.rows) {
     threadgroup const half4 *values = (threadgroup const half4 *)(staged + lane * ANE_FFN_TILE);
-    device bfloat4 *to = (device bfloat4 *)(output + ulong(row) * params.width + params.channel + column);
+    const ulong at = ulong(row) * params.width + params.channel + column;
+    device bfloat4 *to = (device bfloat4 *)(output + at);
+    device const bfloat4 *added = (device const bfloat4 *)(residual + at);
     for (uint i = 0; i < ANE_FFN_TILE / 4; ++i) {
       const float4 v = float4(values[i]) * (scale[row] * params.factor);
       finite = finite && all(isfinite(v));
-      to[i] = bfloat4(v);
+      to[i] = bfloat4(kAdds ? float4(added[i]) + v : v);
     }
   }
   if (!simd_all(finite) && simd_is_first()) atomic_store_explicit(status, 1u, memory_order_relaxed);
 }
+#define ANE_MIXER_JOIN(name, adds)                                                                                     \
+  template [[host_name(name)]] kernel void ane_mixer_join<adds>(                                                       \
+      device const half *, device const float *, device bfloat *, device atomic_uint *, device const bfloat *,         \
+      constant AneMixerRowsParams &, uint2, uint);
+ANE_MIXER_JOIN("ane_mixer_join", false)
+ANE_MIXER_JOIN("ane_mixer_join_residual", true)
+#undef ANE_MIXER_JOIN

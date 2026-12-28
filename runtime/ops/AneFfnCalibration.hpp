@@ -97,6 +97,8 @@ struct Calibration final {
   uint32_t refusals = 0;
   uint32_t twoStepUnits = 0;
   double mixer = 0.0, alone = 0.0, verified = 0.0;
+  // The least rows of a command whose mixers' outputs run there too, zero where the GPU keeps them.
+  uint32_t outputRows = 0;
 
   // In a log's words.
   [[nodiscard]] static std::string nextStart(const std::optional<Calibration> &record);

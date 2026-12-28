@@ -12,6 +12,7 @@
 // --ple-file-cache          as splash serve takes them
 // --attribute off           the fused times alone
 // --ane on                  the mixers' Neural Engine split, from its least rows; the fused times alone
+// --ane-output-rows N       with it, the mixers' outputs too in commands of N rows or more; past two chunks by default
 // --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
 // --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
 //                           back; it writes the lanes' states again, so give it one width a run
@@ -627,6 +628,7 @@ int main(int argc, char **argv) {
       std::optional<ops::Int8Activations> int8Activations;
       bool attribute = true, census = false, routedExperts = false, ane = false;
       uint32_t censusCycles = 8;
+      std::optional<uint32_t> aneOutputRows;
       // The start's warmups (its prefill of the most rows and of each row class, with the pipelines they create,
       // and its decode warmups, which measure the step costs, StepCosts);
       // the counting prompt, or a file's token ids; and each cycle's choice
@@ -700,6 +702,8 @@ int main(int argc, char **argv) {
           thinkingTokens = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--census-cycles") {
           censusCycles = parseCount(value, 1, UINT32_MAX, option);
+        } else if (option == "--ane-output-rows") {
+          aneOutputRows = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--warmup-widths") {
           warmupWidths = parseCount(value, 1, model::ExecutionLimits::maximumBatchWidth, option);
         } else if (option == "--step-rows") {
@@ -804,7 +808,8 @@ int main(int argc, char **argv) {
       std::unique_ptr<ops::AneMixers> split;
       if (ane) {
         split = std::make_unique<ops::AneMixers>(backend, model::aneMixerInputs(model), ops::AneMixers::kMinimumRows,
-                                                 std::function<bool()>{});
+                                                 std::function<bool()>{}, model::aneMixerOutputs(model));
+        if (aneOutputRows) split->setOutputRows(*aneOutputRows);
         context.aneSplit = split.get();
         context.overlapsChunks = true;
       }

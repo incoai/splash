@@ -16,7 +16,7 @@ namespace splash::ane {
 // A failure or a job past `bound` retires the handoff for good and raises every event past its waits. Engine thread.
 class Handoff final {
 public:
-  static constexpr uint32_t kLanes = 4;
+  static constexpr uint32_t kLanes = 16;
   // True once the job ran; only the first call counts.
   using Report = std::function<void(bool success)>;
   // Starts work that waits for `event` to reach `wait` and raises it to `signal`; throws if it cannot start.

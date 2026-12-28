@@ -390,7 +390,11 @@ void Qwen4ExpTarget::addPrefillMixerInput(PrefillStep &step, uint32_t index) con
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
-  const QwenTargetPrefillBuffers &b = step.buffers;
+  addPrefillMixerRows(step, index);
+  addPrefillFfnInput(step, index);
+}
+
+void Qwen4ExpTarget::addPrefillMixerRows(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
   const Qwen4ExpLayerWeights &layer = *applications_[index];
   planOutputRows(step, index);
@@ -403,10 +407,16 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+}
+
+void Qwen4ExpTarget::addPrefillFfnInput(PrefillStep &step, uint32_t index) const {
+  const Qwen4Scratch &h = step.scratch;
+  takeMixerOutput(step, h.branch);
   // The mixer wrote its read rows alone, from row 0 on.
   addReadGather(step, h.streams, h.streams, geometry_.streamWidth(), geometry_.hyperStreamElement);
   addReadGather(step, h.weights, h.weights, geometry_.hyperConnections, ops::FloatOutput::Float32);
-  addMix(step, layer.ffnHyper, b.normalized, {{{h.branch, h.weights}}, !defersMixer(step, index)}, h.ffnWeights);
+  addMix(step, applications_[index]->ffnHyper, step.buffers.normalized,
+         {{{h.branch, h.weights}}, !defersMixer(step, index)}, h.ffnWeights);
 }
 
 bool Qwen4ExpTarget::loops(uint32_t index) const {

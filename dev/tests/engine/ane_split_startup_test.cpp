@@ -1706,12 +1706,14 @@ struct FakeMixers {
   uint64_t bytes = 128 * kMiB;
   std::function<double(uint32_t)> alone = [](uint32_t rows) { return rows / 32.0; };
   std::function<double(uint32_t)> with = [](uint32_t rows) { return rows / 40.0; };
+  // With the outputs too; unset for a split that takes none.
+  std::function<double(uint32_t)> both;
   std::function<AneMixersPrepared()> prepare = [] { return AneMixersPrepared{nullptr, 0.0012}; };
   std::optional<Calibration> stored;
   bool keeps = true, healthy = true;
   uint32_t prepared = 0;
-  // The commands timed, in order: their rows, and whether with the split.
-  std::vector<std::pair<uint32_t, bool>> timed;
+  // The commands timed, in order.
+  std::vector<std::pair<uint32_t, AneMixersForm>> timed;
 
   AneMixersModel model() {
     AneMixersModel result;
@@ -1721,13 +1723,13 @@ struct FakeMixers {
     result.plannedBytes = bytes;
     result.prepare = [this] {
       ++prepared;
-      return prepare();
+      AneMixersPrepared made = prepare();
+      made.outputs = bool(both);
+      return made;
     };
-    // The split a fake prepares is null, so a command with it is told apart by the order finishAneMixers times them in.
-    result.time = [this](uint32_t rows, uint32_t, ops::AneMixers *) {
-      const bool split = splitNext();
-      timed.push_back({rows, split});
-      return split ? with(rows) : alone(rows);
+    result.time = [this](uint32_t rows, uint32_t, ops::AneMixers *, AneMixersForm form) {
+      timed.push_back({rows, form});
+      return form == AneMixersForm::Alone ? alone(rows) : form == AneMixersForm::Inputs ? with(rows) : both(rows);
     };
     result.recall = [this] { return stored; };
     result.remember = [this](const Calibration &calibration) {
@@ -1736,11 +1738,6 @@ struct FakeMixers {
     };
     result.healthy = [this] { return healthy; };
     return result;
-  }
-  // With the split untimed, then alone, with, with, alone; then each half alone and with.
-  [[nodiscard]] bool splitNext() const {
-    constexpr std::array<bool, 5> full{true, false, true, true, false};
-    return timed.size() < full.size() ? full[timed.size()] : (timed.size() - full.size()) % 2;
   }
 };
 struct MixersRun {
@@ -1779,7 +1776,7 @@ TEST(MixersCalibrate) {
           "another calibration was kept");
   require(first.start.plan && first.start.outcome.context == contextWith(fake.bytes), "the plan lacks the split");
   const MixersRun second = run(fake);
-  require(second.finished.outcome.kind == Kind::Split && fake.timed.empty() && fake.prepared == 1,
+  require(second.finished.outcome.kind == Kind::Split && fake.timed.size() == 1 && fake.prepared == 1,
           "a remembered calibration was timed again");
   // A full chunk's layer 25% quicker than when it was taken: the Mac was busier then.
   const MixersRun quieter = run(fake, 40 * 12.0);
@@ -1789,6 +1786,58 @@ TEST(MixersCalibrate) {
           "a busier Mac's calibration served: " + quieter.log);
   static_cast<void>(run(fake, 40 * 12.0, {.recalibrate = true}));
   require(!fake.timed.empty(), "--recalibrate-ane took the calibration this Mac kept");
+}
+
+// Each size takes the form that is quicker there: the outputs too from the least rows from which they always win, and
+// where they never do, no command longer than two chunks.
+TEST(MixersOutputs) {
+  FakeMixers fake;
+  // Short commands lose what the third chunk costs them: they win from 3,600 rows on.
+  fake.both = [](uint32_t rows) { return rows / 48.0 + 15.0; };
+  const MixersRun longer = run(fake);
+  require(longer.finished.outcome.kind == Kind::Split && fake.stored->minimumRows == 512 &&
+              fake.stored->outputRows == 4096 && fake.stored->gpu[1].rows == 4096,
+          "the outputs from other rows than 4,096: " + longer.log);
+  require(longer.finished.outcome.reason.starts_with(
+              "for commands of 512 rows or more, with their outputs from 4096: 20.1 ms per 4096-row layer against "
+              "25.6 on the GPU alone"),
+          "the start says " + longer.finished.outcome.reason);
+  static_cast<void>(run(fake));
+  require(fake.timed == std::vector<std::pair<uint32_t, AneMixersForm>>{{8192, AneMixersForm::Outputs}},
+          "a remembered start ran other commands than its longest");
+  // From 4,800 rows on: every command that two chunks do not hold takes them, and none that two do.
+  fake.stored.reset();
+  fake.both = [](uint32_t rows) { return rows / 48.0 + 20.0; };
+  const MixersRun longest = run(fake);
+  require(longest.finished.outcome.kind == Kind::Split && fake.stored->minimumRows == 512 &&
+              fake.stored->outputRows == 4097 && fake.stored->gpu[1].rows == 8192,
+          "the outputs do not serve past two chunks alone: " + longest.log);
+  // The first command of a size, whose surfaces nothing touched before, may take far longer.
+  fake.stored.reset();
+  std::vector<uint32_t> ran;
+  fake.both = [&](uint32_t rows) {
+    const bool cold = std::ranges::find(ran, rows) == ran.end();
+    ran.push_back(rows);
+    return (rows / 48.0 + 20.0) * (cold ? 1.5 : 1.0);
+  };
+  static_cast<void>(run(fake));
+  require(fake.stored->outputRows == 4097, "a first slow command lost the outputs");
+  // A Mac that slows down as it is timed favors neither.
+  fake.stored.reset();
+  double slower = 1.0;
+  fake.alone = [&](uint32_t rows) { return rows / 32.0 * (slower += 0.01); };
+  fake.with = [&](uint32_t rows) { return rows / 40.0 * (slower += 0.01); };
+  fake.both = [&](uint32_t rows) { return rows / 41.0 * (slower += 0.01); };
+  static_cast<void>(run(fake));
+  require(fake.stored && fake.stored->minimumRows == 512, "a Mac that slows down lost its split");
+  fake = {};
+  for (const double rate : {32.0, 34.0}) {
+    fake.stored.reset();
+    fake.both = [rate](uint32_t rows) { return rows / rate; };
+    const MixersRun inputs = run(fake);
+    require(inputs.finished.outcome.kind == Kind::Split && fake.stored->minimumRows == 512 && !fake.stored->outputRows,
+            "the inputs alone do not serve where the outputs lose: " + inputs.log);
+  }
 }
 
 // A share given, as each round of a benchmark gives it, serves from the rows given beside it: untimed, whatever this Mac

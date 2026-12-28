@@ -32,26 +32,31 @@ std::vector<uint32_t> prompt(uint32_t rows, uint32_t seed, uint32_t vocabulary) 
 
 class Overlap final : test::TargetHarness {
 public:
-  Overlap(metal::MetalBackend &backend, model::LoadedModel &model, std::string name, bool small)
-      : TargetHarness(backend, model, 2, ops::AneMixers::kMaximumRows), name_(std::move(name)), small_(small),
-        split_(split()), executor_(contextWith(*split_)) {}
+  // Past `mostRows` rows a small model of random weights leaves the finite numbers on the GPU alone too.
+  Overlap(metal::MetalBackend &backend, model::LoadedModel &model, std::string name, bool small, uint32_t mostRows)
+      : TargetHarness(backend, model, 4, ops::AneMixers::kMaximumRows), name_(std::move(name)),
+        small_(small), mostRows_(mostRows), split_(split()), executor_(contextWith(*split_)) {}
 
   // A prompt computes the same bits whatever prompt takes the other chunk's turns: of other rows, whose kernels lay
   // their scratch out in other ways, and of other tokens. So nothing a turn leaves to its next lies where the other
   // chunk writes.
   void companyChangesNothing() {
-    for (const uint32_t first : {1344u, 2048u, 512u}) {
+    // Of two, three and four chunks.
+    for (const auto [first, chunks] : {std::pair{1344u, 2u}, {512u, 2u}, {1376u, 3u}, {2048u, 3u}, {2048u, 4u}}) {
       const std::vector<uint32_t> own = tokens(first, 1);
       std::vector<LaneLogits> alone, other;
-      // The first chunk ends with the first prompt for each of these, as a command is cut in halves of whole tiles.
-      for (const uint32_t second : {first - 7, first, first - 63}) {
+      const uint32_t rest = (chunks - 1) * first;
+      if (first + rest > mostRows_) continue;
+      require(split_->chunksOf(first + rest) == chunks, name_ + ": a command has another number of chunks");
+      // The first chunk ends with the first prompt for each of these, as a command is cut evenly in whole tiles.
+      for (const uint32_t second : {rest - 7, rest, rest - 31 * (chunks - 1)}) {
         const std::vector<LaneLogits> both = run({own, tokens(second, second)});
         if (alone.empty()) alone = both;
         require(both[0].prompt == alone[0].prompt,
                 name_ + ": " + std::to_string(first) + " rows change beside " + std::to_string(second) + " others, by " +
                     std::to_string(apart(both, alone)));
       }
-      const std::vector<uint32_t> behind = tokens(first - 7, 2);
+      const std::vector<uint32_t> behind = tokens(rest - 7, 2);
       for (const uint32_t seed : {3u, 4u}) {
         const std::vector<LaneLogits> both = run({tokens(first, seed), behind});
         if (other.empty()) other = both;
@@ -68,14 +73,18 @@ public:
   // the GPU alone, up to a rounding. The GPU alone rounds a prompt in other ways too where another shares its chunk,
   // which tells how far the model's logits follow a rounding.
   void chunksFollowEachOther() {
-    model::Runtime gpu(context());
-    for (const uint32_t rows : {1024u, 1337u, 2048u}) {
+    model::RuntimeContext alike = contextWith(*split_);
+    alike.aneSplit = nullptr;
+    model::Runtime gpu(alike);
+    for (const uint32_t rows : {1024u, 1337u, 2048u, 3500u, 5000u, 8192u}) {
+      if (rows > mostRows_) continue;
       std::vector<double> errors;
       for (uint32_t prompt = 0; prompt < (small_ ? 5u : 1u); ++prompt) {
         const std::vector<uint32_t> own = tokens(rows, rows + 10'000 * prompt);
         const std::vector<LaneLogits> got = run({own}), alone = runLanes(gpu, {own});
         require(got == run({own}), name_ + ": the same prompt computes other bits again");
-        if (const uint32_t left = model::ExecutionLimits::prefillTokenBudget - rows)
+        if (const uint32_t left = model::ExecutionLimits::prefillTokenBudget -
+                                  std::min(rows, model::ExecutionLimits::prefillTokenBudget))
           rounding_ = std::max(rounding_, apart(runLanes(gpu, {own, tokens(left, 8)}), alone));
         errors.push_back(apart(got, alone));
       }
@@ -89,14 +98,40 @@ public:
     std::cout << name_ << ": a prompt across both chunks computes what it does on the GPU alone\n";
   }
 
+  // Several prompts run past a chunk's end, each from a state of its own there.
+  void severalPromptsStraddle() {
+    // Small models of random weights follow a rounding too far to tell.
+    if (small_) return;
+    model::RuntimeContext alike = contextWith(*split_);
+    alike.aneSplit = nullptr;
+    model::Runtime gpu(alike);
+    for (const std::vector<uint32_t> &rows :
+         {std::vector<uint32_t>{1500, 1500, 1500, 1400}, {2128, 2128, 2128}, {900, 1300, 1100}}) {
+      std::vector<std::vector<uint32_t>> prompts;
+      for (uint32_t lane = 0; lane < rows.size(); ++lane) prompts.push_back(tokens(rows[lane], 20 + lane));
+      const std::vector<LaneLogits> got = run(prompts), beside = runLanes(gpu, prompts);
+      for (uint32_t lane = 0; lane < rows.size(); ++lane) {
+        const std::vector<float> alone = runLanes(gpu, {prompts[lane]})[0].prompt;
+        const double error = apart(got[lane].prompt, alone);
+        // As far as the GPU alone's of the same command lies from it, or as a rounding may.
+        require(error <= limit() + 2.0 * apart(beside[lane].prompt, alone),
+                name_ + ": a prompt beside others that straddle chunks lies " + std::to_string(error) +
+                    " from it alone");
+      }
+    }
+    std::cout << name_ << ": prompts that each run past a chunk's end go on from states of their own\n";
+  }
+
   // The cache keeps states from inside a command. Those of the first chunk's rows keep their bits whatever the second
   // holds; within a chunk the rows after a state share experts' tiles with those before it, so one of the second chunk's
   // is only as near the GPU alone's as a rounding leaves it.
   void aCapturedStateHoldsItsRows() {
-    constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
-    const std::vector<uint32_t> boundaries{chunk / 2, chunk, chunk + chunk / 2};
-    const std::vector<uint32_t> own = tokens(2 * chunk, 3);
-    std::vector<uint32_t> other = tokens(2 * chunk, 4);
+    constexpr uint32_t rows = 2 * model::ExecutionLimits::prefillTokenBudget;
+    const uint32_t chunk = split_->firstStepRows(rows);
+    const uint32_t inside = chunk / 2 / kv::kPageTokens * kv::kPageTokens;
+    const std::vector<uint32_t> boundaries{inside, chunk, chunk + inside};
+    const std::vector<uint32_t> own = tokens(rows, 3);
+    std::vector<uint32_t> other = tokens(rows, 4);
     std::ranges::copy(std::span(own).first(chunk), other.begin());
     const std::vector<std::vector<float>> states = capturedStates(executor_, own, boundaries),
                                           beside = capturedStates(executor_, other, boundaries);
@@ -215,14 +250,17 @@ private:
   // Small models of random weights lie up to 0.11 from the GPU alone, their states up to 0.24.
   [[nodiscard]] double limit() const { return 2.0 * rounding_ + (small_ ? 0.25 : 0.1); }
   [[nodiscard]] std::unique_ptr<ops::AneMixers> split() {
-    return std::make_unique<ops::AneMixers>(backend_, model::aneMixerInputs(model_), ops::AneMixers::kMinimumRows,
-                                            std::function<bool()>{});
+    auto split = std::make_unique<ops::AneMixers>(backend_, model::aneMixerInputs(model_), ops::AneMixers::kMinimumRows,
+                                                  std::function<bool()>{}, model::aneMixerOutputs(model_));
+    // Commands on either side of these rows run in other forms, so none of the prompts compared straddles them.
+    split->setOutputRows(3072);
+    return split;
   }
   [[nodiscard]] model::RuntimeContext contextWith(ops::AneMixers &split) {
     model::RuntimeContext result = context();
     result.aneSplit = &split;
     result.overlapsChunks = true;
-    result.lanes = 2;
+    result.lanes = 4;
     return result;
   }
   [[nodiscard]] std::vector<uint32_t> tokens(uint32_t rows, uint32_t seed) const {
@@ -235,6 +273,7 @@ private:
 
   std::string name_;
   bool small_;
+  uint32_t mostRows_;
   std::unique_ptr<ops::AneMixers> split_;
   model::Runtime executor_;
   uint64_t commands_ = 0;
@@ -243,7 +282,7 @@ private:
 };
 
 void check(const char *metallib, const std::filesystem::path &root, model::ModelDescriptor descriptor,
-           const std::string &name, bool small = true) {
+           const std::string &name, bool small = true, uint32_t mostRows = ops::AneMixers::kMaximumRows) {
   // The likeliest token after random ones may stop a request, whose decode step then never runs.
   std::visit([](auto &layout) { layout.stopTokens = {}; }, descriptor.target);
   metal::MetalBackend backend(metallib);
@@ -257,9 +296,10 @@ void check(const char *metallib, const std::filesystem::path &root, model::Model
     std::cout << name << ": SKIP (the Neural Engine takes none of its mixers' inputs)\n";
     return;
   }
-  Overlap overlap(backend, model, name, small);
+  Overlap overlap(backend, model, name, small, mostRows);
   overlap.companyChangesNothing();
   overlap.chunksFollowEachOther();
+  overlap.severalPromptsStraddle();
   overlap.aCapturedStateHoldsItsRows();
   overlap.aLeadChangesNothing();
   overlap.aFaultRunsOnTheGpu();
@@ -284,7 +324,7 @@ int main(int argc, char **argv) {
       const engine::RuntimeResourcesConfig next =
           test::flashNextConfig(argv[1], flash.path(), gguf_fixtures::kPleTableRows, 2048, 8,
                                 test::SyntheticFill::Hashed);
-      check(argv[1], next.modelRoot, next.model, "Qwen3.8-Flash-Next");
+      check(argv[1], next.modelRoot, next.model, "Qwen3.8-Flash-Next", true, 4200);
     }
     std::cout << "overlap tests passed\n";
     return 0;
