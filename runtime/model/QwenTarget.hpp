@@ -256,6 +256,10 @@ struct QwenTargetPrefillSequence final {
 
 struct QwenTargetPrefillBuffers final {
   ops::LinearScratch linearScratch{};
+  // Run the chunk's projections split-free (ops::LinearWorkload::splitFree):
+  // set when it prefills a score request, whose final-position logits must
+  // not depend on the rows that share its ragged prefill.
+  bool splitFree = false;
   std::array<metal::MetalBuffer, 2> hidden;
   metal::MetalBuffer normalized;
   metal::MetalBuffer captured;
@@ -446,10 +450,11 @@ public:
   virtual void startVerifyReads();
   [[nodiscard]] virtual PromptReads *promptReads() noexcept { return nullptr; }
   // For the first tokens after prompts; a decode step's forward ends in a head of its own. Reads the hidden rows as
-  // they are: a family whose layers do not end in the final norm norms them into finalHidden first.
+  // they are: a family whose layers do not end in the final norm norms them into finalHidden first. `splitFree`, where
+  // a score request reads one of the rows, runs ExecutionPlans::scoreLinear: its logits must not follow the batch's rows.
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const;
+                            uint32_t rows, ops::LinearScratch scratch, bool splitFree) const;
   // The inputs a family makes itself of the verify rows the draft's selector writes.
   virtual void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
@@ -525,6 +530,10 @@ protected:
     std::vector<uint32_t> readRows{};
     // Null for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
+    // The plans of the step's projections and of what their producers write:
+    // ExecutionPlans::scoreLinear for a chunk that prefills a score request
+    // (QwenTargetPrefillBuffers::splitFree), linear(step) otherwise.
+    const ops::Linear *linear = nullptr;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }
@@ -581,7 +590,8 @@ protected:
       ends.push_back(at + 1);
       if (run.rows != ExecutionLimits::prefillTokenBudget || at + 1 == steps.size()) continue;
       run.rows += steps[at + 1].rows;
-      run.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, run.rows, ops::StepKind::Prefill);
+      run.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, run.rows, ops::StepKind::Prefill,
+                               run.buffers.splitFree || steps[at + 1].buffers.splitFree);
       ++ends.back();
     }
     // A split FFN joins before its step's next mixer, so that the Neural Engine runs beside the other step's layer.

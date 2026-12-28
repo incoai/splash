@@ -319,6 +319,7 @@ void hyperTableTest(MetalBackend &backend) {
 }
 
 // addNorm takes a threadgroup per stream up to HYPER_CONNECTION_NORM_STREAM_ROWS rows, equal to the loaded kernel's.
+// With groups of 0 rows (a split-free step's) it runs the loaded kernel at any rows.
 void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   std::mt19937 rng(13);
   const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
@@ -337,12 +338,12 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     return buffer;
   };
   const ops::HyperNormScratch norms = normScratch(backend);
-  bool okLoaded = true, okGroups = true, okPlain = true;
+  bool okLoaded = true, okGroups = true, okPlain = true, okSplitFree = true;
   for (const uint32_t rows : {1u, 2u, 3u, 8u, 13u, 16u, 24u, 32u, 63u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     const uint64_t rowBytes = uint64_t{rows} * width * 2, weightBytes = uint64_t{rows} * streams * 4;
-    // The loaded kernel, addNorm's groups of one and of two rows, and addNorm without injection.
-    std::array<MetalBuffer, 4> normalized, weights;
-    for (uint32_t copy = 0; copy < 4; ++copy) {
+    // The loaded kernel, addNorm's groups of one and of two rows, addNorm without injection and with groups of 0 rows.
+    std::array<MetalBuffer, 5> normalized, weights;
+    for (uint32_t copy = 0; copy < 5; ++copy) {
       normalized[copy] = zeroed(rowBytes);
       weights[copy] = zeroed(weightBytes);
     }
@@ -356,6 +357,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
       ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized[group], weights[group], shape, rows, {}, norms,
                                     group);
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalized[3], MetalBuffer{}, shape, rows);
+    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized[4], weights[4], shape, rows, {}, norms, 0);
     run(backend, graph);
     // Past the streams kernels' rows, addNorm's kernel is the loaded one.
     const bool streamed = rows <= HYPER_CONNECTION_NORM_STREAM_ROWS;
@@ -370,12 +372,17 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     const bool plain = sameValues(exact, normalized[1], normalized[3], rowBytes);
     okPlain &= plain;
     if (!plain) std::cout << "  a mix without injection differs at " << rows << " rows\n";
+    const bool splitFree = sameValues(exact, normalized[0], normalized[4], rowBytes) &&
+                           sameValues(exact, weights[0], weights[4], weightBytes, true);
+    okSplitFree &= splitFree;
+    if (!splitFree) std::cout << "  groups of 0 rows differ from the loaded kernel at " << rows << " rows\n";
   }
   const std::string how = exact ? "bit for bit" : "close to (instrumented)";
   const std::string at = " at hidden " + std::to_string(hidden);
   check(okLoaded, "hyper norm: the streams kernels' rows and weights close to the loaded kernel's" + at);
   check(okGroups, "hyper norm: groups of one and two rows' rows and weights " + how + " each other's" + at);
   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's" + at);
+  check(okSplitFree, "hyper norm, split-free: rows and weights " + how + " the loaded kernel's" + at);
   check(countersZero(norms), "hyper norm: the streams kernels leave their counters at zero" + at);
 }
 
@@ -1251,6 +1258,45 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
                     " rows a batch" + (c.byCodes ? " by codes" : "") +
                     ": dense below the budget, top blocks and the tail block above it" +
                     (c.tied ? ", ties towards the earlier block" : ""));
+}
+
+// A prompt row's scores are the same bits in a whole tile of BLOCK_INDEXER_PREFILL_ROWS rows as in the tiles of the
+// rows past them, so that a score request's block lists do not follow where its prompt was cut.
+void qsaScoreRowBitsTest(MetalBackend &backend) {
+  std::mt19937 rng(59);
+  constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, rows = 2 * BLOCK_INDEXER_PREFILL_ROWS, first = 4099,
+                     top = 64;
+  const MetalBuffer queries = upload(backend, bf16s(randoms(rng, size_t{rows} * H * D, 1.0f)));
+  constexpr uint32_t pages = (first + rows + kQsaPage - 1) / kQsaPage;
+  const std::vector<uint16_t> pooled = bf16s(randoms(rng, size_t{pages} * (kQsaPage / 4) * D, 1.0f));
+  MetalBuffer index = backend.allocateBuffer((pooled.size() * 2 + 16383) / 16384 * 16384, BufferStorage::Shared,
+                                             "qwen4-test-index", BufferReach::Addressed);
+  if (index.gpuAddress() & SPLASH_KV_PAGE_INDEX_MASK) throw std::runtime_error("a QSA test index leaves no page bits");
+  std::memcpy(index.contents(), pooled.data(), pooled.size() * 2);
+  std::vector<uint64_t> entries;
+  for (uint32_t page = 0; page < pages; ++page) entries.push_back(index.gpuAddress() | page);
+  const MetalBuffer table = upload(backend, entries);
+  backend.setTableReach(table, std::span(&index, 1));
+  constexpr uint32_t words = ((first + rows) / 4 + 2 + 31) / 32, stride = words * 32;
+  // The scores of `count` rows from row `begin` on, scored as one batch.
+  const auto scoresOf = [&](uint32_t begin, uint32_t count) {
+    const MetalBuffer scores = scratch(backend, uint64_t{count} * stride * 4),
+                      mask = scratch(backend, uint64_t{count} * words * 4);
+    CommandGraph graph;
+    ops::BlockIndexer::addSelect(graph, backend.view(queries, uint64_t{begin} * H * D * 2, uint64_t{count} * H * D * 2),
+                                 scores, count, mask, {count, first + begin, table, 0, top, words}, false);
+    run(backend, graph);
+    return download<float>(scores, size_t{count} * stride);
+  };
+  const std::vector<float> whole = scoresOf(0, rows);
+  bool same = true;
+  for (const auto [begin, count] : {std::pair{0u, 8u}, {3u, 5u}, {16u, 60u}, {60u, 12u}, {100u, 28u}}) {
+    const std::vector<float> few = scoresOf(begin, count);
+    for (uint32_t r = 0; r < count; ++r)
+      same &= std::memcmp(few.data() + size_t{r} * stride, whole.data() + size_t{begin + r} * stride,
+                          (first + begin + r + 1) / 4 * sizeof(float)) == 0;
+  }
+  check(same, "QSA scores: a prompt row's bits the same in a call of 5, 8, 12, 28, 60 and 128 rows");
 }
 
 // `anchor` tokens pooled by prefill steps into `pages` shuffled pages of one buffer, and the pending keys after them.
@@ -2938,6 +2984,7 @@ int main(int argc, const char *argv[]) {
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
         moeCombineVecTest(backend, true);
+        qsaScoreRowBitsTest(backend);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
@@ -2952,6 +2999,7 @@ int main(int argc, const char *argv[]) {
         hyperMixUpTest(backend, exact);
         hyperCodedMixTest(backend);
         moeCombineVecTest(backend, exact);
+        if (exact) qsaScoreRowBitsTest(backend);
         pleTest(backend);
         // Two paths of a tree with branches off row 1 and the anchor.
         pleTreeTest(backend, std::array<uint32_t, 8>{0, 0, 1, 2, 3, 1, 5, 0}, 4, 2, std::array<uint32_t, 2>{6, 4},

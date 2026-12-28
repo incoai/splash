@@ -34,9 +34,9 @@ std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGrap
 
 void MuseGlimmerTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                                      metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
-                                     ops::LinearScratch scratch) const {
-  addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
-                    std::move(logits), rows, scratch);
+                                     ops::LinearScratch scratch, bool splitFree) const {
+  addNormalizedHead(graph, splitFree ? operators_.scoreLinear() : operators_.linear(), weights_.finalNorm,
+                    std::move(hidden), std::move(finalHidden), std::move(logits), rows, scratch);
 }
 
 void MuseGlimmerTarget::addPrefillBegin(PrefillStep &step) const {
@@ -49,7 +49,7 @@ void MuseGlimmerTarget::addPrefillBegin(PrefillStep &step) const {
 void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const MuseGlimmerLayerWeights &layer = weights_.layers[index];
   const QwenTargetPrefillBuffers &b = step.buffers;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const uint32_t width = geometry_.hiddenSize;
   const metal::MetalBuffer &stream = b.hidden[0];
   // Each sublayer's projected rows before its post norm.

@@ -236,7 +236,7 @@ public:
   virtual void completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
                          uint32_t promptTokens, uint32_t completionTokens,
                          uint32_t deduplicatedTokens,
-                         std::span<const float> optionLogits,
+                         const ScoreReadout &score,
                          const SpeculativeCounts &speculation) = 0;
   // retryAfterSeconds is 0 for at once. capacity is set for a request that does not fit even alone.
   virtual void failed(uint64_t requestId, LaneOutcome outcome,

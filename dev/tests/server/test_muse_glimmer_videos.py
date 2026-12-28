@@ -595,6 +595,24 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
             ),
             status=400,
         )
+        # A score request takes a prompt's images, not its videos.
+        video = FakeVideo()
+        with video.decoding():
+            error = harness.post(
+                "/v1/score",
+                {
+                    "messages": [video_message(video_part(data_url()))],
+                    "label_token_ids": [65, 66],
+                    "reasoning_effort": "none",
+                },
+                status=400,
+            )
+        self.assertEqual(
+            error["error"]["message"],
+            "video input is not supported in score requests",
+        )
+        self.assertEqual(video.calls, 0)
+        self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_bad_video_urls_are_refused_before_decoding(self):
         video = FakeVideo()

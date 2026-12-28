@@ -94,8 +94,8 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
     requireBytes(branch.weights, weightBytes(shape, rows), "hyper-connection branch weight");
     bindings.insert(bindings.end(), {branch.rows, branch.weights});
   }
-  // Decode's few rows run a threadgroup per stream of groupRows rows, the rest one per row.
-  const bool loaded = rows > HYPER_CONNECTION_NORM_STREAM_ROWS;
+  // Decode's few rows run a threadgroup per stream of groupRows rows, the rest, or any of groupRows 0, one per row.
+  const bool loaded = !groupRows || rows > HYPER_CONNECTION_NORM_STREAM_ROWS;
   bindings.resize(loaded ? 9 : 7, norm.buffer);
   const std::string kernel = kernelInstance(
       hyperNormKernel(loaded ? 0 : groupRows, shape.hidden, branches.added.size(), branches.stores, codes),
@@ -105,7 +105,7 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
               {HYPER_CONNECTION_LOADED_THREADS, 1, 1});
     return;
   }
-  if (!groupRows || groupRows > HYPER_CONNECTION_NORM_GROUP_ROWS)
+  if (groupRows > HYPER_CONNECTION_NORM_GROUP_ROWS)
     throw std::invalid_argument("invalid hyper-connection norm group rows");
   if (injects) {
     requireBytes(scratch.partials, HyperNormScratch::kPartialsBytes, "hyper-connection norm partials");

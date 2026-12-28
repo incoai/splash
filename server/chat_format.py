@@ -407,6 +407,15 @@ class ChatFormat:
         """The tokens by which a thinking budget finds reasoning that the model opens itself."""
         return self.think_start_ids or self.think_header_ids
 
+    @property
+    def answer_start(self):
+        """What the generation prompt leaves out before an answer without reasoning: an empty
+        block of reasoning and the answer's own frame, where the format has them."""
+        start = self.think_open + self.think_close if self.opens_own_reasoning else ""
+        if self.text_frames:
+            start += self.text_frames[0]
+        return start.removeprefix(self.prompt_opens)
+
 
 # The Qwen families'. The generation prompt opens the think block when the request thinks.
 QWEN = ChatFormat(

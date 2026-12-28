@@ -142,7 +142,7 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   const Factors &factors = factors_[block];
   const QwenTargetPrefillBuffers &b = step.buffers;
   const NemoChonkScratch &s = step.scratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const auto input = [&](const ops::Projection &projection) { return linear.plan(projection, step.rows).input(); };
   // The draft reads the readout of the rows it captures. Attention and a mixture take every row.
   planOutputRows(step, block,
@@ -172,7 +172,7 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
 
 ops::LinearPlan NemoChonkTarget::latentDownPlan(const PrefillStep &step, uint32_t block) const {
   const ops::Projection &down = weights_.layers[block].mixture->latentDown;
-  const ops::LinearPlan split = linear(step).plan(down, step.rows);
+  const ops::LinearPlan split = step.linear->plan(down, step.rows);
   if (!pairsExperts_ || !step.decode) return split;
   const ops::LinearPlan whole = ops::Linear::plan(split.workload(), {.tile = split.configuration().tile}, down);
   return whole.scratchSize() == ops::LinearScratchSize{} ? whole : split;
@@ -192,7 +192,7 @@ void NemoChonkTarget::addPrefillBeside(PrefillStep &step, uint32_t block) const 
   const NemoChonkLayerWeights &layer = weights_.layers[block];
   const QwenTargetPrefillBuffers &b = step.buffers;
   const NemoChonkScratch &s = step.scratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   std::visit([&](const auto &mixer) { addMixer(step, mixer); }, layer.mixer);
   // The mixer wrote its read rows alone, from row 0 on.
   const uint32_t rows = step.outputRows();
@@ -224,7 +224,7 @@ void NemoChonkTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t block) cons
   if (!mixture) return;
   const NemoChonkScratch &s = step.scratch;
   const ops::LinearScratch &scratch = step.buffers.linearScratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const ops::LinearPlan up = linear.plan(mixture->latentUp, step.rows, ops::LinearEpilogue::Residual);
   const ops::PreparedInput normalized =
       ops::Normalization::addRms(step.graph, s.routedOutput, mixture->routedNorm, s.latentInput,
@@ -253,7 +253,7 @@ metal::MetalBuffer NemoChonkTarget::addPrefillEnd(PrefillStep &step) const {
 
 void NemoChonkTarget::addMixerInput(PrefillStep &step, const ops::Projection &projection,
                                     const metal::MetalBuffer &packed) const {
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   linear.add(step.graph,
              {.input = step.buffers.normalized, .output = packed, .scratch = step.buffers.linearScratch,
               .prepared = std::exchange(step.normalized, {})},
@@ -264,7 +264,7 @@ void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkDeltaWeights &m
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::DeltaProductShape shape = geometry_.deltaProduct;
   const GdnStateLayout &state = geometry_.stateLayout;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const uint32_t layer = step.gdnLayer++;
   addMixerInput(step, mixer.inputProjection, b.gdnPacked);
   const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, step.outputRows());
@@ -314,7 +314,7 @@ void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkDeltaWeights &m
 void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkAttentionWeights &mixer) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const NemoChonkScratch &s = step.scratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const ops::StepKind kind = step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill;
   const uint32_t layer = step.attentionLayer++;
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
