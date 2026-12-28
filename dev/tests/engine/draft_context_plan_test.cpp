@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "TestRegistry.hpp"
 #include "model/Model.hpp"
+#include "benchmarks/DraftRestore.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
 
@@ -281,6 +282,57 @@ TEST(RestoresDraftStateFlag) {
   for (const auto &plan : {activePlan(0, 1), activePlan(0, window - 1),
                            cachedPlan(0, 3 * window, {window})})
     require(!plan.restoresDraftState, "cold plan claimed a restored draft ring");
+}
+
+TEST(MatchedRestoreContexts) {
+  const benchmark::DraftStep one{1, 1, {2}, {0.1F}}, two{0b101, 1, {2}, {0.1F}};
+  // At offset 2 both have reached the same prefix in different numbers of
+  // cycles. Offset 3 was a lookup on only one side. The equal anchor at 5
+  // follows a mismatch and must never pair again.
+  const benchmark::DraftTrace fresh{{1, 2, 3, 4, 5, 6}, {{0, two}, {2, one}, {3, {}}, {4, one}, {5, one}}};
+  const benchmark::DraftTrace restored{{1, 2, 3, 4, 9, 6},
+                                       {{0, one}, {1, one}, {2, one}, {3, one}, {4, one}, {5, one}}};
+  const auto result = benchmark::compareDrafts(fresh, restored);
+  require(result.diverged && result.common == 4 && result.paired == 2 && result.lookups == 1,
+          "paired by cycle, lookup or anchor alone");
+  const auto &first = result.depths.at(0);
+  require(first.scored == 2 && first.freshRetained == 1 && !first.restoredRetained && first.changedRetention == 1,
+          "miscounted the retained path");
+}
+
+TEST(RestoredRetentionChangesCanCancel) {
+  const benchmark::DraftStep one{1, 1, {2}, {0.1F}}, two{0b101, 1, {2}, {0.1F}};
+  const benchmark::DraftTrace fresh{{1, 2, 1, 2}, {{0, two}, {2, one}}};
+  const benchmark::DraftTrace restored{{1, 2, 1, 2}, {{0, one}, {1, one}, {2, two}}};
+  const auto first = benchmark::compareDrafts(fresh, restored).depths.at(0);
+  require(first.freshRetained == 1 && first.restoredRetained == 1 && first.changedRetention == 2,
+          "equal aggregate retention hid opposite changes");
+}
+
+TEST(RestoredSupportAndCensoring) {
+  const benchmark::DraftStep left{0b1001, 2, {2, 4, 3, 5}, {1, 2, 3, 4}};
+  const benchmark::DraftStep right{0b101, 2, {4, 2, 6, 5}, {2, 1.5F, 11, 4}};
+  const benchmark::DraftTrace fresh{{1, 2, 3}, {{0, left}}};
+  benchmark::DraftTrace restored{{1, 2}, {{0, right}}};
+  const auto result = benchmark::compareDrafts(fresh, restored);
+  require(!result.diverged && result.sharedScores == 3 && result.maxUnaryDelta == 0.5F,
+          "compared scores of different tokens or counted a shorter trace as a fork");
+  const auto &first = result.depths.at(0), &second = result.depths.at(1);
+  require(!first.changedSupport && first.scored == 1 && first.freshSupport == 1 && first.restoredSupport == 1 &&
+              second.changedSupport == 1 && !second.scored,
+          "a permutation changed support or an unknown suffix counted as a miss");
+  restored.answer.push_back(3);
+  const auto scored = benchmark::compareDrafts(fresh, restored).depths.at(1);
+  require(scored.scored == 1 && scored.freshSupport == 1 && !scored.restoredSupport &&
+              !scored.freshRetained && !scored.restoredRetained,
+          "treated a row mask as a path length or confused support with retention");
+  restored.stopped = true;
+  require(!benchmark::compareDrafts(fresh, restored).depths.at(1).scored,
+          "a stop token counted as a failed proposal");
+  restored.stopped = false;
+  restored.steps.at(0).retainedRows = 1;
+  require(!benchmark::compareDrafts(fresh, restored).depths.at(1).scored,
+          "scored a depth only one path reached");
 }
 
 TEST(InvalidInputs) {

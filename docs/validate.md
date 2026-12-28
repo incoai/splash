@@ -209,6 +209,34 @@ engine's logits compare the same way.
 the profiled cycles with their GPU time. With `--verify-rows all` two builds take the
 same steps, cycle by cycle; `--step-rows T` gives every step T rows.
 
+**Restoring the draft.** Compare a live continuation with one from the same
+resident snapshot, without timing either. This smoke test puts the boundary
+at the 2,048-token ring wrap and replays the last 64 prompt tokens twice.
+
+```sh
+make build/engine-tests/decode-profile build/host-step.metallib
+build/engine-tests/decode-profile build/splash.metallib "$MODEL_ROOT" \
+  --prompt-tokens 2112 --prompt chat --verify-rows all --widths 1 --kv-format int8 \
+  --weights original --compare-draft-prefix 2048 --cycles 16 --answer-tokens 256
+```
+
+For a workload use `--prompt FILE` (whitespace-separated token IDs) and set
+`--prompt-tokens` to its length. Pick a page-aligned prefix leaving 1 to 2,047
+tokens so the draft ring is rebuilt. Both runs share the prefix prefill,
+target KV pages, suffix chunks and greedy policy. The restore also reloads
+target state, so a difference alone does not identify its cause.
+
+A pair needs identical answers through its anchor, even across different
+cycle boundaries. Lookups on either side exclude the pair. At each depth
+`changed support` counts pairs whose candidate sets differ. The largest
+absolute unary score difference compares shared token IDs at the same depth.
+`scored` counts only pairs that both retained all preceding proposals and
+whose next target token is still in the common answer. The two counts beside
+it give target membership in the candidates and actual retention, fresh then
+restored. `changed retention` counts individual disagreements even if the two
+totals agree. Unknown suffixes, stop tokens and forks contribute no misses.
+Zero pairs provide no evidence of agreement.
+
 **Against another engine's numerics.** `make teacher-logits MODEL=...
 TEACHER_LOGITS_ARGS='TOKENS OUTPUT --window END:ROWS ...'` writes the logits of the
 true next tokens for the uint32 token IDs in `TOKENS`. `END` is the index of the last
