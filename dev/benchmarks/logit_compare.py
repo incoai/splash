@@ -56,6 +56,8 @@ def read_dump(directory: Path) -> tuple[dict, np.ndarray]:
     keyed = {}
     occurrences = Counter()
     for row, (sequence, prefix) in enumerate(records):
+        if not 0 <= sequence < len(sequences):
+            raise ValueError(f"{directory}: record {row} names no sequence")
         tokens = sequences[sequence]
         if not 0 < prefix < len(tokens):
             raise ValueError(f"{directory}: record {row} is no proper prefix")
