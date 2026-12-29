@@ -437,16 +437,43 @@ LinearInput Linear::matrixInt8Input(const Projection &p, uint32_t rows, LinearEp
                                     uint32_t chunkRows) const {
   const Projection &first = gate ? *gate : p;
   if (p.rotation || p.lora || first.rotation || first.lora) return LinearInput::Plain;
-  if (plan(p, rows, epilogue, gate, chunkRows).configuration().tile != LinearTile::GgufMatrixInt8)
-    return LinearInput::Plain;
-  LinearInput layout = LinearInput::Plain;
-  for (const QuantizedSegment &s : first.blocks().segments) {
-    if (!quant_matrix_int8_format(s.kernelFormat())) return LinearInput::Plain;
-    const LinearInput own = int8MatrixInput(s.kernelFormat());
-    if (layout != LinearInput::Plain && own != layout) return LinearInput::Plain;
-    layout = own;
+  const LinearConfig config = plan(p, rows, epilogue, gate, chunkRows).configuration();
+  if (config.tile == LinearTile::GgufMatrixInt8) {
+    LinearInput layout = LinearInput::Plain;
+    for (const QuantizedSegment &s : first.blocks().segments) {
+      if (!quant_matrix_int8_format(s.kernelFormat())) return LinearInput::Plain;
+      const LinearInput own = int8MatrixInput(s.kernelFormat());
+      if (layout != LinearInput::Plain && own != layout) return LinearInput::Plain;
+      layout = own;
+    }
+    return layout;
   }
-  return layout;
+  if (config.tile == LinearTile::GgufPrefillInt8 && config.splits == 1) {
+    LinearInput layout = LinearInput::Plain;
+    bool allTake = true;
+    const auto check = [&](const Projection &proj) {
+      for (const QuantizedSegment &s : proj.blocks().segments) {
+        if (proj.int8BySegment && !int8PrefillTakes(calibration_, s)) {
+          allTake = false;
+          continue;
+        }
+        const uint32_t fmt = s.kernelFormat();
+        const LinearInput own = calibration_.projection.int8Pair4 && quant_prefill_int8_pair4_format(fmt)
+                                    ? LinearInput::Int8TilePairs64
+                                    : int8PrefillInput(fmt);
+        if (own != LinearInput::Int8TilePairs && own != LinearInput::Int8TilePairs64) return false;
+        if (layout != LinearInput::Plain && own != layout) return false;
+        layout = own;
+      }
+      return true;
+    };
+    if (!check(first)) return LinearInput::Plain;
+    if (gate && !check(p)) return LinearInput::Plain;
+    // Int8TilePairs64 omits writing plain bf16 output rows, so require every segment to consume it.
+    if (layout == LinearInput::Int8TilePairs64 && !allTake) return LinearInput::Plain;
+    return layout;
+  }
+  return LinearInput::Plain;
 }
 
 LinearInput Linear::swiGluMatrixInt8Input(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {

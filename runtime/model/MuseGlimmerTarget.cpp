@@ -27,6 +27,7 @@ std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGrap
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
   for (PrefillStep &step : steps) {
     planAttention(step);
+    if (steps.size() == 1) step.nextScratchEnd = layers.end;
     if (layers.first) step.normalized = ops::PreparedInput{step.buffers.normalized, ops::LinearInput::Plain};
   }
   return addPrefillLayers(std::span(steps), *this, layers);
@@ -81,8 +82,9 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
   if (index + 1 < geometry_.layers)
     ffnPostNorm.next = ops::NextNorm{
         weights_.layers[index + 1].inputNorm, b.normalized, b.linearScratch,
-        step.decode ? normLayout(weights_.layers[index + 1].mixer.inputProjection, step.rows)
-                    : ops::LinearInput::Plain};
+        step.decode || index + 1 < step.nextScratchEnd
+            ? normLayout(weights_.layers[index + 1].mixer.inputProjection, step.rows)
+            : ops::LinearInput::Plain};
   else if (step.decode)
     ffnPostNorm.next = ops::NextNorm{weights_.finalNorm, step.decode->finalHidden, b.linearScratch,
                                      normLayout(vocabularyProjection(), step.rows)};

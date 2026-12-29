@@ -340,6 +340,145 @@ inline void norm_rms_residual_rms_staged(device const bfloat *rows, device const
   }
 }
 
+// 4-row coalesced fused post-norm + next-norm + Int8TilePairs / Int8TilePairs64 quantization.
+// One threadgroup handles the 4 rows (tile*32 + r*8 + y, r=0..3) that pack into each uint4/float4 slot,
+// using only 64 bytes of threadgroup memory (reductions) and simd_shuffle_xor(4) for nibble-pair reorder.
+template <bool Wide, bool WritePlain, class WV, class Post, class Next>
+inline void norm_rms_residual_rms_tile_pairs(device const bfloat *rows, device const float *post, device float *stream,
+                                             device const float *next, device bfloat *output, device char *codes,
+                                             device float2 *scales, uint width, uint tg, uint row_count,
+                                             uint storage_rows, uint tid, uint lane, uint sg,
+                                             threadgroup float *reductions) {
+#pragma clang fp reassociate(off)
+  constexpr uint kSimdgroups = SPLASH_STAGED_RESIDUAL_NORM_THREADS / 32;
+  const uint tile = tg >> 3u, y = tg & 7u;
+  const uint row0 = tile * GGUF_PREFILL_INT8_ROWS + y;
+  const uint vectors = width / 4u;
+  const uint groups = width / GGUF_PREFILL_INT8_TILES_GROUP;
+  const uint units = gguf_int8_tiles_units(width);
+  const uint first = sg * kInt8TileSpans;
+  const uint w = lane & 7u;
+
+  device const WV *post4 = reinterpret_cast<device const WV *>(post);
+  device const WV *next4 = reinterpret_cast<device const WV *>(next);
+  uint4 q_pack[kInt8TileSpans];
+  uint4 s_pack[kInt8TileSpans];
+  half4 t_pack = half4(0.0h);
+  float4 u_pack = float4(0.0f);
+
+  for (uint r = 0; r < 4u; ++r) {
+    const uint row = row0 + r * 8u;
+    if (row >= row_count) {
+#pragma unroll
+      for (uint span = 0; span < kInt8TileSpans; ++span) {
+        q_pack[span][r] = 0u;
+        s_pack[span][r] = 0u;
+      }
+      if constexpr (!Wide) {
+        t_pack[r] = half(0.0h);
+        u_pack[r] = 0.0f;
+      }
+      continue;
+    }
+    device const bfloat4 *row_in = reinterpret_cast<device const bfloat4 *>(rows + ulong(row) * width);
+    device packed_float4 *row_stream = reinterpret_cast<device packed_float4 *>(stream + ulong(row) * width);
+    device bfloat4 *row_out = reinterpret_cast<device bfloat4 *>(output + ulong(row) * width);
+
+    bfloat4 xv[kInt8TileSpans];
+    float post_sum = 0.0f;
+#pragma unroll
+    for (uint span = 0; span < kInt8TileSpans; ++span) {
+      const uint col = (first + span) * 32u + lane;
+      if (col < vectors) {
+        const bfloat4 x = row_in[col];
+        xv[span] = x;
+        const float4 f = float4(x);
+        post_sum += f.x * f.x + f.y * f.y + f.z * f.z + f.w * f.w;
+      } else {
+        xv[span] = bfloat4(0.0bf);
+      }
+    }
+    const float inv_post = rms_inverse_of_sums<kSimdgroups, Post>(post_sum, width, reductions, tid, lane, sg);
+
+    float4 sv[kInt8TileSpans];
+    float next_sum = 0.0f;
+#pragma unroll
+    for (uint span = 0; span < kInt8TileSpans; ++span) {
+      const uint col = (first + span) * 32u + lane;
+      if (col < vectors) {
+        const float4 v = float4(row_stream[col]) + (float4(xv[span]) * inv_post) * float4(post4[col]);
+        sv[span] = v;
+        row_stream[col] = v;
+        next_sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+      } else {
+        sv[span] = float4(0.0f);
+      }
+    }
+    const float inv_next = rms_inverse_of_sums<kSimdgroups, Next>(next_sum, width, reductions, tid, lane, sg);
+
+    float most = 0.0f, term = 0.0f;
+#pragma unroll
+    for (uint span = 0; span < kInt8TileSpans; ++span) {
+      const uint col = (first + span) * 32u + lane;
+      const uint group = col / 8u;
+      bfloat4 ov = bfloat4(0.0bf);
+      if (col < vectors) {
+        ov = bfloat4((sv[span] * inv_next) * float4(next4[col]));
+        if constexpr (WritePlain) row_out[col] = ov;
+      }
+      const bfloat4 mate = as_type<bfloat4>(simd_shuffle_xor(as_type<ushort4>(ov), 4));
+      const bfloat4 x = (w & 4u) ? bfloat4(mate.z, ov.z, mate.w, ov.w) : bfloat4(ov.x, mate.x, ov.y, mate.y);
+      ushort largest = int8_activation_largest(int8_activation_magnitudes(x));
+      largest = max(largest, simd_shuffle_xor(largest, 1));
+      largest = max(largest, simd_shuffle_xor(largest, 2));
+      largest = max(largest, simd_shuffle_xor(largest, 4));
+      if constexpr (Wide) largest = max(largest, simd_shuffle_xor(largest, 8));
+      const bool finite = int8_activation_finite(largest);
+      const Int8Block block = int8_activation_block(largest);
+      const int4 q = int8_activation_code(float4(x), block.inverse);
+      q_pack[span][r] = as_type<uint>(char4(q));
+      int sum = q.x + q.y + q.z + q.w;
+      sum += simd_shuffle_xor(sum, 1);
+      sum += simd_shuffle_xor(sum, 2);
+      sum += simd_shuffle_xor(sum, 4);
+      if constexpr (Wide) sum += simd_shuffle_xor(sum, 8);
+      if (w == 0)
+        s_pack[span][r] = int8_activation_bits(Wide && (group & 1u) ? block.scale * float(sum) : block.scale, finite);
+      if constexpr (!Wide) {
+        most = max(most, block.scale);
+        if (w == span) term = as_type<float>(int8_activation_bits(block.scale * float(sum), finite));
+      }
+    }
+    if constexpr (!Wide) {
+      const float unit = max(simd_max(most), 0x1p-120f);
+      t_pack[r] = half(term / unit);
+      u_pack[r] = unit;
+    }
+  }
+
+  device uint4 *codes_u4 = reinterpret_cast<device uint4 *>(codes);
+  device uint4 *scales_u4 = reinterpret_cast<device uint4 *>(scales);
+#pragma unroll
+  for (uint span = 0; span < kInt8TileSpans; ++span) {
+    const uint col = (first + span) * 32u + lane;
+    const uint group = col / 8u;
+    if (group < groups) {
+      codes_u4[gguf_int8_tiles_codes(groups, row0, 4u * col) / 16u] = q_pack[span];
+      if (w == 0) scales_u4[gguf_int8_tiles_scale(groups, row0, group) / 4u] = s_pack[span];
+    }
+  }
+  if constexpr (!Wide) {
+    if (const uint group = 4u * (first + w) + lane / 8u; w < kInt8TileSpans && group < groups)
+      reinterpret_cast<device half4 *>(reinterpret_cast<device uint *>(scales) +
+                                       gguf_prefill_int8_scale_bytes(width, storage_rows) / 4u)
+          [gguf_int8_tiles_scale(groups, row0, group) / 4u] = t_pack;
+    if (lane == 0 && sg < units)
+      reinterpret_cast<device float4 *>(reinterpret_cast<device uint *>(scales) +
+                                        gguf_int8_tiles_units_offset(width, storage_rows) / 4u)
+          [gguf_int8_tiles_scale(units, row0, sg) / 4u] = u_pack;
+  }
+}
+
 #define NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W) \
   device const bfloat *rows [[buffer(0)]], device const W *post [[buffer(1)]], device float *stream [[buffer(2)]], \
       device const W *next [[buffer(3)]], device bfloat *output [[buffer(4)]]
@@ -377,12 +516,26 @@ inline void norm_rms_residual_rms_staged(device const bfloat *rows, device const
     norm_rms_residual_rms_row<Table, W, Post, Next>(rows, post, stream, next, output, table, sums, width, row, tid, \
                                                     lane, sg, reductions); \
   }
+#define NORM_RMS_RESIDUAL_RMS_TILE_PAIRS(Name, Wide, WritePlain, W, Post, Next) \
+  kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), device char *codes [[buffer(5)]], \
+                   device float2 *scales [[buffer(6)]], constant RmsResidualInt8Params &p [[buffer(7)]], \
+                   NORM_RMS_RESIDUAL_RMS_THREADS) { \
+    threadgroup float reductions[SPLASH_STAGED_RESIDUAL_NORM_THREADS / 32]; \
+    norm_rms_residual_rms_tile_pairs<Wide, WritePlain, packed_float4, Post, Next>( \
+        rows, post, stream, next, output, codes, scales, p.width, row, p.rows, p.storage_rows, tid, lane, sg, \
+        reductions); \
+  }
 // Muse Glimmer's: post norms of 1e-8, norms of 1e-5, F32 weights.
 NORM_RMS_RESIDUAL_RMS(norm_rms_residual_e8_rms_e5_f32, float, RmsEpsilonE8, RmsEpsilonE5)
 NORM_RMS_RESIDUAL_RMS_INT8(norm_rms_residual_e8_rms_int8_e5_f32, ResidualNormInt8::Int8, float, RmsEpsilonE8,
                            RmsEpsilonE5)
 NORM_RMS_RESIDUAL_RMS_INT8(norm_rms_residual_e8_rms_int8_g32_pairs_e5_f32, ResidualNormInt8::Int8G32Pairs, float,
                            RmsEpsilonE8, RmsEpsilonE5)
+NORM_RMS_RESIDUAL_RMS_TILE_PAIRS(norm_rms_residual_e8_rms_int8_tile_pairs_e5_f32, false, true, float, RmsEpsilonE8,
+                                 RmsEpsilonE5)
+NORM_RMS_RESIDUAL_RMS_TILE_PAIRS(norm_rms_residual_e8_rms_int8_tile_pairs64_e5_f32, true, false, float, RmsEpsilonE8,
+                                 RmsEpsilonE5)
+#undef NORM_RMS_RESIDUAL_RMS_TILE_PAIRS
 NORM_RMS_RESIDUAL_RMS_TABLE(norm_rms_residual_e8_rms_table16_decode_e5_f32, gguf_sg::Table16, float, RmsEpsilonE8,
                             RmsEpsilonE5)
 #undef NORM_RMS_RESIDUAL_RMS_TABLE
