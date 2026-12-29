@@ -42,6 +42,7 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
   moeInt8Routes = ops::moeInt8Routes(moeBlocks);
+  moeCodedIntermediate = ops::moeCodedIntermediate(moeBlocks);
   moeGridLookupExperts = ops::moeGridLookupExperts(moeBlocks);
   // One workspace serves every layer, so a single trellis block decides for all.
   moeTrellisExperts =
@@ -90,8 +91,8 @@ void QwenTarget::requireSharedAttention() const {
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
 }
 
-void QwenTarget::requireDraftRows(bool inputs, bool normedTokens) const {
-  if (geometry_.draftReadsLayerInputs != inputs || geometry_.draftEmbeddingNorm != normedTokens)
+void QwenTarget::requireDraftRows(DraftReads reads, bool normedTokens) const {
+  if (geometry_.draftReads != reads || geometry_.draftEmbeddingNorm != normedTokens)
     throw std::invalid_argument("the target captures and embeds other rows than its family's drafts read");
 }
 
@@ -109,6 +110,11 @@ const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
 
+void QwenTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
+                              metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
+  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+}
+
 void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &, std::span<const uint32_t>) {}
 
 void QwenTarget::startVerifyReads() {}
@@ -120,14 +126,20 @@ void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) 
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
-                              uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
-                      rows, geometry_.residualElement());
+                              uint32_t rows, ops::StepKind step) const {
+  const ops::EmbeddingWeights table = tokenTable(graph, tokens, rows, step, false);
+  ops::Embedding::add(graph, std::move(tokens), table, std::move(hidden), rows, geometry_.residualElement());
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                                    uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden), rows);
+  const ops::EmbeddingWeights table = tokenTable(graph, tokens, rows, ops::StepKind::Decode, true);
+  ops::Embedding::add(graph, std::move(tokens), table, std::move(hidden), rows);
+}
+
+ops::EmbeddingWeights QwenTarget::tokenTable(metal::CommandGraph &, metal::MetalBuffer &, uint32_t, ops::StepKind,
+                                             bool) const {
+  return weightsBase_.tokenEmbedding;
 }
 
 void QwenTarget::addStateCommit(metal::CommandGraph &, QwenTargetCommitBuffers buffers,
@@ -272,12 +284,11 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
   ops::PagedAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 
-void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
+void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index, bool whole) const {
   step.readRows.clear();
   // A decode step reads every row's logits, as does a SoloSpec draft chunk's
   // every proposal row.
-  if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows ||
+  if (step.decode || index + 1 != geometry_.layers || whole || step.sequences.size() == step.rows ||
       std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
         return static_cast<bool>(sequence.tree);
       }))
@@ -312,6 +323,17 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
                       1, width);
 }
 
+std::vector<ops::GdnPrefillCapture> QwenTarget::recurrentCaptures(const QwenTargetPrefillSequence &sequence,
+                                                                  uint32_t layer) {
+  std::vector<ops::GdnPrefillCapture> captures;
+  captures.reserve(sequence.stateCaptures.size() + 1);
+  for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+    captures.push_back({capture.row, capture.convolution[layer], capture.recurrent[layer]});
+  if (!sequence.endCodes.empty())
+    captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
+  return captures;
+}
+
 // A decode step scans each lane's rows along its tree into its tape, a prompt sequence's in order.
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                                  BlockOutput output) const {
@@ -341,21 +363,17 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
       const auto f32 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
         return rowsOf<float>(buffer, sequence.rowBegin, sequence.rows, width);
       };
-      std::vector<ops::GdnPrefillCapture> captures;
-      captures.reserve(sequence.stateCaptures.size() + 1);
-      for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
-        captures.push_back({capture.row, capture.convolution[layer], capture.recurrent[layer]});
-      if (!sequence.endCodes.empty())
-        captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
       ops::GDN::addPrefill(
           step.graph, backend_,
           {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
            sequence.convolutionOut[layer], b.gdnKeyRows, b.gdnValues, mixer.decay, mixer.timeBias,
-           f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
+           f32(b.gdnDecay, gdn_gate_values(geometry_.gdnKeyHeads, geometry_.gdnValueHeads)),
+           u16(b.gdnBeta, geometry_.gdnValueHeads),
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
-          geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
-          geometry_.stateLayout.cachedCodes, operators_.gdnPrefill(geometry_.gdnShape()),
+          geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder,
+          recurrentCaptures(sequence, layer), geometry_.stateLayout.cachedCodes,
+          operators_.gdnPrefill(geometry_.gdnShape()),
           {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin});
     }
   }
@@ -550,7 +568,7 @@ public:
     requireLayers(std::span<const Layer>(weights.layers));
     requireSharedAttention();
     // Its drafts read the layers' outputs and the stored token rows.
-    requireDraftRows(false, false);
+    requireDraftRows(DraftReads::LayerOutputs, false);
   }
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,

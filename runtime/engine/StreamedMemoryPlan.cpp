@@ -216,22 +216,24 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
 
   // What the floors leave goes to the experts first, then to the table, beside the KV allowance.
   int64_t rest = static_cast<int64_t>(in.hardBudgetBytes - floors);
-  // In pages: all of the requested context, or for a spill-capable target the resident allowance.
-  const auto allowancePages = [&](bool streaming) {
-    const uint64_t cap = std::min<uint64_t>(in.windowTokens, kResidentAllowanceTokens);
-    const uint64_t requested = in.requestedContextTokens;
-    const uint64_t tokens = !requested ? cap : spill.enabled ? std::min(cap, requested) : requested;
-    const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);
-    const uint64_t pages = kvBlockPages(layout, kv::pagesOf(kvTokens(in, tokens)), floorBlocks);
+  const auto floorBlocks = [&](bool streaming) { return kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0); };
+  // The KV of one request of `tokens` tokens, in the whole extents of a pool of its own.
+  const auto poolPages = [&](uint64_t tokens, bool streaming) {
+    const uint64_t pages = kvBlockPages(layout, kv::pagesOf(kvTokens(in, tokens)), floorBlocks(streaming));
     uint64_t budget = pages;
     while (kvCapacityPagesFor(layout, budget) < pages) ++budget;
     return budget;
   };
+  const auto poolBytes = [&](uint64_t tokens, bool streaming) {
+    return kvPagesCost(layout, poolPages(tokens, streaming), floorBlocks(streaming));
+  };
+  // All of the requested context, or for a spill-capable target the resident allowance.
+  const uint64_t cap = std::min<uint64_t>(in.windowTokens, kResidentAllowanceTokens);
+  const uint64_t requested = in.requestedContextTokens;
+  const uint64_t allowanceTokens = !requested ? cap : spill.enabled ? std::min(cap, requested) : requested;
   // Priced exactly as the engine's plan prices it, so that the requested context always fits.
   const auto allowance = [&](bool streaming) -> int64_t {
-    const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);
-    return static_cast<int64_t>(
-        saturatingSubtract(kvPagesCost(layout, allowancePages(streaming), floorBlocks), runwayBytes));
+    return static_cast<int64_t>(saturatingSubtract(poolBytes(allowanceTokens, streaming), runwayBytes));
   };
   const int64_t tableShare =
       table.automatic
@@ -246,10 +248,10 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     } else {
       // Room for the cached states whose tails the KV capacity holds comes before the experts' growth.
       expertsStream = true;
-      const int64_t room = std::clamp<int64_t>(
-          rest - allowance(true) - tableShare, 0,
-          static_cast<int64_t>(kvCachedStates(layout, kvCapacityPagesFor(layout, allowancePages(true))) *
-                               in.cachedStateBytes));
+      const uint64_t capacityPages = kvCapacityPagesFor(layout, poolPages(allowanceTokens, true));
+      const int64_t room =
+          std::clamp<int64_t>(rest - allowance(true) - tableShare, 0,
+                              static_cast<int64_t>(kvCachedStates(layout, capacityPages) * in.cachedStateBytes));
       const int64_t bytes = std::clamp<int64_t>(rest - allowance(true) - room - tableShare, 0, above);
       plan.expertBytes = experts.charged + static_cast<uint64_t>(bytes);
       plan.cachedStatesBytes = static_cast<uint64_t>(room);
@@ -257,7 +259,12 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     }
   }
   uint64_t left = static_cast<uint64_t>(std::max<int64_t>(rest - allowance(expertsStream), 0));
-  const uint64_t rows = std::min(left, static_cast<uint64_t>(tableShare));
+  const uint64_t above = table.all - table.charged;
+  // Beside the whole window, so that a larger budget never serves a shorter context.
+  const bool tableLoads = in.tableLoads && table.automatic && !expertsStream && left >= above &&
+                          runwayBytes + static_cast<uint64_t>(allowance(false)) + left - above >=
+                              poolBytes(in.windowTokens, false);
+  const uint64_t rows = std::min(left, tableLoads ? above : static_cast<uint64_t>(tableShare));
   const bool rowsStream = table.automatic && table.charged + rows < table.all;
   plan.tableBytes = rowsStream ? table.charged + rows : table.streams ? table.charged : 0;
   left -= rows;

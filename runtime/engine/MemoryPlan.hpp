@@ -319,7 +319,8 @@ public:
   uint32_t compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens) noexcept;
   // Records the breakdown's request counts and returns the first.
   uint32_t noteConcurrentRequests(uint32_t servedTokens) noexcept;
-  // Whether it runs as many requests at once as `other`, each plan beside a request of its own whole context.
+  // Whether it runs as many requests at once as `other`, each plan beside a request of its own whole context, and holds
+  // the floors of spilled K/V, which are sized before it.
   [[nodiscard]] bool runsAsMany(EngineMemoryPlan other) const;
 
   friend void writeJson(json::Writer &w, const EngineMemoryPlan &plan);

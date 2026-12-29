@@ -11,7 +11,7 @@ _splash() {
     cur=${COMP_WORDS[COMP_CWORD]}
     prev=${COMP_WORDS[COMP_CWORD-1]}
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=($(compgen -W 'serve claude codex opencode hermes pi' -- "$cur"))
+        COMPREPLY=($(compgen -W 'serve list remove claude codex opencode hermes pi' -- "$cur"))
         return 0
     fi
     [[ ${COMP_WORDS[1]} == serve ]] || return 0
@@ -32,7 +32,7 @@ _splash() {
         option=$prev prefix=$cur
     fi
     case $option in
-        --model-dir|--draft-model|--mmproj|--lora|--chat-template-file)
+        --model-dir|--draft-model|--mmproj|--lora|--chat-template-file|--cache-dir|--loop-adapter)
             # compgen -f run in this shell, unlike the subshell below, has
             # readline treat these candidates as file names: quoted, with a
             # directory's ending in '/'. Bash 3.2 has no compopt, and complete's

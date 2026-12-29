@@ -474,7 +474,10 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
 bool EngineMemoryPlan::runsAsMany(EngineMemoryPlan other) const {
   EngineMemoryPlan own = *this;
   const uint32_t requests = own.noteConcurrentRequests(own.maximumContextTokens());
-  return requests >= other.noteConcurrentRequests(other.maximumContextTokens()) &&
+  const KvSpillPlan &spill = breakdown_.kvSpill;
+  const bool holdsFloors =
+      !spill.enabled || breakdown_.minimumRequiredBytes + spill.floorBytes <= breakdown_.hardBudgetBytes;
+  return holdsFloors && requests >= other.noteConcurrentRequests(other.maximumContextTokens()) &&
          std::ranges::equal(own.breakdown_.typicalRequests, other.breakdown_.typicalRequests, std::greater_equal{});
 }
 
