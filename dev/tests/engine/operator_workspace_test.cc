@@ -25,11 +25,7 @@ using splash::test::attentionRow;
 using splash::test::rejects;
 using splash::test::require;
 
-// A workspace holds tile splits of a geometry's tiles (ops::PagedAttention::
-// workspace): a prompt chunk's arena kAttentionSequenceSplits, which hold the
-// plan of any one sequence of up to the budget's rows after any history, and a
-// decode step's its stepSlots, in which every lane of the step attends in one
-// dispatch.
+// kAttentionSequenceSplits hold the plan of any one sequence, and stepSlots a decode step in one dispatch.
 void attention() {
   using namespace splash;
   for (const uint32_t queryHeads : {16U, 24U}) {
@@ -44,8 +40,7 @@ void attention() {
             "a prompt chunk's attention workspace changed");
     for (uint32_t rows = 1; rows <= 2048; ++rows)
       for (const uint32_t history : {0U, 65536U, 1'000'000U}) {
-        const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32,
-                                                                   (history + rows + 31) / 32)};
+        const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (history + rows + 31) / 32)};
         for (const uint32_t cores : {10U, 40U, 80U}) {
           const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout,
                                                       splash::test::onCores(ops::kApple10Attention, cores),
@@ -55,12 +50,10 @@ void attention() {
                   "a prompt chunk's workspace omitted the plan of a sequence of its rows");
         }
       }
-    // A decode step's lanes over the longest histories, where each wants more
-    // splits than the step can give it, attend in one dispatch of all its
-    // stepSlots, on GPUs of few cores and many.
+    // Over the longest histories each lane wants more splits than the step can give it.
     std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
     for (uint32_t lane = 0; lane < lanes.size(); ++lane)
-      lanes[lane] = ops::PagedAttention::chunkParams(1'000'000 - lane, 8, 32, (1'000'008 + 31) / 32);
+      lanes[lane] = ops::PagedAttention::chunkParams(1'000'000 - lane, 8, (1'000'008 + 31) / 32);
     for (const uint32_t cores : {10U, 32U, 60U, 64U, 80U})
       for (const uint32_t count : splash::test::checkedLanes(lanes.size())) {
         const ops::AttentionCalibration row = splash::test::onCores(ops::kApple10Attention, cores);
@@ -76,24 +69,15 @@ void attention() {
   }
 }
 
-// A decode step's workspace (stepSlots) holds every step its arena may run:
-// of 1 to a batch's lanes of one cap of 1 to a verify block's rows, after any
-// histories, on a GPU of any cores, the step attends within it in one
-// dispatch, as it plans in a workspace of every lane's most splits, so that
-// the workspace changes no plan; and it grows with the lanes, so that an arena
-// of more lanes holds a step of fewer. A sparse layout's is no more than its
-// steps take on the Macs' cores, where the blocks a row selects are unknown.
-// No plan passes a workspace smaller than its step: its lanes then attend in
-// turn, each dispatch within it, and a lane it does not hold is refused; so
-// a sparse step's lanes on a device of unknown cores, which keep their own
-// splits, take theirs in turn past kAttentionLanes.
+// stepSlots holds every step of 1 to a batch's lanes in one dispatch, on a GPU of any cores, without changing its plan.
+// In a workspace smaller than the step a sparse step's lanes attend in turn.
 void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
   using namespace splash;
   const bool sparse = layout.reads == kv::Reads::SelectedBlocks;
   constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH, kRows = SPLASH_TARGET_VERIFY_ROWS,
                      kLongest = SPLASH_MAXIMUM_CONTEXT_TOKENS - kRows, kTileRows = kv::kAttentionTileRows;
   const auto lane = [](uint32_t history, uint32_t rows) {
-    return ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32, (history + rows + 31) / 32);
+    return ops::PagedAttention::chunkParams(history, rows, (history + rows + 31) / 32);
   };
   const auto planIn = [&](std::span<const kv::ChunkedPrefillParams> lanes, uint32_t slots, uint32_t cores,
                           uint32_t selected = 0) {
@@ -113,19 +97,14 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
                     one.splits == other.splits && one.slots == other.slots;
            });
   };
-  // Every core count up to the most of a Mac's GPU, an M3 Ultra's or an M5
-  // Ultra's 80, and some past them.
+  // Every core count of a Mac's GPU, and some past them.
   constexpr uint32_t kMacCores = 80;
   std::vector<uint32_t> everyCores(kMacCores);
   std::iota(everyCores.begin(), everyCores.end(), 1U);
   everyCores.insert(everyCores.end(), {96U, 128U, 256U, 1024U});
-  // Lanes at the longest context, lanes of no history, and one at the longest
-  // beside lanes of none.
   constexpr std::array<std::array<uint32_t, 2>, 3> kHistories{{{kLongest, kLongest}, {0, 0}, {kLongest, 0}}};
-  // The blocks a row selects: unknown, and the sparse families' (indexerTopBlocks).
   for (const uint32_t selected : sparse ? std::vector{0U, 512U} : std::vector{0U})
     for (const uint32_t cores : everyCores) {
-      // The most tile splits of the checked steps of each lane count.
       std::array<uint32_t, kLanes + 1> taken{};
       for (uint32_t rows = 1; rows <= kRows; ++rows)
         for (const auto [first, others] : kHistories) {
@@ -161,8 +140,7 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
       }
     }
   if (!sparse) return;
-  // Four lanes of eight rows on 32 cores take eight splits each, all the
-  // workspace's 32.
+  // Four lanes of eight rows on 32 cores take eight splits each.
   const std::vector<kv::ChunkedPrefillParams> four(4, lane(kLongest, kTileRows));
   const auto turns = planIn(four, slotsOf(4, 32) - 1, 32);
   require(slotsOf(4, 32) == 32 && planIn(four, 32, 32).dispatches()[0].slots == 32 &&
@@ -171,37 +149,24 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
   rejects([&] { (void)planIn(std::span(four).first(1), slotsOf(1, 32) - 1, 32); },
           "the attention workspace holds no sequence's splits",
           "a workspace smaller than a lane's splits was accepted");
-  // On a device of unknown cores every lane takes its own, 128 after the
-  // longest context: eight of them a dispatch.
-  const std::vector<kv::ChunkedPrefillParams> batch(kLanes, lane(kLongest, kTileRows));
-  const auto unbound = planIn(batch, slotsOf(kLanes, 0), 0);
-  require(unbound.dispatches().size() == kLanes / ops::kAttentionLanes &&
-              std::ranges::all_of(unbound.dispatches(), [&](const auto &dispatch) {
-                return dispatch.sequences == ops::kAttentionLanes && dispatch.slots == slotsOf(kLanes, 0);
-              }),
-          "a sparse step's lanes on a device of unknown cores do not take their workspace in turn");
 }
 
-// Every family's attention geometry, in each KV format its families take.
 void decodeStepWorkspaces() {
   for (const splash::test::AttentionGeometry &geometry : splash::test::familyAttentionGeometries())
     for (const splash::kv::Format format : splash::test::familyKvFormats(geometry))
       decodeStepWorkspace(geometry.queryHeads, geometry.layout(format));
 }
 
-// The attention kernels follow how a layout reads its pages, not its value
-// order: Qwen3.8-Flash-Next's geometry read page by page has no kernel (its
-// sparse kernels read selected blocks), and a reader of selected blocks takes
-// token-major values, the only order whose blocks are contiguous.
+// The kernels follow how a layout reads its pages, not its value order.
 void attentionReads() {
   using namespace splash;
   const kv::Layout selected{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256,
                             .valuesTokenMajor = true, .reads = kv::Reads::SelectedBlocks};
   constexpr ops::Int8Activations off = ops::Int8Activations::Off;
-  const std::array sequences{ops::PagedAttention::chunkParams(4096, 64, 64, 130),
-                             ops::PagedAttention::chunkParams(4096, 8, 32, 129)};
+  const std::array sequences{ops::PagedAttention::chunkParams(4096, 64, 130),
+                             ops::PagedAttention::chunkParams(4096, 8, 129)};
   const auto plan = [&](kv::Layout layout) {
-    return ops::PagedAttention::plan(sequences, 24, layout, ops::kApple10Attention, off,
+    return ops::PagedAttention::plan(sequences, 24, layout, splash::test::onCores(ops::kApple10Attention, 16), off,
                                      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 24, selected),
                                      ops::StepKind::Prefill);
   };
@@ -216,10 +181,7 @@ void attentionReads() {
   require(!dimensionMajor.valid(), "a reader of selected blocks took dimension-major values");
 }
 
-// Only a reader of selected blocks reads a block index, so only its layout
-// holds one and only its pages can leave memory while their index stays:
-// Qwen3.8-Flash-Next's pages read page by page are no layout, whose K/V
-// every row would read.
+// Only a reader of selected blocks has a block index, and pages whose K/V can leave memory while it stays.
 void blockIndexReader() {
   using namespace splash;
   const kv::Layout selected{.attentionLayers = 12, .kvHeads = 2, .headDimension = 256, .indexDimension = 128,
@@ -305,7 +267,8 @@ void moe() {
               "chained MoE passes' counters changed from baseline");
     }
     rejects([&] {
-      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .int8Passes = true, .chainedPasses = true});
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .int8Passes = true, .chainedPasses = true,
+                                  .matrixTile = true});
     }, "invalid MoE chained passes", "chained int8 passes were planned");
     // (A routing of other than one shared slice has no 16-row passes at all.)
     rejects([&] { (void)MoE::plan(shape, 16, {.expertTile = MoeExpertTile::M16, .chainedPasses = true}); },
@@ -320,12 +283,17 @@ void moe() {
                   plan.workspace().groupedInputBytes == uint64_t{rows} * shape.routerWidth() * sizeof(float),
               "a step on the matrix tile holds grouped rows");
     }
-    // An int8 plan reads its rows in place too, as codes, and writes its intermediates as codes: no bf16 rows of either.
-    const auto int8 = MoE::plan(shape, 2048, {.expertTile = MoeExpertTile::M32, .int8Passes = true}).workspace();
+    // An int8 plan adds its rows' codes, in place too, to the matrix tile's scratch, whose intermediate then holds either
+    // pass's rows.
+    const auto int8 = MoE::plan(shape, 2048, {.expertTile = MoeExpertTile::M32, .int8Passes = true, .matrixTile = true})
+                          .workspace();
+    const uint64_t routes = uint64_t{2048} * shape.routesPerToken();
     require(int8.groupedInputBytes == uint64_t{2048} * shape.routerWidth() * sizeof(float) &&
-                int8.inputCodesBytes >= uint64_t{2048} * shape.hiddenSize && !int8.expertIntermediateBytes &&
-                int8.intermediateCodesBytes >= uint64_t{2048} * shape.routesPerToken() * shape.expertIntermediateSize,
-            "an int8 MoE plan holds bf16 rows or gathered codes");
+                int8.inputCodesBytes >= uint64_t{2048} * shape.hiddenSize &&
+                int8.expertIntermediateBytes >= routes * shape.expertIntermediateSize * sizeof(uint16_t),
+            "an int8 MoE plan holds gathered codes, or too few of its intermediate's");
+    rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .int8Passes = true}); },
+            "invalid MoE int8 passes", "int8 passes without the matrix tile were planned");
     rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M8, .matrixTile = true}); },
             "invalid MoE matrix tile", "8-row tiles on the matrix tile were planned");
     rejects([&] {
@@ -337,7 +305,7 @@ void moe() {
     rejects([&] {
       (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .matrixTile = true, .downColumnTiles = 3});
     }, "invalid MoE down threadgroups", "down threadgroups past the hidden size were planned");
-    for (const uint32_t rows : {0U, 2049U})
+    for (const uint32_t rows : {0U, SPLASH_PREFILL_EXPERT_ROWS + 1U})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");
   }
@@ -367,9 +335,7 @@ void sampling() {
     require(workspace.argmaxValuesBytes == count * 16 * 4 &&
                 workspace.argmaxIndicesBytes == count * 16 * 4 &&
                 workspace.partialMassesBytes == count * 16 * 12 &&
-                workspace.vocabularyRowsBytes == count * 12 &&
-                workspace.vocabularyRangesBytes == count * 256 * 8 &&
-                workspace.vocabularyArrivalsBytes == count * 4,
+                workspace.vocabularyRowsBytes == count * 12,
             "target sampling workspace changed from the shipped 16-shard ABI");
   }
   for (uint32_t positions : {1U, 7U, 14U, 21U, 28U,

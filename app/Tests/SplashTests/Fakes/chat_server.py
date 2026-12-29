@@ -1,10 +1,5 @@
-# A launcher that serves as a ready `splash serve` of a model that sees images and thinks: it
-# takes a message, reads its prompt for 0.3 s, then streams a reply in parts over 0.7 s, and
-# titles a chat after 0.4 s (ChatScreenTests). Files in the runtime's folder stop it at each step,
-# so that a test can draw what one changes before the next changes the window again: while `hold`
-# is there, it holds a message before it takes or refuses it; while `refuse` is there, it refuses
-# the message, as one longer than the model's context; and while `wait` is there, the reply to a
-# message it has taken waits to start.
+# A ready `splash serve` of a model that sees images and thinks (ChatScreenTests). Files
+# in its folder steer it: `hold` before a message, `refuse` it, `wait` before the reply.
 import json
 import os
 import runpy
@@ -61,7 +56,6 @@ class Handler(BaseHTTPRequestHandler):
                 "code": "context_length_exceeded",
             }
             return self.reply({"error": error}, 400)
-        # As the server takes a message: its response starts, with a chunk that says nothing.
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()

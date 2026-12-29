@@ -14,11 +14,7 @@
 
 namespace splash::engine {
 
-// What a persistent tier's record keeps with a slot, so that the next
-// process can put the slot back where it was: a KV block with its key and
-// parent, or a state with its block. Both carry the recency of their copy.
-// Labels are stored as this host lays them out; Splash runs on
-// little-endian arm64 only.
+// What a persistent tier's record keeps with a slot, stored as this host lays it out (little-endian arm64).
 struct KvBlockLabel final {
   uint64_t id = 0;
   uint64_t parent = 0;
@@ -31,7 +27,6 @@ struct KvBlockLabel final {
 struct StateLabel final {
   uint64_t block = 0;
   uint64_t lastUsed = 0;
-  // The state's boundary: its block's chain, in tokens.
   uint32_t tokens = 0;
   uint32_t checkpoint = 0;
 };
@@ -56,12 +51,7 @@ template <typename Label>
   return label;
 }
 
-// A KV slot's label: its block's, then for a layout whose copies have two
-// parts (kv::Layout::components) the copy's serial, which each part's label
-// carries and no other copy of any process has, so that the next process
-// pairs a block's parts by its id, identity and serial alone, whatever else
-// of their labels differs, and pairs no part with another copy's. Other
-// layouts' slots keep the label they always had.
+// The serial pairs a copy's two parts, unique across processes; one-part layouts keep the plain label.
 struct KvSlotLabel final {
   KvBlockLabel block;
   uint64_t copy = 0;

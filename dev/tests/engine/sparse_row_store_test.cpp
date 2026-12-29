@@ -1,13 +1,3 @@
-// A sparse row store stages exactly the rows of the source a command reads,
-// each distinct row once; caches them within its byte budget, least recently
-// used first out; reads with its readers and the staging thread, so a stage
-// completes while the readers are blocked; never caches a row of a failed
-// read or of a written source, and fails every later stage once poisoned;
-// and reads a prefetch's rows ahead, below stages, within its bound,
-// skipping rows an earlier prefetch still reads and dropping a row it fails
-// to read; a store that goes while a prefetch reads waits for it; a
-// committed store's cache holds its host memory before rows fill it; and it
-// counts the rows read through the file cache.
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/SparseRowStore.hpp"
@@ -37,9 +27,7 @@ using splash::test::require;
 
 namespace {
 
-// The row width the tests run at, which main sets to each width in turn: rows
-// of 160 values, as Qwen3.8-Flash-Next's PLE table's, in IQ4_NL (90 bytes)
-// and in Q8_0 (170 bytes, five 34-byte blocks).
+// main sets each in turn: 160 values in IQ4_NL (90 bytes) and in Q8_0 (170).
 uint32_t rowBytes = 0;
 constexpr uint64_t kOffset = 77; // rows start past a header
 // The ids every test store reserves stage scratch for.
@@ -52,9 +40,7 @@ std::vector<uint8_t> randomBytes(size_t count, uint32_t seed) {
   return bytes;
 }
 
-// Rows held in memory; a hook runs before every read and may fail or block.
-// Its reads say they went through the file cache while `cached`, and it
-// keeps `spans` in the file cache, if any.
+// Rows in memory; a hook before every read may fail or block.
 class MemoryReader final : public RowReader {
 public:
   explicit MemoryReader(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
@@ -130,11 +116,10 @@ struct Fixture final {
   }
   const uint8_t *row(uint32_t id) const { return bytes.data() + kOffset + uint64_t{id} * rowBytes; }
   // Stages `ids` and checks every id's staged row against the source.
-  SparseRowStageResult stage(const std::vector<uint32_t> &ids, bool adopt = false,
-                             SparseRowUse use = SparseRowUse::Decode) {
+  SparseRowStageResult stage(const std::vector<uint32_t> &ids, SparseRowUse use = SparseRowUse::Decode) {
     std::vector<uint8_t> rows(ids.size() * rowBytes);
     std::vector<uint32_t> slots(ids.size());
-    const SparseRowStageResult result = store->stage(ids, rows, slots, use, adopt);
+    const SparseRowStageResult result = store->stage(ids, rows, slots, use);
     std::set<uint32_t> distinct(ids.begin(), ids.end());
     require(result.uniqueRows == distinct.size(), "staged rows are not the distinct ids");
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -172,10 +157,7 @@ uint64_t footprint() {
   return info.phys_footprint;
 }
 
-// A store's cache of about 256 MiB holds little of its memory once built,
-// its index at most, and all of it once committed;
-// the rows it cached before stay as they were. It runs first, in a process
-// whose allocator holds no freed memory a store could take already resident.
+// Must run first, before the allocator holds freed memory that a store could take already resident.
 void commitTakesTheCacheMemory() {
   const uint64_t cacheRows = (uint64_t{256} << 20) / (rowBytes + 16);
   const uint64_t cacheBytes = SparseRowStore::cacheBytesFor(cacheRows, rowBytes);
@@ -258,9 +240,13 @@ void aWrittenSourcePoisons() {
 
 void aWriteDuringReadsCachesNothing() {
   Fixture f(1000, 500, 2);
-  f.reader->hook = [&](uint64_t) { f.reader->changed = true; };
+  f.reader->hook = [&](uint64_t) {
+    if (!f.reader->changed.exchange(true)) throw SparseRowError("injected EIO");
+  };
   rejects([&] { f.stage({10, 11}); }, "written while", "rows read while the source changed were accepted");
   require(f.store->stats().cachedRows == 0, "rows read while the source changed were cached");
+  require(f.store->stats().readRetries == 1, "one retry was counted " + std::to_string(f.store->stats().readRetries) +
+                                                 " times");
 }
 
 void rejectsBadCallsWithoutPoison() {
@@ -294,14 +280,13 @@ void stagesWithoutReaders() {
   for (uint32_t batch = 0; batch < 300; ++batch) {
     for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = (batch * 32 + i + 2000) % 5000;
     const uint64_t reads = f.reader->reads.load();
-    f.store->prefetch(ids);
+    f.store->prefetch(ids, true);
     require(f.reader->reads.load() == reads, "a zero-reader prefetch was read before a stage or a drain");
     if (batch % 2) f.store->drainPrefetch(); // the caller helps without readers
-    const auto result = f.stage(ids, true);
-    require(result.readRows == 0 && result.hitRows == ids.size(), "zero-reader adoption read rows twice");
+    require(f.stage(ids).readRows == (batch % 2 ? 0 : ids.size()), "a stage did not read what no reader had begun");
     require(f.reader->reads.load() - reads == ids.size(), "zero-reader prefetch read rows twice");
   }
-  require(f.store->stats().prefetchReadRows == 300 * ids.size() && !f.store->stats().prefetchDroppedRows,
+  require(f.store->stats().prefetchReadRows == 150 * ids.size() && !f.store->stats().prefetchDroppedRows,
           "zero-reader prefetches stopped turning over");
 }
 
@@ -324,18 +309,27 @@ void stagesWhileReadersAreBlocked() {
   require(f.store->stats().prefetchReadRows == ahead.size(), "prefetched rows are miscounted");
 }
 
-// A prefill stage finishes the read-ahead of its own rows and reads none of
-// them again.
-void adoptsPrefetchedRows() {
+// A stage finds the rows an unfinished prefetch has read and reads the others
+// itself, while every reader is blocked, and no row is read twice.
+void findsRowsReadAheadBeforeTheirPrefetchEnds() {
   Fixture f(50'000, 40'000, 4);
   std::vector<uint32_t> chunk(8192);
   std::mt19937 random(3);
-  for (uint32_t &id : chunk) id = random() % 50'000;
-  f.reader->hook = [](uint64_t) { std::this_thread::sleep_for(std::chrono::microseconds(20)); };
-  f.store->prefetch(chunk);
-  const SparseRowStageResult result = f.stage(chunk, true, SparseRowUse::Prefill);
-  require(result.readRows == 0 && result.hitRows == result.uniqueRows, "an adopted prefetch was read again");
-  require(f.reader->reads.load() == result.uniqueRows, "rows were read twice");
+  for (uint32_t &id : chunk) id = random() % 49'000;
+  Gate gate;
+  f.reader->hook = [&](uint64_t row) {
+    if (row >= 49'000) gate.wait();
+    std::this_thread::sleep_for(std::chrono::microseconds(20));
+  };
+  std::vector<uint32_t> ahead = chunk;
+  ahead.insert(ahead.begin() + 4000, {49'000, 49'001, 49'002, 49'003});
+  f.store->prefetch(ahead);
+  while (gate.waiting.load() < 4) std::this_thread::yield();
+  const SparseRowStageResult result = f.stage(chunk, SparseRowUse::Prefill);
+  require(result.readRows && result.hitRows, "a stage did not share its rows with a prefetch in flight");
+  gate.release();
+  f.store->drainPrefetch();
+  require(f.reader->reads.load() == result.uniqueRows + 4, "rows were read twice");
 }
 
 void boundsQueuedPrefetch() {
@@ -405,9 +399,6 @@ void dropsAFailedPrefetch() {
   require(f.stage({20, 21, 22}).readRows == 1, "a stage did not read the row its prefetch failed to");
 }
 
-// A stage counts the rows its reader read through the file cache, and the
-// stages that read rows and those that read any so; the store reports the
-// spans its reader keeps in the file cache, if any.
 void countsReadsThroughTheFileCache(const std::filesystem::path &directory) {
   Fixture f(1000, 1000);
   require(!f.store->stats().fileCache, "a reader that keeps no page in the file cache reported pages");
@@ -415,7 +406,7 @@ void countsReadsThroughTheFileCache(const std::filesystem::path &directory) {
   f.reader->cached = true;
   require(f.stage({4, 5, 1}).cachedRows == 2, "a stage miscounted the rows read through the file cache");
   require(f.stage({4, 5}).cachedRows == 0, "a stage of cached rows counted reads");
-  f.stage({6}, false, SparseRowUse::Prefill);
+  f.stage({6}, SparseRowUse::Prefill);
   const SparseRowStats stats = f.store->stats();
   const SparseRowStats::Use &decode = stats.uses[1], &prefill = stats.uses[0];
   require(decode.stages == 3 && decode.readStages == 2 && decode.cachedStages == 1 && decode.cachedReadRows == 2 &&
@@ -464,7 +455,7 @@ void concurrentUse() {
         for (int batch = 0; batch < 150; ++batch) {
           std::vector<uint32_t> ids(1 + random() % 1024);
           for (uint32_t &id : ids) id = random() % 200'000;
-          f.stage(ids, batch % 2 == 0, batch % 2 ? SparseRowUse::Decode : SparseRowUse::Prefill);
+          f.stage(ids, batch % 2 ? SparseRowUse::Decode : SparseRowUse::Prefill);
         }
       } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
@@ -479,9 +470,7 @@ void concurrentUse() {
   require(!failures.load() && !f.store->stats().poisoned, "concurrent stages failed");
 }
 
-// The production reader checks the identity its source was opened with: a
-// same-size write after the source was opened is a change, and a new file at
-// its path is not.
+// A write to the opened file is a change, a new file at its path is not.
 void keepsTheSourceIdentity(const std::filesystem::path &directory) {
   const auto path = directory / "handoff.bin";
   splash::test::writeFile(path, randomBytes(kOffset + 8 * rowBytes, 31));
@@ -528,9 +517,7 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
   splash::test::writeFile(replacement, randomBytes(bytes.size(), 6));
   std::filesystem::rename(replacement, path);
   check({1, 4094, 3000}); // still the file that was opened
-  // Writing the opened file: reopen the old inode through the store's
-  // reader is not possible now that the path names another file, so write a
-  // second fixture and its store.
+  // The path names another file now, so the write needs a second fixture.
   const auto second = directory / "second.bin";
   splash::test::writeFile(second, bytes);
   SparseRowStore written(tableOf(rows), openRowReader(std::make_shared<WeightSource>(second)),
@@ -545,24 +532,19 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
   const std::vector<uint32_t> one{3};
   rejects([&] { written.stage(one, staged, slots, SparseRowUse::Decode); }, "written while",
           "a written file was read");
-  // A file cut short after it was opened: its size shows the write.
+  // A file cut short after it was opened.
   const auto third = directory / "third.bin";
   splash::test::writeFile(third, bytes);
   SparseRowStore truncated(tableOf(rows), openRowReader(std::make_shared<WeightSource>(third)),
                            optionsOf(bytesFor(1024, 64), 2, 64));
   require(truncate(third.c_str(), off_t(kOffset + 10 * rowBytes)) == 0, "truncate the table fixture");
   const std::vector<uint32_t> late{4000};
-  rejects([&] { truncated.stage(late, staged, slots, SparseRowUse::Decode); }, "written while",
+  rejects([&] { truncated.stage(late, staged, slots, SparseRowUse::Decode); }, "truncated weight file",
           "a row past a truncated file was read");
   require(truncated.stats().poisoned, "a truncated file did not poison its store");
 }
 
-// With the file cache on or auto, the production reader reads the same rows
-// through it, on the file opened again, from several threads at once, as the
-// host allows, and reports the table's span of the file. The host is judged as
-// the reader sampled it and as the test did before and after the reads, so that
-// it changing after them (pressure, the file cache crossing its floor) fails
-// nothing.
+// The host is sampled before and after, so that a change of its pressure meanwhile fails nothing.
 void readsThroughTheFileCache(const std::filesystem::path &directory) {
   const auto path = directory / "cached.bin";
   const uint64_t rows = 3 * 4096 / 64 + 5;
@@ -590,9 +572,7 @@ void readsThroughTheFileCache(const std::filesystem::path &directory) {
     for (std::thread &thread : threads) thread.join();
     const std::optional<FileCacheSample> after = sampleFileCache();
     require(!wrong.load(), "a row read through the file cache differs from the file's");
-    // Reads within one sampling interval follow its sample: none through the
-    // file cache where it said no, some where it said yes (the sampling read
-    // and those after it).
+    // Reads within one sampling interval follow its sample.
     const CachedSpansStats spans = reader->cachedSpans()->stats();
     require(spans.samples > 0, "a reader of the file cache never sampled the host");
     if (spans.samples == 1)
@@ -605,9 +585,7 @@ void readsThroughTheFileCache(const std::filesystem::path &directory) {
   }
 }
 
-// The production reader reads a row as the aligned blocks it lies in: every
-// row of a file whose rows straddle block boundaries and whose last block is
-// short reads back exactly, from several threads at once.
+// Rows that straddle block boundaries, and a short last block.
 void readsRowsAcrossBlocks(const std::filesystem::path &directory) {
   const auto path = directory / "blocks.bin";
   const uint64_t rows = 3 * 4096 / 64 + 5; // past three 4 KiB blocks, ending inside a fourth
@@ -648,7 +626,7 @@ int main() {
       rejectsBadCallsWithoutPoison();
       stagesWithoutReaders();
       stagesWhileReadersAreBlocked();
-      adoptsPrefetchedRows();
+      findsRowsReadAheadBeforeTheirPrefetchEnds();
       boundsQueuedPrefetch();
       skipsRowsInFlight();
       tearsDownWithAPrefetchInFlight();

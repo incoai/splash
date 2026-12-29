@@ -1,25 +1,21 @@
 import SwiftUI
 
-/// The menu bar item's panel, in Splash's own style: what runs, with its totals while it serves,
-/// any download, then the window's two parts, the models on this Mac to run, stopping the model,
-/// its coding agents, and quitting.
+/// The menu bar item's panel.
 struct MenuBarPanel: View {
     @Environment(AppState.self) private var state
     @Environment(\.openWindow) private var openWindow
     @State private var models = false
-    /// The height of the Model rows, all of them, which the panel shows up to its limit.
+    /// Measured, as a scroll view asks for no height of its own.
     @State private var modelRows: CGFloat = 0
     @State private var agents = false
 
     var body: some View {
         let server = state.server
-        // The model stopped is the window's to name, as the one to start again.
         let model = server.phase == .stopped ? nil : server.model
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 10) {
                 StatusMark(look: state.serverStatus.look, since: server.since)
                 VStack(alignment: .leading, spacing: 1) {
-                    // At its end, as the Server button cuts the model's name.
                     Text(model.map(state.displayName(of:)) ?? "No model running")
                         .font(.headline)
                         .truncationMode(.tail)
@@ -29,7 +25,6 @@ struct MenuBarPanel: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            // While warming, why the start can take long.
             if let note = state.serverStatus.note {
                 Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10).padding(.bottom, 6)
@@ -45,16 +40,10 @@ struct MenuBarPanel: View {
             PanelRow(title: "Open Chat") { show(.chat) }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             if !state.installed.isEmpty {
-                // Its rows, as Coding Agents' do, come and go at once, as a menu's items do: the
-                // panel's window takes its new height at once. Faded and slid in, they drew over
-                // the rows moving past them, a check under a chevron, the panel's content laid out
-                // off its window's middle until the animation ended.
+                // Not animated: rows that slide in draw over the ones they move past.
                 PanelRow(title: "Model", open: models) { models.toggle() }
                 if models {
                     let checked = state.checkedModel
-                    // As high as the rows up to some ten of them, then scrolling, so that a long
-                    // list of models keeps the panel on the screen. A scroll view asks for no
-                    // height of its own, so the rows' is measured.
                     ScrollView {
                         VStack(spacing: 1) {
                             ForEach(state.installed) { model in
@@ -77,7 +66,6 @@ struct MenuBarPanel: View {
             if server.phase == .ready {
                 PanelRow(title: "Coding Agents", open: agents) { agents.toggle() }
                 if agents {
-                    // In the window's drawer, which comes forward; a folder is asked for first.
                     ForEach(Agent.allCases) { agent in
                         PanelRow(title: state.agentFolder == nil ? "\(agent.title)…" : agent.title, indent: true) {
                             openWindow(id: "main")
@@ -102,8 +90,6 @@ struct MenuBarPanel: View {
         .onDisappear { state.panelShows = false }
     }
 
-    /// How the model does since it started: answering speed, requests and memory; the tokens it
-    /// generated, read and took from its cache.
     private func totals(_ activity: Server.Activity) -> some View {
         let memory = activity.memory.map { Format.parts(Format.memory($0)) }
         return VStack(spacing: 10) {
@@ -130,8 +116,6 @@ struct MenuBarPanel: View {
     }
 }
 
-/// A row of the menu bar's panel, highlighted under the pointer as the app's popups are; one that
-/// opens rows under it shows a chevron, the one chosen of the rows under it a check.
 private struct PanelRow: View {
     let title: String
     var shortcut: String?
@@ -150,7 +134,6 @@ private struct PanelRow: View {
     }
 }
 
-/// What a row of the menu bar's panel shows: its title, and a shortcut, a chevron or a check.
 private struct PanelLabel: View {
     let title: String
     var shortcut: String?

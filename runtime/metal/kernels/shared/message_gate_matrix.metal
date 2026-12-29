@@ -1,6 +1,5 @@
 #pragma clang fp reassociate(off)
-// Contraction is spelled (fma): left to the compiler it differed between
-// kernels of the same sums on Apple11, whose rows then differed by a last bit.
+// Fused multiply-adds are written out: left to the compiler they differ between kernels, and so do the rows' last bits.
 #pragma clang fp contract(off)
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/MessageGate.h"
@@ -13,15 +12,8 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// The message gates (metal/abi/MessageGate.h) of BF16 weights on the neural
-// accelerators (Apple10, Apple11): every operand of their products is bf16 as
-// the source rounds it, and the accelerator adds the exact products in fp32.
-// A simdgroup's products are matmul2d(16, 32, 64), 16 rows, a tile's, whose
-// operands lie in its lanes as MatmulLaneQuads has them (matmul_lanes.h): a
-// left operand's quad 2 t + r is row y + 8 r, inputs 16 t + x to 16 t + x + 3,
-// a destination's quad 2 h + r row y + 8 r, columns 16 h + x to 16 h + x + 3
-// (convolution-mix-kernels checks both). Wider and deeper products took
-// longer on a 12-core M6, and their operands lie otherwise.
+// Message gates of BF16 weights on Apple10 and Apple11. In MatmulLaneQuads' layout quad 2 t + r of an operand holds row
+// y + 8 r and columns 16 t + x to 16 t + x + 3.
 constant constexpr uint kRows = 16;
 constant constexpr ushort kRank = MESSAGE_GATE_RANK, kInputs = 64, kColumns = 32;
 static_assert(kRank == kInputs, "both passes run one shape");
@@ -29,7 +21,7 @@ constant constexpr auto kGateProduct = matmul2d_descriptor(kRows, kColumns, kInp
                                                            matmul2d_descriptor::mode::multiply);
 constant constexpr auto kGateSums = matmul2d_descriptor(kRows, kColumns, kInputs, false, true, false,
                                                         matmul2d_descriptor::mode::multiply_accumulate);
-// A lane's quads of an operand or a destination of `width` values a row.
+// A lane's quads of `width` values a row.
 constexpr ushort gate_quads(ushort width) { return width / 8; }
 
 template <class Tensor> inline float4 gate_quad(thread Tensor &tensor, ushort quad) {
@@ -39,16 +31,10 @@ template <class Tensor, class Values> inline void gate_put(thread Tensor &tensor
 #pragma unroll
   for (ushort i = 0; i < 4; ++i) tensor[4 * quad + i] = values[i];
 }
-// The lane's two rows of a tile from `first`, the last live one's past them.
+// The lane's two rows; past the last live row they repeat it.
 inline uint2 gate_rows_of(uint first, uint live, uint y) { return first + min(uint2(y, y + 8), live - 1); }
 
-// The rank values of a tile of 16 rows of a gate, a worker a simdgroup, which
-// meets no other: each lane normalizes the inputs its elements of the left
-// operand hold where it reads them, x's and then the message's, so that
-// nothing is staged and no barrier waits. A split's products are added in
-// order and their sum goes to `sums` [split][gate][row][rank]. Work: the gates of a
-// tile beside one another, which read its rows together, then tiles, then
-// splits, over any simdgroups a threadgroup.
+// The rank values of 16 rows of a gate, one simdgroup each and no barrier. Work goes by gate, then tile, then split.
 kernel void message_gate_down_matrix_m16(
     device const float *x [[buffer(0)]], device const bfloat *states [[buffer(1)]],
     device const MessageGateRow *rows [[buffer(2)]], device bfloat *down0 [[buffer(3)]],
@@ -66,7 +52,7 @@ kernel void message_gate_down_matrix_m16(
   device bfloat *down = message_gate_pick(g, down0, down1, down2);
   matmul2d<kGateSums, execution_simdgroup> op;
   auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  // The weights of 32 rank values from `rank`, a row of 2 hidden each.
+  // The weights of 32 rank values from `rank`.
   const auto weights = [&](uint input, ushort rank) __attribute__((always_inline)) {
     return tensor(down + ulong(rank) * 2 * p.hidden + input, extents<int, kInputs, kColumns>(),
                   array<int, 2>{1, int(2 * p.hidden)});
@@ -82,9 +68,7 @@ kernel void message_gate_down_matrix_m16(
   }
   static_assert(MESSAGE_GATE_PART_INPUTS % kInputs == 0, "a part is whole products");
   const uint2 parts = message_gate_parts(p, split) * MESSAGE_GATE_PART_INPUTS;
-  // The inputs [begin, end) of a row, `value(r, column)` the lane's quad of
-  // them of its row r: x's and the message's apart, so that a thread holds
-  // the addresses and scales of one alone.
+  // Called for x's inputs and the message's apart, so that a thread holds the addresses of one alone.
   const auto add = [&](uint begin, uint end, auto value) __attribute__((always_inline)) {
     for (uint input = begin; input < end; input += kInputs) {
 #pragma unroll
@@ -115,13 +99,7 @@ kernel void message_gate_down_matrix_m16(
   }
 }
 
-// A tile of 16 rows of a gate in one threadgroup, a worker a simdgroup of
-// MESSAGE_GATE_WORKER_COLUMNS columns: the rows' rank values
-// (message_gate_stage_ranks) into its left operand, then three pieces of 32
-// columns, each its forget and gain products, the gated values and their
-// squares. The values stay in the forget products' own tensors,
-// named and not an array, across the barrier that gathers the rows' squares.
-// Rows past the call's read its last and store nothing. Grid: (gates, tiles).
+// Grid: (gates, tiles). The values stay in three named tensors across the barrier, not in an array.
 kernel void message_gate_apply_matrix_m16(
     device const float *x [[buffer(0)]], device const bfloat *states [[buffer(1)]],
     device const MessageGateRow *rows [[buffer(2)]], device const float *sums [[buffer(3)]],
@@ -142,8 +120,7 @@ kernel void message_gate_apply_matrix_m16(
   message_gate_stage_ranks(sums, p, g, first, live, 32 * sg + lane, 32 * sgs, shared);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   matmul2d<kGateProduct, execution_simdgroup> op;
-  // The rank values where they lie, the rows past the call's whatever they
-  // hold, whose outputs go nowhere.
+  // Rows past the call's may hold anything; their outputs go nowhere.
   auto low = tensor(&shared.ranks[0][0], extents<int, kRank, kRows>(), array<int, 2>{1, kRank});
   const float2 coefficients[2] = {message_gate_coefficients(rows, row.x, p, g),
                                   message_gate_coefficients(rows, row.y, p, g)};
@@ -157,7 +134,6 @@ kernel void message_gate_apply_matrix_m16(
   static_assert(MESSAGE_GATE_WORKER_COLUMNS == 3 * kColumns && MESSAGE_GATE_PIECE_COLUMNS == kColumns,
                 "a worker's pieces are its three named tensors");
   auto v0 = MESSAGE_GATE_VALUES, v1 = MESSAGE_GATE_VALUES, v2 = MESSAGE_GATE_VALUES;
-  // Each piece of 32 columns, by its first.
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     const uint column = sg * MESSAGE_GATE_WORKER_COLUMNS;
     fn(column, v0);
@@ -184,9 +160,7 @@ kernel void message_gate_apply_matrix_m16(
       squares[r] += dot(v, v);
       gate_put(values, q, v);
     }
-    // The four lanes that share rows y and y + 8.
-    squares += simd_shuffle_xor(squares, 1);
-    squares += simd_shuffle_xor(squares, 8);
+    squares = matmul_row_sum(squares);
 #pragma unroll
     for (ushort r = 0; r < 2; ++r)
       if (at.x == 0) shared.squares[at.y + 8 * r][column / MESSAGE_GATE_PIECE_COLUMNS] = squares[r];

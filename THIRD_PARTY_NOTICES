@@ -38,7 +38,7 @@ SOFTWARE.
 oMLX (https://github.com/jundot/omlx)
 
 The fragment schedule of the int8-activation prefill in
-runtime/metal/kernels/prefill/gguf_prefill_int8.metal is adapted from oMLX's
+runtime/metal/kernels/common/gguf_prefill_int8_tile.h is adapted from oMLX's
 oQ A8 NAX kernel, omlx/custom_kernels/qwen35_prefill/csrc/qwen35_oq_a8_nax.metal,
 to Splash's weight planes.
 
