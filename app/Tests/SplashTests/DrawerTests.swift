@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftTerm
 import SwiftUI
 import Testing
 
@@ -158,6 +159,16 @@ struct DrawerTests {
         #expect(screen().components(separatedBy: "echo typed-").count == 2)
     }
 
+    /// A host at the far end of ssh prints as a program does.
+    @Test func aProgramSetsTheClipboardButCannotReadIt() {
+        let session = TerminalSession(shell: Shell(path: "/usr/bin/true", arguments: [], name: "true"), environment: [:])
+        defer { session.end() }
+        let clipboard = Clipboard()
+        session.view.terminalDelegate = clipboard
+        session.view.feed(text: "\u{1b}]52;c;\(Data("copied".utf8).base64EncodedString())\u{7}\u{1b}]52;c;?\u{7}")
+        #expect(clipboard.copied == ["copied"] && clipboard.sent.isEmpty)
+    }
+
     @Test func quittingEndsEveryShell() async throws {
         let (state, folder) = AppState.forTests()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -223,6 +234,8 @@ struct DrawerTests {
             paths.waitUntilExit()
             return paths.terminationStatus == 0 ? try JSONDecoder().decode([String].self, from: said) : nil
         }
+        // Where this names the home, as for a test kept from the user's, Foundation gives every user's as the same.
+        let othersHome = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] == nil ? ["~nobody/data"] : []
         for packaged in [false, true] {
             let root = folder.appending(path: packaged ? "release" : "checkout")
             try FileManager.default.createDirectory(at: root.appending(path: "install"), withIntermediateDirectories: true)
@@ -230,7 +243,7 @@ struct DrawerTests {
                                              to: root.appending(path: "install/paths.py"))
             if packaged { try Data("{}".utf8).write(to: root.appending(path: "release.json")) }
             let unnamed = Runtime(root: root)
-            for named in [nil, "", folder.appending(path: "data").path, "~/data", "~", "~nobody/data"] {
+            for named in [nil, "", folder.appending(path: "data").path, "~/data", "~"] + othersHome {
                 let runtime = Runtime(root: root)
                 if let named { runtime.shellSettings.set(["SPLASH_DATA_DIR": named]) }
                 let own = try runtimesOwn(runtime)
@@ -264,7 +277,7 @@ struct DrawerTests {
             export https_proxy=http://127.0.0.1:7890 NO_PROXY=.corp PROXY_TOKEN=fake-secret
 
             """.write(to: folder.appending(path: ".zshrc"), atomically: true, encoding: .utf8)
-        let settings = await Runtime.readShellSettings(zsh, environment: environment)
+        let settings = try #require(await Runtime.readShellSettings(zsh, environment: environment))
         #expect(settings == ["HF_HUB_CACHE": "/Volumes/Models/hub", "HUGGINGFACE_HUB_VERBOSITY": "info",
                              "HUGGING_FACE_HUB_TOKEN": "hf_fake", "XDG_CACHE_HOME": "/Volumes/Cache",
                              "SPLASH_DATA_DIR": "/Volumes/Splash", "https_proxy": "http://127.0.0.1:7890",
@@ -285,10 +298,37 @@ struct DrawerTests {
         #expect(Set(records) == ["HF_TOKEN=hf_fake", "HF_NOTE=one\ntwo"] && records.count == 2)
         try "sleep 30\n".write(to: folder.appending(path: ".zshrc"), atomically: true, encoding: .utf8)
         let start = ContinuousClock.now
-        #expect(await Runtime.readShellSettings(zsh, environment: environment, limit: .milliseconds(500)).isEmpty)
+        #expect(await Runtime.readShellSettings(zsh, environment: environment, limit: .milliseconds(500)) == nil)
         #expect(ContinuousClock.now - start < .seconds(5))
+        // One that ends early sets none.
+        try "exit 3\n".write(to: folder.appending(path: ".zshrc"), atomically: true, encoding: .utf8)
+        #expect(await Runtime.readShellSettings(zsh, environment: environment) == [:])
         let output = Data("motd\0SPLASH-SHELL-SETTINGS\0HF_HOME=/h\0PATH=/bin\0HF_TOKEN=a=b\0XDG_CACHE_HOME=/c\0SPLASH-SHELL-SETTINGS\0after".utf8)
         #expect(Runtime.shellSettings(in: output, between: "SPLASH-SHELL-SETTINGS") == ["HF_HOME": "/h", "HF_TOKEN": "a=b", "XDG_CACHE_HOME": "/c"])
+    }
+
+    @Test func theLaunchWaitsForASlowLoginShellOrSaysItDidNot() async throws {
+        let fake = try FakeRuntime("splash-slow-shell", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let models = fake.root.appending(path: "elsewhere").path
+        let slow = fake.root.appending(path: "slow-shell")
+        try "#!/bin/zsh -f\nsleep 6\nexport SPLASH_DATA_DIR='\(models)'\neval \"${@[-1]}\"\n"
+            .write(to: slow, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slow.path)
+        func state() -> AppState {
+            AppState(runtime: Runtime(root: fake.root), folders: .init(logs: fake.root, chats: fake.chats), keychain: MemoryKeychain(),
+                     defaults: .kept(in: fake.root), shell: { Shell(path: slow.path, arguments: [], name: "slow") })
+        }
+        let patient = state()
+        defer { patient.quit() }
+        let waits = Seen { patient.launchWait }
+        await patient.launch()
+        #expect(patient.launched && !patient.shellCutShort && patient.runtime.environment["SPLASH_DATA_DIR"] == models)
+        #expect(waits.values == [nil, "Waiting for your login shell…", nil])
+        let hurried = state()
+        defer { hurried.quit() }
+        await hurried.launch(shellLimit: .milliseconds(500))
+        #expect(hurried.launched && hurried.shellCutShort && hurried.runtime.shellSettings.values.isEmpty)
     }
 
     @Test func aTerminalRunsTheLoginShellOrElseSHELLOrZsh() {
@@ -782,4 +822,18 @@ extension DrawerTests {
         state.drawer.terminal = state.drawer.terminals.first?.id
         try await waitFor(scroll.contentView.bounds.minX <= 1, "the strip's start")
     }
+}
+
+/// A clipboard in place of the user's, and what a terminal sends its program.
+private final class Clipboard: TerminalViewDelegate {
+    var copied: [String] = [], sent: [String] = []
+
+    func clipboardCopy(source: TerminalView, content: Data) { copied.append(String(decoding: content, as: UTF8.self)) }
+    func clipboardRead(source: TerminalView) -> Data? { Data("a password".utf8) }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) { sent.append(String(decoding: data, as: UTF8.self)) }
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 }

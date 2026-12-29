@@ -24,269 +24,180 @@
 
 using namespace splash;
 using namespace splash::engine;
-using splash::test::cacheBlocksUnderDiskStates;
-using splash::test::demoteState;
-using splash::test::Events;
-using splash::test::Executor;
-using splash::test::guardReleases;
-using splash::test::idle;
-using splash::test::OffloadControl;
-using splash::test::OffloadState;
-using splash::test::OffloadTicket;
-using splash::test::request;
-using splash::test::RestoreControl;
-using splash::test::runUntilIdle;
-using splash::test::State;
-using splash::test::tickUntil;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::require;
+constexpr std::string_view testArea = "disk";
 
-// With no cache slot a state goes straight to disk, one write at a time, and the next lane restores
-// it; a rolling checkpoint goes to disk the same way.
-void testStateWithoutACacheSlotGoesToDisk() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
+// With no cache slot a state goes straight to disk, one write at a time, and the next lane restores it; a rolling
+// checkpoint goes to disk the same way.
+TEST(StateWithoutACacheSlotGoesToDisk) {
+  test::BareEngine bare(1024);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   executor.deniedReservations = 1000;
   executor.stateTier = std::make_shared<OffloadControl>();
   executor.decodeFinishes = false;
-  Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
-  guardReleases(storage, engine);
   const std::vector<uint32_t> first(65, 1);
-  auto decoding = request(1, first);
-  decoding.maxNewTokens = 4;
-  engine.submit(std::move(decoding));
+  engine.submit(request(1, first, {.output = 4}));
   double now = 1;
-  tickUntil(engine, now, [&] { return engine.snapshot().diskStatePublications == 1; },
-            "the first lane did not publish its state");
+  tickUntil(engine, now, "the first lane did not publish its state",
+            [&] { return engine.snapshot().diskStatePublications == 1; });
   auto counters = engine.snapshot();
   auto states = cache.snapshot().stateCache;
-  require(executor.diskSnapshots == 1 && counters.replayStatePublications == 1 &&
-              counters.diskStatePublications == 1 &&
-              counters.replayStatePublicationFailures == 0 &&
-              counters.recycledStatePublications == 0 && states.entries == 1 &&
-              states.bytes == 0 && states.diskBytes == 64 && states.offloads == 1,
+  require(executor.diskSnapshots == 1 && counters.replayStatePublications == 1 && counters.diskStatePublications == 1 &&
+              counters.replayStatePublicationFailures == 0 && counters.recycledStatePublications == 0 &&
+              states.entries == 1 && states.bytes == 0 && states.diskBytes == 64 && states.offloads == 1,
           "the state did not go straight to disk");
   // The write is still in flight: the next boundary finds the staging buffer busy and is not retried.
   engine.submit(request(2, std::vector<uint32_t>(65, 2)));
-  tickUntil(engine, now,
-            [&] { return engine.snapshot().replayStatePublicationFailures == 1; },
-            "the second lane did not reach its boundary");
+  tickUntil(engine, now, "the second lane did not reach its boundary",
+            [&] { return engine.snapshot().replayStatePublicationFailures == 1; });
   require(events.completedCount == 0, "the first lane ended before the second boundary");
   runUntilIdle(engine);
   counters = engine.snapshot();
   require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 &&
-              counters.replayStatePublicationFailures == 1 &&
-              events.completedCount == 2 && events.failedCount == 0,
+              counters.replayStatePublicationFailures == 1 && events.completedCount == 2 && events.failedCount == 0,
           "a second write started beside the one in flight");
   executor.stateTier->ready = true;
   static_cast<void>(engine.tick(1000));
   states = cache.snapshot().stateCache;
-  require(states.entries == 1 && states.diskBytes == 64 && states.offloadFailures == 0,
-          "the write did not land");
+  require(states.entries == 1 && states.diskBytes == 64 && states.offloadFailures == 0, "the write did not land");
   // The prefix comes back from disk.
   engine.submit(request(3, first));
   static_cast<void>(engine.tick(1001));
-  require(executor.diskReads == 1 && executor.prefillRows == 130,
-          "the disk state was not read");
+  require(executor.diskReads == 1 && executor.prefillRows == 130, "the disk state was not read");
   executor.restoreControl->ready = true;
   runUntilIdle(engine);
-  require(executor.restored == 64 && executor.prefillRows == 131 &&
-              events.starts.back() == 64 &&
+  require(executor.restored == 64 && executor.prefillRows == 131 && events.starts.back() == 64 &&
               events.failedCount == 0,
           "the prefix was not restored from the disk state");
   // A rolling checkpoint denied a cache slot goes to disk and stays there beside the replay state of the same prompt.
-  engine.submit(request(4, std::vector<uint32_t>(2 * kPrefillCheckpointTokens + 1, 4)));
-  runUntilIdle(engine);
+  bare.serve(request(4, std::vector<uint32_t>(2 * kPrefillCheckpointTokens + 1, 4)));
   counters = engine.snapshot();
-  require(counters.checkpointPublications == 1 &&
-              counters.checkpointPublicationFailures == 0 &&
+  require(counters.checkpointPublications == 1 && counters.checkpointPublicationFailures == 0 &&
               counters.diskStatePublications == 3 && executor.diskSnapshots == 3 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.checkpointRetirements == 0 &&
-              events.completedCount == 4 && events.failedCount == 0,
+              counters.resources.stateCache.checkpointRetirements == 0 && events.completedCount == 4 &&
+              events.failedCount == 0,
           "the checkpoint did not go to disk and stay there");
 }
 
 // A state already on disk at the same block is deduplicated, not written again.
-void testStateAlreadyOnDiskIsDeduplicated() {
-  test::TestKvStorage storage(512, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
+TEST(StateAlreadyOnDiskIsDeduplicated) {
+  test::BareEngine bare(512);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
-  guardReleases(storage, engine);
+  executor.stateTier = OffloadControl::landing();
   const std::vector<uint32_t> prompt(5001, 7);
-  auto producer = request(1, prompt);
-  producer.priority = RequestPriority::Background;
-  engine.submit(std::move(producer));
+  engine.submit(request(1, prompt, {.priority = RequestPriority::Background}));
   static_cast<void>(engine.tick(0));
-  auto duplicate = request(2, prompt);
-  duplicate.priority = RequestPriority::Foreground;
-  engine.submit(std::move(duplicate));
-  runUntilIdle(engine);
-  require(events.completedCount == 2 && events.failedCount == 0 &&
-              executor.prefillRows == 2 * prompt.size(),
+  bare.serve(request(2, prompt, {.priority = RequestPriority::Foreground}));
+  require(events.completedCount == 2 && events.failedCount == 0 && executor.prefillRows == 2 * prompt.size(),
           "both lanes did not compute the prompt");
   const auto counters = engine.snapshot();
-  require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 &&
-              counters.replayStatePublications == 1 &&
+  require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 && counters.replayStatePublications == 1 &&
               counters.deduplicatedStatePublications == 1,
           "a state already on disk was counted as written");
 }
 
-// A long prefill's disk checkpoint outlives its cancelled request: a branch restores it rather than
-// replay, and keeps it.
-void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
-  test::TestKvStorage storage(512, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor(1);
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  executor.restoreControl->promotionDenied = true;
-  Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
-  guardReleases(storage, engine);
-  const std::vector<uint32_t> donor(2 * kPrefillCheckpointTokens + 1, 61);
-  engine.submit(request(600, donor));
-  for (uint32_t step = 0; step < 128; ++step) {
-    static_cast<void>(engine.tick(step + 1));
-    if (!engine.commandInFlight() && executor.requests.at(600).position == 6144)
-      break;
+// An engine that keeps no state in RAM, its prompt run to `position`, past its first checkpoint, which went to the SSD.
+struct DiskCheckpoint {
+  DiskCheckpoint(const std::vector<uint32_t> &prompt, RequestTerms terms = {}, uint32_t position = 6144,
+                 uint32_t lanes = kDefaultLanes)
+      : bare(512, lanes) {
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    executor.deniedReservations = 1000;
+    executor.stateTier = OffloadControl::landing();
+    executor.restoreControl->promotionDenied = true;
+    engine.submit(request(1, prompt, terms));
+    double now = 1;
+    tickUntil(engine, now, "the prompt did not reach its position", [&] {
+      return !engine.commandInFlight() && executor.requests.contains(1) && executor.requests.at(1).position == position;
+    });
+    const EngineSnapshot counters = engine.snapshot();
+    require(counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
+                counters.resources.stateCache.checkpointEntries == 1 && counters.resources.stateCache.bytes == 0,
+            "the checkpoint did not go to disk");
   }
-  auto counters = engine.snapshot();
-  require(!engine.commandInFlight() && executor.requests.at(600).position == 6144 &&
-              counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
-              counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.bytes == 0,
-          "the checkpoint did not go to disk");
-  engine.cancel(600, 0.0);
+  // Another lane's state write holds the tier until `failed`.
+  void refuseStates(const std::function<bool()> &failed) {
+    bare.model.stateTier->ready = false;
+    bare.engine.submit(request(2, std::vector<uint32_t>(65, 66)));
+    double now = 1000;
+    tickUntil(bare.engine, now, "the state was not refused beside the other lane's write", failed);
+  }
+  // A later request restores the checkpoint from the SSD.
+  void resume(const std::vector<uint32_t> &prompt) {
+    bare.engine.submit(request(3, prompt));
+    static_cast<void>(bare.engine.tick(2000));
+    require(bare.model.diskReads == 1, "the disk checkpoint was not read");
+    bare.model.restoreControl->ready = true;
+    runUntilIdle(bare.engine);
+    require(bare.events.starts.back() == kPrefillCheckpointTokens && bare.model.restored == kPrefillCheckpointTokens &&
+                bare.events.failedCount == 0,
+            "the request did not resume from the checkpoint on disk");
+  }
+  test::BareEngine bare;
+};
+
+// A long prefill's disk checkpoint outlives its cancelled request: a branch restores and keeps it.
+TEST(CancelledPrefillRecoversFromItsDiskCheckpoint) {
+  const std::vector<uint32_t> donor(2 * kPrefillCheckpointTokens + 1, 61);
+  DiskCheckpoint checkpoint(donor, {}, 6144, 1);
+  auto &[storage, pool, cache, executor, events, engine] = checkpoint.bare;
+  engine.cancel(1, 0.0);
   runUntilIdle(engine);
-  require(engine.snapshot().cancelled == 1 &&
-              cache.snapshot().stateCache.checkpointEntries == 1,
+  require(engine.snapshot().cancelled == 1 && cache.snapshot().stateCache.checkpointEntries == 1,
           "cancellation removed the disk checkpoint");
   std::vector<uint32_t> branch(donor.begin(), donor.begin() + 6145);
   branch.back() = 62;
-  engine.submit(request(601, branch));
-  static_cast<void>(engine.tick(1000));
-  require(executor.diskReads == 1, "the disk checkpoint was not read");
-  executor.restoreControl->ready = true;
-  runUntilIdle(engine);
-  counters = engine.snapshot();
-  require(events.starts.back() == 4096 &&
-              executor.restored == 4096 && executor.prefillRows == 6144 + 2049 &&
-              counters.completed == 1 && events.failedCount == 0 &&
+  checkpoint.resume(branch);
+  const EngineSnapshot counters = engine.snapshot();
+  require(executor.prefillRows == 6144 + 2049 && counters.completed == 1 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0,
           "the branch did not resume from the disk checkpoint and keep it");
 }
 
-// A final state refused beside another lane's write leaves the disk checkpoint, and the next turn
-// resumes from it, whether the request was cancelled or completed.
-void testFailedFinalStateKeepsTheDiskCheckpoint() {
-  for (bool cancel : {true, false}) {
-    test::TestKvStorage storage(512, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor;
-    executor.deniedReservations = 1000;
-    executor.stateTier = std::make_shared<OffloadControl>();
-    executor.stateTier->ready = true;
-    executor.restoreControl->promotionDenied = true;
-    Events events;
-    engine::Engine engine(test::engineConfig(), cache, executor, events);
-    guardReleases(storage, engine);
+// A final state refused beside another lane's write leaves the disk checkpoint, and the next turn resumes from it,
+// whether the request was cancelled or completed.
+TEST(FailedFinalStateKeepsTheDiskCheckpoint) {
+  for (const bool cancel : {true, false}) {
     const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 1, 65);
-    EngineRequest decoding = request(610, prompt);
-    decoding.maxNewTokens = 64;
-    engine.submit(decoding);
-    for (uint32_t step = 0; step < 128; ++step) {
-      static_cast<void>(engine.tick(step + 1));
-      if (!engine.commandInFlight() && executor.requests.at(610).position == 6144)
-        break;
-    }
-    auto counters = engine.snapshot();
-    require(!engine.commandInFlight() && executor.requests.at(610).position == 6144 &&
-                counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
-                counters.resources.stateCache.checkpointEntries == 1,
-            "the checkpoint did not go to disk");
-    executor.stateTier->ready = false;
-    engine.submit(request(611, std::vector<uint32_t>(65, 66)));
-    for (uint32_t step = 0; step < 128 && !engine.snapshot().replayStatePublicationFailures;
-         ++step)
-      static_cast<void>(engine.tick(1000 + step));
-    counters = engine.snapshot();
-    require(counters.replayStatePublications == 1 &&
-                counters.replayStatePublicationFailures == 1 &&
-                counters.diskStatePublications == 2 && executor.diskSnapshots == 2 &&
-                events.failedCount == 0,
+    DiskCheckpoint checkpoint(prompt, {.output = 64});
+    auto &[storage, pool, cache, executor, events, engine] = checkpoint.bare;
+    checkpoint.refuseStates([&] { return engine.snapshot().replayStatePublicationFailures != 0; });
+    EngineSnapshot counters = engine.snapshot();
+    require(counters.replayStatePublications == 1 && counters.replayStatePublicationFailures == 1 &&
+                counters.diskStatePublications == 2 && executor.diskSnapshots == 2 && events.failedCount == 0,
             "the final state was not refused beside the other lane's write");
     require(counters.resources.stateCache.checkpointEntries == 1 &&
                 counters.resources.stateCache.checkpointRetirements == 0,
             "the final boundary retired the checkpoint it could not replace");
     if (cancel)
-      engine.cancel(610, 0.0);
+      engine.cancel(1, 0.0);
     executor.stateTier->ready = true;
     runUntilIdle(engine);
-    require(engine.snapshot().completed == (cancel ? 1U : 2U) &&
-                cache.snapshot().stateCache.checkpointEntries == 1,
+    require(engine.snapshot().completed == (cancel ? 1U : 2U) && cache.snapshot().stateCache.checkpointEntries == 1,
             "the request's end removed the checkpoint its final state did not replace");
-    engine.submit(request(612, prompt));
-    static_cast<void>(engine.tick(2000));
-    executor.restoreControl->ready = true;
-    runUntilIdle(engine);
+    checkpoint.resume(prompt);
     counters = engine.snapshot();
-    require(events.starts.back() == 4096 &&
-                executor.restored == 4096 && counters.cancelled == (cancel ? 1U : 0U) &&
-                counters.completed == (cancel ? 2U : 3U) && events.failedCount == 0 &&
+    require(counters.cancelled == (cancel ? 1U : 0U) && counters.completed == (cancel ? 2U : 3U) &&
                 counters.resources.stateCache.checkpointEntries == 1 &&
                 counters.resources.stateCache.checkpointRetirements == 0,
-            "the next turn did not resume from the disk checkpoint and keep it");
+            "the next turn did not keep the disk checkpoint");
   }
 }
 
 // A disk checkpoint stays the recovery point until its successor is published; a retry resumes from it.
-void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
-  test::TestKvStorage storage(512, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  executor.restoreControl->promotionDenied = true;
-  Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
-  guardReleases(storage, engine);
+TEST(DiskCheckpointStaysUntilItsSuccessorIsPublished) {
   // Checkpoints at 4096 and 8192, the replay point at 12288.
   const std::vector<uint32_t> prompt(3 * kPrefillCheckpointTokens + 1, 67);
-  engine.submit(request(620, prompt));
-  for (uint32_t step = 0; step < 128; ++step) {
-    static_cast<void>(engine.tick(step + 1));
-    if (!engine.commandInFlight() && executor.requests.at(620).position == 6144)
-      break;
-  }
-  auto counters = engine.snapshot();
-  require(!engine.commandInFlight() && executor.requests.at(620).position == 6144 &&
-              counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
-              counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.bytes == 0,
-          "the checkpoint did not go to disk");
-  executor.stateTier->ready = false;
-  engine.submit(request(621, std::vector<uint32_t>(65, 68)));
-  for (uint32_t step = 0; step < 128 && !engine.snapshot().checkpointPublicationFailures; ++step)
-    static_cast<void>(engine.tick(1000 + step));
-  counters = engine.snapshot();
+  DiskCheckpoint checkpoint(prompt);
+  auto &[storage, pool, cache, executor, events, engine] = checkpoint.bare;
+  checkpoint.refuseStates([&] { return engine.snapshot().checkpointPublicationFailures != 0; });
+  const EngineSnapshot counters = engine.snapshot();
   require(counters.checkpointPublicationFailures == 1 && counters.diskStatePublications == 2 &&
               counters.checkpointPublications == 1 && events.failedCount == 0,
           "the next checkpoint was not refused beside the other lane's write");
@@ -294,129 +205,91 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
               counters.resources.stateCache.checkpointRetirements == 0 &&
               cache.probe(prompt, {}).cachedTokens() == kPrefillCheckpointTokens,
           "a checkpoint that was not published retired the one on disk");
-  engine.cancel(620, 0.0);
+  engine.cancel(1, 0.0);
   executor.stateTier->ready = true;
   runUntilIdle(engine);
-  engine.submit(request(622, prompt));
-  static_cast<void>(engine.tick(2000));
-  executor.restoreControl->ready = true;
-  runUntilIdle(engine);
-  require(events.starts.back() == kPrefillCheckpointTokens &&
-              executor.restored == kPrefillCheckpointTokens && events.failedCount == 0,
-          "the retry did not resume from the checkpoint on disk");
+  checkpoint.resume(prompt);
 }
 
-// No checkpoint is planned within a prefill chunk of the replay boundary; one a chunk or more away
-// is published, in RAM or on disk, beside the replay state.
-void testNoCheckpointWithinAChunkOfTheReplayBoundary() {
+// No checkpoint is planned within a prefill chunk of the replay boundary; one a chunk or more away is published, in RAM
+// or on disk, beside the replay state.
+TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
   const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   for (bool denyRam : {false, true}) {
     for (uint32_t remaining : {32u, chunk - 32, chunk}) {
-      test::TestKvStorage storage(512, 4096, 4);
-      KvPool pool(storage, 0);
-      engine::Cache cache(pool, nullptr, nullptr);
-      Executor executor;
+      test::BareEngine bare(512);
+      auto &[storage, pool, cache, executor, events, engine] = bare;
       executor.deniedReservations = denyRam ? 1000 : 0;
-      executor.stateTier = std::make_shared<OffloadControl>();
-      executor.stateTier->ready = true;
-      Events events;
-      engine::Engine engine(test::engineConfig(), cache, executor, events);
-      guardReleases(storage, engine);
+      executor.stateTier = OffloadControl::landing();
       const std::vector<uint32_t> prompt(kPrefillCheckpointTokens + remaining + 1, 71);
-      engine.submit(request(1, prompt));
-      runUntilIdle(engine);
+      bare.serve(request(1, prompt));
       const auto counters = engine.snapshot();
       const uint64_t checkpoint = remaining >= chunk;
-      require(counters.checkpointPublications == checkpoint &&
-                  counters.checkpointPublicationFailures == 0 &&
-                  counters.replayStatePublications == 1 &&
-                  counters.replayStatePublicationFailures == 0 &&
+      require(counters.checkpointPublications == checkpoint && counters.checkpointPublicationFailures == 0 &&
+                  counters.replayStatePublications == 1 && counters.replayStatePublicationFailures == 0 &&
                   executor.diskSnapshots == (denyRam ? 1 + checkpoint : 0) &&
                   counters.resources.stateCache.entries == 1 + checkpoint &&
-                  counters.resources.stateCache.checkpointEntries == checkpoint &&
-                  events.completedCount == 1 && events.failedCount == 0,
-              "a checkpoint within a chunk of the replay boundary was planned or the final "
-              "state was lost");
+                  counters.resources.stateCache.checkpointEntries == checkpoint && events.completedCount == 1 &&
+                  events.failedCount == 0,
+              "a checkpoint within a chunk of the replay boundary was planned or the final state was lost");
       executor.restoreControl->ready = true;
-      engine.submit(request(2, prompt));
-      runUntilIdle(engine);
-      require(events.starts.back() == prompt.size() - 1 &&
-                  events.completedCount == 2 && events.failedCount == 0,
+      bare.serve(request(2, prompt));
+      require(events.starts.back() == prompt.size() - 1 && events.completedCount == 2 && events.failedCount == 0,
               "skipping a checkpoint lost the final reusable prefix");
     }
   }
 }
 
 // A lane cancelled past a skipped near-final checkpoint resumes from the checkpoint before it, in RAM or on disk.
-void testSkippedCheckpointKeepsPreviousRecoveryPoint() {
+TEST(SkippedCheckpointKeepsPreviousRecoveryPoint) {
   for (bool disk : {false, true}) {
-    test::TestKvStorage storage(512, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor(1);
+    test::BareEngine bare(512, 1);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
     executor.deniedReservations = disk ? 1000 : 0;
-    executor.stateTier = std::make_shared<OffloadControl>();
-    executor.stateTier->ready = true;
-    executor.restoreControl->ready = true;
+    executor.tierStates();
     executor.restoreControl->promotionDenied = disk;
-    Events events;
-    engine::Engine engine(test::engineConfig(), cache, executor, events);
-    guardReleases(storage, engine);
     const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 33, 73);
     engine.submit(request(1, prompt));
     for (uint32_t step = 0; step < 128; ++step) {
       static_cast<void>(engine.tick(step + 1));
-      if (!engine.commandInFlight() &&
-          executor.requests.at(1).position == 2 * kPrefillCheckpointTokens)
+      if (!engine.commandInFlight() && executor.requests.at(1).position == 2 * kPrefillCheckpointTokens)
         break;
     }
     const auto before = engine.snapshot();
-    require(!engine.commandInFlight() &&
-                executor.requests.at(1).position == 2 * kPrefillCheckpointTokens &&
-                std::none_of(executor.plans.at(1).boundaries.begin(),
-                             executor.plans.at(1).boundaries.end(),
+    require(!engine.commandInFlight() && executor.requests.at(1).position == 2 * kPrefillCheckpointTokens &&
+                std::none_of(executor.plans.at(1).boundaries.begin(), executor.plans.at(1).boundaries.end(),
                              [](const DraftBoundaryPlan &boundary) {
                                return boundary.boundary == 2 * kPrefillCheckpointTokens;
                              }) &&
-                before.checkpointPublications == 1 &&
-                before.checkpointPublicationFailures == 0 &&
+                before.checkpointPublications == 1 && before.checkpointPublicationFailures == 0 &&
                 before.resources.stateCache.checkpointEntries == 1 &&
-                before.resources.stateCache.checkpointRetirements == 0 &&
-                executor.diskSnapshots == (disk ? 1 : 0),
+                before.resources.stateCache.checkpointRetirements == 0 && executor.diskSnapshots == (disk ? 1 : 0),
             "a near-final checkpoint was planned or replaced its predecessor");
     engine.cancel(1, 0.0);
     runUntilIdle(engine);
-    engine.submit(request(2, prompt));
-    runUntilIdle(engine);
-    require(events.starts.back() == kPrefillCheckpointTokens &&
-                engine.snapshot().cancelled == 1 && engine.snapshot().completed == 1 &&
-                events.failedCount == 0 &&
+    bare.serve(request(2, prompt));
+    require(events.starts.back() == kPrefillCheckpointTokens && engine.snapshot().cancelled == 1 &&
+                engine.snapshot().completed == 1 && events.failedCount == 0 &&
                 cache.snapshot().stateCache.checkpointEntries == 1,
             "cancellation after a skipped checkpoint lost the earlier recovery point");
   }
 }
 
-// A lone lane whose growth needs a cached state written out waits for the write in flight, also
-// under host pressure, rather than fail or yield, and runs on the freed pages.
-void testGrowthWaitsForTheStateWriteInFlight() {
+// A lone lane whose growth needs a cached state written out waits for the write in flight, also under host pressure,
+// rather than fail or yield, and runs on the freed pages.
+TEST(GrowthWaitsForTheStateWriteInFlight) {
   for (bool paused : {false, true}) {
-    test::TestKvStorage storage(16, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor;
-    Events events;
     test::GovernedHost host;
     host.pause(paused);
-    engine::Engine engine(host.connect({.maxContext = 102400}), cache, executor, events);
-    guardReleases(storage, engine);
+    test::BareEngine bare(16, kDefaultLanes, host.connect({.maxContext = 102400}));
+    auto &[storage, pool, cache, executor, events, engine] = bare;
     // A write in flight from a lane still running: its block is no leaf to evict.
     auto writing = std::make_shared<OffloadControl>();
     cache.beginRequest(999);
     require(cache.ensureTokens(999, 64).granted(), "fixture KV failed");
     const auto held = test::publishBlocks(cache, 999, std::vector<uint32_t>(64, 12), 64);
-    require(cache.publishStateToDisk(held, [&](std::function<void()>) {
-              return std::make_unique<OffloadTicket>(writing);
-            }, false),
+    require(cache.publishStateToDisk(
+                held, [&](std::function<void()>) { return std::make_unique<OffloadTicket>(writing); }, false),
             "fixture write did not start");
     // A cached state in RAM whose eviction must wait for that write.
     auto cached = std::make_shared<OffloadControl>();
@@ -426,8 +299,8 @@ void testGrowthWaitsForTheStateWriteInFlight() {
     cache.publishCompositeState(cachedBlock, std::make_shared<OffloadState>(cached), false);
     cache.endRequest(998);
     // Every further page needs an extent the budget, or the host, refuses.
-    storage.allocationFailure = paused ? metal::AllocationFailure::HostPressure
-                                       : metal::AllocationFailure::EngineBudget;
+    storage.allocationFailure =
+        paused ? metal::AllocationFailure::HostPressure : metal::AllocationFailure::EngineBudget;
     storage.growthBlocked = true;
     engine.submit(request(1, std::vector<uint32_t>(33, 17)));
     static_cast<void>(engine.tick(1));
@@ -436,8 +309,7 @@ void testGrowthWaitsForTheStateWriteInFlight() {
             "the lane failed or yielded while the tier was busy");
     writing->ready = true;
     static_cast<void>(engine.tick(3));
-    require(cache.snapshot().stateCache.offloads == 2 && cache.snapshot().stateCache.bytes == 0 &&
-                cached->released,
+    require(cache.snapshot().stateCache.offloads == 2 && cache.snapshot().stateCache.bytes == 0 && cached->released,
             "the cached state was not written once the staging buffer was free");
     cached->ready = true;
     for (uint32_t step = 4; step < 20 && !idle(engine); ++step)
@@ -449,39 +321,30 @@ void testGrowthWaitsForTheStateWriteInFlight() {
 }
 
 // A lane waiting for pages always leaves a bounded wakeup, so a missed transfer wake cannot stall it.
-void testWaitingLaneAlwaysNamesAWakeup() {
-  test::TestKvStorage storage(12, 4096, 4);
-  storage.budgetPages = 8;
-  KvPool pool(storage, 0);
+TEST(WaitingLaneAlwaysNamesAWakeup) {
   test::TestKvTier tier;
+  test::BareEngine bare(12, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  storage.budgetPages = 8;
   tier.transferLimit = 8;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   cacheBlocksUnderDiskStates(cache, 6);
   engine.submit(request(1, std::vector<uint32_t>(97, 7)));
   static_cast<void>(engine.tick(1));
-  require(tier.demotions == 1 && executor.prefillRows == 0,
-          "the lane did not wait for a page");
+  require(tier.demotions == 1 && executor.prefillRows == 0, "the lane did not wait for a page");
   const auto wakeup = engine.nextWakeupMilliseconds();
-  require(wakeup.has_value() && *wakeup <= 1.0 + 100.0,
-          "a waiting lane left the engine without a bounded wakeup");
+  require(wakeup.has_value() && *wakeup <= 1.0 + 100.0, "a waiting lane left the engine without a bounded wakeup");
   // The wait ends on its own once the pages are back.
   for (uint32_t step = 2; step < 40 && !idle(engine); ++step) {
     tier.complete();
     static_cast<void>(engine.tick(step));
   }
-  require(idle(engine) && events.outputs.contains(1) && events.failedCount == 0,
-          "the lane never ran");
+  require(idle(engine) && events.outputs.contains(1) && events.failedCount == 0, "the lane never ran");
 }
 
-// Lanes waiting for pages leave the tick to lanes that need none: a decode beside a waiting
-// prefill, a restored prefill beside a waiting decode.
-void testWaitingPlanDoesNotIdleRunnableLanes() {
-  const auto runWithTransfers = [](engine::Engine &engine, test::TestKvTier &tier,
-                                   double &now, const std::function<bool()> &done) {
+// Lanes waiting for pages leave the tick to lanes that need none, a decode or a restored prefill.
+TEST(WaitingPlanDoesNotIdleRunnableLanes) {
+  const auto runWithTransfers = [](engine::Engine &engine, test::TestKvTier &tier, double &now,
+                                   const std::function<bool()> &done) {
     for (uint32_t step = 0; step < 200 && !done(); ++step) {
       tier.complete();
       static_cast<void>(engine.tick(now++));
@@ -489,49 +352,34 @@ void testWaitingPlanDoesNotIdleRunnableLanes() {
     require(done(), "the waiting lane did not run once its pages landed");
   };
   {
-    test::TestKvStorage storage(12, 4096, 4);
-    storage.budgetPages = 8;
-    KvPool pool(storage, 0);
     test::TestKvTier tier;
+    test::BareEngine bare(12, kDefaultLanes, {.maxContext = 102400}, &tier);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    storage.budgetPages = 8;
     tier.transferLimit = 8;
-    engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-    Executor executor;
     executor.decodeFinishes = false;
-    Events events;
-    engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-    guardReleases(storage, engine);
     cacheBlocksUnderDiskStates(cache, 6);
     // A stream decodes within its one page, beside a prefill short of two.
-    auto stream = request(2, std::vector<uint32_t>(1, 5));
-    stream.maxNewTokens = 1000;
-    engine.submit(std::move(stream));
+    engine.submit(request(2, std::vector<uint32_t>(1, 5), {.output = 1000}));
     double now = 1;
-    tickUntil(engine, now, [&] { return events.outputs.contains(2); },
-              "the stream did not decode");
+    tickUntil(engine, now, "the stream did not decode", [&] { return events.outputs.contains(2); });
     engine.submit(request(1, std::vector<uint32_t>(97, 7)));
     const uint64_t decodes = engine.snapshot().scheduler.decodeBatches;
-    tickUntil(engine, now, [&] { return tier.demotions > 0; },
-              "the prefill did not wait for pages");
+    tickUntil(engine, now, "the prefill did not wait for pages", [&] { return tier.demotions > 0; });
     require(engine.commandInFlight() && engine.snapshot().scheduler.decodeBatches == decodes + 1 &&
                 executor.prefillRows == 1,
             "the stream idled while a prefill waited for its pages");
     runWithTransfers(engine, tier, now, [&] { return events.outputs.contains(1); });
     engine.cancel(2, 0.0);
-    tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
-    require(events.failedCount == 0 && executor.prefillRows == 98,
-            "the lanes did not finish their prompts");
+    tickUntilIdle(engine, now);
+    require(events.failedCount == 0 && executor.prefillRows == 98, "the lanes did not finish their prompts");
   }
   {
-    test::TestKvStorage storage(72, 4096, 4);
-    storage.budgetPages = 8;
-    KvPool pool(storage, 0);
     test::TestKvTier tier;
+    test::BareEngine bare(72, kDefaultLanes, {.maxContext = 102400}, &tier);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    storage.budgetPages = 8;
     tier.transferLimit = 8;
-    engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-    Executor executor;
-    Events events;
-    engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-    guardReleases(storage, engine);
     cacheBlocksUnderDiskStates(cache, 6);
     // A prompt that goes on from the first block by 8 tokens restores that block's state from disk; it takes the page
     // its 8 rows need as it starts, so its prefill needs none.
@@ -540,18 +388,17 @@ void testWaitingPlanDoesNotIdleRunnableLanes() {
     engine.submit(request(1, continuing));
     double now = 1;
     static_cast<void>(engine.tick(now++));
-    // A short prompt takes the last of the eight pages memory holds, and its
-    // first decode needs one more, which only a block's demotion frees.
+    // A short prompt takes the last of eight pages, and its first decode needs one more, which a demotion frees.
     engine.submit(request(2, std::vector<uint32_t>(30, 8)));
-    tickUntil(engine, now, [&] { return tier.demotions > 0; }, "the decode did not wait for a page");
+    tickUntil(engine, now, "the decode did not wait for a page", [&] { return tier.demotions > 0; });
     require(executor.diskReads == 1 && executor.prefillRows == 30 && pool.freePageCount() == 0 &&
                 !engine.commandInFlight() && !events.outputs.contains(2),
             "fixture pages are off");
     // Once the read has landed, the restored prompt's rows run while the decode waits for its page.
     executor.restoreControl->ready = true;
     const uint64_t prefills = engine.snapshot().scheduler.prefillBatches;
-    tickUntil(engine, now, [&] { return engine.snapshot().scheduler.prefillBatches != prefills; },
-              "the restored prompt did not run");
+    tickUntil(engine, now, "the restored prompt did not run",
+              [&] { return engine.snapshot().scheduler.prefillBatches != prefills; });
     require(engine.commandInFlight() && engine.snapshot().scheduler.prefillBatches == prefills + 1 &&
                 executor.prefillRows == 38 && !events.outputs.contains(2),
             "the restored prompt idled while a decode waited for its page");
@@ -561,8 +408,8 @@ void testWaitingPlanDoesNotIdleRunnableLanes() {
   }
 }
 
-// Memory runs short once: a claim demotes the leaf a written state needs, and it lands. A temporary
-// tier's copies ahead follow the memory's demand for a while after (MemoryGovernor::copyDemand).
+// Memory runs short once: a claim demotes the leaf a written state needs, and it lands. A temporary tier's copies ahead
+// follow the memory's demand for a while after (MemoryGovernor::copyDemand).
 void runShortOfMemory(engine::Cache &cache, test::TestKvTier &tier, engine::MemoryGovernor &governor) {
   cacheBlocksUnderDiskStates(cache, 1);
   engine::MemoryLedger &ledger = governor.ledger();
@@ -584,31 +431,29 @@ void tickBesideALaneAhead(engine::Engine &engine, test::TestKvTier &tier, double
   }
 }
 
-// A replay point is copied behind its request: a persistent tier's after its delay, a temporary
-// tier's only on the memory's demand; a clean stop writes only a persistent tier's.
-void testReplayPointsAreWrittenBehind() {
+// A replay point is copied behind its request: a persistent tier's after its delay, a temporary tier's only on the
+// memory's demand; a clean stop writes only a persistent tier's.
+TEST(ReplayPointsAreWrittenBehind) {
   struct Fixture final {
     Fixture(bool persistent, bool shortOfMemory)
         : tier(persistent), cache(pool, &tier, test::ampleDiskBudget()),
           config(test::engineConfig({.maxContext = 102400})), engine(config, cache, executor, events) {
-      tier.transferLimit = 64;
-      tier.capacity = 128;
-      executor.keptTier = std::make_shared<OffloadControl>();
-      executor.keptTier->ready = true;
+      tier.hold(128, 64);
+      executor.keptTier = OffloadControl::landing();
       guardReleases(storage, engine);
       if (shortOfMemory)
         runShortOfMemory(cache, tier, *config.governor);
       writes = tier.demotions;
       diskBytes = cache.snapshot().stateCache.diskBytes;
       engine.submit(request(1, std::vector<uint32_t>(2060, 7)));
-      tickUntil(engine, now, [this] { return idle(engine); }, "the request did not finish");
+      tickUntil(engine, now, "the request did not finish", [this] { return idle(engine); });
     }
     // The chain's 64 pages and the state, written while they stay in RAM.
     [[nodiscard]] bool durableInRam() const {
       const CacheSnapshot resources = cache.snapshot();
       return engine.snapshot().writeBehind.durable == 1 && tier.demotions == writes + 64 &&
-             resources.kvTier.copies == 64 && resources.pool.pagesPrefix >= 64 &&
-             resources.stateCache.bytes >= 64 && resources.stateCache.diskBytes == diskBytes + 64;
+             resources.kvTier.copies == 64 && resources.pool.pagesPrefix >= 64 && resources.stateCache.bytes >= 64 &&
+             resources.stateCache.diskBytes == diskBytes + 64;
     }
     test::TestKvStorage storage{1024, 4096, 4};
     KvPool pool{storage, 0};
@@ -624,8 +469,7 @@ void testReplayPointsAreWrittenBehind() {
     uint64_t diskBytes = 0;
   };
   {
-    // A persistent tier copies a point kMinimumTokens deep at once, waiting
-    // for no delay, a quarter of the tier's writes at a time.
+    // A persistent tier copies a point kMinimumTokens deep at once, a quarter of the tier's writes at a time.
     Fixture fixture(true, false);
     require(fixture.tier.demotions == fixture.writes + 16,
             "the replay point's copies did not start at once, a few at a time");
@@ -644,9 +488,7 @@ void testReplayPointsAreWrittenBehind() {
     require(fixture.tier.demotions == fixture.writes && fixture.engine.snapshot().writeBehind.waiting == 1,
             "a temporary tier wrote a point ahead while no lane asked for memory");
     double now = fixture.now + 2 * WriteBehind::kDelayMilliseconds;
-    EngineRequest ahead = request(2, std::vector<uint32_t>(16384, 9));
-    ahead.deadlineMilliseconds = 1e9;
-    fixture.engine.submit(std::move(ahead));
+    fixture.engine.submit(request(2, std::vector<uint32_t>(16384, 9), {.deadline = 1e9}));
     for (uint32_t step = 0; step < 8 && fixture.tier.demotions == fixture.writes; ++step)
       static_cast<void>(fixture.engine.tick(++now));
     require(fixture.tier.demotions == fixture.writes + 16,
@@ -654,7 +496,7 @@ void testReplayPointsAreWrittenBehind() {
     tickBesideALaneAhead(fixture.engine, fixture.tier, now, [&] { return fixture.durableInRam(); });
     require(fixture.durableInRam(), "the replay point did not become durable in RAM on the memory's demand");
     fixture.engine.cancel(2, 0.0);
-    tickUntil(fixture.engine, now, [&] { return idle(fixture.engine); }, "the lane ahead did not end");
+    tickUntilIdle(fixture.engine, now);
   }
   {
     Fixture fixture(true, false);
@@ -680,28 +522,20 @@ void testReplayPointsAreWrittenBehind() {
 
 // A turn whose reply's state is kept still leaves its prompt's replay point to the persistent tier: a next prompt that
 // does not render the reply back resumes there after a restart.
-void testReplyStateLeavesTheReplayPointWrittenBehind() {
-  test::TestKvStorage storage{1024, 4096, 4};
-  KvPool pool{storage, 0};
+TEST(ReplyStateLeavesTheReplayPointWrittenBehind) {
   test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 512;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  executor.decodeFinishes = false;
-  Events events;
   EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare(1024, kDefaultLanes, config, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(512, 64);
+  executor.keptTier = OffloadControl::landing();
+  executor.decodeFinishes = false;
   // A 2060-token prompt whose replay point is at 2048 and a 100-token reply, whose last whole page ends at 2144.
-  EngineRequest turn = request(1, std::vector<uint32_t>(2060, 7));
+  EngineRequest turn = request(1, std::vector<uint32_t>(2060, 7), {.output = 100});
   turn.generationPromptTokens = 7;
-  turn.maxNewTokens = 100;
   engine.submit(std::move(turn));
   double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the turn did not finish");
+  tickUntilIdle(engine, now);
   now += 2 * WriteBehind::kDelayMilliseconds;
   for (uint32_t step = 0; step < 64 && engine.snapshot().writeBehind.waiting; ++step) {
     tier.complete();
@@ -709,37 +543,27 @@ void testReplyStateLeavesTheReplayPointWrittenBehind() {
   }
   const WriteBehindSnapshot behind = engine.snapshot().writeBehind;
   require(!behind.waiting && behind.durable >= 1, "the turn's points were not written behind");
-  require(behind.unneeded == 0, "the persistent tier skipped the prompt's replay point as superseded by the "
-                                "reply's state");
+  require(behind.unneeded == 0,
+          "the persistent tier skipped the prompt's replay point as superseded by the reply's state");
 }
 
-// A temporary tier copies a point once its request ends, a persistent one while it runs; once
-// copied, a reclaim frees the conversation at once, writing nothing.
-void testFinishedConversationsLeaveAtOnce() {
+// A temporary tier copies a point once its request ends, a persistent one while it runs; once copied, a reclaim frees
+// the conversation at once, writing nothing.
+TEST(FinishedConversationsLeaveAtOnce) {
   for (const bool persistent : {false, true}) {
-    test::TestKvStorage storage{1024, 4096, 4};
-    KvPool pool{storage, 0};
     test::TestKvTier tier(persistent);
-    tier.transferLimit = 64;
-    tier.capacity = 128;
-    engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-    Executor executor;
-    executor.keptTier = std::make_shared<OffloadControl>();
-    executor.keptTier->ready = true;
-    executor.decodeFinishes = false;
-    Events events;
     const EngineConfig config = test::engineConfig({.maxContext = 102400});
-    engine::Engine engine(config, cache, executor, events);
-    guardReleases(storage, engine);
+    test::BareEngine bare(1024, kDefaultLanes, config, &tier);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    tier.hold(128, 64);
+    executor.keptTier = OffloadControl::landing();
+    executor.decodeFinishes = false;
     runShortOfMemory(cache, tier, *config.governor);
     const CacheSnapshot before = cache.snapshot();
     const uint32_t writes = tier.demotions;
-    EngineRequest decoding = request(1, std::vector<uint32_t>(2060, 7));
-    decoding.maxNewTokens = 10'000;
-    decoding.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(decoding));
+    engine.submit(request(1, std::vector<uint32_t>(2060, 7), {.output = 10'000, .deadline = 1e9}));
     double now = 1;
-    tickUntil(engine, now, [&] { return events.outputs.contains(1); }, "the request did not decode");
+    tickUntil(engine, now, "the request did not decode", [&] { return events.outputs.contains(1); });
     now += WriteBehind::kDelayMilliseconds;
     for (uint32_t step = 0; step < 4; ++step)
       static_cast<void>(engine.tick(now++));
@@ -748,21 +572,18 @@ void testFinishedConversationsLeaveAtOnce() {
             persistent ? "a persistent tier did not write a point in use"
                        : "a temporary tier wrote a point its running request holds");
     engine.cancel(1, 0.0);
-    tickUntil(engine, now, [&] { return idle(engine); }, "the request did not end");
+    tickUntilIdle(engine, now);
     if (!persistent) {
-      EngineRequest ahead = request(2, std::vector<uint32_t>(16384, 9));
-      ahead.deadlineMilliseconds = 1e9;
-      engine.submit(std::move(ahead));
+      engine.submit(request(2, std::vector<uint32_t>(16384, 9), {.deadline = 1e9}));
     }
     tickBesideALaneAhead(engine, tier, now, [&] { return engine.snapshot().writeBehind.durable == 1; });
     const CacheSnapshot copied = cache.snapshot();
-    require(engine.snapshot().writeBehind.durable == 1 && tier.demotions == writes + 64 &&
-                copied.kvTier.copies == 64 &&
+    require(engine.snapshot().writeBehind.durable == 1 && tier.demotions == writes + 64 && copied.kvTier.copies == 64 &&
                 copied.stateCache.diskBytes == before.stateCache.diskBytes + 64,
             "the finished conversation's point was not copied behind it");
     if (!persistent) {
       engine.cancel(2, 0.0);
-      tickUntil(engine, now, [&] { return idle(engine); }, "the lane ahead did not end");
+      tickUntilIdle(engine, now);
       continue;
     }
     const bool reclaimed = test::releaseStep(cache, ReclaimClass::Ordinary).gave();
@@ -770,255 +591,199 @@ void testFinishedConversationsLeaveAtOnce() {
     }
     const CacheSnapshot left = cache.snapshot();
     require(reclaimed && !cache.transfersInFlight() && tier.demotions == writes + 64 &&
-                left.kvTier.demotions == before.kvTier.demotions && !left.pool.pagesPrefix &&
-                !left.stateCache.bytes &&
+                left.kvTier.demotions == before.kvTier.demotions && !left.pool.pagesPrefix && !left.stateCache.bytes &&
                 left.stateCache.diskBytes == before.stateCache.diskBytes + 64 &&
                 left.kvTier.diskBlocks == before.kvTier.diskBlocks + 64,
             "a reclaim of the finished conversation wrote it or waited for a write");
   }
 }
 
-// Copies ahead start nothing while a lane refused beside others waits for memory on its way back,
-// and go on once it has its page.
-void testCopiesAheadWaitForALaneRefusedBesideOthers() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 256;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
-  // The leaf the refusal demotes, under a state on the SSD.
-  cacheBlocksUnderDiskStates(cache, 1);
-  // A persistent tier copies the point at once (WriteBehind); no share of
-  // Persist writes holds its chain back until the test lets it go, at `due`.
-  tier.writeLimits[1] = 0;
-  engine.submit(request(9, std::vector<uint32_t>(2060, 9)));
-  double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the conversation did not finish");
-  const std::optional<double> due = now + WriteBehind::kDelayMilliseconds;
-  require(engine.snapshot().writeBehind.waiting == 1 && !tier.demotions,
-          "the finished conversation's point was copied while held back");
-  // Lane 1's decode needs a fourth page two tokens in, lane 2's 24 tokens in.
-  executor.decodeFinishes = false;
-  const auto promptTokens = [](uint64_t id) { return id == 1 ? 87U : 65U; };
-  for (const uint32_t id : {1U, 2U}) {
-    auto decoding = request(id, std::vector<uint32_t>(promptTokens(id), id));
-    decoding.maxNewTokens = 1000;
-    decoding.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(decoding));
+// Conversation 9 finished, its point due at `due` and held back until allowCopies(): a persistent tier copies a point
+// at once (WriteBehind), but no share of Persist writes is left. `leaves` cached blocks under states on the SSD are
+// what a refusal demotes.
+struct DuePoint {
+  explicit DuePoint(uint32_t leaves = 1, const std::vector<uint32_t> &onDisk = {}) {
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    tier.hold(256, 64);
+    executor.keptTier = OffloadControl::landing();
+    if (!onDisk.empty()) {
+      cacheOnDisk(cache, tier, onDisk);
+      require(test::releaseStep(cache).gave() && storage.allocatedPages() == 0,
+              "the prefix did not move to disk whole");
+    }
+    cacheBlocksUnderDiskStates(cache, leaves);
+    written = tier.demotions;
+    tier.writeLimits[1] = 0;
+    engine.submit(request(9, std::vector<uint32_t>(2060, 9)));
+    tickUntilIdle(engine, now);
+    due = now + WriteBehind::kDelayMilliseconds;
+    require(engine.snapshot().writeBehind.waiting == 1 && tier.demotions == written,
+            "the finished conversation's point was copied while held back");
+    executor.decodeFinishes = false;
   }
-  tickUntil(engine, now, [&] { return events.outputs.contains(1) && events.outputs.contains(2); },
-            "the lanes did not decode");
-  const auto needsPage = [&](uint64_t id) {
-    return promptTokens(id) + events.outputs[id].size() + model::ExecutionLimits::targetVerifyRows >
-           uint64_t{cache.pageTable(id).pages.size()} * KvCache::pageTokens;
-  };
-  tickUntil(engine, now, [&] { return !engine.commandInFlight() && needsPage(1) && !needsPage(2); },
-            "lane 1 did not come to need a page that lane 2 does not");
-  require(now < *due, "the point fell due before the lanes decoded");
-  storage.growthBlocked = true;
-  const KvPageAcquisition held = pool.acquirePages(pool.freePageCount());
-  static_cast<void>(engine.tick(now++));
-  const uint32_t demotions = tier.demotions;
-  require(held.granted() && engine.commandInFlight() && demotions == 1 && !executor.suspensions,
-          "lane 1 was not refused its page beside lane 2 while the leaf's demotion is in flight");
-  tier.writeLimits[1] = 16;
-  static_cast<void>(engine.tick(*due));
-  const std::optional<double> wakeup = engine.nextWakeupMilliseconds();
-  require(tier.demotions == demotions && engine.snapshot().writeBehind.waiting == 1 &&
-              (!wakeup || *wakeup > *due),
-          "the point was copied, or woke the engine, while a lane beside others waited for memory");
-  const size_t decoded = events.outputs[1].size();
-  tier.complete();
-  now = *due + 1;
-  tickUntil(engine, now, [&] { return tier.demotions != demotions; }, "the point was not copied");
-  require(events.outputs[1].size() > decoded, "the point was copied before the lane had its page");
-  for (const uint32_t page : held.pages)
-    pool.releasePage(page, false);
-  storage.growthBlocked = false;
-  executor.decodeFinishes = true;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the lanes did not finish");
-  require(events.failedCount == 0, "a lane failed");
+  void lane(uint64_t id, uint32_t tokens, RequestPriority priority = RequestPriority::Normal, uint32_t output = 1000) {
+    bare.engine.submit(request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)),
+                               {.output = output, .deadline = 1e9, .priority = priority}));
+    prompts[id] = tokens;
+  }
+  void until(const char *message, const std::function<bool()> &done) { tickUntil(bare.engine, now, message, done); }
+  // The lane's next decode command needs a page more.
+  [[nodiscard]] bool needsPage(uint64_t id) {
+    return prompts.at(id) + bare.events.outputs[id].size() + model::ExecutionLimits::targetVerifyRows >
+           uint64_t{bare.cache.pageTable(id).pages.size()} * KvCache::pageTokens;
+  }
+  // The KV grows no more and no page is free, or it grows again.
+  void full(bool now) {
+    bare.storage.growthBlocked = now;
+    if (now)
+      held = bare.pool.acquirePages(bare.pool.freePageCount()).pages;
+    else
+      for (const uint32_t page : std::exchange(held, {}))
+        bare.pool.releasePage(page, false);
+  }
+  // Lane 1, beside lane 2, is refused the page its next command needs while the leaf's demotion is in flight.
+  void refuseLaneAPage() {
+    until("lane 1 did not come to need a page that lane 2 does not",
+          [&] { return !bare.engine.commandInFlight() && needsPage(1) && !needsPage(2); });
+    require(now < due, "the point fell due before lane 1 needed its page");
+    full(true);
+    static_cast<void>(bare.engine.tick(now++));
+    require(bare.engine.commandInFlight() && tier.demotions == written + 1,
+            "lane 1 was not refused its page beside lane 2 while the leaf's demotion is in flight");
+  }
+  // The point's copies may be written, and it is due.
+  void allowCopies() {
+    tier.writeLimits[1] = 16;
+    static_cast<void>(bare.engine.tick(due));
+    now = due + 1;
+  }
+  void finish() {
+    bare.model.decodeFinishes = true;
+    tickUntilIdle(bare.engine, now);
+    require(bare.events.failedCount == 0, "a lane failed");
+  }
+
+  test::TestKvTier tier{true};
+  test::BareEngine bare{1024, kDefaultLanes, {.maxContext = 102400}, &tier};
+  double now = 1, due = 0;
+  uint32_t written = 0;
+  std::unordered_map<uint64_t, uint32_t> prompts;
+  std::vector<uint32_t> held;
+};
+
+// Copies ahead start nothing while a lane refused beside others waits for memory on its way back, also during a
+// recovery, and go on once it has its page.
+TEST(CopiesAheadWaitForALaneRefusedBesideOthers) {
+  for (const bool recovering : {false, true}) {
+    DuePoint point;
+    auto &[storage, pool, cache, executor, events, engine] = point.bare;
+    point.lane(1, 87);
+    point.lane(2, 65);
+    if (recovering) {
+      point.lane(3, 9);
+      point.lane(4, 9);
+    }
+    point.until("the lanes did not decode",
+                [&] { return events.outputs.contains(1) && events.outputs.contains(recovering ? 4 : 2); });
+    if (recovering) {
+      point.lane(5, 9, RequestPriority::Foreground, 2);
+      point.until("the Foreground arrival suspended no Normal lane",
+                  [&] { return engine.snapshot().prioritySuspensions != 0; });
+      executor.resumeDenied = true;
+      point.until("the arrival did not finish, or the suspended lane did not try to resume",
+                  [&] { return events.usage.contains(5) && executor.resumeAttempts != 0; });
+      require(engine.snapshot().prioritySuspensions == 1 && !executor.requests.at(4).resident,
+              "the arrival did not suspend lane 4, or it resumed");
+    }
+    point.refuseLaneAPage();
+    require(executor.suspensions == recovering, "the refused lane yielded");
+    const uint32_t demotions = point.tier.demotions;
+    point.allowCopies();
+    const std::optional<double> wakeup = engine.nextWakeupMilliseconds();
+    require(point.tier.demotions == demotions && engine.snapshot().writeBehind.waiting == 1 &&
+                (recovering || !wakeup || *wakeup > point.due),
+            "the point was copied, or woke the engine, while a lane beside others waited for memory");
+    const size_t decoded = events.outputs[1].size();
+    point.tier.complete();
+    point.until("the point was not copied", [&] { return point.tier.demotions != demotions; });
+    require(events.outputs[1].size() > decoded, "the point was copied before the lane had its page");
+    point.full(false);
+    executor.resumeDenied = false;
+    point.finish();
+  }
 }
 
-// Copies ahead wait for memory on its way back to a refused lane no longer than the resource
-// wait's limit: once the demotion lands past it, a due point's copy starts before the lane decodes.
-void testCopiesAheadWaitNoLongerThanTheWaitsLimit() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 256;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
-  // The leaf the refusal demotes, under a state on the SSD.
-  cacheBlocksUnderDiskStates(cache, 1);
-  // A persistent tier copies the point at once (WriteBehind); no share of
-  // Persist writes holds its chain back until the test lets it go, at `due`.
-  tier.writeLimits[1] = 0;
-  engine.submit(request(9, std::vector<uint32_t>(2060, 9)));
-  double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the conversation did not finish");
-  const std::optional<double> due = now + WriteBehind::kDelayMilliseconds;
-  require(engine.snapshot().writeBehind.waiting == 1 && !tier.demotions,
-          "the finished conversation's point was copied while held back");
-  // Lane 1's decode needs a fourth page two tokens in, lane 2's 24 tokens in.
-  executor.decodeFinishes = false;
-  const auto promptTokens = [](uint64_t id) { return id == 1 ? 87U : 65U; };
-  for (const uint32_t id : {1U, 2U}) {
-    auto decoding = request(id, std::vector<uint32_t>(promptTokens(id), id));
-    decoding.maxNewTokens = 1000;
-    decoding.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(decoding));
-  }
-  tickUntil(engine, now, [&] { return events.outputs.contains(1) && events.outputs.contains(2); },
-            "the lanes did not decode");
-  const auto needsPage = [&](uint64_t id) {
-    return promptTokens(id) + events.outputs[id].size() + model::ExecutionLimits::targetVerifyRows >
-           uint64_t{cache.pageTable(id).pages.size()} * KvCache::pageTokens;
-  };
-  tickUntil(engine, now, [&] { return !engine.commandInFlight() && needsPage(1) && !needsPage(2); },
-            "lane 1 did not come to need a page that lane 2 does not");
-  require(now < *due, "the point fell due before the lanes decoded");
-  storage.growthBlocked = true;
-  const KvPageAcquisition held = pool.acquirePages(pool.freePageCount());
-  const double refusedAt = now;
-  static_cast<void>(engine.tick(now++));
-  const uint32_t demotions = tier.demotions;
+// Copies ahead wait for memory on its way back to a refused lane no longer than the resource wait's limit: once the
+// demotion lands past it, a due point's copy starts before the lane decodes.
+TEST(CopiesAheadWaitNoLongerThanTheWaitsLimit) {
+  DuePoint point;
+  auto &[storage, pool, cache, executor, events, engine] = point.bare;
+  point.lane(1, 87);
+  point.lane(2, 65);
+  point.until("the lanes did not decode", [&] { return events.outputs.contains(1) && events.outputs.contains(2); });
+  point.refuseLaneAPage();
+  const double limit = point.now - 1 + kResourceWaitTimeoutMilliseconds;
+  const uint32_t demotions = point.tier.demotions;
   const size_t decoded = events.outputs[1].size();
-  require(held.granted() && engine.commandInFlight() && demotions == 1 && !executor.suspensions,
-          "lane 1 was not refused its page beside lane 2 while the leaf's demotion is in flight");
-  tier.writeLimits[1] = 16;
-  static_cast<void>(engine.tick(*due));
-  const std::optional<double> wakeup = engine.nextWakeupMilliseconds();
-  require(tier.demotions == demotions && engine.snapshot().writeBehind.waiting == 1 &&
-              (!wakeup || *wakeup > *due),
-          "the point was copied, or woke the engine, while a lane beside others waited for memory");
-  static_cast<void>(engine.tick(refusedAt + kResourceWaitTimeoutMilliseconds - 1));
-  require(tier.demotions == demotions, "the point was copied while the demotion was in flight");
+  point.allowCopies();
+  static_cast<void>(engine.tick(limit - 1));
+  require(point.tier.demotions == demotions, "the point was copied while the demotion was in flight");
   // The demotion lands past the limit.
-  tier.complete();
-  static_cast<void>(engine.tick(refusedAt + kResourceWaitTimeoutMilliseconds + 1));
-  require(tier.demotions > demotions && events.outputs[1].size() == decoded,
+  point.tier.complete();
+  static_cast<void>(engine.tick(limit + 1));
+  require(point.tier.demotions > demotions && events.outputs[1].size() == decoded,
           "the point waited past the limit of a wait for memory on its way back");
-  for (const uint32_t page : held.pages)
-    pool.releasePage(page, false);
-  storage.growthBlocked = false;
-  executor.decodeFinishes = true;
-  now = refusedAt + kResourceWaitTimeoutMilliseconds + 2;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the lanes did not finish");
-  require(events.failedCount == 0, "a lane failed");
+  point.full(false);
+  point.now = limit + 2;
+  point.finish();
 }
 
 // A refused lane below the priority the scheduler plans holds no copy ahead back.
-void testCopiesAheadDoNotWaitForALaneBelowThePriorityThatRuns() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 256;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
-  // The leaf the refusal demotes, under a state on the SSD.
-  cacheBlocksUnderDiskStates(cache, 1);
-  // A persistent tier copies the point at once (WriteBehind); no share of
-  // Persist writes holds its chain back until the test lets it go, at `due`.
-  tier.writeLimits[1] = 0;
-  engine.submit(request(9, std::vector<uint32_t>(2060, 9)));
-  double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the conversation did not finish");
-  const std::optional<double> due = now + WriteBehind::kDelayMilliseconds;
-  require(engine.snapshot().writeBehind.waiting == 1 && !tier.demotions,
-          "the finished conversation's point was copied while held back");
-  executor.decodeFinishes = false;
-  const auto decoding = [&](uint64_t id, uint32_t tokens, RequestPriority priority) {
-    auto value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
-    value.priority = priority;
-    value.maxNewTokens = 1000;
-    value.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(value));
-  };
-  decoding(1, 87, RequestPriority::Normal);
-  tickUntil(engine, now, [&] { return events.outputs.contains(1); }, "the Normal lane did not decode");
-  const auto needsPage = [&] {
-    return 87 + events.outputs[1].size() + model::ExecutionLimits::targetVerifyRows >
-           uint64_t{cache.pageTable(1).pages.size()} * KvCache::pageTokens;
-  };
-  tickUntil(engine, now, [&] { return !engine.commandInFlight() && needsPage(); },
-            "the Normal lane did not come to need a page");
-  storage.growthBlocked = true;
-  const KvPageAcquisition held = pool.acquirePages(pool.freePageCount());
-  static_cast<void>(engine.tick(now++));
-  require(held.granted() && tier.demotions == 1 && !engine.commandInFlight(),
+TEST(CopiesAheadDoNotWaitForALaneBelowThePriorityThatRuns) {
+  DuePoint point;
+  auto &[storage, pool, cache, executor, events, engine] = point.bare;
+  point.lane(1, 87);
+  point.until("the Normal lane did not decode", [&] { return events.outputs.contains(1); });
+  point.until("the Normal lane did not come to need a page",
+              [&] { return !engine.commandInFlight() && point.needsPage(1); });
+  point.full(true);
+  static_cast<void>(engine.tick(point.now++));
+  require(point.tier.demotions == 1 && !engine.commandInFlight(),
           "the Normal lane was not refused alone while the leaf's demotion is in flight");
-  for (const uint32_t page : held.pages)
-    pool.releasePage(page, false);
-  storage.growthBlocked = false;
-  decoding(2, 9, RequestPriority::Foreground);
-  tier.complete();
+  point.full(false);
+  point.lane(2, 9, RequestPriority::Foreground);
+  point.tier.complete();
   const size_t decoded = events.outputs[1].size();
-  tickUntil(engine, now, [&] { return events.outputs[2].size() >= 2; },
-            "the Foreground request did not decode");
-  require(now < *due && events.outputs[1].size() == decoded && tier.demotions == 1,
+  point.until("the Foreground request did not decode", [&] { return events.outputs[2].size() >= 2; });
+  require(point.now < point.due && events.outputs[1].size() == decoded && point.tier.demotions == 1,
           "the Normal lane decoded beside the Foreground request, or the point was copied early");
-  tier.writeLimits[1] = 16;
-  static_cast<void>(engine.tick(*due));
-  require(tier.demotions > 1, "the point waited for a lane of a priority the scheduler does not plan");
-  executor.decodeFinishes = true;
-  now = *due + 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the lanes did not finish");
-  require(events.failedCount == 0, "a lane failed");
+  point.allowCopies();
+  require(point.tier.demotions > 1, "the point waited for a lane of a priority the scheduler does not plan");
+  point.finish();
 }
 
-void publishDiskState(engine::Cache &cache, const std::vector<uint32_t> &prompt);
-
 // A refusal after progress restarts the lane's wait limit, also while lanes beside it run.
-void testARefusalAfterProgressRestartsTheWaitLimit() {
+TEST(ARefusalAfterProgressRestartsTheWaitLimit) {
   constexpr double kLimit = 400;
-  test::TestKvStorage storage(64, 4096, 4);
-  KvPool pool(storage, 0);
   test::TestKvTier tier;
+  test::BareEngine bare(64, 2, {.maxContext = 102400, .resourceWaitTimeoutMilliseconds = kLimit}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   tier.transferLimit = 8;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor(2);
   executor.decodeFinishes = false;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400, .resourceWaitTimeoutMilliseconds = kLimit}),
-                        cache, executor, events);
-  guardReleases(storage, engine);
   // The leaf a refusal demotes, under a state on the SSD, and a later prefix whose state is on the SSD too.
   cacheBlocksUnderDiskStates(cache, 1);
   const std::vector<uint32_t> prefix(65, 2);
-  publishDiskState(cache, prefix);
+  cacheUnderDiskState(cache, prefix);
   executor.restoreControl->ready = true;
-  auto first = request(1, std::vector<uint32_t>(87, 1));
-  first.maxNewTokens = 1000;
-  first.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(first));
+  engine.submit(request(1, std::vector<uint32_t>(87, 1), {.output = 1000, .deadline = 1e9}));
   double now = 1;
-  tickUntil(engine, now, [&] { return events.outputs.contains(1); }, "the lane did not decode");
+  tickUntil(engine, now, "the lane did not decode", [&] { return events.outputs.contains(1); });
   const auto needsPage = [&] {
     return 87 + events.outputs[1].size() + model::ExecutionLimits::targetVerifyRows >
            uint64_t{cache.pageTable(1).pages.size()} * KvCache::pageTokens;
   };
-  tickUntil(engine, now, [&] { return !engine.commandInFlight() && needsPage(); },
-            "the lane did not come to need a page");
+  tickUntil(engine, now, "the lane did not come to need a page",
+            [&] { return !engine.commandInFlight() && needsPage(); });
   storage.growthBlocked = true;
   std::vector<uint32_t> held = pool.acquirePages(pool.freePageCount()).pages;
   const double refused = now;
@@ -1026,10 +791,7 @@ void testARefusalAfterProgressRestartsTheWaitLimit() {
   require(tier.demotions == 1 && !engine.commandInFlight(), "the lane was not refused alone beside a demotion");
   // A later request restores that prefix into a page growth gives it and runs beside the lane within it: it yields
   // before the lane, so it takes no page past it while the lane waits for the demotion.
-  auto later = request(2, prefix);
-  later.maxNewTokens = 1000;
-  later.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(later));
+  engine.submit(request(2, prefix, {.output = 1000, .deadline = 1e9}));
   const double step = kLimit / 8;
   now += step;
   storage.growthBlocked = false;
@@ -1037,8 +799,8 @@ void testARefusalAfterProgressRestartsTheWaitLimit() {
   storage.growthBlocked = true;
   const std::vector<uint32_t> spare = pool.acquirePages(pool.freePageCount()).pages;
   held.insert(held.end(), spare.begin(), spare.end());
-  tickUntil(engine, now, [&] { return events.outputs.contains(2) && engine.commandInFlight(); },
-            "the later request did not run beside the waiting lane");
+  tickUntil(engine, now, "the later request did not run beside the waiting lane",
+            [&] { return events.outputs.contains(2) && engine.commandInFlight(); });
   // The demotion lands halfway through the limit, and the page it frees goes elsewhere.
   tier.complete();
   const double landed = refused + kLimit / 2;
@@ -1057,66 +819,52 @@ void testARefusalAfterProgressRestartsTheWaitLimit() {
     pool.releasePage(page, false);
   storage.growthBlocked = false;
   engine.cancel(2, 0.0);
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
+  tickUntilIdle(engine, now);
 }
 
 // A suspended request held behind another's refusal during a recovery holds no copy ahead back.
-void testCopiesAheadDoNotWaitForARequestHeldBehindARefusal() {
-  test::TestKvStorage storage(256, 4096, 4);
-  KvPool pool(storage, 0);
+TEST(CopiesAheadDoNotWaitForARequestHeldBehindARefusal) {
   test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 512;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
+  test::BareEngine bare(256, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(512, 64);
+  executor.keptTier = OffloadControl::landing();
   executor.decodeFinishes = false;
   executor.beginGrowthBlocked = [&] { return executor.lastBeginId == 6; };
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   // The leaf whose demotion the resume waits for, under a state on the SSD.
   cacheBlocksUnderDiskStates(cache, 1);
   const auto lane = [&](uint64_t id, uint32_t tokens, RequestPriority priority, uint32_t output = 1000) {
-    auto decoding = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
-    decoding.priority = priority;
-    decoding.maxNewTokens = output;
-    decoding.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(decoding));
+    engine.submit(request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)),
+                          {.output = output, .deadline = 1e9, .priority = priority}));
   };
-  // A Normal lane, then three Foreground ones beside it, the first with a point that waits for its delay; a Foreground
-  // arrival suspends the Normal one.
+  // A Normal lane, then three Foreground ones, the first with a point not yet due; an arrival suspends the Normal one.
   lane(4, 5, RequestPriority::Normal);
   double now = 1;
-  tickUntil(engine, now, [&] { return events.outputs.contains(4); }, "the Normal lane did not decode");
-  // A persistent tier copies the point at once (WriteBehind); no share of
-  // Persist writes holds its chain back until the test lets it go, at `due`.
+  tickUntil(engine, now, "the Normal lane did not decode", [&] { return events.outputs.contains(4); });
+  // A persistent tier copies the point at once (WriteBehind), but no share of Persist writes is left until `due`.
   tier.writeLimits[1] = 0;
   lane(1, 2060, RequestPriority::Foreground);
   lane(2, 9, RequestPriority::Foreground);
   lane(3, 9, RequestPriority::Foreground);
-  tickUntil(engine, now, [&] { return events.outputs.contains(1) && events.outputs.contains(3); },
-            "the Foreground lanes did not decode");
+  tickUntil(engine, now, "the Foreground lanes did not decode",
+            [&] { return events.outputs.contains(1) && events.outputs.contains(3); });
   const std::optional<double> due = now + WriteBehind::kDelayMilliseconds;
   require(engine.snapshot().writeBehind.waiting == 1, "the first lane's point was copied while held back");
   lane(5, 9, RequestPriority::Foreground, 2);
-  tickUntil(engine, now, [&] { return events.usage.contains(5) && !engine.commandInFlight(); },
-            "the arrival did not finish");
+  tickUntil(engine, now, "the arrival did not finish",
+            [&] { return events.usage.contains(5) && !engine.commandInFlight(); });
   require(engine.snapshot().prioritySuspensions == 1 && !executor.requests.at(4).resident,
           "the arrival did not suspend the Normal lane");
-  // Its resume is refused its page while the leaf's demotion it started is
-  // in flight, and a Foreground request arrives, which recovery tries first.
+  // Its resume waits for the leaf's demotion it started, and a Foreground request arrives, which recovery tries first.
   storage.growthBlocked = true;
   const std::vector<uint32_t> held = pool.acquirePages(pool.freePageCount()).pages;
-  tickUntil(engine, now, [&] { return tier.inFlight() && !engine.commandInFlight(); },
-            "the resume did not wait for the leaf's demotion");
+  tickUntil(engine, now, "the resume did not wait for the leaf's demotion",
+            [&] { return tier.inFlight() && !engine.commandInFlight(); });
   for (const uint32_t page : held)
     pool.releasePage(page, false);
   storage.growthBlocked = false;
   lane(6, 9, RequestPriority::Foreground);
-  // The demotion and what the Foreground request's refusals write land; it
-  // is refused with nothing on its way back, and the resume is held behind it.
+  // The writes land; the Foreground request is refused with nothing on its way back, the resume held behind it.
   for (uint32_t step = 0; step < 32; ++step) {
     tier.complete();
     static_cast<void>(engine.tick(now++));
@@ -1131,98 +879,16 @@ void testCopiesAheadDoNotWaitForARequestHeldBehindARefusal() {
   executor.beginGrowthBlocked = {};
   executor.decodeFinishes = true;
   now = *due + 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
-}
-
-// A lane refused memory during a recovery, its priority running, holds copies ahead back until it has its page.
-void testCopiesAheadWaitForALaneRefusedDuringARecovery() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 256;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
-  // The leaf the refusal demotes, under a state on the SSD.
-  cacheBlocksUnderDiskStates(cache, 1);
-  // A persistent tier copies the point at once (WriteBehind); no share of
-  // Persist writes holds its chain back until the test lets it go, at `due`.
-  tier.writeLimits[1] = 0;
-  engine.submit(request(9, std::vector<uint32_t>(2060, 9)));
-  double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the conversation did not finish");
-  const std::optional<double> due = now + WriteBehind::kDelayMilliseconds;
-  require(engine.snapshot().writeBehind.waiting == 1 && !tier.demotions,
-          "the finished conversation's point was copied while held back");
-  executor.decodeFinishes = false;
-  const auto promptTokens = [](uint64_t id) { return id == 1 ? 87U : id == 2 ? 65U : 9U; };
-  const auto decoding = [&](uint64_t id, RequestPriority priority, uint32_t output) {
-    auto value = request(id, std::vector<uint32_t>(promptTokens(id), static_cast<uint32_t>(id)));
-    value.priority = priority;
-    value.maxNewTokens = output;
-    value.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(value));
-  };
-  for (const uint32_t id : {1U, 2U, 3U, 4U})
-    decoding(id, RequestPriority::Normal, 1000);
-  tickUntil(engine, now, [&] { return events.outputs.contains(1) && events.outputs.contains(4); },
-            "the Normal lanes did not decode");
-  decoding(5, RequestPriority::Foreground, 2);
-  tickUntil(engine, now, [&] { return engine.snapshot().prioritySuspensions != 0; },
-            "the Foreground arrival suspended no Normal lane");
-  executor.resumeDenied = true;
-  tickUntil(engine, now, [&] { return events.usage.contains(5) && executor.resumeAttempts != 0; },
-            "the arrival did not finish, or the suspended lane did not try to resume");
-  require(engine.snapshot().prioritySuspensions == 1 && !executor.requests.at(4).resident,
-          "the arrival did not suspend lane 4, or it resumed");
-  const auto needsPage = [&](uint64_t id) {
-    return promptTokens(id) + events.outputs[id].size() + model::ExecutionLimits::targetVerifyRows >
-           uint64_t{cache.pageTable(id).pages.size()} * KvCache::pageTokens;
-  };
-  tickUntil(engine, now, [&] { return !engine.commandInFlight() && needsPage(1) && !needsPage(2); },
-            "lane 1 did not come to need a page that lane 2 does not");
-  require(now < *due, "the point fell due before lane 1 needed its page");
-  storage.growthBlocked = true;
-  const KvPageAcquisition held = pool.acquirePages(pool.freePageCount());
-  static_cast<void>(engine.tick(now++));
-  const uint32_t demotions = tier.demotions;
-  require(held.granted() && engine.commandInFlight() && demotions == 1 && executor.suspensions == 1,
-          "lane 1 was not refused its page beside lane 2 while the leaf's demotion is in flight");
-  tier.writeLimits[1] = 16;
-  static_cast<void>(engine.tick(*due));
-  require(tier.demotions == demotions && engine.snapshot().writeBehind.waiting == 1,
-          "the point was copied while a lane refused during a recovery waited for memory");
-  const size_t decoded = events.outputs[1].size();
-  tier.complete();
-  now = *due + 1;
-  tickUntil(engine, now, [&] { return tier.demotions != demotions; }, "the point was not copied");
-  require(events.outputs[1].size() > decoded, "the point was copied before the lane had its page");
-  for (const uint32_t page : held.pages)
-    pool.releasePage(page, false);
-  storage.growthBlocked = false;
-  executor.resumeDenied = false;
-  executor.decodeFinishes = true;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the lanes did not finish");
-  require(events.failedCount == 0, "a lane failed");
+  tickUntilIdle(engine, now);
 }
 
 // With the tier unwritable and nothing in flight, a lane short of pages is answered, not parked.
-void testNothingInFlightIsNotPending() {
-  test::TestKvStorage storage(12, 4096, 4);
-  storage.budgetPages = 8;
-  KvPool pool(storage, 0);
+TEST(NothingInFlightIsNotPending) {
   test::TestKvTier tier;
+  test::BareEngine bare(12, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  storage.budgetPages = 8;
   tier.writableFile = false;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   auto transfer = std::make_shared<OffloadControl>();
   transfer->ready = true;
   for (uint64_t id = 900; id < 908; ++id) {
@@ -1235,36 +901,25 @@ void testNothingInFlightIsNotPending() {
     cache.publishCommittedBlocks(id, prompt, 32, {});
     cache.endRequest(id);
   }
-  engine.submit(request(1, std::vector<uint32_t>(97, 7)));
-  runUntilIdle(engine);
-  require(idle(engine) && events.outputs.contains(1) && events.failedCount == 0 &&
-              tier.demotions == 0 && executor.prefillRows == 97,
+  bare.serve(request(1, std::vector<uint32_t>(97, 7)));
+  require(events.outputs.contains(1) && events.failedCount == 0 && tier.demotions == 0 && executor.prefillRows == 97,
           "the lane did not run on leaves the unwritable tier had to drop");
 }
 
-// One pass demotes as many leaves as the page shortfall needs, and the lane waits for all of them
-// without demoting more.
-void testPageShortfallDemotesInBulk() {
-  test::TestKvStorage storage(16, 4096, 4);
-  KvPool pool(storage, 0);
+// One pass demotes as many leaves as the shortfall needs, and the lane waits for all without demoting more.
+TEST(PageShortfallDemotesInBulk) {
   test::TestKvTier tier;
-  tier.transferLimit = 8;
-  tier.capacity = 8;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare(16, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(8, 8);
   cacheBlocksUnderDiskStates(cache, 6);
   // Two pages are free, no other extent is allocated, and the budget admits nothing more. The KV up to the replay
   // boundary, 160 tokens, falls three pages short.
-  require(pool.freePageCount() == 2 && pool.snapshot().pagesAllocated == 8,
-          "fixture storage geometry changed");
+  require(pool.freePageCount() == 2 && pool.snapshot().pagesAllocated == 8, "fixture storage geometry changed");
   storage.growthBlocked = true;
   engine.submit(request(1, std::vector<uint32_t>(161, 7)));
   static_cast<void>(engine.tick(1));
-  require(tier.demotions == 3 && executor.prefillRows == 0 && executor.suspensions == 0 &&
-              events.failedCount == 0,
+  require(tier.demotions == 3 && executor.prefillRows == 0 && executor.suspensions == 0 && events.failedCount == 0,
           "a shortfall of three pages did not start three demotions in one pass");
   static_cast<void>(engine.tick(2));
   require(tier.demotions == 3, "waiting demoted more");
@@ -1272,23 +927,16 @@ void testPageShortfallDemotesInBulk() {
     tier.complete();
     static_cast<void>(engine.tick(step));
   }
-  require(idle(engine) && events.outputs.contains(1) && executor.prefillRows == 161 &&
-              executor.suspensions == 0 && events.failedCount == 0 && tier.demotions == 4 &&
-              cache.snapshot().kvTier.diskBlocks == 4,
+  require(idle(engine) && events.outputs.contains(1) && executor.prefillRows == 161 && executor.suspensions == 0 &&
+              events.failedCount == 0 && tier.demotions == 4 && cache.snapshot().kvTier.diskBlocks == 4,
           "the lane did not run on the pages the demotions gave back");
 }
 
-// KV growth refused at the engine's limit takes a cached state, whose write frees its buffers at
-// once: the lane grows before the write lands.
-void testKvGrowthProceedsThroughDemotion() {
-  test::TestKvStorage storage(128, State().bytes() / 4, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
+// KV growth refused at the limit takes a cached state, whose write frees its buffers before it lands.
+TEST(KvGrowthProceedsThroughDemotion) {
   test::GovernedHost host;
-  engine::Engine engine(host.connect({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare({128, State().bytes() / 4}, kDefaultLanes, host.connect({.maxContext = 102400}));
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   host.bookStates(executor);
   auto transfer = std::make_shared<OffloadControl>();
   cache.beginRequest(999);
@@ -1310,11 +958,10 @@ void testKvGrowthProceedsThroughDemotion() {
     storage.allocationFailure = host.reserve(State().bytes()).failure;
     return false;
   };
-  engine.submit(request(1, std::vector<uint32_t>(256, 17)));
-  runUntilIdle(engine);
+  bare.serve(request(1, std::vector<uint32_t>(256, 17)));
   // The demoted state's RAM served KV growth before its write finished.
-  require(transfer->released && !transfer->ready && executor.prefillRows == 256 &&
-              executor.suspensions == 0 && events.failedCount == 0,
+  require(transfer->released && !transfer->ready && executor.prefillRows == 256 && executor.suspensions == 0 &&
+              events.failedCount == 0,
           "KV growth waited for the write or replayed the lane");
   require(cache.snapshot().stateCache.diskBytes == 64, "demoted state lost its disk copy");
   transfer->ready = true;
@@ -1325,140 +972,71 @@ void testKvGrowthProceedsThroughDemotion() {
 }
 
 // A request a recovery leaves untried holds no copy ahead back.
-void testCopiesAheadDoNotWaitForARequestARecoveryLeavesUntried() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 256;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+TEST(CopiesAheadDoNotWaitForARequestARecoveryLeavesUntried) {
   // The Normal request's prefix, its state and KV on the SSD alone.
   const std::vector<uint32_t> prefix(65, 17);
-  cache.beginRequest(999);
-  require(cache.ensureTokens(999, 64).granted(), "fixture KV failed");
-  demoteState(cache, test::publishBlocks(cache, 999, prefix, 64));
-  cache.endRequest(999);
-  for (uint32_t written = 1; written <= 2; ++written) {
-    require(test::evictStep(cache).gave(),
-            "KV block was not written");
-    tier.complete();
-    require(cache.pollTransfers(), "written block did not land");
-  }
-  require(test::releaseStep(cache).gave() &&
-              storage.allocatedPages() == 0,
-          "the prefix did not move to disk whole");
-  // The leaves the refusal demotes, under states on the SSD.
-  cacheBlocksUnderDiskStates(cache, 3);
-  const uint32_t written = tier.demotions;
-  // A persistent tier copies the point at once (WriteBehind); no share of
-  // Persist writes holds its chain back until the test lets it go, at `due`.
-  tier.writeLimits[1] = 0;
-  engine.submit(request(9, std::vector<uint32_t>(2060, 9)));
-  double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the conversation did not finish");
-  const std::optional<double> due = now + WriteBehind::kDelayMilliseconds;
-  require(engine.snapshot().writeBehind.waiting == 1 && tier.demotions == written,
-          "the finished conversation's point was copied while held back");
-  executor.decodeFinishes = false;
-  const auto decoding = [&](uint64_t id, const std::vector<uint32_t> &prompt, RequestPriority priority) {
-    auto value = request(id, prompt);
-    value.priority = priority;
-    value.maxNewTokens = 1000;
-    value.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(value));
-  };
-  for (const uint32_t id : {1U, 2U, 3U})
-    decoding(id, std::vector<uint32_t>(9, id), RequestPriority::Normal);
-  tickUntil(engine, now, [&] { return events.outputs.contains(3) && !engine.commandInFlight(); },
-            "the Normal lanes did not decode");
-  storage.growthBlocked = true;
-  const KvPageAcquisition held = pool.acquirePages(pool.freePageCount());
-  decoding(4, prefix, RequestPriority::Normal);
-  static_cast<void>(engine.tick(now++));
-  require(held.granted() && tier.demotions > written && cache.transfersInFlight() &&
-              engine.resourceWaitSnapshot(now).memory == 1 && !executor.requests.contains(4),
+  DuePoint point(3, prefix);
+  auto &[storage, pool, cache, executor, events, engine] = point.bare;
+  for (const uint64_t id : {1, 2, 3})
+    point.lane(id, 9);
+  point.until("the Normal lanes did not decode",
+              [&] { return events.outputs.contains(3) && !engine.commandInFlight(); });
+  point.full(true);
+  engine.submit(request(4, prefix, {.output = 1000, .deadline = 1e9}));
+  static_cast<void>(engine.tick(point.now++));
+  require(point.tier.demotions > point.written && cache.transfersInFlight() &&
+              engine.resourceWaitSnapshot(point.now).memory == 1 && !executor.requests.contains(4),
           "the Normal request was not refused its pages while the leaves' demotions are in flight");
-  for (const uint32_t page : held.pages)
-    pool.releasePage(page, false);
-  storage.growthBlocked = false;
-  decoding(5, std::vector<uint32_t>(9, 5), RequestPriority::Foreground);
-  tickUntil(engine, now, [&] { return executor.requests.contains(5); },
-            "the first Foreground arrival did not take the last lane");
-  decoding(6, std::vector<uint32_t>(9, 6), RequestPriority::Foreground);
-  tickUntil(engine, now, [&] { return engine.snapshot().prioritySuspensions != 0; },
-            "the second Foreground arrival suspended no Normal lane");
-  require(engine.snapshot().prioritySuspensions == 1 && cache.transfersInFlight() &&
-              !executor.requests.contains(4),
+  point.full(false);
+  point.lane(5, 9, RequestPriority::Foreground);
+  point.until("the first Foreground arrival did not take the last lane", [&] { return executor.requests.contains(5); });
+  point.lane(6, 9, RequestPriority::Foreground);
+  point.until("the second Foreground arrival suspended no Normal lane",
+              [&] { return engine.snapshot().prioritySuspensions != 0; });
+  require(engine.snapshot().prioritySuspensions == 1 && cache.transfersInFlight() && !executor.requests.contains(4),
           "the second Foreground arrival suspended more than a lane, or the demotions landed meanwhile");
-  tier.complete();
-  tickUntil(engine, now, [&] { return events.outputs[6].size() >= 2; },
-            "the second Foreground arrival did not decode");
-  const uint32_t demotions = tier.demotions;
-  require(now < *due && !cache.transfersInFlight() && !executor.requests.contains(4),
+  point.tier.complete();
+  point.until("the second Foreground arrival did not decode", [&] { return events.outputs[6].size() >= 2; });
+  const uint32_t demotions = point.tier.demotions;
+  require(point.now < point.due && !cache.transfersInFlight() && !executor.requests.contains(4),
           "the demotions did not land, or the Normal request started, before the point's time");
-  tier.writeLimits[1] = 16;
-  static_cast<void>(engine.tick(*due));
-  require(tier.demotions > demotions, "the point waited for a request the recovery leaves untried");
+  point.allowCopies();
+  require(point.tier.demotions > demotions, "the point waited for a request the recovery leaves untried");
   executor.decodeFinishes = true;
   executor.restoreControl->ready = true;
-  now = *due + 1;
   for (uint32_t step = 0; step < 1000 && !idle(engine); ++step) {
-    tier.complete();
-    static_cast<void>(engine.tick(now++));
+    point.tier.complete();
+    static_cast<void>(engine.tick(point.now++));
   }
   require(idle(engine) && events.failedCount == 0, "a request failed, or the engine did not reach idle");
 }
 
-void publishDiskState(engine::Cache &cache, const std::vector<uint32_t> &prompt) {
-  cache.beginRequest(999);
-  require(cache.ensureTokens(999, 64).granted(), "disk fixture KV allocation failed");
-  demoteState(cache, test::publishBlocks(cache, 999, prompt, 64));
-  cache.endRequest(999);
-}
-
-// A prompt refused what nothing returns, beside a lane waiting for a page on its way back, takes
-// none of it and yields its lane; the page pays the waiting lane first, not a start arriving then.
-void testABatchRefusalOfNothingOnItsWayBackHoldsNoOne() {
-  test::TestKvStorage storage(256, 4096, 1);
-  KvPool pool(storage, 0);
+// A prompt refused what nothing returns, beside a lane waiting for a page on its way back, takes none of it and yields
+// its lane; the page pays the waiting lane first, not a start arriving then.
+TEST(ABatchRefusalOfNothingOnItsWayBackHoldsNoOne) {
   test::TestKvTier tier;
-  tier.transferLimit = 8;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.decodeFinishes = false;
-  Events events;
   const EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
-  // A cached block under a state on disk, whose page frees once its copy is
-  // written, and a later prefix whose state is on disk.
+  test::BareEngine bare({256, 4096, 1}, kDefaultLanes, config, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.transferLimit = 8;
+  executor.decodeFinishes = false;
+  // A cached block whose page frees once its copy is written, and a later prefix whose state is on disk.
   cacheBlocksUnderDiskStates(cache, 1);
   const std::vector<uint32_t> prefix(65, 17);
-  publishDiskState(cache, prefix);
+  cacheUnderDiskState(cache, prefix);
   const auto prompt = [](uint64_t id, std::vector<uint32_t> tokens) {
-    EngineRequest result = request(id, tokens);
-    result.maxNewTokens = 1000;
-    result.deadlineMilliseconds = 1e9;
+    EngineRequest result = request(id, tokens, {.output = 1000, .deadline = 1e9});
     return result;
   };
   const auto pages = [&](uint64_t id) { return cache.pageTable(id).pages.size(); };
-  const auto outputs = [&](uint64_t id) {
-    return events.outputs.contains(id) ? events.outputs.at(id).size() : 0;
-  };
+  const auto outputs = [&](uint64_t id) { return events.outputs.contains(id) ? events.outputs.at(id).size() : 0; };
   // Whether a claim holds room for memory on its way back.
   const auto waiting = [&] { return config.governor->ledger().claimWaiting(); };
-  // The lane beside it holds four pages; the waiting lane holds two, which
-  // the 16 rows its verify block may hold outgrow first.
+  // The lane beside it holds four pages; the waiting lane holds two, which its verify block outgrows first.
   engine.submit(prompt(1, std::vector<uint32_t>(97, 1)));
   engine.submit(prompt(2, std::vector<uint32_t>(42, 2)));
   double now = 1;
-  tickUntil(engine, now, [&] { return outputs(1) && outputs(2); }, "the lanes did not decode");
+  tickUntil(engine, now, "the lanes did not decode", [&] { return outputs(1) && outputs(2); });
   // Memory holds what the lanes and the cache have now. Ticks are 150 ms apart, so the waiting lane retries at each.
   storage.budgetPages = storage.allocatedPages();
   for (uint32_t step = 0; step < 100 && !tier.demotions; ++step)
@@ -1468,47 +1046,37 @@ void testABatchRefusalOfNothingOnItsWayBackHoldsNoOne() {
   engine.submit(prompt(3, std::vector<uint32_t>(4097, 3)));
   for (uint32_t step = 0; step < 4; ++step)
     static_cast<void>(engine.tick(now += 150));
-  require(!executor.requests.at(3).resident && engine.snapshot().resourceSuspensions == 1 && pages(2) == 2 &&
-              waiting(),
-          "the prompt refused what nothing returns took the page held for the waiting lane, waited, or did "
-          "not yield its lane");
+  require(!executor.requests.at(3).resident && engine.snapshot().resourceSuspensions == 1 && pages(2) == 2 && waiting(),
+          "the prompt refused what nothing returns took the page held for the waiting lane, waited, or did not yield "
+          "its lane");
   // The page lands as the start arrives.
   std::vector<uint32_t> restoring = prefix;
   restoring.insert(restoring.end(), 30, 4);
   engine.submit(prompt(4, restoring));
   tier.complete();
   static_cast<void>(engine.tick(now += 150));
-  require(pages(2) == 3 && !waiting() && !executor.requests.contains(4) &&
-              engine.snapshot().resourceSuspensions == 1,
+  require(pages(2) == 3 && !waiting() && !executor.requests.contains(4) && engine.snapshot().resourceSuspensions == 1,
           "the landed page did not pay the lane that waited for it first");
   executor.decodeFinishes = true;
   executor.restoreControl->ready = true;
   storage.budgetPages = std::numeric_limits<uint32_t>::max();
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
+  tickUntilIdle(engine, now);
   require(events.failedCount == 0 && events.completedCount == 4, "the requests did not complete");
 }
 
-// /status memory_governor.claims counts every request that waits for memory, one refused memory that nothing returns
-// too.
-void testAStartRefusedMemoryNothingReturnsIsAWaitingClaim() {
-  test::TestKvStorage storage(256, 4096, 1);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  executor.decodeFinishes = false;
-  Events events;
+// /status counts every request that waits for memory, also one refused memory that nothing returns.
+TEST(AStartRefusedMemoryNothingReturnsIsAWaitingClaim) {
   const EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare({256, 4096, 1}, kDefaultLanes, config);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  executor.decodeFinishes = false;
   const auto prompt = [](uint64_t id, uint32_t tokens) {
-    EngineRequest result = request(id, std::vector<uint32_t>(tokens, uint32_t(id)));
-    result.maxNewTokens = 1000;
-    result.deadlineMilliseconds = 1e9;
+    EngineRequest result = request(id, std::vector<uint32_t>(tokens, uint32_t(id)), {.output = 1000, .deadline = 1e9});
     return result;
   };
   engine.submit(prompt(1, 97));
   double now = 1;
-  tickUntil(engine, now, [&] { return events.outputs.contains(1); }, "the lane did not decode");
+  tickUntil(engine, now, "the lane did not decode", [&] { return events.outputs.contains(1); });
   storage.budgetPages = storage.allocatedPages();
   engine.submit(prompt(2, 4097));
   for (uint32_t step = 0; step < 8; ++step) {
@@ -1519,30 +1087,24 @@ void testAStartRefusedMemoryNothingReturnsIsAWaitingClaim() {
   require(engine.resourceWaitSnapshot(now).memory == 1 && !config.governor->ledger().claimWaiting(),
           "the start did not wait for memory nothing returns");
   require(claims.waiting == 1 && claims.oldestMilliseconds >= 900.0,
-          "a start waiting for memory nothing returns was not a waiting claim: " +
-              std::to_string(claims.waiting) + " waiting, the oldest " +
-              std::to_string(claims.oldestMilliseconds) + " ms");
+          "a start waiting for memory nothing returns was not a waiting claim: " + std::to_string(claims.waiting) +
+              " waiting, the oldest " + std::to_string(claims.oldestMilliseconds) + " ms");
   storage.budgetPages = std::numeric_limits<uint32_t>::max();
   engine.cancel(1, 0.0);
-  tickUntil(engine, now, [&] { return events.outputs.contains(2); }, "the start did not run once memory came back");
+  tickUntil(engine, now, "the start did not run once memory came back", [&] { return events.outputs.contains(2); });
   require(config.governor->snapshot().claims.waiting == 0, "a claim that runs still waits");
   engine.cancel(2, 0.0);
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
+  tickUntilIdle(engine, now);
 }
 
-// A disk restore holds its lane until the read lands, and completion, cancellation, expiry, a
-// failed read or a read at the deadline each end without leaks or output.
-void testAsyncRestoreLifecycle() {
+// A disk restore holds its lane until the read lands, and completion, cancellation, expiry, a failed read or a read at
+// the deadline each end without leaks or output.
+TEST(AsyncRestoreLifecycle) {
   for (int outcome = 0; outcome < 5; ++outcome) {
-    test::TestKvStorage storage(128, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor;
-    Events events;
-    engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-    guardReleases(storage, engine);
+    test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+    auto &[storage, pool, cache, executor, events, engine] = bare;
     std::vector<uint32_t> prompt(65, 17);
-    publishDiskState(cache, prompt);
+    cacheUnderDiskState(cache, prompt);
     engine.submit(request(1, prompt));
     static_cast<void>(engine.tick(1));
     require(executor.diskReads == 1 && executor.prefillRows == 0 && events.starts.empty(),
@@ -1551,33 +1113,37 @@ void testAsyncRestoreLifecycle() {
             "restore did not retain admitted state and KV");
     // A separate lane can run while this restore is pending.
     engine.submit(request(2, std::vector<uint32_t>(3, 99)));
-    for (int tick = 2; tick < 8; ++tick) static_cast<void>(engine.tick(tick));
+    for (int tick = 2; tick < 8; ++tick)
+      static_cast<void>(engine.tick(tick));
     require(events.outputs.contains(2), "restore blocked independent model work");
-    if (outcome == 1) engine.cancel(1, 0.0);
+    if (outcome == 1)
+      engine.cancel(1, 0.0);
     if (outcome == 2) {
       // Expired, it keeps its waiting phase until the read drains.
       static_cast<void>(engine.tick(10001));
       const auto &active = engine.snapshot().activeRequests;
-      require(active.size() == 1 && active.front().id == 1 &&
-                  active.front().phase != engine::Phase::Failed && events.failures.empty(),
+      require(active.size() == 1 && active.front().id == 1 && active.front().phase != engine::Phase::Failed &&
+                  events.failures.empty(),
               "an expired restore failed before its read drained");
     }
-    if (outcome == 3) executor.restoreControl->success = false;
+    if (outcome == 3)
+      executor.restoreControl->success = false;
     require(executor.requests.contains(1), "cancellation reused IO destination before drain");
     executor.restoreControl->ready = true;
     // The read lands at the tick the deadline passes: the request ends without starting on it.
-    if (outcome == 4) static_cast<void>(engine.tick(10001));
+    if (outcome == 4)
+      static_cast<void>(engine.tick(10001));
     runUntilIdle(engine);
     require(cache.snapshot().stateCache.pinned == 0 && cache.snapshot().activeRequests == 0 &&
-                executor.requests.empty(), "restore leaked active resources");
+                executor.requests.empty(),
+            "restore leaked active resources");
     if (outcome == 0)
       require(executor.restored == 64 && executor.prefillRows == 4, "disk hit recomputed prefix");
     else if (outcome == 3)
       require(executor.restored == 0 && executor.prefillRows == 68 && executor.diskReads == 1,
               "failed read did not fall back once to cold prefill");
     else
-      require(executor.restored == 0 && !events.outputs.contains(1),
-              "cancelled or expired restore emitted output");
+      require(executor.restored == 0 && !events.outputs.contains(1), "cancelled or expired restore emitted output");
     if (outcome == 2 || outcome == 4)
       require(events.failures == std::vector<std::string>{"deadline_exceeded"} &&
                   events.failureDetails.front().first == "request deadline exceeded" &&
@@ -1586,46 +1152,32 @@ void testAsyncRestoreLifecycle() {
   }
 }
 
-// A stop of a lane that has output and is restoring its state from disk
-// waits for the read to drain, then finishes as Stop.
-void testStopWhileRestoringFinishesAfterTheRestore() {
-  test::TestKvStorage storage(512, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
+// A stopped lane that restores its state from disk waits for the read to drain, then finishes as Stop.
+TEST(StopWhileRestoringFinishesAfterTheRestore) {
+  test::BareEngine bare(512, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   executor.decodeFinishes = false;
-  // The prompt's state stays on disk only: no lane captures another, and the
-  // restore keeps no copy in memory, so the lane's resumption reads it again.
+  // The prompt's state stays on disk only, no copy in memory, so the lane's resumption reads it again.
   executor.deniedReservations = std::numeric_limits<uint32_t>::max();
   executor.restoreControl->ready = true;
   executor.restoreControl->promotionDenied = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   const std::vector<uint32_t> prompt(65, 17);
-  publishDiskState(cache, prompt);
-  // Lane 1, with the shortest prompt the least work, yields its lane to a
-  // Foreground arrival once all the lanes are full.
+  cacheUnderDiskState(cache, prompt);
+  // Lane 1, with the least work, yields its lane to a Foreground arrival once all the lanes are full.
   for (uint64_t id = 1; id <= 4; ++id) {
-    EngineRequest lane = request(id, id == 1 ? prompt : std::vector<uint32_t>(129, id));
-    lane.maxNewTokens = 1000;
-    engine.submit(std::move(lane));
+    engine.submit(request(id, id == 1 ? prompt : std::vector<uint32_t>(129, id), {.output = 1000}));
   }
   double now = 1;
-  tickUntil(engine, now,
-            [&] {
-              return std::ranges::all_of(std::array<uint64_t, 4>{1, 2, 3, 4},
-                                         [&](uint64_t id) { return !events.outputs[id].empty(); });
-            },
-            "the lanes did not decode");
+  tickUntil(engine, now, "the lanes did not decode", [&] {
+    return std::ranges::all_of(std::array<uint64_t, 4>{1, 2, 3, 4},
+                               [&](uint64_t id) { return !events.outputs[id].empty(); });
+  });
   // Once the arrival finishes, lane 1 resumes into a restore that is held: the second read of the only state on disk.
   executor.restoreControl = std::make_shared<RestoreControl>();
   executor.restoreControl->promotionDenied = true;
-  EngineRequest arriving = request(5, std::vector<uint32_t>(9, 5));
-  arriving.priority = RequestPriority::Foreground;
-  engine.submit(std::move(arriving));
-  tickUntil(engine, now, [&] { return events.usage.contains(5) && executor.diskReads == 2; },
-            "the suspended lane did not resume into a disk restore");
+  engine.submit(request(5, std::vector<uint32_t>(9, 5), {.priority = RequestPriority::Foreground}));
+  tickUntil(engine, now, "the suspended lane did not resume into a disk restore",
+            [&] { return events.usage.contains(5) && executor.diskReads == 2; });
   require(engine.snapshot().prioritySuspensions == 1 && !events.reasons.contains(1),
           "the arrival did not suspend the lane");
 
@@ -1634,29 +1186,23 @@ void testStopWhileRestoringFinishesAfterTheRestore() {
   require(!events.reasons.contains(1) && executor.restoreControl->cancelled,
           "a stop while restoring finished before the restore drained");
   executor.restoreControl->ready = true;
-  tickUntil(engine, now, [&] { return events.reasons.contains(1); }, "the stopped request did not end");
+  tickUntil(engine, now, "the stopped request did not end", [&] { return events.reasons.contains(1); });
   for (uint64_t id = 2; id <= 4; ++id)
     engine.cancel(id, 0.0);
-  tickUntil(engine, now, [&] { return idle(engine); }, "the engine did not become idle");
+  tickUntilIdle(engine, now);
 
   const EngineSnapshot counts = engine.snapshot();
-  require(events.reasons.at(1) == EngineFinishReason::Stop && counts.completed == 2 &&
-              counts.cancelled == 3 && counts.failed == 0,
+  require(events.reasons.at(1) == EngineFinishReason::Stop && counts.completed == 2 && counts.cancelled == 3 &&
+              counts.failed == 0,
           "a stop while restoring did not finish as Stop after the restore");
 }
 
-// A disk hit refused memory drops its own pin and activates without the prefix, then finds the
-// state again and reads it only once it holds its lane.
-void testDiskHitWithNoActiveMemory() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+// A disk hit refused memory drops its pin, then finds the state again and reads it only once it holds its lane.
+TEST(DiskHitWithNoActiveMemory) {
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   std::vector<uint32_t> prompt(65, 17);
-  publishDiskState(cache, prompt);
+  cacheUnderDiskState(cache, prompt);
   executor.restoreControl->ready = true;
   std::vector<uint32_t> activations;
   executor.beginObserver = [&] {
@@ -1665,55 +1211,42 @@ void testDiskHitWithNoActiveMemory() {
   };
   executor.beginAllocationFailure = metal::AllocationFailure::EngineBudget;
   executor.beginGrowthBlocked = [&] { return executor.lastRestoredTokens != 0; };
-  engine.submit(request(1, prompt));
-  runUntilIdle(engine);
+  bare.serve(request(1, prompt));
   require(activations == std::vector<uint32_t>{64, 0} && executor.diskReads == 1 && executor.restored == 64 &&
               executor.prefillRows == 1 && events.failedCount == 0 && events.completedCount == 1,
           "disk hit bypassed admission or deadlocked on its own pin");
 }
 
 // A prefix hit on disk again and again is promoted to memory: the disk is read once.
-void testRepeatedDiskHitPromotesToMemory() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+TEST(RepeatedDiskHitPromotesToMemory) {
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   std::vector<uint32_t> prompt(65, 17);
-  publishDiskState(cache, prompt);
+  cacheUnderDiskState(cache, prompt);
   executor.restoreControl->ready = true;
   for (uint64_t id = 1; id <= 4; ++id) {
-    engine.submit(request(id, prompt));
-    runUntilIdle(engine);
+    bare.serve(request(id, prompt));
   }
   require(executor.diskReads == 1 && cache.snapshot().stateCache.promotions == 1 &&
               cache.snapshot().lookup.stateDiskHits == 1 && events.failedCount == 0,
           "hot restored prefix continued to read from disk");
-  // Each start says where its state was: the first one's on disk, the later ones' in RAM, each as
-  // deep as the prompt's KV it matched.
+  // Each start says where its state was, the first's on disk, the later ones' in RAM, each as deep as its KV match.
   require(events.startsFound.size() == 4 && events.startsFound[0].stateSource == engine::StateSource::Disk &&
-              std::ranges::all_of(events.startsFound | std::views::drop(1),
-                                  [](const engine::StartFound &found) {
-                                    return found.stateSource == engine::StateSource::Memory;
-                                  }) &&
+              std::ranges::all_of(
+                  events.startsFound | std::views::drop(1),
+                  [](const engine::StartFound &found) { return found.stateSource == engine::StateSource::Memory; }) &&
               std::ranges::all_of(events.startsFound,
                                   [](const engine::StartFound &found) {
-                                    return found.matchedPromptTokens == 64 && found.prefixTokens == 64 && !found.lostState;
+                                    return found.matchedPromptTokens == 64 && found.prefixTokens == 64 &&
+                                           !found.lostState;
                                   }),
           "a start did not say where its state was");
 }
 
 // A failed disk read falls back to the next match, a shallower state in RAM, not a cold start.
-void testFailedDiskRestoreKeepsShallowerState() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+TEST(FailedDiskRestoreKeepsShallowerState) {
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   std::vector<uint32_t> prompt(65, 17);
   cache.beginRequest(999);
   require(cache.ensureTokens(999, 64).granted(), "fixture KV failed");
@@ -1723,23 +1256,16 @@ void testFailedDiskRestoreKeepsShallowerState() {
   cache.endRequest(999);
   executor.restoreControl->ready = true;
   executor.restoreControl->success = false;
-  engine.submit(request(1, prompt));
-  runUntilIdle(engine);
-  require(executor.diskReads == 1 && events.failedCount == 0 && executor.restored == 32 &&
-              executor.prefillRows == 33,
+  bare.serve(request(1, prompt));
+  require(executor.diskReads == 1 && events.failedCount == 0 && executor.restored == 32 && executor.prefillRows == 33,
           "failed disk restore discarded the shallower RAM state");
 }
 
 // Each start says why its reuse stopped, with that end's tokens, and /status counts starts by it: KV without a state,
 // nothing matched, the prefix's end, and an SSD read that failed.
-void testStartsSayWhyTheirReuseStopped() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+TEST(StartsSayWhyTheirReuseStopped) {
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   const std::vector<uint32_t> stateless(65, 5);
   const std::vector<uint32_t> fresh(65, 1);
   const std::vector<uint32_t> unread(65, 17);
@@ -1758,13 +1284,13 @@ void testStartsSayWhyTheirReuseStopped() {
   executor.restoreControl->success = false;
   uint64_t id = 0;
   for (const auto *prompt : {&stateless, &fresh, &fresh, &unread}) {
-    engine.submit(request(++id, *prompt));
-    runUntilIdle(engine);
+    bare.serve(request(++id, *prompt));
   }
   using engine::ReuseEnd;
-  const std::vector<std::pair<ReuseEnd, uint32_t>> expected{
-      {ReuseEnd::KvWithoutState, 32}, {ReuseEnd::NothingMatched, 0}, {ReuseEnd::PrefixEnd, 64},
-      {ReuseEnd::DiskReadFailed, 64}};
+  const std::vector<std::pair<ReuseEnd, uint32_t>> expected{{ReuseEnd::KvWithoutState, 32},
+                                                            {ReuseEnd::NothingMatched, 0},
+                                                            {ReuseEnd::PrefixEnd, 64},
+                                                            {ReuseEnd::DiskReadFailed, 64}};
   std::vector<std::pair<ReuseEnd, uint32_t>> ends;
   for (const engine::StartFound &found : events.startsFound)
     ends.emplace_back(found.reuseEnd, found.reuseEndTokens);
@@ -1777,15 +1303,10 @@ void testStartsSayWhyTheirReuseStopped() {
 }
 
 // A prefix whose state and KV are on disk comes back, state and pages, before the lane runs.
-void testDiskKvPrefixIsRestoredBeforeTheLaneRuns() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
+TEST(DiskKvPrefixIsRestoredBeforeTheLaneRuns) {
   test::TestKvTier tier;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   std::vector<uint32_t> prompt(65, 17);
   auto transfer = std::make_shared<OffloadControl>();
   transfer->ready = true;
@@ -1794,11 +1315,9 @@ void testDiskKvPrefixIsRestoredBeforeTheLaneRuns() {
   const auto block = test::publishBlocks(cache, 999, prompt, 64);
   cache.publishCompositeState(block, std::make_shared<OffloadState>(transfer), false);
   cache.endRequest(999);
-  require(test::evictStep(cache).stateBuffers && cache.pollTransfers(),
-          "state was not demoted");
+  require(test::evictStep(cache).stateBuffers && cache.pollTransfers(), "state was not demoted");
   for (uint32_t written = 1; written <= 2; ++written) {
-    require(test::evictStep(cache).gave() && tier.demotions == written,
-            "KV block was not written");
+    require(test::evictStep(cache).gave() && tier.demotions == written, "KV block was not written");
     tier.complete();
     require(cache.pollTransfers(), "written block did not land");
   }
@@ -1807,23 +1326,20 @@ void testDiskKvPrefixIsRestoredBeforeTheLaneRuns() {
 
   engine.submit(request(1, prompt));
   static_cast<void>(engine.tick(1));
-  require(executor.diskReads == 1 && tier.restores == 2 && executor.prefillRows == 0 &&
-              events.starts.empty(),
+  require(executor.diskReads == 1 && tier.restores == 2 && executor.prefillRows == 0 && events.starts.empty(),
           "lane ran before its pages came back");
   // The state read lands first; the lane still waits for its pages.
   executor.restoreControl->ready = true;
   static_cast<void>(engine.tick(2));
   static_cast<void>(engine.tick(3));
-  require(executor.prefillRows == 0 && events.starts.empty(),
-          "lane ran with pages still on the way");
+  require(executor.prefillRows == 0 && events.starts.empty(), "lane ran with pages still on the way");
   tier.complete();
   runUntilIdle(engine);
-  require(executor.restored == 64 && executor.prefillRows == 1 && events.starts.size() == 1 &&
-              events.starts[0] == 64 && events.failedCount == 0,
+  require(executor.restored == 64 && executor.prefillRows == 1 && events.starts.size() == 1 && events.starts[0] == 64 &&
+              events.failedCount == 0,
           "restored prefix was not used");
   const auto stats = cache.snapshot();
-  require(stats.kvTier.restores == 2 &&
-              stats.pool.pagesPrefix == 2 && stats.kvTier.diskBlocks == 2,
+  require(stats.kvTier.restores == 2 && stats.pool.pagesPrefix == 2 && stats.kvTier.diskBlocks == 2,
           "restore accounting is off");
   // Every token it reused came back from the SSD.
   require(engine.snapshot().reusedTokens == 64 && engine.snapshot().reusedDiskTokens == 64 &&
@@ -1831,20 +1347,13 @@ void testDiskKvPrefixIsRestoredBeforeTheLaneRuns() {
           "the tokens the SSD restored were not counted");
 }
 
-// Siblings wait for a producer restoring their shared prefix: the state is read once and the
-// shared span prefilled once.
-void testSharedPrefillWaitsForARestoringProducer() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+// Siblings wait for a producer restoring their prefix: one read, and one prefill of the shared span.
+TEST(SharedPrefillWaitsForARestoringProducer) {
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   // 64 tokens whose state is on disk, 128 more both share, 34 of their own.
-  std::vector<uint32_t> prompt(226);
-  std::iota(prompt.begin(), prompt.end(), 1);
-  publishDiskState(cache, prompt);
+  std::vector<uint32_t> prompt = test::tokensFrom(1, 226);
+  cacheUnderDiskState(cache, std::span(prompt).first(64));
   executor.restoreControl->ready = false;
   engine.submit(request(1, prompt));
   std::fill(prompt.begin() + 192, prompt.end(), 7);
@@ -1854,24 +1363,17 @@ void testSharedPrefillWaitsForARestoringProducer() {
           "the sibling did not wait for the restoring producer");
   executor.restoreControl->ready = true;
   runUntilIdle(engine);
-  require(executor.diskReads == 1 &&
-              events.starts.back() == 192 &&
-              executor.prefillRows == (192 - 64) + 2 * 34 && events.completedCount == 2,
+  require(executor.diskReads == 1 && events.starts.back() == 192 && executor.prefillRows == (192 - 64) + 2 * 34 &&
+              events.completedCount == 2,
           "the sibling read the state again or prefilled the shared span");
 }
 
 // A cancelled restoring producer publishes nothing; its waiting sibling starts at once and restores the prefix itself.
-void testCancelledRestoringProducerReleasesItsWaiter() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
-  std::vector<uint32_t> prompt(226);
-  std::iota(prompt.begin(), prompt.end(), 1);
-  publishDiskState(cache, prompt);
+TEST(CancelledRestoringProducerReleasesItsWaiter) {
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  std::vector<uint32_t> prompt = test::tokensFrom(1, 226);
+  cacheUnderDiskState(cache, std::span(prompt).first(64));
   const std::shared_ptr<RestoreControl> producerRead = executor.restoreControl;
   engine.submit(request(1, prompt));
   std::fill(prompt.begin() + 192, prompt.end(), 7);
@@ -1882,39 +1384,29 @@ void testCancelledRestoringProducerReleasesItsWaiter() {
   engine.cancel(1, 0.0);
   executor.restoreControl = std::make_shared<RestoreControl>();
   static_cast<void>(engine.tick(2));
-  require(executor.diskReads == 2 && engine.resourceWaitSnapshot(2).restoring == 2 &&
-              executor.requests.contains(1),
+  require(executor.diskReads == 2 && engine.resourceWaitSnapshot(2).restoring == 2 && executor.requests.contains(1),
           "the sibling waited for a cancelled producer's read to drain");
   producerRead->ready = true;
   executor.restoreControl->ready = true;
   runUntilIdle(engine);
-  require(events.starts.back() == 64 &&
-              engine.snapshot().cancelled == 1 && events.completedCount == 2,
+  require(events.starts.back() == 64 && engine.snapshot().cancelled == 1 && events.completedCount == 2,
           "the sibling did not restore the prefix itself");
 }
 
-// A restoring start holds back only a later prompt it would still lead; one its first command ends,
-// or leaves cheaper, runs during the read.
-void testALaterPromptWaitsForARestoringPromptThatLeadsIt() {
+// A restoring start holds back only a later prompt it would still lead; one its first command ends runs meanwhile.
+TEST(ALaterPromptWaitsForARestoringPromptThatLeadsIt) {
   constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   // The rows the restoring prompt has past the 64 tokens on disk, the later prompt's, and whether the later one runs
   // during the read: beside 3000, 5200 rows leave 3152 after a command.
   for (const auto &[restoring, later, meanwhile] :
        {std::tuple{640u, 1500u, true}, {3000u, 3100u, true}, {3000u, 5200u, false}}) {
-    test::TestKvStorage storage(512, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor;
-    Events events;
-    engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-    guardReleases(storage, engine);
-    std::vector<uint32_t> prompt(64 + restoring);
-    std::iota(prompt.begin(), prompt.end(), 1);
-    publishDiskState(cache, prompt);
+    test::BareEngine bare(512, kDefaultLanes, {.maxContext = 102400});
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    std::vector<uint32_t> prompt = test::tokensFrom(1, 64 + restoring);
+    cacheUnderDiskState(cache, std::span(prompt).first(64));
     executor.restoreControl->ready = false;
     engine.submit(request(1, prompt));
-    std::vector<uint32_t> second(later);
-    std::iota(second.begin(), second.end(), 1u << 20);
+    std::vector<uint32_t> second = test::tokensFrom(1u << 20, later);
     engine.submit(request(2, second));
     double now = 1;
     for (; now <= 6; ++now)
@@ -1930,17 +1422,14 @@ void testALaterPromptWaitsForARestoringPromptThatLeadsIt() {
     executor.restoreControl->ready = true;
     // Whether the later prompt started while the restored one had more than its last command left.
     bool early = false;
-    tickUntil(
-        engine, now,
-        [&] {
-          if (std::ranges::count(events.startIds, 2u) == 0)
-            return false;
-          for (const ActiveRequestSnapshot &active : engine.snapshot().activeRequests)
-            early = early || (active.id == 1 && active.phase == Phase::Prefill &&
-                              active.promptTokens - active.promptProcessed > chunk);
-          return true;
-        },
-        "the later prompt did not start");
+    tickUntil(engine, now, "the later prompt did not start", [&] {
+      if (std::ranges::count(events.startIds, 2u) == 0)
+        return false;
+      for (const ActiveRequestSnapshot &active : engine.snapshot().activeRequests)
+        early = early || (active.id == 1 && active.phase == Phase::Prefill &&
+                          active.promptTokens - active.promptProcessed > chunk);
+      return true;
+    });
     runUntilIdle(engine);
     require((meanwhile || (!early && events.startIds.front() == 1)) && events.completedCount == 2 &&
                 events.failedCount == 0,
@@ -1951,40 +1440,22 @@ void testALaterPromptWaitsForARestoringPromptThatLeadsIt() {
 // The prefix of 64 tokens on the SSD, its two blocks and its state, nothing of it in memory.
 void prefixOnDisk(engine::Cache &cache, test::TestKvStorage &storage, test::TestKvTier &tier,
                   const std::vector<uint32_t> &prompt) {
-  cache.beginRequest(999);
-  require(cache.ensureTokens(999, 64).granted(), "fixture KV failed");
-  demoteState(cache, test::publishBlocks(cache, 999, prompt, 64));
-  cache.endRequest(999);
-  for (uint32_t written = 1; written <= 2; ++written) {
-    require(test::evictStep(cache).gave(), "KV block was not written");
-    tier.complete();
-    require(cache.pollTransfers(), "written block did not land");
-  }
-  require(test::releaseStep(cache).gave() && storage.allocatedPages() == 0 &&
-              cache.snapshot().kvTier.diskBlocks == 2,
+  cacheOnDisk(cache, tier, prompt);
+  require(test::releaseStep(cache).gave() && storage.allocatedPages() == 0 && cache.snapshot().kvTier.diskBlocks == 2,
           "the prefix did not move to disk whole");
 }
 
 // Two queued restores whose chains together exceed memory: the first takes the memory the second's chain held, and the
 // second restores its chain from the SSD once the first is done. Neither times out or starts cold.
-void testTwoQueuedRestoresBeyondMemoryBothResume() {
+TEST(TwoQueuedRestoresBeyondMemoryBothResume) {
   constexpr double kLimit = 400;
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
   test::TestKvTier tier;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400, .resourceWaitTimeoutMilliseconds = kLimit}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   executor.restoreControl->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400, .resourceWaitTimeoutMilliseconds = kLimit}), cache,
-                        executor, events);
-  guardReleases(storage, engine);
   const std::vector<uint32_t> first(65, 17), second(65, 23);
   prefixOnDisk(cache, storage, tier, first);
-  cache.beginRequest(998);
-  require(cache.ensureTokens(998, 64).granted(), "fixture KV failed");
-  demoteState(cache, test::publishBlocks(cache, 998, second, 64));
-  cache.endRequest(998);
+  cacheUnderDiskState(cache, second, 998);
   require(storage.allocatedPages() > 0 && cache.snapshot().kvTier.diskBlocks == 2,
           "the second chain is not in memory beside the first on the SSD");
   // One extent: the second's chain and a free page or two, short of the first's restore and its page.
@@ -2009,16 +1480,11 @@ void testTwoQueuedRestoresBeyondMemoryBothResume() {
 
 // A restore refused at one moment, alone and with nothing in flight, waits and retries as a queued start does, and
 // resumes from its prefix once memory comes.
-void testARestoreRefusedForAMomentWaitsAndResumes() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
+TEST(ARestoreRefusedForAMomentWaitsAndResumes) {
   test::TestKvTier tier;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   executor.restoreControl->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   const std::vector<uint32_t> prompt(65, 17);
   prefixOnDisk(cache, storage, tier, prompt);
   // No page until its second attempt.
@@ -2026,13 +1492,12 @@ void testARestoreRefusedForAMomentWaitsAndResumes() {
   executor.beginObserver = [&] { storage.growthBlocked = executor.beginAttempts < 2; };
   engine.submit(request(1, prompt));
   static_cast<void>(engine.tick(1));
-  require(events.starts.empty() && engine.resourceWaitSnapshot(1).memory == 1,
-          "the refused restore did not wait");
+  require(events.starts.empty() && engine.resourceWaitSnapshot(1).memory == 1, "the refused restore did not wait");
   double now = 2;
-  tickUntil(engine, now, [&] {
+  tickUntil(engine, now, "engine did not reach idle", [&] {
     tier.complete();
     return idle(engine);
-  }, "engine did not reach idle");
+  });
   require(events.starts.size() == 1 && events.starts[0] == 64 && !events.startsFound[0].lostState &&
               executor.beginAttempts == 2 && tier.restores == 2 && executor.prefillRows == 1 &&
               events.completedCount == 1 && events.failedCount == 0,
@@ -2041,25 +1506,12 @@ void testARestoreRefusedForAMomentWaitsAndResumes() {
 
 // A start whose restore is in flight when a later allocation of its attempt is refused waits for the reads, and its
 // next attempt resumes from its prefix.
-void testAStartWaitsWhileARestoreIsInFlight() {
-  test::TestKvStorage storage(128, 4096, 1);
-  KvPool pool(storage, 0);
+TEST(AStartWaitsWhileARestoreIsInFlight) {
   test::TestKvTier tier;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare({128, 4096, 1}, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   const std::vector<uint32_t> prompt(65, 17);
-  cache.beginRequest(999);
-  require(cache.ensureTokens(999, 64).granted(), "fixture KV failed");
-  demoteState(cache, test::publishBlocks(cache, 999, prompt, 64));
-  cache.endRequest(999);
-  for (uint32_t written = 1; written <= 2; ++written) {
-    require(test::evictStep(cache).gave(), "KV block was not written");
-    tier.complete();
-    require(cache.pollTransfers(), "written block did not land");
-  }
+  cacheOnDisk(cache, tier, prompt);
   static_cast<void>(cache.releaseEmptyExtents(false));
   require(storage.allocatedPages() == 0 && cache.snapshot().kvTier.diskBlocks == 2,
           "the prefix did not move to disk whole");
@@ -2072,20 +1524,19 @@ void testAStartWaitsWhileARestoreIsInFlight() {
   require(events.starts.empty() && tier.inFlight() == 2 && engine.resourceWaitSnapshot(1).memory == 1,
           "the start refused its first work's page did not wait with its restore in flight");
   double now = 2;
-  tickUntil(engine, now, [&] {
+  tickUntil(engine, now, "the request did not start", [&] {
     tier.complete();
     return !events.starts.empty();
-  }, "the request did not start");
+  });
   require(events.starts[0] == 64 && !events.startsFound[0].lostState,
           "a start gave up the prefix its restore in flight was reading");
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
+  tickUntilIdle(engine, now);
   require(events.completedCount == 1 && executor.prefillRows == 1 && tier.restores == 2,
           "the request did not finish from its restored prefix");
 }
 
-// A restore refused pages suspends a lower-priority lane when nothing is on its way back, and waits
-// without suspending when a write will free them.
-void testRefusedPrefixRestorePreemptsLowerResident() {
+// A restore refused pages suspends a lower-priority lane only when nothing is on its way back.
+TEST(RefusedPrefixRestorePreemptsLowerResident) {
   for (const bool written : {false, true}) {
     test::TestKvStorage storage(64, 4096, 1);
     KvPool pool(storage, 0);
@@ -2099,65 +1550,48 @@ void testRefusedPrefixRestorePreemptsLowerResident() {
     // The prefix's state is on disk and its two pages in memory. Beside it, another state on disk keeps the page of its
     // block, which a reclaim writes before it frees it.
     const std::vector<uint32_t> prompt(65, 17);
-    publishDiskState(cache, prompt);
+    cacheUnderDiskState(cache, prompt);
     if (written) {
-      cache.beginRequest(998);
-      require(cache.ensureTokens(998, 32).granted(), "fixture KV failed");
-      demoteState(cache, test::publishBlocks(cache, 998, std::vector<uint32_t>(33, 5), 32));
-      cache.endRequest(998);
+      cacheUnderDiskState(cache, std::vector<uint32_t>(33, 5), 998);
     }
     // The Background lane's three pages fill the engine's limit.
     storage.budgetPages = storage.allocatedPages() + 3;
-    auto background = request(1, std::vector<uint32_t>(65, 1));
-    background.priority = RequestPriority::Background;
-    background.maxNewTokens = 1000;
-    engine.submit(std::move(background));
+    engine.submit(request(1, std::vector<uint32_t>(65, 1), {.output = 1000, .priority = RequestPriority::Background}));
     double now = 1;
-    tickUntil(engine, now, [&] { return events.outputs.contains(1); },
-              "the Background lane did not decode");
+    tickUntil(engine, now, "the Background lane did not decode", [&] { return events.outputs.contains(1); });
     // Its state read from disk, the request needs a page beyond its prefix.
     engine.submit(request(2, prompt));
-    tickUntil(engine, now, [&] { return executor.beginAttempts == 2; },
-              "the request did not try to start");
+    tickUntil(engine, now, "the request did not try to start", [&] { return executor.beginAttempts == 2; });
     if (written) {
-      require(tier.demotions == 1 && engine.snapshot().prioritySuspensions == 0 &&
-                  executor.requests.at(1).resident,
+      require(tier.demotions == 1 && engine.snapshot().prioritySuspensions == 0 && executor.requests.at(1).resident,
               "a lane yielded memory on its way back");
       tier.complete();
     } else {
       require(engine.snapshot().prioritySuspensions == 1 && !executor.requests.at(1).resident,
               "the refused restore did not suspend the lower lane");
     }
-    tickUntil(engine, now, [&] { return executor.diskReads == 1; },
-              "the request was not admitted into its restore");
+    tickUntil(engine, now, "the request was not admitted into its restore", [&] { return executor.diskReads == 1; });
     require(executor.beginAttempts == 3, "the request did not start at its next attempt");
     executor.restoreControl->ready = true;
-    tickUntil(engine, now, [&] { return events.startIds.back() == 2; },
-              "the restored request did not start");
-    require(events.starts.back() == 64 &&
-                engine.snapshot().prioritySuspensions == (written ? 0U : 1U),
+    tickUntil(engine, now, "the restored request did not start", [&] { return events.startIds.back() == 2; });
+    require(events.starts.back() == 64 && engine.snapshot().prioritySuspensions == (written ? 0U : 1U),
             "the request did not start from its restored prefix");
     for (uint64_t id : {1, 2})
       engine.cancel(id, 0.0);
-    tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
+    tickUntilIdle(engine, now);
     require(events.failedCount == 0, "a request failed");
   }
 }
 
 // A request reading its prefix from disk counts as restoring, not as waiting for memory.
-void testRestoringRequestIsNotWaitingForMemory() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
+TEST(RestoringRequestIsNotWaitingForMemory) {
   bool hostRefuses = true;
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400});
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
   executor.beginGrowthBlocked = [&] { return hostRefuses; };
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   const std::vector<uint32_t> prompt(65, 17);
-  publishDiskState(cache, prompt);
+  cacheUnderDiskState(cache, prompt);
   engine.submit(request(1, prompt));
   static_cast<void>(engine.tick(1));
   require(engine.resourceWaitSnapshot(1).memory == 1, "the host's refusal did not wait for memory");
@@ -2168,23 +1602,17 @@ void testRestoringRequestIsNotWaitingForMemory() {
   require(executor.diskReads == 1 && restoring.restoring == 1 && restoring.memory == 0,
           "a request reading its prefix from disk was counted as waiting for memory");
   executor.restoreControl->ready = true;
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
-  require(events.completedCount == 1 && executor.restored == 64 &&
-              engine.resourceWaitSnapshot(now).restoring == 0,
+  tickUntilIdle(engine, now);
+  require(events.completedCount == 1 && executor.restored == 64 && engine.resourceWaitSnapshot(now).restoring == 0,
           "the restored request did not finish");
 }
 
 // A cancelled disk prefix restore stops its queued reads and keeps the disk pages for a retry.
-void testCancelledDiskPrefixStopsQueuedReads() {
-  test::TestKvStorage storage(128, 4096, 4);
-  KvPool pool(storage, 0);
+TEST(CancelledDiskPrefixStopsQueuedReads) {
   test::TestKvTier tier;
+  test::BareEngine bare(128, kDefaultLanes, {.maxContext = 102400}, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
   tier.transferLimit = 1;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, executor, events);
-  guardReleases(storage, engine);
   const std::vector<uint32_t> prompt(129, 17);
   cache.beginRequest(999);
   require(cache.ensureTokens(999, 128).granted(), "fixture KV failed");
@@ -2192,15 +1620,13 @@ void testCancelledDiskPrefixStopsQueuedReads() {
   demoteState(cache, block);
   cache.endRequest(999);
   for (int page = 0; page < 4; ++page) {
-    require(test::evictStep(cache).gave(),
-            "fixture KV did not demote");
+    require(test::evictStep(cache).gave(), "fixture KV did not demote");
     tier.complete();
     static_cast<void>(cache.pollTransfers());
   }
   engine.submit(request(1, prompt));
   static_cast<void>(engine.tick(1));
-  require(tier.restores == 1 && executor.diskReads == 1,
-          "restore did not start within the tier's limit");
+  require(tier.restores == 1 && executor.diskReads == 1, "restore did not start within the tier's limit");
   engine.cancel(1, 0.0);
   executor.restoreControl->ready = true;
   static_cast<void>(engine.tick(2));
@@ -2209,12 +1635,10 @@ void testCancelledDiskPrefixStopsQueuedReads() {
     static_cast<void>(engine.tick(tick));
   }
   const auto stats = cache.snapshot();
-  require(tier.restores == 1 && !tier.inFlight() && idle(engine) &&
-              stats.stateCache.pinned == 0 && stats.activeRequests == 0 &&
-              executor.requests.empty() && !events.outputs.contains(1),
+  require(tier.restores == 1 && !tier.inFlight() && idle(engine) && stats.stateCache.pinned == 0 &&
+              stats.activeRequests == 0 && executor.requests.empty() && !events.outputs.contains(1),
           "cancelled prefix read unused pages or retained active resources");
-  require(stats.kvTier.diskBlocks == 4 && stats.pool.pagesPrefix == 1,
-          "cancellation destroyed reusable disk pages");
+  require(stats.kvTier.diskBlocks == 4 && stats.pool.pagesPrefix == 1, "cancellation destroyed reusable disk pages");
   executor.restoreControl = std::make_shared<RestoreControl>();
   executor.restoreControl->ready = true;
   engine.submit(request(2, prompt));
@@ -2222,31 +1646,21 @@ void testCancelledDiskPrefixStopsQueuedReads() {
     tier.complete();
     static_cast<void>(engine.tick(tick));
   }
-  require(tier.restores == 4 && executor.restored == 128 &&
-              events.outputs.contains(2) && events.failedCount == 0 &&
+  require(tier.restores == 4 && executor.restored == 128 && events.outputs.contains(2) && events.failedCount == 0 &&
               cache.snapshot().activeRequests == 0,
           "retry did not reuse the cancelled request's disk prefix");
 }
 
-// A start refused pages on their way back keeps its claim waiting for the wait limit from its first
-// pending refusal, and no longer.
-void testAPendingRefusalHoldsItsClaimForTheWaitLimit() {
-  test::TestKvStorage storage(16, 4096, 4);
-  KvPool pool(storage, 0);
+// A start refused pages on their way back keeps its claim waiting for the wait limit and no longer.
+TEST(APendingRefusalHoldsItsClaimForTheWaitLimit) {
   test::TestKvTier tier;
-  tier.transferLimit = 8;
-  tier.capacity = 8;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
   const EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare(16, kDefaultLanes, config, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(8, 8);
   cacheBlocksUnderDiskStates(cache, 6);
   storage.growthBlocked = true;
-  EngineRequest start = request(1, std::vector<uint32_t>(161, 7));
-  start.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(start));
+  engine.submit(request(1, std::vector<uint32_t>(161, 7), {.deadline = 1e9}));
   static_cast<void>(engine.tick(1));
   require(tier.demotions == 3 && config.governor->ledger().claimWaiting(),
           "the start refused pages on their way back did not wait on its claim");
@@ -2259,31 +1673,20 @@ void testAPendingRefusalHoldsItsClaimForTheWaitLimit() {
 }
 
 // A retry past the wait limit holds no room again, though another lane's end renewed its deadline.
-void testARetryPastTheWaitLimitHoldsNothing() {
-  test::TestKvStorage storage(16, 4096, 4);
-  KvPool pool(storage, 0);
+TEST(ARetryPastTheWaitLimitHoldsNothing) {
   test::TestKvTier tier;
-  tier.transferLimit = 8;
-  tier.capacity = 8;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
   const EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare(16, kDefaultLanes, config, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(8, 8);
   cacheBlocksUnderDiskStates(cache, 6);
   storage.growthBlocked = true;
-  EngineRequest lane = request(1, std::vector<uint32_t>(161, 7));
-  lane.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(lane));
+  engine.submit(request(1, std::vector<uint32_t>(161, 7), {.deadline = 1e9}));
   static_cast<void>(engine.tick(1));
   require(tier.demotions == 3 && config.governor->ledger().claimWaiting(),
           "the lane refused pages on their way back did not wait on its claim");
-  // The demotions never land. Another lane starts and ends before the
-  // limit, which renews the waiting lane's deadline at its next refusal.
-  EngineRequest other = request(2, std::vector<uint32_t>(1, 3));
-  other.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(other));
+  // The demotions never land; another lane that starts and ends renews the waiting lane's deadline.
+  engine.submit(request(2, std::vector<uint32_t>(1, 3), {.deadline = 1e9}));
   static_cast<void>(engine.tick(29'000));
   engine.cancel(2, 0.0);
   static_cast<void>(engine.tick(29'001));
@@ -2294,47 +1697,31 @@ void testARetryPastTheWaitLimitHoldsNothing() {
 }
 
 // A start queued for scheduling between refusals keeps its first refusal's time, which bounds its claim.
-void testAStartQueuedBetweenRefusalsHoldsFromTheFirst() {
-  test::TestKvStorage storage(32, 4096, 4);
-  KvPool pool(storage, 0);
+TEST(AStartQueuedBetweenRefusalsHoldsFromTheFirst) {
   test::TestKvTier tier;
-  tier.transferLimit = 8;
-  tier.capacity = 16;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
   const EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
-  // The chain the start restores, on disk, and cached blocks whose eviction
-  // starts demotions; no free page, no extent more.
+  test::BareEngine bare(32, kDefaultLanes, config, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(16, 8);
+  // The chain to restore is on disk, cached blocks need demotions to go, and no page or extent is left.
   const std::vector<uint32_t> prompt(129, 17);
-  cache.beginRequest(999);
-  require(cache.ensureTokens(999, 128).granted(), "fixture KV failed");
-  demoteState(cache, test::publishBlocks(cache, 999, prompt, 128));
-  cache.endRequest(999);
+  cacheUnderDiskState(cache, prompt);
   for (int page = 0; page < 4; ++page) {
-    require(test::evictStep(cache).gave(),
-            "fixture KV did not demote");
+    require(test::evictStep(cache).gave(), "fixture KV did not demote");
     tier.complete();
     static_cast<void>(cache.pollTransfers());
   }
   cacheBlocksUnderDiskStates(cache, 6);
   storage.growthBlocked = true;
   const KvPageAcquisition held = pool.acquirePages(pool.freePageCount());
-  EngineRequest start = request(1, prompt);
-  start.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(start));
+  engine.submit(request(1, prompt, {.deadline = 1e9}));
   static_cast<void>(engine.tick(1));
   require(held.granted() && tier.demotions != 0 && config.governor->ledger().claimWaiting() &&
               !engine.snapshot().activeRequests.empty() &&
               engine.snapshot().activeRequests.front().phase == Phase::WaitingResources,
           "the start was not refused the pages of its chain while demotions are in flight");
   // A Foreground lane starts, and the start waits for scheduling below it until it ends; then it is refused again.
-  EngineRequest foreground = request(2, std::vector<uint32_t>(1, 3));
-  foreground.priority = RequestPriority::Foreground;
-  foreground.deadlineMilliseconds = 1e9;
-  engine.submit(std::move(foreground));
+  engine.submit(request(2, std::vector<uint32_t>(1, 3), {.deadline = 1e9, .priority = RequestPriority::Foreground}));
   static_cast<void>(engine.tick(2));
   static_cast<void>(engine.tick(4'999));
   engine.cancel(2, 0.0);
@@ -2345,14 +1732,13 @@ void testAStartQueuedBetweenRefusalsHoldsFromTheFirst() {
 }
 
 // A burst of completions has every point copied as it falls due, and delays no decode command.
-void testACompletionBurstIsCopiedWithoutDelayingDecode() {
+TEST(ACompletionBurstIsCopiedWithoutDelayingDecode) {
   test::EngineHarness harness(
       {.pages = 256,
        .tier = test::TierOptions{.capacity = 256, .transferLimit = 4, .bytesPerMillisecond = 1.0, .persistent = true},
        .memory = test::FakeMemory::Config{},
        .timing = &test::kM6FlashNextQ2});
-  harness.model.keptTier = std::make_shared<OffloadControl>();
-  harness.model.keptTier->ready = true;
+  harness.model.keptTier = OffloadControl::landing();
   harness.model.decodeFinishes = false;
   EngineRequest decoding = harness.request(1, std::vector<uint32_t>(65, 1));
   decoding.maxNewTokens = 100'000;
@@ -2360,12 +1746,11 @@ void testACompletionBurstIsCopiedWithoutDelayingDecode() {
   harness.engine.submit(std::move(decoding));
   // A prompt too short to be copied behind, cached with its replay point at 1024; the burst's prompts go on from it
   // past 2048 tokens, so that each point falls due as it is published.
-  std::vector<uint32_t> shared(1036);
-  std::iota(shared.begin(), shared.end(), 10'000);
+  std::vector<uint32_t> shared = test::tokensFrom(10'000, 1036);
   EngineRequest first = harness.request(2, shared);
   first.deadlineMilliseconds = 1e9;
   harness.engine.submit(std::move(first));
-  harness.runUntil([&] { return harness.events.usage.contains(2); }, "the first prompt did not finish");
+  harness.runUntil("the first prompt did not finish", [&] { return harness.events.usage.contains(2); });
   for (uint32_t id = 3; id <= 5; ++id) {
     std::vector<uint32_t> prompt(shared.begin(), shared.begin() + 1024);
     for (uint32_t token = 0; token < 1084; ++token)
@@ -2375,11 +1760,9 @@ void testACompletionBurstIsCopiedWithoutDelayingDecode() {
     ending.deadlineMilliseconds = 1e9;
     harness.engine.submit(std::move(ending));
   }
-  harness.runUntil(
-      [&] {
-        return harness.events.completedCount == 4 && harness.engine.snapshot().writeBehind.durable == 3;
-      },
-      "the burst's points were not all copied behind it");
+  harness.runUntil("the burst's points were not all copied behind it", [&] {
+    return harness.events.completedCount == 4 && harness.engine.snapshot().writeBehind.durable == 3;
+  });
   const std::vector<test::EngineHarness::Command> &commands = harness.commands();
   for (size_t index = 1; index < commands.size(); ++index)
     require(commands[index].startMilliseconds ==
@@ -2391,8 +1774,7 @@ void testACompletionBurstIsCopiedWithoutDelayingDecode() {
   harness.runUntilIdle();
 }
 
-// The SSD cache's state staging as the model holds it: one state's buffer, held while the tier's write budget admits
-// cache writes.
+// The SSD cache's state staging: one state's buffer, held while the tier's write budget admits writes.
 class BudgetedStaging final : public model::ElasticPool {
 public:
   BudgetedStaging(test::FakeMemory &memory, std::shared_ptr<const model::DiskBudget> budget)
@@ -2424,7 +1806,7 @@ public:
     return result;
   }
 
-  static constexpr uint64_t kBytes = 64;  // a fake state's (test::State)
+  static constexpr uint64_t kBytes = 64; // a fake state's (test::State)
   bool held = true;
 
 private:
@@ -2434,7 +1816,7 @@ private:
 
 // Once the write budget is spent the state staging goes back and the engine keeps the states it keeps with no tier;
 // when the budget reopens the staging comes back, its room taken by use.
-void testASpentWriteBudgetCostsStateMemoryNothing() {
+TEST(ASpentWriteBudgetCostsStateMemoryNothing) {
   const auto keptStates = [](bool tiered, uint32_t untiered) {
     test::GovernedHost host;
     test::TestKvStorage storage(1024, 16, 4);
@@ -2454,10 +1836,8 @@ void testASpentWriteBudgetCostsStateMemoryNothing() {
     guardReleases(storage, engine);
     double now = 1;
     const auto turn = [&](uint64_t id, uint32_t tokens, uint32_t word) {
-      EngineRequest value = request(id, std::vector<uint32_t>(tokens, word));
-      value.deadlineMilliseconds = 1e9;
-      engine.submit(std::move(value));
-      tickUntil(engine, now, [&] { return idle(engine); }, "a turn did not end");
+      engine.submit(request(id, std::vector<uint32_t>(tokens, word), {.deadline = 1e9}));
+      tickUntilIdle(engine, now);
     };
     turn(1, 65, 1);
     turn(2, 65, 2);
@@ -2473,22 +1853,21 @@ void testASpentWriteBudgetCostsStateMemoryNothing() {
     require(engine.snapshot().replayStatePublicationFailures == 0 && events.completedCount == 3,
             std::string("a turn's state capture fell short ") +
                 (tiered ? "while the write budget was spent" : "with no tier") + ": " +
-                std::to_string(engine.snapshot().replayStatePublicationFailures) + " short, " +
-                std::to_string(kept) + " states kept");
+                std::to_string(engine.snapshot().replayStatePublicationFailures) + " short, " + std::to_string(kept) +
+                " states kept");
     if (!tiered)
       return kept;
     require(kept == untiered, "a spent write budget kept " + std::to_string(kept) + " states where no tier keeps " +
                                   std::to_string(untiered));
-    // The budget reopens. Growth takes the staging back by use, the state used longest ago, and the cache takes
-    // writes again: the second conversation's next turn starts over, the first resumes from its newest point.
+    // The budget reopens. Growth takes the staging back by use, the state used longest ago, and the cache takes writes
+    // again: the second conversation's next turn starts over, the first resumes from its newest point.
     writes.refill();
     now += 1000.0 * kRegrowQuietSeconds;
     static_cast<void>(host.governor.controlPass(now));
     require(staging->held && cache.takesCacheWrites(), "the staging did not come back once the budget reopened");
     turn(4, 65, 2);
     turn(5, 129, 1);
-    require(events.starts.size() == 5 && events.starts[3] == 0 && events.starts[4] == 128 &&
-                events.failedCount == 0,
+    require(events.starts.size() == 5 && events.starts[3] == 0 && events.starts[4] == 128 && events.failedCount == 0,
             "taking the staging back took other than the state used longest ago: turns resumed at " +
                 std::to_string(events.starts.size() > 3 ? events.starts[3] : 0) + " and " +
                 std::to_string(events.starts.size() > 4 ? events.starts[4] : 0));
@@ -2499,26 +1878,19 @@ void testASpentWriteBudgetCostsStateMemoryNothing() {
 
 // The state at a prompt's head is queued behind its request beside its replay point, though the conversation went on
 // from it; a persistent tier copies both.
-void testKeptHeadsAreWrittenBehind() {
+TEST(KeptHeadsAreWrittenBehind) {
   for (const bool persistent : {true, false}) {
-    test::TestKvStorage storage{1024, 4096, 4};
-    KvPool pool{storage, 0};
     test::TestKvTier tier(persistent);
-    tier.transferLimit = 64;
-    tier.capacity = 512;
-    engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-    Executor executor;
-    executor.keptTier = std::make_shared<OffloadControl>();
-    executor.keptTier->ready = true;
-    Events events;
     const EngineConfig config = test::engineConfig({.maxContext = 102400});
-    engine::Engine engine(config, cache, executor, events);
-    guardReleases(storage, engine);
+    test::BareEngine bare(1024, kDefaultLanes, config, &tier);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    tier.hold(512, 64);
+    executor.keptTier = OffloadControl::landing();
     EngineRequest headed = request(1, std::vector<uint32_t>(6000, 7));
     headed.headTokens = 3000;
     engine.submit(std::move(headed));
     double now = 1;
-    tickUntil(engine, now, [&] { return idle(engine); }, "the request did not finish");
+    tickUntilIdle(engine, now);
     require(engine.snapshot().writeBehind.waiting == 2, "the head was not queued beside the replay point");
     if (!persistent)
       continue;
@@ -2539,26 +1911,19 @@ uint64_t stateAtDepth(engine::Cache &cache, const std::vector<uint32_t> &tokens,
 
 // The checkpoint a head's state keeps below it is a checkpoint still: a persistent tier copies the head alone. The
 // replay point, less than WriteBehind::kMinimumTokens deeper, waits for a clean stop.
-void testAHeadsKeptCheckpointIsNotWrittenBehind() {
-  test::TestKvStorage storage{1024, 4096, 4};
-  KvPool pool{storage, 0};
+TEST(AHeadsKeptCheckpointIsNotWrittenBehind) {
   test::TestKvTier tier(true);
-  tier.transferLimit = 64;
-  tier.capacity = 1024;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  executor.keptTier = std::make_shared<OffloadControl>();
-  executor.keptTier->ready = true;
-  Events events;
   const EngineConfig config = test::engineConfig({.maxContext = 102400});
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
+  test::BareEngine bare(1024, kDefaultLanes, config, &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(1024, 64);
+  executor.keptTier = OffloadControl::landing();
   const std::vector<uint32_t> prompt(14000, 7);
   EngineRequest headed = request(1, prompt);
   headed.headTokens = 13000;
   engine.submit(std::move(headed));
   double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the request did not finish");
+  tickUntilIdle(engine, now);
   const uint32_t head = 13000 / engine::KvCache::pageTokens * engine::KvCache::pageTokens;
   uint32_t kept = 0;
   for (uint32_t depth = head - engine::KvCache::pageTokens; depth > 0 && !kept; depth -= engine::KvCache::pageTokens)
@@ -2577,59 +1942,3 @@ void testAHeadsKeptCheckpointIsNotWrittenBehind() {
 }
 
 } // namespace
-
-std::span<const test::TestCase> diskTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testAPendingRefusalHoldsItsClaimForTheWaitLimit", testAPendingRefusalHoldsItsClaimForTheWaitLimit},
-      {"testARetryPastTheWaitLimitHoldsNothing", testARetryPastTheWaitLimitHoldsNothing},
-      {"testKeptHeadsAreWrittenBehind", testKeptHeadsAreWrittenBehind},
-      {"testASpentWriteBudgetCostsStateMemoryNothing", testASpentWriteBudgetCostsStateMemoryNothing},
-      {"testAHeadsKeptCheckpointIsNotWrittenBehind", testAHeadsKeptCheckpointIsNotWrittenBehind},
-      {"testAStartQueuedBetweenRefusalsHoldsFromTheFirst", testAStartQueuedBetweenRefusalsHoldsFromTheFirst},
-      {"testDiskKvPrefixIsRestoredBeforeTheLaneRuns", testDiskKvPrefixIsRestoredBeforeTheLaneRuns},
-      {"testARestoreRefusedForAMomentWaitsAndResumes", testARestoreRefusedForAMomentWaitsAndResumes},
-      {"testTwoQueuedRestoresBeyondMemoryBothResume", testTwoQueuedRestoresBeyondMemoryBothResume},
-      {"testAStartWaitsWhileARestoreIsInFlight", testAStartWaitsWhileARestoreIsInFlight},
-      {"testRefusedPrefixRestorePreemptsLowerResident", testRefusedPrefixRestorePreemptsLowerResident},
-      {"testRestoringRequestIsNotWaitingForMemory", testRestoringRequestIsNotWaitingForMemory},
-      {"testSharedPrefillWaitsForARestoringProducer", testSharedPrefillWaitsForARestoringProducer},
-      {"testCancelledRestoringProducerReleasesItsWaiter", testCancelledRestoringProducerReleasesItsWaiter},
-      {"testALaterPromptWaitsForARestoringPromptThatLeadsIt", testALaterPromptWaitsForARestoringPromptThatLeadsIt},
-      {"testCancelledDiskPrefixStopsQueuedReads", testCancelledDiskPrefixStopsQueuedReads},
-      {"testFailedDiskRestoreKeepsShallowerState", testFailedDiskRestoreKeepsShallowerState},
-      {"testStartsSayWhyTheirReuseStopped", testStartsSayWhyTheirReuseStopped},
-      {"testRepeatedDiskHitPromotesToMemory", testRepeatedDiskHitPromotesToMemory},
-      {"testGrowthWaitsForTheStateWriteInFlight", testGrowthWaitsForTheStateWriteInFlight},
-      {"testPageShortfallDemotesInBulk", testPageShortfallDemotesInBulk},
-      {"testWaitingLaneAlwaysNamesAWakeup", testWaitingLaneAlwaysNamesAWakeup},
-      {"testReplayPointsAreWrittenBehind", testReplayPointsAreWrittenBehind},
-      {"testReplyStateLeavesTheReplayPointWrittenBehind", testReplyStateLeavesTheReplayPointWrittenBehind},
-      {"testFinishedConversationsLeaveAtOnce", testFinishedConversationsLeaveAtOnce},
-      {"testCopiesAheadWaitForALaneRefusedBesideOthers", testCopiesAheadWaitForALaneRefusedBesideOthers},
-      {"testCopiesAheadWaitNoLongerThanTheWaitsLimit", testCopiesAheadWaitNoLongerThanTheWaitsLimit},
-      {"testCopiesAheadDoNotWaitForALaneBelowThePriorityThatRuns",
-       testCopiesAheadDoNotWaitForALaneBelowThePriorityThatRuns},
-      {"testARefusalAfterProgressRestartsTheWaitLimit", testARefusalAfterProgressRestartsTheWaitLimit},
-      {"testCopiesAheadDoNotWaitForARequestHeldBehindARefusal", testCopiesAheadDoNotWaitForARequestHeldBehindARefusal},
-      {"testCopiesAheadWaitForALaneRefusedDuringARecovery", testCopiesAheadWaitForALaneRefusedDuringARecovery},
-      {"testCopiesAheadDoNotWaitForARequestARecoveryLeavesUntried",
-       testCopiesAheadDoNotWaitForARequestARecoveryLeavesUntried},
-      {"testWaitingPlanDoesNotIdleRunnableLanes", testWaitingPlanDoesNotIdleRunnableLanes},
-      {"testNothingInFlightIsNotPending", testNothingInFlightIsNotPending},
-      {"testKvGrowthProceedsThroughDemotion", testKvGrowthProceedsThroughDemotion},
-      {"testAsyncRestoreLifecycle", testAsyncRestoreLifecycle},
-      {"testStopWhileRestoringFinishesAfterTheRestore", testStopWhileRestoringFinishesAfterTheRestore},
-      {"testDiskHitWithNoActiveMemory", testDiskHitWithNoActiveMemory},
-      {"testABatchRefusalOfNothingOnItsWayBackHoldsNoOne", testABatchRefusalOfNothingOnItsWayBackHoldsNoOne},
-      {"testAStartRefusedMemoryNothingReturnsIsAWaitingClaim", testAStartRefusedMemoryNothingReturnsIsAWaitingClaim},
-      {"testStateWithoutACacheSlotGoesToDisk", testStateWithoutACacheSlotGoesToDisk},
-      {"testStateAlreadyOnDiskIsDeduplicated", testStateAlreadyOnDiskIsDeduplicated},
-      {"testCancelledPrefillRecoversFromItsDiskCheckpoint", testCancelledPrefillRecoversFromItsDiskCheckpoint},
-      {"testFailedFinalStateKeepsTheDiskCheckpoint", testFailedFinalStateKeepsTheDiskCheckpoint},
-      {"testDiskCheckpointStaysUntilItsSuccessorIsPublished", testDiskCheckpointStaysUntilItsSuccessorIsPublished},
-      {"testNoCheckpointWithinAChunkOfTheReplayBoundary", testNoCheckpointWithinAChunkOfTheReplayBoundary},
-      {"testSkippedCheckpointKeepsPreviousRecoveryPoint", testSkippedCheckpointKeepsPreviousRecoveryPoint},
-      {"testACompletionBurstIsCopiedWithoutDelayingDecode", testACompletionBurstIsCopiedWithoutDelayingDecode},
-  };
-  return kTests;
-}

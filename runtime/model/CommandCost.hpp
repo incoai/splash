@@ -79,7 +79,6 @@ struct CommandWork final {
 struct CommandSample final {
   CommandWork work;                       // realized, not expected
   double wallMilliseconds = 0.0;
-  double imageEncodeMilliseconds = 0.0;   // the encode command ahead of a prefill
   bool representative = true;             // false when the completion added work of its own
 };
 

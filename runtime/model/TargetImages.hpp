@@ -11,6 +11,7 @@
 #include "model/WeightImages.hpp"
 #include "ops/KernelCalibration.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <span>
@@ -44,39 +45,33 @@ public:
   }
   [[nodiscard]] WeightFile head() { return open(layers_); }
   [[nodiscard]] WeightFile embedding() { return open(layers_ + 1); }
-  // Refused when its rows stream.
-  [[nodiscard]] WeightFile table() {
-    const gguf::Image *plan = tablePlan();
-    if (!plan) throw WeightStoreError("the target has no table");
-    if (plan->streamedRows) throw WeightStoreError("the target's table streams");
-    return open(layers_ + 2);
-  }
-  // A block per MoE layer, none for the leading dense layers.
+  [[nodiscard]] WeightFile table() { return open(layers_ + 2); }
+  // A block per MoE layer.
   [[nodiscard]] bool streamsExperts() const noexcept { return experts_.memoryBytes != 0; }
   [[nodiscard]] const ExpertStoreOptions &expertStoreOptions() const noexcept { return experts_; }
   [[nodiscard]] StreamedBlocks streamedExperts() const {
-    const std::span layers = std::span(*images_).first(layers_);
-    return {gguf::streamedExperts(layers.subspan(firstMoeLayer_)), images_, {checkUnchanged_}};
+    return {gguf::streamedExperts(std::span(*images_).first(layers_)), images_, {checkUnchanged_}};
   }
 
 protected:
   // `images` is planned once constructed; `checkUnchanged` finds its sources unwritten since. It
   // begins with `layerImages` layer images.
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
-               std::function<void()> checkUnchanged, uint32_t layerImages, uint32_t firstMoeLayer,
+               std::function<void()> checkUnchanged, uint32_t layerImages,
                SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
-        checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), firstMoeLayer_(firstMoeLayer),
-        table_(std::move(table)), experts_(experts), weights_(weights) {}
+        checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), table_(std::move(table)),
+        experts_(experts), weights_(weights) {}
   ~TargetImages() = default;
 
   [[nodiscard]] gguf::PlanOptions planOptions() const noexcept {
     return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0, .weights = weights_};
   }
-  // Null for a family without a table.
+  // The table whose rows stream; null for none.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {
-    const size_t index = layers_ + 2;
-    return index < images_->size() ? &(*images_)[index] : nullptr;
+    const auto found =
+        std::ranges::find_if(*images_, [](const gguf::Image &image) { return image.streamedRows.has_value(); });
+    return found == images_->end() ? nullptr : &*found;
   }
   [[nodiscard]] const SparseRowStoreOptions &tableOptions() const noexcept { return table_; }
   // `planes`: every row is built from a quantized tensor's planes.
@@ -88,7 +83,10 @@ protected:
   }
 
 private:
+  // Refused where the target has no such image or its rows stream.
   [[nodiscard]] WeightFile open(size_t index) {
+    if (index >= images_->size()) throw WeightStoreError("the target has no table");
+    if ((*images_)[index].streamedRows) throw WeightStoreError("the target's table streams");
     return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_);
   }
 
@@ -96,7 +94,7 @@ private:
   WeightImages &weightImages_;
   std::shared_ptr<std::vector<gguf::Image>> images_;
   std::function<void()> checkUnchanged_;
-  uint32_t layers_ = 0, firstMoeLayer_ = 0;
+  uint32_t layers_ = 0;
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;

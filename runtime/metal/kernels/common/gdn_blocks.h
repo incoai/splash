@@ -208,7 +208,7 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
     });
     // R = V - A M, then [U | O1] = R [C | Y]. A row's residuals share a scale, which loses only the last bits of small
     // ones beside a large one. A value that is not finite spoils its row's outputs from the block's first token on.
-    const float4 decay = *reinterpret_cast<device const float4 *>(solutions->decay + at.x);
+    const float4 key_decay = *reinterpret_cast<device const float4 *>(solutions->decays + 2 * at.x);
     float4 outputs[2], updates[2];
     float2 unit;
     {
@@ -220,7 +220,7 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
 #pragma clang loop unroll(full)
         for (ushort r = 0; r < 2; ++r) {
           const float4 value = values(r);
-          residual[r] = fma(-decay * inverse[r], gdn_four(sums, 4 * r), value);
+          residual[r] = fma(-key_decay * inverse[r], gdn_four(sums, 4 * r), value);
           outputs[r] = gdn_four(sums, 8 + 4 * r) * inverse[r];
         }
       } else {
@@ -238,7 +238,7 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
         for (ushort r = 0; r < 2; ++r) {
-          residual[r] = fma(-decay, memory[r] + other[r], r == part ? value : other[4]);
+          residual[r] = fma(-key_decay, memory[r] + other[r], r == part ? value : other[4]);
           outputs[r] += other[2 + r];
         }
       }
@@ -259,13 +259,15 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
       update.run(residual_low, rows_high, solved);
       update.run(residual_high, rows_low, solved);
       update.run(residual_high, rows_high, solved);
+      // The queries' decays are read only here: held across the products they cost the halved scan 7%.
       const float4 update_unit = *reinterpret_cast<device const float4 *>(solutions->inverse + at.x),
-                   output_unit = *reinterpret_cast<device const float4 *>(solutions->inverse + Block + at.x);
+                   output_unit = *reinterpret_cast<device const float4 *>(solutions->inverse + Block + at.x),
+                   query_decay = *reinterpret_cast<device const float4 *>(solutions->decays + 2 * at.x + 4);
       // One unit at a time: their product may underflow where the sums' does not.
 #pragma clang loop unroll(full)
       for (ushort r = 0; r < 2; ++r) {
         updates[r] = gdn_four(solved, 4 * r) * update_unit * unit[r];
-        outputs[r] = fma(decay, outputs[r], gdn_four(solved, 8 + 4 * r) * output_unit * unit[r]);
+        outputs[r] = fma(query_decay, outputs[r], gdn_four(solved, 8 + 4 * r) * output_unit * unit[r]);
 #pragma clang loop unroll(full)
         for (ushort i = 0; i < 4; ++i)
           if (ushort(r - part) < Own && first + at.x + i < rows.tokens)

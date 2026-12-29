@@ -53,19 +53,32 @@ private struct ServerSections: View {
             // A model its check for updates is giving its tower or draft says so in the download's row.
             let awaitingVision = state.awaitingVision.filter { $0.id != state.installer.model }
             let awaitingDraft = state.awaitingDraft.filter { $0.id != state.installer.model }
+            let plainCacheDeleted = state.server.plainCacheDeleted ?? 0
             if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
-                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
+                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty
+                || plainCacheDeleted > 0 || state.shellCutShort {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
                                   message: "The Keychain says: \(problem) Allow Splash to use it, then try again.",
                                   action: ("Try Again", state.retryKey))
                     }
+                    if state.shellCutShort {
+                        NoticeRow(title: "Splash couldn’t read your login shell’s settings",
+                                  message: "It took longer than \(Runtime.shellLimit.components.seconds) seconds to start. Splash uses its default folders, "
+                                      + "and no Hugging Face token or proxy the shell sets. To try again, quit Splash and open it again.",
+                                  dismiss: { state.shellCutShort = false })
+                    }
                     if case .failed(let message) = state.server.phase, let model = state.server.model {
                         // Offers what its failure says would help.
                         NoticeRow(title: "\(state.displayName(of: model)) ran into a problem", message: message,
                                   log: .server, dismiss: state.server.dismissFailure,
                                   action: state.server.remedy.map { remedy in (remedy.title, { state.retry(model, with: remedy) }) })
+                    }
+                    if plainCacheDeleted > 0 {
+                        NoticeRow(quietSymbol: "lock", title: "Splash deleted \(Format.size(plainCacheDeleted)) of old SSD cache",
+                                  message: "Earlier versions kept it unencrypted. Your chats and models are untouched. The next reply in a long chat takes longer once.",
+                                  dismiss: state.server.dismissPlainCacheDeleted)
                     }
                     if warming { WarmupRow() }
                     if let failure = state.installer.failure {

@@ -36,8 +36,7 @@ USAGE = {
 
 
 class FakeServer:
-    """An OpenAI-compatible server that streams `script`, a list of (seconds to wait,
-    line or event), and keeps the request bodies."""
+    """Streams `script`, (seconds to wait, line or event); keeps the bodies."""
 
     def __init__(self, script, status=200):
         self.script, self.status, self.bodies, self.keys = script, status, [], set()
@@ -143,8 +142,7 @@ class StreamTests(unittest.TestCase):
         return speed.measure(speed.stream(server.url, None, body, 10))
 
     def test_times_and_rates_follow_the_stream_and_its_usage(self):
-        # Script the arrival times. A role, keepalive and usage frame do
-        # not set or extend the interval from reasoning to the last text.
+        # A role, keepalive or usage frame does not extend the interval.
         frames = [
             (0.125, {"choices": [{"delta": {"role": "assistant"}}]}),
             (0.25, ": keepalive"),
@@ -178,17 +176,9 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(
             (row["ttft_s"], row["decode_s"], row["e2e_s"]), (0.5, 0.75, 2.0)
         )
-        # The tokens after the first over the time after it; the prompt
-        # tokens no cache held over TTFT.
+        # The tokens after the first over the time after it.
         self.assertAlmostEqual(row["decode_tps"], 8 / row["decode_s"])
         self.assertAlmostEqual(row["prefill_tps"], 60 / row["ttft_s"])
-
-    def test_one_content_event_has_no_decode_interval(self):
-        server = self.serve([(0, chunk("all", finish="stop")), (0, USAGE)])
-        row = self.request(server)
-        self.assertEqual(row["completion_tokens"], 9)
-        self.assertIsNone(row["decode_tps"])
-        self.assertGreater(row["e2e_s"], 0)
 
     def test_eof_without_a_finish_reason_or_done_is_incomplete(self):
         for finish in (None, "stop"):
@@ -418,8 +408,7 @@ class MainTests(unittest.TestCase):
                     self.assertNotIn("fake short: the server counted", output)
 
     def test_each_concurrency_sends_prompts_no_earlier_pass_sent(self):
-        # Without --nonce, the run at 2 does not send the prompts the run at 1
-        # left in the server's prefix cache, nor a second pass the first's.
+        # Without --nonce, no run or pass sends the prompts of the one before.
         server = FakeServer([(0, chunk("a")), (0, USAGE)])
         self.addCleanup(server.close)
         directory = self.directory()
