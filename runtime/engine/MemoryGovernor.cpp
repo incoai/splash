@@ -247,6 +247,8 @@ bool MemoryGovernor::tryReserve(uint64_t bytes, metal::AllocationFailure &failur
     ledger_.allocationRefused();
     return false;
   }
+  // Whatever allocates may take what exchanges set aside.
+  setAside_.kvBytes = saturatingSubtract(setAside_.kvBytes, bytes);
   // A pool's growth reaches the host's counters only as it fills.
   if (claim.spec.cls == ClaimClass::Growth)
     settling_.push_back(settling(static_cast<int64_t>(bytes), host));
@@ -380,25 +382,36 @@ std::array<uint32_t, kv::kPageForms> MemoryGovernor::heldPages(ClaimId claim) co
   return ledger_.heldPages(claim, std::min(roomBytes(), hostRoom));
 }
 
-std::optional<uint64_t> MemoryGovernor::exchangePrepayment(const ClaimSpec &spec, const StartExchange &exchange,
-                                                          uint64_t bytes, ClaimId claim) {
+std::optional<MemoryGovernor::Prepayment>
+MemoryGovernor::exchangePrepayment(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes, ClaimId claim) {
   const auto host = sampleHost();
   if (!host || systemPressure_ == MemoryPressure::Critical)
     return std::nullopt;
   if (!bytes && exchange.pooled == StartExchange::Reuse::FullProjection)
-    return 0;
-  const uint64_t deficit = hostRule(host).deficitBytes(ledger_.hostRefusedWaitingBytes(claim), 0);
+    return Prepayment{};
+  const HostRule rule = hostRule(host);
+  const uint64_t refused = ledger_.hostRefusedWaitingBytes(claim);
+  const uint64_t deficit = rule.deficitBytes(refused, 0);
   if (!bytes && deficit)
     return std::nullopt;
   if (!bytes && exchange.pooled == StartExchange::Reuse::RestoredPrompt)
-    return 0;
+    return Prepayment{};
   Need projected = exchange.projected;
   projected.bytes = saturatingAdd(projected.bytes, saturatingAdd(bytes, deficit));
   ClaimSpec immediate = spec;
   immediate.timing = NeedTiming::Immediate;
-  const uint64_t offer = ledger_.available(immediate, projected, 0, systemPressure_);
+  // A restore may need its KV immediately. A cold start can count earlier KV only after leaving room for replay
+  // under both limits. A probe or a failed exchange must leave the pass's reserve intact.
+  uint64_t peerKv = 0;
+  if (bytes && !exchange.restores && systemPressure_ == MemoryPressure::Warning) {
+    const uint64_t room = saturatingSubtract(roomBytes(), setAside_.replayBytes);
+    peerKv = std::min({setAside_.kvBytes, exchange.peerBytes, room});
+    const uint64_t held = saturatingAdd(refused, setAside_.replayBytes);
+    peerKv = saturatingSubtract(peerKv, rule.deficitBytes(saturatingAdd(held, peerKv), 0));
+  }
+  const uint64_t offer = ledger_.available(immediate, projected, peerKv, systemPressure_);
   if (offer == projected.bytes)
-    return saturatingAdd(exchange.prepayBytes, deficit);
+    return Prepayment{.bytes = saturatingAdd(exchange.prepayBytes, deficit), .peerKv = peerKv};
   // Cache that would pay once written is written first, not dropped.
   if (!deficit)
     ledger_.writeAhead(immediate, projected, projected.bytes - offer, systemPressure_);
@@ -426,7 +439,7 @@ FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExch
   if (prepay) {
     Need take = need;
     take.hostRefused = false;
-    take.bytes = saturatingAdd(take.bytes, *prepay);
+    take.bytes = saturatingAdd(take.bytes, prepay->bytes);
     take.afterStart = exchange->projected.afterStart;
     take.keptPages = exchange->projected.keptPages;
     result = payHost(claim, take, FreeMode::ImmediateExchange);
@@ -438,8 +451,17 @@ FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExch
   }
   // Put back what the claim lacks: a refusal of what its own takes allocate says nothing of it.
   ledger_.refused(claim, refusal);
-  if (prepay && result.outcome == FreeOutcome::Met && !result.laterBytes && result.nowBytes)
-    paidUpTo_ = before - static_cast<int64_t>(*prepay);
+  if (prepay && result.outcome == FreeOutcome::Met && !result.laterBytes && result.nowBytes) {
+    paidUpTo_ = before - static_cast<int64_t>(prepay->bytes);
+    ExchangeReserve next;
+    if (systemPressure_ == MemoryPressure::Warning) {
+      const uint64_t replay = saturatingSubtract(exchange->prepayBytes, exchange->growthBytes);
+      next.replayBytes = saturatingAdd(setAside_.replayBytes, replay);
+      if (!exchange->restores)
+        next.kvBytes = saturatingAdd(std::min(prepay->peerKv, setAside_.kvBytes), exchange->growthBytes);
+    }
+    result.setAside = next;
+  }
   return result;
 }
 

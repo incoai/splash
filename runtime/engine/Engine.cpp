@@ -645,6 +645,7 @@ std::function<double(uint64_t, uint32_t)> Engine::readTime() {
 
 bool Engine::admitQueued(double now, std::vector<PrefillAdmission> &waiting) {
   refreshBeforeExchange_ = true;
+  governor().setAside({});
   const std::optional<RequestPriority> tier = suspendedTier();
   if (!tier)
     drainEndMilliseconds_ = 0.0;
@@ -2182,6 +2183,7 @@ void Engine::vacateLane(Request &active, bool keepContinuation) {
     model_.end(id);
   cache_.endRequest(id);
   active.lane.reset();
+  governor().setAside({});
 }
 
 void Engine::release(Request &active) {

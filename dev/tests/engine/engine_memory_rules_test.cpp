@@ -1638,6 +1638,97 @@ TEST(AStartUnderWarningUsesOnlyMemoryItCanReclaimNow) {
   }
 }
 
+// Each start of a burst sets its KV aside before the next one asks, so the cache need not hold that KV twice: it pays
+// for four of six starts, not three. What an earlier pass set aside does not count, as its lanes may have grown since.
+TEST(ABurstUnderWarningPaysForEachLanesKvOnce) {
+  for (const bool together : {true, false}) {
+    test::EngineHarness h({.pages = 4096,
+                           .pageBytes = 16,
+                           .extentPages = 4,
+                           .memory = test::FakeMemory::Config{},
+                           .limits = {.limitBytes = 1 << 20},
+                           .shape = [](Executor &m) { m.maximumLanes = m.lanes = 16; }});
+    decodeOn(h, 512);
+    h.serve(waitRequest(100, 10241, 10, 1));
+    h.decode(waitRequest(1, 60, 1, 4000));
+    const HeldMemory held(h);
+    const size_t decoded = h.events.outputs.at(1).size();
+    h.setPressure(MemoryPressure::Warning);
+    for (uint64_t id = 2; id <= 7; ++id) {
+      if (id == 5 && !together)
+        settledTick(h);
+      h.engine.submit(waitRequest(id, 60, static_cast<uint32_t>(1000 * id), 240));
+    }
+    for (int tick = 0; tick < 40; ++tick)
+      settledTick(h);
+    for (uint64_t id = 2; id <= 7; ++id) {
+      const bool ran = h.events.outputs.contains(id);
+      require(ran == (id <= (together ? 5U : 4U)),
+              "start " + std::to_string(id) + (together ? " of one pass" : " of two passes") +
+                  (ran ? " ran on KV that nothing paid for" : " paid for its peers' KV again"));
+    }
+    require(h.events.outputs.at(1).size() > decoded, "the burst held up the lane in service");
+    held.requireNoGrowth("a burst grew past the memory it released");
+    h.setPressure(MemoryPressure::Normal);
+    h.runUntilIdle();
+    require(!h.events.failedCount && h.events.outputs.at(1).size() == 4000, "the first request lost its progress");
+    for (uint64_t id = 2; id <= 7; ++id)
+      require(h.events.outputs.at(id).size() == 240, "a start of the burst did not finish after the warning");
+  }
+}
+
+// A start that reads its history back from the SSD takes that KV at once, which the host refuses a start. Let in on
+// what its pass set aside, it would lose its lane again, and the cache would have paid 1104 bytes for nothing.
+TEST(AStartThatReadsItsKvBackCountsNothingSetAside) {
+  test::EngineHarness h({.pages = 4096,
+                         .pageBytes = 16,
+                         .extentPages = 1,
+                         .tier = test::TierOptions{.capacity = 1024, .transferLimit = 1024,
+                                                   .bytesPerMillisecond = 1000, .persistent = true},
+                         .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 1 << 20},
+                         .shape = [](Executor &m) { m.maximumLanes = m.lanes = 16; }});
+  decodeOn(h, 512);
+  h.model.restoreControl->ready = true;
+  h.model.offloadTier = OffloadControl::landing();
+  // A finished conversation, its KV copied to the SSD.
+  const auto finish = [&](uint32_t id, uint32_t tokens) {
+    const EngineRequest old = waitRequest(id, tokens, id, 1);
+    h.serve(old);
+    const auto hit = h.cache.probe(old.prompt, {});
+    const std::vector<uint64_t> chain(hit.restoredChain().begin(), hit.restoredChain().end());
+    require(!chain.empty(), "the finished conversation has no checkpoint");
+    PersistStatus copied = PersistStatus::Started;
+    for (int step = 0; step < 32 && copied != PersistStatus::Durable; ++step) {
+      copied = h.cache.persist(chain.back());
+      h.tier->complete();
+      static_cast<void>(h.cache.pollTransfers());
+    }
+    require(copied == PersistStatus::Durable, "a conversation's copy did not land");
+    return chain;
+  };
+  const std::vector<uint64_t> read = finish(100, 577);
+  h.setPressure(MemoryPressure::Critical);
+  for (int tick = 0; tick < 8; ++tick)
+    settledTick(h);
+  h.setPressure(MemoryPressure::Normal);
+  require(!h.cache.residentChainPages(read), "the first conversation's KV stayed in memory");
+  finish(200, 5441);
+  h.decode(waitRequest(1, 60, 1, 40));
+  h.setPressure(MemoryPressure::Warning);
+  const uint32_t ends = h.model.ends;
+  h.engine.submit(waitRequest(2, 60, 2, 240));
+  h.engine.submit(waitRequest(3, 60, 3, 240));
+  h.engine.submit(waitRequest(4, 577, 100, 240, 200));
+  settledTick(h);
+  require(h.model.requests.at(2).resident && h.model.requests.at(3).resident,
+          "the cache did not pay for two new prompts");
+  require(h.model.ends == ends, "a start paid for with memory it could not take lost its lane");
+  h.setPressure(MemoryPressure::Normal);
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.events.outputs.at(4).size() == 240, "the start did not finish after the warning");
+}
+
 void prepareWindowedStarts(test::EngineHarness &h, uint32_t histories) {
   decodeOn(h, 512);
   for (uint32_t id = 10; id < 10 + histories; ++id) {

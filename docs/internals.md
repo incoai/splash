@@ -1270,6 +1270,17 @@ takes nothing, and only starts the writes that would make it possible later.
 Dropping unwritten cache instead cost conversations between two turns their
 newest KV.
 
+Under a memory warning, a cold start can count KV that an earlier exchange
+already paid for in the same admission pass (`MemoryGovernor::setAside`).
+Only a granted lane sets memory aside. The governor first leaves room for
+replay state under both the engine limit and the host margin. It counts only
+the remaining bytes that other lanes still expect to use for KV. Intervening
+allocations reduce that amount. The cache must cover the rest.
+
+A pooled start gets no credit. A restore may need KV at once, so it counts
+none of the reserve and clears the KV portion when its exchange succeeds.
+A new pass or a lane leaving clears both amounts.
+
 A prompt alone that hits the limit goes on in smaller commands where its writes
 give memory back (its images' rows, or KV that spills); any other fails there.
 

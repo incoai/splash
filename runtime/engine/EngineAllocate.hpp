@@ -109,6 +109,7 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
     admission = tryOnce();
   // Stops at a repeated need, as a retry can buy back the extent a spill freed. Only spill moves reset it.
   std::vector<std::pair<Need, bool>> freedFor;
+  std::optional<ExchangeReserve> setAside;
   while (!denial.projection && refusal != Refusal::SettledOnce && memoryDenied(admission)) {
     std::optional<Need> part;
     if constexpr (std::is_same_v<Admission, StateAdmission>) {
@@ -135,6 +136,7 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
       exchange = startExchange(*start);
     const uint64_t moves = cache_.spillMoves();
     const FreeResult freed = governor.free(claim.id, need, exchange ? &*exchange : nullptr);
+    setAside = freed.setAside;
     denial.pending = freed.outcome == FreeOutcome::Pending;
     if (denial.pending && spec.requestId && request(spec.requestId).resourceWait.holdEnded)
       ledger.setWaiting(claim.id, false);
@@ -154,6 +156,8 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   if (ledger.claim(claim.id).hostExempt)
     ledger.setHostExempt(claim.id, false);
   if (admission.granted()) {
+    if (setAside)
+      governor.setAside(*setAside);
     ledger.granted(claim.id, std::is_same_v<Admission, TokenAdmission>);
   } else {
     denial.allocationFailure = admission.allocationFailure;
