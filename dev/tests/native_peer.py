@@ -1,15 +1,15 @@
-"""The engine's side of the native wire, for fake engines and golden tests;
-production is server/protocol.py."""
+"""The engine's side of the native wire; production is server/protocol.py."""
 
 import array
 import json
+import os
 import struct
 from dataclasses import replace
 
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIII16s")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -20,15 +20,14 @@ _IMAGE_PIXELS = struct.Struct("<QI")
 
 
 def request_frame(**overrides) -> wire.RequestFrame:
-    """A valid text request with neutral values, each override replacing one
-    field."""
+    """A valid text request, each override replacing one field."""
     request = wire.RequestFrame(
         request_id=1,
         priority=wire.RequestPriority.NORMAL,
         absolute_deadline_unix_micros=1,
         remaining_deadline_micros=1,
         logical_max_output_tokens=1,
-        prompt_tokens=(1,),
+        prompt_tokens=array.array("I", (1,)),
         sampling=wire.SamplingParameters(),
         seed=0,
         constraint=wire.ConstraintMode.NONE,
@@ -42,8 +41,7 @@ def request_frame(**overrides) -> wire.RequestFrame:
 
 
 def status_event(correlation_id: int = 1, **fields) -> wire.StatusJsonEvent:
-    """A schema-current status document of a ready, healthy engine; each field
-    replaces a top-level key, and None removes it."""
+    """The status document of a healthy engine; None removes a top-level key."""
     document = {
         "schema_version": wire.STATUS_SCHEMA_VERSION,
         "ready": True,
@@ -69,7 +67,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             )
         case wire.ReadyEvent():
             return wire.FrameType.READY, struct.pack(
-                f"<IIBIII{len(event.stop_token_ids)}I",
+                f"<IIBIII{len(event.stop_token_ids)}I{len(os.fsencode(event.replies_file or ''))}s",
                 event.max_concurrent_requests,
                 event.max_context_tokens,
                 event.vision,
@@ -77,6 +75,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 event.mask_rows,
                 len(event.stop_token_ids),
                 *event.stop_token_ids,
+                os.fsencode(event.replies_file or ""),
             )
         case wire.StartFailedEvent():
             return wire.FrameType.START_FAILED, struct.pack(
@@ -170,8 +169,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
 
 
 def serialize_event(event: wire.EngineEvent) -> bytes:
-    """Header and payload exactly as the engine writes them, without
-    validation, so fakes can send the server invalid events."""
+    """A frame without validation, so that fakes can send invalid events."""
     frame_type, payload = _event_payload(event)
     return (
         _HEADER.pack(b"SPLH", wire.PROTOCOL_VERSION, frame_type, len(payload)) + payload
@@ -180,6 +178,11 @@ def serialize_event(event: wire.EngineEvent) -> bytes:
 
 def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
+
+
+# The flag whose frame ends with its spans' frame counts.
+_SPAN_FRAMES = 1 << 5
+_VIDEO_POOL = 2
 
 
 def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
@@ -204,9 +207,11 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_also_ends,
         head_tokens,
         thinking_start_count,
+        call_tag,
+        call_mark,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
-    prompt = _words(payload, offset, prompt_count)
+    prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
     offset += 4 * prompt_count
     spans = []
     for index in range(span_count):
@@ -242,6 +247,17 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
+    if flags & _SPAN_FRAMES:
+        counts = _words(
+            payload,
+            offset + 4 * (score_count + thinking_end_count + thinking_start_count),
+            span_count,
+        )
+        spans = tuple(
+            replace(span, frames=count, pool=_VIDEO_POOL if count > 1 else 1)
+            for span, count in zip(spans, counts, strict=True)
+        )
+        flags &= ~_SPAN_FRAMES
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -263,16 +279,14 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
+        (call_tag, *_words(call_mark, 0, 4)),
     )
 
 
 def decode_client_frame(
     frame_type: int, payload: bytes, patch: int = 16
 ) -> wire.ClientMessage:
-    """One client frame's message, read as the engine reads it but without
-    checking the rules the server's encoder already enforced. patch is the
-    side of an image's patch, the served tower's, which the engine knows and
-    the frame does not state: Qwen's 16 pixels, Inkling's 20."""
+    """A client frame's message as an engine of `patch`-sized patches reads it."""
     match frame_type:
         case wire.FrameType.REQUEST:
             return _decode_request(payload, patch)
@@ -315,8 +329,7 @@ class ClientFrameReader:
         self._patch = patch
 
     def feed(self, data) -> list[tuple[wire.ClientMessage, bytes]]:
-        """Each complete frame in what has arrived so far, as its message and
-        its raw bytes."""
+        """Each complete frame that has arrived, as its message and its raw bytes."""
         self._buffer.extend(data)
         frames = []
         while len(self._buffer) >= wire.FRAME_HEADER_BYTES:

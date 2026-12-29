@@ -32,3 +32,8 @@ not templates distributed with the runtime.
   `Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file` in
   `unsloth/Inkling-2-Mini-GGUF` (revision
   `ae9327c5fbc7333116ba32eee78bb5d2bbefae4f`) holds byte for byte.
+- `muse_glimmer.jinja`: [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja),
+  revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` (17,034 bytes, SHA-256
+  `ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3`), released under Apache 2.0.
+  The chat format tests (`dev/tests/server/test_chat_formats.py`) render it
+  too.

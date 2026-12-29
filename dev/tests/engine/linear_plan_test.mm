@@ -1,7 +1,9 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/GDN.hpp"
+#include "ops/KernelSelection.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Lora.hpp"
@@ -11,11 +13,13 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -33,20 +37,7 @@ using splash::test::rejects;
 using splash::test::require;
 using splash::test::requireExtent;
 
-// Whether one unsplit staged lane of a projection of `shape` runs the 16-row
-// tile on Apple10 or Apple11 (`family` 10 or later) where its bits per weight
-// decide it: below four and a half it does, and float segments alone or
-// Apple11 from four and a half do not. Elsewhere Apple10's wave law decides
-// (nullopt).
-std::optional<bool> sixteenRowsByBits(const ProjectionShape &shape, uint32_t family) {
-  if (!shape.weightBits16) return false;
-  if (shape.weightBits16 < 72) return true;
-  if (family >= 11) return false;
-  return std::nullopt;
-}
-
-// Each streams 13.5 GB/s a core (the 12-core M6's measured plain read, 161.9
-// GB/s), exactly, so that twice the cores stream twice the bytes.
+// Each streams 13.5 GB/s a core exactly, so that twice the cores stream twice the bytes.
 DeviceCapabilities simulatedDevice(uint32_t family, uint32_t cores) {
   DeviceCapabilities device;
   device.appleGpuFamily = family;
@@ -58,7 +49,6 @@ Linear gpu(uint32_t family, uint32_t cores, StepKind step = StepKind::Prefill) {
   return Linear(simulatedDevice(family, cores), Int8Activations::On, step);
 }
 
-// Throws naming the rule a plan broke and the plan.
 [[noreturn]] void broke(const char *rule, uint32_t family, uint32_t cores, LinearWorkload w) {
   throw std::runtime_error(std::string(rule) + ": family " + std::to_string(family) + ", " +
                            std::to_string(cores) + " cores, N " + std::to_string(w.matrix.outputSize) +
@@ -70,8 +60,7 @@ bool sameScratch(LinearScratchSize a, LinearScratchSize b) {
   return a.input == b.input && a.sums == b.sums && a.partials == b.partials && a.counters == b.counters;
 }
 
-// A block projection of equal segments tiling its columns, one per format;
-// planning reads only their geometry and formats.
+// Equal segments that tile its columns, one per format; planning reads only their geometry and formats.
 Projection blockProjection(uint32_t n, uint32_t k, std::span<const uint32_t> formats) {
   BlockWeights weights;
   const uint32_t width = n / uint32_t(formats.size());
@@ -82,17 +71,11 @@ Projection blockProjection(uint32_t n, uint32_t k, std::span<const uint32_t> for
   }
   return Projection(n, k, std::move(weights));
 }
-// ... of `segments` segments in `format`, Q4_K unless it says otherwise.
 Projection blockProjection(uint32_t n, uint32_t k, uint32_t segments, uint32_t format = GGUF_FMT_Q4K) {
   return blockProjection(n, k, std::vector<uint32_t>(segments, format));
 }
 
-// fp32 destinations (the logits): the plan of a projection with an fp32
-// destination keeps the configuration, input table and scratch of its bf16
-// plan on every family and core count, and only plain plans take one, a
-// prefill chunk's too (the fp32 sums a kernel after the plan adds a LoRA
-// update to, LinearPlan::sums). ggufProjectionMatrix checks the fp32 kernel it
-// encodes.
+// A plan into fp32 rows keeps the configuration, table and scratch of its bf16 plan, and only plain plans take one.
 void floatOutputPlans() {
   const auto fp32 = [](Projection p) {
     p.destination = FloatOutput::Float32;
@@ -132,18 +115,15 @@ void floatOutputPlans() {
   }
 }
 
-// The matrix tile is a family's whose calibration plans it (ProjectionCalibration::matrixSplits, Apple10's and
-// Apple11's): Apple9's kernels of it write values outside their bounds (gguf-projection on a 10-core M4). No plan of
-// a family without the law holds it, at any core count, rows, shape, epilogue or step, and the families with the law
-// do plan it; ggufProjectionMatrix checks that a Linear without the law refuses one handed to it.
+// Apple9's kernels of the matrix tile write outside their bounds.
 void matrixTileFamilies() {
   uint32_t planned = 0, plans = 0;
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {0U, 8U, 10U, 12U, 16U, 20U, 32U, 40U, 64U, 80U, 128U})
+    for (const uint32_t cores : {0U, 8U, 10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U, 128U})
       for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
         const Linear linear = gpu(family, cores, step);
-        const bool law = linear.calibration().projection.matrixSplits.has_value();
-        if (family == 9 && law) broke("Apple9's calibration plans the matrix tile", family, cores, {});
+        const bool quads = linear.calibration().matmulLanes == MatmulLanes::Quads;
+        if (family == 9 && quads) broke("Apple9's calibration plans the matrix tile", family, cores, {});
         for (const auto &[n, k] : {std::pair{256U, 2048U}, {512U, 2048U}, {5120U, 2048U}, {5120U, 17408U}, {16640U, 5120U}}) {
           const Projection p = blockProjection(n, k, 1);
           for (uint32_t rows = 1; rows <= 2 * kMaximumStagedRows; ++rows)
@@ -159,7 +139,7 @@ void matrixTileFamilies() {
               }
               ++plans;
               if (tile != LinearTile::GgufMatrix) continue;
-              if (!law) broke("a family whose calibration plans no matrix tile planned one", family, cores, w);
+              if (!quads) broke("a family whose calibration plans no matrix tile planned one", family, cores, w);
               ++planned;
             }
         }
@@ -168,68 +148,166 @@ void matrixTileFamilies() {
                                                " matrix plans of " + std::to_string(plans));
 }
 
-// Every Apple9 GPU runs plans of up to 32 rows on the register tile (which
-// takes Q4_K) and of 33 to 128 rows, past its four table tiles, on the staged
-// tile, past 64 rows its two row groups (KernelCalibration.hpp
-// kApple9PrefillDecodeTileRows); past 128 rows the 128-row prefill tile.
+// The register tile to 32 rows, the staged tile to 192, then the prefill tile, several tensors like one. Unsplit, the
+// prefill tile takes 145 to 160 rows and those from 169 where its whole groups fill the cores.
 void apple9StagesPastTheRegisterTile() {
-  const Projection down = blockProjection(5120, 17408, 1);
-  for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U, 80U})
-    for (const uint32_t rows : {32U, 33U, 48U, 64U, 65U, 96U, 97U, 128U, 129U}) {
-      const LinearPlan plan =
-          gpu(9, cores).plan({{5120, 17408}, rows, LinearEpilogue::Residual}, down);
-      const bool staged = rows > kMaximumRegisterRows && rows <= kMaximumStagedRows;
-      const LinearTile tile =
-          rows <= kMaximumRegisterRows ? LinearTile::GgufRegister : staged ? LinearTile::GgufStaged : LinearTile::GgufPrefill;
-      if (plan.configuration().tile != tile ||
-          plan.storageRows() != (rows <= 32 ? 32U : staged ? stagedTileRows(rows) : 256U))
-        broke("Apple9 chunk tile", 9, cores, plan.workload());
+  struct Step final {
+    uint32_t rows, height, groups;   // of every count of rows from the step before's to `rows`
+  };
+  static constexpr Step kSteps[] = {{40, 40, 1},  {48, 48, 1},  {56, 56, 1},  {64, 64, 1},  {72, 24, 3},
+                                    {80, 40, 2},  {96, 48, 2},  {112, 56, 2}, {120, 40, 3}, {128, 64, 2},
+                                    {144, 48, 3}, {160, 40, 4}, {168, 56, 3}, {192, 48, 4}};
+  static_assert(std::end(kSteps)[-1].rows == kMaximumStagedRows, "the steps end at the staged tile's most rows");
+  const Projection down = blockProjection(5120, 17408, 1),
+                   fused = blockProjection(12288, 2048, std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q80});
+  for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U, 60U, 80U})
+    for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
+      const Linear linear = gpu(9, cores, step);
+      uint32_t rows = kMaximumRegisterRows;
+      const LinearWorkload registers{{5120, 17408}, rows, LinearEpilogue::Residual};
+      if (linear.plan(registers, down).configuration().tile != LinearTile::GgufRegister)
+        broke("Apple9 register tile", 9, cores, registers);
+      for (const Step &last : kSteps)
+        while (rows < last.rows) {
+          const LinearPlan plan = linear.plan({{5120, 17408}, ++rows, LinearEpilogue::Residual}, down),
+                           several = linear.plan({{12288, 2048}, rows}, fused);
+          const auto holds = [&](const LinearPlan &p) {
+            const LinearConfig c = p.configuration();
+            return p.storageRows() == last.height * last.groups &&
+                   (c.tile == LinearTile::GgufStaged ? p.rowGroups() == last.groups
+                                                     : c.tile == LinearTile::GgufPrefill && unsplitLeavesRowGroups(rows));
+          };
+          if (!holds(plan) || !holds(several))
+            broke("Apple9 staged rows", 9, cores, plan.workload());
+        }
+      const LinearPlan past = linear.plan({{5120, 17408}, rows + 1, LinearEpilogue::Residual}, down);
+      if (past.configuration().tile != LinearTile::GgufPrefill) broke("Apple9 prefill tile", 9, cores, past.workload());
     }
 }
 
-// A decode step's plans of 65 to 128 rows run two row groups at its rows,
-// Apple9's of the staged tile (stagedRowGroups) and Apple10's and Apple11's of
-// the matrix tile (matrixRowGroups), unsplit or split by the device's law, and
-// past 128 rows the prefill tile. A prefill chunk's plans of those rows are the
-// step's where the device row's prefillDecodeTileRows holds them (Apple9's
-// 128), and Apple10's and Apple11's (64) the prefill tile.
+// Apple9's staged row groups whatever the grid and format; a prefill chunk's plans are a decode step's of its rows.
 void decodeStepsRunRowGroups() {
-  const Projection down = blockProjection(5120, 17408, 1), gdn = blockProjection(16640, 5120, 1);
-  for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
-    for (const Projection *p : {&down, &gdn})
-      for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U}) {
+  const Projection down = blockProjection(5120, 17408, 1), gdn = blockProjection(16640, 5120, 1),
+                   mixDown = blockProjection(320, 10240, 1), mixUp = blockProjection(10240, 320, 1),
+                   five = blockProjection(5120, 17408, 1, GGUF_FMT_Q5K),
+                   grid = blockProjection(5120, 17408, 1, GGUF_FMT_IQ2XXS);
+  for (const uint32_t cores : {10U, 60U, 80U})
+    for (const Projection *p : {&down, &gdn, &mixDown, &mixUp, &five, &grid})
+      for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U, 144U, 145U, 160U, 161U, 192U, 193U,
+                                  448U, 449U}) {
         const LinearWorkload w{{p->outputSize, p->inputSize}, rows, LinearEpilogue::Residual};
-        const LinearPlan step = gpu(family, cores, StepKind::Decode).plan(w, *p),
-                         chunk = gpu(family, cores).plan(w, *p);
-        // Apple9's step runs the staged tile's row groups, Apple10's and Apple11's the matrix tile's.
-        const bool groups = rows <= kMaximumStagedRows, matrix = family >= 10;
-        const LinearTile tile =
-            !groups ? LinearTile::GgufPrefill : matrix ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
-        if (step.configuration().tile != tile ||
-            (groups && step.storageRows() != (matrix ? matrixStorageRows(rows) : stagedTileRows(rows))) ||
-            (groups && !matrix ? chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows()
-                               : chunk.configuration().tile != LinearTile::GgufPrefill))
-          broke("decode step row groups", family, cores, w);
+        const LinearPlan step = gpu(9, cores, StepKind::Decode).plan(w, *p), chunk = gpu(9, cores).plan(w, *p);
+        const bool groups = rows <= kMaximumStagedRows &&
+                            (step.configuration().splits > 1 || !unsplitLeavesRowGroups(rows));
+        if (step.configuration().tile != (groups ? LinearTile::GgufStaged : LinearTile::GgufPrefill) ||
+            (groups && step.storageRows() != stagedTileRows(rows)) ||
+            chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows())
+          broke("decode step row groups", 9, cores, w);
       }
-  static_assert(stagedTileRows(65) == 96 && stagedTileRows(96) == 96 && stagedTileRows(97) == 128 &&
-                    stagedTileRows(128) == 128,
-                "row groups of 48 rows at 65-96, of 64 at 97-128");
-  static_assert(matrixStorageRows(65) == 96 && matrixStorageRows(96) == 96 && matrixStorageRows(97) == 128 &&
-                    matrixStorageRows(128) == 128,
-                "the matrix tile's two row groups hold the fragments of half the rows each: 96 at 65-96, 128 at "
-                "97-128, as the staged tile's");
+  // The mix runs on its plain plan's tile where that takes it; past 64 rows Apple9's step takes the prefill tile.
+  for (const auto [family, cores] :
+       {std::pair{9U, 10U}, {9U, 60U}, {9U, 80U}, {10U, 16U}, {10U, 32U}, {10U, 64U}, {10U, 80U}, {11U, 12U}})
+    for (uint32_t rows = 1; rows <= SPLASH_MAXIMUM_STEP_ROWS; ++rows) {
+      const Linear step = gpu(family, cores, StepKind::Decode);
+      const LinearConfig plain = step.plan(mixUp, rows).configuration();
+      const std::optional<LinearPlan> mix = step.hyperMixPlan(mixUp, rows);
+      const bool staged = plain.tile == LinearTile::GgufStaged || plain.tile == LinearTile::GgufRegister,
+                 replaced = staged && rows > kMaximumDecodeTileRows;
+      if (mix.has_value() != (!staged || replaced) ||
+          (mix && (mix->workload().epilogue != LinearEpilogue::HyperMix ||
+                   mix->configuration() != (replaced ? LinearConfig{.tile = LinearTile::GgufPrefill} : plain))))
+        broke("hyper-connection mix", family, cores, {{mixUp.outputSize, mixUp.inputSize}, rows, LinearEpilogue::HyperMix});
+    }
+  static_assert(int8StorageRows(8) == 16 && int8StorageRows(33) == 48 && int8StorageRows(65) == 96 &&
+                    int8StorageRows(97) == 128,
+                "the int8 tiles store whole 16 rows up to 64, then whole 32");
+  // No plan of 49 rows or more holds three or four accumulators a simdgroup, or computes a whole fragment of padding.
+  static_assert(matrixStorageRows(65) == 80 && matrixStorageRows(80) == 80 && matrixStorageRows(81) == 96 &&
+                    matrixStorageRows(97) == 112 && matrixStorageRows(128) == 128,
+                "a matrix plan stores the 16-row fragments its rows fill");
+  for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
+    const MatrixRowGroups groups = matrixRowGroups(rows);
+    require(groups.rows == (rows <= GGUF_FRAGMENT_ROWS ? GGUF_FRAGMENT_ROWS : 2 * GGUF_FRAGMENT_ROWS) &&
+                groups.groups == (rows + groups.rows - 1) / groups.rows,
+            "a matrix plan of " + std::to_string(rows) + " rows runs other than one 16-row group or groups of 32");
+  }
 }
 
-// A plan of some of a chunk's rows (Linear::plan with chunkRows) takes the
-// chunk's configuration at its own rows' height, in no more scratch than the
-// chunk's; rows past the chunk's are refused, on a Q4_K projection and on an
-// af4g64 one, whose chunks past the staged tile run the int8 prefill tile on
-// Apple10 and Apple11. gguf-projection checks that such a plan writes the
-// chunk's bits.
+// A bf16 plan's grid and weights pick the tile (prefillTakes), a chunk's and a step's alike.
+void matrixAndPrefillLaw() {
+  struct Case final {
+    uint32_t family, cores, n, k, format, first, last;   // the rows past 32 on the matrix tile; none, 0 and 0
+  };
+  constexpr uint32_t kBudget = SPLASH_PREFILL_TOKEN_BUDGET;
+  for (const Case &c : std::initializer_list<Case>{
+           // The 27B's gate/up, whose row group fills every GPU's cores.
+           {10, 16, 17408, 5120, GGUF_FMT_Q4K, 0, 0},     {11, 12, 17408, 5120, GGUF_FMT_Q4K, 0, 0},
+           {10, 32, 17408, 5120, GGUF_FMT_Q4K, 49, 128},  {10, 40, 17408, 5120, GGUF_FMT_Q4K, 49, 192},
+           // From 32 cores also the plans whose time is the memory's, up to 80 rows a byte of weight.
+           {10, 32, 17408, 5120, GGUF_FMT_Q5K, 33, 64},   {10, 32, 17408, 5120, GGUF_FMT_Q6K, 33, 64},
+           {10, 32, 17408, 5120, GGUF_FMT_Q80, 33, 64},   {10, 32, 17408, 5120, GGUF_FMT_BF16, 33, 128},
+           {10, 16, 17408, 5120, GGUF_FMT_Q80, 0, 0},     {11, 12, 17408, 5120, GGUF_FMT_BF16, 0, 0},
+           // Its down projection, whose 80 column tiles fill 12 cores, not 16, and 32 in three row groups.
+           {11, 12, 5120, 17408, GGUF_FMT_Q4K, 49, 192},  {11, 12, 5120, 17408, GGUF_FMT_Q5K, 49, 64},
+           {10, 16, 5120, 17408, GGUF_FMT_Q4K, 33, 192},  {10, 16, 5120, 17408, GGUF_FMT_Q5K, 33, 64},
+           {10, 32, 5120, 17408, GGUF_FMT_Q5K, 33, 96},   {10, 32, 5120, 17408, GGUF_FMT_Q4K, 33, 512},
+           // The 35B's output projection and a hyper-connection mix's down projection, down to ten 32-column tiles.
+           {10, 16, 2048, 4096, GGUF_FMT_Q5K, 33, 96},    {10, 32, 2048, 4096, GGUF_FMT_Q5K, 33, 192},
+           {11, 12, 2048, 4096, GGUF_FMT_Q4K, 33, 448},   {11, 12, 320, 10240, GGUF_FMT_Q5K, 33, 640},
+           {10, 32, 320, 10240, GGUF_FMT_Q5K, 33, 1792},  {10, 40, 320, 10240, GGUF_FMT_Q5K, 33, kBudget},
+           // Of fewer inputs six threadgroups a core decide: the 35B's GDN input, and a hyper-connection mix's.
+           {10, 32, 8192, 256, GGUF_FMT_Q4K, 33, 48},     {10, 32, 5120, 2048, GGUF_FMT_Q4K, 33, 96},
+           {10, 32, 12288, 2048, GGUF_FMT_Q80, 0, 0},     {10, 40, 12288, 2048, GGUF_FMT_Q80, 33, 48},
+           {10, 32, 8192, 256, GGUF_FMT_BF16, 33, 48}}) {
+    const Projection p = blockProjection(c.n, c.k, 1, c.format);
+    const Linear bf16Chunk(simulatedDevice(c.family, c.cores), Int8Activations::Off, StepKind::Prefill),
+        step = gpu(c.family, c.cores, StepKind::Decode);
+    for (uint32_t rows = GGUF_COLUMN_ROWS + 1; rows <= kBudget; rows += rows < 160 ? 1 : 16)
+      for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
+        if (epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) continue;
+        const LinearWorkload w{{c.n, c.k}, rows, epilogue};
+        const Projection *gate = epilogue == LinearEpilogue::GateUp ? &p : nullptr;
+        const LinearConfig config = bf16Chunk.plan(w, p, gate).configuration();
+        const bool matrix = rows <= kMatrixGroupRows || (rows >= c.first && rows <= c.last);
+        if (config.tile != (matrix ? LinearTile::GgufMatrix : LinearTile::GgufPrefill))
+          broke("a chunk's plan runs the tile of the other side of the law's rows", c.family, c.cores, w);
+        if (rows <= SPLASH_MAXIMUM_STEP_ROWS && step.plan(w, p, gate).configuration() != config)
+          broke("a decode step's plan is not the prompt chunk's", c.family, c.cores, w);
+        const uint32_t groups = matrixRowGroups(rows).groups, threadgroups = c.n / GGUF_COLUMN_COLUMNS * groups;
+        const auto fills = [&](uint32_t splits) { return 2 * threadgroups * splits >= 3 * c.cores; };
+        const bool bounded = config.splits == 8 || c.k / (2 * config.splits) < 512;
+        if (!matrix ? config.splits != 1
+                    : groups > 1 && ((!fills(config.splits) && !bounded) || (config.splits > 1 && fills(config.splits / 2))))
+          broke("a plan of several row groups splits other than the fewest that fill the cores", c.family, c.cores, w);
+      }
+  }
+  // A fused projection is light only where each of its formats is.
+  const Projection several = blockProjection(12288, 5120, std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K});
+  for (const auto &[family, cores, first, last] : {std::tuple{10U, 32U, 33U, 64U}, {10U, 16U, 49U, 64U}, {11U, 12U, 0U, 0U}})
+    for (uint32_t rows = kMatrixGroupRows + 1; rows <= kBudget; rows += 16) {
+      const LinearPlan plan = Linear(simulatedDevice(family, cores), Int8Activations::Off, StepKind::Prefill).plan(several, rows);
+      if (plan.configuration().tile != (rows >= first && rows <= last ? LinearTile::GgufMatrix : LinearTile::GgufPrefill))
+        broke("a projection of several formats runs the tile of the other side of the law's rows", family, cores, plan.workload());
+    }
+  // All row groups walk side by side up to half the cores' count, past it in blocks of four, and on Apple11 in blocks
+  // of two where the last runs one fragment of 8192 inputs or more.
+  const MatrixLaw apple10 = gpu(10, 32).calibration().projection.matrixSplits,
+                  apple11 = gpu(11, 12).calibration().projection.matrixSplits;
+  for (const auto &[law, rows, k, cores, walk] :
+       {std::tuple{&apple10, 512U, 5120U, 32U, 0U}, {&apple10, 513U, 5120U, 32U, 4U}, {&apple10, 80U, 17408U, 32U, 0U},
+        {&apple11, 192U, 5120U, 12U, 0U}, {&apple11, 193U, 17408U, 12U, 4U}, {&apple11, 80U, 8192U, 12U, 2U},
+        {&apple11, 96U, 8192U, 12U, 0U}, {&apple11, 80U, 8128U, 12U, 0U}, {&apple11, 16U, 17408U, 2U, 0U}})
+    require(matrixWalkGroups(*law, rows, k, cores) == walk,
+            "a matrix plan of " + std::to_string(rows) + " rows walks its groups in other blocks");
+}
+
+// A plan of some of a chunk's rows takes the chunk's configuration at its own height, in no more scratch.
 void chunkRowPlans() {
   const Projection q4k = blockProjection(5120, 17408, 1), af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
+  require(!Linear::plan({{5120, 17408}, 8}, {.tile = LinearTile::GgufMatrix}, q4k).scratchSize().rotated,
+          "an ordinary projection's plan of a given tile rotates its input as an oQh one's");
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U}) {
+    for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U}) {
       const Linear linear = gpu(family, cores);
       for (const Projection *weights : {&q4k, &af4})
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
@@ -249,9 +327,7 @@ void chunkRowPlans() {
     }
 }
 
-// A projection's LoRA update in its shape and scratch (ProjectionLora): without one its shape holds no update and its
-// scratch none of LoRA's, at a bf16 destination and at an fp32 one (the vocabulary head); with one its rows t take
-// loraDown, and a bf16 destination's sums loraRows, which an fp32 destination's in-place update takes none of.
+// A LoRA update adds its rows t, and for a bf16 destination its sums, to a projection's shape and scratch.
 void loraShapes() {
   const Linear linear = gpu(10, 20);
   for (const FloatOutput destination : {FloatOutput::BFloat16, FloatOutput::Float32}) {
@@ -269,8 +345,9 @@ void loraShapes() {
     const ProjectionShape updated = p.shape();
     if (updated.loraValues != 32 || updated.float32Output != (destination == FloatOutput::Float32))
       throw std::runtime_error("a LoRA update's shape does not hold its rows t and its destination");
-    // Gate and up run in turn and reuse t, on a decode tile and on a whole prefill tile.
-    for (const uint32_t rows : {16U, GGUF_PREFILL_ROWS}) {
+    require(linear.plan(p, 2048).int8Input() == LinearInput::Plain, "a LoRA update reads bf16 rows beside the int8 ones");
+    // Gate and up run in turn and reuse t, on a decode tile and on the prefill tile's whole row groups.
+    for (const uint32_t rows : {16U, 4 * GGUF_PREFILL_GROUP_ROWS}) {
       const LinearScratchSize size = linear.scratchSize(updated, rows);
       const uint64_t sums = destination == FloatOutput::Float32 ? 0 : uint64_t{rows} * p.outputSize * sizeof(float);
       require(size.loraDown == lora::rowsBytes(rows, updated.loraValues) && size.loraRows == sums,
@@ -279,15 +356,13 @@ void loraShapes() {
   }
 }
 
-// The correction applies the epilogue after adding B t. The base plan must keep its tile and rows, and write
-// plain fp32 sums for both decode and prefill.
+// The base plan keeps its tile and rows and writes plain fp32 sums, for the epilogue follows B t.
 void loraSums() {
   const Projection one = blockProjection(2048, 2048, 1);
   for (const uint32_t family : {9U, 10U, 11U})
     for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
       const Linear linear = gpu(family, 16, step);
       for (const uint32_t rows : {1U, 8U, 24U, 32U, 33U, 64U, 65U, 128U, 200U, 2048U}) {
-        if (step == StepKind::Decode && rows > kMaximumStagedRows) continue;
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
           const LinearPlan plan = linear.plan(one, rows, epilogue), sums = plan.sums();
           if (sums.configuration() != plan.configuration() || sums.destination() != FloatOutput::Float32 ||
@@ -298,14 +373,7 @@ void loraSums() {
     }
 }
 
-// Projections side by side (Projection::sideBySide): two or three tensors of
-// one shape and format as one projection, its plan at every row count of a
-// decode step and a prompt chunk on every family and core count the
-// configuration and storage rows of one tensor's own plan, its scratch within
-// the arena bound of its shape (Linear::scratchSize), its step's storage rows
-// one tensor's; tensors of two formats or shapes, or of several segments,
-// stand side by side in no projection, and one tensor or four are refused.
-// gguf-projection checks that each tensor's columns are its own plan's bits.
+// Tensors side by side plan as one tensor does, in the arena bound of their shape; unlike ones are refused.
 void sideBySidePlans() {
   for (const uint32_t format : {GGUF_FMT_Q80, GGUF_FMT_Q4K, GGUF_FMT_IQ4XS, GGUF_FMT_AF4G64}) {
     const Projection tensor = blockProjection(1024, 2304, 1, format);
@@ -317,7 +385,7 @@ void sideBySidePlans() {
                   side->blocks().segments.back().columnOffset == (count - 1) * 1024,
               "tensors of one shape and format stand side by side");
       for (const uint32_t family : {9U, 10U, 11U})
-        for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U})
+        for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U})
           for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
             const Linear linear(simulatedDevice(family, cores), Int8Activations::On, step);
             for (const uint32_t rows : {1U, 2U, 3U, 8U, 9U, 16U, 24U, 32U, 33U, 48U, 64U, 65U, 96U, 128U, 129U, 2048U}) {
@@ -343,69 +411,107 @@ void sideBySidePlans() {
           "projections side by side are two or three", "four tensors stood side by side");
 }
 
-// The int8 prefill tile (ProjectionCalibration::prefillInt8): Apple10 and
-// Apple11 run every plan past the staged tile of a unit of af4g64, af5g64 and
-// Q8_0 segments on it, at the prefill tile's storage, Apple9 none; a unit with a
-// segment of another format keeps the prefill tile, and so does every unit
-// with int8 activations off, whose plans are then the bf16 ones and whose
-// device row is the same; a workload of no formats plans the same either way.
-// The arena bound of a shape holds the tile's codes and scales of a full chunk
-// wherever the family runs it on the shape's formats, or on a shape that names
-// none, beside what its decode tiles' plans of up to 32 rows hold.
+// By family, format, shape and activations. A shape's arena bound holds the tile's codes and scales wherever a plan of
+// it, or of its formats, may take the tile.
 void prefillInt8Rule() {
   const Projection af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
   const Projection af5 = blockProjection(12288, 5120, 3, GGUF_FMT_AF5G64);
   const Projection q80 = blockProjection(8192, 2048, 2, GGUF_FMT_Q80);
-  const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q4K};
+  const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q6K};
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
+  Projection apart = mixed;
+  apart.int8BySegment = true;
+  Projection exact = af4;
+  exact.bf16Inputs = true;
+  const std::array<uint32_t, 3> lookupFormats{GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, GGUF_FMT_Q4K},
+      halfFormats{GGUF_FMT_IQ3S, GGUF_FMT_Q80, GGUF_FMT_NVFP4};
+  const Projection lookup = blockProjection(12288, 5120, lookupFormats),
+                   half = blockProjection(12288, 5120, halfFormats),
+                   mixUp = blockProjection(10240, 320, 1, GGUF_FMT_Q80),
+                   mixDown = blockProjection(320, 10240, 1, GGUF_FMT_Q80),
+                   ragged = blockProjection(12288, 5184, 1, GGUF_FMT_IQ4NL);
+  const std::set<const Projection *> refused{&mixed, &mixUp, &mixDown, &ragged};
   for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 40U}, {10U, 16U}, {10U, 32U}, {11U, 12U}}) {
     const Linear linear = gpu(family, cores), bf16(simulatedDevice(family, cores), Int8Activations::Off, StepKind::Prefill);
     const ProjectionCalibration &law = linear.calibration().projection;
     const bool int8 = family >= 10;
-    require(law.prefillInt8 == int8 && bf16.calibration().projection.prefillInt8 == int8,
+    require((law.prefillInt8Inputs != kNever) == int8 &&
+                bf16.calibration().projection.prefillInt8Inputs == law.prefillInt8Inputs,
             "the int8 prefill tile takes Apple10's chunks past the staged tile and no Apple9 chunk, in the device's "
             "row whatever the setting");
     const LinearWorkload noFormats{{5120, 17408}, 2048, LinearEpilogue::None};
     require(linear.plan(noFormats).configuration() == bf16.plan(noFormats).configuration(),
             "int8 activations changed a prefill plan of no formats");
+    require(linear.plan(exact, 2048).configuration() == bf16.plan(af4, 2048).configuration() &&
+                (linear.plan(af4, 2048).configuration() == bf16.plan(af4, 2048).configuration()) == !int8,
+            "a projection of bf16 inputs took the int8 tile, or none does");
     for (const uint32_t rows : {33U, 64U, 65U, 128U, 2048U})
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
                                         {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},
-                                        {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None}}) {
+                                        {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None},
+                                        {&apart, LinearEpilogue::None},
+                                        {&lookup, LinearEpilogue::None}, {&half, LinearEpilogue::None},
+                                        {&mixUp, LinearEpilogue::None}, {&mixDown, LinearEpilogue::None},
+                                        {&ragged, LinearEpilogue::None}}) {
         const LinearPlan plan = linear.plan(*p, rows, epilogue), off = bf16.plan(*p, rows, epilogue);
-        // A chunk of the decode tiles' rows runs Apple10's and Apple11's matrix tile, or Apple9's staged tile.
-        const LinearTile decodeTile = family >= 10 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
-        const LinearTile bf16Tile =
-            rows <= decodeTileRows(law, StepKind::Prefill) ? decodeTile : LinearTile::GgufPrefill;
+        const LinearMatrix matrix = plan.workload().matrix;
+        const uint32_t k = matrix.inputSize;
+        const bool prefill = int8 ? prefillTakes(linear.calibration(), rows, matrix, unitFormats(std::array{p}))
+                                  : rows > kMaximumStagedRows;
+        const LinearTile bf16Tile = prefill ? LinearTile::GgufPrefill : int8 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
+        const bool wide = (p != &lookup && p != &half) || 12288 / 32 * ((rows + 31) / 32) >= 24 * cores,
+                   takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11) &&
+                           (p != &apart || rows > kWholeProjectionRows);
         const LinearTile tile =
-            bf16Tile == LinearTile::GgufPrefill && int8 && p != &mixed ? LinearTile::GgufPrefillInt8 : bf16Tile;
-        const uint32_t k = plan.workload().matrix.inputSize;
+            takes && rows > kMaximumDecodeTileRows ? LinearTile::GgufPrefillInt8 : bf16Tile;
         if (plan.configuration().tile != tile ||
             (tile == LinearTile::GgufPrefillInt8 &&
-             (plan.storageRows() != (rows + 127) / 128 * 128 || plan.input() != LinearInput::Plain ||
+             (plan.storageRows() != prefillStorageRows(rows) || plan.input() != LinearInput::Plain ||
               !sameScratch(plan.scratchSize(), {gguf_prefill_int8_table_bytes(k, plan.storageRows()),
-                                                gguf_prefill_int8_scale_bytes(k, plan.storageRows()), 0, 0}))))
+                                                gguf_int8_tiles_sums_bytes(k, plan.storageRows()), 0, 0}))))
           broke("int8 prefill tile rule", family, cores, plan.workload());
-        const LinearConfig bf16Config =
-            tile == LinearTile::GgufPrefillInt8 ? LinearConfig{.tile = LinearTile::GgufPrefill} : plan.configuration();
-        if (off.configuration() != bf16Config)
+        // The affine ones of these alone do not read their rows by row tiles.
+        const bool rowTiles = tile == LinearTile::GgufPrefillInt8 && (p == &q80 || p == &lookup || p == &half);
+        if (plan.int8Input() != (rowTiles ? LinearInput::Int8Tiles : LinearInput::Plain))
+          broke("the int8 rows a producer may write", family, cores, plan.workload());
+        if (off.configuration().tile != bf16Tile || (tile == bf16Tile && off.configuration() != plan.configuration()))
           broke("int8 activations off keep the bf16 plans", family, cores, off.workload());
       }
+    // A target trained with int8 inputs rounds them in every step, in scratch that any Q4_K shape holds too.
+    const Projection q4k = blockProjection(5120, 17408, 1);
+    for (const StepKind step : {StepKind::Prefill, StepKind::Decode})
+      for (const uint32_t rows : {1U, 32U, 33U, 128U})
+        for (const Projection *p : {&af4, &q80}) {
+          const Linear every(simulatedDevice(family, cores), Int8Activations::EveryStep, step),
+              on(simulatedDevice(family, cores), Int8Activations::On, step);
+          const LinearPlan plan = every.plan(*p, rows, LinearEpilogue::None);
+          LinearConfig rounded{.tile = rows <= kMatrixGroupRows ? LinearTile::GgufMatrixInt8
+                                                               : LinearTile::GgufPrefillInt8};
+          rounded.splits = plan.configuration().splits;  // int8PrefillStacks
+          const LinearScratchSize held = every.scratchSize(p->shape(), rows), own = plan.scratchSize();
+          const LinearConfig expected =
+              int8 && p == &af4 ? rounded : on.plan(*p, rows, LinearEpilogue::None).configuration();
+          if (plan.configuration() != expected ||
+              held.input < own.input || held.sums < own.sums ||
+              (int8 && every.scratchSize(q4k.shape(), rows).input < gguf_prefill_int8_table_bytes(17408, rows)))
+            broke("int8 activations in every step", family, cores, plan.workload());
+        }
     constexpr uint32_t kChunk = SPLASH_PREFILL_TOKEN_BUDGET;
     const LinearScratchSize bound = linear.scratchSize({5120, 17408}, kChunk),
                             bf16Bound = bf16.scratchSize({5120, 17408}, kChunk),
                             decodeTiles = linear.scratchSize({5120, 17408}, kMaximumDecodeTileRows);
     require(bound.input == std::max<uint64_t>(decodeTiles.input, int8 ? gguf_prefill_int8_table_bytes(17408, kChunk) : 0) &&
-                bound.sums == std::max<uint64_t>(decodeTiles.sums, int8 ? gguf_prefill_int8_scale_bytes(17408, kChunk) : 0),
+                bound.sums ==
+                    std::max<uint64_t>(decodeTiles.sums, int8 ? gguf_int8_tiles_sums_bytes(17408, kChunk) : 0),
             "the chunk scratch bound holds the int8 tile's codes and scales where the family runs it");
     require(bf16Bound.input == decodeTiles.input && bf16Bound.sums == decodeTiles.sums &&
                 bf16Bound.partials == bound.partials && bf16Bound.counters == bound.counters &&
                 bf16Bound.rotated == bound.rotated,
             "the chunk scratch bound with int8 activations off holds no int8 codes or scales");
-    const LinearScratchSize q4k = linear.scratchSize(blockProjection(5120, 17408, 1).shape(), kChunk),
+    const LinearScratchSize q6k = linear.scratchSize(blockProjection(5120, 17408, 1, GGUF_FMT_Q6K).shape(), kChunk),
                             mixedBound = linear.scratchSize(mixed.shape(), kChunk),
                             mixedDecode = linear.scratchSize(mixed.shape(), kMaximumDecodeTileRows);
-    require(sameScratch(linear.scratchSize(af4.shape(), kChunk), bound) && sameScratch(q4k, bf16Bound) &&
+    require(sameScratch(linear.scratchSize(af4.shape(), kChunk), bound) && sameScratch(q6k, bf16Bound) &&
                 mixedBound.input == mixedDecode.input && mixedBound.sums == mixedDecode.sums,
             "the chunk scratch bound holds int8 codes and scales for a shape of formats the tile does not take");
   }
@@ -434,10 +540,7 @@ void requireAnchorSplits(const LinearPlan &plan, const SplitAnchor &anchor, cons
 
 constexpr auto kNone = LinearEpilogue::None, kResidual = LinearEpilogue::Residual, kGateUp = LinearEpilogue::GateUp;
 
-// Apple10's matrix law (kMatrixLaw: 600 ns of the device's rate in flight,
-// 13.5 GB/s a core here) on Q4_K, for every projection kind: the grids of 32
-// columns a threadgroup that keep fewer bytes in flight (64 a sixteenth of a
-// bit) than it asks split, the rest run unsplit.
+// Apple10's matrix law on Q4_K: grids whose threadgroups keep fewer bytes in flight than kMatrixLaw asks split.
 constexpr std::array kMatrixSplitAnchors{
     SplitAnchor{"27B down", 16, 5120, 17408, 8, kResidual, 1, 1},
     SplitAnchor{"27B down", 10, 5120, 17408, 8, kResidual, 1, 1},
@@ -455,10 +558,7 @@ constexpr std::array kMatrixSplitAnchors{
     SplitAnchor{"Flash-Next hyper-connection down", 12, 320, 10240, 8, kNone, 1, 4},
     SplitAnchor{"Flash-Next hyper-connection down", 40, 320, 10240, 8, kNone, 1, 8}};
 
-// One wave (four threadgroups per core) down to one 256-input unit per
-// partition, eight waves while partitions keep 1024 inputs, at most eight;
-// sixteen where eight leave fewer than three threadgroups per core and
-// partitions keep 512 inputs, which 512 x 5120's sixteen would not.
+// One wave down to a 256-input unit a partition, eight while partitions keep 1024 inputs, sixteen splits at 512.
 constexpr std::array kRegisterSplitAnchors{
     SplitAnchor{"27B down", 40, 5120, 17408, 8, kResidual, 1, 8},
     SplitAnchor{"27B out_proj, four lanes", 40, 5120, 6144, 32, kResidual, 1, 4},
@@ -481,8 +581,6 @@ constexpr std::array kRegisterSplitAnchors{
     SplitAnchor{"Flash-Next hyper-connection down", 14, 320, 10240, 8, kNone, 1, 16},
     SplitAnchor{"Flash-Next hyper-connection down, four lanes", 40, 320, 10240, 32, kNone, 1, 16}};
 
-// fp32 K-split partials over the plan's rows and columns and one completion
-// counter per 64-column tile (LinearPlan::scratchSize).
 uint64_t splitPartialsBytes(const LinearPlan &plan) {
   return uint64_t{plan.configuration().splits} * plan.storageRows() * plan.workload().matrix.outputSize *
          sizeof(float);
@@ -490,23 +588,19 @@ uint64_t splitPartialsBytes(const LinearPlan &plan) {
 uint64_t splitCountersBytes(const LinearPlan &plan) {
   return uint64_t{plan.workload().matrix.outputSize / GGUF_TILE_COLUMNS} * sizeof(uint32_t);
 }
-// The bf16 gate projection a GGUF gate/up plan writes before its up pass.
 uint64_t gateBytes(const LinearPlan &plan) {
   return uint64_t{plan.storageRows()} * plan.workload().matrix.outputSize * sizeof(uint16_t);
 }
 
-// GGUF projections plan with their segments: the matrix split policy for
-// every projection kind (Apple10), Apple9's register and staged tiles, exact
-// split scratch over the tile's rows, and prefill tiles of 128 rows.
+FloatTile floatTile(const Linear &linear, uint32_t rows, uint32_t columns, uint32_t format) {
+  return linear.floatPlan(rows, QuantizedSegment::rows(format, columns, 4096, {})).tile;
+}
+
 void ggufPlans() {
   const Linear linear = gpu(10, 16);
-  // A block projection without segments would reach the dispatch paths with
-  // nothing to index or encode.
   rejects([] { (void)Projection(5120, 17408, BlockWeights{}); }, "block projection has no segments",
           "a block projection without segments was accepted");
-  // Its segments tile the leading columns in order: a gap, an overlap, another
-  // input width or a segment past the end is not a projection; padding past
-  // the last segment is.
+  // A gap, an overlap, another input width or a segment past the end is refused; padding past the last is not.
   const auto segment = [](uint32_t n, uint32_t k, uint32_t offset) {
     QuantizedSegment s = QuantizedSegment::planes(GGUF_FMT_Q4K, n, k, {}, {}, {});
     s.columnOffset = offset;
@@ -522,10 +616,7 @@ void ggufPlans() {
           "block segments do not tile the projection", "a segment past the projection's end was accepted");
   require(Projection(768, 256, BlockWeights{{segment(256, 256, 0), segment(256, 256, 256)}}).blocks().segments.size() == 2,
           "a projection with padding past its segments was rejected");
-  // Apple10 runs every plan of 3 to 64 rows (a chunk's; a decode step's to 128)
-  // on the matrix tile, its fragments' rows stored, K split by its law: the 27B
-  // down's 160 threadgroups keep 737 KB in flight, past the 130 KB that 16 cores
-  // of 13.5 GB/s deliver in 600 ns, and run unsplit.
+  // Apple10 runs 3 to 64 rows of a chunk, and to 128 of a decode step, on the matrix tile: the 27B's down unsplit.
   const LinearWorkload down{{5120, 17408}, 8, LinearEpilogue::Residual};
   const LinearPlan single = linear.plan(down, blockProjection(5120, 17408, 1));
   require(single.configuration() == LinearConfig{.tile = LinearTile::GgufMatrix, .splits = 1} &&
@@ -537,8 +628,7 @@ void ggufPlans() {
     require(plan.configuration().tile == LinearTile::GgufMatrix, "Apple10 GGUF matrix plan");
     requireAnchorSplits(plan, anchor, "GGUF matrix split policy");
   }
-  // A split matrix plan's fp32 partials over its rows and one counter per 32 columns; a gate/up pair's gate pass
-  // writes its fragments' rows.
+  // Split, fp32 partials over its rows and a counter per 32 columns; a pair's gate pass writes its fragments' rows.
   const LinearPlan gateUpPlan = linear.plan({{512, 2048}, 32, LinearEpilogue::GateUp},
                                             blockProjection(512, 2048, 1));
   require(gateUpPlan.configuration().splits == 2 && gateUpPlan.gateScratchBytes() == gateBytes(gateUpPlan) &&
@@ -552,58 +642,61 @@ void ggufPlans() {
           "GGUF matrix three-lane plans run two fragments");
   for (const auto [rows, storage] :
        {std::pair{1U, 16U}, {8U, 16U}, {9U, 16U}, {17U, 32U}, {25U, 32U}, {32U, 32U}, {33U, 48U}, {48U, 48U},
-        {49U, 64U}, {64U, 64U}, {65U, 128U}, {100U, 128U}, {129U, 256U}, {2048U, 2048U}}) {
-    const LinearPlan prefill = linear.plan({{5120, 17408}, rows, LinearEpilogue::UpWithGate},
-                                           blockProjection(5120, 17408, 1));
-    // Plans of up to 64 rows take the decode tiles, here the matrix tile (an
-    // up-with-gate of one row too, which the column tile does not run), unsplit;
-    // the 128-row prefill tile takes the rest.
-    const bool matrix = rows <= kMaximumDecodeTileRows;
+        {49U, 64U}, {64U, 64U}, {65U, 80U}, {100U, 112U}, {192U, 192U}, {193U, 224U}, {2048U, 2048U}}) {
+    const LinearPlan prefill =
+        Linear(simulatedDevice(10, 16), Int8Activations::Off, StepKind::Prefill)
+            .plan({{5120, 17408}, rows, LinearEpilogue::UpWithGate}, blockProjection(5120, 17408, 1));
+    // Whole fragments of 16 on the matrix tile, whole 32 rows on the prefill tile.
+    const bool matrix = rows <= 192;
     require(prefill.storageRows() == storage && prefill.gateScratchBytes() == gateBytes(prefill) &&
                 prefill.configuration().tile == (matrix ? LinearTile::GgufMatrix : LinearTile::GgufPrefill) &&
                 prefill.configuration().splits == 1 && prefill.scratchSize().partials == 0,
             "GGUF tile rows and splits");
   }
-  // The staged and matrix tiles run plans of at most 128 rows, two row groups.
-  const LinearWorkload longPrefill{{5120, 17408}, 129, LinearEpilogue::None};
-  rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufStaged}, FloatOutput::BFloat16); },
-          "the staged block tile runs plans of up to 128 rows", "the staged tile took a plan past 128 rows");
-  rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufMatrix}, FloatOutput::BFloat16); },
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes",
-          "the matrix tile took a plan past 128 rows");
+  require(Linear::plan({{5120, 17408}, 192, LinearEpilogue::None},
+                       {.tile = LinearTile::GgufStaged, .splits = 4}, FloatOutput::BFloat16)
+                  .scratchSize()
+                  .counters == 4 * 5120 / GGUF_STAGED_COLUMNS * sizeof(uint32_t),
+          "four row groups count their partitions apart");
   rejects([&] { (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .splits = 3}, FloatOutput::BFloat16); },
-          "staged block splits take whole 32-input groups", "the staged tile split K three ways");
-  // The arena bound, of the shape without its formats, covers every plan on
-  // the decode tiles; here the 64-row tile's is the largest, which fused and
-  // gate/up plans share.
+          "staged block splits take whole pairs of 32-input steps", "the staged tile split K three ways");
+  // Nor into partitions that start on an odd step: 2304 inputs, 72 steps, take four at most.
+  rejects([&] { (void)Linear::plan({{1024, 2304}, 48, LinearEpilogue::None},
+                                   {.tile = LinearTile::GgufStaged, .splits = 8}, FloatOutput::BFloat16); },
+          "staged block splits take whole pairs of 32-input steps", "the staged tile took partitions of nine steps");
+  {
+    const Projection key = blockProjection(1024, 2304, 1, GGUF_FMT_AF4G64);
+    const Linear wide = gpu(9, 20, StepKind::Decode);
+    const LinearConfig register32 = wide.plan({{1024, 2304}, 32, LinearEpilogue::None}, key).configuration(),
+                       staged48 = wide.plan({{1024, 2304}, 48, LinearEpilogue::None}, key).configuration();
+    require(register32.tile == LinearTile::GgufRegister && register32.splits == 8 &&
+                staged48.tile == LinearTile::GgufStaged && staged48.splits == 4,
+            "the splits of Inkling-2-Mini's k and v on 20 Apple9 cores");
+  }
+  // The bound of the shape without its formats covers every plan on the decode tiles, the 64-row tile's the largest.
   const ProjectionShape downShape{5120, 17408};
   const LinearPlan most = linear.plan({{5120, 17408}, kMaximumDecodeTileRows, LinearEpilogue::Residual},
                                       blockProjection(5120, 17408, 1));
   require(most.storageRows() == kMaximumDecodeTileRows &&
               linear.scratchSize(downShape, kMaximumDecodeTileRows).partials == most.scratchSize().partials,
           "GGUF decode scratch bound");
-  // Float projections take the neural accelerator tile from 1.5 of its
-  // 64 x 32 tiles per core for BF16 values, 2 for F32 values and 3 for a
-  // quantized format's rows: on 16 cores a router of 256 experts from 129,
-  // 193 and 321 rows, F32 alpha/beta (N 64) from 961; never on Apple9 or
-  // below 16 rows.
+  // The accelerator tile from 1.5 (BF16), 2 (F32) or 3 (quantized) tiles a core, never on Apple9 or below 16 rows.
   const Linear oneCore = gpu(10, 1);
   constexpr uint32_t kF32 = QuantizedSegment::kFloat32;
   for (const auto [format, first] : {std::pair{uint32_t{GGUF_FMT_BF16}, 129U}, std::pair{kF32, 193U},
                                      std::pair{uint32_t{GGUF_FMT_AF8G64}, 321U}, std::pair{uint32_t{GGUF_FMT_Q4K}, 321U}})
-    require(linear.ggufFloatTile(32, 256, format) == FloatTile::Simdgroup &&
-                linear.ggufFloatTile(first - 1, 256, format) == FloatTile::Simdgroup &&
-                linear.ggufFloatTile(first, 256, format) == FloatTile::NeuralAccelerator &&
-                linear.ggufFloatTile(2048, 256, format) == FloatTile::NeuralAccelerator &&
-                oneCore.ggufFloatTile(15, 256, format) == FloatTile::Simdgroup &&
-                oneCore.ggufFloatTile(16, 256, format) == FloatTile::NeuralAccelerator,
+    require(floatTile(linear, 32, 256, format) == FloatTile::Simdgroup &&
+                floatTile(linear, first - 1, 256, format) == FloatTile::Simdgroup &&
+                floatTile(linear, first, 256, format) == FloatTile::NeuralAccelerator &&
+                floatTile(linear, 2048, 256, format) == FloatTile::NeuralAccelerator &&
+                floatTile(oneCore, 15, 256, format) == FloatTile::Simdgroup &&
+                floatTile(oneCore, 16, 256, format) == FloatTile::NeuralAccelerator,
             std::string("GGUF float tile rule of ") + (format == kF32 ? "f32" : kQuantFormats[format].name) + " rows");
-  require(linear.ggufFloatTile(960, 64, kF32) == FloatTile::Simdgroup &&
-              linear.ggufFloatTile(961, 64, kF32) == FloatTile::NeuralAccelerator,
+  require(floatTile(linear, 960, 64, kF32) == FloatTile::Simdgroup &&
+              floatTile(linear, 961, 64, kF32) == FloatTile::NeuralAccelerator,
           "GGUF float tile rule of F32 alpha/beta");
 
-  // Apple9 decodes every GGUF width with the exact register tile, all lanes
-  // in one threadgroup, and K splits from the core count; prefill stages.
+  // All lanes in one threadgroup, and K splits from the core count; prefill stages.
   for (const SplitAnchor &anchor : kRegisterSplitAnchors) {
     const LinearPlan plan = anchorPlan(9, anchor);
     require(plan.configuration().tile == LinearTile::GgufRegister && plan.input() == LinearInput::Table16,
@@ -629,13 +722,7 @@ void ggufPlans() {
                                             blockProjection(17408, 5120, 1));
   require(registerGateUp.gateScratchBytes() == gateBytes(registerGateUp),
           "Apple9 GGUF gate/up runs a gate pass into the gate scratch");
-  // Past the register tile's 32 rows the staged tile holds a plan up to 128, the prefill tile past them.
-  for (const uint32_t rows : {33U, 64U, 100U, 128U, 129U})
-    require(m3.plan({{5120, 17408}, rows, LinearEpilogue::Residual}, blockProjection(5120, 17408, 1))
-                    .configuration()
-                    .tile == (rows <= kMaximumStagedRows ? LinearTile::GgufStaged : LinearTile::GgufPrefill),
-            "Apple9 GGUF plans past the register tile stage up to 128 rows, take the prefill tile past them");
-  require(m3.ggufFloatTile(2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
+  require(floatTile(m3, 2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
           "Apple9 float projections take the simdgroup tile");
   // The bound covers the register tile's 32 rows and the staged tile's 64.
   const LinearScratchSize bound = m3.scratchSize(downShape, kMaximumDecodeTileRows);
@@ -645,36 +732,31 @@ void ggufPlans() {
                        m3.plan({down.matrix, kMaximumDecodeTileRows, LinearEpilogue::Residual},
                                blockProjection(5120, 17408, 1)).scratchSize().partials),
           "Apple9 GGUF decode scratch bound");
-  // Apple9 stages the IQ2, IQ3_XXS and IQ1 formats wherever the staged tile
-  // holds the lanes' rows unpadded, and Q2_K from two lanes. A projection
-  // stages only when every quantized segment's format does; its plan binds
-  // the register tile's rows, and the decode scratch bound covers both tiles.
+  // Apple9 stages the IQ2, IQ3_XXS and IQ1 formats, and Q2_K from two lanes, where every segment's format does.
   for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
     const auto plan = [&](std::initializer_list<uint32_t> formats) {
       const uint32_t n = uint32_t(formats.size()) * 1024;
       return m3.plan({{n, 5120}, lanes * 8, LinearEpilogue::None},
                      blockProjection(n, 5120, formats));
     };
-    const LinearTile iq = lanes == 3 ? LinearTile::GgufRegister : LinearTile::GgufStaged;
-    const LinearTile q2k = lanes == 2 || lanes == 4 ? LinearTile::GgufStaged : LinearTile::GgufRegister;
+    const LinearTile iq = LinearTile::GgufStaged, q2k = lanes >= 2 ? LinearTile::GgufStaged : LinearTile::GgufRegister;
     bool staged = true;
     for (const uint32_t format :
          {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
       staged = staged && plan({format}).configuration().tile == iq;
     require(staged && plan({GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1M}).configuration().tile == iq,
-            "Apple9 stages the IQ2, IQ3_XXS and IQ1 formats at unpadded lanes");
-    require(plan({GGUF_FMT_Q2K}).configuration().tile == q2k, "Apple9 stages Q2_K from two unpadded lanes");
+            "Apple9 stages the IQ2, IQ3_XXS and IQ1 formats");
+    require(plan({GGUF_FMT_Q2K}).configuration().tile == q2k, "Apple9 stages Q2_K from two lanes");
     for (const uint32_t format : {GGUF_FMT_Q4K, GGUF_FMT_Q6K, GGUF_FMT_IQ4XS, GGUF_FMT_IQ3S, GGUF_FMT_Q80,
                                   GGUF_FMT_Q40, GGUF_FMT_Q50, GGUF_FMT_Q51, GGUF_FMT_MXFP4, GGUF_FMT_BF16})
       require(plan({format}).configuration().tile == LinearTile::GgufRegister, "Apple9 keeps other formats' registers");
-    // F16, which the register tile does not take (quant_register_format), stages at every lane count, alone or
-    // beside a register format.
+    // F16, which the register tile does not take, stages at every lane count, alone or beside a register format.
     require(plan({GGUF_FMT_F16}).configuration().tile == LinearTile::GgufStaged &&
                 plan({GGUF_FMT_Q4K, GGUF_FMT_F16}).configuration().tile == LinearTile::GgufStaged,
             "Apple9 stages a projection with an F16 segment");
-    // Its decode storage holds the staged tile's rows: three lanes' 24 rows pad to 32.
+    // Its decode storage holds the staged tile's rows.
     const ProjectionShape f16Shape = blockProjection(1024, 5120, std::array<uint32_t, 1>{GGUF_FMT_F16}).shape();
-    require(!f16Shape.registerFormats &&
+    require(!f16Shape.formats.registerTakes &&
                 m3.storageRows(lanes * 8, f16Shape) == plan({GGUF_FMT_F16}).storageRows() &&
                 m3.storageRows(lanes * 8, ProjectionShape{1024, 5120}) == lanes * 8,
             "Apple9 decode storage holds an F16 projection's staged rows");
@@ -697,10 +779,7 @@ void ggufPlans() {
                   bound.counters >= size.counters,
               "Apple9 GGUF decode scratch bound covers both tiles");
   }
-  // Apple9 registers projections of whole 64-input spans in a format of one group per meta unit, of fewer inputs
-  // than 256 or no multiple of it (Qwen3.8-Flash-Next's Q8_0 hyper-connection projections take 320), and its decode
-  // scratch bound covers them. A format of several groups per meta unit (Q2_0) stages such a projection, and its bound
-  // holds no table.
+  // Apple9 registers whole 64-input spans in a format of one group a meta unit and stages one of several groups.
   for (const uint32_t k : {64U, 192U, 320U, 640U}) {
     const Projection q80 = blockProjection(1024, k, 1, GGUF_FMT_Q80), q20 = blockProjection(1024, k, 1, GGUF_FMT_Q20);
     const LinearScratchSize narrow = m3.scratchSize(q80.shape(), kMaximumDecodeTileRows);
@@ -716,61 +795,60 @@ void ggufPlans() {
               "Apple9 registers a Q2_0 projection of " + std::to_string(k) + " inputs");
     }
   }
-  // Apple10 runs every format on the matrix tile (IQ2_XXS's grid among them), on every grid: its register and staged
-  // tiles take no plan but the int8 decode tiles' (decodeInt8). A gate/up pair runs two passes, its decode storage
-  // holds the matrix tile's fragments of the shape's rows, and the decode scratch bound covers every plan.
+  // On Apple10 the matrix tile takes every format, a gate/up pair in two passes.
   require(linear.plan({{5120, 17408}, 24, LinearEpilogue::Residual},
                       blockProjection(5120, 17408, 1, GGUF_FMT_IQ2XXS)).configuration().tile == LinearTile::GgufMatrix,
           "Apple10 runs every format on the matrix tile");
   {
-    // Flash-Next's hyper-connection down projection, Q8_0 of ten threadgroups (87 KB in flight unsplit), splits K
-    // by the law at every count of rows from 3, a decode step's or a prompt chunk's: in two on 20 cores of 13.5 GB/s
-    // (162 KB in 600 ns), in four on 32 (259 KB).
+    // K splits by the bytes in flight at the rows of one row group: in two on 20 cores, in four on 32.
     const Projection hyperDown = blockProjection(320, 10240, 1, GGUF_FMT_Q80);
     for (const auto [cores, splits] : {std::pair{20U, 2U}, {32U, 4U}})
-      for (uint32_t rows = GGUF_COLUMN_ROWS + 1; rows <= kMaximumDecodeTileRows; ++rows)
+      for (uint32_t rows = GGUF_COLUMN_ROWS + 1; rows <= kMatrixGroupRows; ++rows)
         require(gpu(10, cores).plan({{320, 10240}, rows, kNone}, hyperDown).configuration() ==
                     LinearConfig{.tile = LinearTile::GgufMatrix, .splits = splits},
                 "Apple10 splits the hyper-connection down projection by the matrix law");
-    const Linear m5 = gpu(10, 32);
-    for (const uint32_t format : {GGUF_FMT_Q4K, GGUF_FMT_IQ2XXS, GGUF_FMT_Q20})
-      for (const auto [n, k] : {std::pair{1024U, 5120U}, {512U, 2560U}, {2560U, 6144U}, {320U, 10240U}}) {
-        const Projection p = blockProjection(n, k, 1, format), gate = blockProjection(n, k, 1, format);
-        const LinearScratchSize bound = m5.scratchSize(p.shape(), kMaximumDecodeTileRows);
-        for (uint32_t rows = 8; rows <= kMaximumDecodeTileRows; rows += 8) {
-          const LinearPlan plan = m5.plan({{n, k}, rows, kNone}, p);
-          const LinearPlan pairPlan = m5.plan({{n, k}, rows, kGateUp}, p, &gate);
-          const LinearScratchSize need = plan.scratchSize();
-          require(plan.configuration().tile == LinearTile::GgufMatrix &&
-                      pairPlan.configuration().tile == LinearTile::GgufMatrix &&
-                      !pairPlan.configuration().oneGateUpPass &&
-                      std::max(plan.storageRows(), pairPlan.storageRows()) == m5.storageRows(rows, p.shape()) &&
-                      plan.storageRows() == matrixStorageRows(rows) && bound.input >= need.input &&
-                      bound.sums >= need.sums && bound.partials >= need.partials && bound.counters >= need.counters,
-                  "Apple10 decode storage and scratch bound follow the matrix tile");
+    for (const uint32_t cores : {10U, 16U, 32U, 40U})
+      for (const uint32_t format : {GGUF_FMT_Q4K, GGUF_FMT_IQ2XS, GGUF_FMT_Q20})
+        for (const auto [n, k] : {std::pair{1024U, 5120U}, {512U, 2560U}, {2560U, 6144U}, {320U, 10240U}}) {
+          const Linear m5 = gpu(10, cores, StepKind::Decode);
+          const Projection p = blockProjection(n, k, 1, format), gate = blockProjection(n, k, 1, format);
+          constexpr uint32_t kMost = 512;
+          const LinearScratchSize most = m5.scratchSize(p.shape(), kMost);
+          for (uint32_t rows = 8; rows <= kMost; rows += 8) {
+            const bool pairs = rows <= kMaximumDecodeTileRows;
+            const LinearPlan plan = m5.plan({{n, k}, rows, kNone}, p),
+                             pair = pairs ? m5.plan({{n, k}, rows, kGateUp}, p, &gate) : plan;
+            const LinearScratchSize need = plan.scratchSize(), bound = m5.scratchSize(p.shape(), rows);
+            const bool matrix = plan.configuration().tile == LinearTile::GgufMatrix;
+            require((matrix || plan.configuration().tile == LinearTile::GgufPrefill) &&
+                        pair.configuration() == plan.configuration() &&
+                        plan.storageRows() == (matrix ? matrixStorageRows(rows) : prefillStorageRows(rows)) &&
+                        plan.storageRows() <= m5.storageRows(rows, p.shape()) && bound.partials >= need.partials &&
+                        bound.counters >= need.counters,
+                    "Apple10 decode storage and scratch bound hold the matrix and prefill tiles' plans");
+            // The storage of a shape without formats holds any format's plan, and the bound of more rows any fewer's.
+            const Linear step = gpu(10, cores, StepKind::Decode);
+            require(step.plan({{n, k}, rows, kNone}, p).storageRows() <= step.storageRows(rows, ProjectionShape{n, k}) &&
+                        most.partials >= need.partials && most.counters >= need.counters,
+                    "Apple10 storage of a shape without its formats, or the scratch bound of more rows, is below a plan's");
+          }
         }
-      }
   }
-  // No unrotated plan runs the staged tile's 16-row lane on any family: Apple10 and Apple11 run the matrix tile,
-  // whose fragments hold 16 rows, and Apple9 never took the lane. A projection of float segments alone takes the
-  // float tiles, its quantized plan none.
+  // One lane's plan stores its tile's rows.
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {0U, 10U, 12U, 16U, 20U, 32U, 40U, 80U}) {
+    for (const uint32_t cores : {0U, 10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U}) {
       const Linear device = gpu(family, cores);
       for (const auto [n, k] : {std::pair{17408U, 5120U}, {5120U, 17408U}, {248320U, 5120U}, {1024U, 5120U}})
         for (const uint32_t format : {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ4XS, GGUF_FMT_Q4K, GGUF_FMT_AF4G64, GGUF_FMT_Q80}) {
           const Projection p = blockProjection(n, k, 1, format);
           const LinearPlan one = device.plan({{n, k}, 8, kNone}, p);
-          require(!one.configuration().sixteenRows &&
-                      one.storageRows() == (family >= 10 ? 16U : 8U) &&
+          require(one.storageRows() == (family >= 10 ? 16U : 8U) &&
                       one.storageRows() <= device.storageRows(8, p.shape()),
                   "one lane's plan stores its tile's rows: family " + std::to_string(family) + ", " +
                       std::to_string(cores) + " cores, " + std::to_string(n) + " x " + std::to_string(k));
         }
     }
-  // Apple9's staged tile splits K by the register tile's tiers of eight
-  // partitions: on 40 cores 17408 x 5120 in four, 5120 x 17408 and 320 x
-  // 10240 (sixteen on the register tile) in eight.
+  // Apple9's staged tile splits K by the register tile's tiers of eight partitions.
   for (const auto [n, k, splits] : {std::tuple{17408U, 5120U, 4U}, {5120U, 17408U, 8U}, {320U, 10240U, 8U}}) {
     const LinearPlan decode = m3.plan({{n, k}, 8, LinearEpilogue::None},
                                       blockProjection(n, k, 1, GGUF_FMT_IQ2XXS));
@@ -783,8 +861,7 @@ void ggufPlans() {
     rejects([&] { (void)Linear::plan(down, config, FloatOutput::BFloat16); },
             "the register block tile takes up to four table tiles' rows and a K unit per split",
             "the register tile took a K split that is not a power of two up to the maximum");
-  // Split boundaries fall on coefficient units, of 64 inputs at the fewest, and the register tile holds no more
-  // rows than its four table tiles, a plan of 33 rows on the decode tiles stages.
+  // Split boundaries fall on coefficient units, of 64 inputs at the fewest; the register tile holds four table tiles.
   const LinearWorkload chunk{{5120, 17408}, 128, LinearEpilogue::None};
   rejects(
       [&] {
@@ -804,25 +881,24 @@ void ggufPlans() {
   // The prefill tile runs plans of any rows on their matrix grid, unsplit.
   rejects([&] { (void)Linear::plan(chunk, {.tile = LinearTile::GgufPrefill, .splits = 2}, FloatOutput::BFloat16); },
           "invalid block prefill configuration", "the prefill tile split K");
-  // No plan spreads its walks: Apple9's staged tile walks in lockstep, and Apple10 and Apple11 run the matrix tile,
-  // as every plan past the decode tiles does.
+  // The int8 prefill tile alone runs a gate/up pair of more rows than the decode tiles hold, and splits K to four ways.
+  const LinearWorkload longPair{{17408, 5120}, kMaximumDecodeTileRows + 1, LinearEpilogue::GateUp};
+  (void)Linear::plan(longPair, {.tile = LinearTile::GgufPrefillInt8, .splits = 4}, FloatOutput::BFloat16);
+  rejects([&] { (void)Linear::plan(longPair, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16); },
+          "a gate/up pair past the decode tiles' rows runs only on the int8 prefill tile",
+          "the bf16 prefill tile took a long gate/up pair");
+  rejects([&] { (void)Linear::plan(chunk, {.tile = LinearTile::GgufPrefillInt8, .splits = 8}, FloatOutput::BFloat16); },
+          "invalid block prefill configuration", "the int8 prefill tile split K eight ways");
   const Projection iq = blockProjection(5120, 17408, 1, GGUF_FMT_IQ2XXS);
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {8U, 12U, 15U, 16U, 20U, 40U}) {
+    for (const uint32_t cores : {8U, 12U, 15U, 16U, 20U, 40U, 60U, 64U, 80U}) {
       const Linear device = gpu(family, cores);
       for (const uint32_t rows : {8U, 33U, 64U}) {
         const LinearConfig decode =
             device.plan({down.matrix, rows, LinearEpilogue::Residual}, iq).configuration();
-        require(decode.tile == (family >= 10 ? LinearTile::GgufMatrix : LinearTile::GgufStaged) && !decode.spread,
-                "GGUF decode walk default");
+        require((decode.tile == LinearTile::GgufStaged) == (family == 9), "GGUF decode tile default");
       }
-      for (const uint32_t rows : {65U, 128U})
-        require(!device.plan({down.matrix, rows, LinearEpilogue::Residual}, iq)
-                     .configuration().spread,
-                "a GGUF plan past the decode tiles spreads its walks");
-      // A gate/up pair runs two passes, of one format or two, its gate pass into the gate scratch. The decode scratch
-      // bound, of a shape without formats, covers the partials of either: the matrix tile's over its rows and a
-      // counter per 32 columns, Apple9's staged tile's over its tile's rows and one per 64.
+      // The gate runs into the gate scratch; the decode scratch bound covers the partials of either format's.
       for (const uint32_t n : {1024U, 17408U}) {
         const LinearMatrix matrix{n, 5120};
         const Projection up = blockProjection(n, 5120, 1, GGUF_FMT_IQ2XXS),
@@ -840,7 +916,7 @@ void ggufPlans() {
             const uint32_t splits = plan->configuration().splits;
             const bool matrixTile = plan->configuration().tile == LinearTile::GgufMatrix;
             const uint64_t partialRows = matrixTile ? rows : plan->storageRows();
-            const uint32_t counterColumns = matrixTile ? GGUF_COLUMN_COLUMNS : GGUF_TILE_COLUMNS;
+            const uint32_t counterColumns = matrixTile ? GGUF_COLUMN_COLUMNS : plan->stagedColumns();
             require(bound.partials >= need.partials && bound.counters >= need.counters &&
                         need.partials == (splits > 1 ? uint64_t{splits} * partialRows * n * 4 : 0) &&
                         need.counters == (splits > 1 ? n / counterColumns * 4 : 0),
@@ -858,58 +934,46 @@ void ggufPlans() {
     require(c == LinearConfig{.tile = LinearTile::GgufMatrix, .splits = 1},
             "the 27B gate/up pair's passes on " + std::to_string(cores) + " cores");
   }
+  constexpr const char *kOnePass =
+      "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass";
   rejects(
       [&] {
-        (void)Linear::plan(down, {.tile = LinearTile::GgufRegister, .splits = 8, .spread = true},
+        (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .decodeInt8 = true},
                            FloatOutput::BFloat16);
       },
-      "only the staged block tile spreads its walks", "the register tile spread its walks");
-  rejects(
-      [&] {
-        (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .oneGateUpPass = true}, FloatOutput::BFloat16);
-      },
-      "only a staged or column block gate/up of up to 32 rows runs gate and up in one pass",
-      "a residual plan ran gate/up in one pass");
+      kOnePass, "a residual plan ran gate/up in one pass");
   rejects(
       [&] {
         (void)Linear::plan({{17408, 5120}, kMaximumPairRows + 1, LinearEpilogue::GateUp},
-                           {.tile = LinearTile::GgufStaged, .oneGateUpPass = true}, FloatOutput::BFloat16);
+                           {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .decodeInt8 = true},
+                           FloatOutput::BFloat16);
       },
-      "only a staged or column block gate/up of up to 32 rows runs gate and up in one pass",
-      "a gate/up pair of 33 rows ran in one pass");
-  // The 16-row tile holds a plan of at most 8 rows on the staged tile only.
-  for (const auto &[w, config] :
-       {std::pair{down, LinearConfig{.tile = LinearTile::GgufRegister, .sixteenRows = true}},
-        {LinearWorkload{down.matrix, 16, LinearEpilogue::Residual},
-         LinearConfig{.tile = LinearTile::GgufStaged, .sixteenRows = true}}})
-    rejects([&] { (void)Linear::plan(w, config, FloatOutput::BFloat16); },
-            "only a staged block plan of at most 8 rows runs the 16-row tile",
-            "the 16-row tile took more rows than 8 or another tile");
-  // Int8 activations run on a staged plan whose K splits keep whole PQ2_0 blocks, past the int8 tiles' 32 rows in
-  // row groups of them (int8RowGroups): not on the register tile, past the staged tile's 128 rows, or 16 splits of
-  // 5120 inputs (160 groups, no multiple of 16 blocks of 4).
+      kOnePass, "a gate/up pair of 17 rows ran in one pass");
+  rejects([&] { (void)Linear::plan({{17408, 5120}, 8, LinearEpilogue::GateUp},
+                                   {.tile = LinearTile::GgufStaged, .oneGateUpPass = true}, FloatOutput::BFloat16); },
+          kOnePass, "a staged pair in bf16 activations ran in one pass");
+  // K splits keep whole PQ2_0 blocks; past the staged tile's 192 rows only the int8 tiles run a plan.
   for (const auto &[w, config, expected] :
        {std::tuple{LinearWorkload{down.matrix, 16, LinearEpilogue::Residual},
                    LinearConfig{.tile = LinearTile::GgufRegister, .decodeInt8 = true}, "runs int8 activations"},
         {LinearWorkload{down.matrix, kMaximumStagedRows + 1, LinearEpilogue::Residual},
-         LinearConfig{.tile = LinearTile::GgufStaged, .decodeInt8 = true}, "plans of up to 128 rows"},
+         LinearConfig{.tile = LinearTile::GgufStaged}, "plans of up to 192 rows"},
         {LinearWorkload{{5120, 5120}, 16, LinearEpilogue::None},
          LinearConfig{.tile = LinearTile::GgufStaged, .splits = 16, .decodeInt8 = true}, "runs int8 activations"}})
     rejects([&] { (void)Linear::plan(w, config, FloatOutput::BFloat16); }, expected,
-            "int8 activations took another tile, rows past the staged tile's or a split of a PQ2_0 block");
+            "int8 activations took another tile or a split of a PQ2_0 block, or bf16 rows past the staged tile's");
+  require(Linear::plan({down.matrix, SPLASH_MAXIMUM_STEP_ROWS - 8, LinearEpilogue::Residual},
+                       {.tile = LinearTile::GgufStaged, .decodeInt8 = true}, FloatOutput::BFloat16)
+                  .storageRows() == SPLASH_MAXIMUM_STEP_ROWS,
+          "a plan past the staged tile's rows on the int8 tiles stores other than its row groups of 32");
   // A plan of fewer rows on the int8 tiles stores their 16.
   require(Linear::plan(down, {.tile = LinearTile::GgufStaged, .decodeInt8 = true}, FloatOutput::BFloat16)
                   .storageRows() == 16,
           "an 8-row plan on the int8 tiles stores 16 rows");
-  rejects([&] { (void)Linear::plan(chunk, {.tile = LinearTile::GgufPrefill, .spread = true}, FloatOutput::BFloat16); },
-          "only the staged block tile spreads its walks", "the prefill tile spread its walks");
 }
 
-// A plan of one or two rows runs the column tile on every device and format at its own rows, a gate/up pair of one
-// format in one pass and one of two formats on the tiles of more rows; a plan of more rows as before. It takes scratch
-// only split, its partials of its rows (a pair's of both tensors), and a projection of 4096 columns of four bits per
-// weight or more splits on no device here. The column tile takes no more rows, no partition of fewer groups than its
-// simdgroups and no up-with-gate.
+// A gate/up pair of one format in one pass; scratch only when split. More rows, partitions of fewer groups than its
+// simdgroups and an up-with-gate are refused.
 void columnPlans() {
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 32U}, {11U, 12U}})
     for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
@@ -931,7 +995,8 @@ void columnPlans() {
             }
             require(c.tile == LinearTile::GgufColumn && c.oneGateUpPass == gateUp,
                     "a plan of one or two rows runs the column tile");
-            require(c.splits == 1 || !quant_four_bits(format), "a projection of four bits or more split");
+            require(c.splits == 1 || 2 * kQuantFormats[format].block_bytes < kQuantFormats[format].block_elements,
+                    "a projection of four bits or more split");
             const LinearScratchSize split{0, 0, uint64_t{c.splits} * rows * (gateUp ? 2 : 1) * 4096 * sizeof(float),
                                           4096 / GGUF_COLUMN_COLUMNS * sizeof(uint32_t)};
             require(plan.storageRows() == rows &&
@@ -956,9 +1021,35 @@ void columnPlans() {
   std::cout << "column plans: ok\n";
 }
 
-// A plan of 3 to 64 rows runs the decode tiles, whoever runs it: the configuration and storage of the plan of its table
-// tiles' rows (8 a tile), whose rows past its own are padding, on every device row and epilogue, a gate/up pair's
-// among them. One or two rows run the column tile (columnPlans).
+// The configurations a shape names (decodeConfigurations) take at least the scratch of every plan of the shape.
+void shapesBoundTheirPlans() {
+  for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 20U}, {9U, 40U}, {9U, 80U}, {10U, 16U}, {10U, 32U},
+                                     {10U, 80U}, {11U, 12U}}) {
+    const Linear linear = gpu(family, cores, StepKind::Decode);
+    for (const auto &[n, k] : {std::pair{17408U, 5120U}, {5120U, 17408U}, {5120U, 6144U}, {512U, 2048U}, {2048U, 512U}})
+      for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
+        const Projection up = blockProjection(n, k, 1, format),
+                         other = blockProjection(n, k, 1, format == GGUF_FMT_Q4K ? GGUF_FMT_Q80 : GGUF_FMT_Q4K);
+        for (const auto &[epilogue, gate] :
+             {std::pair{LinearEpilogue::None, static_cast<const Projection *>(nullptr)},
+              {LinearEpilogue::Residual, nullptr}, {LinearEpilogue::GateUp, &up}, {LinearEpilogue::GateUp, &other}})
+          for (uint32_t rows = 1; rows <= kMaximumDecodeTileRows; ++rows) {
+            const LinearPlan plan = linear.plan(up, rows, epilogue, gate);
+            const LinearScratchSize need = plan.scratchSize();
+            LinearScratchSize bound;
+            for (const LinearConfig &each :
+                 decodeConfigurations(linear.calibration(), linear.int8Activations(), StepKind::Decode, plan.workload(),
+                                      unitFormats(up.shape())))
+              bound.include(Linear::plan(plan.workload(), each, FloatOutput::BFloat16).scratchSize());
+            if (need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
+                need.counters > bound.counters)
+              broke("a plan takes more scratch than its shape's configurations", family, cores, plan.workload());
+          }
+      }
+  }
+}
+
+// A plan of 3 to 64 rows is that of its table tiles' rows (8 a tile), those past its own padding.
 void decodeTileRows() {
   const Projection down = blockProjection(5120, 17408, 1), iq = blockProjection(17408, 5120, 1, GGUF_FMT_IQ2XXS),
                    af4 = blockProjection(17408, 5120, 1, GGUF_FMT_AF4G64),
@@ -978,9 +1069,7 @@ void decodeTileRows() {
   }
 }
 
-// A rotated projection's scratch holds the bf16 rotated rows of the decode
-// tiles' most (64 rows) in decode and of the token budget (2048) in prefill;
-// an unrotated one's holds none.
+// The rotated rows of 64 rows in decode and 2048 in prefill; an unrotated projection has none.
 void scratchBoundsRotated() {
   const Linear linear = gpu(10, 16);
   for (const bool rotated : {false, true}) {
@@ -991,26 +1080,8 @@ void scratchBoundsRotated() {
   }
 }
 
-// The GGUF decode split rules are per-core laws, checked at every core count
-// (zero is the fallback), every family and a grid of widths, inputs, epilogues
-// and segment counts, in Q4_K and IQ4_XS (four and a half and four and a
-// quarter bits per weight, both four-bit formats), a gate/up pair beside a
-// gate of its format, rather than at the measured machines:
-// - every batch width runs one tile's plan: Apple10's and Apple11's matrix
-//   tile over its 16-row fragments; Apple9's register tile, or its staged tile
-//   over its tile's rows; the matrix and register tiles and Apple9's staged
-//   tile take one split at every width, so a request's sums there do not
-//   depend on the requests batched with it;
-// - a split count is a power of two up to the maximum whose partitions keep
-//   the kernel's floor (register: one 256-input unit, staged and matrix: 512
-//   inputs in whole 32-input groups);
-// - the staged tile never spreads its walks on Apple9, the register and
-//   matrix tiles never, and no gate/up pair runs in one pass;
-// - it depends on the grid per core only: doubling the width and the core
-//   count (the cores' bytes a second with them) keeps it; more cores never
-//   lower it and a wider grid never raises it;
-// - the arena bound (of the shape without formats) covers every segment
-//   count, format and pass mode.
+// At every core count, family and epilogue: one split at every batch width, a power of two whose partitions keep the
+// kernel's floor, never less on more cores, more on a wider grid.
 void ggufCoreLaws() {
   constexpr std::array<uint32_t, 16> widths{256, 512, 768, 1024, 1536, 2048, 3072, 4096, 5120,
                                             6144, 8192, 12288, 16384, 24576, 65536, 248320};
@@ -1018,9 +1089,6 @@ void ggufCoreLaws() {
   for (const uint32_t family : {9U, 10U, 11U})
     for (uint32_t cores = 0; cores <= 128; ++cores) {
       const Linear linear = gpu(family, cores), more = gpu(family, cores + 1), twice = gpu(family, 2 * cores);
-      const uint32_t planned = simulatedDevice(family, cores).plannedGpuCores();
-      const bool spreads = family >= 10 && planned >= 16,
-                 twiceSpreads = family >= 10 && simulatedDevice(family, 2 * cores).plannedGpuCores() >= 16;
       for (const uint32_t format : {uint32_t{GGUF_FMT_Q4K}, uint32_t{GGUF_FMT_IQ4XS}})
         for (const uint32_t n : widths)
           for (const uint32_t k : inputs)
@@ -1033,112 +1101,34 @@ void ggufCoreLaws() {
                                    g = blockProjection(width, k, 1, format);
                   return l.plan({{width, k}, rows, epilogue}, up, gateUp ? &g : nullptr);
                 };
-                // The grid of a lane's column tiles: a one-format pair's of
-                // both tensors where it may run in one pass.
-                const uint32_t columns = gateUp && spreads ? 2 * n : n;
-                const auto registers = [&](uint32_t lanes, uint32_t width) {
-                  return family == 9 || 2 * uint64_t{width / 64} * lanes < uint64_t{3} * planned;
-                };
-                // One lane may run the 16-row tile unsplit where it stages on
-                // Apple10 or Apple11: a pair where its tensors' own plans do, a
-                // projection where its bits decide it (IQ4_XS always, Q4_K
-                // never on Apple11), else as Apple10's wave law says.
-                const LinearWorkload own{{n, k}, 8, LinearEpilogue::None};
-                const std::optional<bool> sixteen =
-                    family < 10 || registers(1, columns) ? std::optional(false)
-                    : gateUp ? std::optional(linear.plan(own, gate).configuration().sixteenRows)
-                             : sixteenRowsByBits(p.shape(), family);
-                // Apple10 and Apple11 run the matrix tile at every batch width, over
-                // its fragments' rows, at one configuration: its law reads the
-                // grid and the rate, not the rows. Its partitions keep 512 inputs in
-                // whole groups, a gate/up pair runs two passes, and its split
-                // depends on the grid per core alone.
-                if (family >= 10) {
-                  std::optional<LinearConfig> first;
-                  for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
-                    const uint32_t rows = lanes * 8;
-                    const LinearPlan other = plan(linear, n, rows);
-                    const LinearConfig c = other.configuration();
-                    const uint32_t s = c.splits;
-                    require(c.tile == LinearTile::GgufMatrix && (!first || c == *first) &&
-                                other.input() == LinearInput::Plain && other.storageRows() == matrixStorageRows(rows) &&
-                                !c.sixteenRows && !c.spread && !c.oneGateUpPass,
-                            "GGUF matrix plan depends on the batch width");
-                    require(s >= 1 && s <= 8 && (s & (s - 1)) == 0 && (s == 1 || (k / s >= 512 && (k / 32) % s == 0)),
-                            "GGUF matrix partition below the kernel floor");
-                    if (!first) first = c;
-                  }
-                  if (cores)
-                    for (const uint32_t rows : {8U, 32U}) {
-                      const LinearConfig at = plan(linear, n, rows).configuration(),
-                                         doubled = plan(twice, 2 * n, rows).configuration(),
-                                         withMore = plan(more, n, rows).configuration(),
-                                         wider = plan(linear, 2 * n, rows).configuration();
-                      require(doubled == at, "GGUF matrix plan depends on more than the grid per core");
-                      require(withMore.splits >= at.splits, "GGUF matrix split count falls with more cores");
-                      require(wider.splits <= at.splits, "GGUF matrix split count rises with the width");
-                    }
-                  const LinearScratchSize bound = linear.scratchSize({n, k}, kMaximumDecodeTileRows);
-                  for (const uint32_t rows : {8U, 16U, 24U, 32U}) {
-                    const LinearScratchSize need =
-                        linear.plan({{n, k}, rows, epilogue}, p, gateUp ? &gate : nullptr).scratchSize();
-                    require(bound.input >= need.input && bound.sums >= need.sums && bound.partials >= need.partials &&
-                                bound.counters >= need.counters,
-                            "GGUF decode arena bound below a matrix plan");
-                  }
-                  continue;
-                }
-                // Every batch width takes its tile and binds its tile's rows; the
-                // tiers' tiles take one configuration at every width.
-                std::optional<LinearConfig> registerConfig, stagedConfig, oneLane;
+                // One configuration at every batch width, whose split depends on the grid a core alone.
+                const bool registers = family == 9;
+                std::optional<LinearConfig> first;
                 for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
                   const uint32_t rows = lanes * 8;
                   const LinearPlan other = plan(linear, n, rows);
                   const LinearConfig c = other.configuration();
-                  const bool staged = !registers(lanes, columns), tiers = !staged || family == 9;
-                  std::optional<LinearConfig> &first = staged ? stagedConfig : registerConfig;
-                  require(c.tile == (staged ? LinearTile::GgufStaged : LinearTile::GgufRegister) &&
-                              (!first || (tiers ? c == *first : c.splits <= first->splits)) &&
-                              other.input() == (staged ? LinearInput::Plain : LinearInput::Table16) &&
-                              (lanes == 1 && c.splits == 1 ? !sixteen.has_value() || c.sixteenRows == *sixteen
-                                                           : !c.sixteenRows) &&
-                              other.storageRows() == (c.sixteenRows ? 16U : staged && rows == 24 ? 32U : rows),
-                          "GGUF decode plan depends on the batch width");
-                  if (!first || !tiers) first = c;
-                  if (lanes == 1) oneLane = c;
-                  // The unsplit 16-row lane runs the two-lane plan.
-                  if (lanes == 2 && oneLane->sixteenRows) {
-                    LinearConfig padded = *oneLane;
-                    padded.sixteenRows = false;
-                    require(padded == c, "GGUF one-lane 16-row plan differs from the two-lane plan");
-                  }
                   const uint32_t s = c.splits;
-                  require(s >= 1 && s <= LinearConfig::kMaximumSplits && (s & (s - 1)) == 0 &&
-                              c.spread == (staged && planned >= 16) && (!c.oneGateUpPass || (gateUp && spreads)),
-                          "GGUF decode plan split count, walk or passes");
-                  require(s == 1 || (staged ? k / s >= 512 && (k / 32) % s == 0 : k / 256 / s >= 1),
+                  require(c.tile == (registers ? LinearTile::GgufRegister : LinearTile::GgufMatrix) &&
+                              (!first || c == *first) && !c.oneGateUpPass &&
+                              other.input() == (registers ? LinearInput::Table16 : LinearInput::Plain) &&
+                              other.storageRows() == (registers ? rows : matrixStorageRows(rows)),
+                          "GGUF decode plan depends on the batch width");
+                  require(s >= 1 && s <= (registers ? 16U : 8U) && (s & (s - 1)) == 0 &&
+                              (s == 1 || (registers ? k / s >= 256 : k / s >= 512 && (k / 32) % s == 0)),
                           "GGUF decode partition below the kernel floor");
+                  if (!first) first = c;
                 }
-                if (cores) {
+                if (cores)
                   for (const uint32_t rows : {8U, 32U}) {
                     const LinearConfig at = plan(linear, n, rows).configuration();
-                    // The tile, its split and passes; the staged walk follows
-                    // the core count (kApple10SpreadFromCores), and with it whether
-                    // a pair may run in one pass.
-                    const LinearConfig doubled = plan(twice, 2 * n, rows).configuration();
-                    require((gateUp && spreads != twiceSpreads) ||
-                                (doubled.tile == at.tile && doubled.splits == at.splits &&
-                                 doubled.oneGateUpPass == at.oneGateUpPass && doubled.sixteenRows == at.sixteenRows),
+                    require(plan(twice, 2 * n, rows).configuration() == at,
                             "GGUF decode plan depends on more than the grid per core");
-                    if (at.tile == LinearTile::GgufStaged && family >= 10) continue;
-                    const LinearConfig withMore = plan(more, n, rows).configuration(),
-                                       wider = plan(linear, 2 * n, rows).configuration();
-                    require(withMore.tile != at.tile || withMore.splits >= at.splits,
+                    require(plan(more, n, rows).configuration().splits >= at.splits,
                             "GGUF split count falls with more cores");
-                    require(wider.tile != at.tile || wider.splits <= at.splits,
+                    require(plan(linear, 2 * n, rows).configuration().splits <= at.splits,
                             "GGUF split count rises with the width");
                   }
-                }
                 const LinearScratchSize bound = linear.scratchSize({n, k}, kMaximumDecodeTileRows);
                 for (const uint32_t rows : {8U, 16U, 24U, 32U}) {
                   const LinearScratchSize need =
@@ -1150,10 +1140,7 @@ void ggufCoreLaws() {
                 }
               }
     }
-  // The float tile follows the grid per core and a step's work: once a chunk
-  // takes the neural accelerator, longer chunks, fewer cores and rows of less
-  // work a step (BF16 below F32 below a quantized format's) keep it; never
-  // below 16 rows or on Apple9.
+  // Once a chunk takes the accelerator, longer chunks, fewer cores and lighter rows keep it.
   constexpr std::array<uint32_t, 3> kByWork{GGUF_FMT_BF16, QuantizedSegment::kFloat32, GGUF_FMT_AF8G64};
   for (uint32_t cores = 1; cores <= 128; ++cores)
     for (const uint32_t n : {16U, 64U, 256U, 1024U})
@@ -1163,16 +1150,22 @@ void ggufCoreLaws() {
           const Linear linear = gpu(family, cores), more = gpu(family, cores + 1);
           bool accelerator = false;
           for (uint32_t rows = 1; rows <= 2048; ++rows) {
-            const bool now = linear.ggufFloatTile(rows, n, format) == FloatTile::NeuralAccelerator;
+            const bool now = floatTile(linear, rows, n, format) == FloatTile::NeuralAccelerator;
             require((!accelerator || now) && (!now || rows >= 16) &&
-                        (more.ggufFloatTile(rows, n, format) == FloatTile::Simdgroup || now) &&
-                        (!now || !w || linear.ggufFloatTile(rows, n, kByWork[w - 1]) == FloatTile::NeuralAccelerator),
+                        (floatTile(more, rows, n, format) == FloatTile::Simdgroup || now) &&
+                        (!now || !w || floatTile(linear, rows, n, kByWork[w - 1]) == FloatTile::NeuralAccelerator),
                     "GGUF float tile is not monotone in rows, cores and work");
             accelerator = now;
           }
         }
-        require(gpu(9, cores).ggufFloatTile(2048, n, format) == FloatTile::Simdgroup, "Apple9 GGUF float tile");
+        require(floatTile(gpu(9, cores), 2048, n, format) == FloatTile::Simdgroup, "Apple9 GGUF float tile");
       }
+}
+
+// Plain for a dispatch without the constant.
+uint32_t decodeEpilogue(const metal::ComputeDispatch &dispatch) {
+  return dispatch.constants.size() > GGUF_CONSTANT_DECODE_EPILOGUE ? dispatch.constants[GGUF_CONSTANT_DECODE_EPILOGUE]
+                                                                   : GGUF_DECODE_PLAIN;
 }
 
 metal::MetalBuffer allocate(metal::MetalBackend &backend, uint64_t bytes) {
@@ -1182,8 +1175,7 @@ metal::MetalBuffer allocate(metal::MetalBackend &backend, uint64_t bytes) {
   return buffer;
 }
 
-// An n x k segment in `format` at column `offset`, whose planes hold whole
-// tiles of its rows, unwritten: encoding reads only their sizes.
+// Planes of whole tiles, unwritten: encoding reads only their sizes.
 QuantizedSegment segmentPlanes(metal::MetalBackend &backend, uint32_t format, uint32_t n, uint32_t k,
                                uint32_t offset = 0) {
   const QuantFormat &f = kQuantFormats[format];
@@ -1196,9 +1188,259 @@ QuantizedSegment segmentPlanes(metal::MetalBackend &backend, uint32_t format, ui
   return s;
 }
 
-// A block projection dispatches only as the plan's matrix, and each segment
-// fills whole 64-column tiles, with every buffer the plan needs: the matching
-// projection encodes its dispatch, so only the projection can reject.
+// The row groups lie side by side from row 0 to the plan's last row, within its storage rows; the most whole ones end
+// on the last 16-row fragment, with two short ones at most.
+void prefillRowGroups() {
+  for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
+    const uint32_t most = gguf_prefill_most_whole_groups(rows);
+    for (const uint32_t whole : {0U, most}) {
+      const uint32_t groups = gguf_prefill_groups(rows, whole);
+      uint32_t next = 0;
+      for (uint32_t group = 0; group < groups; ++group) {
+        require(gguf_prefill_group_row(group, whole) == next && next < rows, "a prefill plan's row groups leave or repeat rows");
+        next += group < whole ? GGUF_PREFILL_GROUP_ROWS : GGUF_PREFILL_SHORT_ROWS;
+      }
+      require(next >= rows && next <= prefillStorageRows(rows), "a prefill plan's row groups end past its storage");
+      if (whole == most)
+        require(next == std::max(GGUF_PREFILL_SHORT_ROWS, matrixStorageRows(rows)) && groups - whole <= 2,
+                "a prefill plan's fewest row groups compute a padding fragment");
+    }
+  }
+}
+
+// A threadgroup for each column tile and row group, or on the shared stage for each column tile and 128 rows; the cases
+// hold either side of every bound.
+void prefillDispatches(metal::MetalBackend &backend) {
+  // Encoding reads no weight: one buffer, never written, holds every operand.
+  const metal::MetalBuffer any = test::sharedBuffer(backend, uint64_t{192} << 20);
+  struct Case final {
+    uint32_t family, cores, format, rows, columns, k, whole, groups, walk;
+    bool shared = false;
+  };
+  for (const Case &c : std::initializer_list<Case>{
+           {10, 32, GGUF_FMT_Q4K, 2048, 17408, 5120, 42, 43, 2}, {10, 32, GGUF_FMT_Q4K, 144, 17408, 5120, 3, 3, 2},
+           {10, 32, GGUF_FMT_Q4K, 160, 17408, 5120, 2, 4, 2}, {11, 12, GGUF_FMT_Q4K, 136, 5120, 17408, 3, 3, 2},
+           {9, 10, GGUF_FMT_Q4K, 2048, 5120, 17408, 42, 43, 2}, {9, 10, GGUF_FMT_Q4K, 256, 2048, 4096, 4, 6, 2},
+           // The hyper-connection down projection's five column tiles, short of 6 threadgroups a core and past them.
+           {9, 10, GGUF_FMT_Q4K, 256, 320, 10240, 0, 8, 2}, {9, 10, GGUF_FMT_Q4K, 1024, 320, 10240, 20, 22, 2},
+           // 16-bit weights ask the memory of an Apple9 GPU for 0.8 of what it delivers: two groups at a time, never shared.
+           {9, 10, GGUF_FMT_BF16, 144, 17408, 5120, 3, 3, 2}, {9, 10, GGUF_FMT_BF16, 2048, 5120, 17408, 42, 43, 2},
+           // Of a 32-core M5 Max for 2.4 times that: the shared stage past four groups; of a 16-core M5 Pro for 1.9.
+           {10, 32, GGUF_FMT_BF16, 192, 5120, 17408, 4, 4, 4}, {10, 32, GGUF_FMT_BF16, 193, 5120, 17408, 3, 5, 2, true},
+           {10, 32, GGUF_FMT_BF16, 896, 1024, 5120, 18, 19, 2}, {10, 32, GGUF_FMT_BF16, 897, 1024, 5120, 19, 19, 2, true},
+           {10, 16, GGUF_FMT_BF16, 144, 17408, 5120, 3, 3, 3}, {10, 16, GGUF_FMT_BF16, 2048, 17408, 5120, 42, 43, 2},
+           // Of a 12-core M6 for 2.7 times that: shared past one group, from six threadgroups a core.
+           {11, 12, GGUF_FMT_F16, 48, 5120, 17408, 1, 1, 1}, {11, 12, GGUF_FMT_F16, 49, 5120, 17408, 0, 2, 2, true},
+           {11, 12, GGUF_FMT_F16, 1792, 320, 10240, 36, 38, 2}, {11, 12, GGUF_FMT_F16, 1793, 320, 10240, 37, 38, 2, true},
+           // 8-bit weights of an M6 for 1.4 times: shared past twice its tiles' groups, above 8192 bytes a row; of an
+           // M5 Max for 1.2, 6-bit ones of the M6 for 1.03: their own stages at any K.
+           {11, 12, GGUF_FMT_Q80, 96, 5120, 17408, 2, 2, 2}, {11, 12, GGUF_FMT_Q80, 97, 5120, 17408, 1, 3, 3, true},
+           {11, 12, GGUF_FMT_Q80, 192, 5120, 17408, 4, 4, 2}, {11, 12, GGUF_FMT_Q80, 193, 5120, 17408, 3, 5, 2, true},
+           {11, 12, GGUF_FMT_Q80, 2048, 5120, 8192, 42, 43, 2}, {11, 12, GGUF_FMT_Q80, 2048, 5120, 8256, 42, 43, 2, true},
+           {10, 32, GGUF_FMT_Q80, 144, 5120, 17408, 3, 3, 3}, {10, 32, GGUF_FMT_Q80, 2048, 5120, 17408, 42, 43, 2},
+           {11, 12, GGUF_FMT_Q6K, 144, 5120, 17408, 3, 3, 3}, {11, 12, GGUF_FMT_Q6K, 2048, 5120, 17408, 42, 43, 2}}) {
+    DeviceCapabilities device = simulatedDevice(c.family, c.cores);
+    device.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(device.gpuClass(), c.cores);
+    const Linear linear(device, Int8Activations::On, StepKind::Prefill);
+    const Projection p(c.columns, c.k,
+                       BlockWeights{{QuantizedSegment::planes(c.format, c.columns, c.k, any, any, any)}});
+    const uint32_t columnTiles = c.columns / GGUF_TILE_COLUMNS;
+    for (const auto &[epilogue, suffix] :
+         {std::pair{LinearEpilogue::None, "_a"}, {LinearEpilogue::Residual, "_r"}, {LinearEpilogue::UpWithGate, "_g"},
+          {LinearEpilogue::ClampedSquare, "_c"}}) {
+      const LinearPlan plan =
+          Linear::plan({{c.columns, c.k}, c.rows, epilogue}, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+      metal::CommandGraph graph;
+      (void)linear.add(graph, {.input = any, .output = any, .residual = any, .gateScratch = any}, p, plan);
+      require(graph.dispatches().size() == 1, "a prefill projection of one format is not one dispatch");
+      const metal::ComputeDispatch &dispatch = graph.dispatches()[0];
+      const auto &params = *static_cast<const GgufPrefillParams *>(dispatch.bytes.front().data);
+      const std::string kernel = std::string("gguf_prefill_") + (c.shared ? "shared_" : "") + kQuantFormats[c.format].name + suffix;
+      const bool grid = c.shared ? dispatch.threadgroups.x == (c.rows + 127) / 128 && dispatch.threadgroups.y == columnTiles &&
+                                       dispatch.threadsPerThreadgroup.x == GGUF_PREFILL_SHARED_THREADS
+                                 : dispatch.threadgroups.x == columnTiles * c.groups && dispatch.threadgroups.y == 1 &&
+                                       dispatch.threadsPerThreadgroup.x == GGUF_STAGED_THREADS;
+      if (dispatch.pipelineName != kernel || !grid || params.whole_groups != c.whole || params.walk != c.walk ||
+          params.plane_input_size != c.k)
+        broke("a prefill dispatch does not run its plan's row groups", c.family, c.cores, plan.workload());
+    }
+  }
+  // One dispatch, the heaviest first; with an epilogue, into fp32 rows, on the shared stage, on Apple9 or for more than
+  // kWholeProjectionRows rows one a format.
+  const auto fused = [&](uint32_t family, uint32_t cores, uint32_t rows, std::array<uint32_t, 3> formats,
+                         LinearEpilogue epilogue, FloatOutput destination, bool runs = true) {
+    DeviceCapabilities device = simulatedDevice(family, cores);
+    device.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(device.gpuClass(), cores);
+    const Linear linear(device, Int8Activations::On, StepKind::Prefill);
+    BlockWeights weights;
+    for (const uint32_t format : formats) {
+      const uint32_t offset = uint32_t(weights.segments.size()) * 5120;
+      weights.segments.push_back(QuantizedSegment::planes(format, 5120, 5120, any, any, any));
+      weights.segments.back().columnOffset = offset;
+    }
+    Projection p(15360, 5120, std::move(weights));
+    p.destination = destination;
+    metal::CommandGraph graph;
+    if (!runs) graph.prepareAlternates();
+    (void)linear.add(graph, {.input = any, .output = any, .residual = any, .gateScratch = any}, p,
+                     Linear::plan({{15360, 5120}, rows, epilogue}, {.tile = LinearTile::GgufPrefill}, destination));
+    return graph;
+  };
+  for (const auto &[formats, rows, whole, groups, walk] :
+       {std::tuple{std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K}, 128U, 2U, 3U, 2U},
+        {{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q4K}, 128U, 2U, 3U, 3U},
+        {{GGUF_FMT_Q6K, GGUF_FMT_Q5K, GGUF_FMT_Q4K}, 96U, 2U, 2U, 2U}}) {
+    const metal::CommandGraph graph = fused(10, 32, rows, formats, LinearEpilogue::None, FloatOutput::BFloat16);
+    const auto dispatches = graph.dispatches();
+    require(dispatches.size() == 1 && dispatches[0].pipelineName == "gguf_prefill_fused" &&
+                dispatches[0].threadgroups.x == 240 * groups && dispatches[0].threadsPerThreadgroup.x == GGUF_STAGED_THREADS,
+            "segments of several formats are not one prefill dispatch over their columns");
+    const auto &params = *static_cast<const GgufPrefillFusedParams *>(dispatches[0].bytes.front().data);
+    std::array<uint32_t, 3> sorted = formats;
+    std::sort(sorted.begin(), sorted.end());
+    const uint32_t distinct = uint32_t(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+    std::fill(sorted.begin() + distinct, sorted.end(), sorted[distinct - 1]);
+    const auto heaviest = std::max_element(formats.begin(), formats.end(), [](uint32_t a, uint32_t b) {
+      return quant_plane_bytes(a) < quant_plane_bytes(b);
+    });
+    require(params.rows == rows && params.whole_groups == whole && params.walk == walk && params.fmt[0] == *heaviest &&
+                params.offset[0] == uint32_t(heaviest - formats.begin()) * 5120 &&
+                std::ranges::equal(dispatches[0].constants, sorted),
+            "a fused prefill dispatch does not hold its segments, their formats or their row groups");
+  }
+  const std::array<uint32_t, 3> mixed{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K};
+  require(fused(10, 32, 128, mixed, LinearEpilogue::Residual, FloatOutput::BFloat16).dispatches().size() == 2 &&
+              fused(10, 32, 128, mixed, LinearEpilogue::None, FloatOutput::Float32).dispatches().size() == 2,
+          "the fused prefill kernel took an epilogue or fp32 rows, which it does not write");
+  require(fused(10, 32, kWholeProjectionRows + 1, mixed, LinearEpilogue::None, FloatOutput::BFloat16)
+                  .dispatches().size() == 2,
+          "the segments of a long chunk are not a dispatch per format");
+  const metal::CommandGraph onApple9 = fused(9, 10, 128, mixed, LinearEpilogue::None, FloatOutput::BFloat16);
+  const auto apple9 = onApple9.dispatches();
+  require(apple9.size() == 2 && apple9[0].pipelineName == "gguf_prefill_q4k_a" && apple9[1].pipelineName == "gguf_prefill_q6k_a",
+          "Apple9 runs several formats in one prefill dispatch");
+  const std::array<uint32_t, 3> sharing{GGUF_FMT_Q4K, GGUF_FMT_BF16, GGUF_FMT_Q4K};
+  const metal::CommandGraph apart = fused(11, 12, 128, sharing, LinearEpilogue::None, FloatOutput::BFloat16);
+  const auto shared = apart.dispatches();
+  require(shared.size() == 2 && shared[1].pipelineName == "gguf_prefill_shared_bf16_a",
+          "a format that runs on the shared stage was fused with the others");
+  // A graph of those rows that never runs names what fewer rows run too: the one dispatch, and that format's own stages.
+  std::vector<std::string> named;
+  const metal::CommandGraph unrun = fused(11, 12, 256, sharing, LinearEpilogue::None, FloatOutput::BFloat16, false);
+  for (const metal::ComputeDispatch &dispatch : unrun.dispatches())
+    named.emplace_back(dispatch.pipelineName);
+  require(named == std::vector<std::string>{"gguf_prefill_fused", "gguf_prefill_q4k_a", "gguf_prefill_shared_bf16_a",
+                                            "gguf_prefill_bf16_a"},
+          "a graph that never runs does not name the kernels of fewer rows of a projection on the shared stage");
+}
+
+// The walk, the K splits and the stacked row tiles that each dispatch binds and runs. The cases pin both rules on
+// either side of each bound; every dispatch of theirs on seven devices takes the rules'.
+void int8PrefillStacks(metal::MetalBackend &backend) {
+  // Encoding reads no weight: one buffer, never written, holds every operand.
+  const metal::MetalBuffer any = test::sharedBuffer(backend, uint64_t{128} << 20);
+  struct Device final {
+    uint32_t family, cores;
+  };
+  const auto dispatched = [&](Device device, uint32_t rows, uint32_t columns, uint32_t k, uint32_t format) {
+    const Linear linear = gpu(device.family, device.cores);
+    const bool uniform = format == GGUF_FMT_Q4K_UNIFORM;
+    const uint32_t stored = uniform ? GGUF_FMT_Q4K : format;
+    const bool second = kQuantFormats[stored].plane1_bytes;
+    QuantizedSegment segment =
+        QuantizedSegment::planes(stored, columns, k, any, second ? any : metal::MetalBuffer{}, any);
+    if (uniform) segment.codes = QuantizedSegment::Codes::Uniform;
+    const Projection p(columns, k, BlockWeights{{segment}});
+    const uint32_t splits = linear.plan(p, rows).configuration().splits;
+    const LinearPlan plan = Linear::plan({{columns, k}, rows}, {.tile = LinearTile::GgufPrefillInt8, .splits = splits},
+                                         FloatOutput::BFloat16);
+    metal::CommandGraph graph;
+    (void)linear.add(graph, {.input = any, .output = any, .scratch = {any, any, {}, {}}}, p, plan);
+    require(graph.dispatches().size() == 2, "an int8 prefill chunk is not a quantization and a GEMM");
+    const metal::ComputeDispatch &gemm = graph.dispatches()[1];
+    const auto &params = *static_cast<const GgufPrefillInt8Params *>(gemm.bytes.front().data);
+    const uint32_t walk = params.walk, stack = params.stack,
+                   rowTiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+    const auto threadgroup = int8PrefillThreadgroup(linear.calibration(), rows, columns, k, format, splits);
+    require(stack == threadgroup.stack &&
+                walk == std::max(int8PrefillWalk(linear.calibration(), rows, k, format), stack),
+            "an int8 prefill dispatch does not take the walk and the stack its rules pick");
+    // The tile of looked-up codes alone takes the constant, which Apple11 leaves off.
+    const uint32_t ahead = device.family == 10;
+    const uint32_t teams = device.family == 10 && quant_prefill_int8_team_format(format);
+    require(gemm.constants == (quant_prefill_int8_stage_format(format)
+                                   ? std::vector<uint32_t>{0, 0, 0, 0, 0, ahead}
+                                   : std::vector<uint32_t>{0, 0, 0, 0, 0, 0, splits, 0, teams}),
+            "an int8 prefill dispatch does not read ahead where its tile gains, or split K as its plan does");
+    if (quant_prefill_int8_stage_format(format)) return std::tuple{stack, walk, splits};
+    const bool bytes = quant_prefill_int8_byte_format(format);
+    require(bytes || walk % stack == 0 || rowTiles == stack, "an int8 prefill walk splits a stack");
+    require(rowTiles % walk <= 8 || rowTiles % walk >= 16, "an int8 prefill walk ends on a block of 9 to 15 row tiles");
+    const uint64_t simdgroups = gemm.threadsPerThreadgroup.x / 32,
+                   tiles = uint64_t{(rowTiles + stack - 1) / stack * stack} * (columns / 32),
+                   groups = tiles * splits / simdgroups, width = teams ? groups : GGUF_PREFILL_INT8_GRID;
+    require(simdgroups == stack * threadgroup.across * splits && tiles % (stack * threadgroup.across) == 0 &&
+                (bytes || rowTiles % stack == 0) && gemm.threadgroups.x == width &&
+                gemm.threadgroups.y == (groups + width - 1) / width,
+            "an int8 prefill dispatch's threadgroups do not hold the chunk's tiles once, a simdgroup a split each");
+    return std::tuple{stack, walk, splits};
+  };
+  constexpr Device kM5Max{10, 32}, kM5Max40{10, 40}, kM5Pro{10, 16}, kM6{11, 12};
+  struct Case final {
+    Device device;
+    uint32_t rows, columns, k, format, stack, walk, splits = 1;
+  };
+  for (const Case &c : std::initializer_list<Case>{
+           // The 27B's af4g64 gate/up on the M5 Max, 17 threadgroups a core: 3, 5 and 7 row tiles whole, others not.
+           {kM5Max, 65, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8},
+           {kM5Max, 160, 17408, 5120, GGUF_FMT_AF4G64, 5, 8}, {kM5Max, 224, 17408, 5120, GGUF_FMT_AF4G64, 7, 8},
+           {kM5Max, 97, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 192, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max, 288, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max, 96, 17408, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF5G64, 1, 8},
+           // 12 threadgroups a core, and a column tile short of it.
+           {kM5Max, 96, 12288, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 12224, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max40, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max40, 96, 12288, 5120, GGUF_FMT_AF4G64, 1, 8},
+           // Its down projection, by the weights a core. Apple11 walks 32, but not with 9 to 15 in the last block.
+           {kM5Max, 96, 5120, 17408, GGUF_FMT_AF4G64, 1, 8}, {kM5Pro, 96, 5120, 17408, GGUF_FMT_AF4G64, 3, 8},
+           {kM6, 96, 5120, 17408, GGUF_FMT_AF4G64, 3, 32}, {{11, 20}, 160, 5120, 17408, GGUF_FMT_AF4G64, 5, 32},
+           {{11, 24}, 160, 5120, 17408, GGUF_FMT_AF4G64, 1, 32}, {kM6, 288, 5120, 17408, GGUF_FMT_AF4G64, 1, 8},
+           {kM6, 512, 5120, 17408, GGUF_FMT_AF4G64, 2, 32}, {kM6, 2048, 17408, 5120, GGUF_FMT_AF5G64, 2, 32},
+           {kM6, 800, 5120, 17408, GGUF_FMT_AF4G64, 1, 32}, {kM5Max, 512, 5120, 17408, GGUF_FMT_AF4G64, 1, 8},
+           {kM6, 2048, 6656, 19968, GGUF_FMT_IQ3XXS, 8, 8}, {kM6, 2048, 2048, 2048, GGUF_FMT_AF4G64, 1, 4},
+           // K split four ways below 13 simdgroups a core, two below 26, a deep one below 44, of uniform Q4_K.
+           {kM5Max, 224, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 1, 8, 2}, {kM6, 96, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 1, 32},
+           {kM5Max, 256, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 2, 8, 2},
+           {kM5Max, 96, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 1, 8, 4},
+           {kM5Max, 192, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 2, 8, 2},
+           {kM5Max, 224, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 1, 8},
+           {kM5Pro, 160, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 5, 8},
+           // Codes of whole bytes: up to 4 row tiles, a chunk's spread evenly, on walks of 8 on any shape and GPU.
+           {kM5Max, 65, 12288, 2048, GGUF_FMT_Q80, 3, 8}, {kM5Max, 128, 12288, 2048, GGUF_FMT_Q80, 4, 8},
+           {kM5Max, 160, 12288, 2048, GGUF_FMT_Q80, 3, 8}, {kM5Max, 288, 12288, 2048, GGUF_FMT_Q80, 3, 8},
+           {kM5Max, 2048, 12288, 2048, GGUF_FMT_Q80, 4, 8}, {kM5Max, 2048, 2048, 4096, GGUF_FMT_AF8G64, 4, 8},
+           {kM6, 512, 5120, 17408, GGUF_FMT_Q80, 4, 8}, {kM6, 160, 5120, 17408, GGUF_FMT_AF8G64, 3, 8},
+           // Looked-up codes: all of a short chunk's row tiles, and 9 and 17 in threadgroups of 5 and of 6.
+           {kM5Max, 2048, 6656, 19968, GGUF_FMT_IQ3XXS, 8, 8}, {kM5Max, 96, 6656, 19968, GGUF_FMT_IQ3XXS, 3, 8},
+           {kM5Max, 288, 19968, 6656, GGUF_FMT_IQ3XXS, 5, 8}, {kM5Max, 544, 19968, 6656, GGUF_FMT_IQ4XS, 6, 8}}) {
+    const auto [stack, walk, splits] = dispatched(c.device, c.rows, c.columns, c.k, c.format);
+    if (stack != c.stack || walk != c.walk || splits != c.splits)
+      throw std::runtime_error("an int8 prefill chunk of " + std::to_string(c.rows) + " rows by " +
+                               std::to_string(c.columns) + " columns of " + std::to_string(c.k) + " inputs stacks " +
+                               std::to_string(stack) + " row tiles, walks " + std::to_string(walk) + " and splits " +
+                               std::to_string(splits) + " ways on " +
+                               std::to_string(c.device.cores) + " cores of family " + std::to_string(c.device.family) +
+                               ", not " + std::to_string(c.stack) + " and " + std::to_string(c.walk));
+  }
+  for (const Device device : {kM6, kM5Pro, Device{10, 20}, kM5Max, kM5Max40, Device{10, 80}, Device{11, 24}})
+    for (const auto [columns, k] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+             {17408, 5120}, {16640, 5120}, {5120, 17408}, {5120, 6144}, {12288, 2048}, {2048, 4096}, {3072, 2304}})
+      for (const uint32_t format :
+           {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80, GGUF_FMT_Q4K_UNIFORM})
+        for (uint32_t rows = 65; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 400 ? 31 : 211)
+          (void)dispatched(device, rows, columns, k, format);
+}
+
+// Only the projection can reject what does not fit it: it dispatches as the plan's matrix, with every buffer it needs.
 void ggufProjectionMatrix(metal::MetalBackend &backend) {
   const Linear linear = gpu(10, 16);
   const auto segment = [&](uint32_t n, uint32_t offset) {
@@ -1219,20 +1461,32 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     (void)linear.add(graph, buffers, matching, plan);
     require(graph.dispatches().size() == 1, "the matching block projection did not encode its dispatch");
   }
-  // The plan is the matrix tile's, which a family whose calibration plans none refuses when handed it, with nothing
-  // encoded (matrixTileFamilies: its own selection never makes one).
-  {
-    const Linear apple9 = gpu(9, 10);
-    require(plan.configuration().tile == LinearTile::GgufMatrix && !apple9.calibration().projection.matrixSplits,
-            "the refusal's plan is not a matrix plan handed to a family without the law");
+  // On 12 Apple11 cores 192 rows at once, 80, whose last group runs one fragment, in pairs, and 193 in blocks of four.
+  for (const auto [walkedRows, walk] : {std::pair{192U, 0U}, {80U, 2U}, {193U, 4U}}) {
+    const Linear step = gpu(11, 12, StepKind::Decode);
+    const LinearPlan walked = Linear::plan({{5120, 17408}, walkedRows}, {.tile = LinearTile::GgufMatrix},
+                                           FloatOutput::BFloat16);
+    const LinearBuffers wide{.input = allocate(backend, uint64_t{walked.storageRows()} * 17408 * 2),
+                             .output = allocate(backend, uint64_t{walked.storageRows()} * 5120 * 2)};
     metal::CommandGraph graph;
-    rejects([&] { (void)apple9.add(graph, buffers, matching, plan); },
-            "the matrix block tile is not this GPU family's",
-            "a family whose calibration plans no matrix tile ran one handed to it");
-    require(graph.empty(), "a refused matrix plan encoded a dispatch");
+    (void)step.add(graph, wide, matching, walked);
+    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_w32" &&
+                static_cast<const GgufMatrixParams *>(graph.dispatches()[0].bytes.front().data)->walk == walk,
+            "a matrix plan of " + std::to_string(walkedRows) + " rows encodes another walk than its law's");
   }
-  // The padding past a projection's segments is part of it, not room for a
-  // narrower plan; a segment of 32 columns leaves a partial tile.
+  // A family of pairs lanes refuses the tiles compiled for quads with nothing encoded.
+  for (const LinearTile tile : {LinearTile::GgufPrefillInt8, LinearTile::GgufMatrixInt8, LinearTile::GgufMatrix}) {
+    const LinearPlan quads = Linear::plan({{5120, 17408}, 8}, {.tile = tile}, FloatOutput::BFloat16);
+    const LinearScratchSize size = quads.scratchSize();
+    const LinearBuffers held{.input = allocate(backend, uint64_t{quads.storageRows()} * 17408 * 2),
+                             .output = allocate(backend, uint64_t{quads.storageRows()} * 5120 * 2),
+                             .scratch = {.input = allocate(backend, size.input), .sums = allocate(backend, size.sums)}};
+    metal::CommandGraph graph;
+    rejects([&] { (void)gpu(9, 10).add(graph, held, matching, quads); }, "this GPU family's matmul lanes",
+            "a family of pairs lanes ran a tile of quads");
+    require(graph.empty(), "a refused plan encoded a dispatch");
+  }
+  // The padding past a projection's segments is part of it, not room for a narrower plan.
   for (const auto &[projection, refusal] :
        {std::pair{Projection(5376, 17408, BlockWeights{{segment(5120, 0)}}), "block projection does not match plan"},
         std::pair{Projection(5120, 17408, BlockWeights{{segment(5088, 0), segment(32, 5088)}}),
@@ -1242,10 +1496,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
             "a block projection that is not the plan's tiles was accepted");
     require(graph.empty(), "a block projection that is not the plan's tiles encoded a dispatch");
   }
-  // A projection with an fp32 destination writes fp32 rows through the
-  // kernel's fp32 instance (8 rows: the matrix tile's, which took the staged
-  // tile's place); the fused kernels have none, so one of several
-  // tensors runs a dispatch of each tensor's, into its own columns.
+  // The fused kernels have no fp32 instance, so several tensors take a dispatch each.
   Projection head = matching, fused(5120, 17408, BlockWeights{{segment(2560, 0), segment(2560, 2560)}});
   head.destination = fused.destination = FloatOutput::Float32;
   const LinearPlan fp32 = linear.plan({{5120, 17408}, 8}, head);
@@ -1267,21 +1518,90 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                        allocate(backend, size.counters)};
     metal::CommandGraph each;
     (void)linear.add(each, tensors, fused, plan);
-    const std::string kernel = config.tile == LinearTile::GgufStaged ? "gguf_decode_q4k_m8_a_f32"
-                                                                     : "gguf_decode_sg_q4k_l1_a_f32";
+    const bool staged = config.tile == LinearTile::GgufStaged;
+    const std::string kernel = staged ? "gguf_decode_q4k_s1" : "gguf_decode_sg_q4k_l1";
     std::vector<uint32_t> offsets;
     for (const metal::ComputeDispatch &dispatch : each.dispatches())
-      if (dispatch.pipelineName == kernel)
+      if (dispatch.pipelineName == kernel && decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32)
         offsets.push_back(static_cast<const GgufDecodeParams *>(dispatch.bytes.front().data)->out_offset);
     require(offsets == std::vector<uint32_t>{0, 2560},
             "an fp32 projection of two tensors did not run " + kernel + " into each one's columns");
   }
+  // What each dispatch of one tensor stores is its pipeline's constant on both decode tiles.
+  const Projection up(5120, 17408, BlockWeights{{segment(5120, 0)}});
+  const auto bound = [&](const LinearPlan &each) {
+    const LinearScratchSize size = each.scratchSize();
+    LinearBuffers tensors = buffers;
+    tensors.residual = allocate(backend, uint64_t{each.storageRows()} * 5120 * 2);
+    tensors.gateScratch = allocate(backend, each.gateScratchBytes());
+    tensors.scratch = {allocate(backend, size.input), allocate(backend, size.sums), allocate(backend, size.partials),
+                       allocate(backend, size.counters)};
+    return tensors;
+  };
+  for (const LinearTile tile : {LinearTile::GgufStaged, LinearTile::GgufRegister})
+    for (const auto &[epilogue, stores] :
+         {std::pair{LinearEpilogue::None, std::vector<uint32_t>{GGUF_DECODE_PLAIN}},
+          {LinearEpilogue::Residual, {GGUF_DECODE_RESIDUAL}},
+          {LinearEpilogue::ClampedSquare, {GGUF_DECODE_CLAMPED_SQUARE}},
+          {LinearEpilogue::GateUp, {GGUF_DECODE_PLAIN, GGUF_DECODE_UP_WITH_GATE}}}) {
+      const LinearPlan each = Linear::plan({{5120, 17408}, 8, epilogue}, {.tile = tile}, FloatOutput::BFloat16);
+      metal::CommandGraph graph;
+      (void)linear.add(graph, bound(each), up, each, epilogue == LinearEpilogue::GateUp ? &matching : nullptr);
+      std::vector<uint32_t> constants;
+      for (const metal::ComputeDispatch &dispatch : graph.dispatches())
+        if (dispatch.pipelineName.starts_with("gguf_decode_")) constants.push_back(decodeEpilogue(dispatch));
+      require(constants == stores, std::string(tile == LinearTile::GgufStaged ? "staged" : "register") +
+                                       " dispatches of epilogue " + std::to_string(unsigned(epilogue)) +
+                                       " do not store what it asks");
+    }
+  // A dispatch of several tensors holds their formats alone, each once and ascending, the last repeated to three.
+  const Projection mixed(5120, 17408,
+                         BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q80, 4096, 17408, 0),
+                                       segmentPlanes(backend, GGUF_FMT_Q4K, 768, 17408, 4096),
+                                       segmentPlanes(backend, GGUF_FMT_Q4K, 256, 17408, 4864)}});
+  for (const auto &[tile, kernel] : {std::pair{LinearTile::GgufStaged, std::string("gguf_decode_fused_s1")},
+                                     {LinearTile::GgufRegister, "gguf_decode_sg_fused_l1"}}) {
+    const LinearPlan each = Linear::plan({{5120, 17408}, 8}, {.tile = tile}, FloatOutput::BFloat16);
+    metal::CommandGraph graph;
+    (void)linear.add(graph, bound(each), mixed, each);
+    const metal::ComputeDispatch &fused = graph.dispatches()[graph.dispatches().size() - 1];
+    require(fused.pipelineName == kernel &&
+                std::ranges::equal(std::span(fused.constants).first(3), std::array{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q80}),
+            kernel + " does not hold its dispatch's formats alone");
+  }
+  // One plan on the matrix or prefill tile, on Apple9 row groups of the staged tile.
+  for (const auto &[family, cores, headRows, kernels, storage] :
+       {std::tuple{9U, 16U, 66U, std::vector<std::string>{"gguf_decode_q4k_s1"}, 72U},
+        {9U, 16U, 100U, {"gguf_decode_q4k_s2"}, 112U},
+        {10U, 16U, 40U, {"gguf_matrix_a_f32_w32"}, 64U}, {10U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U},
+        {10U, 4U, 66U, {"gguf_prefill_q4k_a_f32"}, 96U}, {10U, 4U, 128U, {"gguf_prefill_q4k_a_f32"}, 128U},
+        {10U, 16U, 200U, {"gguf_prefill_q4k_a_f32"}, 224U}, {11U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U}}) {
+    const Linear step = gpu(family, cores, StepKind::Decode);
+    const LinearScratchSize size = step.scratchSize(head.shape(), headRows);
+    const LinearBuffers tensors{
+        .input = allocate(backend, uint64_t{storage} * 17408 * 2),
+        .output = allocate(backend, uint64_t{storage} * 5120 * sizeof(float)),
+        .scratch = {allocate(backend, size.input), allocate(backend, size.sums), allocate(backend, size.partials),
+                    allocate(backend, size.counters)}};
+    metal::CommandGraph graph;
+    const LinearPlan plan = step.plan(head, headRows);
+    (void)step.add(graph, tensors, head, plan);
+    std::vector<std::string> ran;
+    for (const metal::ComputeDispatch &dispatch : graph.dispatches()) {
+      ran.emplace_back(dispatch.pipelineName);
+      require(!ran.back().starts_with("gguf_decode_q4k_") || decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32,
+              "a staged pass of a vocabulary head does not store fp32 rows");
+    }
+    const std::string what = "a vocabulary head of " + std::to_string(headRows) + " rows on Apple" + std::to_string(family);
+    require(ran == kernels, what + " ran " + std::to_string(ran.size()) + " dispatches, the first " +
+                                (ran.empty() ? "none" : ran.front()));
+    require(step.storageRows(headRows, head.shape()) == storage && plan.input() == LinearInput::Plain,
+            what + " reaches " + std::to_string(step.storageRows(headRows, head.shape())) +
+                " rows of storage, not the " + std::to_string(storage) + " its plans store, or reads a table");
+  }
 }
 
-// A producer writes the table its consumer's plan reads into scratch that
-// holds it: a table layout without that scratch is refused before anything
-// is encoded, and Plain runs the plain kernel. Every other buffer holds what
-// its kernel reaches.
+// Only into scratch that holds it, else it is refused before anything is encoded; Plain runs the plain kernel.
 void producerTableContract(metal::MetalBackend &backend) {
   constexpr uint32_t kLanes = 1, kRows = 8, kHidden = 5120;
   const NormWeights norm{allocate(backend, kHidden * 2)};
@@ -1303,16 +1623,17 @@ void producerTableContract(metal::MetalBackend &backend) {
     const uint64_t carried = 3 * uint64_t{shape.convolutionDimension} * 2,
                    recurrent = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension * 4;
     const GdnStateStrides strides{carried, recurrent, carried, GdnStateFormat::Float32};
-    const metal::MetalBuffer state = allocate(backend, carried + recurrent);
-    const std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> states{state, state, state, state, state, state, state, state};
+    // One allocation of the state and its tape, as a lane's cell holds them.
+    const metal::MetalBuffer cell = allocate(backend, carried + recurrent + gdnTapeLayerBytes(shape));
+    const metal::MetalBuffer state = backend.view(cell, 0, carried + recurrent),
+                             tape = backend.view(cell, carried + recurrent, gdnTapeLayerBytes(shape));
     GdnDecodeBuffers buffers;
     buffers.packed = allocate(backend, kRows * shape.packedWidth * 2);
     buffers.convolutionWeights = allocate(backend, shape.convolutionDimension * 4 * 2);
-    buffers.currentStates = states;
-    buffers.nextStates = states;
-    const std::array<GdnTapeLane, kLanes> tapes{GdnTapeLane{0, gdnTapeLayerBytes(shape), 0}};
-    buffers.tape = allocate(backend, 2 * gdnTapeLayerBytes(shape));
-    buffers.tapes = tapes;
+    buffers.states = laneTable({std::span(&state, kLanes), std::span(&state, kLanes), std::span(&tape, kLanes),
+                                std::span(&tape, kLanes)});
+    const std::array<uint32_t, kLanes> paths{};
+    buffers.pendingPaths = paths;
     buffers.laneRows = allocate(backend, kLanes * sizeof(SplashLaneRows));
     buffers.rows = buffers.laneCap = kRows;
     buffers.decayWeights = allocate(backend, shape.valueHeads * 4);
@@ -1333,24 +1654,26 @@ void producerTableContract(metal::MetalBackend &backend) {
             "the GDN decode's table contract");
   }
   {
-    // The 27B's attention: 24 query heads over 4 KV heads of 256, a lane's
-    // 8 rows staged in 32 per KV head; its reduce writes the out-projection's
-    // rows.
+    // The 27B's attention, whose reduce writes the out-projection's rows.
     const kv::Layout layout{1, 4, 256};
     const metal::MetalBuffer packed = allocate(backend, kRows * (24 * 2 + 4 * 2) * 256 * 2);
     const metal::MetalBuffer queries = allocate(backend, 4 * 32 * 6 * 256 * 2);
     const metal::MetalBuffer hidden = allocate(backend, kRows * 24 * 256 * 2);
-    const std::array lane{PagedAttention::chunkParams(0, kRows, 32, 1)};
+    const std::array lane{PagedAttention::chunkParams(0, kRows, 1)};
     const metal::MetalBuffer laneRows = allocate(backend, sizeof(SplashLaneRows));
     *static_cast<SplashLaneRows *>(laneRows.contents()) = {0, kRows};
-    const AttentionRows rows{laneRows, kRows};
-    const AttentionPlan plan = PagedAttention::plan(lane, 24, layout, kApple10Attention, Int8Activations::Off,
-                                                    PagedAttention::workspace(kv::kAttentionMaximumSplits, 24, layout));
+    const AttentionRows rows{laneRows, kRows, {}, allocate(backend, sizeof(SplashAttentionSplits))};
+    AttentionCalibration calibration = kApple10Attention;
+    calibration.cores = 16;
+    const AttentionPlan plan = PagedAttention::plan(lane, 24, layout, calibration, Int8Activations::Off,
+                                                    PagedAttention::workspace(kv::kAttentionMaximumSplits, 24, layout),
+                                                    StepKind::Decode);
     const metal::MetalBuffer partials = allocate(backend, plan.workspace().partialsBytes),
                              statistics = allocate(backend, plan.workspace().statisticsBytes);
-    const std::array histories{AttentionHistory{{1, 0}, allocate(backend, sizeof(SplashKvPage))}};
+    const LaneTable tables = laneTable({std::array{allocate(backend, sizeof(SplashKvPage))}});
+    const std::array histories{AttentionHistory{{1, 0}}};
     const auto attend = [&](metal::CommandGraph &graph, LinearInput input) {
-      return PagedAttention::addAttention(graph, plan, queries, partials, statistics, lane, histories, rows,
+      return PagedAttention::addAttention(graph, plan, queries, partials, statistics, lane, tables, histories, rows,
                                           {packed, hidden, AttentionOutput::Every, {}, input});
     };
     metal::CommandGraph graph;
@@ -1362,10 +1685,7 @@ void producerTableContract(metal::MetalBackend &backend) {
   }
 }
 
-// A rotated projection prepares its register tile's table from the rotated
-// rows (LinearGguf.cpp), so its plan asks its producer for plain rows: on
-// Apple9 a rotated PQ2_0 projection keeps the register tile and its input
-// norm runs the plain kernel, where an unrotated one reads Table16.
+// A rotated projection prepares its register table from the rotated rows, so it asks its producer for plain ones.
 void rotatedRegisterInput(metal::MetalBackend &backend) {
   const Linear m3 = gpu(9, 40);
   Projection rotated = blockProjection(5120, 17408, 1, GGUF_FMT_PQ20);
@@ -1387,32 +1707,23 @@ void rotatedRegisterInput(metal::MetalBackend &backend) {
   }
 }
 
-// Int8 activations off keep a rotated PQ2_0 projection's decode plans off the
-// int8 tiles and change nothing else of them; on, the plans of 16 rows or more
-// take them (gguf-projection checks each device's choice). Bonsai's GDN input,
-// 8192 x 5120, on a 16-core Apple10.
+// Off, the plans are the weights' unrotated twin's; on, those past the column tile's rows take the int8 tiles.
 void decodeInt8Setting(metal::MetalBackend &backend) {
   constexpr uint32_t n = 8192, k = 5120;
-  Projection rotated(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, n, k)}});
+  const Projection plain(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, n, k)}});
+  Projection rotated = plain;
   rotated.rotation.signs = allocate(backend, k);
-  const Linear on = gpu(10, 16), off(simulatedDevice(10, 16), Int8Activations::Off, StepKind::Prefill);
-  bool int8 = false;
-  for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-    LinearConfig config = on.plan(rotated, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration();
-    int8 |= config.decodeInt8;
-    config.decodeInt8 = false;
-    require(off.plan(rotated, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration() == config,
-            "int8 activations off moved a rotated PQ2_0 decode plan other than off the int8 tiles");
+  const Linear on = gpu(10, 16, StepKind::Decode), off(simulatedDevice(10, 16), Int8Activations::Off, StepKind::Decode);
+  for (uint32_t rows = 1; rows <= SPLASH_MAXIMUM_STEP_ROWS; ++rows) {
+    require(off.plan(rotated, rows).configuration() == off.plan(plain, rows).configuration(),
+            "a rotated PQ2_0 projection in bf16 activations departed from the other formats' plans");
+    require(on.plan(rotated, rows).configuration().decodeInt8 == (rows > GGUF_COLUMN_ROWS),
+            "a rotated PQ2_0 decode plan of " + std::to_string(rows) + " rows took the wrong activations");
   }
-  require(int8, "no decode plan of a rotated PQ2_0 projection takes int8 activations with them on");
 }
 
-// The start's precision line names a rotated PQ2_0 unit's int8 decode tiles
-// by the plans that took them (ExecutionPlans::activationsDescription): none
-// before any plan; "in decode" once a decode step's 16-row plan took them; a
-// prefill chunk of 33 rows, on the staged tile in bf16, adds nothing; one of
-// 16 rows, which takes them, adds the short chunks. Bonsai's GDN input on a
-// 16-core Apple10.
+// The precision line names the int8 decode tiles by the plans that took them: none at first, then decode's, then the
+// short chunks' too.
 void rotatedPrecisionClause(metal::MetalBackend &backend) {
   constexpr uint32_t n = 8192, k = 5120;
   Projection rotated(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, n, k)}});
@@ -1424,21 +1735,20 @@ void rotatedPrecisionClause(metal::MetalBackend &backend) {
   require(plans.decodeLinear().plan(rotated, 16).configuration().decodeInt8 &&
               line() == "auto, int8 in rotated PQ2_0 projections in decode",
           "a decode plan's int8 tiles were not named in decode: " + line());
-  require(!plans.linear().plan(rotated, 33).configuration().decodeInt8 &&
+  require(!plans.linear().plan(rotated, 65).configuration().decodeInt8 &&
               line() == "auto, int8 in rotated PQ2_0 projections in decode",
-          "a bf16 prefill chunk of 33 rows changed the line: " + line());
-  require(plans.linear().plan(rotated, 16).configuration().decodeInt8 &&
-              line() == "auto, int8 in rotated PQ2_0 projections in decode and prefill chunks of up to 32 rows",
+          "a bf16 prefill chunk of 65 rows changed the line: " + line());
+  require(plans.linear().plan(rotated, 64).configuration().decodeInt8 &&
+              line() == "auto, int8 in rotated PQ2_0 projections in decode and prefill chunks of up to 64 rows",
           "a short prefill chunk's int8 tiles were not named: " + line());
 }
 
-// The int8 tiles quantize a rotated input (LinearGguf.cpp): a plan in int8
-// activations over unrotated PQ2_0 weights is refused, not run in bf16.
+// A plan in int8 activations over unrotated PQ2_0 weights is refused, not run in bf16.
 void decodeInt8TakesRotation(metal::MetalBackend &backend) {
   constexpr uint32_t n = 256, k = 2048;
   const Projection plain(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, n, k)}});
   const LinearPlan plan = Linear::plan({{n, k}, 8, LinearEpilogue::None},
-                                       {.tile = LinearTile::GgufStaged, .sixteenRows = true, .decodeInt8 = true},
+                                       {.tile = LinearTile::GgufStaged, .decodeInt8 = true},
                                        FloatOutput::BFloat16);
   const LinearBuffers buffers{.input = allocate(backend, uint64_t{16} * k * 2),
                               .output = allocate(backend, uint64_t{16} * n * 2)};
@@ -1448,12 +1758,7 @@ void decodeInt8TakesRotation(metal::MetalBackend &backend) {
   require(graph.empty(), "a refused int8 plan encoded a dispatch");
 }
 
-// Each buffer only a block projection's dispatches reach, at its extent and
-// one element short: a rotated projection's int8 sign of every input and its
-// rotated rows of the plan's storage; a float projection's fp32 weights, its
-// input rows and its output rows of 512 columns up to its last column, 192,
-// and those of a second one in its dispatch; and the planes of a quantized
-// segment.
+// Each buffer that only a block projection's dispatches reach, at its extent and refused one element short.
 void blockExtents(metal::MetalBackend &backend) {
   const Linear linear = gpu(10, 16);
   constexpr uint32_t n = 256, k = 2048;
@@ -1488,7 +1793,7 @@ void blockExtents(metal::MetalBackend &backend) {
   const auto project = [&](metal::CommandGraph &graph, const metal::MetalBuffer &rowsIn,
                            const QuantizedSegment &segment, const metal::MetalBuffer &rowsOut) {
     addGgufFloat(graph, rowsIn, segment, rowsOut, floatRows, outStride, outOffset, FloatOutput::Float32,
-                 FloatTile::Simdgroup);
+                 FloatPlan{});
   };
   requireExtent(backend, weights.plane0, uint64_t{floatColumns} * k * 4, 4, "float projection weight",
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
@@ -1502,8 +1807,7 @@ void blockExtents(metal::MetalBackend &backend) {
                 "float projection output", [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
                   project(graph, input, weights, view);
                 });
-  // The second projection of a dispatch of two, as the QSA indexer's key beside its query: its weights and its own
-  // rows of floatColumns columns.
+  // The second projection of a dispatch of two, as the QSA indexer's key beside its query.
   const QuantizedSegment second =
       QuantizedSegment::floats(floatColumns, k, allocate(backend, uint64_t{floatColumns} * k * 4));
   const metal::MetalBuffer secondRows = allocate(backend, uint64_t{floatRows} * floatColumns * 4);
@@ -1520,10 +1824,7 @@ void blockExtents(metal::MetalBackend &backend) {
   requireExtent(backend, secondRows, uint64_t{floatRows} * floatColumns * 4, 4, "float projection output",
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) { pair(graph, second, view); });
 
-  // A fused projection of a 320-row Q5_K segment and a 192-row Q4_K one.
-  // Each plane is tiles of QUANT_TILE_ROWS rows by groups of 32 inputs, or
-  // meta units, and ends at the last row's unit of the last group: row 319 of
-  // the Q5_K segment and row 191 of the Q4_K one, in the tile that holds it.
+  // Each plane ends at its last row's unit of the last group, in the tile that holds it.
   const std::array segments{segmentPlanes(backend, GGUF_FMT_Q5K, 320, k),
                             segmentPlanes(backend, GGUF_FMT_Q4K, 192, k, 320)};
   const Projection fused(512, k, BlockWeights{{segments[0], segments[1]}});
@@ -1561,18 +1862,8 @@ void blockExtents(metal::MetalBackend &backend) {
   }
 }
 
-// A view of the leading 512 inputs of rows of 1024 (Projection::leadingInputs)
-// over 512 outputs, in tiles of QUANT_TILE_ROWS rows: the prefill residual
-// tile encodes its leading-input instance with the view's parameters, and each
-// plane is read up to the last group the view reads of its last tile, after
-// every group of the tiles before. A plane at that extent encodes, one element
-// shorter or holding only a matrix of the view's own inputs is refused. Every
-// other plan and a rotated view are refused before anything is encoded. The
-// views' factories refuse inputs beyond the projection's or of part of a quant
-// group or meta unit, rows of part of a tile or past the tensor's, float or
-// rotated weights or a view for leading inputs, and a view of a view's inputs
-// for rows; a view of rows holds its ranges of each plane, or of float rows, in
-// order, with the source's rotation and destination.
+// Each plane is read up to its last group. An element less, a matrix of the view's own size, a plan that takes no view
+// and ranges of part of a unit or tile are refused.
 void leadingInputViews(metal::MetalBackend &backend) {
   const Linear linear = gpu(10, 16);
   constexpr uint32_t n = 512, k = 512, wide = 1024, rows = 168;
@@ -1589,9 +1880,7 @@ void leadingInputViews(metal::MetalBackend &backend) {
   const auto residualPrefill = [&](LinearConfig config, LinearEpilogue epilogue) {
     return Linear::plan({{n, k}, rows, epilogue}, config, FloatOutput::BFloat16);
   };
-  // The extent of a plane the view reads, in units of `unitBytes`: every tile
-  // but the last, `rowGroups` groups (or meta units) of each of its
-  // QUANT_TILE_ROWS rows, then the first `readGroups` of the last tile.
+  // The bytes a view reads of a plane: every tile but the last whole, then `readGroups` groups of the last.
   const auto reach = [](uint64_t rowGroups, uint64_t readGroups, uint64_t unitBytes) {
     return ((n / QUANT_TILE_ROWS - 1) * rowGroups + readGroups) * QUANT_TILE_ROWS * unitBytes;
   };
@@ -1606,8 +1895,10 @@ void leadingInputViews(metal::MetalBackend &backend) {
   {
     metal::CommandGraph graph;
     (void)linear.add(graph, buffersOf(ggufPlan), gguf, ggufPlan);
-    const std::string kernel = leadingInputsInstance("gguf_prefill_q5k_r");
-    const GgufPrefillLeadingParams params{{k, rows, n, 0}, wide};
+    const std::string kernel = "gguf_prefill_q5k_r";
+    const uint32_t whole = prefillWholeGroups(linear.calibration(), rows, n);
+    const GgufPrefillParams params{{k, rows, n, {n, 0, 0}, {0, 0, 0}}, whole,
+                                   prefillWalk(linear.calibration(), GGUF_FMT_Q5K, gguf_prefill_groups(rows, whole)), wide};
     require(graph.dispatches().size() == 1, "a view of leading inputs did not encode one dispatch");
     const metal::ComputeDispatch &dispatch = graph.dispatches()[0];
     require(dispatch.pipelineName == kernel && dispatch.bytes.size() == 1 &&
@@ -1645,15 +1936,17 @@ void leadingInputViews(metal::MetalBackend &backend) {
             "a view of leading inputs ran on a plan without its instance");
     require(graph.empty(), "a refused view of leading inputs encoded a dispatch");
   };
-  refuses(gguf, linear.plan(gguf, 8, LinearEpilogue::Residual));
+  // Its own plan is a prefill tile's at any rows, where the projection's would be another tile's.
+  require(linear.plan(gguf, 8, LinearEpilogue::Residual).configuration() == LinearConfig{.tile = LinearTile::GgufPrefill},
+          "a view of leading inputs planned a tile that cannot read it");
   for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::UpWithGate})
     refuses(gguf, residualPrefill({.tile = LinearTile::GgufPrefill}, epilogue));
   refuses(gguf, Linear::plan({{n, k}, 32, LinearEpilogue::Residual},
                              {.tile = LinearTile::GgufStaged}, FloatOutput::BFloat16));
   refuses(rotated, ggufPlan);
 
-  // The views' factories: inputs beyond the projection's or of part of a quant group or meta unit, and a projection
-  // of float or rotated weights or of a view, are refused.
+  // Inputs beyond the projection's or of part of a unit, and a projection of float or rotated weights or of a view, are
+  // refused.
   const Projection wideGguf(n, wide, BlockWeights{{wideSegment}});
   constexpr std::string_view kInputs = "a view of leading inputs takes whole quant groups and meta units";
   constexpr std::string_view kSource = "a view of leading inputs takes one unrotated quantized tensor";
@@ -1669,8 +1962,7 @@ void leadingInputViews(metal::MetalBackend &backend) {
   rejects([&] { (void)gguf.rows(backend, {{0, 256}}); }, "a view of rows takes a projection of one tensor",
           "a view of the rows of a view of leading inputs");
 
-  // A view of rows, whole plane tiles, takes each plane's tiles of its ranges in order (the leading 256 rows and the
-  // last 128, with an empty range between), and the source's rotation and fp32 destination.
+  // Whole plane tiles of its ranges in order, with the source's rotation and fp32 destination.
   Projection source = rotatedSource;
   source.destination = FloatOutput::Float32;
   const Projection ggufRows = source.rows(backend, {{0, 256}, {256, 0}, {n - 128, 128}});
@@ -1707,10 +1999,7 @@ void leadingInputViews(metal::MetalBackend &backend) {
   rejects([&] { (void)wideGguf.rows(backend, {{0, 0}}); }, "block projection has no segments", "a view of no rows");
 }
 
-// Each scratch field of a GGUF register plan at its extent and one element
-// short: the Apple9 decode tile that reads an activation table, on a plan of
-// a 40-core Apple9 GPU that splits K. requireExtent only encodes, so this
-// runs on any device.
+// Each scratch field of a register plan that splits K, at its extent and refused one element short.
 void registerTileExtents(metal::MetalBackend &backend) {
   const Linear m3 = gpu(9, 40);
   constexpr uint32_t n = 512, k = 2048, lanes = 2;
@@ -1739,10 +2028,7 @@ void registerTileExtents(metal::MetalBackend &backend) {
                   });
 }
 
-// The register tile splits K into whole coefficient units of each segment's format (quant_register_unit), where a
-// plan, which knows no format, bounds the splits by the fewest inputs a unit holds, 64: 512 Q4_K inputs, two units,
-// take two splits but not four, 512 Q8_0 inputs four, 192 two, and Q2_K's 256 inputs, two 128-input units, two but
-// not four. A refused projection encodes nothing.
+// Whole coefficient units of each segment's format, which a plan, knowing no format, bounds by the smallest, 64 inputs.
 void registerSplitUnits(metal::MetalBackend &backend) {
   const Linear m3 = gpu(9, 40);
   constexpr uint32_t n = 512, rows = 8;
@@ -1773,6 +2059,32 @@ void registerSplitUnits(metal::MetalBackend &backend) {
 
 } // namespace
 
+// Row tiles on x from 256 rows on a 10-core Apple9, column tiles elsewhere (Linear::floatPlan).
+void floatSegmentGrids(metal::MetalBackend &backend) {
+  constexpr uint32_t n = 128, gates = 96, k = 5120, most = 2048;
+  const Projection floats(
+      n, k, BlockWeights{{QuantizedSegment::floats(gates, k, allocate(backend, uint64_t{gates} * k * 4))}});
+  const LinearBuffers buffers{.input = allocate(backend, uint64_t{most} * k * 2),
+                              .output = allocate(backend, uint64_t{most} * n * 2)};
+  for (const auto &[family, cores] : {std::pair{9U, 10U}, {9U, 40U}, {10U, 16U}, {11U, 12U}}) {
+    const Linear linear = gpu(family, cores);
+    for (const uint32_t rows : {255U, 256U, most}) {
+      metal::CommandGraph graph;
+      (void)linear.add(graph, buffers, floats, linear.plan(floats, rows));
+      const bool accelerator =
+          floatTile(linear, rows, gates, QuantizedSegment::kFloat32) == FloatTile::NeuralAccelerator;
+      const uint32_t columnTiles = gates / (accelerator ? 32 : 8),
+                     rowTiles = accelerator ? (rows + 63) / 64 : (rows + 31) / 32;
+      const bool rowsFirst = family == 9 && cores == 10 && rows >= 256;
+      const metal::DispatchSize grid = graph.dispatches().front().threadgroups;
+      require(grid.x == (rowsFirst ? rowTiles : columnTiles) && grid.y == (rowsFirst ? columnTiles : rowTiles) &&
+                  grid.z == 1,
+              "the grid of a float segment lies the wrong way: family " + std::to_string(family) + ", " +
+                  std::to_string(cores) + " cores, " + std::to_string(rows) + " rows");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: linear-plan <production.metallib|--cpu>");
@@ -1780,12 +2092,15 @@ int main(int argc, char **argv) {
     matrixTileFamilies();
     scratchBoundsRotated();
     columnPlans();
+    shapesBoundTheirPlans();
     decodeTileRows();
     ggufCoreLaws();
     floatOutputPlans();
     apple9StagesPastTheRegisterTile();
     decodeStepsRunRowGroups();
+    matrixAndPrefillLaw();
     chunkRowPlans();
+    prefillRowGroups();
     sideBySidePlans();
     prefillInt8Rule();
     loraShapes();
@@ -1796,12 +2111,15 @@ int main(int argc, char **argv) {
     }
     metal::MetalBackend backend(argv[1]);
     ggufProjectionMatrix(backend);
+    prefillDispatches(backend);
+    int8PrefillStacks(backend);
     producerTableContract(backend);
     rotatedRegisterInput(backend);
     decodeInt8Setting(backend);
     rotatedPrecisionClause(backend);
     decodeInt8TakesRotation(backend);
     blockExtents(backend);
+    floatSegmentGrids(backend);
     leadingInputViews(backend);
     registerTileExtents(backend);
     registerSplitUnits(backend);

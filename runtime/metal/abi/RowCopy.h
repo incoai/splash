@@ -7,9 +7,7 @@
 #include <stdint.h>
 #endif
 
-// `rows` rows of `width` bf16 values, from row source_row of the source's
-// rows of source_stride values, at source_column, to the destination's
-// alike (ops::RowCopy).
+// Widths, strides and columns are in bf16 values (ops::RowCopy).
 struct RowCopyParams {
   uint32_t rows;
   uint32_t width;

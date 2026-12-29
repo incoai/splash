@@ -17,14 +17,15 @@ namespace splash::kv {
 
 using BFloat16Bits = uint16_t;
 
-// This oracle targets the Qwen3.8 kernel specialization.
 inline constexpr Layout kOracleLayout{16, 4, 256};
 inline constexpr uint32_t kKvHeads = kOracleLayout.kvHeads;
 inline constexpr uint32_t kHeadDimension = kOracleLayout.headDimension;
+inline constexpr int32_t kQuantizedMinimum = -127;
+inline constexpr int32_t kQuantizedMaximum = 127;
 inline constexpr uint64_t kElementsPerLayerPage =
-    kOracleLayout.elementsPerLayerPage();
+    uint64_t{kPageTokens} * kKvHeads * kHeadDimension;
 inline constexpr uint64_t kScalesPerTensorLayerPage =
-    kOracleLayout.scalesPerTensorLayerPage();
+    kElementsPerLayerPage / kOracleLayout.elementsPerScale();
 inline constexpr uint64_t kKeyDataBytesPerLayerPage =
     kOracleLayout.dataBytesPerLayerPage();
 inline constexpr uint64_t kKeyScaleBytesPerLayerPage =
@@ -128,14 +129,14 @@ inline void checkElement(uint32_t head, uint32_t token, uint32_t dimension) {
 inline float dequantizeKey(const Q8LayerPage &source, uint32_t head,
                            uint32_t token, uint32_t dimension) {
   reference_detail::checkElement(head, token, dimension);
-  return float(source.keys[splash_kv_key_element(head, token, dimension)]) *
+  return float(source.keys[splash_kv_key_element(head, token, dimension, kHeadDimension)]) *
          source.keyScales[splash_kv_scale_element(head, token)];
 }
 
 inline float dequantizeValue(const Q8LayerPage &source, uint32_t head,
                              uint32_t token, uint32_t dimension) {
   reference_detail::checkElement(head, token, dimension);
-  return float(source.values[splash_kv_value_element(head, token, dimension)]) *
+  return float(source.values[splash_kv_value_element(head, token, dimension, kHeadDimension)]) *
          source.valueScales[splash_kv_scale_element(head, token)];
 }
 
@@ -164,10 +165,10 @@ inline void quantizeLayerPage(std::span<const float> logicalKeys,
       destination.valueScales[splash_kv_scale_element(head, token)] =
           reference_detail::storedScale(valueMaximum);
       for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
-        destination.keys[splash_kv_key_element(head, token, dimension)] =
+        destination.keys[splash_kv_key_element(head, token, dimension, kHeadDimension)] =
             reference_detail::quantize(
                 logicalKeys[logicalIndex(token, head, dimension)], keyMaximum);
-        destination.values[splash_kv_value_element(head, token, dimension)] =
+        destination.values[splash_kv_value_element(head, token, dimension, kHeadDimension)] =
             reference_detail::quantize(
                 logicalValues[logicalIndex(token, head, dimension)],
                 valueMaximum);

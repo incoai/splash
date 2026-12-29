@@ -3,9 +3,15 @@
 #include <pthread/qos.h>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace splash::model {
+namespace {
+
+constexpr size_t kIdleTasksBeforeOtherWork = 16;
+
+} // namespace
 
 bool SsdReaders::Batch::claim(size_t &index) noexcept {
   index = next_.fetch_add(1, std::memory_order_acq_rel);
@@ -18,9 +24,9 @@ void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
     failures_.emplace_back(index, std::move(failure));
   }
   ends_[index].store(true, std::memory_order_release);
+  ends_[index].notify_all();
   const size_t done = done_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  // halt() may lower the limit to the tasks taken after this check; it then
-  // wakes the waiters itself.
+  // halt() may lower the limit after this check; it then wakes the waiters itself.
   if (done != limit_.load(std::memory_order_acquire)) return;
   if (done == count_ && ended_) ended_(*this);
   {
@@ -32,8 +38,7 @@ void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
 
 void SsdReaders::Batch::wait() {
   std::unique_lock lock(mutex_);
-  // Every task taken ended, and a batch whose every task ran also its end:
-  // a waiter reads what `ended` wrote.
+  // `ended` must have returned too: a waiter reads what it wrote.
   changed_.wait(lock, [this] {
     const size_t limit = limit_.load(std::memory_order_acquire);
     return done_.load(std::memory_order_acquire) == limit && (limit < count_ || !ended_ || endedReturned_);
@@ -93,9 +98,9 @@ std::shared_ptr<SsdReaders::Batch> SsdReaders::runBatch(size_t count, Task task)
 }
 
 std::shared_ptr<SsdReaders::Batch> SsdReaders::start(size_t count, Task task, unsigned readers,
-                                                           std::function<void(const Batch &)> ended) {
+                                                           std::function<void(const Batch &)> ended, bool idle) {
   if (!readers) throw std::invalid_argument("a background read without readers");
-  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers, std::move(ended)));
+  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers, std::move(ended), idle));
   if (!count) {
     if (batch->ended_) batch->ended_(*batch);
     batch->endedReturned_ = true;
@@ -103,20 +108,18 @@ std::shared_ptr<SsdReaders::Batch> SsdReaders::start(size_t count, Task task, un
   }
   {
     const std::lock_guard lock(mutex_);
-    background_.push_back(batch);
+    const auto firstIdle = std::ranges::find_if(background_, [](const auto &each) { return each->idle_; });
+    background_.insert(idle ? background_.end() : firstIdle, batch);
   }
   wakeReaders(std::min<size_t>(count, readers));
   return batch;
 }
 
 void SsdReaders::halt(Batch &batch) {
-  // A halted batch keeps the tasks taken before.
   const size_t taken = batch.next_.exchange(batch.count_, std::memory_order_acq_rel);
   {
-    // The last task taken may have ended against the old limit and woken no
-    // one, so the waiters are woken here. The add to done_ orders the lower
-    // limit with each task's count: a task counted after it reads the lower
-    // limit, and one counted before it is seen by the waiters woken here.
+    // The last taken task may have ended against the old limit and woken no one. done_'s add orders the lower limit
+    // with each task's count.
     const std::lock_guard lock(batch.mutex_);
     batch.limit_.store(std::min({taken, batch.count_, batch.limit_.load(std::memory_order_acquire)}),
                        std::memory_order_release);
@@ -143,7 +146,6 @@ void SsdReaders::finish(Batch &batch) {
       background_.erase(queued);
     }
   }
-  // A batch no longer queued has no task left to take.
   if (owned) runNow(owned);
   else batch.wait();
 }
@@ -154,16 +156,14 @@ void SsdReaders::runNow(const std::shared_ptr<Batch> &batch) {
     now_.push_back(batch);
     running_->fetch_add(1, std::memory_order_acq_rel);
   }
-  // This thread takes a task too; a background batch it finishes may have
-  // few or none left.
+  // This thread takes a task too.
   const size_t left = batch->left();
   wakeReaders(left ? left - 1 : 0);
   work(batch, false);
   batch->wait();
   bool background;
   {
-    // Under the lock, so that a reader that passed the background over while
-    // this batch ran is woken for it.
+    // Under the lock, so that a reader that passed the background over is woken for it.
     const std::lock_guard lock(mutex_);
     std::erase(now_, batch);
     running_->fetch_sub(1, std::memory_order_acq_rel);
@@ -194,12 +194,12 @@ void SsdReaders::attempt(Batch &batch, size_t index) {
 }
 
 void SsdReaders::work(const std::shared_ptr<Batch> &batch, bool background) {
-  for (size_t index; !(background && running_->load(std::memory_order_acquire)) && batch->claim(index);)
+  size_t left = background && batch->idle_ ? kIdleTasksBeforeOtherWork : std::numeric_limits<size_t>::max();
+  for (size_t index; left-- && !(background && running_->load(std::memory_order_acquire)) && batch->claim(index);)
     attempt(*batch, index);
 }
 
 void SsdReaders::readerLoop() {
-  // A step waits on their reads.
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
   std::unique_lock lock(mutex_);
   for (;;) {

@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 import weakref
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -33,12 +34,11 @@ class RequestLifetimeTests(unittest.TestCase):
         return backend, factory.processes[0]
 
     def job(self):
-        """A request of an image, what gives its pixels, as a weak reference,
-        and the request, as one."""
+        """A request of an image, and its pixels' source as a weak reference."""
         span = wire.ImageSpan(0, 1, 2, 2, 1, 2)
         job = backend_api.Job(
             request_id=1,
-            prompt_tokens=[101, 102],
+            prompt_tokens=array("I", [101, 102]),
             max_new_tokens=16,
             seed=0,
             sampling=wire.SamplingParameters(top_k=1),
@@ -134,7 +134,7 @@ class RequestLifetimeTests(unittest.TestCase):
                     self.assertEqual(result.message, "constraint callback failed")
                     self.assertIsNone(result.__traceback__)
                 elif outcome == "runtime_callback_error":
-                    self.assertEqual(result.message, "event callback failed")
+                    self.assertEqual(result.message, "internal server error")
                     self.assertIsNone(call.callback_error.__traceback__)
                 del call, job
                 self.assert_released(sources, held)
@@ -179,9 +179,7 @@ class RequestLifetimeTests(unittest.TestCase):
                 self.assertFalse(backend.active)
 
     def test_a_request_s_image_sources_go_once_it_ends(self):
-        # What gives the pixels the engine asks for holds the image's
-        # sources while the request runs, after its output began too, and
-        # goes at its end, though its job may live on.
+        # Though its job may live on.
         backend, process = self.backend()
         job, sources, held = self.job()
         backend.submit(job)

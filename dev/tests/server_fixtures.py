@@ -1,10 +1,8 @@
-"""What the server tests share: fakes of the native engine, its process, the
-tokenizer and the grammar compiler; the harness that serves a frontend over
-them; request bodies and response readers for each API; and the PDFs and
-launcher arguments several tests build."""
+"""Fakes of the engine, the served harness, and its requests and answers."""
 
 import base64
 import contextlib
+import copy
 import dataclasses
 import http.client
 import inspect
@@ -17,13 +15,22 @@ import subprocess
 import threading
 import time
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
 from llguidance import LLTokenizer
 from openai import OpenAI
 from openai._streaming import SSEDecoder
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
+from tokenizers import (
+    AddedToken,
+    Regex,
+    Tokenizer,
+    decoders,
+    models,
+    pre_tokenizers,
+    trainers,
+)
 
 from dev.tests import native_peer
 from install import families, launcher
@@ -34,7 +41,7 @@ from server import frontend as request_frontend
 from server import protocol as wire
 from server import runtime as engine_runtime
 from server import server as api
-from server.chat_format import FLINT, INKLING2, QWEN
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN
 from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.lru import LRUCache
@@ -43,21 +50,21 @@ from server.thinking import ThinkingCodec
 
 # The deadline of a request prepared directly, which never expires.
 FOREVER = math.inf
-# The targets' native window, the context a start serves without --max-context
-# (QwenTargetDimensions::nativeContextTokens).
+# What starts each line of the log.
+LOG_TIME = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
+# The context a start serves without --max-context: QwenTargetDimensions.
 NATIVE_CONTEXT = 262144
-# The vocabulary and stop tokens the engine of each chat format's targets
-# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp, Inkling2Loop.hpp).
+# What each family's engine announces in Ready: its vocabulary and stop tokens.
 ENGINE_TOKENS = {
     QWEN: (248_320, (248_044, 248_046)),
     FLINT: (150_144, (150_001, 150_003, 150_005, 150_018)),
     INKLING2: (201_024, (200_006,)),
+    MUSE_GLIMMER: (202_048, (200_001, 200_008)),
 }
 
 
 def engine_ready(context=131_072, *, vision=False, concurrency=4, chat_format=QWEN):
-    """The Ready an engine of `chat_format`'s family serving `context` tokens
-    announces, with the mask rows of a draft of eight."""
+    """The Ready of an engine of `chat_format`'s family."""
     vocabulary, stops = ENGINE_TOKENS[chat_format]
     return wire.ReadyEvent(concurrency, context, vision, vocabulary, 9, stops)
 
@@ -66,8 +73,7 @@ READY = engine_ready()
 
 
 def serve_context(app, tokens):
-    """Have `app`'s engine serve `tokens` of context from now on, as a relaunch
-    whose plan holds that much announces."""
+    """Have `app`'s engine serve `tokens` of context, as a relaunch announces."""
     runtime = app.backend.runtime
     runtime.capabilities = dataclasses.replace(
         runtime.capabilities, max_context_tokens=tokens
@@ -76,8 +82,7 @@ def serve_context(app, tokens):
 
 # The generation APIs: Chat Completions, Responses and Messages.
 PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
-# The weights section of the status document an engine answers a release
-# request with once it gave the weights back (NativeRuntime::handleRelease).
+# The status document's weights once the engine gave them back.
 RELEASED_WEIGHTS = {
     "idle_release_seconds": 600,
     "released": True,
@@ -93,8 +98,7 @@ def stays_connected():
 
 
 def reserve_unbounded(size):
-    """Reserve `size` more input bytes for a request prepared directly, which
-    no input budget bounds."""
+    """Reserve input bytes that no budget bounds."""
 
 
 def byte_alphabet():
@@ -126,9 +130,41 @@ def byte_backend(fragments):
     return backend
 
 
+class TextTokenizer:
+    """A tokenizer whose tokens are `texts`' values by their IDs."""
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.backend_tokenizer = byte_backend(texts)
+
+    def decode(self, token_ids, **_options):
+        return "".join(self.texts[token] for token in token_ids)
+
+
+def bpe_tokenizer(words, special=(), tags=(), template=None, **names):
+    """A tokenizer trained on `words`; `tags` are added tokens that are not special."""
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    backend.train_from_iterator(
+        [words],
+        trainers.BpeTrainer(
+            vocab_size=300,
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+            show_progress=False,
+        ),
+    )
+    backend.add_special_tokens([AddedToken(text, normalized=False) for text in special])
+    backend.add_tokens([AddedToken(text, normalized=False) for text in tags])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, **names)
+    tokenizer.chat_template = template
+    return tokenizer
+
+
 def grammar_tokenizers():
-    """A tokenizer with a token per byte, the call and thinking delimiters
-    and <eos>, and its llguidance tokenizer, to compile and match grammars."""
+    """A tokenizer of bytes and the calls' tags, and its llguidance tokenizer."""
     vocabulary = {char: token for token, char in byte_alphabet().items()}
     vocabulary["[UNK]"] = len(vocabulary)
     vocabulary["<eos>"] = len(vocabulary)
@@ -201,8 +237,7 @@ class FakeTokenizer:
         self.backend_tokenizer = byte_backend(self.fragments)
         self.templates = []
 
-    # Requests render as their generation prompt alone, a fixed prefix; the
-    # source only has to be a template ChatTemplates can probe at startup.
+    # Requests render as their generation prompt alone; ChatTemplates probes the source.
     chat_template = (
         "{%- for message in messages %}"
         "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
@@ -210,8 +245,11 @@ class FakeTokenizer:
         "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
     )
 
+    # It has no BOS, as Qwen's has none.
+    bos_token_id = None
+
     def apply_chat_template(self, messages, **kwargs):
-        self.templates.append((messages, kwargs))
+        self.templates.append((copy.deepcopy(messages), kwargs))
         rendered = ""
         if kwargs.get("add_generation_prompt"):
             rendered = "<|im_start|>assistant\n<think>\n"
@@ -244,7 +282,7 @@ class TemplateTokenizer(FakeTokenizer):
         return self.renderer.chat_template
 
     def apply_chat_template(self, messages, **kwargs):
-        self.templates.append((messages, kwargs))
+        self.templates.append((copy.deepcopy(messages), kwargs))
         return self.renderer.apply_chat_template(messages, **kwargs)
 
 
@@ -262,8 +300,7 @@ class CharTokenizer(FakeTokenizer):
 
 
 class ImagePadTokenizer(FakeTokenizer):
-    """Renders one image placeholder per image part like the pinned
-    Qwen template, with pad id 50."""
+    """Renders an image part as the pinned Qwen template's placeholder, pad id 50."""
 
     # Stands for the template: rendering emits the source per image part.
     chat_template = QWEN.image_pad
@@ -272,7 +309,7 @@ class ImagePadTokenizer(FakeTokenizer):
         return {"input_ids": [101, *([50] * text.count(QWEN.image_pad)), 102]}
 
     def apply_chat_template(self, messages, **kwargs):
-        self.templates.append((messages, kwargs))
+        self.templates.append((copy.deepcopy(messages), kwargs))
         rendered = "A"
         for message in messages:
             content = message.get("content")
@@ -302,6 +339,7 @@ class PassthroughStreamer:
         self.tokenizer = tokenizer
         self.callback = callback
         self.stop_sequence = None
+        self.text_starts = ()
 
     def put_tokens(self, token_ids):
         text = self.tokenizer.decode(token_ids)
@@ -310,14 +348,6 @@ class PassthroughStreamer:
 
     def end(self):
         pass
-
-    @staticmethod
-    def count_reasoning_tokens(_chat_format, _thinking, _tool_calls=False):
-        return 0
-
-    @staticmethod
-    def reasoning_open(_chat_format, _thinking, _tool_calls=False):
-        return False
 
 
 class Plan:
@@ -342,10 +372,7 @@ class Plan:
         self.delay = delay
         self.matched_tokens = matched_tokens
         self.logits = logits
-        # What the start found beside matched_tokens: prefix tokens, state
-        # source and lost state; by default the matched prefix, in RAM. Its
-        # reuse end follows from them, as the engine's does without a failed
-        # read: nothing matched, KV past the state, or the prefix's end.
+        # What the start found beside matched_tokens; its reuse end follows.
         prefix, source, lost = start or (
             matched_tokens,
             wire.StateSource.MEMORY if matched_tokens else wire.StateSource.NONE,
@@ -362,8 +389,7 @@ class Plan:
         self.release = threading.Event()
         if not block:
             self.release.set()
-        # Set when the call ends early, by its cancel or stop; `stopped` says
-        # which.
+        # Set when the call ends early, by its cancel or stop.
         self.ended = threading.Event()
         self.stopped = False
         self.start_release = threading.Event()
@@ -376,8 +402,7 @@ class Plan:
 
 
 class FakeCall:
-    """A RuntimeCall the fake engine runs by its plan or, without one, that
-    the test drives through emit() and complete()."""
+    """A call that its plan runs, or the test by emit() and complete()."""
 
     def __init__(self, runtime, request_id, request, on_event, on_complete, plan):
         self.runtime = runtime
@@ -412,8 +437,8 @@ class FakeCall:
         try:
             self.on_event(self, event)
         except Exception as error:
-            if self.callback_error is None:
-                self.callback_error = error
+            self.callback_error = engine_runtime._without_frames(error)
+            self.on_event = None
             self.cancel()
 
     def complete(self, *, result=None, error=None):
@@ -461,9 +486,7 @@ class FakeCall:
 
 
 class FakeRuntime:
-    """MultiplexedRuntime's stand-in. Each call runs the next of `plans`, or
-    Plan([[4]]) once they run out, on a thread of its own; with manual=True
-    the test drives every call."""
+    """Runs the next of `plans` for each call; manual=True leaves it to the test."""
 
     def __init__(self, *plans, manual=False):
         self.plans = list(plans)
@@ -501,8 +524,7 @@ class FakeRuntime:
 
     @contextlib.contextmanager
     def serving_held(self):
-        """As the runtime's: whether the engine serves, with the state lock
-        that fences a failed one held while the caller acts on the answer."""
+        """Whether the engine serves, the state lock held as the runtime holds it."""
         with self.state_lock:
             yield self.ready
 
@@ -538,12 +560,23 @@ class FakeRuntime:
     def submit(self, request, *, on_event=None, on_complete=None):
         if self.pending_count >= self.pending_limit:
             raise engine_runtime.PendingLimitExceeded("fake runtime is full")
+        request_id = len(self.calls) + 1
+        # Serialized, so that a frame the runtime refuses is refused here too.
+        absolute, remaining = engine_runtime._wire_deadline(request.deadline)
+        wire.serialize_message(
+            dataclasses.replace(
+                request.frame,
+                request_id=request_id,
+                absolute_deadline_unix_micros=absolute,
+                remaining_deadline_micros=remaining,
+            )
+        )
         plan = None
         if not self.manual:
             plan = self.plans.pop(0) if self.plans else Plan([[4]])
         call = FakeCall(
             self,
-            len(self.calls) + 1,
+            request_id,
             request,
             on_event,
             on_complete,
@@ -627,16 +660,23 @@ class FakeRuntime:
         self.ready = False
 
 
+def wait_until(predicate, what="the test's condition did not hold", timeout=5.0):
+    """Return once predicate() is true; fail, saying `what`, after `timeout`."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what} within {timeout:g} s")
+        time.sleep(0.005)
+
+
 def console_written():
-    """Wait for the console lines printed so far to be written
-    (diagnostics.flush_console); a failure once 5 s pass first."""
+    """Wait for the console lines printed so far to be written, 5 s at most."""
     if not diagnostics.flush_console(5.0):
         raise AssertionError("the console did not write its lines within 5 s")
 
 
 def thread_start_refused(name):
-    """Within the block, the thread named `name` cannot start, as when the
-    system has no thread left for it; every other thread starts."""
+    """Within the block, the thread named `name` cannot start."""
     start = threading.Thread.start
 
     def refuse(thread):
@@ -648,8 +688,7 @@ def thread_start_refused(name):
 
 
 def full_pipe():
-    """A pipe that takes nothing more, as one whose reader stalled: its read
-    end, its write end, blocking, and the bytes it holds."""
+    """A pipe whose reader stalled: its two ends, and the bytes it holds."""
     unread, written = os.pipe()
     os.set_blocking(written, False)
     held = 0
@@ -662,9 +701,7 @@ def full_pipe():
 
 
 class StalledConsole(io.StringIO):
-    """A console that stops draining, as a pipe whose reader stalled: each
-    write waits until `drained` is set, or 10 s; `writing` is set once one
-    began."""
+    """Each write waits until `drained` is set, or 10 s; `writing` tells one began."""
 
     def __init__(self, drained):
         super().__init__()
@@ -754,12 +791,6 @@ class FakeInput:
                 if isinstance(message, message_type)
             ]
 
-    def records_of(self, message_type):
-        with self._condition:
-            return [
-                record for record in self.records if isinstance(record[0], message_type)
-            ]
-
     def wait_for(self, message_type, count=1, timeout=1.0):
         deadline = time.monotonic() + timeout
         with self._condition:
@@ -791,8 +822,7 @@ class FakeProcess:
         self.stderr = io.BytesIO()
         self._condition = threading.Condition()
         self._exit_code = None
-        # The fault signal it is dying by (crash), which no other signal
-        # changes.
+        # The fault signal it is dying by, which no other signal changes.
         self._fault = None
         if initial_output is None:
             self.send(READY)
@@ -806,8 +836,7 @@ class FakeProcess:
         self.stdout.close()
 
     def crash(self, fault):
-        """Dies by signal `fault` as a real engine does: its output ends
-        first, and its exit status is there to read a moment later."""
+        """Dies by signal `fault`: its output ends first, its exit status follows."""
         with self._condition:
             self._fault = fault
         self.stdout.close()
@@ -858,6 +887,23 @@ class FakeFactory:
         return process
 
 
+class RuntimeTestCase(unittest.TestCase):
+    """A test case whose runtimes close when its test ends."""
+
+    def runtime(self, factory, eager_start=True, **options):
+        """A runtime over `factory`'s engines, the first started unless told otherwise."""
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=eager_start, **options
+        )
+        self.addCleanup(runtime.close)
+        return runtime
+
+    def running(self, handler=None, initial_output=None, **options):
+        """A runtime and the fake engine that serves it."""
+        factory = FakeFactory(handler, initial_output)
+        return self.runtime(factory, **options), factory.processes[0]
+
+
 def request(
     token,
     *,
@@ -882,7 +928,7 @@ def request(
         absolute_deadline_unix_micros=0,
         remaining_deadline_micros=0,
         logical_max_output_tokens=logical_max_output_tokens,
-        prompt_tokens=prompt_tokens or (token, token + 1),
+        prompt_tokens=array("I", prompt_tokens or (token, token + 1)),
         sampling=sampling or wire.SamplingParameters(),
         seed=seed,
         constraint=constraint,
@@ -931,12 +977,7 @@ def send_success(process, call, *, lane=0, tokens=(10, 11, 12)):
 
 @contextlib.contextmanager
 def starts_read_late(runtime, until):
-    """Within the block, `runtime`'s reader takes an engine's StartEvent only
-    once the event `until(generation)` gives for that engine is set and no
-    write holds the write lock, so that what a write meets as the engine dies
-    comes before the reader reads the engine's end; where `until` gives None,
-    it reads as it comes. Each wait has 2 s: one that runs out staged no race,
-    and the block then fails."""
+    """The reader takes a StartEvent only once until(generation) is set."""
     dispatch = runtime._dispatch_message
     missed = []
 
@@ -1011,6 +1052,7 @@ def main_args(**overrides):
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
+            "decode_gap": serve_options.DEFAULT_DECODE_GAP_MS,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
@@ -1021,7 +1063,8 @@ def main_args(**overrides):
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
-            "queue_size": 1,
+            # The fewest a start admits beside the default lanes.
+            "queue_size": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],
@@ -1034,6 +1077,7 @@ def main_args(**overrides):
             "ple_memory": None,
             "ple_file_cache": "auto",
             "expert_memory": None,
+            "expert_file_cache": "off",
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",
@@ -1047,9 +1091,7 @@ def main_args(**overrides):
 
 @contextlib.contextmanager
 def unprepared_hold(family="Qwen3.8-27B"):
-    """main()'s hold of its model directory, for a test of a directory Splash
-    did not prepare: the directory as it is, held by nothing, and a model of
-    `family` by its family's name, of the Qwen families' vocabulary."""
+    """main()'s hold of a directory Splash did not prepare, of `family`."""
     with (
         mock.patch.object(api.assembly, "hold", side_effect=lambda path: (path, None)),
         mock.patch.object(api.assembly, "family", return_value=families.named(family)),
@@ -1060,26 +1102,20 @@ def unprepared_hold(family="Qwen3.8-27B"):
 
 def make_frontend(
     tokenizer,
-    backend,
-    model,
-    max_context,
-    request_timeout,
-    capacity,
+    backend=None,
+    model="test-model",
+    max_context=4096,
+    request_timeout=10,
+    capacity=2,
     *,
-    vision,
+    vision=False,
     constraint_factory=None,
     thinking_codec=None,
     chat_format=QWEN,
     chat_templates=None,
     **options,
 ):
-    """A frontend over the tokenizer, with its chat templates probed as
-    startup probes them, serving what an engine of `capacity` lanes announces
-    for `max_context` tokens with or without `vision`: the Ready its
-    backend's runtime holds, or a stand-in backend's where the test passes
-    none. Unless a test passes its own, generation is unconstrained, thinking
-    is signed with a fresh key, the templates are the tokenizer's and the
-    output is read in the Qwen families' chat format."""
+    """A frontend that serves what an engine of these limits announces."""
     if constraint_factory is None:
         constraint_factory = PassThroughConstraintFactory()
     if thinking_codec is None:
@@ -1092,9 +1128,7 @@ def make_frontend(
     elif not isinstance(runtime, engine_runtime.MultiplexedRuntime):
         # A runtime that runs engines serves what they announce.
         runtime.capabilities = capabilities
-    # Unless a test passes its own, requests get the sampling the Qwen
-    # families but Qwen3.5-122B-A10B publish, as the server serving one does,
-    # with thinking or without.
+    # The sampling the Qwen families publish, but Qwen3.5-122B-A10B.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
         chat_templates = ChatTemplates(tokenizer)
@@ -1120,7 +1154,7 @@ def no_signed_thinking(signature):
 def make_job(request_id=101, *, constraint=None, temperature=0.0):
     return backend_api.Job(
         request_id=request_id,
-        prompt_tokens=[11, 12, 13, 14],
+        prompt_tokens=array("I", [11, 12, 13, 14]),
         max_new_tokens=37,
         seed=0x123456789ABCDEF0,
         sampling=wire.SamplingParameters(
@@ -1144,8 +1178,9 @@ class Harness:
         runtime,
         tokenizer=None,
         queue_size=4,
-        timeout=2,
+        timeout=15,
         max_context=128,
+        lanes=2,
         model="test-model",
         request_logger=lambda _record: None,
         constraint_factory=None,
@@ -1176,14 +1211,13 @@ class Harness:
             model,
             max_context,
             timeout,
-            2,
+            lanes,
             constraint_factory=constraint_factory,
             thinking_codec=thinking_codec,
             vision=vision,
             **frontend_options,
         )
-        # The chat templates are probed once, before the frontend is built;
-        # keep only request renders in a recording tokenizer.
+        # The templates were probed at the start: keep only requests' renders.
         if isinstance(getattr(self.tokenizer, "templates", None), list):
             self.tokenizer.templates.clear()
         self.server = api.FrontendServer(
@@ -1196,9 +1230,7 @@ class Harness:
             allowed_hosts=allowed_hosts,
             allowed_origins=map(parse_allowed_origin, allowed_origins),
         )
-        # The server reads HTTP_IO_TIMEOUT per connection. A harness given its
-        # own holds it until close(); patching only once setup has succeeded
-        # never leaves it patched.
+        # The server reads HTTP_IO_TIMEOUT per connection: held until close().
         self._io_timeout = None
         if io_timeout is not None:
             self._io_timeout = mock.patch.object(api, "HTTP_IO_TIMEOUT", io_timeout)
@@ -1209,8 +1241,14 @@ class Harness:
         )
         self.thread.start()
 
+    def connection(self):
+        """A client that waits longer than the server lets a request take."""
+        return http.client.HTTPConnection(
+            *self.server.server_address, timeout=self.app.request_timeout + 3
+        )
+
     def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self.connection()
         if headers is None:
             headers = {"Content-Type": "application/json"} if body is not None else {}
         data = json.dumps(body) if body is not None else None
@@ -1220,8 +1258,37 @@ class Harness:
         connection.close()
         return response.status, response.getheader("Content-Type"), payload
 
+    def post(self, path, body, status=200):
+        """What answers `body` with `status`: its JSON, or a stream's events."""
+        answered, kind, payload = self.request("POST", path, body)
+        if answered != status:
+            raise AssertionError(f"{answered} is not {status}: {payload}")
+        if kind.startswith("text/event-stream"):
+            return stream_events(payload)
+        return json.loads(payload)
+
+    def chat(self, **fields):
+        return self.post("/v1/chat/completions", chat_body(**fields))
+
+    def messages(self, **fields):
+        return self.post("/v1/messages", anthropic_body(**fields))
+
+    def responses(self, **fields):
+        return self.post("/v1/responses", responses_body(**fields))
+
+    def get(self, path, status=200):
+        answered, _, payload = self.request("GET", path)
+        if answered != status:
+            raise AssertionError(f"{answered} is not {status}: {payload}")
+        return json.loads(payload)
+
+    @property
+    def frames(self):
+        """The wire frames of the requests the engine took."""
+        return [request.frame for request in self.backend.runtime.requests]
+
     def raw_post(self, payload, length):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self.connection()
         connection.putrequest("POST", "/v1/chat/completions")
         connection.putheader("Content-Type", "application/json")
         connection.putheader("Content-Length", str(length))
@@ -1232,7 +1299,7 @@ class Harness:
         return response.status, body
 
     def open_stream(self, path, body):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self.connection()
         connection.request(
             "POST",
             path,
@@ -1264,6 +1331,63 @@ class HarnessTestCase(unittest.TestCase):
         while admission.stats()["active"] != expected and time.monotonic() < deadline:
             time.sleep(0.005)
         self.assertEqual(admission.stats()["active"], expected)
+
+
+def function_tool(name, **fields):
+    return {"type": "function", "function": {"name": name, **fields}}
+
+
+def tool_call(name, arguments, identifier="call_1"):
+    return {
+        "id": identifier,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def called(calls):
+    """The name and the arguments of each of a chat message's calls."""
+    return [(call["function"]["name"], call["function"]["arguments"]) for call in calls]
+
+
+def chat_answer(answer):
+    """The reasoning, content, calls and finish reason of a chat answer or stream."""
+    if isinstance(answer, dict):
+        (choice,) = answer["choices"]
+        message = choice["message"]
+        return (
+            message.get("reasoning_content") or "",
+            message.get("content") or "",
+            called(message.get("tool_calls") or ()),
+            choice["finish_reason"],
+        )
+    choices = [event["choices"][0] for event in answer if event.get("choices")]
+    deltas = [choice["delta"] for choice in choices]
+    calls = {}
+    for delta in deltas:
+        for call in delta.get("tool_calls") or ():
+            name, arguments = calls.get(call["index"], ("", ""))
+            function = call["function"]
+            name += function.get("name") or ""
+            calls[call["index"]] = name, arguments + (function.get("arguments") or "")
+    (reason,) = [c["finish_reason"] for c in choices if c.get("finish_reason")]
+    return (
+        "".join(delta.get("reasoning_content") or "" for delta in deltas),
+        "".join(delta.get("content") or "" for delta in deltas),
+        [calls[index] for index in sorted(calls)],
+        reason,
+    )
+
+
+def content_blocks(answer):
+    """The type and the text, or a call's name, of each block of a Messages answer."""
+    return [
+        (
+            block["type"],
+            block.get("text") or block.get("thinking") or block.get("name"),
+        )
+        for block in answer["content"]
+    ]
 
 
 def chat_body(**extra):
@@ -1453,10 +1577,7 @@ def pdf_bytes(
     padding_bytes=0,
     font=None,
 ):
-    """A PDF of `pages` pages, each with `text`, a PDF string's contents, in
-    Helvetica; or, with `font`, in that TrueType font, which the PDF names in
-    WinAnsiEncoding without embedding it, so that PDFium looks it up among
-    the system's fonts and `text` can escape characters beyond ASCII."""
+    """`text` in Helvetica on each page, or in `font`, named but not embedded."""
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"",
@@ -1530,29 +1651,15 @@ def document_block(payload=None, **fields):
     }
 
 
-def full_render_limits():
-    """The worker's limits for a request whose budget is untouched."""
-    return documents.RenderLimits(
-        documents.MAX_PAGES,
-        documents.MAX_PAGE_PIXELS,
-        documents.MAX_TEXT_CHARACTERS,
-        documents.MAX_RENDERED_BYTES,
-        documents.MAX_REQUEST_DOCUMENT_BYTES,
-        documents.MAX_PAGES,
-    )
-
-
 def empty_page_cache():
-    """A patch of the rendered-page cache with an empty one, as the server
-    starts with."""
+    """The rendered-page cache emptied, as the server starts with."""
     return mock.patch.object(
         documents, "_cache", LRUCache(documents.CACHE_BYTES, documents.CACHE_ENTRIES)
     )
 
 
 def render_pdf(payload=None, budget=None):
-    """A PDF's page text and image parts, rendered as request preparation
-    renders a file part."""
+    """A PDF's page text and image parts, as request preparation renders them."""
     encoded = base64.b64encode(pdf_bytes() if payload is None else payload).decode()
     return documents.pdf_content(
         encoded,
@@ -1563,8 +1670,7 @@ def render_pdf(payload=None, budget=None):
 
 
 def keep_stop_signals(test):
-    """Give the process its stop-signal handlers and mask back after `test`:
-    serve takes the signals, and blocks them for the exec a test stubs."""
+    """Give the process its stop-signal handlers and mask back after `test`."""
     for number in launcher.STOP_SIGNALS:
         test.addCleanup(signal.signal, number, signal.getsignal(number))
     test.addCleanup(
@@ -1580,9 +1686,7 @@ def server_arguments(argv):
 
 
 def interface_drift(fake, real):
-    """Where `fake` departs from the class `real` it stands in for: each of
-    real's public methods it lacks or takes other parameters for, and each of
-    its properties and declared attributes it lacks. Annotations aside."""
+    """What `fake` lacks, or takes otherwise, of `real`'s public interface."""
 
     def parameters(function):
         return [

@@ -1,7 +1,6 @@
 #pragma once
 
-// GGUF version 3 files for tests, laid out as llama.cpp writes them, and the
-// value encoders that malformed metadata is built from.
+// GGUF version 3 files, laid out as llama.cpp writes them, and the encoders that malformed metadata is built from.
 
 #include <cstdint>
 #include <string>
@@ -13,11 +12,9 @@ namespace splash::test::gguf {
 
 using Bytes = std::vector<uint8_t>;
 
-// Metadata value types.
 inline constexpr uint32_t kUint16 = 2, kUint32 = 4, kInt32 = 5, kFloat32 = 6, kBool = 7, kString = 8, kArray = 9,
                           kUint64 = 10;
-// The alignment of the tensor data and of each tensor in it when the file
-// has no general.alignment key.
+// Without a general.alignment key.
 inline constexpr uint64_t kAlignment = 32;
 
 template <class T> void append(Bytes &out, T value) {
@@ -30,7 +27,6 @@ inline void appendString(Bytes &out, std::string_view value) {
   out.insert(out.end(), value.begin(), value.end());
 }
 
-// A metadata key, its value type and its encoded value.
 struct Key {
   std::string name;
   uint32_t type;
@@ -85,9 +81,7 @@ inline Key stringArrayKey(std::string name, const std::vector<std::string> &valu
   return key;
 }
 
-// The keys a split GGUF's writer puts into every part of it,
-// in its types: the part's number from 0, the number of parts and the
-// number of tensors in them all.
+// The keys a split GGUF's writer puts into every part, `number` from 0 and `tensors` of them all.
 inline std::vector<Key> splitKeys(uint16_t number, uint16_t count, int32_t tensors) {
   std::vector<Key> keys{{"split.no", kUint16, {}}, {"split.count", kUint16, {}}, {"split.tensors.count", kInt32, {}}};
   append(keys[0].value, number);
@@ -101,13 +95,11 @@ struct Tensor {
   std::vector<uint64_t> dims; // dims[0] is the row length
   uint32_t type;
   Bytes data;
-  // Added to the data offset the tensor table declares: a nonzero
-  // displacement points the tensor at bytes that are not its data.
+  // Added to the data offset the tensor table declares, to point the tensor at bytes that are not its data.
   uint64_t displacement = 0;
 };
 
-// The header, the keys, the tensor table, then each tensor's data at the
-// next aligned offset; the file ends with the last tensor's data.
+// The header, the keys, the tensor table, then each tensor's data at the next aligned offset.
 inline Bytes file(const std::vector<Key> &keys, const std::vector<Tensor> &tensors) {
   const auto aligned = [](uint64_t size) { return (size + kAlignment - 1) / kAlignment * kAlignment; };
   Bytes out{'G', 'G', 'U', 'F'};

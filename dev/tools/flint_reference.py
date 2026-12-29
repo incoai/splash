@@ -1,57 +1,6 @@
 #!/usr/bin/env python3
-"""fp32 reference forward of Flint, read from a GGUF.
-
-This is the executable specification Splash's Flint target is graded
-against. It reads a GGUF of the ``flint`` architecture with gguf-py, which
-also dequantizes its tensors, and runs the forward pass of the vendor's SGLang
-implementation (flint_sglang 0.1.4) entirely in numpy fp32, one layer and one
-routed expert at a time, so that it never holds more than one layer's
-weights:
-
-- the token table's rows, unscaled, into pre-norm layers whose RMSNorm is
-  ``x * rsqrt(mean(x^2) + eps) * w``, with no ``1 + w`` offset;
-- attention of 32 query heads over 4 KV heads of 128 (query head h reads KV
-  head h // 8), each head's q and k RMS-normed by one weight the heads share,
-  then rotated on the layers ``rope_pattern`` names (NeoX half-split pairs
-  over the whole head, ``rope.freq_base``, absolute positions) and on no
-  others (NoPE), scaled by 1/sqrt(128). A learned sink per query head
-  (``attn_sinks``) is a logit in the softmax's denominator that adds no value.
-  A sliding layer (``sliding_window_pattern``) attends the 513
-  (``sliding_window``) keys ending at its row, the row's own included; a full
-  layer, every key up to its row;
-- dense SwiGLU on the leading_dense_block_count layers; on the others, the
-  top 6 experts by router logit, weighted by their sigmoid scores normalized
-  to sum to 1, plus the ungated shared expert;
-- the final norm and the untied output head, in fp32.
-
-The geometry comes from the GGUF's ``flint.*`` keys, so a small synthetic
-Flint GGUF runs as the real one does.
-
-    python dev/tools/flint_reference.py MODEL.gguf TOKENS OUT_DIR
-
-TOKENS is a .npy array or a text file of whitespace-separated token ids, as
-the model's tokenizer and chat template give them. OUT_DIR receives:
-
-- tokens.npy (uint32), and logits.npy, fp32 [tokens, vocabulary]: the logits
-  after each prefix of the tokens, the last after all of them;
-- residual_norms.npy, fp32 [layers, 2, tokens]: the L2 norm of each row of
-  the residual stream after each layer's attention (0) and after its FFN (1);
-- residuals.npy, fp32 [layers named, 2, tokens, hidden]: those rows of the
-  layers --residual-layers names. A layer's rows after its FFN are what a
-  DFlash2 draft's target_layer_ids capture;
-- experts.npy (int32) and expert_weights.npy (fp32), [layers named, tokens,
-  6]: each row's routed experts, by descending score, and their weights, at
-  the layers --router-layers names (the first routed, the middle and the last
-  layer by default);
-- sequences.txt, records.txt and logits.f32: the logits after --records
-  prefixes spread over the tokens, the longest included, as a logits dump
-  that ``dev/benchmarks/logit_compare.py`` compares with another engine's
-  (``backend-benchmark --logits-from`` scores the same prefixes);
-- reference.json: the GGUF, its layout and what was dumped.
-
-needs gguf-py (pip install gguf, or llama.cpp's gguf-py/); its outputs are
-reference data, not fixtures.
-"""
+"""fp32 reference forward of Flint, read from a GGUF, after the vendor's SGLang
+implementation (flint_sglang 0.1.4)."""
 
 import argparse
 import json
@@ -64,17 +13,26 @@ from pathlib import Path
 import gguf
 import numpy as np
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from dev.tools.reference_common import (  # noqa: E402
+    layer_list,
+    read_tokens,
+    record_prefixes,
+    rms_norm,
+    sigmoid,
+)
+
 ARCHITECTURE = "flint"
 # expert_gating_func's sigmoid, llama.cpp's LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID.
 SIGMOID_GATING = 2
 # The vendor's guard in the routing weights' normalization.
 ROUTING_EPSILON = 1e-20
-# Query rows per attention block, which bounds its scores to heads x
-# ATTENTION_ROWS x keys values.
+# Query rows per attention block, which bounds its scores.
 ATTENTION_ROWS = 256
 # Output head rows dequantized at once.
 HEAD_ROWS = 16384
-# A SwiGLU's projections, as their GGUF names spell them.
 GLU = ("gate", "up", "down")
 
 
@@ -88,7 +46,6 @@ class FlintLayout:
     heads: int
     kv_heads: int
     head_dim: int
-    # The leading layers whose FFN is dense, and its width.
     dense_layers: int
     dense_intermediate: int
     experts: int
@@ -104,8 +61,7 @@ class FlintLayout:
 
 
 class FlintModel:
-    """A Flint GGUF's layout and its tensors, each dequantized to fp32 as it
-    is read."""
+    """A Flint GGUF's layout and its tensors, each dequantized to fp32 when read."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -131,7 +87,6 @@ class FlintModel:
             return self.value(f"{ARCHITECTURE}.{name}", default)
 
         layers, head_dim = key("block_count"), key("attention.key_length")
-        # What the forward pass implements, which every Flint release has.
         if key("attention.value_length") != head_dim:
             raise ValueError("Flint's keys and values have one head dimension")
         if key("rope.dimension_count", head_dim) != head_dim:
@@ -167,9 +122,8 @@ class FlintModel:
         )
 
     def tensor(self, name: str, rows=None) -> np.ndarray:
-        """A tensor's fp32 values, row-major in the reverse of the GGUF's
-        dimensions, or those of the given indices of its outermost one: the
-        token table's rows, or a routed expert's matrix."""
+        """A tensor's fp32 values, row-major in the reverse of the GGUF's dimensions,
+        or those of the given indices of its outermost one."""
         tensor = self.tensors.get(name)
         if tensor is None:
             raise ValueError(f"{self.path} lacks {name}")
@@ -180,24 +134,14 @@ class FlintModel:
         return self.tensor(f"blk.{layer}.{name}.weight", rows)
 
 
-def rms_norm(x: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:
-    return x * (1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)) * weight
-
-
-def sigmoid(x: np.ndarray) -> np.ndarray:
-    with np.errstate(over="ignore"):
-        return 1.0 / (1.0 + np.exp(-x))
-
-
 def swiglu(x: np.ndarray, gate: np.ndarray, up: np.ndarray, down: np.ndarray):
     gated = x @ gate.T
     return (gated * sigmoid(gated) * (x @ up.T)) @ down.T
 
 
 def rotary_table(count: int, head_dim: int, theta: float):
-    """cos and sin, [count, 1, head_dim / 2], of the angle NeoX rotation turns
-    position p's dimension pair (i, i + head_dim / 2) by,
-    p * theta^(-2i / head_dim), computed in float64."""
+    """cos and sin, [count, 1, head_dim / 2], of the NeoX rotation angles
+    p * theta^(-2i / head_dim)."""
     frequencies = theta ** (-np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
     angles = np.arange(count, dtype=np.float64)[:, None, None] * frequencies
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
@@ -246,11 +190,9 @@ def attention(model: FlintModel, layer: int, x: np.ndarray, table) -> np.ndarray
 
 
 def moe(model: FlintModel, layer: int, x: np.ndarray):
-    """Layer's MoE output for the normed rows x, each row's routed experts by
-    descending score and their weights."""
+    """Layer's MoE output, with each row's experts by descending score."""
     logits = x @ model.weight(layer, "ffn_gate_inp").T
-    # The sigmoid is monotonic, so the top experts by score are the top ones
-    # by logit, which keeps scores that round to 1 apart.
+    # By logit, not score, which keeps scores that round to 1 apart.
     chosen = np.argsort(-logits, axis=-1, kind="stable")
     chosen = chosen[:, : model.layout.experts_per_token]
     scores = sigmoid(np.take_along_axis(logits, chosen, axis=-1))
@@ -276,8 +218,7 @@ def head(model: FlintModel, x: np.ndarray) -> np.ndarray:
 
 @dataclass
 class Forward:
-    """What one forward pass over a token sequence dumps (see the module's
-    description of OUT_DIR)."""
+    """What one forward pass over a token sequence dumps."""
 
     logits: np.ndarray
     residual_norms: np.ndarray
@@ -289,8 +230,6 @@ class Forward:
 def forward(
     model: FlintModel, tokens: np.ndarray, residual_layers=(), router_layers=()
 ) -> Forward:
-    """The forward pass over tokens, keeping the residual rows of
-    residual_layers and the routes of router_layers."""
     layout, count = model.layout, len(tokens)
     residual_layers, router_layers = list(residual_layers), list(router_layers)
     if not count or tokens.min() < 0 or tokens.max() >= layout.vocabulary:
@@ -332,21 +271,6 @@ def forward(
             flush=True,
         )
     return Forward(head(model, hidden), norms, residuals, experts, expert_weights)
-
-
-def record_prefixes(count: int, records: int) -> list[int]:
-    """Up to records prefix lengths spread evenly over 1 to count - 1, the
-    longest included: the proper prefixes a logits dump scores."""
-    if count < 2 or records < 1:
-        return []
-    spread = np.linspace(1, count - 1, min(records, count - 1))
-    return sorted({int(length) for length in spread.round()})
-
-
-def read_tokens(path: Path) -> np.ndarray:
-    if path.suffix == ".npy":
-        return np.load(path).astype(np.int64).reshape(-1)
-    return np.array(path.read_text().split(), dtype=np.int64)
 
 
 def write_reference(
@@ -395,10 +319,6 @@ def write_reference(
         f"{description['seconds']} s; the next token is "
         f"{int(result.logits[-1].argmax())}"
     )
-
-
-def layer_list(text: str) -> list[int]:
-    return [int(layer) for layer in text.split(",") if layer]
 
 
 if __name__ == "__main__":

@@ -1,19 +1,13 @@
 """Read GGUF metadata without mapping or decoding any weight tensors.
 
-The supported tokenizer profiles describe algorithms; vocabulary, merge
-ranks, special-token IDs and the chat template always come from the selected
-GGUF.
-
-This file is the metadata adapter, identified by the SHA-256 of its bytes:
-assembly._metadata_key keys each derived metadata entry by that hash, the
-tokenizers version and the size and digest of each source GGUF. After any
-edit to this file, a comment included, preparing an installed GGUF model
-reports that the adapter changed and derives its metadata again.
+The supported tokenizer profiles describe algorithms; vocabulary, merge ranks,
+special-token IDs and the chat template always come from the selected GGUF.
 """
 
 from __future__ import annotations
 
 import contextlib
+import math
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +17,11 @@ from server.chat_format import FLINT
 
 from . import models
 from .models import ModelError
+
+# The version of what derived_files makes, in the key of its entries
+# (assembly._metadata_key). Change it, to any other text, when that changes: installed
+# GGUF models then derive theirs again. Entries of earlier releases have this one.
+ADAPTER = "5a8c14119c538ff28483d2c6a103505c172254eff089043744057fea8c697ff3"
 
 # The files derived_files derives from a target GGUF, by assembly path.
 DERIVED_FILES = (
@@ -36,18 +35,15 @@ DERIVED_FILES = (
 class Metadata:
     """Bounded little-endian GGUF v3 metadata reader."""
 
-    # The version, and the bound on each of the tensor and key counts, that
-    # the native reader (runtime/model/GgufFile.cpp) accepts.
+    # The version, tensor and key counts and tensor rank the native reader takes
+    # (runtime/model/GgufFile.cpp).
     VERSION = 3
     MAX_FIELDS = 16384
-    MAX_BYTES = 128 * 1024 * 1024
-    # The bound on one array's elements: a vocabulary or its merges.
-    MAX_ITEMS = 1_000_000
-    # GGML_MAX_DIMS, the highest tensor rank the native reader
-    # (runtime/model/GgufFile.cpp) accepts.
     MAX_DIMENSIONS = 4
-    # GGUF value types (gguf_type): a string, an array of one other type, and
-    # the struct format of each scalar type.
+    # This reader's own bounds: a header, and one array, a vocabulary or its merges.
+    MAX_BYTES = 128 * 1024 * 1024
+    MAX_ITEMS = 1_000_000
+    # GGUF value types (gguf_type), the scalars' with their struct format.
     STRING = 8
     ARRAY = 9
     SCALAR_FORMATS = {
@@ -65,15 +61,9 @@ class Metadata:
     }
 
     def __init__(self, source, *, tensors=False, values=True):
-        """Read a local path, or a binary stream at the start of the file such
-        as a Hub range reader, which its caller closes. tensors also reads
-        each tensor's type, its extents (innermost first, as GGUF lists them)
-        and its offset in the file's data section. values=False reads past
-        each metadata value without decoding it, as the native reader reads
-        a later part of a split GGUF but for its split.no: values then maps
-        each key to None. raw keeps the bytes read: with tensors, the whole
-        header, which the engine's model check plans the target from
-        (upstream.gguf_target)."""
+        """Read a local path, or a binary stream its caller closes. tensors also reads
+        the tensor table, extents innermost first; values=False only skips the values,
+        for a split GGUF's later parts. raw keeps the bytes read."""
         self.values = {}
         self.tensors = {}
         self.extents = {}
@@ -144,9 +134,7 @@ class Metadata:
         return self.scalar(self.SCALAR_FORMATS[value_type])
 
     def skip(self, value_type, count=1):
-        """Reads past count values of value_type as value reads them, without
-        decoding them: count scalars in one read, and an array, which holds
-        no arrays (array), as its elements."""
+        """Read past count values of value_type without decoding them."""
         if value_type == self.ARRAY:
             self.skip(*self.array())
         elif value_type == self.STRING:
@@ -158,8 +146,7 @@ class Metadata:
             raise ModelError("unknown GGUF metadata type")
 
     def array(self):
-        """An array's element type and count: a scalar or a string, no more
-        than MAX_ITEMS of them."""
+        """An array's element type, a scalar or a string, and count."""
         element, count = self.scalar("I"), self.scalar("Q")
         if element not in (*self.SCALAR_FORMATS, self.STRING) or count > self.MAX_ITEMS:
             raise ModelError("unsupported or oversized GGUF metadata array")
@@ -178,19 +165,13 @@ class Metadata:
         return value
 
 
-# The qwen35 profile extends Qwen2's letter class to include combining marks.
-# Its NFC normalizer and byte-level BPE match the original Qwen tokenizer.
+# Qwen2's pattern with combining marks among its letters.
 QWEN35_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
-# The qwen4 profile: Qwen3.5's vocabulary, merges and pattern, as Qwen4's
-# tiktoken tokenizer splits and merges text and its tokenizer-compat
-# tokenizer.json states: no normalizer, and a piece the vocabulary holds whole
-# taken as that token (ignore_merges).
-# The flint profile, as Flint's own tokenizer.json splits text before its
-# byte-level BPE, without a normalizer: digits in runs of up to three, runs
-# of Han, hiragana and katakana, then o200k's pattern.
+# Digits in runs of up to three, runs of Han and kana, then o200k's pattern, as Flint's
+# own tokenizer.json has them.
 FLINT_PATTERNS = (
     r"\p{N}{1,3}",
     "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
@@ -200,9 +181,7 @@ FLINT_PATTERNS = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 )
-# The inkling2 profile, as Inkling 2's own tokenizer.json splits text before
-# its byte-level BPE, without a normalizer: o200k's pattern alone, digits in
-# runs of up to three.
+# o200k's pattern alone.
 INKLING2_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -210,20 +189,26 @@ INKLING2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
-# Each GGUF tokenizer profile (tokenizer.ggml.pre) Splash derives a tokenizer
-# for: the patterns that split text, each isolating its matches, in order;
-# whether text is NFC-normalized before them; and whether its BPE takes a
-# piece its vocabulary holds whole as that token before any merge
-# (ignore_merges), as o200k's does and Inkling 2's tokenizer.json states.
+# Tekken's: o200k's without contractions, a run of digits split by threes from its right.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+# Each profile (tokenizer.ggml.pre) -> its patterns, in order; whether text is
+# NFC-normalized first; and whether its BPE takes a piece the vocabulary holds whole
+# before any merge (ignore_merges). llama4 is the converter's label of any o200k
+# tokenizer; only Muse Glimmer's, whose merges make every piece, reads the same by it.
 TOKENIZER_PROFILES = {
     "qwen35": ((QWEN35_PATTERN,), True, False),
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
+    "llama4": ((INKLING2_PATTERN,), False, False),
+    "tekken-num3": ((TEKKEN_NUM3_PATTERN,), False, True),
 }
-# The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
-# control tokens are special added tokens, user-defined ones added tokens
-# that are not special, and unused ones fill the vocabulary to its size.
+# The token types (llama_token_type) of a byte-level BPE vocabulary.
 NORMAL_TOKEN = 1
 CONTROL_TOKEN = 3
 USER_DEFINED_TOKEN = 4
@@ -231,11 +216,9 @@ UNUSED_TOKEN = 5
 
 
 def derived_files(target, vision=None):
-    """DERIVED_FILES' contents, derived from a target GGUF's metadata and its
-    vision projector's (local paths)."""
+    """DERIVED_FILES' contents, from a target GGUF and its vision projector."""
     metadata = Metadata(target)
-    # A projector's tensor table states what its metadata does not, such as
-    # Inkling's projector width (inkling_vision_config).
+    # A projector's tensors state sizes its metadata does not.
     config = model_config(
         metadata, None if vision is None else Metadata(vision, tensors=True)
     )
@@ -262,6 +245,11 @@ def tokenizer_files(metadata):
             )
         )
         is None
+        # Another family's would lose its own profile under llama4.
+        or (
+            metadata.values["tokenizer.ggml.pre"] == "llama4"
+            and metadata.values.get("general.architecture") != "muse-glimmer"
+        )
     ):
         raise ModelError(
             "unsupported GGUF tokenizer profile; expected gpt2/"
@@ -290,9 +278,13 @@ def tokenizer_files(metadata):
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
-    for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        if metadata.values.get(key, False) is not False:
-            raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
+    key = "tokenizer.ggml.add_eos_token"
+    if metadata.values.get(key, False) is not False:
+        raise ModelError("GGUF automatic EOS insertion is unsupported: " + key)
+    key = "tokenizer.ggml.add_bos_token"
+    add_bos = metadata.values.get(key, False)
+    if type(add_bos) is not bool:
+        raise ModelError("invalid GGUF metadata: " + key)
     try:
         backend = Tokenizer(
             token_models.BPE(
@@ -316,11 +308,29 @@ def tokenizer_files(metadata):
             ),
         ]
     )
-    backend.post_processor = processors.ByteLevel(
-        add_prefix_space=False, use_regex=False, trim_offsets=False
-    )
+    template = metadata.require("tokenizer.chat_template", str)
+    if not template.strip():
+        raise ModelError("GGUF chat template is empty")
+    if add_bos:
+        # The server encodes a rendered chat without the special tokens, so its template
+        # must write the BOS, by name: Flint's holds the text only to strip it.
+        bos = special_token(metadata, "bos")
+        if "bos_token" not in template:
+            raise ModelError(
+                "GGUF header inserts its BOS (tokenizer.ggml.add_bos_token) and "
+                "its chat template does not name bos_token"
+            )
+        # Named `bos`, as the post-processor reads a name up to a space or a colon.
+        backend.post_processor = processors.TemplateProcessing(
+            single="bos:0 $A:0",
+            special_tokens=[{"id": "bos", "ids": [bos], "tokens": [tokens[bos]]}],
+        )
+    else:
+        backend.post_processor = processors.ByteLevel(
+            add_prefix_space=False, use_regex=False, trim_offsets=False
+        )
     backend.decoder = decoders.ByteLevel()
-    # The index of each added token, and whether it is special.
+    # Each added token's index -> whether it is special.
     added = {
         index: kind == CONTROL_TOKEN
         for index, kind in enumerate(types)
@@ -333,27 +343,19 @@ def tokenizer_files(metadata):
         ]
     )
 
-    def special_token(name, *, optional=False):
-        key = "tokenizer.ggml." + name + "_token_id"
-        if optional and key not in metadata.values:
-            return None
-        index = metadata.require(key, int)
-        if not 0 <= index < len(tokens) or types[index] != CONTROL_TOKEN:
-            raise ModelError("invalid GGUF special token: " + key)
-        return tokens[index]
+    def special_text(name, *, optional=False):
+        index = special_token(metadata, name, optional=optional)
+        return None if index is None else tokens[index]
 
-    template = metadata.require("tokenizer.chat_template", str)
-    if not template.strip():
-        raise ModelError("GGUF chat template is empty")
     config = {
         "tokenizer_class": "TokenizersBackend",
         "model_max_length": metadata.positive(
             text_architecture(metadata) + ".context_length"
         ),
         "clean_up_tokenization_spaces": False,
-        "bos_token": special_token("bos", optional=True),
-        "eos_token": special_token("eos"),
-        "pad_token": special_token("padding", optional=True),
+        "bos_token": special_text("bos", optional=True),
+        "eos_token": special_text("eos"),
+        "pad_token": special_text("padding", optional=True),
         "added_tokens_decoder": {
             str(index): {
                 "content": tokens[index],
@@ -373,6 +375,19 @@ def tokenizer_files(metadata):
     }
 
 
+def special_token(metadata, name, *, optional=False):
+    """The ID the header gives its special token `name`, a control token; None for an
+    optional one it does not state."""
+    key = "tokenizer.ggml." + name + "_token_id"
+    if optional and key not in metadata.values:
+        return None
+    index = metadata.require(key, int)
+    types = metadata.require("tokenizer.ggml.token_type", list)
+    if not 0 <= index < len(types) or types[index] != CONTROL_TOKEN:
+        raise ModelError("invalid GGUF special token: " + key)
+    return index
+
+
 def text_architecture(metadata):
     arch = metadata.require("general.architecture", str)
     if arch not in ARCHITECTURES:
@@ -381,10 +396,8 @@ def text_architecture(metadata):
 
 
 def model_config(metadata, vision=None):
-    """The configuration of the target metadata describes, in the keys and
-    the shape of its family's own config.json: Qwen's and Inkling 2's text
-    model under text_config, Qwen's with its vision tower's beside it, or
-    Flint's flat."""
+    """The configuration of the target metadata describes, in the keys and the shape of
+    its family's own config.json."""
     arch = text_architecture(metadata)
     architecture = ARCHITECTURES[arch]
     fields = {
@@ -395,17 +408,21 @@ def model_config(metadata, vision=None):
         "head_dim": "attention.key_length",
     }
     if architecture.moe:
-        # The routed experts, which a pruned release keeps fewer of than its
-        # family; the engine plans, sizes and loads them by this count.
+        # A pruned release keeps fewer than its family.
         fields["num_experts"] = "expert_count"
-    text = {name: layer_size(metadata, arch, key) for name, key in fields.items()}
+    stated = (
+        architecture.text_config(metadata, arch) if architecture.text_config else {}
+    )
+    text = {
+        name: stated[name] if name in stated else layer_size(metadata, arch, key)
+        for name, key in fields.items()
+    }
     text.update(
         num_hidden_layers=loaded_layers(metadata, arch),
         model_type=architecture.model_type,
         vocab_size=len(metadata.require("tokenizer.ggml.tokens", list)),
     )
-    if architecture.text_config is not None:
-        text.update(architecture.text_config(metadata, arch))
+    text.update(stated)
     if architecture.flat:
         return text
     config = {
@@ -414,12 +431,12 @@ def model_config(metadata, vision=None):
     }
     if vision is not None:
         config["vision_config"] = vision_config(vision)
+        config.update(projector_config(vision))
     return config
 
 
 def loaded_layers(metadata, arch):
-    """The target's layer count without its MTP layers, which are never
-    loaded."""
+    """The target's layer count without its MTP layers, which are never loaded."""
     layers = metadata.positive(arch + ".block_count")
     mtp = metadata.values.get(arch + ".nextn_predict_layers", 0)
     if type(mtp) is not int or not 0 <= mtp < layers:
@@ -428,9 +445,7 @@ def loaded_layers(metadata, arch):
 
 
 def dense_layers(metadata, arch):
-    """The leading layers whose FFN is dense in a MoE target whose
-    architecture has such layers (leading_dense_block_count), fewer than its
-    layers; none in any other."""
+    """The leading layers of a MoE target whose FFN is dense."""
     if not ARCHITECTURES[arch].leading_dense:
         return 0
     key = arch + ".leading_dense_block_count"
@@ -454,17 +469,16 @@ def layer_pattern(metadata, arch, name):
 
 
 def layer_size(metadata, arch, name, layers=None):
-    """The positive size at the header's `name`, which llama.cpp states once,
-    or as one value per loaded layer where an architecture's layers may
-    differ (Inkling 2's head counts): the one value the layers of `layers`,
-    every loaded layer by default, share."""
+    """The positive size at the header's `name`, stated once or per layer: the one value
+    that `layers`, by default all the loaded ones, share."""
     key = f"{arch}.{name}"
     values = metadata.values.get(key)
     if type(values) is not list:
         return metadata.positive(key)
     count = loaded_layers(metadata, arch)
     shared = set()
-    if len(values) == count:
+    # An array may state the MTP layers' too.
+    if len(values) in (count, metadata.values[arch + ".block_count"]):
         chosen = range(count) if layers is None else layers
         shared = {values[layer] for layer in chosen}
     if len(shared) != 1 or type(size := shared.pop()) is not int or size <= 0:
@@ -473,44 +487,47 @@ def layer_size(metadata, arch, name, layers=None):
 
 
 def real(metadata, key):
-    """The header's float32 at key, as the shortest decimal that is the same
-    float32: the value a release's config.json states, which its converter
-    stored (1e-06, not 9.999999974752427e-07). A value no float32 holds, of
-    a float64 key, as it is."""
+    """The header's float32 at key as its shortest decimal, the value a release's
+    config.json states (1e-06, not 9.999999974752427e-07); a float64 as it is."""
     value = metadata.require(key, float)
     for digits in range(1, 10):
         shortest = float(f"{value:.{digits}g}")
         try:
             single = struct.unpack("<f", struct.pack("<f", shortest))[0]
         except OverflowError:
-            # Past the largest float32: a float64 beyond its range, or a
-            # shorter decimal of a float32 near it, rounded up (3.403e+38).
-            continue
+            continue  # past the largest float32, as 3.403e+38 is, rounded up
         if single == value:
             return shortest
     return value
 
 
-# The router functions of llama_expert_gating_func_type, by its value, as a
-# configuration's router_score_function names them.
+# llama_expert_gating_func_type -> router_score_function.
 EXPERT_GATING_FUNCTIONS = {1: "softmax", 2: "sigmoid"}
 
 
+# The tokens that end a turn, which a header may leave out.
+STOP_TOKENS_KEY = "tokenizer.ggml.eog_token_ids"
+
+
+def stated_stop_tokens(metadata):
+    """The header's STOP_TOKENS_KEY; None where it states no list."""
+    if STOP_TOKENS_KEY not in metadata.values:
+        return None
+    stops = metadata.values[STOP_TOKENS_KEY]
+    if (
+        type(stops) is not list
+        or not stops
+        or any(type(token) is not int for token in stops)
+    ):
+        raise ModelError("invalid GGUF metadata: " + STOP_TOKENS_KEY)
+    return stops
+
+
 def flint_stop_tokens(metadata):
-    """The tokens that end a Flint turn: the header's
-    tokenizer.ggml.eog_token_ids where it states them; otherwise the IDs of
-    Flint's stop tokens (FLINT.stop_tokens), each a control token once in the
-    vocabulary, one of them the header's EOS. unsloth/flint-GGUF states the
-    list; other publishers' Flint GGUFs, of the same vocabulary, do not."""
-    key = "tokenizer.ggml.eog_token_ids"
-    if key in metadata.values:
-        stops = metadata.values[key]
-        if (
-            type(stops) is not list
-            or not stops
-            or any(type(token) is not int for token in stops)
-        ):
-            raise ModelError("invalid GGUF metadata: " + key)
+    """The tokens that end a Flint turn: the header's list, else the IDs of
+    FLINT.stop_tokens, one of them its EOS, as not every publisher states the list."""
+    stops = stated_stop_tokens(metadata)
+    if stops is not None:
         return stops
     tokens = metadata.require("tokenizer.ggml.tokens", list)
     types = metadata.require("tokenizer.ggml.token_type", list)
@@ -523,25 +540,21 @@ def flint_stop_tokens(metadata):
             or types[found[0]] != CONTROL_TOKEN
         ):
             raise ModelError(
-                f"GGUF metadata states no {key}, and its vocabulary does not "
-                f"hold {text} once as a control token"
+                f"GGUF metadata states no {STOP_TOKENS_KEY}, and its vocabulary does "
+                f"not hold {text} once as a control token"
             )
         stops += found
     if metadata.require("tokenizer.ggml.eos_token_id", int) not in stops:
         raise ModelError(
-            f"GGUF metadata states no {key}, and its EOS is none of Flint's stop tokens"
+            f"GGUF metadata states no {STOP_TOKENS_KEY}, and its EOS is none of "
+            "Flint's stop tokens"
         )
     return stops
 
 
 def flint_text_config(metadata, arch):
-    """What Flint's config.json states beyond the sizes every architecture's
-    does, from its header: the dense, routed and shared experts' FFN widths,
-    the experts each token takes and how the router weighs them, the leading
-    dense layers, the sliding window, the layers that slide
-    (attention.sliding_window_pattern) and those without RoPE
-    (attention.rope_pattern), and the tokens that end a turn. The engine's
-    model check holds each to the family's, and the header to them."""
+    """What Flint's config.json states beyond the sizes every architecture's does. The
+    engine's model check holds each to the family's, as for the families below."""
     gating = metadata.require(arch + ".expert_gating_func", int)
     if gating not in EXPERT_GATING_FUNCTIONS:
         raise ModelError(f"unsupported GGUF expert gating function: {gating}")
@@ -571,12 +584,9 @@ def flint_text_config(metadata, arch):
     }
 
 
-# The loop's keys in each of Inkling 2's GGUF layouts: its first layer, the
-# layer past its last and its passes. llama.cpp's converter writes
-# inkling2_loop; Unsloth's own layout (inkling2, the root files of
-# unsloth/Inkling-2-Mini-GGUF) holds the same tensors of its weight layers
-# but states its layer counts and arrays per layer application, the loop's
-# layers once a pass, and no loop.varying (its passes are every token's).
+# The loop's first layer, the layer past its last and its passes in each of Inkling 2's
+# GGUF layouts: llama.cpp's, and Unsloth's own (inkling2), whose layer counts and arrays
+# are per layer application, the loop's layers once a pass.
 INKLING2_LOOP_KEYS = {
     "inkling2_loop": ("loop.start", "loop.end", "loop.count"),
     "inkling2": ("loop.core_start", "loop.core_end", "num_loops"),
@@ -584,21 +594,8 @@ INKLING2_LOOP_KEYS = {
 
 
 def inkling2_text_config(metadata, arch):
-    """What Inkling 2's text_config states beyond the sizes every
-    architecture's does, by its release's keys, from its header of either
-    layout (INKLING2_LOOP_KEYS): its weight layers (num_hidden_layers, the
-    applications less the loop's later passes in Unsloth's layout), its
-    window (model_max_length), its vocabulary padded to the token table's
-    rows (vocab_size) and its tokens (unpadded_vocab_size, the tokenizer's),
-    the relative bias's width and reach, the log scaling of its full layers'
-    queries, its RMS epsilon, its query, key and bias clips, the layers that
-    slide (local_layer_ids, from attention.sliding_window_pattern, of each
-    weight layer's first application) and their window and heads, its short
-    convolutions' taps, its block mixes' layers, the logits' and its
-    experts' softcaps, the experts each token takes, their width and how
-    their weights scale, its loop (loop_config), and the token that ends a
-    turn, which its release states beside text_config. The engine's model
-    check holds each to the family's."""
+    """What Inkling 2's text_config states beyond the sizes every architecture's does,
+    from its header of either layout (INKLING2_LOOP_KEYS)."""
 
     def key(name):
         return f"{arch}.{name}"
@@ -616,7 +613,7 @@ def inkling2_text_config(metadata, arch):
     end = metadata.positive(key(end_key))
     passes = metadata.positive(key(passes_key))
     applications = loaded_layers(metadata, arch)
-    # The applications past the loop's first pass, which Unsloth's layout counts.
+    # Unsloth's layout counts the applications past the loop's first pass too.
     repeated = (passes - 1) * (end - start) if arch == "inkling2" else 0
     layers = applications - repeated
     if not 0 <= start < end <= layers:
@@ -672,9 +669,100 @@ def inkling2_text_config(metadata, arch):
     }
 
 
+def muse_glimmer_text_config(metadata, arch):
+    """What Muse Glimmer's text_config states beyond the sizes every architecture's
+    does, and the tokens that end a turn: the header's list, else its EOS and EOT."""
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    stops = stated_stop_tokens(metadata)
+    if stops is None:
+        stops = [special_token(metadata, name) for name in ("eos", "eot")]
+    return {
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention" for slides in sliding
+        ],
+        "output_multiplier": real(metadata, arch + ".logit_scale"),
+        "final_logit_softcapping": real(metadata, arch + ".final_logit_softcapping"),
+        "eos_token_id": stops,
+    }
+
+
+def nemochonk_text_config(metadata, arch):
+    """What Mistral 5 Nano's text_config states beyond the sizes every architecture's
+    does. A layer is a mixer and its FFN, if it has one."""
+
+    def key(name):
+        return f"{arch}.{name}"
+
+    def layers_with(name):
+        """The loaded layers where the header's array `name` is not 0."""
+        values = metadata.require(key(name), list)
+        # An array may state the MTP layers' too (layer_size).
+        if len(values) not in (layers, metadata.values[key("block_count")]):
+            raise ModelError("invalid GGUF metadata: " + key(name))
+        return [layer for layer, size in enumerate(values[:layers]) if size]
+
+    gating = metadata.require(key("expert_gating_func"), int)
+    if gating not in EXPERT_GATING_FUNCTIONS:
+        raise ModelError(f"unsupported GGUF expert gating function: {gating}")
+    layers = loaded_layers(metadata, arch)
+    attention, dense, mixture = (
+        "attention.head_count_kv",
+        "feed_forward_length",
+        "expert_feed_forward_length",
+    )
+    marks = {"*": attention, "-": dense, "E": mixture}
+    marked = {mark: layers_with(name) for mark, name in marks.items()}
+    if set(marked["-"]) & set(marked["E"]):
+        raise ModelError("invalid GGUF metadata: " + key(dense))
+    pattern = "".join(
+        ("*" if layer in marked["*"] else "M")
+        + "".join(mark for mark in "-E" if layer in marked[mark])
+        for layer in range(layers)
+    )
+    heads = metadata.positive(key("ssm.group_count"))
+    return {
+        "num_key_value_heads": layer_size(metadata, arch, attention, marked["*"]),
+        "v_head_dim": metadata.positive(key("attention.value_length")),
+        "intermediate_size": layer_size(metadata, arch, dense, marked["-"]),
+        "rms_norm_eps": real(metadata, key("attention.layer_norm_rms_epsilon")),
+        "hybrid_layer_pattern": pattern,
+        "num_residual_streams": metadata.positive(key("hyper_connection.count")),
+        "linear_num_key_heads": heads,
+        "linear_key_head_dim": metadata.positive(key("ssm.state_size")),
+        "linear_value_head_dim": metadata.positive(key("ssm.inner_size")) // heads,
+        "linear_conv_kernel_dim": metadata.positive(key("ssm.conv_kernel")),
+        "n_routed_experts": metadata.positive(key("expert_count")),
+        "num_experts_per_tok": metadata.positive(key("expert_used_count")),
+        "moe_intermediate_size": layer_size(metadata, arch, mixture, marked["E"]),
+        "moe_latent_size": metadata.positive(key("moe_latent_size")),
+        "n_shared_experts": metadata.positive(key("expert_shared_count")),
+        "routed_scaling_factor": real(metadata, key("expert_weights_scale")),
+        "router_bias_space": metadata.require(key("router_bias_space"), str),
+        "scoring_func": EXPERT_GATING_FUNCTIONS[gating],
+        "norm_topk_prob": metadata.require(key("expert_weights_norm"), bool),
+        "index_topk": metadata.positive(key("attention.indexer.top_k")),
+        "index_n_heads": metadata.positive(key("attention.indexer.head_count")),
+        "index_head_dim": metadata.positive(key("attention.indexer.key_length")),
+        "indexer_norm_eps": real(metadata, key("attention.layer_norm_epsilon")),
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
+
+
+# The projector types of the towers Splash loads (ModelFamily.projector_type). An
+# earlier muse-glimmer does not load: its header cannot tell 1.0's tower from 1.5's, and
+# its patch embedding, two frames' summed, holds values BF16 does not.
+QWEN_PROJECTOR = "qwen3vl_merger"
+INKLING_PROJECTOR = "inkling2v"
+MUSE_GLIMMER_PROJECTOR = "muse-glimmer-1.5"
+# With a patch merger, as every release since Mistral Small 3.1 has.
+PIXTRAL_PROJECTOR = "pixtral"
+
+
 def projector_type(vision):
-    """The clip projector type of a vision GGUF: Qwen's state it as
-    clip.projector_type, Inkling's as clip.vision.projector_type."""
+    """The clip projector type of a vision GGUF, by Qwen's key or Inkling's."""
     if vision.require("general.architecture", str) != "clip":
         raise ModelError("unsupported GGUF vision architecture")
     kind = vision.values.get("clip.projector_type")
@@ -682,13 +770,7 @@ def projector_type(vision):
 
 
 def inkling_vision_config(vision):
-    """Inkling 2's vision_config (inkling2_vision) as its config.json states
-    it, in transformers' names, from an inkling2v projector's header: its
-    sizes, its MLP's width as a ratio of its own, its patches' side and merge
-    (native_patch_size, adapter_merge_size), the side of its position grid
-    (image_size over the patch side), its projector's hidden width (mm.1's
-    rows) and whether that has biases, and its LayerNorms' epsilon as the
-    shortest decimal of the header's float32."""
+    """Inkling 2's vision_config as its config.json states it, from its projector."""
     fields = {
         "num_hidden_layers": "block_count",
         "hidden_size": "embedding_length",
@@ -718,11 +800,114 @@ def inkling_vision_config(vision):
     return result
 
 
+def muse_glimmer_vision_config(vision):
+    """Muse Glimmer 1.5's vision_config as its config.json states it: its sizes from the
+    projector's header, the rest as the projector's type fixes it."""
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "patch_size": "patch_size",
+        "merge_size": "spatial_merge_size",
+    }
+    result = {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    }
+    table = vision.extents.get("v.position_embd.weight")
+    side = math.isqrt(table[1]) if table is not None and len(table) == 2 else 0
+    if (
+        not side
+        or side * side != table[1]
+        or vision.positive("clip.vision.image_size")
+        != side * result["patch_size"] * result["merge_size"]
+    ):
+        raise ModelError("invalid GGUF vision position grid")
+    if not {"v.patch_embd.weight", "v.patch_embd.weight.1"} <= vision.tensors.keys():
+        raise ModelError(
+            "the muse-glimmer-1.5 projector has no patch embedding of two frames"
+        )
+    # The type fixes GELU: some converters leave the key out.
+    if vision.values.get("clip.use_gelu", True) is not True:
+        raise ModelError("unsupported GGUF vision architecture")
+    layers = result["num_hidden_layers"]
+    if layers > len(vision.tensors):
+        raise ModelError("invalid GGUF metadata: clip.vision.block_count")
+    result.update(
+        model_type="muse_glimmer_vision",
+        hidden_act="gelu",
+        layer_norm_eps=real(vision, "clip.vision.attention.layer_norm_epsilon"),
+        pos_emb_height=side,
+        pos_emb_width=side,
+        max_position_embeddings=side * side,
+        patch_temporal=2,
+        layer_types=[
+            "full_attention"
+            if (layer + 1) % 4 == 0 or layer == layers - 1
+            else "window_attention"
+            for layer in range(layers)
+        ],
+        rope_parameters={"rope_theta": 10000.0, "rope_type": "default"},
+        use_ij_pos_encoding=True,
+        video_compression_ratio=4,
+    )
+    return result
+
+
+def pixtral_vision_config(vision):
+    """A Pixtral tower's vision_config as Mistral 5's config.json states it."""
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "patch_size": "patch_size",
+        "image_size": "image_size",
+    }
+    if vision.require("clip.use_silu", bool) is not True:
+        raise ModelError("unsupported GGUF vision architecture")
+    return {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    } | {
+        "model_type": "pixtral",
+        "hidden_act": "silu",
+        "rope_theta": 10000.0,
+        "rms_norm_eps": real(vision, "clip.vision.attention.layer_norm_epsilon"),
+    }
+
+
+def projector_config(vision):
+    """The keys a config.json states of its projector beside its vision_config: Mistral
+    5's and Muse Glimmer 1.5's; none for another's."""
+    kind = projector_type(vision)
+    if kind == PIXTRAL_PROJECTOR:
+        return {
+            "spatial_merge_size": vision.positive("clip.vision.spatial_merge_size"),
+            "projector_gelu_tanh_approximate": True,
+            "add_pre_mm_projector_layer_norm": "mm.input_norm.weight" in vision.tensors,
+            "adapter_bias": "mm.1.bias" in vision.tensors,
+        }
+    if kind != MUSE_GLIMMER_PROJECTOR:
+        return {}
+    adapter = vision.extents.get("mm.0.weight")
+    if adapter is None or len(adapter) != 2:
+        raise ModelError("the muse-glimmer-1.5 projector has no mm.0.weight")
+    return {
+        "out_hidden_size": adapter[0],
+        "projector_hidden_size": adapter[1],
+        "projector_hidden_act": "gelu",
+    }
+
+
 def vision_config(vision):
     kind = projector_type(vision)
-    if kind == "inkling2v":
+    if kind == INKLING_PROJECTOR:
         return inkling_vision_config(vision)
-    if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
+    if kind == MUSE_GLIMMER_PROJECTOR:
+        return muse_glimmer_vision_config(vision)
+    if kind == PIXTRAL_PROJECTOR:
+        return pixtral_vision_config(vision)
+    if kind != QWEN_PROJECTOR or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
         "depth": "block_count",
@@ -741,8 +926,7 @@ def vision_config(vision):
         raise ModelError("invalid GGUF vision position grid")
     if any(vision.require("clip.vision.is_deepstack_layers", list)):
         raise ModelError("GGUF vision deepstack layers are unsupported")
-    # qwen3vl_merger uses RGB patches with two temporal slices; the native loader
-    # independently checks both patch tensors and every other weight shape.
+    # What qwen3vl_merger fixes; the native loader checks every tensor's shape.
     result.update(
         temporal_patch_size=2,
         in_channels=3,
@@ -754,12 +938,26 @@ def vision_config(vision):
 
 
 def processor_config(vision):
-    """How the projector's tower takes images: its patches (in two temporal
-    slices for Qwen's), their merge and the normalization."""
+    """How the projector's tower takes images."""
     config = vision_config(vision)
+    normalization = {
+        "image_mean": vision.require("clip.vision.image_mean", list),
+        "image_std": vision.require("clip.vision.image_std", list),
+    }
+    if config.get("model_type") == "pixtral":
+        # As transformers' PixtralImageProcessor states it.
+        side = config["patch_size"]
+        return {
+            "patch_size": {"height": side, "width": side},
+            "size": {"longest_edge": config["image_size"]},
+            **normalization,
+        }
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
+    elif config.get("model_type") == "muse_glimmer_vision":
+        patch, merge = config["patch_size"], config["merge_size"]
+        temporal = {"temporal_patch_size": config["patch_temporal"]}
     else:
         patch, merge = config["patch_size"], config["spatial_merge_size"]
         temporal = {"temporal_patch_size": config["temporal_patch_size"]}
@@ -767,13 +965,11 @@ def processor_config(vision):
         "patch_size": patch,
         **temporal,
         "merge_size": merge,
-        "image_mean": vision.require("clip.vision.image_mean", list),
-        "image_std": vision.require("clip.vision.image_std", list),
+        **normalization,
     }
 
 
-# The names of GGML tensor types (ggml_type), by id, which refusals name a
-# type by: names only, never which types the engine loads.
+# ggml_type -> its name, for refusals: not which types the engine loads.
 TENSOR_TYPES = {
     0: "F32",
     1: "F16",
@@ -809,18 +1005,14 @@ class Architecture:
     """A GGUF text architecture Splash serves, as model_config derives its
     configuration."""
 
-    # The model type of its text configuration.
+    # The model_type of its text configuration.
     model_type: str
-    # Whether its FFN is a sparse MoE, else dense.
     moe: bool
-    # Whether a MoE target's leading_dense_block_count leading layers have a
-    # dense FFN (dense_layers).
+    # Whether a MoE target's leading layers are dense (dense_layers).
     leading_dense: bool = False
-    # What its configuration states beyond the sizes model_config derives,
-    # given the metadata and the architecture's name; None for nothing more.
+    # (metadata, architecture) -> the text configuration's keys beyond the common sizes.
     text_config: Callable | None = None
-    # Whether its configuration is flat, the text model's at its top, as
-    # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
+    # Whether config.json holds those keys at its top, not under text_config.
     flat: bool = False
 
 
@@ -841,5 +1033,11 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "muse-glimmer": Architecture(
+        "muse_glimmer_text", moe=False, text_config=muse_glimmer_text_config
+    ),
+    "nemochonk": Architecture(
+        "mistral_large5", moe=True, text_config=nemochonk_text_config
     ),
 }

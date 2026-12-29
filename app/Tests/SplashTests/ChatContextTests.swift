@@ -13,7 +13,6 @@ struct ChatContextTests {
         ChatContext.Request(history: history, text: text, attachments: [], target: target, files: Showcase.attachments)
     }
 
-    /// The ring's three states: room for a reply, less than the reply allowance, no room at all.
     @Test func theRingFillsAndWarnsAsThePromptGrows() {
         let room = ContextUsage(input: 28672, limit: 32768)
         #expect(room.allowance == 4096 && room.level == .normal && room.fits && room.note == nil)
@@ -51,7 +50,6 @@ struct ChatContextTests {
         #expect(count.value(forHTTPHeaderField: "Authorization") == "Bearer secret")
     }
 
-    /// A count belongs to its whole prompt: another draft, model, image or start has none.
     @Test func aCountBelongsToItsPrompt() async throws {
         let probe = CounterProbe()
         let context = ChatContext(delay: .zero) { try await probe.count($0) }
@@ -59,7 +57,6 @@ struct ChatContextTests {
         context.refresh(input)
         try await waitFor(context.usage(for: input) != nil)
         #expect(context.usage(for: input)?.input == input.text.utf8.count)
-        // The same prompt again is not counted again.
         context.refresh(input)
         #expect(await probe.calls == 1)
         #expect(context.usage(for: request("Different")) == nil)
@@ -84,16 +81,13 @@ struct ChatContextTests {
         try await waitFor(await probe.started("current"))
         await probe.finish("current", with: 20)
         try await waitFor(context.usage(for: current) != nil)
-        // This counter ignores cancellation, as an HTTP response may arrive meanwhile: its count
-        // must still be dropped.
+        // This counter ignores cancellation, so its late count must be dropped.
         await probe.finish("old", with: 99999)
         try await Task.sleep(for: .milliseconds(50))
         #expect(context.usage(for: current)?.input == 20)
         #expect(context.usage(for: old) == nil)
     }
 
-    /// Typing waits for a pause; a count that fails leaves none, not the last prompt's, and the
-    /// next edit counts again.
     @Test func typingWaitsAndAFailedCountLeavesNone() async throws {
         let probe = CounterProbe(failing: ["Hey?"])
         let context = ChatContext(delay: .milliseconds(300)) { try await probe.count($0) }
@@ -117,9 +111,6 @@ struct ChatContextTests {
         #expect(await probe.calls == 3)
     }
 
-    /// The ring keeps the last count while the next is counted, the reply streams, the last answer
-    /// is asked again or another reasoning effort is chosen, and drops it for another conversation
-    /// or model.
     @Test func theRingKeepsTheLastCountOfItsConversation() async throws {
         let context = ChatContext(delay: .zero) { $0.text.utf8.count + $0.history.count }
         let history = [ChatMessage(role: .user, text: "Hi"), ChatMessage(role: .assistant, text: "Hello.")]
@@ -127,11 +118,9 @@ struct ChatContextTests {
         try await waitFor(!context.counted.isEmpty)
         let usage = context.counted[nil]?.usage
         #expect(context.shown(in: nil, history: history, target: target, started: nil) == usage)
-        // The question sent and its reply streaming.
         let sent = history + [ChatMessage(role: .user, text: "Next"), ChatMessage(role: .assistant, text: "Wo")]
         #expect(context.shown(in: nil, history: sent, target: target, started: nil) == usage)
         #expect(context.shown(in: nil, history: sent + [ChatMessage(role: .user, text: "More")], target: target, started: nil) == nil)
-        // The last answer asked again.
         let again = Array(history.dropLast()) + [ChatMessage(role: .assistant, text: "")]
         #expect(context.shown(in: nil, history: again, target: target, started: nil) == usage)
         #expect(context.shown(in: nil, history: [ChatMessage(role: .user, text: "Other")], target: target, started: nil) == nil)
@@ -146,8 +135,7 @@ struct ChatContextTests {
         other.context = 1024
         #expect(context.shown(in: nil, history: history, target: other, started: nil) == nil)
 
-        // A new chat's count shows only on the chat its message started, not on another one of
-        // one exchange.
+        // A new chat's count shows only on the chat its message started.
         context.refresh(request("Summarize this"))
         try await waitFor(context.counted[nil]?.request.history.isEmpty == true)
         let fresh = context.counted[nil]?.usage
@@ -157,9 +145,6 @@ struct ChatContextTests {
         #expect(context.shown(in: nil, history: [], target: target, started: nil) == fresh)
     }
 
-    /// Each conversation keeps its last count, which shows again at once as it opens, while its
-    /// next prompt is counted: with the last count of all alone, the ring went as each chat opened
-    /// and came back once counted.
     @Test func eachConversationKeepsItsLastCount() async throws {
         let context = ChatContext(delay: .zero) { $0.text.utf8.count + $0.history.count }
         let first = UUID(), second = UUID()
@@ -212,7 +197,6 @@ struct ChatContextTests {
 
 private actor CounterProbe {
     private(set) var calls = 0
-    /// The drafts whose count fails.
     let failing: Set<String>
     init(failing: Set<String> = []) { self.failing = failing }
     func count(_ request: ChatContext.Request) throws -> Int {

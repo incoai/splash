@@ -2,8 +2,8 @@
 
 // Synthetic installed models: the target/, draft/ and vision/ directories of
 // an MLX model of given layouts, each a safetensors shard holding every tensor
-// its loader reads, all zero but the few given data, which loadModel loads as
-// it loads an installed model.
+// its loader reads, all zero or hashed (SyntheticFill) but the few given data,
+// which loadModel loads as it loads an installed model.
 
 #include "TestChecks.hpp"
 #include "metal/abi/DraftAttention.h"
@@ -16,6 +16,7 @@
 #include "model/VisionLoader.hpp"
 #include "ops/Vision.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -33,10 +34,38 @@ struct SyntheticTensor final {
   std::vector<uint8_t> data{}; // its bytes, or none for zeros
 };
 
-// A safetensors shard of tensors whose values are all zero but those given
-// data: the zeros are a hole in the file, so a large model costs no disk.
-inline void writeSyntheticShard(const std::filesystem::path &path,
-                                const std::vector<SyntheticTensor> &tensors) {
+// What a synthetic tensor given no data holds: zeros, a hole in the file, so
+// that a large model costs no disk; or bytes hashed from its name, a float's
+// sign and mantissa with a magnitude from 1/128 to 1/8 and any other dtype's
+// bits as they come, so that a model's states and tokens follow its inputs.
+enum class SyntheticFill { Zeros, Hashed };
+
+// Writes `bytes` hashed bytes of `name` (SyntheticFill::Hashed) to `file`.
+inline void writeHashed(std::fstream &file, const std::string &name, const std::string &dtype, uint64_t bytes) {
+  // A 16- or 32-bit float takes its sign and mantissa as they come and an
+  // exponent from 2^-7 to 2^-4.
+  const auto [keep, set] = dtype == "BF16"  ? std::pair{0x81FF81FF81FF81FFULL, 0x3C003C003C003C00ULL}
+                           : dtype == "F32" ? std::pair{0x81FFFFFF81FFFFFFULL, 0x3C0000003C000000ULL}
+                                            : std::pair{~0ULL, 0ULL};
+  uint64_t seed = 0xCBF29CE484222325ULL; // FNV-1a
+  for (const char c : name) seed = (seed ^ uint8_t(c)) * 0x100000001B3ULL;
+  std::vector<uint64_t> words(uint64_t{1} << 17);
+  for (uint64_t at = 0, index = 0; at < bytes; at += words.size() * 8) {
+    for (uint64_t &word : words) { // splitmix64
+      uint64_t x = seed + ++index * 0x9E3779B97F4A7C15ULL;
+      x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9ULL;
+      x = (x ^ x >> 27) * 0x94D049BB133111EBULL;
+      word = ((x ^ x >> 31) & keep) | set;
+    }
+    file.write(reinterpret_cast<const char *>(words.data()),
+               std::streamsize(std::min<uint64_t>(bytes - at, words.size() * 8)));
+  }
+}
+
+// A safetensors shard of tensors whose values are `fill` but those given
+// data.
+inline void writeSyntheticShard(const std::filesystem::path &path, const std::vector<SyntheticTensor> &tensors,
+                                SyntheticFill fill = SyntheticFill::Zeros) {
   std::string header = "{";
   uint64_t offset = 0;
   std::vector<uint64_t> offsets;
@@ -68,12 +97,16 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
   }
   std::filesystem::resize_file(path, sizeof(uint64_t) + header.size() + offset);
   std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-  for (size_t index = 0; index < tensors.size(); ++index)
-    if (!tensors[index].data.empty()) {
-      file.seekp(std::streamoff(sizeof(uint64_t) + header.size() + offsets[index]));
-      file.write(reinterpret_cast<const char *>(tensors[index].data.data()),
-                 std::streamsize(tensors[index].data.size()));
-    }
+  for (size_t index = 0; index < tensors.size(); ++index) {
+    const SyntheticTensor &tensor = tensors[index];
+    if (tensor.data.empty() && fill == SyntheticFill::Zeros) continue;
+    file.seekp(std::streamoff(sizeof(uint64_t) + header.size() + offsets[index]));
+    if (tensor.data.empty())
+      writeHashed(file, tensor.name, tensor.dtype,
+                  (index + 1 < tensors.size() ? offsets[index + 1] : offset) - offsets[index]);
+    else
+      file.write(reinterpret_cast<const char *>(tensor.data.data()), std::streamsize(tensor.data.size()));
+  }
   require(bool(file), "unable to write a synthetic safetensors shard's data");
 }
 
@@ -122,6 +155,13 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
   add("candidate_selector.predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
   add("candidate_selector.successor_codebook", {layout.vocabularySize, layout.selectorRank});
   return result;
+}
+
+// The bits and group size of a module of an MLX target as mlx-community's
+// 4-bit releases keep them: 4 bits in groups of 64, a MoE's router and
+// shared-expert gate 8 bits.
+inline std::pair<uint32_t, uint32_t> releaseBits(const std::string &module) {
+  return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u} : std::pair{4u, 64u};
 }
 
 // The tensors of an MLX target of layout as mlx-lm saves it, which
@@ -345,29 +385,24 @@ struct SyntheticAccounting final {
 
 // Writes the target/ and draft/ checkpoints of an installed MLX model of these
 // layouts under root, which weight planning reads before any image loads
-// (model::streamableWeights): the target 4-bit in groups of 64 with a MoE's router and
-// shared-expert gate 8-bit, as mlx-community's 4-bit releases keep them, and
-// the DFlash2 draft.
+// (model::streamableWeights): the target in the bits of mlx-community's 4-bit
+// releases (releaseBits), and the DFlash2 draft, their values `fill`.
 template <class Layout>
 void writeSyntheticCheckpoints(const std::filesystem::path &root, const Layout &target,
-                               const model::DFlashDraftLayout &draft) {
-  const auto releaseBits = [](const std::string &module) {
-    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
-                                                                                : std::pair{4u, 64u};
-  };
-  writeSyntheticShard(root / "target" / "model.safetensors", mlxTargetTensors(target, releaseBits));
-  writeSyntheticShard(root / "draft" / "model.safetensors", draftTensors(draft));
+                               const model::DFlashDraftLayout &draft, SyntheticFill fill = SyntheticFill::Zeros) {
+  writeSyntheticShard(root / "target" / "model.safetensors", mlxTargetTensors(target, releaseBits), fill);
+  writeSyntheticShard(root / "draft" / "model.safetensors", draftTensors(draft), fill);
 }
 
 // Writes an installed MLX model of these layouts under root: its checkpoints
-// (writeSyntheticCheckpoints) and vision tower. Returns the bytes of the
-// images it loads into.
+// (writeSyntheticCheckpoints) and vision tower, their values `fill`. Returns
+// the bytes of the images it loads into.
 template <class Layout>
 SyntheticAccounting writeSyntheticModel(const std::filesystem::path &root, const Layout &target,
-                                        const model::DFlashDraftLayout &draft,
-                                        const ops::VisionLayout &vision) {
-  writeSyntheticCheckpoints(root, target, draft);
-  writeSyntheticShard(root / "vision" / "model.safetensors", visionTensors(vision));
+                                        const model::DFlashDraftLayout &draft, const ops::VisionLayout &vision,
+                                        SyntheticFill fill = SyntheticFill::Zeros) {
+  writeSyntheticCheckpoints(root, target, draft, fill);
+  writeSyntheticShard(root / "vision" / "model.safetensors", visionTensors(vision), fill);
   uint64_t targetBytes = 0;
   for (const model::gguf::Image &image :
        [&] {
