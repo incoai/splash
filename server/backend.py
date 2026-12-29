@@ -142,6 +142,8 @@ class NativeResult:
     draft_cycles: int = 0
     # The engine ended the response before max_new_tokens, as it could not hold more context.
     bounded: bool = False
+    # All zero for a request that never reached the engine.
+    engine_timing: wire.EngineTiming = wire.EngineTiming()
     # Where each token's text starts in the output's text.
     text_starts: array | tuple = ()
 
@@ -1380,6 +1382,7 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
+                engine_timing=done.timing,
                 text_starts=state.streamer.text_starts,
             )
             if job.keep_reply is not None and stop_sequence is None:

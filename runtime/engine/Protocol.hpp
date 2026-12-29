@@ -16,7 +16,7 @@
 // server/protocol.py does the reverse; both must agree on every byte.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 21;
+inline constexpr uint16_t kProtocolVersion = 22;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -219,8 +219,11 @@ struct RequestFrame {
 //   Done           u64 requestId, u8 reason, u8 bounded, u32 promptTokens,
 //                  u32 completionTokens, u64 prefillMicros, u64 decodeMicros,
 //                  u64 wallMicros, u32 deduplicatedTokens, u32 draftedTokens,
-//                  u32 acceptedDraftTokens, u32 speculative cycles, u32 count,
-//                  f32 option logits
+//                  u32 acceptedDraftTokens, u32 speculative cycles,
+//                  u32 prefillStartTokens, u32 prefilledTokens,
+//                  u64 prefillWallMicros, u64 decodeWallMicros,
+//                  u32 decodeSteps, u32 suspensions, u32 decodeSuspensions,
+//                  u32 replayTokens, u32 count, f32 option logits
 //   Error          u8 failureClass, u8 retryable, u32 retryAfterSeconds,
 //                  u64 requestId, u8 capacityLimit, u32 fitsTokens, u32 code
 //                  bytes, u32 message bytes, the code, the message
@@ -372,6 +375,8 @@ struct DoneEvent {
   engine::SpeculativeCounts speculation{};
   // A Length end at a bound of the engine's own, short of the request's maximum.
   bool bounded = false;
+  // A scored Done carries zero in every decode field.
+  engine::EngineRequestTiming timing{};
 
   bool operator==(const DoneEvent &) const = default;
 };
