@@ -62,7 +62,8 @@ public:
   SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
                           const SafetensorsTargetPlan &plan, SparseRowStoreOptions table = {},
                           ExpertStoreOptions experts = {}, gguf::Float16Weights weights = gguf::Float16Weights::Published,
-                          const OqhManifest &oqh = {});
+                          const OqhManifest &oqh = {},
+                          gguf::TokenWeights tokenWeights = gguf::TokenWeights::AsStored);
 
   // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
@@ -78,7 +79,7 @@ private:
   };
   SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                           const SafetensorsTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                          gguf::Float16Weights weights);
+                          gguf::Float16Weights weights, gguf::TokenWeights tokenWeights);
 
   std::shared_ptr<Planned> planned_;
   bool float32Norms_ = false;

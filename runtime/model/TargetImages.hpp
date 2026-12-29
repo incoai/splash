@@ -57,15 +57,19 @@ protected:
   // `images` is planned once constructed; `checkUnchanged` finds its sources unwritten since. It
   // begins with `layerImages` layer images.
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
-               std::function<void()> checkUnchanged, uint32_t layerImages,
-               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
+               std::function<void()> checkUnchanged, uint32_t layerImages, SparseRowStoreOptions table,
+               ExpertStoreOptions experts, gguf::Float16Weights weights,
+               gguf::TokenWeights tokenWeights = gguf::TokenWeights::AsStored)
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
         checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), table_(std::move(table)),
-        experts_(experts), weights_(weights) {}
+        experts_(experts), weights_(weights), tokenWeights_(tokenWeights) {}
   ~TargetImages() = default;
 
   [[nodiscard]] gguf::PlanOptions planOptions() const noexcept {
-    return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0, .weights = weights_};
+    return {.streamExperts = experts_.memoryBytes != 0,
+            .streamTable = table_.cacheBytes != 0,
+            .weights = weights_,
+            .tokenWeights = tokenWeights_};
   }
   // The table whose rows stream; null for none.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {
@@ -98,6 +102,7 @@ private:
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;
+  gguf::TokenWeights tokenWeights_;
 };
 
 } // namespace splash::model

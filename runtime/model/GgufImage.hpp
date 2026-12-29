@@ -186,11 +186,15 @@ struct Image {
 // How BF16 and F16 projections load (--weights): as the Q8_0 of their values (auto), or as stored (original).
 enum class Float16Weights : uint8_t { Q8_0, Published };
 
+// How a 16-bit float token embedding table loads (--token-weights): as stored, or quantized to Q8_0.
+enum class TokenWeights : uint8_t { AsStored, Q8_0 };
+
 // The predicates read a tensor's values to tell whether the format holds them all; without them none counts as exact.
 struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
   Float16Weights weights = Float16Weights::Published;
+  TokenWeights tokenWeights = TokenWeights::AsStored;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
   std::span<const IntegerScheme> integerSchemes{}; // sorted by module, empty names first (checkpoint defaults)

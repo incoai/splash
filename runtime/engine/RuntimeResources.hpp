@@ -135,6 +135,8 @@ struct RuntimeResourcesConfig {
   std::optional<ops::Int8Activations> int8Activations;
   // Whether 16-bit projections load as Q8_0. It changes the weights' manifest, and so the persistent cache's directory.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // Whether a loaded 16-bit float token embedding table quantizes to Q8_0 on load.
+  model::gguf::TokenWeights tokenWeights = model::gguf::TokenWeights::AsStored;
   // A benchmark reuses the first round's split, so that rounds repeat one another.
   AneFfnSetting aneFfn;
   // The context the server's first engine served, which a relaunched engine should serve again; zero for a first start.

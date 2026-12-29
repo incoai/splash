@@ -481,7 +481,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   logLine("Runtime precision on GPU family ", device.appleGpuFamily, " with ", device.gpuCoreCount, " cores: weights ",
           config.resources.weights == model::gguf::Float16Weights::Q8_0 ? "auto, 16-bit projections as Q8_0"
                                                                         : "original, as their files store them",
-          " (--weights), KV cache ", kv::formatName(resources->cacheIdentity().kvLayout.format),
+          " (--weights)",
+          config.resources.tokenWeights == model::gguf::TokenWeights::Q8_0 ? ", token weights q8_0 (--token-weights)"
+                                                                           : "",
+          ", KV cache ", kv::formatName(resources->cacheIdentity().kvLayout.format),
           " (--kv-format), cached states ",
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
