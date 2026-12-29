@@ -17,6 +17,8 @@
 namespace splash::ane {
 namespace {
 
+constexpr auto kRaiseInterval = std::chrono::milliseconds(10);
+
 enum class Phase : uint8_t { Queued, Started, Succeeded, Failed };
 // `started`: when the event was seen to reach `ready`; `ran`: from then, or the last job's report if later, to its own.
 struct Job final {
@@ -27,17 +29,37 @@ struct Job final {
 
 } // namespace
 
-struct Handoff::State final {
+struct Handoff::State final : std::enable_shared_from_this<State> {
   State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
       : events(std::move(events)), bound(bound) {}
 
-  // Keeps the first reason and raises the events to the highest values allocated. Under `mutex`.
+  // Raises the events to the highest values allocated. Under `mutex`.
+  void raise() const {
+    for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
+  }
+  // Again every kRaiseInterval while a command holds jobs: a signal under way undoes a raise for good, and the GPU would
+  // wait for a job that never runs. Under `mutex`.
+  void keepRaised() {
+    raise();
+    if (raising || jobs.empty()) return;
+    raising = true;
+    const std::weak_ptr<State> state = weak_from_this();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(kRaiseInterval).count()),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                     const std::shared_ptr<State> held = state.lock();
+                     if (!held) return;
+                     std::lock_guard lock(held->mutex);
+                     held->raising = false;
+                     held->keepRaised();
+                   });
+  }
+  // Keeps the first reason. Under `mutex`.
   void retire(std::string why) {
     if (!retired) {
       retired = true;
       reason = std::move(why);
     }
-    for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
+    keepRaised();
     changed.notify_all();
   }
   // Under `mutex`.
@@ -104,7 +126,7 @@ struct Handoff::State final {
   // Started and not reported, of any command.
   std::unordered_set<uint64_t> outstanding;
   uint64_t lastJob = 0;
-  bool retired = false;
+  bool retired = false, raising = false;
   std::string reason;
   // Pre-built fallback reasons so retiring after a fault never heap-allocates.
   std::string startFailureReason = "an evaluation could not start";
@@ -147,6 +169,7 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
     id = ++state_->lastJob;
     if (state_->retired) {
       state_->jobs.emplace(id, Job{Phase::Failed});
+      state_->keepRaised();
       return;
     }
     state_->jobs.emplace(id, Job{});
@@ -212,7 +235,11 @@ void Handoff::cancel(std::string reason) {
   std::unique_lock lock(state.mutex);
   state.retire(std::move(reason));
   state.jobs.clear();
-  state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
+  // Jobs may wait for a raise that was undone, as the GPU may.
+  for (const auto end = AwakeClock::now() + state.bound; !state.outstanding.empty() && AwakeClock::now() < end;
+       state.raise())
+    state.changed.wait_until(lock, std::min(end, AwakeClock::now() + kRaiseInterval),
+                             [&] { return state.outstanding.empty(); });
 }
 
 void Handoff::retire(std::string reason) {

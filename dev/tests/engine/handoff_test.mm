@@ -7,6 +7,7 @@
 #include "metal/MetalBackend.hpp"
 
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 #include <atomic>
 #include <chrono>
@@ -431,6 +432,62 @@ void notifyFailureKeepsJobOutstanding(MetalBackend &backend) {
   std::cout << "PASS ready-notify failure keeps started job outstanding until reported\n";
 }
 
+// While one lives, the CPU's next `count` signals of any event are lost, as one that a signal under way undoes is.
+class LostSignals final {
+public:
+  LostSignals(const SharedEvent &event, int count) {
+    left = count;
+    method_ = class_getInstanceMethod([(__bridge id)event.nativeHandle() class], @selector(setSignaledValue:));
+    original = reinterpret_cast<Setter>(method_getImplementation(method_));
+    method_setImplementation(method_, reinterpret_cast<IMP>(+[](id self, SEL selector, uint64_t value) {
+      if (left.fetch_sub(1) <= 0) original(self, selector, value);
+    }));
+  }
+  ~LostSignals() { method_setImplementation(method_, reinterpret_cast<IMP>(original)); }
+  LostSignals(const LostSignals &) = delete;
+  LostSignals &operator=(const LostSignals &) = delete;
+
+private:
+  using Setter = void (*)(id, SEL, uint64_t);
+  static inline std::atomic<int> left;
+  static inline Setter original = nullptr;
+  Method method_;
+};
+
+// A failure's raise that a signal under way undoes comes again: for the command, and for the jobs that cancel() awaits.
+void lostRaises(MetalBackend &backend) {
+  constexpr int kLost = 2 * ane::Handoff::kLanes;
+  const uint32_t one = 1;
+  for (const bool before : {false, true}) {
+    ane::Handoff handoff(backend, kBound);
+    const MetalBuffer word = zeroed(backend);
+    const ComputeDispatch add = addition(word, one, one);
+    const LostSignals lost(handoff.event(), kLost);
+    // Retired by the job of the command, or before it.
+    if (before) handoff.retire("an earlier failure");
+    const uint64_t ready = handoff.next(), done = handoff.next();
+    const std::vector<EventStep> steps{{1, handoff.event(), ready, EventStep::Kind::Signal},
+                                       {1, handoff.event(), done, EventStep::Kind::Wait}};
+    auto ticket = backend.submitCommandAsync(Command{{&add, 1}, steps});
+    handoff.queue(ready, done, [](const SharedEvent &, uint64_t, uint64_t, ane::Handoff::Report) {
+      throw std::runtime_error("the agent takes no job");
+    });
+    static_cast<void>(ticket.wait());
+    require(!handoff.finish() && backend.healthy(), "a lost raise left the backend unhealthy");
+  }
+  {
+    ane::Handoff handoff(backend, kBound);
+    const MetalBuffer markers = zeroed(backend);
+    Agent agent(Behaviour::Succeed, kLayers, markers);
+    const uint64_t ready = handoff.next(), done = handoff.next();
+    handoff.queue(ready, done, agent.start());
+    const LostSignals lost(handoff.event(), kLost);
+    handoff.cancel("the command was not committed");
+    require(handoff.idle() && agent.reported() == 1, "cancel() left a job waiting for a raise that was lost");
+  }
+  std::cout << "PASS a raise that is lost comes again\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -452,6 +509,7 @@ int main(int argc, const char *argv[]) {
       times(backend);
       cancels(backend);
       notifyFailureKeepsJobOutstanding(backend);
+      lostRaises(backend);
     } catch (const std::exception &error) {
       std::cout << "FAIL " << error.what() << '\n';
       return 1;
