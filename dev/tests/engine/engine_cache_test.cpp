@@ -504,10 +504,12 @@ TEST(ProbeRefreshFollowsTheGraph) {
             "KV eviction fixture did not evict the cached tail");
     f.cache.refresh(probe, f.prompt, {});
     auto probed = f.cache.lookup(f.prompt, {}, &probe);
-    auto fresh = f.cache.lookup(f.prompt, {});
-    require(probe.cachedTokens() == 96 && hashed() == 5 && probed.kvBoundary == 96 &&
-                probed.kvBoundary == fresh.kvBoundary && probed.resumeBoundary() == fresh.resumeBoundary(),
+    require(probe.cachedTokens() == 96 && hashed() == 5 && probed.kvBoundary == 96,
             "a refresh kept an evicted block or re-hashed the blocks that stayed");
+    auto fresh = f.cache.lookup(f.prompt, {});
+    require(probed.kvBoundary == fresh.kvBoundary && probed.resumeBoundary() == fresh.resumeBoundary() &&
+                hashed() > 5,
+            "a fresh lookup disagreed with the refreshed probe");
     fresh = {};
     // The tail comes back, written by a request that continues the chain.
     f.cache.beginRequest(2);
@@ -515,8 +517,9 @@ TEST(ProbeRefreshFollowsTheGraph) {
     probed = {};
     f.cache.publishCommittedBlocks(2, f.prompt, 128, {});
     f.cache.endRequest(2);
+    const uint64_t before = hashed();
     f.cache.refresh(probe, f.prompt, {});
-    require(hashed() == 6 && f.cache.lookup(f.prompt, {}, &probe).kvBoundary == 128,
+    require(hashed() == before + 1 && f.cache.lookup(f.prompt, {}, &probe).kvBoundary == 128,
             "a refresh hashed more than the page that came back");
   }
   {

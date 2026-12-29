@@ -78,6 +78,7 @@ public:
   // The slots' bytes return to the quota once no reader holds them.
   virtual void giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts) = 0;
   // Starts the queued restores in batches, each running one completion once all of it has landed.
+  // A whole restore above the shared reader limit waits for the next submission, on the next poll.
   virtual void submitRestores() = 0;
   // The copy's base part, for reads on any thread while they hold it.
   [[nodiscard]] virtual std::shared_ptr<const model::KvCopy>

@@ -127,8 +127,13 @@ private:
   struct RestoreBatch final {
     std::shared_ptr<std::vector<Restore>> restores;
     std::shared_ptr<model::SsdReaders::Batch> batch;
-    std::vector<bool> retired;
+    // poll() scans byte flags on every tick.
+    std::vector<uint8_t> retired;
     size_t left = 0;
+    // Whole restores count against a shared reader limit.
+    bool whole = false;
+    // First restore that may still be running.
+    size_t scanFrom = 0;
   };
   [[nodiscard]] static std::shared_ptr<DiskSlot> diskSlot(const std::shared_ptr<KvDiskSlot> &slot);
   // Throws std::logic_error unless the copy's presence of each part is `presence`.
@@ -148,6 +153,8 @@ private:
   std::vector<Restore> queued_;
   std::vector<RestoreBatch> batches_;
   uint32_t restores_ = 0;
+  // Whole restores submitted across all batches and not yet retired.
+  uint32_t wholeRunning_ = 0;
 };
 
 using KvPageTier = BasicKvPageTier<kv::PageStorage>;
@@ -349,14 +356,19 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
     const auto first = std::stable_partition(queued_.begin(), queued_.end(), [&](const Restore &restore) {
       return (restore.form == kv::PageForm::Index) != index;
     });
-    const auto count = static_cast<size_t>(queued_.end() - first);
+    size_t count = static_cast<size_t>(queued_.end() - first);
+    if (!index)
+      count = std::min<size_t>(count, kWholeRestoreReaders - wholeRunning_);
     if (!count)
       continue;
-    // Reserved first: a batch that starts must be tracked without another allocation.
+    const auto last = first + static_cast<std::ptrdiff_t>(count);
+    // A batch that does not start leaves its restores queued for the next
+    // call; one that starts is tracked without another allocation.
     batches_.reserve(batches_.size() + 1);
-    RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<bool>(count), count};
+    RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<uint8_t>(count), count,
+                       !index, 0};
     batch.restores->reserve(count);
-    std::move(first, queued_.end(), std::back_inserter(*batch.restores));
+    std::move(first, last, std::back_inserter(*batch.restores));
     try {
       // A failed read throws, and the readers try it once more.
       batch.batch = readers_->start(
@@ -370,7 +382,9 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
       std::move(batch.restores->begin(), batch.restores->end(), first);
       throw;
     }
-    queued_.erase(first, queued_.end());
+    queued_.erase(first, last);
+    if (!index)
+      wholeRunning_ += static_cast<uint32_t>(count);
     batches_.push_back(std::move(batch));
   }
 }
@@ -418,9 +432,14 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
     writes_.erase(writes_.begin() + static_cast<std::ptrdiff_t>(index));
   }
   for (auto batch = batches_.begin(); batch != batches_.end();) {
-    for (size_t index = 0; index < batch->retired.size(); ++index) {
-      if (batch->retired[index] || !batch->batch->ended(index))
+    size_t blocked = batch->retired.size();
+    for (size_t index = batch->scanFrom; index < batch->retired.size(); ++index) {
+      if (batch->retired[index])
         continue;
+      if (!batch->batch->ended(index)) {
+        blocked = std::min(blocked, index);
+        continue;
+      }
       Restore &restore = (*batch->restores)[index];
       restore.outcome->success = !batch->batch->failed(index);
       restore.outcome->ready = true;
@@ -428,7 +447,10 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
       batch->retired[index] = true;
       --batch->left;
       --restores_;
+      if (batch->whole)
+        --wholeRunning_;
     }
+    batch->scanFrom = blocked;
     if (batch->left) {
       ++batch;
       continue;
