@@ -751,6 +751,39 @@ TEST(CompactionEmptiesAnExtentOfTheFormAskedFor) {
             "a compaction for either form did not empty a Full extent before an Index one");
 }
 
+// Reclaiming empty extents hands every released extent to storage in one batch call, respecting
+// keepRunway, limit, form and refusal atomicity.
+TEST(ReclaimEmptyExtentsBatchesStorageReleases) {
+    TestKvStorage storage(24, 100, 4, 10);
+    KvPool pool(storage, 0);
+    auto full = pool.acquirePages(12);
+    auto index = pool.acquirePages(8, PageForm::Index);
+    require(full.granted() && index.granted(), "batch reclaim setup failed");
+    release(pool, full.pages);
+    release(pool, index.pages);
+
+    require(pool.reclaimEmptyExtents(true, std::numeric_limits<uint32_t>::max()) ==
+                    2 * extentBytes + indexExtentBytes &&
+                storage.releaseBatches.size() == 1 && storage.releaseBatches.back().size() == 3 &&
+                pool.snapshot().extentReleases == 3 &&
+                pool.snapshot().reclaimableBytes == extentBytes + indexExtentBytes,
+            "a reclaim keeping the runway did not batch every other empty extent in one call");
+
+    storage.commandInFlight = [] { return true; };
+    rejects([&] { static_cast<void>(reclaimEvery(pool, false)); },
+            "cannot release a KV extent while a command is in flight",
+            "a refused batch release did not throw");
+    require(storage.releaseBatches.size() == 1 && pool.snapshot().extentReleases == 3 &&
+                pool.snapshot().pagesAllocated == 8,
+            "a refused batch release changed pool state");
+    storage.commandInFlight = nullptr;
+
+    require(reclaimEvery(pool, false) == extentBytes + indexExtentBytes &&
+                storage.releaseBatches.size() == 2 && storage.releaseBatches.back().size() == 2 &&
+                pool.snapshot().extentReleases == 5 && pool.snapshot().pagesAllocated == 0,
+            "releasing the remaining runways did not batch both extents in one call");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) { return splash::test::runTests("kv-pool", argc, argv); }

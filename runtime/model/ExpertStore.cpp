@@ -1565,14 +1565,20 @@ void ExpertStore::release() {
   }
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), impl.tables.sizeBytes() / sizeof(uint32_t),
               MOE_SLOT_ABSENT);
+  std::vector<metal::MetalBuffer> releasing;
   for (Impl::Size &size : impl.sizes) {
-    for (uint32_t chunk = 0; chunk < size.chunks.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
+    const uint32_t live = size.chunks.liveChunks();
+    releasing.insert(releasing.end(), size.buffers.begin(),
+                     size.buffers.begin() + static_cast<std::ptrdiff_t>(live));
+  }
+  releasing.push_back(impl.staging);
+  impl.backend.releaseMemory(releasing);
+  for (Impl::Size &size : impl.sizes) {
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
     size.recycling.reset();
     size.chunkLayout = size.withLoan;
   }
-  impl.backend.releaseMemory(impl.staging);
   impl.forgetRepack();
   impl.counters.resident = 0;
   impl.released = true;

@@ -1247,6 +1247,96 @@ TEST(ResidencyRacesTheHeartbeat) {
               << " lapses=" << lapses << '\n';
 }
 
+// A commit or request within one second covers Metal's ~2s residency hold, so the 500 ms heartbeat skips renewal until
+// one second has passed without either.
+TEST(ResidencyHeartbeatSkipsRecentRenewals) {
+    ResidencyCalls calls;
+    MetalBackend backend(metallib, std::numeric_limits<double>::infinity());
+    const uint64_t page = static_cast<uint64_t>(getpagesize());
+    MetalBuffer held = sharedBuffer(backend, page);
+    require(waitFor([&] { return calls.requests >= 1; }, std::chrono::seconds(1)),
+            "initial allocation did not request residency");
+    const unsigned afterInitial = calls.requests;
+    // Commits every 250 ms span two 500 ms beats without letting one second pass.
+    for (int step = 0; step < 4; ++step) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        MetalBuffer churn = sharedBuffer(backend, page);
+        backend.releaseMemory(churn);
+    }
+    require(calls.requests == afterInitial,
+            "heartbeat requested residency within one second of a commit: extra=" +
+                std::to_string(calls.requests - afterInitial));
+    const auto idleStart = std::chrono::steady_clock::now();
+    require(waitFor([&] { return calls.requests > afterInitial; }, std::chrono::seconds(3)),
+            "heartbeat did not renew residency once one second passed without a commit");
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - idleStart;
+    require(elapsed.count() >= 0.85,
+            "heartbeat renewed residency earlier than one second after the last commit: " +
+                std::to_string(elapsed.count()) + " s");
+    std::cout << "PASS residency heartbeat skips recent renewals idle_renew_seconds=" << elapsed.count() << '\n';
+}
+
+// Batch release races concurrent buffer drops from another thread and a short residency heartbeat with zero data race.
+TEST(ResidencyBatchReleaseRacesAddAndHeartbeat) {
+    constexpr double kKeepAliveSeconds = 0.05;
+    constexpr int kRounds = 16;
+    ResidencyCalls calls;
+    auto backend = std::make_unique<MetalBackend>(metallib, kKeepAliveSeconds);
+    const uint64_t page = static_cast<uint64_t>(getpagesize());
+    MetalBuffer used = sharedBuffer(*backend, page);
+    *static_cast<uint32_t *>(used.contents()) = 0;
+    const uint64_t baseAllocated = backend->memoryStats().allocatedBytes;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<MetalBuffer> handed;
+    bool finished = false;
+    std::thread dropper([&] {
+        std::unique_lock lock(mutex);
+        while (!finished || !handed.empty()) {
+            ready.wait(lock, [&] { return finished || !handed.empty(); });
+            std::vector<MetalBuffer> drop = std::move(handed);
+            handed.clear();
+            lock.unlock();
+            drop.clear();
+            lock.lock();
+        }
+    });
+    const uint32_t count = 1, increment = 1;
+    ComputeDispatch dispatch{"test_add_u32", {{0, used}},
+        {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}},
+        {1, 1, 1}, {1, 1, 1}};
+    for (int round = 0; round < kRounds; ++round) {
+        std::vector<MetalBuffer> batch;
+        batch.reserve(3);
+        for (int index = 0; index < 3; ++index)
+            batch.push_back(sharedBuffer(*backend, page));
+        MetalBuffer peer = sharedBuffer(*backend, page);
+        {
+            std::lock_guard lock(mutex);
+            handed.push_back(std::move(peer));
+        }
+        ready.notify_one();
+        backend->releaseMemory(batch);
+        if (round % 4 == 3) {
+            const unsigned ended = calls.ends;
+            (void)waitFor([&] { return calls.ends > ended; }, std::chrono::seconds(2));
+        }
+        (void)backend->submitCommandAsync({&dispatch, 1}).wait();
+    }
+    {
+        std::lock_guard lock(mutex);
+        finished = true;
+    }
+    ready.notify_one();
+    dropper.join();
+    require(*static_cast<uint32_t *>(used.contents()) == kRounds &&
+                backend->memoryStats().allocatedBytes == baseAllocated,
+            "concurrent batch release corrupted accounting or GPU results");
+    backend.reset();
+    used = {};
+    std::cout << "PASS residency batch release races add and heartbeat rounds=" << kRounds << '\n';
+}
+
 // Each encoder that binds the table makes them resident, also once the set lapsed; none is attached to the queue.
 TEST(BuffersReachedThroughTables) {
     constexpr double kKeepAliveSeconds = 0.2;
@@ -1797,6 +1887,74 @@ TEST(ReleasedMemory) {
     require(*static_cast<uint32_t *>(view.contents()) == increment,
             "a command on restored memory produced the wrong result");
     buffer = {};
+}
+
+// Releasing a span removes every buffer in one residency commit and returns device memory synchronously.
+TEST(ReleasedMemoryBatchesResidencyCommit) {
+    constexpr uint32_t kCount = 8;
+    constexpr uint64_t kEachBytes = 8ull << 20;
+    ResidencyCalls calls;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    MetalBackend backend(metallib);
+    const uint64_t baseAllocated = backend.memoryStats().allocatedBytes;
+    const uint64_t page = static_cast<uint64_t>(getpagesize());
+    void *wrappedMemory = nullptr;
+    require(posix_memalign(&wrappedMemory, page, page) == 0, "could not allocate wrapped page");
+    std::shared_ptr<void> wrappedOwner(wrappedMemory, std::free);
+    MetalBuffer wrapped = backend.wrapSharedMemory(wrappedMemory, page, wrappedOwner, "wrapped");
+
+    std::vector<MetalBuffer> buffers;
+    buffers.reserve(kCount);
+    for (uint32_t index = 0; index < kCount; ++index)
+        buffers.push_back(sharedBuffer(backend, kEachBytes));
+    const MetalBuffer view = backend.view(buffers[0], 0, sizeof(uint32_t));
+    const uint64_t withBuffersAllocated = backend.memoryStats().allocatedBytes;
+    const uint64_t deviceWithBuffers = device.currentAllocatedSize;
+
+    const unsigned removalsBefore = calls.removals, commitsBefore = calls.commits;
+    backend.releaseMemory(std::span<const MetalBuffer>{});
+    require(calls.removals == removalsBefore && calls.commits == commitsBefore,
+            "empty batch release touched the residency set");
+
+    rejects([&] { backend.releaseMemory(std::array{buffers[0], buffers[0]}); }, "already released",
+            "duplicate buffer in batch release was accepted");
+    rejects([&] { backend.releaseMemory(std::array{buffers[0], view}); }, "base buffer",
+            "view in batch release was accepted");
+    rejects([&] { backend.releaseMemory(std::array{buffers[0], wrapped}); }, "owner's to release",
+            "wrapped buffer in batch release was accepted");
+    {
+        const uint32_t count = 1, increment = 1;
+        const ComputeDispatch dispatch{"test_add_u32", {{0, view}},
+            {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}},
+            {1, 1, 1}, {1, 1, 1}};
+        auto ticket = backend.submitCommandAsync({&dispatch, 1});
+        rejects([&] { backend.releaseMemory(buffers); }, "command is in flight",
+                "batch release ran while a command was in flight");
+        (void)ticket.wait();
+    }
+    require(calls.removals == removalsBefore && calls.commits == commitsBefore &&
+                backend.memoryStats().allocatedBytes == withBuffersAllocated && buffers[0].contents(),
+            "refused batch release mutated allocations or residency");
+
+    backend.releaseMemory(buffers);
+    require(calls.removals == removalsBefore + kCount && calls.commits == commitsBefore + 1,
+            "batch release did not remove all buffers in one commit: removals=" +
+                std::to_string(calls.removals - removalsBefore) + " commits=" +
+                std::to_string(calls.commits - commitsBefore));
+    for (const MetalBuffer &buffer : buffers)
+        require(!buffer.contents(), "batch-released buffer kept its contents");
+    require(!view.contents() &&
+                backend.memoryStats().allocatedBytes == baseAllocated + page &&
+                device.currentAllocatedSize + (kCount * kEachBytes) / 2 < deviceWithBuffers,
+            "batch release did not synchronously drop backend accounting and device memory");
+    const auto refreshed = backend.refreshMemoryStats();
+    require(refreshed.deviceCurrentAllocatedBytes >= refreshed.allocatedBytes,
+            "device memory accounting dropped below backend allocated bytes after batch release");
+
+    backend.restoreMemory(buffers, splash::metal::admittedWithin, "batch test buffers");
+    require(buffers[0].contents() && backend.memoryStats().allocatedBytes == withBuffersAllocated,
+            "batch-released buffers could not be restored");
+    std::cout << "PASS batch release commits residency once buffers=" << kCount << '\n';
 }
 
 // As a released one: no accounting, no contents, and nothing to release until a restore.

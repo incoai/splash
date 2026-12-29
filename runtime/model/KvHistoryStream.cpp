@@ -259,9 +259,11 @@ ModelMemoryAdmission KvHistoryStream::reserve(uint32_t pages) {
 uint64_t KvHistoryStream::releaseIdle() {
   Impl &impl = *impl_;
   if (impl.run.active) throw std::logic_error("history staging released while a command streams");
+  std::vector<uint32_t> extents(impl.extents);
+  std::iota(extents.begin(), extents.end(), 0u);
   uint64_t bytes = 0;
   for (const std::unique_ptr<kv::PageStorage> &staging : impl.staging) {
-    for (uint32_t extent = 0; extent < impl.extents; ++extent) staging->releaseExtent(extent);
+    staging->releaseExtents(extents);
     bytes += impl.extents * staging->extentBytes();
   }
   impl.extents = 0;

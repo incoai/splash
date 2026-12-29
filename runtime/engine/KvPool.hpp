@@ -242,7 +242,7 @@ private:
   // Every allocation and release of an extent goes through these, which time and count it.
   [[nodiscard]] metal::AllocationResult allocateExtent(uint32_t extent, kv::PageForm form);
   void allocateRunwayExtent(uint32_t extent);
-  void releaseExtent(uint32_t extent);
+  void releaseExtents(std::span<const uint32_t> extents);
 
   kv::ExtentStorage &storage_;
   uint32_t extentPages_ = 0;
