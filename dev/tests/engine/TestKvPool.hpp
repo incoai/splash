@@ -91,6 +91,23 @@ public:
         ++releasedExtents;
         if (released) released();
     }
+    void releaseExtents(std::span<const uint32_t> extents) override {
+        if (extents.empty()) return;
+        for (size_t index = 0; index < extents.size(); ++index) {
+            const uint32_t extent = extents[index];
+            if (!forms_.at(extent) ||
+                std::ranges::find(extents.first(index), extent) !=
+                    extents.begin() + static_cast<std::ptrdiff_t>(index)) {
+                throw std::logic_error("test KV extent is not allocated");
+            }
+        }
+        if (commandInFlight && commandInFlight()) {
+            throw std::logic_error(
+                "cannot release a KV extent while a command is in flight");
+        }
+        releaseBatches.emplace_back(extents.begin(), extents.end());
+        for (const uint32_t extent : extents) releaseExtent(extent);
+    }
     void copyPages(std::span<const kv::PageCopy> pages) override {
         if (commandInFlight && commandInFlight()) {
             throw std::logic_error(
@@ -155,6 +172,7 @@ public:
     std::chrono::milliseconds releaseTime{0};
     uint32_t allocationAttempts = 0;
     uint32_t releasedExtents = 0;
+    std::vector<std::vector<uint32_t>> releaseBatches;
     // What the releases took as measured here, in milliseconds: the longest,
     // and all of them together.
     double longestRelease = 0.0;

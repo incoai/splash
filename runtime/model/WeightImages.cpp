@@ -61,11 +61,12 @@ void WeightImages::release() {
   static_cast<void>(endWrite());
   // During a restore, only the images it took back hold memory.
   const size_t held = released_ ? restored_ : undeferred();
-  for (size_t index = 0; index < held; ++index) backend_->releaseMemory(images_[index].buffer);
-  if (deferral_ == Deferral::Held) {
-    backend_->releaseMemory(images_.back().buffer);
-    deferral_ = Deferral::Waits;
-  }
+  std::vector<metal::MetalBuffer> releasing;
+  releasing.reserve(held + (deferral_ == Deferral::Held ? 1 : 0));
+  for (size_t index = 0; index < held; ++index) releasing.push_back(images_[index].buffer);
+  if (deferral_ == Deferral::Held) releasing.push_back(images_.back().buffer);
+  backend_->releaseMemory(releasing);
+  if (deferral_ == Deferral::Held) deferral_ = Deferral::Waits;
   released_ = true;
   restored_ = 0;
 }

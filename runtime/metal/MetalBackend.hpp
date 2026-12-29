@@ -309,6 +309,7 @@ public:
 
   // Only while no command is in flight. A restore changes the views' GPU address and leaves the contents undefined.
   void releaseMemory(const MetalBuffer &buffer);
+  void releaseMemory(std::span<const MetalBuffer> buffers);
   void restoreMemory(const MetalBuffer &buffer);
   // All of them or none. Throws MetalAllocationError, naming `what`, when the admission is refused.
   void restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,

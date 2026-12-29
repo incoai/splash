@@ -199,24 +199,25 @@ uint64_t KvPool::allocatedBytes() const noexcept {
 }
 
 uint64_t KvPool::reclaimEmptyExtents(bool keepRunway, uint32_t limit, std::optional<kv::PageForm> form) {
+  std::vector<uint32_t> releasing;
   uint64_t reclaimedBytes = 0;
   for (const kv::PageForm each : kv::kAllPageForms) {
     if (form && *form != each)
       continue;
     bool kept = false;
-    uint32_t extent = formRecord(each).reclaimableExtents.head;
-    while (extent != noIndex && limit) {
-      const uint32_t next = extents_[extent].link.next;
+    for (uint32_t extent = formRecord(each).reclaimableExtents.head; extent != noIndex && limit;
+         extent = extents_[extent].link.next) {
       if (keepRunway && !kept) {
         kept = true;
       } else {
-        releaseExtent(extent);
+        releasing.push_back(extent);
         reclaimedBytes += uint64_t{extentPages_} * bytesPerPage(each);
         --limit;
       }
-      extent = next;
     }
   }
+  if (!releasing.empty())
+    releaseExtents(releasing);
   return reclaimedBytes;
 }
 
@@ -247,11 +248,12 @@ metal::AllocationResult KvPool::allocateExtent(uint32_t extent, kv::PageForm for
   return allocated;
 }
 
-void KvPool::releaseExtent(uint32_t extent) {
+void KvPool::releaseExtents(std::span<const uint32_t> extents) {
   const auto start = AwakeClock::now();
-  storage_.releaseExtent(extent);
-  ++extentReleases_;
-  setExtentAllocated(extent, false);
+  storage_.releaseExtents(extents);
+  extentReleases_ += extents.size();
+  for (const uint32_t extent : extents)
+    setExtentAllocated(extent, false);
   extentReleaseMaxMilliseconds_ =
       std::max(extentReleaseMaxMilliseconds_, millisecondsSince(start));
 }

@@ -53,6 +53,7 @@ public:
                                                        const metal::AllocationAdmission &admit);
   // The caller must prove that nothing references a page of the extent; GPU page tables rely on it.
   void releaseExtent(uint32_t extent) override;
+  void releaseExtents(std::span<const uint32_t> extents) override;
   // Copies what both pages hold: only the index between an Index page and a Full one.
   void copyPages(std::span<const PageCopy> copies) override;
   void clearPages(std::span<const uint32_t> pages) override;

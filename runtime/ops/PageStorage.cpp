@@ -101,21 +101,33 @@ metal::AllocationResult PageStorage::allocateExtent(uint32_t extent, PageForm fo
 }
 
 void PageStorage::releaseExtent(uint32_t extent) {
-    Extent &record = extents_.at(extent);
-    if (!record.buffer) {
-        throw std::logic_error(
-            "KV extent " + std::to_string(extent) + " is not allocated");
+    releaseExtents({&extent, 1});
+}
+
+void PageStorage::releaseExtents(std::span<const uint32_t> extents) {
+    if (extents.empty()) return;
+    for (size_t index = 0; index < extents.size(); ++index) {
+        const uint32_t extent = extents[index];
+        if (!extents_.at(extent).buffer ||
+            std::ranges::find(extents.first(index), extent) !=
+                extents.begin() + static_cast<std::ptrdiff_t>(index)) {
+            throw std::logic_error(
+                "KV extent " + std::to_string(extent) + " is not allocated");
+        }
     }
     if (backend_.commandInFlight()) {
         throw std::logic_error(
             "cannot release a KV extent while a command is in flight");
     }
-    // Freed after the lock is let go.
-    Extent released;
+    // Freed after the lock is let go, and removed from residency in one commit.
+    std::vector<metal::MetalBuffer> released;
+    released.reserve(extents.size());
     {
         const std::lock_guard lock(records_);
-        released = std::exchange(record, {});
+        for (const uint32_t extent : extents)
+            released.push_back(std::exchange(extents_[extent], {}).buffer);
     }
+    backend_.releaseMemory(released);
 }
 
 void PageStorage::copyPages(std::span<const PageCopy> copies) {

@@ -22,7 +22,7 @@ public:
 
   void release() override {
     if (released_) return;
-    for (const metal::MetalBuffer &buffer : buffers_) backend_.releaseMemory(buffer);
+    backend_.releaseMemory(buffers_);
     released_ = true;
   }
 

@@ -2437,16 +2437,38 @@ MetalBuffer MetalBackend::wrapSharedMemory(void *address, uint64_t bytes,
 }
 
 void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
-    MetalAllocation &allocation = impl_->baseAllocation(buffer);
-    if (allocation.owner)
-        throw MetalBackendError("wrapped memory is its owner's to release");
-    if (!allocation.buffer)
-        throw MetalBackendError("Metal buffer memory is already released");
+    releaseMemory({&buffer, 1});
+}
+
+void MetalBackend::releaseMemory(std::span<const MetalBuffer> buffers) {
+    if (buffers.empty()) return;
+    std::vector<MetalAllocation *> allocations;
+    allocations.reserve(buffers.size());
+    for (const MetalBuffer &buffer : buffers) {
+        MetalAllocation &allocation = impl_->baseAllocation(buffer);
+        if (allocation.owner)
+            throw MetalBackendError("wrapped memory is its owner's to release");
+        if (!allocation.buffer ||
+            std::ranges::find(allocations, &allocation) != allocations.end())
+            throw MetalBackendError("Metal buffer memory is already released");
+        allocations.push_back(&allocation);
+    }
     if (commandInFlight())
         throw MetalBackendError(
             "Metal buffer memory is released while a command is in flight");
     impl_->settleTail();
-    allocation.detach();
+    std::vector<id<MTLBuffer>> native;
+    native.reserve(allocations.size());
+    for (MetalAllocation *allocation : allocations)
+        native.push_back(allocation->buffer);
+    impl_->residency->remove(native);
+    native.clear();
+    for (MetalAllocation *allocation : allocations) {
+        allocation->accounting->allocatedBytes.fetch_sub(
+            allocation->bytes, std::memory_order_relaxed);
+        allocation->buffer = nil;
+        allocation->bytes = 0;
+    }
     impl_->sampleDeviceMemory();
 }
 
@@ -2469,7 +2491,7 @@ void MetalBackend::restoreMemory(std::span<const MetalBuffer> buffers, const All
         try {
             for (; restored < buffers.size(); ++restored) restoreMemory(buffers[restored]);
         } catch (const MetalAllocationError &) {
-            while (restored) releaseMemory(buffers[--restored]);
+            if (restored) releaseMemory(buffers.first(restored));
             throw;
         }
     });

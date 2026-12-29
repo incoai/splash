@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -376,6 +377,73 @@ void nvfp4PagesHoldTheirPlanes(metal::MetalBackend &backend, MemoryGovernor &gov
         }
 }
 
+// Reclaiming multiple empty extents removes all of them in a single residency commit and returns memory at once.
+void batchExtentReleaseCommitsResidencyOnce(const std::string &metallib) {
+    static std::atomic<unsigned> removals{0};
+    static std::atomic<unsigned> commits{0};
+    static IMP originalRemoval = nullptr;
+    static IMP originalCommit = nullptr;
+    const auto countRemoval = +[](id set, SEL selector, id allocation) {
+        ++removals;
+        reinterpret_cast<void (*)(id, SEL, id)>(originalRemoval)(set, selector, allocation);
+    };
+    const auto countCommit = +[](id set, SEL selector) {
+        ++commits;
+        reinterpret_cast<void (*)(id, SEL)>(originalCommit)(set, selector);
+    };
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLResidencySet> probeSet = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    test::MethodReplacement removalHook(probeSet, @selector(removeAllocation:), reinterpret_cast<IMP>(countRemoval));
+    test::MethodReplacement commitHook(probeSet, @selector(commit), reinterpret_cast<IMP>(countCommit));
+    originalRemoval = removalHook.original;
+    originalCommit = commitHook.original;
+    removals = commits = 0;
+
+    metal::MetalBackend backend(metallib);
+    MemoryGovernor governor(
+        backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
+    const test::ClaimScope start(governor, ClaimClass::Floor);
+    const uint32_t extent = compactLayout.minimumExtentPages();
+    const uint32_t extentCount = 4;
+    const uint64_t baseAllocated = backend.memoryStats().allocatedBytes;
+    kv::PageStorage storage(backend, governor.allocationAdmission(), compactLayout, extentCount * extent, extent);
+    KvPool pool(storage, 0);
+    const auto acquired = pool.acquirePages(extentCount * extent);
+    require(acquired.granted() && storage.actualAllocatedBytes() == uint64_t{extentCount} * storage.extentBytes(),
+            "batch extent release setup did not allocate all extents");
+    const uint64_t deviceWithExtents = device.currentAllocatedSize;
+
+    // Duplicate and unallocated entries fail before touching any extent.
+    rejects([&] { storage.releaseExtents(std::array<uint32_t, 2>{0, 0}); }, "KV extent 0 is not allocated",
+            "duplicate extent in batch release was accepted");
+    {
+        const metal::MetalBuffer word = test::sharedBuffer(backend, sizeof(uint32_t));
+        const metal::ComputeDispatch kick{"residency_kick", {{0, word}}, {}, {1, 1, 1}, {1, 1, 1}};
+        auto ticket = backend.submitCommandAsync({&kick, 1});
+        rejects([&] { storage.releaseExtents(std::array<uint32_t, 2>{0, 1}); },
+                "cannot release a KV extent while a command is in flight",
+                "batch extent release ran while a command was in flight");
+        (void)ticket.wait();
+    }
+    require(storage.actualAllocatedBytes() == uint64_t{extentCount} * storage.extentBytes(),
+            "refused batch extent release changed allocated extents");
+
+    for (const uint32_t page : acquired.pages) pool.releasePage(page, false);
+    const unsigned removalsBefore = removals.load(), commitsBefore = commits.load();
+    const uint64_t reclaimed = pool.reclaimEmptyExtents(false, extentCount);
+    require(reclaimed == uint64_t{extentCount} * storage.extentBytes() &&
+                storage.actualAllocatedBytes() == 0 &&
+                backend.memoryStats().allocatedBytes == baseAllocated &&
+                pool.snapshot().extentReleases == extentCount,
+            "reclaimEmptyExtents did not release all extents and restore backend accounting");
+    require(removals.load() == removalsBefore + extentCount && commits.load() == commitsBefore + 1,
+            "reclaimEmptyExtents did not batch residency removals into one commit: removals=" +
+                std::to_string(removals.load() - removalsBefore) + " commits=" +
+                std::to_string(commits.load() - commitsBefore));
+    require(device.currentAllocatedSize + storage.extentBytes() * extentCount / 2 < deviceWithExtents,
+            "batch extent release did not synchronously return device memory");
+}
+
 void run(const std::string &metallib) {
     metal::MetalBackend backend(metallib);
     std::optional<uint64_t> elasticHostAvailable = 2ULL * 1024 * 1024 * 1024;
@@ -636,6 +704,7 @@ void run(const std::string &metallib) {
     windowedLayersTakeTheirBlocksPages(backend, governor);
     nvfp4PagesHoldTheirPlanes(backend, governor);
     commandsDeclareTheExtentsTheirTablesReach(metallib);
+    batchExtentReleaseCommitsResidencyOnce(metallib);
     std::cout << "KV page storage tests passed\n";
 }
 

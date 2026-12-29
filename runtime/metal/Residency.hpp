@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string_view>
 
 namespace splash::metal {
@@ -55,14 +57,21 @@ public:
     dispatch_sync(queue_, ^{
       [set_ addAllocation:buffer];
       [set_ commit];
+      lastResidency_ = AwakeClock::now();
     });
     use();
   }
 
   void remove(id<MTLBuffer> buffer) {
+    remove(std::span<const id<MTLBuffer>>(&buffer, 1));
+  }
+
+  void remove(std::span<const id<MTLBuffer>> buffers) {
+    if (buffers.empty()) return;
     dispatch_sync(queue_, ^{
-      [set_ removeAllocation:buffer];
+      for (const id<MTLBuffer> &buffer : buffers) [set_ removeAllocation:buffer];
       [set_ commit];
+      lastResidency_ = AwakeClock::now();
     });
   }
 
@@ -76,6 +85,7 @@ public:
     }
     dispatch_async(queue_, ^{
       [set_ requestResidency];
+      lastResidency_ = AwakeClock::now();
       dispatch_source_set_timer(heartbeat_, dispatch_time(DISPATCH_TIME_NOW, kBeat),
                                 kBeat, kBeat / 10);
     });
@@ -83,6 +93,8 @@ public:
 
 private:
   static constexpr uint64_t kBeat = 500 * NSEC_PER_MSEC;
+  // Metal holds a request about two seconds, so a commit or request within one second skips renewal.
+  static constexpr auto kRenewInterval = std::chrono::seconds(1);
 
   void beat() {
     bool lapsed;
@@ -92,9 +104,14 @@ private:
       held_ = !lapsed;
     }
     if (!lapsed) {
-      [set_ requestResidency];
+      const AwakeClock::time_point now = AwakeClock::now();
+      if (!lastResidency_ || now - *lastResidency_ >= kRenewInterval) {
+        [set_ requestResidency];
+        lastResidency_ = now;
+      }
       return;
     }
+    lastResidency_.reset();
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);
     [set_ endResidency];
     kickResidencyEnd();
@@ -121,6 +138,8 @@ private:
   std::mutex mutex_;
   AwakeClock::time_point lastUse_;
   bool held_ = false;
+  // Accessed only on serial queue_.
+  std::optional<AwakeClock::time_point> lastResidency_;
 };
 
 } // namespace splash::metal

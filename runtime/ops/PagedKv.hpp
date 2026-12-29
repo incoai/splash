@@ -128,6 +128,10 @@ public:
   // Throws std::logic_error for an unallocated extent or while a command is in flight: commands reach
   // extents through page tables without retaining them.
   virtual void releaseExtent(uint32_t extent) = 0;
+  // Removes all extents together; storage backed by Metal commits residency once.
+  virtual void releaseExtents(std::span<const uint32_t> extents) {
+    for (const uint32_t extent : extents) releaseExtent(extent);
+  }
   // Copies what both pages hold (the index alone between forms). Throws std::logic_error, copying nothing,
   // for a page of an unallocated extent or while a command is in flight.
   virtual void copyPages(std::span<const PageCopy> copies) = 0;
