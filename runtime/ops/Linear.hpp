@@ -196,7 +196,7 @@ struct LinearConfig final {
   LinearTile tile = LinearTile::GgufStaged;
   // K partitions, a power of two; always 1 on GgufPrefill.
   uint32_t splits = 1;
-  static constexpr uint32_t kMaximumSplits = 16;
+  static constexpr uint32_t kMaximumSplits = GGUF_MAXIMUM_SPLITS;
   // Gate and up in one dispatch: with decodeInt8, and always on GgufColumn.
   bool oneGateUpPass = false;
   // GgufStaged of rotated PQ2_0 segments in int8 activations, with one scale per row and rotation block.

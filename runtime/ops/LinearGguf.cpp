@@ -24,6 +24,12 @@ namespace {
 constexpr size_t kFusedSegments = std::extent_v<decltype(GgufDecodeFusedParams::cols)>;
 static_assert(QUANT_TILE_ROWS % GGUF_TILE_COLUMNS == 0, "an int8 prefill column tile lies inside one plane tile");
 
+// At the most K splits and at most one column tile per split, the last groups spend much of the
+// projection adding partials. Spread that work over more groups.
+constexpr bool narrowRegister(uint32_t columns, uint32_t splits) {
+  return splits == LinearConfig::kMaximumSplits && columns <= splits * GGUF_TILE_COLUMNS;
+}
+
 std::string decodeKernel(bool int8, const std::string &format, const std::string &tile) {
   return (int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_" + tile;
 }
@@ -318,12 +324,14 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
                                                   uint64_t{n / GGUF_COLUMN_COLUMNS} * sizeof(uint32_t)}
                               : LinearScratchSize{};
   }
-  // The Table16 table and sums. Split: also partials, and one counter per 64-column tile for all lanes.
+  // Reserve counters for the smallest column tile the plan can use, before its format is known.
   if (config_.tile == LinearTile::GgufRegister) {
     const uint64_t rows = storageRows();
+    const uint32_t columns = rows == GGUF_TABLE16_ROWS && narrowRegister(n, config_.splits)
+                                 ? GGUF_REGISTER_COLUMNS : GGUF_TILE_COLUMNS;
     return {tableBytes(k, rows), tableSumsBytes(LinearInput::Table16, k, rows),
             config_.splits > 1 ? config_.splits * rows * n * sizeof(float) : 0,
-            config_.splits > 1 ? uint64_t{n / GGUF_TILE_COLUMNS} * sizeof(uint32_t) : 0};
+            config_.splits > 1 ? uint64_t{n / columns} * sizeof(uint32_t) : 0};
   }
   if (config_.tile == LinearTile::GgufPrefillInt8 || config_.tile == LinearTile::GgufMatrixInt8)
     return {gguf_prefill_int8_table_bytes(k, storageRows()), gguf_int8_tiles_sums_bytes(k, storageRows()), 0, 0};
@@ -687,20 +695,26 @@ PreparedInput Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBu
                                       std::to_string(s.inputSize) + " inputs");
       }
   const auto [partials, counters] = splitScratch(b, config.splits);
-  const bool plain = lanes == 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
+  const bool plain = w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
   const auto *single = plain && p.takesPlaneViews() && !segments.front().columnOffset ? &segments.front() : nullptr;
-  // Q8_0 needs neither sums nor seeds. With few column tiles the rows are cheaper to read directly
-  // than to transpose once. The table still protects an input overwritten by the projection.
+  // A pair of tiles also reads untransposed rows when all columns take part in the separate reduction.
+  const bool narrow = single && single->outputSize == n && narrowRegister(n, config.splits);
   if (single && single->kernelFormat() == GGUF_FMT_Q80 && b.prepared.layout == LinearInput::Plain &&
-      single->outputSize / GGUF_TILE_COLUMNS <= config.splits) {
+      (lanes == 1 || (lanes == 2 && narrow)) && single->outputSize / GGUF_TILE_COLUMNS <= config.splits) {
     const uint64_t bytes = tableBytes(k, plan.storageRows());
     const auto size = plan.scratchSize();
     if (!b.input.overlaps(b.output, bytes, tableBytes(n, plan.storageRows())) &&
         !b.input.overlaps(partials, bytes, size.partials) && !b.input.overlaps(counters, bytes, size.counters)) {
-      graph.add("gguf_decode_sg_q80_rows", {b.input, single->plane0, single->plane1Slot(), single->meta,
-                                            b.output, partials, counters},
-                GgufDecodeParams{k, config.splits, n, 0}, {single->outputSize / GGUF_TILE_COLUMNS, config.splits, 1},
-                {GGUF_REGISTER_THREADS, 1, 1});
+      const bool solo = narrow && lanes == 1;
+      const uint32_t columns = solo ? GGUF_REGISTER_COLUMNS : GGUF_TILE_COLUMNS;
+      const char *kernel = solo ? "gguf_decode_sg_q80_split" :
+                           lanes == 2 ? "gguf_decode_sg_q80_partials" : "gguf_decode_sg_q80_rows";
+      graph.add(kernel, {b.input, single->plane0, single->plane1Slot(), single->meta, b.output, partials, counters},
+                GgufDecodeParams{k, config.splits, n, 0}, {single->outputSize / columns, config.splits, 1},
+                {solo ? 32u : GGUF_REGISTER_THREADS, 1, 1});
+      if (lanes == 2)
+        graph.add("gguf_decode_sg_q80_sum", {partials, b.output}, {2 * n / GGUF_TILE_COLUMNS, 1, 1},
+                  {GGUF_TILE_COLUMNS * GGUF_TABLE16_ROWS / 4, 1, 1});
       return {};
     }
   }
@@ -708,7 +722,7 @@ PreparedInput Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBu
     graph.add("decode_linear_gguf_prepare", {b.input, b.scratch.input, b.scratch.sums}, k,
               {k / 32, lanes, 1}, {128, 1, 1});
   const PreparedInput prepared{b.input, LinearInput::Table16};
-  if (single && single->kernelFormat() == GGUF_FMT_Q6K && k == quant_register_unit(GGUF_FMT_Q6K)) {
+  if (lanes == 1 && single && single->kernelFormat() == GGUF_FMT_Q6K && k == quant_register_unit(GGUF_FMT_Q6K)) {
     graph.add("gguf_decode_sg_q6k_unit", {b.scratch.input, b.scratch.sums, single->plane0, single->plane1Slot(),
                                           single->meta, b.output}, n,
               {single->outputSize / GGUF_TILE_COLUMNS, 1, 1}, {GGUF_REGISTER_THREADS, 1, 1});

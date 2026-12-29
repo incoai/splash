@@ -77,6 +77,7 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 #define GGUF_PREFILL_SHARED_THREADS (GGUF_PREFILL_SHARED_SIMDGROUPS * 32u)
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
+#define GGUF_MAXIMUM_SPLITS 16u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)
 // Column tile: a GEMV of at most GGUF_COLUMN_ROWS live rows, one column a lane.
 // GGUF_COLUMN_SPLITS simdgroups each sum their part of K.
