@@ -422,8 +422,10 @@ inline void moe_gate_up_column(RowAt row_at, uint rows, uint K, MoeGateUpWeights
 }
 
 // Threadgroup (x, y)'s tile of the gate/up pass: simdgroup 0 the gate, 1 the up, on the same 32 columns. Each parks
-// bf16 sums in its stage and the up writes the activation, bitwise as separate passes would.
-template <ushort Rows, ushort Tables, uint Shared, class Activation, class Output>
+// bf16 sums in its stage and the up writes the activation, bitwise as separate passes would. StageStride is the
+// halves between the simdgroups' weight stages: GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP for the chained kernel's
+// single-stage stage array, kStagedSimdgroupStage elsewhere.
+template <ushort Rows, ushort Tables, uint Shared, class Activation, class Output, uint StageStride = kStagedSimdgroupStage>
 inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDescriptor *tiles,
                                   device const uint *tile_count, device uchar *gsw0, device uchar *gsw1,
                                   device uchar *gsmeta, device uchar *usw0, device uchar *usw1, device uchar *usmeta,
@@ -445,7 +447,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
   };
   const ulong out = ulong(tile.first_row) * N;
   const uint origin = group.x * GGUF_STAGED_COLUMNS;
-  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  threadgroup half *my = stage + simd_group * StageStride;
   threadgroup bfloat *gate = reinterpret_cast<threadgroup bfloat *>(stage);
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
     const auto row_at = [input, input_row, K](uint row) { return input + ulong(input_row(row)) * K; };
@@ -458,8 +460,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
   const auto at = [&](uint row) { return p.input_rows ? input_row(row) : row; };
   const auto run = [&](auto rows) {
     constexpr ushort R = decltype(rows)::value;
-    static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= kStagedSimdgroupStage * sizeof(half),
-                  "the gate fits a stage");
+    static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= StageStride * sizeof(half), "the gate fits a stage");
     moe_formats<4>()(w.segment.format, [&](auto f) {
       moe_gate_up_staged<decltype(f), R>(x, w.segment, w.scale, K, origin, my, w.table, simd_lane);
     });
@@ -619,7 +620,8 @@ kernel void moe_expert_gguf_chained(
     uint i [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
   static_assert(kCoherentInput<decltype(intermediate)>, "threadgroups of one dispatch share coherent intermediates");
-  alignas(16) threadgroup half stage[Matrix ? kMoeMatrixStage : kStagedStages];
+  // A gate/up simdgroup's weight stage and, for the chained down pass's coherent input, its Rows rows.
+  alignas(16) threadgroup half stage[Matrix ? kMoeMatrixStage : 2 * (GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP + Rows * GGUF_STAGED_STEP)];
   threadgroup half2 tl[Tables * kQuantPairTableEntries];
   threadgroup uint arrival[1], marks[MOE_CHAINED_MAX_DOWN_COLUMNS];
   const uint G = p.gate_up.output_size / GGUF_STAGED_COLUMNS, D = p.down.output_size / GGUF_TILE_COLUMNS;
@@ -646,7 +648,8 @@ kernel void moe_expert_gguf_chained(
           p.gate_up, chunks, i % G, simd_lane, simd_group, tl, scales,
           reinterpret_cast<threadgroup bfloat(*)[GGUF_COLUMN_COLUMNS]>(stage + 2 * kMoeScaleStageHalves));
     else
-      moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation>(
+      moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation, decltype(intermediate),
+                            GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP>(
           input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
           grouped_routes, p.gate_up, chunks, uint2(i % G, y), simd_lane, simd_group, stage, tl);
     device atomic_uint *tile = counters + y * moe_chained_tile_words(D);

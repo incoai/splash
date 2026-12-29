@@ -54,7 +54,8 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
   const ulong out = ulong(tile.first_row) * p.output_size;
   const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS;
   const uint steps = p.input_size / GGUF_STAGED_STEP;
-  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  // One weight stage (GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP halves) and, with a coherent input, its Rows rows.
+  threadgroup half *my = stage + simd_group * (GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP + Rows * GGUF_STAGED_STEP);
   if (column_tiles && moe_column_tile(tiles, t)) {
     formats(s.format, [&](auto f) {
       quant_pair_table<decltype(f)>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
@@ -81,7 +82,8 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
       });
       return;
     }
-    static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= kStagedSimdgroupStage * sizeof(half),
+    static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <=
+                      (GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP + Rows * GGUF_STAGED_STEP) * sizeof(half),
                   "the sums fit a stage");
     threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
     // Every simdgroup of the threadgroup reaches this barrier: tile.rows is the threadgroup's.
