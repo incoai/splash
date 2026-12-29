@@ -63,7 +63,9 @@ MACOS_MIN_VERSION := 26.4
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
-ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
+MONGRELKV_INCLUDE_DIR ?= ../mongrelkv/c
+MONGRELKV_INCLUDE_FLAG := $(if $(wildcard $(MONGRELKV_INCLUDE_DIR)/mongrelkv.h),-isystem $(MONGRELKV_INCLUDE_DIR))
+ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime $(MONGRELKV_INCLUDE_FLAG) \
 	$(MACOS_TARGET_FLAG)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
 LIB := $(BUILD)/splash.metallib
@@ -299,7 +301,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/NativeRuntime.cpp \
 	runtime/engine/NativeArguments.cpp \
 	runtime/engine/FdTransport.cpp \
+	runtime/MongrelKvCodec.cpp \
 	runtime/engine/MemoryAudit.cpp \
+	runtime/engine/MongrelKv.cpp \
 	runtime/engine/Status.cpp \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \

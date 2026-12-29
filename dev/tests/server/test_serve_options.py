@@ -351,6 +351,123 @@ OPTIONS = {
         ("", "two words", "key\n", "非ASCII"),
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
+    "--enable-mongrel-kv-dir": values(
+        "--enable-mongrel-kv-dir",
+        {
+            "/srv/pages": Path("/srv/pages"),
+            "~/pages": Path.home() / "pages",
+        },
+        ("", " "),
+        repeatable=True,
+    ),
+    "--mongrel-kv-expected-base-fingerprint": (
+        [
+            (
+                [
+                    "--enable-mongrel-kv-dir=/srv/pages",
+                    "--mongrel-kv-expected-base-fingerprint=" + "a" * 64,
+                ],
+                "a" * 64,
+            ),
+        ],
+        [
+            ["--mongrel-kv-expected-base-fingerprint=" + "a" * 64],
+            [
+                "--enable-mongrel-kv-dir=/srv/pages",
+                "--mongrel-kv-expected-base-fingerprint=not-hex",
+            ],
+        ],
+    ),
+    "--mongrel-kv-expected-system-prompt-sha256": (
+        [
+            (
+                [
+                    "--enable-mongrel-kv-dir=/srv/pages",
+                    "--mongrel-kv-expected-system-prompt-sha256=" + "b" * 64,
+                ],
+                "b" * 64,
+            ),
+        ],
+        [
+            ["--mongrel-kv-expected-system-prompt-sha256=" + "b" * 64],
+            [
+                "--enable-mongrel-kv-dir=/srv/pages",
+                "--mongrel-kv-expected-system-prompt-sha256=zz",
+            ],
+        ],
+    ),
+    "--mongrel-kv-hmac-key-env": (
+        [
+            (
+                [
+                    "--enable-mongrel-kv-dir=/srv/pages",
+                    "--mongrel-kv-hmac-key-env=MONGREL_KV_HMAC_KEY",
+                ],
+                "MONGREL_KV_HMAC_KEY",
+            ),
+        ],
+        [
+            ["--mongrel-kv-hmac-key-env=MONGREL_KV_HMAC_KEY"],
+            [
+                "--enable-mongrel-kv-dir=/srv/pages",
+                "--mongrel-kv-hmac-key-env=123BAD",
+            ],
+        ],
+    ),
+    "--mongrel-kv-require-manifest": (
+        [
+            (
+                ["--enable-mongrel-kv-dir=/srv/pages", "--mongrel-kv-require-manifest"],
+                True,
+            ),
+        ],
+        [["--mongrel-kv-require-manifest"]],
+    ),
+    "--mongrel-kv-require-checksum": (
+        [
+            (
+                ["--enable-mongrel-kv-dir=/srv/pages", "--mongrel-kv-require-checksum"],
+                True,
+            ),
+        ],
+        [["--mongrel-kv-require-checksum"]],
+    ),
+    "--mongrel-kv-require-system-prompt-sha256": (
+        [
+            (
+                [
+                    "--enable-mongrel-kv-dir=/srv/pages",
+                    "--mongrel-kv-require-system-prompt-sha256",
+                ],
+                True,
+            ),
+        ],
+        [["--mongrel-kv-require-system-prompt-sha256"]],
+    ),
+    "--mongrel-kv-require-base-fingerprint": (
+        [
+            (
+                [
+                    "--enable-mongrel-kv-dir=/srv/pages",
+                    "--mongrel-kv-require-base-fingerprint",
+                ],
+                True,
+            ),
+        ],
+        [["--mongrel-kv-require-base-fingerprint"]],
+    ),
+    "--mongrel-kv-strict-bolt-geometry": (
+        [
+            (
+                [
+                    "--enable-mongrel-kv-dir=/srv/pages",
+                    "--mongrel-kv-strict-bolt-geometry",
+                ],
+                True,
+            ),
+        ],
+        [["--mongrel-kv-strict-bolt-geometry"]],
+    ),
     "--no-webui": ([(["--no-webui"], True)], []),
     # The flag alone is on; 1, true, 0 and false spell on and off, as
     # SPLASH_STRICT_THINKING may.

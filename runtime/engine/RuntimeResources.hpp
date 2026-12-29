@@ -19,6 +19,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "engine/MemoryAudit.hpp"
+#include "engine/MongrelKv.hpp"
 #include "engine/Protocol.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
@@ -144,6 +145,8 @@ struct RuntimeResourcesConfig {
   // Reads the current pressure level; Normal without it.
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
+  // Opt-in MongrelKV binary page policy; disabled by default when allowedDirs is empty.
+  MongrelKvPolicy mongrelKv;
 };
 
 // The model of a start as its files give it, before any weight loads.

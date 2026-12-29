@@ -88,6 +88,10 @@ struct EngineRequest final {
   // Set only where a budget caps the thinking.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  // Non-zero when a MongrelKV prefix page was hydrated before the suffix prompt.
+  uint32_t mongrelKvPrefixTokens = 0;
+  // When true, never probes or publishes into Cache / StateCache / SSD KvPageTier.
+  bool bypassPrefixCache = false;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
