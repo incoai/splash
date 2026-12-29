@@ -113,7 +113,13 @@ inline uint32_t moe_chained_tile_words(uint32_t down_columns) {
 #define MOE_TILES_ALL 0u
 #define MOE_TILES_RESIDENT 1u
 #define MOE_TILES_LOADED 2u
-// A branch, not a select, so that the other ranges do not wait for a load of the count.
+#define MOE_TILES_ROUTED 3u
+#define MOE_TILES_SHARED 4u
+inline bool moe_expert_in_range(uint32_t tiles, uint32_t expert, uint32_t routed) {
+  return (tiles != MOE_TILES_ROUTED || expert < routed) && (tiles != MOE_TILES_SHARED || expert >= routed);
+}
+// A branch, not a select: the other ranges' tile loads do not wait for a
+// load of the count.
 template <typename Count>
 inline uint32_t moe_first_tile(Count count, uint32_t tiles) {
   uint32_t first = 0;

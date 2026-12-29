@@ -485,6 +485,7 @@ void readGgufNvfp4Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t co
 
 void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint8_t *to, SourceRead read) {
   switch (rows.origin) {
+  case RowOrigin::Fitq: return readFitqRows(*rows.fitq, start, count, 0, rows.rowBytes, to, read);
   case RowOrigin::Stored:
     return rows.file->readData(rows.offset + start * rows.rowBytes, {to, count * rows.rowBytes}, read);
   case RowOrigin::Safetensors: return readSafetensorsRows(rows, start, count, to, read);
@@ -980,6 +981,11 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     extents.emplace_back(part.signs, part.descriptor.plane1Bytes);
     extents.emplace_back(part.scales, part.descriptor.metaTotalBytes);
   }
+  for (const auto &part : plan.fitqExperts) {
+    extents.emplace_back(part.words, part.layout.wordBytes);
+    extents.emplace_back(part.signs, part.layout.signBytes);
+    extents.emplace_back(part.scales, part.layout.scaleBytes);
+  }
   zeroUnwritten(destination, std::move(extents));
   for (const gguf::Fill &fill : plan.fills)
     std::memcpy(destination.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
@@ -987,6 +993,12 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   for (const gguf::Copy &copy : plan.copies)
     if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
   for (const OqhSection &part : plan.trellis) addOqhTasks(destination.data(), part, tasks);
+  for (const auto &part : plan.fitqExperts)
+    tasks.emplace_back([destination, &part] {
+      writeFitqExperts(part.matrices, part.layout, destination.subspan(part.words, part.layout.wordBytes),
+                       destination.subspan(part.signs, part.layout.signBytes),
+                       destination.subspan(part.scales, part.layout.scaleBytes));
+    });
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
   if (plan.repacks.empty() && decoded.empty()) return;
   metal::MetalBuffer rowIds;

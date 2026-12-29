@@ -42,8 +42,12 @@ template <class Use> constexpr void forEachFamily(Use use) {
   std::apply([&](const auto &...family) { (use(family), ...); }, kFamilies);
 }
 
-// Zero is no source: a descriptor that leaves one unset is not valid.
-enum class TargetSource : uint8_t { Safetensors = 1, Gguf };
+// Where a model's weights come from: a safetensors checkpoint (MLX's, Model
+// Optimizer's or compressed-tensors'), GGUF, or FITQ, prepared into images when it
+// loads. The vision tower is None for a model installed with --language-only.
+// Zero is no source: a descriptor states its sources (makeModelDescriptor),
+// and one that leaves either unset is not valid.
+enum class TargetSource : uint8_t { Safetensors = 1, Gguf, Fitq };
 enum class VisionSource : uint8_t { Safetensors = 1, Gguf, None };
 
 // A module's update is `scale` B (A x), scale = alpha / rank, or alpha / sqrt(rank) with rsLora;
@@ -136,8 +140,21 @@ struct FamilyFacts final {
 // In kFamilies' order.
 [[nodiscard]] std::vector<FamilyFacts> familyFacts();
 
-// The model-check command, run before any weight download: returns the family, or throws as a start
-// would. *weights stays unset without targetHeaders, the target's files or headers.
+// The family of an upstream model's configuration, checked by the rules
+// inspectModelRoot holds its assembly to: config, the target's config.json
+// or the one the installer derives from its GGUF; targetFormat and
+// visionFormat, the source formats its record names (mlx-affine, gguf or fitq;
+// none, safetensors or gguf); and draft, once chosen, the DFlash2 draft's
+// config.json. The installer runs it before any weight download
+// (the engine's model-check command). targetHeaders is the directory of the
+// target's files or their headers as the installer read them: a GGUF's (its
+// one file's, or each split part's under the part's name), which it needs, or
+// a safetensors checkpoint's shards'. It plans the target from them as every
+// start plans it (gguf::planImages, safetensorsTargetPlan), without the
+// values a start reads (SafetensorsCheckpoint::holdsValues), and refuses what
+// a start would. With them it sets *weights to the target's weights under
+// the two --weights modes (gguf::weightModes); it leaves it unset for a
+// checkpoint without them.
 [[nodiscard]] std::string_view
 inspectSourceConfiguration(std::string_view targetFormat, std::string_view visionFormat,
                            const std::filesystem::path &config,

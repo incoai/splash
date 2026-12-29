@@ -241,6 +241,7 @@ static_assert([] {
 
 // MLX, Model Optimizer and compressed-tensors checkpoints are all named safetensors.
 std::string_view sourceName(TargetSource source) {
+  if (source == TargetSource::Fitq) return "FITQ";
   return source == TargetSource::Safetensors ? "safetensors" : "GGUF";
 }
 
@@ -1277,6 +1278,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // "mlx-affine" names every safetensors target, as installations record it.
   if (targetFormat == "mlx-affine") targetSource = TargetSource::Safetensors;
   else if (targetFormat == "gguf") targetSource = TargetSource::Gguf;
+  else if (targetFormat == "fitq") targetSource = TargetSource::Fitq;
   else throw std::invalid_argument("unsupported target source format: " + std::string(targetFormat));
   // Families may share a model type, so the sizes choose; a refusal reports the family that matches furthest.
   std::optional<TargetLayout> target;
@@ -1294,6 +1296,12 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   else if (visionFormat == "safetensors") visionSource = VisionSource::Safetensors;
   else if (visionFormat == "gguf") visionSource = VisionSource::Gguf;
   else throw std::invalid_argument("unsupported vision source format: " + std::string(visionFormat));
+  // Without a draft config the descriptor names the family but has no draft
+  // (inspectSourceConfiguration), and is not valid; a model root always
+  // holds its draft's.
+  if (targetSource == TargetSource::Fitq && (visionSource != VisionSource::None ||
+      !std::holds_alternative<Qwen4ExpLayout>(*target) || std::get<Qwen4ExpLayout>(*target) != kQwen4_35BLayout))
+    throw std::invalid_argument("FITQ serves text for Qwen4-35B-A3B");
   DFlashDraftLayout dflashLayout;
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
@@ -1602,7 +1610,10 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
-      // An adapted shared expert needs the dense SwiGLU path, which cannot run trellis projections.
+      // An adapted shared expert needs the dense SwiGLU path, which
+      // cannot run trellis projections.
+      if (result.targetSource == TargetSource::Fitq)
+        throw std::invalid_argument("LoRA adapters are not supported with FITQ models");
       if (!result.oqh.empty())
         throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
                                     "choose a different base model.");
@@ -1644,7 +1655,9 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     } else if (targetHeaders) {
       // Planned as every start plans it, so that a checkpoint no start could load is refused here.
       try {
-        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh);
+        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh,
+                                                descriptor.targetSource == TargetSource::Fitq);
+        if (const auto *fitq = checkpoint.fitq()) fitq->verifyConfig(config);
         const gguf::WeightModes modes = std::visit(
             [&](const auto &layout) {
               return weightModes(safetensorsTargetPlan(layout, descriptor.integerSchemes), checkpoint);
@@ -1652,7 +1665,8 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
             descriptor.target);
         if (weights) *weights = modes;
       } catch (const WeightStoreError &error) {
-        throw WeightStoreError(std::string("safetensors weights this build cannot load: ") + error.what());
+        throw WeightStoreError(std::string(sourceName(descriptor.targetSource)) + " weights this build cannot load: " +
+                               error.what());
       }
     }
     return descriptor.family();

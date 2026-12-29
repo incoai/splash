@@ -13,6 +13,7 @@
 #include <array>
 #include <initializer_list>
 #include <numeric>
+#include <set>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -189,6 +190,15 @@ public:
 
   // `module` may hold more rows than the section takes, but never a part of a rotation block.
   bool trellis(const Source &module, uint64_t rows, uint64_t columns, uint64_t routedExperts = 0) {
+    if (const auto *fitq = checkpoint_.fitq()) {
+      const std::string name = module.name + ".weight";
+      if (!fitq->hasPacked(name) || fitqLinearFallback_.contains(module.name)) return false;
+      const auto matrix = *fitq->matrix(name);
+      if (matrix.columns != columns || matrix.rows != (module.rowsOf(rows)))
+        throw WeightStoreError("FITQ projection does not match model geometry: " + name);
+      image_.fitqExperts(name, {&matrix, 1}, static_cast<uint32_t>(module.first), static_cast<uint32_t>(rows));
+      return true;
+    }
     const OqhProjection *source = checkpoint_.oqh(module.name);
     if (!source) return false;
     if (source->experts != (routedExperts ? routedExperts : 1) || source->columns != columns ||
@@ -199,8 +209,20 @@ public:
     return true;
   }
 
-  // A fused projection's modules must be all trellis or all ordinary planes.
-  bool trellisGroup(const std::string &prefix, std::initializer_list<const char *> modules) const {
+  // The kernels of a fused projection take trellis tiles or ordinary
+  // planes. A small F32 segment can follow either (GDN alpha and beta).
+  bool trellisGroup(const std::string &prefix, std::initializer_list<const char *> modules) {
+    if (const auto *fitq = checkpoint_.fitq()) {
+      const auto first = fitq->matrix(prefix + *modules.begin() + ".weight");
+      const bool fused = first && first->kind == FitqMatrixKind::Packed && std::ranges::all_of(modules, [&](const char *m) {
+        const auto matrix = fitq->matrix(prefix + m + ".weight");
+        return matrix && matrix->kind == FitqMatrixKind::Packed && first->rotIn == matrix->rotIn &&
+               first->inputSigns.offset == matrix->inputSigns.offset;
+      });
+      if (!fused)
+        for (const char *module : modules) fitqLinearFallback_.insert(prefix + module);
+      return fused;
+    }
     const bool selected = checkpoint_.oqh(prefix + *modules.begin()) != nullptr;
     for (const char *module : modules)
       if ((checkpoint_.oqh(prefix + module) != nullptr) != selected)
@@ -227,7 +249,7 @@ public:
 
   void routedExperts(const std::string &mlp, uint64_t, uint64_t width, uint64_t hidden) {
     // One pass runs the routed and shared experts, so their projections must be all trellis or none.
-    if (trellisGroup(mlp, {"switch_mlp.gate_up_proj", "switch_mlp.down_proj", "shared_expert.gate_up_proj",
+    if (!checkpoint_.fitq() && trellisGroup(mlp, {"switch_mlp.gate_up_proj", "switch_mlp.down_proj", "shared_expert.gate_up_proj",
                            "shared_expert.down_proj"}) &&
         geometry_.sharedExpertSlices != 1)
       throw WeightStoreError("oQh v2 requires one shared expert: " + mlp);
@@ -253,6 +275,21 @@ public:
     const uint64_t count = geometry_.experts;
     const std::string stacked = mlp + "switch_mlp." + projection;
     const bool down = projection == "down_proj";
+    if (const auto *fitq = checkpoint_.fitq()) {
+      const std::string suffix = down ? ".down" : ".gate_up";
+      std::vector<FitqMatrix> matrices;
+      matrices.reserve(count);
+      for (uint64_t expert = 0; expert < count; ++expert) {
+        const std::string name = mlp + "experts." + std::to_string(expert) + suffix;
+        const auto matrix = fitq->matrix(name);
+        if (!matrix || matrix->kind != FitqMatrixKind::Packed || matrix->rows != (down ? rows : 2 * rows) ||
+            matrix->columns != columns)
+          throw WeightStoreError("FITQ expert does not match model geometry: " + name);
+        matrices.push_back(*matrix);
+      }
+      image_.fitqExperts(stacked, matrices, projection == "up_proj" ? rows : 0, rows);
+      return;
+    }
     const std::string fused = mlp + (down ? "experts.down_proj" : "experts.gate_up_proj");
     if (trellis(down ? Source(stacked)
                      : Source(mlp + "switch_mlp.gate_up_proj", projection == "up_proj" ? rows : 0, 2 * rows),
@@ -798,6 +835,8 @@ private:
   // plane's rows where it differs from the module's.
   TensorRows projectionRows(const std::string &module, uint64_t rows, uint64_t columns, uint64_t experts = 1,
                             uint64_t planeColumns = 0, bool routed = false) const {
+    if (const auto *fitq = checkpoint_.fitq())
+      if (const auto matrix = fitq->matrix(module + ".weight")) return fitqRows(module, rows, columns, *matrix);
     if (const std::optional<TensorRows> source = quantized(module, rows, columns, experts)) return *source;
     std::vector<uint64_t> shape{rows, columns};
     if (experts > 1) shape.insert(shape.begin(), experts);
@@ -805,7 +844,19 @@ private:
                        planeColumns ? planeColumns : columns, routed, options_);
   }
 
-  // `width` is the number of inputs in a plane's row, which must be whole native blocks.
+  [[nodiscard]] static TensorRows fitqRows(const std::string &name, uint64_t rows, uint64_t columns,
+                                           const FitqMatrix &matrix) {
+    if (matrix.rows != rows || matrix.columns != columns)
+      throw WeightStoreError("FITQ tensor does not match model geometry: " + name);
+    const uint32_t type = matrix.kind == FitqMatrixKind::Int8Row ? kQuantFormats[GGUF_FMT_Q80].ggml_type : ggml::kBF16;
+    return TensorRows{.name = name, .type = type, .rows = rows, .rowBytes = fitqRowBytes(matrix),
+                      .origin = RowOrigin::Fitq, .fitq = std::make_shared<FitqMatrix>(matrix)};
+  }
+
+  // The rows the planes take of the BF16 or F16 `weight` of `module`, its
+  // rows of its last dimension's values, as gguf::float16Planes takes them
+  // as `options` says: rows of the `width` inputs the planes hold, whole
+  // native blocks of their format (requireWholeBlocks).
   TensorRows float16Rows(const std::string &module, const SourceTensor &weight, uint64_t width, bool routed,
                          const gguf::PlanOptions &options) const {
     const uint64_t columns = weight.shape.back();
@@ -820,6 +871,11 @@ private:
   // The module's native rows, or none if its weight is not quantized. The tensors' names and types tell the format.
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
+    if (const auto *fitq = checkpoint_.fitq()) {
+      const auto matrix = fitq->matrix(module + ".weight");
+      if (matrix && matrix->kind == FitqMatrixKind::Int8Row) return fitqRows(module, rows, columns, *matrix);
+      return std::nullopt;
+    }
     if (experts == 1 && checkpoint_.find(module + ".weight_offset"))
       return fractionalQuantized(checkpoint_, module, rows, columns);
     const SourceTensor *packed = checkpoint_.find(module + ".weight_packed");
@@ -1010,6 +1066,7 @@ private:
   const gguf::PlanOptions options_;
   gguf::ImageBuilder image_;
   std::optional<gguf::StreamedRows> streamedRows_;
+  std::set<std::string, std::less<>> fitqLinearFallback_;
 };
 
 // The layers' images, then the head's, whose sections end with the head itself, and the embedding's.

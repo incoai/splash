@@ -76,10 +76,11 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.readers = options.readers;
         table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
+        case TargetSource::Fitq:
         case TargetSource::Safetensors: {
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
-                                         descriptor.oqh);
+                                         descriptor.oqh, descriptor.targetSource == TargetSource::Fitq);
           if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }

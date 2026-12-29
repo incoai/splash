@@ -106,8 +106,8 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
                                                  const std::filesystem::path &directory,
                                                  const SafetensorsTargetPlan &plan, SparseRowStoreOptions table,
                                                  ExpertStoreOptions experts, gguf::Float16Weights weights,
-                                                 const OqhManifest &oqh)
-    : SafetensorsTargetLoader(backend, images, std::make_shared<Planned>(directory, oqh), plan, std::move(table),
+                                                 const OqhManifest &oqh, bool fitq)
+    : SafetensorsTargetLoader(backend, images, std::make_shared<Planned>(directory, oqh, fitq), plan, std::move(table),
                               experts, weights) {}
 
 SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images,
@@ -118,6 +118,7 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
                    [planned] { planned->checkpoint.checkUnchanged(); }, plan.layerImages,
                    std::move(table), experts, weights),
       planned_(std::move(planned)) {
+  if (const auto *fitq = planned_->checkpoint.fitq(); fitq && !images.released()) fitq->verifyPayload();
   const gguf::PlanOptions options = readingValues(planOptions());
   SafetensorsTargetPlan::Images plannedImages = plan.images(planned_->checkpoint, options);
   planned_->images = std::move(plannedImages.images);

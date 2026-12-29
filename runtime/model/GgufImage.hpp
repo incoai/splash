@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "Bfloat16.hpp"
+#include "model/FitqCheckpoint.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"
@@ -88,7 +90,7 @@ struct TensorScale {
 
 // What a tensor's rows are made from: its rows as stored; the parts in `safetensors` (Safetensors, Integer,
 // Fractional); or the file's rows of another type.
-enum class RowOrigin : uint8_t { Stored, Safetensors, Integer, Fractional, GgufNvfp4, QuantizedFloat16, ScaledFloat8 };
+enum class RowOrigin : uint8_t { Stored, Safetensors, Integer, Fractional, GgufNvfp4, QuantizedFloat16, ScaledFloat8, Fitq };
 
 // Rows of one source tensor in image order. An image row is window `window` of `windows` equal windows of a source row.
 struct TensorRows {
@@ -107,6 +109,7 @@ struct TensorRows {
   uint64_t first = 0;        // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  std::shared_ptr<const FitqMatrix> fitq{};
 
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };
@@ -165,6 +168,13 @@ struct StreamedRows final {
   uint32_t format = 0; // its GGUF_FMT_*
   uint64_t columns = 0;
 };
+struct FitqExpertSection final {
+  std::string name;
+  std::vector<FitqMatrix> matrices;
+  FitqExpertImage layout;
+  uint64_t words, signs, scales;
+};
+
 struct Image {
   std::string name;
   std::string magic;
@@ -175,6 +185,8 @@ struct Image {
   std::vector<Copy> copies;
   std::vector<Repack> repacks;
   std::vector<OqhSection> trellis;
+  std::vector<FitqExpertSection> fitqExperts;
+  // A MoE layer's routed experts, when they stream: then not in the image.
   std::optional<StreamedExperts> experts;
   // Its bytes with its routed experts, streamed or not, so that the persistent cache's namespace does not depend on
   // --expert-memory.
@@ -292,8 +304,11 @@ public:
   void gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns);
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
-  // Gate, up and down in this order, each of experts * N rows, an empty one for experts without a gate; a repack of no
-  // image section when experts stream.
+  void fitqExperts(const std::string &name, std::span<const FitqMatrix> matrices, uint32_t first, uint32_t rows);
+  // A layer's routed experts' projection of experts * N rows, gate, up and
+  // down in this order: as planes() and repack() lay out a tensor, or, when
+  // the builder streams experts, a repack of no image section, which
+  // expertRepack() keeps in Image::experts.
   [[nodiscard]] Repack expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);
   void expertRepack(Repack repack);
   // A section of F32 [3][experts], the scales of the experts' gate, up and down products.

@@ -56,7 +56,7 @@ from . import families, gguf, hub, models
 COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
-TARGET_FORMATS = ("mlx-affine", "gguf")
+TARGET_FORMATS = ("mlx-affine", "gguf", "fitq")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
     "version",

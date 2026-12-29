@@ -179,6 +179,23 @@ Splash does not support LoRA on an oQh model, oQh v1, or tensors whose input wid
 is under 128 or not a multiple of 64. Its rounding raised perplexity by 0.15% over
 5,136 positions in our measurement.
 
+### FITQ v1
+
+Splash serves Qwen4-35B-A3B text from a single `.fitq` checkpoint. The
+checkpoint's routed experts stay packed and resident, and the PLE table
+can stream from disk. `plain8` projections and packed projections fused
+with ordinary weights load as BF16. Splash uses the family's usual DFlash2
+draft.
+
+```sh
+splash serve --model Morrowmake/Qwen4-35B-A3B-FITQ-3.20bpw-Morrowmake --language-only
+```
+
+For local weights, use `--model-dir` with the checkpoint's directory. Keep
+its original `config.json` and tokenizer files beside the `.fitq` file. A
+local directory with only the release's tiktoken files needs the compatible
+tokenizer already in the Hugging Face cache.
+
 ## Model Optimizer targets
 
 NVIDIA's Model Optimizer checkpoints (`quant_method` `modelopt`), such as
