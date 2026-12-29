@@ -1,6 +1,7 @@
 // The gate and up passes that a production gate/up pass runs in one, apart, each on the down pass's expert tile and in
 // production flags: the production intermediate must be bitwise theirs.
 #pragma clang fp reassociate(off)
+#include "metal/kernels/common/moe_formats.h"
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/quant_entries.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
@@ -72,7 +73,7 @@ __attribute__((noinline)) void gguf_moe_test_tile(device bfloat *input, device c
       gguf_moe_test_format<F>());
 }
 
-// Each tile in its expert's format, of every format the list holds.
+// Each tile in its expert's format, the routed or the shared experts'.
 template <ushort Rows, uint Shared, bool Up, class Activation = void>
 kernel void gguf_moe_test_pass(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
@@ -87,7 +88,7 @@ kernel void gguf_moe_test_pass(device bfloat *input [[buffer(0)]], device const 
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const uint format = moe_shared_slice(tiles[t].expert, p.experts) < Shared ? p.shared_format : p.routed_format;
-  quant_format_switch(format, [&](auto f) {
+  moe_formats<2>()(format, [&](auto f) {
     gguf_moe_test_tile<decltype(f), Rows, Shared, Up, Activation>(input, tiles, tile_count, sw0, sw1, smeta, output,
                                                                   aux, slots, expert_scales, p, chunks, group,
                                                                   simd_lane, simd_group, stage, tl);

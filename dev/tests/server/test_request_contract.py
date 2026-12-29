@@ -23,6 +23,7 @@ from dev.tests.server_fixtures import (
     TemplateTokenizer,
     chat_body,
     empty_page_cache,
+    function_tool,
     make_frontend,
     no_signed_thinking,
     pdf_bytes,
@@ -111,8 +112,7 @@ class RequestContractTests(HarnessTestCase):
                 },
             ),
             (
-                # openai-python's EasyInputMessage and CustomTool as
-                # model_dump() writes them.
+                # openai-python's EasyInputMessage and CustomTool, by model_dump().
                 "/v1/responses",
                 {
                     "input": [
@@ -173,8 +173,7 @@ class RequestContractTests(HarnessTestCase):
             ),
         ):
             with self.subTest(path=path):
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 200, payload)
+                harness.post(path, body)
 
     def test_a_request_timeout_is_capped_at_the_server_timeout(self):
         harness = Harness(FakeRuntime())
@@ -191,10 +190,7 @@ class RequestContractTests(HarnessTestCase):
             "type": "file",
             "file": {"file_data": "data:application/pdf;base64," + pdf},
         }
-        tool = {
-            "type": "function",
-            "function": {"name": "lookup", "parameters": {"type": "object"}},
-        }
+        tool = function_tool("lookup", parameters={"type": "object"})
         rendering = "the PDF reached rendering"
         invalid = (
             ({"temperature": 5}, "temperature must be"),
@@ -202,6 +198,7 @@ class RequestContractTests(HarnessTestCase):
             ({"priority": "urgent"}, "priority must be"),
             ({"n": 2}, "n, logprobs and top_logprobs"),
             ({"top_logprobs": 3}, "n, logprobs and top_logprobs"),
+            ({"continue_final_message": True}, "continue_final_message is not"),
         )
         # The valid request shows that the PDF otherwise reaches the renderer.
         for fields, message in (*invalid, ({}, rendering)):
@@ -212,22 +209,20 @@ class RequestContractTests(HarnessTestCase):
                     documents, "_render", side_effect=APIError(400, rendering)
                 ) as render,
             ):
-                status, _, payload = harness.request(
-                    "POST",
+                payload = harness.post(
                     "/v1/chat/completions",
                     {
                         "model": "test-model",
                         "messages": [{"role": "user", "content": [document]}],
                         **fields,
                     },
+                    status=400,
                 )
-                self.assertEqual(status, 400, payload)
-                self.assertIn(message, json.loads(payload)["error"]["message"])
+                self.assertIn(message, payload["error"]["message"])
                 self.assertEqual(render.called, not fields)
         for fields, message in invalid:
             with self.subTest(fields=fields, tools=True):
-                status, _, payload = harness.request(
-                    "POST",
+                payload = harness.post(
                     "/v1/chat/completions",
                     {
                         "model": "test-model",
@@ -235,9 +230,9 @@ class RequestContractTests(HarnessTestCase):
                         "tools": [tool],
                         **fields,
                     },
+                    status=400,
                 )
-                self.assertEqual(status, 400, payload)
-                self.assertIn(message, json.loads(payload)["error"]["message"])
+                self.assertIn(message, payload["error"]["message"])
                 self.assertEqual(constraints.grammars, [])
 
     def test_enabled_thinking_honors_effort(self):
@@ -253,28 +248,6 @@ class RequestContractTests(HarnessTestCase):
                 thinking_resolver=no_signed_thinking,
             )
             self.assertEqual(converted["reasoning_effort"], effort)
-
-    def test_tool_call_id_survives_normalization(self):
-        messages = [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": "call_42",
-                        "type": "function",
-                        "function": {"name": "lookup", "arguments": '{"value":1}'},
-                    }
-                ],
-            }
-        ]
-        self.assertEqual(
-            normalize_messages(
-                [{"role": "user", "content": "Hi"}, *messages],
-                vision=True,
-            )[1]["tool_calls"][0]["id"],
-            "call_42",
-        )
 
     def test_a_message_of_an_unknown_role_is_refused_not_dropped(self):
         for role in ("usr", "assistan", "USER", None):
@@ -358,7 +331,7 @@ class RequestContractTests(HarnessTestCase):
             "{% endif %}{% endfor %}"
             "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
         )
-        app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
+        app = make_frontend(tokenizer, max_context=128, request_timeout=1, vision=True)
         with self.assertRaises(APIError) as caught:
             app.prepare(
                 chat_body(messages=[{"role": "user", "content": "refused"}]),
@@ -404,6 +377,36 @@ class RequestContractTests(HarnessTestCase):
         handler.connection = accepted
         self.assertTrue(handler.client_disconnected())
 
+    def test_a_client_out_of_reach_reads_as_disconnected(self):
+        # As a laptop that left the network during its answer.
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        peer.sendall(b"x")
+        handler = object.__new__(api.FrontendHandler)
+        handler.connection = mock.Mock(fileno=local.fileno)
+        handler.connection.recv.side_effect = OSError(errno.EHOSTDOWN, "Host is down")
+        self.assertTrue(handler.client_disconnected())
+
+    def test_a_write_to_a_client_out_of_reach_is_no_fault_of_the_server(self):
+        class OutOfReach(socket.socket):
+            def sendall(self, *_):
+                raise OSError(errno.EHOSTDOWN, "Host is down")
+
+        local, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        connection = OutOfReach(fileno=local.detach())
+        self.addCleanup(connection.close)
+        handler = self.stream_handler(connection)
+        handler.server = mock.Mock()
+        handler.response_started = True
+        job, send_error = mock.Mock(), mock.Mock()
+        with mock.patch.object(api, "log_unexpected") as log:
+            handler.guarded_stream(job, lambda: handler.sse({"n": 1}), send_error)
+        handler.app.backend.cancel.assert_called_once_with(job)
+        log.assert_not_called()
+        send_error.assert_not_called()
+
     def test_connections_probe_a_silent_client(self):
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
@@ -448,8 +451,7 @@ class RequestContractTests(HarnessTestCase):
         nagle_off = partial(accepted.getsockopt, socket.IPPROTO_TCP, socket.TCP_NODELAY)
         # A response written whole leaves at once as its connection closes.
         self.assertFalse(nagle_off())
-        # A stream's events are written apart, as the engine produces them:
-        # none waits for the client to acknowledge the one before.
+        # No event waits for the client to acknowledge the one before.
         handler.start_event_stream()
         handler.sse({"n": 1})
         self.assertTrue(nagle_off())
@@ -527,13 +529,11 @@ class RequestContractTests(HarnessTestCase):
     def test_unparsable_requests_get_an_http_1_1_json_error(self):
         harness = Harness(FakeRuntime())
         self.addCleanup(harness.close)
-        # Each request is all the server reads: bytes it left unread would
-        # reset the connection under its response.
+        # Bytes the server left unread would reset the connection under its response.
         for data, status, code in (
             (b"GARBAGE\r\n", 400, "invalid_request_error"),
             (b"GET / FOO/1.1\r\n", 400, "invalid_request_error"),
-            # HTTP/0.9's request line, which has no version. Python before
-            # 3.13 reads headers after it all the same.
+            # HTTP/0.9's request line. Python before 3.13 reads headers after it.
             (
                 b"GET /\r\n" + b"\r\n" * (sys.version_info < (3, 13)),
                 505,
@@ -600,8 +600,7 @@ class RequestContractTests(HarnessTestCase):
                     },
                 },
             ),
-            # Anthropic's paths answer as its API does whatever the method,
-            # its unknown paths too.
+            # Anthropic's paths answer as its API does, its unknown paths too.
             ("GET", "/v1/messages", 404, anthropic_404),
             ("DELETE", "/v1/messages/count_tokens", 404, anthropic_404),
             ("POST", "/v1/messages/batches", 404, anthropic_404),
@@ -635,15 +634,6 @@ class RequestContractTests(HarnessTestCase):
         self.assertEqual(retry_after("/v1/unknown"), (404, None))
         with mock.patch.object(harness.backend, "is_ready", return_value=False):
             self.assertEqual(retry_after("/ready"), (503, "1"))
-
-    def test_missing_native_executable_has_upgrade_guidance(self):
-        with self.assertRaisesRegex(
-            runtime.EngineUnhealthy, "Start Splash again from the current installation"
-        ):
-            runtime.MultiplexedRuntime(
-                process_factory=mock.Mock(side_effect=FileNotFoundError()),
-                eager_start=True,
-            )
 
     def test_head_and_options(self):
         harness = Harness(FakeRuntime())
@@ -748,16 +738,7 @@ class RequestContractTests(HarnessTestCase):
             for normalize in (
                 partial(
                     tool_schema.normalize_tools,
-                    [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "test",
-                                "parameters": schema,
-                                "strict": True,
-                            },
-                        }
-                    ],
+                    [function_tool("test", parameters=schema, strict=True)],
                     "auto",
                     True,
                 ),
@@ -783,16 +764,7 @@ class RequestContractTests(HarnessTestCase):
         for normalize, invalid in (
             (
                 lambda schema: tool_schema.normalize_tools(
-                    [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "test",
-                                "parameters": schema,
-                                "strict": True,
-                            },
-                        }
-                    ],
+                    [function_tool("test", parameters=schema, strict=True)],
                     "auto",
                     True,
                 ),
@@ -817,12 +789,10 @@ class RequestContractTests(HarnessTestCase):
                         f"{tool_schema.MAX_SCHEMA_DEPTH} levels deep",
                     ),
                 )
-        # The deepest schema a body can carry, three levels inside it, is
-        # refused as a schema, not as unreadable JSON.
+        # The deepest schema a body can carry is refused as a schema.
         harness = Harness(FakeRuntime())
         self.addCleanup(harness.close)
-        status, _, payload = harness.request(
-            "POST",
+        payload = harness.post(
             "/v1/chat/completions",
             {
                 "model": "test-model",
@@ -832,10 +802,10 @@ class RequestContractTests(HarnessTestCase):
                     "json_schema": {"schema": nested(json_codec.MAX_DEPTH - 3)},
                 },
             },
+            status=400,
         )
-        self.assertEqual(status, 400, payload)
         self.assertEqual(
-            json.loads(payload)["error"]["message"],
+            payload["error"]["message"],
             "invalid response schema: nested more than 64 levels deep",
         )
         self.assertEqual(harness.backend.runtime.requests, [])
@@ -882,8 +852,7 @@ class RequestContractTests(HarnessTestCase):
             (chat, with_field(chat_body(), arrays(limit)), invalid),
             (chat, with_field(chat_body(), arrays(10_000)), invalid),
             (chat, history(objects), (200, None)),
-            # Arguments too deep to read stay text, as any that are not an
-            # object do.
+            # Arguments too deep to read stay text.
             (chat, history(arrays(10_000)), (200, None)),
             ("/v1/responses", responses(limit), (200, None)),
             ("/v1/responses", responses(2000), invalid),

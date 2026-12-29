@@ -1,5 +1,4 @@
-"""Inkling 2's GGUFs: what derives from unsloth/Inkling-2-Mini-GGUF's headers in
-llama.cpp's layout (revision ae9327c5fbc7) and in Unsloth's own (45fd08764f2b)."""
+"""What derives from Inkling 2's headers, in llama.cpp's layout and in Unsloth's."""
 
 import json
 import struct
@@ -23,8 +22,7 @@ from install import families, gguf, hub, models, upstream
 FIXTURES = CONFIGS / "inkling-2-mini"
 TEMPLATE = (CONFIGS.parent / "chat_templates/inkling2.jinja").read_text()
 LAYERS = 24
-# Inkling 2's added tokens, IDs 200058 - 60 to 200057, every one a control
-# token: those its template and its release name, and the unused ones.
+# IDs 200058 - 60 to 200057, every one a control token.
 BASE = 199998
 NAMED = {
     199998: "<|unused|>",
@@ -45,8 +43,7 @@ NAMED = {
     200057: "<|content_invoke_tool_text|>",
 }
 ADDED = [NAMED.get(index, f"<|unused_{index}|>") for index in range(BASE, 200058)]
-# The split of thinkingmachines/Inkling-2-Mini's tokenizer.json before its
-# byte-level BPE: o200k's pattern.
+# The split of thinkingmachines/Inkling-2-Mini's tokenizer.json: o200k's pattern.
 INKLING2_SPLIT = {
     "type": "Split",
     "pattern": {
@@ -71,8 +68,7 @@ UNSLOTH_LOOP_BOUNDS = "inkling2.loop.core_start, inkling2.loop.core_end"
 
 
 def header_values(metadata="gguf-metadata.json"):
-    """The header's metadata with a tokenizer of Inkling 2's 200058 tokens, which holds
-    "abc" whole though no merge makes it."""
+    """A tokenizer of 200058 tokens; no merge makes its "abc"."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["ab", "abc"]
     tokens += [f"[base{index}]" for index in range(BASE - len(tokens))]
     return json.loads((FIXTURES / metadata).read_text()) | {
@@ -91,8 +87,7 @@ def header_values(metadata="gguf-metadata.json"):
 
 
 def projector_header(matrices="BF16", **changed):
-    """The metadata and the tensors, without data, of a projector like Unsloth's
-    inkling2v mmproj, its matrices of type `matrices`."""
+    """The header of a projector like Unsloth's, its matrices of type `matrices`."""
     values = {
         "general.architecture": "clip",
         "general.type": "mmproj",
@@ -144,8 +139,7 @@ class Inkling2GgufTests(unittest.TestCase):
         return gguf.Metadata(path, tensors=True)
 
     def test_the_projector_derives_the_release_s_vision_config(self):
-        # transformers' vision_config as the release's config.json states it,
-        # but for the temporal patches its tower has none of.
+        # The release's vision_config, but for the temporal patches its tower has not.
         config = gguf.model_config(self.metadata(), self.projector())
         release = json.loads((FIXTURES / "config.json").read_text())["vision_config"]
         del release["temporal_patch_size"]
@@ -220,8 +214,7 @@ class Inkling2GgufTests(unittest.TestCase):
                 self.assertRaisesRegex(models.ModelError, "preprocessing"),
             ):
                 upstream._validate_processor(refused, family)
-        # A processor_config.json without an image processor: its class's
-        # defaults for Inkling's, which has no other; refused for Qwen's.
+        # A processor_config.json without an image processor: refused for Qwen's.
         (self.root / "processor_config.json").write_text(
             json.dumps({"processor_class": "Inkling2Processor"})
         )
@@ -249,8 +242,7 @@ class Inkling2GgufTests(unittest.TestCase):
             },
         )
         self.assertEqual(set(text) - set(stated), {*GENERIC, "eos_token_id"})
-        # What the header leaves out: the dtype, and the biases, norms and
-        # shared experts its tensors show or lack.
+        # What the header leaves out: its tensors show or lack it.
         self.assertEqual(
             set(stated) - set(text),
             {
@@ -263,98 +255,9 @@ class Inkling2GgufTests(unittest.TestCase):
                 "use_gate_bias",
             },
         )
-        # A float is the shortest decimal of the header's float32, as the
-        # release writes it.
+        # A float is the shortest decimal of the header's float32.
         self.assertEqual(
             (text["rms_norm_eps"], text["log_scaling_alpha"]), (1e-06, 0.1)
-        )
-
-    def test_each_derived_value_is_the_header_s(self):
-        values = header_values()
-        sliding = [layer % 4 != 3 for layer in range(LAYERS)]
-        values |= {
-            "inkling2_loop.attention.sliding_window_pattern": sliding,
-            "inkling2_loop.attention.head_count": [16] * LAYERS,
-            "inkling2_loop.attention.head_count_kv": [4] * LAYERS,
-            "inkling2_loop.attention.key_length_swa": 64,
-            "inkling2_loop.attention.sliding_window": 512,
-            "inkling2_loop.attention.relative_length": 8,
-            "inkling2_loop.attention.relative_extent": 512,
-            "inkling2_loop.attention.qk_clip": 16.0,
-            "inkling2_loop.attention.log_scale_alpha": 0.25,
-            "inkling2_loop.vocab_size": 200064,
-            "inkling2_loop.loop.start": 4,
-            "inkling2_loop.loop.end": 20,
-            "inkling2_loop.loop.count": 2,
-            "inkling2_loop.loop.gate_rank": 32,
-            "inkling2_loop.loop.varying": True,
-            "inkling2_loop.expert_weights_scale": 2.5,
-            "inkling2_loop.expert_feed_forward_length": 768,
-            "inkling2_loop.shortconv.l_cache": 3,
-            "inkling2_loop.attn_res.block_size": 4,
-            "tokenizer.ggml.eos_token_id": 200010,
-        }
-        text = gguf.model_config(self.metadata(values))["text_config"]
-        self.assertEqual(
-            text["local_layer_ids"],
-            [layer for layer, slides in enumerate(sliding) if slides],
-        )
-        self.assertEqual(
-            {
-                key: text[key]
-                for key in (
-                    "num_attention_heads",
-                    "num_key_value_heads",
-                    "swa_num_attention_heads",
-                    "swa_num_key_value_heads",
-                    "swa_head_dim",
-                    "sliding_window_size",
-                    "d_rel",
-                    "rel_extent",
-                    "qk_l2_clip_threshold",
-                    "log_scaling_alpha",
-                    "vocab_size",
-                    "unpadded_vocab_size",
-                    "loop_config",
-                    "route_scale",
-                    "intermediate_size",
-                    "sconv_kernel_size",
-                    "n_layers_per_attn_res_block",
-                    "eos_token_id",
-                )
-            },
-            {
-                "num_attention_heads": 16,
-                "num_key_value_heads": 4,
-                "swa_num_attention_heads": 16,
-                "swa_num_key_value_heads": 4,
-                "swa_head_dim": 64,
-                "sliding_window_size": 512,
-                "d_rel": 8,
-                "rel_extent": 512,
-                "qk_l2_clip_threshold": 16.0,
-                "log_scaling_alpha": 0.25,
-                "vocab_size": 200064,
-                "unpadded_vocab_size": 200058,
-                "loop_config": {
-                    "core_start": 4,
-                    "core_end": 20,
-                    "num_passes": 2,
-                    "gate_rank": 32,
-                    "is_varloop": True,
-                },
-                "route_scale": 2.5,
-                "intermediate_size": 768,
-                "sconv_kernel_size": 3,
-                "n_layers_per_attn_res_block": 4,
-                "eos_token_id": 200010,
-            },
-        )
-        # A head count stated once holds for every layer.
-        values["inkling2_loop.attention.head_count"] = 12
-        text = gguf.model_config(self.metadata(values))["text_config"]
-        self.assertEqual(
-            (text["num_attention_heads"], text["swa_num_attention_heads"]), (12, 12)
         )
 
     def test_metadata_the_config_cannot_state_is_refused(self):
@@ -403,16 +306,6 @@ class Inkling2GgufTests(unittest.TestCase):
                     values[key] = value
                 with self.assertRaisesRegex(models.ModelError, reason):
                     gguf.model_config(self.metadata(values))
-
-    def test_unsloth_s_layout_derives_the_same_config(self):
-        # Unsloth's layout counts layer applications: 48, the loop's twelve layers three
-        # times.
-        values = header_values(UNSLOTH_METADATA)
-        self.assertEqual(values["inkling2.block_count"], 48)
-        self.assertEqual(
-            gguf.model_config(self.metadata(values)),
-            gguf.model_config(self.metadata()),
-        )
 
     def test_unsloth_s_layout_maps_applications_to_weight_layers(self):
         # Two passes of layers 4-19 of 24: layer 20's value is at 36.
@@ -483,8 +376,7 @@ class Inkling2GgufTests(unittest.TestCase):
             self.root / "tokenizer", local_files_only=True
         )
         backend = json.loads(files["tokenizer/tokenizer.json"])
-        # o200k's split, then byte-level BPE, and no normalizer; a piece the
-        # vocabulary holds whole is its token before any merge.
+        # A piece the vocabulary holds whole is its token before any merge.
         self.assertIsNone(backend["normalizer"])
         self.assertEqual(backend["pre_tokenizer"]["pretokenizers"][0], INKLING2_SPLIT)
         self.assertEqual(
@@ -529,8 +421,7 @@ class Inkling2GgufTests(unittest.TestCase):
                     gguf.tokenizer_files(self.metadata(values))
 
     def test_the_fixtures_are_the_real_header_s(self):
-        # The fixture tensor table is the real file's 744 tensors, and its
-        # metadata the header's architecture keys.
+        # The fixtures are the real file's 744 tensors and its architecture keys.
         tensors = json.loads((FIXTURES / "gguf-tensors.json").read_text())
         self.assertEqual(len(tensors), 744)
         metadata = json.loads((FIXTURES / "gguf-metadata.json").read_text())

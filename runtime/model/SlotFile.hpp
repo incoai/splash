@@ -3,6 +3,7 @@
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "model/ElasticPool.hpp"
+#include "model/SlotCipher.hpp"
 
 #include <algorithm>
 #include <array>
@@ -234,18 +235,22 @@ struct SlotRecord final {
   uint64_t payloadBytes = 0;
   std::vector<uint32_t> checksums;
   std::vector<std::byte> label;
+  SlotNonce nonce{};
 };
 
 // Fixed-size slots in one file, bounded by a disk budget and served by one IO worker in submission order. Callers
 // keep the memory an operation moves alive until it is ready. A slot is readable only after one complete write.
+// All but the header of the records is enciphered, in a temporary file under a key that only its memory holds.
 class SlotFile final {
   struct Backing;
 
 public:
-  // A file written for another tag, slot size or label size is emptied when it opens.
+  // A file written for another tag, slot size or label size is emptied when it opens; one under another key holds no
+  // records.
   struct Persistence final {
     std::filesystem::path slots;
     std::filesystem::path records;
+    SlotKey key;
     std::vector<std::byte> tag;
     uint32_t labelBytes = 0;
   };
@@ -286,6 +291,7 @@ public:
     // Reads of an adopted slot are checked against `checksums_`, one per segment, while `verify_` holds. The first
     // read that matched the whole payload clears it.
     uint64_t payloadBytes_ = 0;
+    SlotNonce nonce_{};
     std::vector<uint32_t> checksums_;
     mutable std::atomic<bool> verify_{false};
     // A read failed its checksums, which the log says once.
