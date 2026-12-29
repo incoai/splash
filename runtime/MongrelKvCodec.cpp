@@ -872,6 +872,68 @@ struct LoadedPageBundle final {
 };
 
 LoadedPageBundle loadBundle(const Policy &policy, const PageSpec &spec) {
+  if (!spec.manifestPath && !spec.rawPath) {
+    if (spec.path.empty() || spec.path.find('\0') != std::string::npos) {
+      throw Error(ErrorKind::Security,
+                  "MongrelKV path must be non-empty and contain no NUL bytes");
+    }
+    const bool isAbsolute = !spec.path.empty() && spec.path.front() == '/';
+    mk_status_t lastStatus = MK_ERR_IO;
+    bool anyRootMatchedPrefix = false;
+    for (const std::filesystem::path &root : policy.allowedDirs) {
+      std::error_code ec;
+      const std::filesystem::path canonRoot = std::filesystem::canonical(root, ec);
+      if (ec || !std::filesystem::is_directory(canonRoot, ec)) {
+        throw Error(ErrorKind::Security, "allowlisted MongrelKV directory is inaccessible");
+      }
+      const std::string rootStr = canonRoot.string();
+      if (isAbsolute) {
+        if (spec.path.size() <= rootStr.size() ||
+            spec.path.compare(0, rootStr.size(), rootStr) != 0 ||
+            spec.path[rootStr.size()] != '/') {
+          continue;
+        }
+        anyRootMatchedPrefix = true;
+      }
+      mk_confined_bundle_t rawBundle{};
+      const mk_status_t st = mk_read_confined_bundle(
+          rootStr.c_str(), spec.path.c_str(), MK_MAX_PAGE_BYTES, &rawBundle);
+      if (st == MK_OK) {
+        LoadedPageBundle bundle;
+        try {
+          bundle.blob.assign(rawBundle.page_bytes, rawBundle.page_bytes + rawBundle.page_len);
+          bundle.blobSha256 = sha256HexOf(bundle.blob);
+          if (rawBundle.has_manifest != 0) {
+            std::vector<uint8_t> mBytes(rawBundle.manifest_json,
+                                        rawBundle.manifest_json + rawBundle.manifest_len);
+            bundle.manifest = parseManifestJson(mBytes);
+            bundle.manifestBytes = std::move(mBytes);
+          }
+          if (rawBundle.has_raw != 0) {
+            bundle.rawSidecar = std::vector<uint8_t>(
+                rawBundle.raw_bytes, rawBundle.raw_bytes + rawBundle.raw_len);
+          }
+        } catch (...) {
+          mk_confined_bundle_free(&rawBundle);
+          throw;
+        }
+        mk_confined_bundle_free(&rawBundle);
+        return bundle;
+      }
+      mk_confined_bundle_free(&rawBundle);
+      if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT) {
+        throwMkError(st, "confined MongrelKV bundle read rejected");
+      }
+      lastStatus = st;
+      if (isAbsolute) break;
+    }
+    if (isAbsolute && !anyRootMatchedPrefix) {
+      throw Error(ErrorKind::Security,
+                  "MongrelKV path escapes configured --enable-mongrel-kv-dir allowlist");
+    }
+    throwMkError(lastStatus, "failed to load confined MongrelKV bundle");
+  }
+
   ConfinedReadResult pageRes =
       readConfinedAcrossAllowedDirs(policy.allowedDirs, spec.path, MK_MAX_PAGE_BYTES, false);
   LoadedPageBundle bundle;
@@ -1386,6 +1448,33 @@ HydratedPrefix hydrateMkkv(const Policy &policy,
   plan.swaSkipTokens = totalTokens;
 
   const uint16_t nLayers = decoded[0].page.n_layers;
+  // Pre-validate aggregate expanded FP32 K+V bytes <= MK_MAX_PAGE_BYTES (256 MiB)
+  // across composed multi-page requests with overflow-checked arithmetic before allocating.
+  size_t aggExpandedBytes = 0u;
+  for (uint16_t li = 0; li < nLayers; ++li) {
+    const mk_mkkv_layer_view_t &meta = decoded[0].page.layers[li];
+    const size_t nKv = commonKvHeads;
+    const size_t hd = meta.head_dim;
+    const size_t totalT = totalTokens;
+    if (nKv != 0u && totalT > std::numeric_limits<size_t>::max() / nKv) {
+      throw Error(ErrorKind::Validation, "composed MKKV element count overflow");
+    }
+    const size_t kvT = nKv * totalT;
+    if (kvT != 0u && hd > std::numeric_limits<size_t>::max() / kvT) {
+      throw Error(ErrorKind::Validation, "composed MKKV element count overflow");
+    }
+    const size_t layerElems = kvT * hd;
+    if (layerElems > MK_MAX_PAGE_BYTES / (2u * sizeof(float))) {
+      throw Error(ErrorKind::Validation,
+                  "composed MKKV expanded FP32 K+V bytes exceed 256 MiB ceiling");
+    }
+    const size_t layerBytes = layerElems * 2u * sizeof(float);
+    if (layerBytes > MK_MAX_PAGE_BYTES - aggExpandedBytes) {
+      throw Error(ErrorKind::Validation,
+                  "composed MKKV expanded FP32 K+V bytes exceed 256 MiB ceiling");
+    }
+    aggExpandedBytes += layerBytes;
+  }
   plan.layers.reserve(nLayers);
   for (uint16_t li = 0; li < nLayers; ++li) {
     const mk_mkkv_layer_view_t &meta = decoded[0].page.layers[li];
@@ -1415,8 +1504,8 @@ HydratedPrefix hydrateMkkv(const Policy &policy,
         rp.rope_base = target.globalRopeBase;
         rp.freq_scale = 1.0;
         rp.has_k_norm_after_rope = target.hasKNormAfterRope ? 1 : 0;
-        const mk_status_t rst =
-            mk_rope_rebase_keys_f32(kThd.data(), size_t{pg.n_tokens} * nKv, deltas[pi], &rp);
+        const mk_status_t rst = mk_rope_rebase_keys_f32_checked(
+            kThd.data(), kThd.size(), size_t{pg.n_tokens} * nKv, deltas[pi], &rp);
         if (rst != MK_OK) throwMkError(rst, "MKKV FP64 RoPE rebasing failed");
       }
       transposeThdIntoHtd(kThd, outLayer.kHtd, pg.n_tokens, totalT, tWrite, nKv, hd);
@@ -1994,6 +2083,9 @@ void CascadeChspHydration::scrub() noexcept {
 }
 
 std::string escapeStandardCacheSalt(std::string_view salt) {
+  if (salt.find('\0') != std::string_view::npos) {
+    throw Error(ErrorKind::Security, "cache_salt must not contain NUL bytes");
+  }
   constexpr std::string_view kReserved = "mongrelkv:";
   if (salt.size() >= kReserved.size()) {
     bool match = true;

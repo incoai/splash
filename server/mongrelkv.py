@@ -887,20 +887,74 @@ def reject_thinking_with_mongrel_kv(body: dict[str, Any]) -> None:
             "preserve_thinking must be false or omitted when using MongrelKV injection",
             "invalid_mongrel_kv_request",
         )
-    budget = body.get("thinking_token_budget")
-    if budget is not None:
-        if isinstance(budget, bool) or not isinstance(budget, int) or budget != 0:
+    for budget_field in (
+        "thinking_token_budget",
+        "thinking_budget",
+        "max_thinking_tokens",
+        "reasoning_budget",
+        "budget_tokens",
+    ):
+        budget = body.get(budget_field)
+        if budget is not None:
+            if isinstance(budget, bool) or not isinstance(budget, int) or budget != 0:
+                raise APIError(
+                    400,
+                    f"{budget_field} must be 0 or omitted when using MongrelKV injection",
+                    "invalid_mongrel_kv_request",
+                )
+    for effort_field in ("reasoning_effort", "effort"):
+        effort = body.get(effort_field)
+        if effort is not None:
+            if not isinstance(effort, str) or effort.strip().lower() not in ("none", "off"):
+                raise APIError(
+                    400,
+                    f"{effort_field} other than 'none' cannot be combined with MongrelKV injection",
+                    "invalid_mongrel_kv_request",
+                )
+    thinking_obj = body.get("thinking")
+    if thinking_obj is not None:
+        if (
+            not isinstance(thinking_obj, dict)
+            or str(thinking_obj.get("type") or "").strip().lower() != "disabled"
+        ):
             raise APIError(
                 400,
-                "thinking_token_budget must be 0 or omitted when using MongrelKV injection",
+                "thinking must be disabled when using MongrelKV injection",
                 "invalid_mongrel_kv_request",
             )
-    effort = body.get("reasoning_effort")
-    if effort is not None:
-        if not isinstance(effort, str) or effort.strip().lower() not in ("none", "off"):
+    reasoning_obj = body.get("reasoning")
+    if reasoning_obj is not None:
+        if not isinstance(reasoning_obj, dict):
             raise APIError(
                 400,
-                "reasoning_effort other than 'none' cannot be combined with MongrelKV injection",
+                "reasoning must be an object when provided with MongrelKV injection",
+                "invalid_mongrel_kv_request",
+            )
+        r_enabled = reasoning_obj.get("enabled")
+        if r_enabled is not None and r_enabled is not False:
+            raise APIError(
+                400,
+                "reasoning.enabled must be false when using MongrelKV injection",
+                "invalid_mongrel_kv_request",
+            )
+        r_effort = reasoning_obj.get("effort")
+        if r_effort is not None and (
+            not isinstance(r_effort, str) or r_effort.strip().lower() not in ("none", "off")
+        ):
+            raise APIError(
+                400,
+                "reasoning.effort other than 'none' cannot be combined with MongrelKV injection",
+                "invalid_mongrel_kv_request",
+            )
+    output_cfg = body.get("output_config")
+    if isinstance(output_cfg, dict):
+        o_effort = output_cfg.get("effort")
+        if o_effort is not None and (
+            not isinstance(o_effort, str) or o_effort.strip().lower() not in ("none", "off")
+        ):
+            raise APIError(
+                400,
+                "output_config.effort other than 'none' cannot be combined with MongrelKV injection",
                 "invalid_mongrel_kv_request",
             )
     kwargs = body.get("chat_template_kwargs")
@@ -1524,6 +1578,17 @@ def prepare_mongrel_kv_prefix(
                     "MKKV composed end position exceeds server context window",
                     "invalid_mongrel_kv_page",
                 )
+
+        agg_expanded_bytes = sum(
+            2 * total_tokens * common_heads * layer.head_dim * 4
+            for layer in first_page.layers
+        )
+        if agg_expanded_bytes > mk.MAX_MONGREL_KV_BLOB_BYTES:
+            raise APIError(
+                400,
+                "composed MKKV expanded FP32 K+V bytes exceed 256 MiB ceiling",
+                "invalid_mongrel_kv_page",
+            )
 
         populated_ids = {layer.layer_id for layer in first_page.layers}
         unpop_swa = tuple(

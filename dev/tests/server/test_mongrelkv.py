@@ -707,6 +707,7 @@ class MongrelKvConformanceAndSecurityTests(unittest.TestCase):
             fe_live.default_reasoning_effort = "high"
             fe_live.default_thinking_token_budget = None
             fe_live.sampling_defaults = {}
+            fe_live.chat_format = SimpleNamespace(think_header_ids=())
             fe_live.backend = SimpleNamespace(
                 runtime=SimpleNamespace(
                     capabilities=SimpleNamespace(max_context_tokens=262144)
@@ -739,7 +740,6 @@ class MongrelKvConformanceAndSecurityTests(unittest.TestCase):
             )
             with (
                 mock.patch.object(fe_live, "_prepare_prompt", return_value=fake_prompt),
-                mock.patch.object(fe_live, "_reasoning_off", return_value=None),
                 mock.patch.object(fe_live, "_render_prompt", return_value=fake_rendered),
                 self.assertRaises(APIError) as ctx,
             ):
@@ -1090,6 +1090,24 @@ class MongrelKvConformanceAndSecurityTests(unittest.TestCase):
                     max_context_tokens=131072,
                 )
             self.assertEqual(ctx.exception.code, "unsupported_mongrel_kv_architecture")
+
+            # Direct thinking/reasoning/output_config/budget fields fail closed on Chat bodies.
+            for extra_thinking in (
+                {"thinking": {"type": "enabled", "budget_tokens": 512}},
+                {"reasoning": {"effort": "high"}},
+                {"output_config": {"effort": "medium"}},
+                {"budget_tokens": 256},
+            ):
+                bad_body = {**self._base_chat_body("muse.mkkv"), **extra_thinking}
+                with self.assertRaises(APIError) as ctx:
+                    mongrelkv.prepare_mongrel_kv_prefix(
+                        muse_cfg,
+                        bad_body,
+                        family_name="Muse-Glimmer-1.5-30B",
+                        max_context_tokens=1048576,
+                    )
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertEqual(ctx.exception.code, "invalid_mongrel_kv_request")
 
 
 if __name__ == "__main__":

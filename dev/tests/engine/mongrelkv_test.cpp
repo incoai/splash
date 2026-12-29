@@ -1171,6 +1171,8 @@ void testDFlash2PrefixGuardPoolAndIsolation(const std::filesystem::path &conf,
   const std::vector<std::string> badShas{std::string("aa\0bb", 5)};
   CHECK_THROWS_KIND(computeIsolationToken("tenant-a", badShas, "sys1", "fp1", 0u),
                     ErrorKind::Security);
+  CHECK_THROWS_KIND(escapeStandardCacheSalt(std::string_view("bad\0salt", 8)),
+                    ErrorKind::Security);
 
   const auto tA = computeIsolationToken("tenant-a", shas, "sys1", "fp1", 0u);
   const auto tB = computeIsolationToken("tenant-b", shas, "sys1", "fp1", 0u);
