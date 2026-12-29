@@ -197,7 +197,7 @@ struct LoopFixture {
   // freezes the clock for good, where the native loop would poll without
   // blocking until real time reaches the next instant a tick acts on
   // (FdTransport). engine-sim's longest stand is 3 ticks.
-  void run(const std::function<bool()> &done, std::string_view what, uint32_t steps = 100'000) {
+  void run(std::string_view what, const std::function<bool()> &done, uint32_t steps = 100'000) {
     constexpr uint32_t kStandingTicks = 1'000;
     uint32_t standing = 0;
     for (uint32_t step = 0; step < steps && !done(); ++step) {

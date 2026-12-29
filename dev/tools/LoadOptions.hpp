@@ -7,23 +7,27 @@
 // memory plan gives the parts they leave to it (decode-profile's and
 // teacher-logits').
 
+#include "AwakeClock.hpp"
+#include "Supervision.hpp"
+#include "engine/MemoryGovernor.hpp"
 #include "engine/MemoryPlan.hpp"
-#include "engine/StreamedMemoryPlan.hpp"
+#include "engine/RuntimeResources.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
-#include "model/RuntimeArenas.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 
 namespace splash::tools {
 
@@ -90,7 +94,7 @@ struct StreamedSettings final {
     throw std::invalid_argument(std::string(option) + " takes " + (planned ? "auto, off or " : "") +
                                 "a size such as " + (experts ? "16G" : "2G"));
   if (experts)
-    options.expertMemoryBytes = options.expertFloorBytes = bytes;
+    options.expertMemoryBytes = bytes;
   else
     options.streamedTableBytes = bytes;
   if (planned)
@@ -117,9 +121,50 @@ struct StreamedSettings final {
          std::min(options.streamedTableBytes, streamable.tableBytes);
 }
 
+// Ends the tool at any later Metal operation that finds macOS short of memory: a Mac with nearly all of it wired panics.
+inline void guardHostMemory(metal::MetalBackend &backend) {
+  const auto shortfall = [reserveBytes = engine::EngineMemoryPolicy::hostAvailableReserveBytes(
+                              backend.capabilities().physicalMemoryBytes)](uint64_t bytes = 0) {
+    return engine::hostShortfall(engine::queryHostMemory(), reserveBytes,
+                                 engine::querySystemMemoryPressure().value_or(engine::MemoryPressure::Critical), bytes);
+  };
+  // The memory of a process that has just exited can come back a moment later.
+  const auto deadline = AwakeClock::now() + supervision::kStartRetryWindow;
+  while (shortfall() && AwakeClock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  backend.setOperationGuard([shortfall](uint64_t bytes) {
+    if (const std::optional<std::string> why = shortfall(bytes))
+      throw metal::MetalBackendError("stopped to leave macOS its memory: " + *why);
+  });
+}
+
+// Loads the model in `root` under guardHostMemory, refusing weights past the automatic memory budget of a start.
+[[nodiscard]] inline model::LoadedModel loadModel(metal::MetalBackend &backend, const std::filesystem::path &root,
+                                                  const model::ModelDescriptor &descriptor,
+                                                  const model::ModelLoadOptions &options) {
+  const DeviceCapabilities &device = backend.capabilities();
+  const uint64_t bytes = weightBytes(root, descriptor, options);
+  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
+                                                                     device.physicalMemoryBytes);
+  if (bytes > budget)
+    throw std::runtime_error("the weights need " + std::to_string(bytes / engine::kMiB) +
+                             " MiB, and the Metal memory budget is " + std::to_string(budget / engine::kMiB) +
+                             " MiB; --expert-memory SIZE streams a MoE target's routed experts and "
+                             "--ple-memory SIZE a Qwen3.8-Flash-Next target's PLE table");
+  guardHostMemory(backend);
+  return model::loadModel(backend, root, descriptor, options);
+}
+
+// Loads the vision tower that a load with streamed experts left out, into the memory their store held for it.
+inline void loadVision(const model::LoadedModel &model,
+                       const metal::AllocationAdmission &admit = metal::admittedWithin) {
+  if (model.images->deferredBytes() && !(model.expertStore()->returnLoan(admit) && model.images->loadDeferred(admit)))
+    throw std::runtime_error("the vision tower did not load");
+}
+
 // The stores of the parts of the model in `root` that `settings` leaves to
 // splash serve's memory plan (auto, its default), as the plan sizes them
-// (engine::planStreamedMemory): for a start of `lanes` lanes on `backend`
+// (engine::planStreamedMemory): for a start of `options`' lanes on `backend`
 // with `operators`' plans, KV of `kvFormat` and states of `stateFormat`, at
 // the automatic context, without an SSD cache or the Neural Engine split,
 // under --max-memory `maximumMemoryBytes`, zero for none, beside the parts
@@ -131,61 +176,40 @@ struct StreamedSettings final {
 // plan cannot hold the model, with why.
 inline void planStreamedParts(metal::MetalBackend &backend, const std::filesystem::path &root,
                               const model::ModelDescriptor &descriptor, const ops::ExecutionPlans &operators,
-                              kv::Format kvFormat, ops::GdnStateFormat stateFormat, uint32_t lanes,
+                              kv::Format kvFormat, ops::GdnStateFormat stateFormat,
                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
                               model::ModelLoadOptions &options) {
   using Mode = engine::StreamedSetting::Mode;
   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
     return;
-  const model::StreamableWeights streamable = model::streamableWeights(
-      root, descriptor,
-      {.streamExperts = true, .streamTable = settings.table.mode != Mode::Off, .weights = options.weights});
-  if ((settings.experts.mode != Mode::Auto || !streamable.expertBytes) &&
-      (settings.table.mode != Mode::Auto || !streamable.tableBytes))
+  engine::RuntimeResourcesConfig config;
+  config.modelRoot = root;
+  config.model = descriptor;
+  config.kvFormat = kvFormat;
+  config.stateFormat = stateFormat;
+  config.maximumMemoryBytes = maximumMemoryBytes;
+  config.expertMemory = settings.experts;
+  config.pleMemory = settings.table;
+  config.weights = options.weights;
+  config.verifyRows = options.verifyRows;
+  config.lanes = options.lanes;
+  const engine::ModelFiles files = engine::readModelFiles(backend, config, options.readers);
+  if ((settings.experts.mode != Mode::Auto || !files.weights.expertBytes) &&
+      (settings.table.mode != Mode::Auto || !files.weights.tableBytes))
     return;
-  kv::Layout kvLayout = descriptor.targetKvLayout;
-  kvLayout.format = kvFormat;
-  model::CompositeStateLayout states = descriptor.stateLayout;
-  states.target.format = stateFormat;
-  states.target.cachedCodes = true;
-  // The arenas by what streams, from the geometry the target's files give,
-  // its table streaming through its smallest row cache.
-  const model::QwenTargetGeometry target = model::plannedTargetGeometry(
-      backend, root, descriptor, streamable.tableBytes ? streamable.tableMinimumBytes : 0, options.readers,
-      options.weights);
-  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(0);
-  std::array<std::array<uint64_t, 2>, 2> arenaBytes{};
-  for (const bool table : {false, true})
-    for (const bool experts : {false, true}) {
-      const model::ModelMemoryPlan arenas = model::plannedRuntimeMemory(
-          descriptor, target, operators, kvFormat, stateFormat,
-          {.experts = experts && streamable.expertBytes, .tableRowBytes = table ? streamable.tableRowBytes : 0},
-          lanes, sharded);
-      arenaBytes[experts][table] =
-          arenas.sharedPrefillPlannedAllocatedBytes + arenas.sharedDecodePlannedAllocatedBytes;
-    }
-  const DeviceCapabilities &device = backend.capabilities();
   const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
-      {.hardBudgetBytes = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
-                                                                      maximumMemoryBytes, device.physicalMemoryBytes),
-       .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes,
-       .arenaBytes = arenaBytes,
-       .laneStateBytes = states.laneBytes(),
-       .kvLayout = kvLayout,
-       .windowTokens = descriptor.capabilities.maximumContextTokens,
-       .experts = {streamable.expertBytes, streamable.expertMinimumBytes, settings.experts},
-       .table = {streamable.tableBytes, streamable.tableMinimumBytes, settings.table},
-       .tableShareBytes = streamable.tableShareBytes,
-       .sparseKv = descriptor.capabilities.sparseKv,
-       .cachedStateBytes = states.cachedBytes(),
-       .groupPages = model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens,
-       .lanes = lanes});
+      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, 0, options.lanes));
   if (!planned.plan)
     throw std::runtime_error("the memory plan cannot hold " + descriptor.name + ": " + planned.error);
   if (settings.experts.mode == Mode::Auto)
-    options.expertMemoryBytes = options.expertFloorBytes = planned.plan->expertBytes;
+    options.expertMemoryBytes = planned.plan->expertBytes;
   if (settings.table.mode == Mode::Auto)
     options.streamedTableBytes = planned.plan->tableBytes;
+}
+
+// Whether a group's experts run in pairs of chunks where the plan has room (model::ModelMemoryPlan::joinExperts).
+inline bool servedJoinsExperts(const ops::ExecutionPlans &operators) {
+  return operators.calibration().matmulLanes == ops::MatmulLanes::Quads;
 }
 
 } // namespace splash::tools

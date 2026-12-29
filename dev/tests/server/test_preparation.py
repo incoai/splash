@@ -1,5 +1,4 @@
 import base64
-import json
 import threading
 import time
 import unittest
@@ -21,11 +20,11 @@ from dev.tests.server_fixtures import (
 from server import documents
 from server import server as api
 from server.lru import LRUCache
+from server.output import Counts
 
 
 class BlockingTokenizer(FakeTokenizer):
-    """Holds each render until released, once armed after its chat template
-    was probed."""
+    """Holds each render until released, once armed."""
 
     def __init__(self):
         super().__init__()
@@ -71,17 +70,12 @@ class WatchedLock:
 
 class PreparationTests(HarnessTestCase):
     def test_a_request_waits_for_the_pdf_worker_without_a_preparation_slot(self):
-        # One worker renders PDFs. A request that waits for it, while another
-        # PDF renders, gives its preparation slot back, so the only slot
-        # prepares other requests meanwhile, and takes it again to finish; a
-        # request whose PDF fails to render ends without one.
+        # The only slot prepares other requests meanwhile.
         app = make_frontend(
             ImagePadTokenizer(),
-            SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
-            "test-model",
-            65536,
-            10,
-            1,
+            SimpleNamespace(status=lambda: {}, thinking_counts=Counts()),
+            max_context=65536,
+            capacity=1,
             vision=True,
         )
         idle = {"preparation_capacity": 1, "active": 0, "waiting": 0}
@@ -135,11 +129,9 @@ class PreparationTests(HarnessTestCase):
         tokenizer = BlockingTokenizer()
         app = make_frontend(
             tokenizer,
-            SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
-            "test-model",
-            32768,
-            2.0,
-            2,
+            SimpleNamespace(status=lambda: {}, thinking_counts=Counts()),
+            max_context=32768,
+            request_timeout=2.0,
             vision=True,
         )
         tokenizer.armed = True
@@ -177,9 +169,7 @@ class PreparationTests(HarnessTestCase):
         self.assertEqual(tokenizer.maximum_active, 2)
 
     def test_preparation_consumes_original_deadline_and_releases_slots(self):
-        app = make_frontend(
-            FakeTokenizer(), None, "test-model", 128, 10, 1, vision=True
-        )
+        app = make_frontend(FakeTokenizer(), max_context=128, capacity=1, vision=True)
         for elapsed in (0.25, 5):
             clock = [100.0]
 
@@ -213,9 +203,7 @@ class PreparationTests(HarnessTestCase):
                 app.preparation_slots.release()
 
     def test_preparation_queue_respects_request_timeout(self):
-        app = make_frontend(
-            FakeTokenizer(), None, "test-model", 128, 10, 1, vision=True
-        )
+        app = make_frontend(FakeTokenizer(), max_context=128, capacity=1, vision=True)
         app.tokenizer.templates.clear()
         app.preparation_slots.acquire()
         try:
@@ -231,9 +219,7 @@ class PreparationTests(HarnessTestCase):
             app.preparation_slots.release()
 
     def test_expired_preparation_skips_later_stages(self):
-        app = make_frontend(
-            FakeTokenizer(), None, "test-model", 128, 10, 1, vision=True
-        )
+        app = make_frontend(FakeTokenizer(), max_context=128, capacity=1, vision=True)
         for stage in ("grammar", "images"):
             clock = [100.0]
 
@@ -289,10 +275,9 @@ class PreparationTests(HarnessTestCase):
                 self.subTest(path=path),
                 mock.patch.object(api.FrontendHandler, "_read_json_body", read_body),
             ):
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 504, payload)
+                payload = harness.post(path, body, status=504)
                 self.assertEqual(
-                    json.loads(payload)["error"]["type"],
+                    payload["error"]["type"],
                     "timeout_error"
                     if path.startswith("/v1/messages")
                     else "server_error",

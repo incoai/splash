@@ -1,7 +1,5 @@
-"""POST /v1/memory/release over HTTP: a request takes no fields, and the answer
-says whether the engine gave its weights back."""
+"""POST /v1/memory/release over HTTP."""
 
-import http.client
 import json
 import unittest
 from unittest import mock
@@ -11,12 +9,9 @@ from dev.tests.server_fixtures import RELEASED_WEIGHTS, FakeRuntime, HarnessTest
 from server import runtime as engine_runtime
 from server import server as api
 
-# The weights section the engine answers a release request with when it keeps
-# the weights, in each case native_loop_weights_test.cpp checks it reports, and
-# the code and the words of the 409 that says why.
+# Each case native_loop_weights_test.cpp checks, with the 409's code and words.
 KEPT = {
-    # A restore leaves the weights released until its last image is back, and
-    # the Neural Engine split's program comes back a tick later.
+    # A restore keeps them released until its last image and the split are back.
     "restoring": (
         {**RELEASED_WEIGHTS, "restoring": True},
         "engine_busy",
@@ -38,9 +33,7 @@ KEPT = {
 class MemoryReleaseTests(HarnessTestCase):
     def post(self, harness, headers, data=None):
         """A POST of exactly these headers and bytes, and its status and body."""
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.putrequest("POST", "/v1/memory/release")
         for name, value in headers.items():
@@ -65,8 +58,7 @@ class MemoryReleaseTests(HarnessTestCase):
         self.assertEqual(runtime.release_calls, 3)
 
     def test_the_idle_release_off_does_not_stop_a_release(self):
-        # --idle-release off turns only the timer off: the engine releases on
-        # request, and the server answers its document as for any release.
+        # --idle-release off turns only the timer off.
         weights = {**RELEASED_WEIGHTS, "idle_release_seconds": None}
         runtime = FakeRuntime()
         runtime.release_event = native_peer.status_event(weights=weights)

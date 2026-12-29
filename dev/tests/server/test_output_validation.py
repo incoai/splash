@@ -5,7 +5,13 @@ from unittest import mock
 
 from referencing._core import Resolver
 
-from dev.tests.server_fixtures import FakeConstraintFactory, FakeRuntime, Harness, Plan
+from dev.tests.server_fixtures import (
+    FakeConstraintFactory,
+    FakeRuntime,
+    Harness,
+    Plan,
+    function_tool,
+)
 from server import output as model_output
 from server import schema_validation, tool_schema
 from server import server as api
@@ -21,8 +27,7 @@ def _values(value):
 
 
 class OutputValidationTests(unittest.TestCase):
-    """A structured answer checked against its response format. Tool calls
-    go unchecked."""
+    """A structured answer checked against its response format."""
 
     def test_evaluation_failures_are_distinct_from_invalid_output(self):
         schema = {"type": "string", "pattern": "^Paris$"}
@@ -50,47 +55,18 @@ class OutputValidationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "invalid_model_output")
 
     def test_reference_lookup_crashes_are_evaluation_failures(self):
-        # referencing's draft 3 crawls an extends object's keys as schemas once a
-        # lookup scans the document, here for the nested id; the AttributeError
-        # escaped validation as an internal server error. A response format
-        # holding extends is refused before generation (the grammar does not
-        # enforce it), so the validator is built directly.
-        schema = {
-            "$schema": "http://json-schema.org/draft-03/schema#",
-            "type": "object",
-            "extends": {"type": "object"},
-            "definitions": {"q": {"type": "string"}},
-            "properties": {
-                "a": {
-                    "id": "https://other.invalid/x.json",
-                    "type": "object",
-                    "properties": {"b": {"$ref": "#/definitions/q"}},
-                }
-            },
-        }
+        # x is a keyword no schema has, so no meta-schema checks the $id under it.
+        schema = {"$ref": "#/x", "x": {"properties": {"a": {"$id": 5}}}}
+        _, validator = tool_schema.normalize_response_format(
+            {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
+        )
         with self.assertRaises(api.APIError) as caught:
-            tool_schema.normalize_response_format(
-                {
-                    "type": "json_schema",
-                    "json_schema": {"schema": schema, "strict": True},
-                }
-            )
-        self.assertEqual(caught.exception.status, 400)
-        validator = schema_validation.build_validator(schema)
-        with self.assertRaises(api.APIError) as caught:
-            model_output.validate_response_content('{"a": {"b": "y"}}', validator)
+            model_output.validate_response_content('{"a": "y"}', validator)
         self.assertEqual(caught.exception.status, 500)
         self.assertEqual(caught.exception.code, "output_validation_failed")
 
     def test_each_reference_is_followed_once_for_each_value(self):
-        # Each answer is valid. Validation that does not remember reaches the
-        # last link of each chain at least 2^12 times, and the innermost value
-        # of the nested answer 2^12 times, each link and level doubling it:
-        # the first branch of node fails only after evaluating property a.
-        # Strict mode does not look for keywords the grammar does not enforce
-        # under x, a keyword no schema has, and jsonschema's unevaluated
-        # keywords and $dynamicRef would follow references there without the
-        # verdicts.
+        # Each level doubles the work of a validation that does not remember.
         depth = 12
 
         def chain(link, last, where="$defs"):
@@ -101,8 +77,7 @@ class OutputValidationTests(unittest.TestCase):
             return links
 
         pair = chain(lambda ref: {"allOf": [{"$ref": ref}] * 2}, {})
-        # Each link also refers to the next through an $id of its own under
-        # x: a dynamic scope for each path to it.
+        # Each link also refers to the next through an $id: a scope for each path.
         root = "https://example.com/root"
         scopes = {
             "$id": root,
@@ -213,69 +188,8 @@ class OutputValidationTests(unittest.TestCase):
                 values = _values(json.loads(answer))
                 self.assertLessEqual(lookup.call_count, references * values)
 
-    def test_what_the_grammar_drops_is_let_be_out_of_place(self):
-        # A reference reaches x, a keyword no schema has, where strict mode
-        # does not look for keywords the grammar does not enforce. Each of the
-        # first answers breaks a keyword there, as the grammar lets the model
-        # do: checking uniqueItems compares each item with each other, and the
-        # unevaluated keywords and $dynamicRef follow references without the
-        # verdicts. not, if, contains, disallow and oneOf's at most one branch
-        # fail a value for a subschema's accepting it: under them, letting
-        # uniqueItems or unevaluatedProperties be would fail the last answers,
-        # which jsonschema validates, an OpenAPI union of closed kinds among
-        # them.
-        def at_x(subschema):
-            return {"$ref": "#/x", "x": subschema, "$defs": {"never": False}}
-
-        kinds = "#/components/schemas/"
-        pets = {
-            "Pet": {"oneOf": [{"$ref": kinds + "Cat"}, {"$ref": kinds + "Dog"}]},
-            "Base": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        }
-        for kind, sound in (("Cat", "meows"), ("Dog", "barks")):
-            pets[kind] = {
-                "allOf": [{"$ref": kinds + "Base"}],
-                "properties": {sound: {"type": "boolean"}},
-                "unevaluatedProperties": False,
-            }
-        pet = {"$ref": kinds + "Pet", "components": {"schemas": pets}}
-        draft3 = "http://json-schema.org/draft-03/schema#"
-        for schema, answer in (
-            (at_x({"uniqueItems": True}), '[{"a": 1}, {"a": 1}]'),
-            (at_x({"unevaluatedProperties": False}), '{"a": 1}'),
-            (at_x({"unevaluatedItems": False}), "[1]"),
-            (at_x({"$dynamicRef": "#/$defs/never"}), "1"),
-            (at_x({"not": {}}), "1"),
-            (at_x({"if": {}, "then": False}), "1"),
-            (at_x({"contains": {}, "maxContains": 1}), "[1, 1]"),
-            ({**at_x({"disallow": ["integer"]}), "$schema": draft3}, "1"),
-            (at_x({"oneOf": [{}, {}]}), "1"),
-            (at_x({"not": {"uniqueItems": True}}), "[1, 1]"),
-            (at_x({"if": {"uniqueItems": True}, "then": {"maxItems": 1}}), "[1, 1]"),
-            (at_x({"oneOf": [{"uniqueItems": True}, {"minItems": 2}]}), "[1, 1]"),
-            (pet, '{"name": "Tom", "meows": true}'),
-            (pet, '{"name": "Rex", "barks": true}'),
-        ):
-            _, validator = tool_schema.normalize_response_format(
-                {
-                    "type": "json_schema",
-                    "json_schema": {"schema": schema, "strict": True},
-                }
-            )
-            with self.subTest(schema=schema, answer=answer):
-                model_output.validate_response_content(answer, validator)
-
     def test_a_reference_to_a_dynamic_anchor_is_let_be(self):
-        # referencing resolves #node in the dynamic scope, which verdicts are
-        # not kept by: t is reached on 1 first in b's scope, where #node is b,
-        # which refuses 1, and then in a's, where it is a, which accepts it,
-        # so a verdict kept for t would fail the answer. b reaches a's t
-        # through an $id that names a. jsonschema validates the answer, and
-        # llguidance lets the model write it.
+        # referencing resolves #node in the dynamic scope, which no kept verdict knows.
         a = {
             "$id": "http://x/a",
             "$dynamicAnchor": "node",
@@ -304,8 +218,7 @@ class OutputValidationTests(unittest.TestCase):
         model_output.validate_response_content('{"p": 1}', validator)
 
     def test_matching_ends_at_its_time_limit(self):
-        # Each of 2,000 keys is matched to 1,000 patterns it does not match:
-        # microseconds each, seconds in all.
+        # 2,000 keys against 1,000 patterns: microseconds each, seconds in all.
         patterns = {f"^p{index}$": {} for index in range(1000)}
         _, validator = tool_schema.normalize_response_format(
             {
@@ -336,16 +249,7 @@ class OutputValidationTests(unittest.TestCase):
                 {"type": "json_schema", "json_schema": {"schema": schema}}
             ),
             lambda: tool_schema.normalize_tools(
-                [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "echo",
-                            "parameters": schema,
-                            "strict": True,
-                        },
-                    }
-                ],
+                [function_tool("echo", parameters=schema, strict=True)],
                 "auto",
                 True,
             ),

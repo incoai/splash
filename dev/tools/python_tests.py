@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Python tests a module to a process, several processes at a time.
-
-Run as ``python dev/tools/python_tests.py --jobs N [--start DIR] [--pattern
-GLOB]`` from the checkout's root, which make test-python does when
-PYTHON_TEST_JOBS is above 1. It finds the modules unittest's discovery would
-(``-s DIR -t . -p GLOB``: the files the pattern matches, in DIR and its
-packages), runs each as ``python -m unittest MODULE``, the largest first, N at
-a time, and prints a passing module's count and time on one line and a failing
-module's whole output. It fails when a module does. The modules share nothing
-but the checkout, as under discovery, where they run in one process one after
-another.
-"""
+"""Run the Python tests a module to a process, several processes at a time."""
 
 import argparse
 import os
@@ -29,8 +18,7 @@ OUTCOME = re.compile(r"^(?:OK|FAILED)(?: \((.*)\))?$", re.MULTILINE)
 
 
 def modules(start: Path, pattern: str) -> list[Path]:
-    """The files discovery imports as test modules: those the pattern
-    matches in the start directory and in each package below it."""
+    """The files unittest's discovery would import as test modules."""
     found = []
     for directory, subdirectories, files in os.walk(start):
         here = Path(directory)
@@ -50,8 +38,7 @@ def module_name(path: Path) -> str:
 
 
 def counts(output: str) -> dict[str, int]:
-    """The tests a module ran and its failures, errors and skips, from
-    unittest's summary."""
+    """A module's tests, failures, errors and skips, from unittest's summary."""
     result = {"tests": sum(int(each) for each in RAN.findall(output))}
     for details in OUTCOME.findall(output):
         for item in filter(None, details.split(", ")):

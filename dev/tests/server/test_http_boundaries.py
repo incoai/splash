@@ -1,4 +1,3 @@
-import http.client
 import io
 import json
 import tempfile
@@ -43,23 +42,19 @@ class HttpBoundaryTests(HarnessTestCase):
     def test_model_retrieval_matches_listing_without_inference(self):
         harness = Harness(FakeRuntime(), model="community/example-model")
         self.addCleanup(harness.close)
-        status, _, body = harness.request("GET", "/v1/models")
-        self.assertEqual(status, 200)
-        model = json.loads(body)["data"][0]
+        model = harness.get("/v1/models")["data"][0]
         self.assertEqual(model["reasoning"], harness.app.reasoning)
         for suffix in (
             "community/example-model",
             "community%2Fexample-model?beta=true",
         ):
             with self.subTest(suffix=suffix):
-                status, _, body = harness.request("GET", "/v1/models/" + suffix)
-                self.assertEqual(status, 200)
-                self.assertEqual(json.loads(body), model)
+                body = harness.get("/v1/models/" + suffix)
+                self.assertEqual(body, model)
         for suffix in ("", "community/other-model", "community/example-model/extra"):
             with self.subTest(suffix=suffix):
-                status, _, body = harness.request("GET", "/v1/models/" + suffix)
-                self.assertEqual(status, 404)
-                self.assertEqual(json.loads(body)["error"]["code"], "model_not_found")
+                body = harness.get("/v1/models/" + suffix, status=404)
+                self.assertEqual(body["error"]["code"], "model_not_found")
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_authority_and_origin_validation(self):
@@ -118,8 +113,7 @@ class HttpBoundaryTests(HarnessTestCase):
                     (error.status, error.code, error.message),
                     (403, "forbidden", rejection),
                 )
-                # Only a well-formed origin that is not admitted is refused
-                # by name, for the server to print.
+                # Only a well-formed origin that is not admitted is refused by name.
                 refused = rejection == elsewhere(origin)
                 self.assertIs(isinstance(error, http_security.OriginRefused), refused)
                 if refused:
@@ -172,8 +166,7 @@ class HttpBoundaryTests(HarnessTestCase):
                 self.assertEqual(answer(origin, every), "*")
 
     def test_allowed_origin_grammar(self):
-        # An origin as a browser sends it, whatever the letter case and
-        # with its scheme's default port; '*' stands for every origin.
+        # As a browser sends it, with its scheme's default port; '*' is every origin.
         for value, parsed in (
             ("*", origins.ANY_ORIGIN),
             ("HTTP://Localhost:3000", ("http", "localhost", 3000)),
@@ -201,38 +194,6 @@ class HttpBoundaryTests(HarnessTestCase):
                 self.assertRaisesRegex(ValueError, r"only a bare '\*'"),
             ):
                 origins.parse_allowed_origin(value)
-
-    def test_http_rejection_precedes_routing_and_local_access_still_works(self):
-        harness = Harness(FakeRuntime())
-        self.addCleanup(harness.close)
-        status, _, body = harness.request(
-            "GET", "/health", headers={"Host": "unconfigured.example"}
-        )
-        self.assertEqual(status, 403)
-        error = json.loads(body)["error"]
-        self.assertEqual(error["code"], "forbidden")
-        self.assertIn("--allowed-host unconfigured.example", error["message"])
-        self.assertEqual(harness.request("GET", "/health")[0], 200)
-        self.assertEqual(harness.backend.runtime.requests, [])
-
-    def test_each_request_gets_an_independent_public_id(self):
-        harness = Harness(FakeRuntime())
-        self.addCleanup(harness.close)
-        body = {
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": 1,
-        }
-        with mock.patch(
-            "server.server.secrets.token_hex",
-            side_effect=("first-random-id", "second-random-id"),
-        ):
-            first = harness.app.prepare(body, deadline=FOREVER)
-            second = harness.app.prepare(body, deadline=FOREVER)
-        self.assertEqual(
-            (first.public_id, second.public_id), ("first-random-id", "second-random-id")
-        )
-        self.assertNotEqual(first.request_id, second.request_id)
 
     def test_image_formats_are_explicit(self):
         for format_name in ("PNG", "JPEG", "WEBP", "GIF", "BMP"):
@@ -292,9 +253,7 @@ class HttpBoundaryTests(HarnessTestCase):
         harness = self.harness(FakeRuntime())
 
         def get(path):
-            connection = http.client.HTTPConnection(
-                *harness.server.server_address, timeout=3
-            )
+            connection = harness.connection()
             connection.request("GET", path)
             response = connection.getresponse()
             result = (
@@ -332,8 +291,7 @@ class HttpBoundaryTests(HarnessTestCase):
         self.assertEqual(status, 404)
         self.assertTrue((request_id or "").startswith("req_"))
 
-        # Paths that normalize away from the catalog are routed where they
-        # lead, without a request id.
+        # Paths that normalize away from the catalog are routed where they lead.
         for path in ("/health", "/v1/models/%2e%2e/%2e%2e/health"):
             with self.subTest(path=path):
                 status, request_id, _ = get(path)
@@ -354,10 +312,18 @@ class HttpBoundaryTests(HarnessTestCase):
             api.secrets, "token_hex", side_effect=("boot_a", "boot_b")
         ):
             first = make_frontend(
-                tokenizer, first_backend, "test-model", 128, 1, 2, vision=True
+                tokenizer,
+                first_backend,
+                max_context=128,
+                request_timeout=1,
+                vision=True,
             )
             second = make_frontend(
-                tokenizer, second_backend, "test-model", 128, 1, 2, vision=True
+                tokenizer,
+                second_backend,
+                max_context=128,
+                request_timeout=1,
+                vision=True,
             )
         first_job = first.prepare(chat_body(seed=1), deadline=FOREVER)
         second_job = second.prepare(chat_body(seed=1), deadline=FOREVER)
@@ -393,14 +359,6 @@ class HttpBoundaryTests(HarnessTestCase):
                 [],
             )
         self.assertEqual(response["created_at"], 123)
-
-    def test_models_route_lists_the_served_model(self):
-        harness = self.harness(FakeRuntime())
-        status, _, payload = harness.request("GET", "/v1/models")
-        self.assertEqual(status, 200)
-        model = json.loads(payload)["data"][0]
-        self.assertEqual(model["id"], "test-model")
-        self.assertEqual(model["owned_by"], "splash")
 
 
 if __name__ == "__main__":

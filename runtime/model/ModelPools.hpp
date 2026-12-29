@@ -1,12 +1,6 @@
 #pragma once
 
-// The model's memories that follow the engine's (model::ElasticPool), over
-// the mechanisms that hold them: the store of streamed experts (ExpertStore),
-// the hot block cache of spilled K/V (KvBlockCache) and the SSD cache's state
-// staging (QwenStateStorage). The runtime's own,
-// the history's staging, the vision arena and the image embeddings, are
-// Runtime::Impl's (Runtime::pools). An adapter only calls its mechanism's
-// functions: none changes how the mechanism holds or gives back its memory.
+// Adapters that expose the model's elastic memories to the engine as ElasticPools.
 
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStore.hpp"
@@ -18,8 +12,7 @@
 
 namespace splash::model {
 
-// Gives units back with `releaseOne`, which returns a unit's bytes or zero
-// once it has none to give, until their bytes reach `bytes`; returns them.
+// Calls `releaseOne`, which returns a unit's bytes or 0 when none is left, until `bytes` are released.
 template <class ReleaseOne> uint64_t releaseUnits(uint64_t bytes, ReleaseOne releaseOne) {
   uint64_t released = 0;
   while (released < bytes) {
@@ -30,12 +23,7 @@ template <class ReleaseOne> uint64_t releaseUnits(uint64_t bytes, ReleaseOne rel
   return released;
 }
 
-// The store of streamed experts. Its floor chunks, staging and tables are
-// its floor; a unit is an elastic chunk, the last live one of the size with
-// the most above its floor going first (ExpertStore::releaseAboveFloor), all
-// of them in one compaction per size when the bytes asked reach them
-// (releaseToFloor), and the next one of the size with the least above its
-// floor coming back (growTowardCap). Released while idle, it holds nothing.
+// The store of streamed experts. A unit is an elastic chunk. Released while idle, it holds nothing, not even its floor.
 class ExpertStorePool final : public ElasticPool {
 public:
   explicit ExpertStorePool(ExpertStore &store) noexcept : store_(store) {}
@@ -46,13 +34,12 @@ public:
             .floorBytes = stats.liveBytes ? stats.floorBytes : 0,
             .currentBytes = stats.liveBytes,
             .capBytes = stats.capBytes,
-            .releaseUnitBytes = stats.releaseUnitBytes,
+            .releaseUnitBytes = stats.releaseUnits.empty() ? 0 : stats.releaseUnits.front(),
             .releaseUnits = stats.releaseUnits,
-            .growUnitBytes = stats.growUnitBytes};
+            .growUnitBytes = stats.growUnitBytes,
+            .lent = stats.lent};
   }
   uint64_t release(uint64_t bytes) override {
-    const ExpertStoreStats stats = store_.stats();
-    if (stats.liveBytes && bytes >= stats.liveBytes - stats.floorBytes) return store_.releaseToFloor();
     return releaseUnits(bytes, [this] { return store_.releaseAboveFloor(); });
   }
   metal::AllocationResult grow(const metal::AllocationAdmission &admit) override {
@@ -63,13 +50,7 @@ private:
   ExpertStore &store_;
 };
 
-// The hot block cache of spilled K/V. The floors of the lanes that decode
-// over Index pages are its floor; a unit is an extent, given back above the
-// floors (KvBlockCache::releaseAboveFloor) and taken toward the planned
-// target while a lane holds a floor (growTowardTarget), which its floors may
-// take it past. With no lane reading above the floors (none holds one, or
-// the target is no more than the floor) its extents cost only their rebuild:
-// after the last Spill lane ends they are up to 1,755 MiB nothing reads.
+// The hot block cache of spilled K/V. A unit is an extent; the floor is that of the lanes decoding over Index pages.
 class HotBlocksPool final : public ElasticPool {
 public:
   explicit HotBlocksPool(KvBlockCache &cache) noexcept : cache_(cache) {}
@@ -96,9 +77,7 @@ private:
   KvBlockCache &cache_;
 };
 
-// The SSD cache's state staging (QwenStateStorage::stagingState): one unit,
-// held while the tier takes cache writes, which the engine gives back once
-// it takes none (its cap) and takes back once it takes them again.
+// The SSD cache's state staging: one unit, held only while the tier takes cache writes.
 class StateStagingPool final : public ElasticPool {
 public:
   explicit StateStagingPool(QwenStateStorage &states) noexcept : states_(states) {}

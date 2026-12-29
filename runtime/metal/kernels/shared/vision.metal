@@ -1,46 +1,25 @@
-// The Qwen3.5 vision tower's own kernels (ops/Vision.cpp): pixel patchify,
-// position and rope preparation, and 2D-rope QKV preparation into the
-// per-head layout the dense attention reads (shared/dense_attention.metal);
-// the tower's projections, LayerNorms and attention are the shared dense
-// operators. 256 threads (8 simdgroups) per threadgroup. Attention runs on
-// the native head dimension (72); token counts are padded to the 128-key
-// tile so K/V tiles read in full, with padded keys zeroed and masked by the
-// softmax.
-//
-// Token order everywhere is spatial-merge-block-major: each consecutive group
-// of four patches is one 2x2 spatial unit, so the merger reads contiguous
-// rows and the merged token index is row-major over the merged grid.
+// The Qwen3.5 vision tower's own kernels (ops/Vision.cpp). Tokens are in spatial-merge-block-major
+// order: each four consecutive patches are one 2x2 unit.
 
 #include "metal/abi/DenseAttention.h"
 #include "metal/abi/Vision.h"
+#include "metal/kernels/common/merge_blocks.h"
 #include <metal_stdlib>
 
 using namespace metal;
 
 constant ushort kVisionHeads = 16;
 constant ushort kVisionHeadDim = 72;
-// Q/K are stored padded as the dense attention reads them (80 dimensions).
+// Padded as the dense attention reads them.
 constant ushort kVisionQkDim = splash_dense_attention_padded(kVisionHeadDim);
 constant ushort kVisionHidden = 1152;
 constant ushort kVisionPatch = 16;
-constant ushort kVisionMerge = 2;
 constant ushort kVisionPatchDim = 1536;  // 3 channels x 2 temporal x 16 x 16
 constant ushort kVisionGridSide = 48;    // learned position table is 48 x 48
 constant float kVisionRopeTheta = 10000.0f;
 
-// Block-major (row, col) of one patch token.
-inline uint2 vision_patch_position(uint token, uint grid_width) {
-    uint blocks_w = grid_width / kVisionMerge;
-    uint block = token / (kVisionMerge * kVisionMerge);
-    uint inner = token % (kVisionMerge * kVisionMerge);
-    return uint2((block / blocks_w) * kVisionMerge + inner / kVisionMerge,
-                 (block % blocks_w) * kVisionMerge + inner % kVisionMerge);
-}
-
-// Patchify: uint8 RGB pixels (H, W, 3) -> bf16 patch rows (tokens, 1536) in
-// block-major token order with per-patch feature order (channel, temporal,
-// row, col). Normalization is mean 0.5 / std 0.5, and the single frame is
-// duplicated across the temporal patch dimension.
+// uint8 RGB (H, W, 3) to rows of (channel, temporal, row, col) features in [-1, 1], the one frame
+// repeated along the temporal dimension.
 
 kernel void vision_patchify(
     device const uchar *pixels [[buffer(0)]],
@@ -49,7 +28,7 @@ kernel void vision_patchify(
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
-    uint2 position = vision_patch_position(token, params.grid_width);
+    uint2 position = merge_block_position(token, params.grid_width);
     uint image_width = params.grid_width * kVisionPatch;
     device bfloat *row = patches + ulong(token) * kVisionPatchDim;
     for (uint feature = thread_index; feature < kVisionPatchDim;
@@ -65,10 +44,8 @@ kernel void vision_patchify(
     }
 }
 
-// Grid-derived inputs: the bilinear (align-corners) resample of the learned
-// 48x48 position table into the fp32 residual rows the patch embedding adds
-// to, and the 2D rope tables with 18 frequencies each for the row and column
-// coordinate, duplicated across both rotation halves.
+// The bilinear (align-corners) resample of the position table, and the 2D rope tables, 18
+// frequencies each for row and column, repeated across both rotation halves.
 
 inline void vision_bilinear_taps(uint index, uint size, thread uint *tap,
                                  thread float *weight) {
@@ -93,7 +70,7 @@ kernel void vision_prepare_positions(
     uint thread_index [[thread_index_in_threadgroup]])
 {
     device float *out = hidden + ulong(token) * kVisionHidden;
-    uint2 position = vision_patch_position(token, params.grid_width);
+    uint2 position = merge_block_position(token, params.grid_width);
     uint row_taps[2], col_taps[2];
     float row_weights[2], col_weights[2];
     vision_bilinear_taps(position.x, params.grid_height, row_taps, row_weights);
@@ -123,10 +100,8 @@ kernel void vision_prepare_positions(
     }
 }
 
-// QKV preparation: apply 2D rope to Q and K, scatter into per-head layouts.
-// Q, K: (heads, padded_tokens, 80); V: (heads, key_tile, 128, 72). Padded
-// tokens are written as zeros so full 128-key tiles are always readable and
-// hold finite values under the softmax mask.
+// Q, K: (heads, padded_tokens, 80); V: (heads, padded_tokens, 72). Padded tokens are zeros, finite
+// under the softmax mask.
 
 kernel void vision_qkv_prepare(
     device const bfloat *qkv [[buffer(0)]],
@@ -145,21 +120,18 @@ kernel void vision_qkv_prepare(
         qkv + ulong(token) * 3 * kVisionHeads * kVisionHeadDim;
     device const float *cos_row = rope_cos + ulong(token) * kVisionHeadDim;
     device const float *sin_row = rope_sin + ulong(token) * kVisionHeadDim;
-    uint key_tile = token / 128, within = token % 128;
-    uint tiles = params.padded_tokens / 128;
 
     for (uint index = thread_index;
          index < uint(kVisionHeads) * kVisionQkDim; index += 256) {
         uint head = index / kVisionQkDim;
         uint dim = index % kVisionQkDim;
-        ulong plane = (ulong(head) * params.padded_tokens + token) *
-            kVisionQkDim + dim;
+        ulong head_row = ulong(head) * params.padded_tokens + token;
+        ulong plane = head_row * kVisionQkDim + dim;
         if (!valid || dim >= kVisionHeadDim) {
             queries[plane] = bfloat(0.0f);
             keys[plane] = bfloat(0.0f);
             if (dim < kVisionHeadDim) {
-                values[(((ulong(head) * tiles + key_tile) * 128) + within) *
-                       kVisionHeadDim + dim] = bfloat(0.0f);
+                values[head_row * kVisionHeadDim + dim] = bfloat(0.0f);
             }
             continue;
         }
@@ -173,8 +145,7 @@ kernel void vision_qkv_prepare(
             sign * float(row[rotated]) * sin_value);
         keys[plane] = bfloat(float(row[kVisionHidden + base]) * cos_value +
             sign * float(row[kVisionHidden + rotated]) * sin_value);
-        values[(((ulong(head) * tiles + key_tile) * 128) + within) *
-               kVisionHeadDim + dim] =
+        values[head_row * kVisionHeadDim + dim] =
             bfloat(float(row[2 * kVisionHidden + base]));
     }
 }

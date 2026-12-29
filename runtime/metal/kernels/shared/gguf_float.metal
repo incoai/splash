@@ -1,22 +1,15 @@
-// fp32 projections of the tensors kept as rows (ops/Linear.hpp float segments): the MoE router, in the format its
-// checkpoint holds it (a GGUF's F32, or BF16 as some store it; an MLX checkpoint's quantized rows), the QSA indexer's
-// query and key, which share their input and, on one tile, a dispatch, and, when a GGUF stores them as F32, the GDN
-// alpha/beta gates. out[r][n] = sum_k x[r][k] W[n][k] on simdgroup float 8x8 MMA with exact operands (bf16
-// activations widen to fp32, the weights as stored, BF16 ones widened, a quantized format's each the fp32 value its
-// decode gives), so a result differs from the fp64 product only by fp32 accumulation, and the rows of a BF16 or
-// quantized tensor give the outputs of the F32 tensor of their values bit for bit. The reference GGUF
-// implementation's Metal matrix multiply stages F32 weights as half above eight rows; no phase here rounds them.
+// fp32 projections out[r][n] = sum_k x[r][k] W[n][k] of the tensors kept as rows (ops/Linear.hpp float segments).
+// Operands are exact, bf16 and quantized ones widened to fp32, so only the accumulation rounds.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_embedding_formats.h"
+#include "metal/kernels/common/matmul_lanes.h"
 #include "metal/kernels/common/sgmatrix.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-// The weights' rows, one of K values per output column, of type W: float or bfloat, the F32 or BF16 values as stored,
-// or Native<F>, the native blocks of quantized format F (kernels/common/gguf_embedding_formats.h), each value the fp32
-// its decode gives, as the token gathers and the F32 values load-time widening writes have it.
+// W is float or bfloat, the values as stored, or Native<F>, the native blocks of quantized format F.
 template <typename F> struct Native {};
 template <typename W> struct FloatRows {
   static ulong bytes(uint K) { return ulong(K) * sizeof(W); }
@@ -24,20 +17,17 @@ template <typename W> struct FloatRows {
 template <typename F> struct FloatRows<Native<F>> {
   static ulong bytes(uint K) { return ulong(K / F::Weights) * F::Bytes; }
 };
-// The row of output column `column`.
 template <typename W> inline device const uchar *float_row(device const uchar *weights, uint column, uint K) {
   return weights + ulong(column) * FloatRows<W>::bytes(K);
 }
 
-// One projection of a dispatch (GgufFloatParams) and the column tile of a threadgroup within it: a dispatch's column
-// tiles are its projections' in projection order.
+// A dispatch's column tiles are its projections' in projection order.
 template <typename T> struct FloatProjection {
   device const uchar *weights;
   device T *output;
   uint output_size, out_stride, out_offset, tile;
 };
 static_assert(GGUF_FLOAT_PROJECTIONS == 2, "a dispatch binds two projections");
-// The projection of dispatch column tile `tile`, of `columns` columns.
 template <typename T>
 inline FloatProjection<T> float_projection(constant GgufFloatParams &p, uint tile, uint columns,
                                            device const uchar *weights0, device T *output0,
@@ -53,9 +43,7 @@ namespace gguf_float {
 constant constexpr uint kFragments = GGUF_FLOAT_ROWS / 8;   // 8-row fragments per threadgroup
 constant constexpr uint kStep = 64;                         // inputs per step: eight runs of 8
 
-// The eight consecutive values of a row from input k (a multiple of 8): 16 bytes of bf16 or 32 of fp32 as stored,
-// each widened exactly to fp32 where read, or a quantized format's from the one block that holds them; zeros past
-// the row's last run. values() gives them as a step's products read them.
+// Eight consecutive values of a row from input k (a multiple of 8) as fp32; zeros past the row's last run.
 template <typename W> struct Eight;
 template <> struct Eight<bfloat> {
   uint4 pairs;
@@ -74,9 +62,7 @@ template <> struct Eight<float> {
   float operator[](uint i) const { return i < 4 ? low[i] : high[i - 4]; }
   Eight values() const { return *this; }
 };
-// A quantized format's 8 values: each its decode, read from the block as decoded, or, for an MLX affine format, the
-// run's codes, scale and bias, read together and decoded only where the next step uses them (values()), so that
-// the read of a step's weights stays in flight while the step before runs its products.
+// An MLX affine run is decoded only in values(), so that its read stays in flight while the step before runs.
 template <typename F> struct DecodedRun {
   float v[8];
   static DecodedRun fetch(device const uchar *block, uint k) {
@@ -100,23 +86,13 @@ template <typename F> struct Eight<Native<F>> {
     return {inside ? Run::fetch(row + ulong(k / F::Weights) * F::Bytes, k) : Run{}};
   }
   float operator[](uint i) const { return run[i]; }
-  // The fp32 values, decoded once for every product of a step.
   Eight<float> values() const {
     return {float4(run[0], run[1], run[2], run[3]), float4(run[4], run[5], run[6], run[7])};
   }
 };
 
-// One threadgroup: output columns [8 tile, 8 tile + 8) of the projection's rows [32 y, 32 y + 32). K runs in steps of
-// kStep inputs, simdgroup s taking part s of the steps for every fragment; simdgroup f then adds fragment f's parts in
-// order, so a result depends neither on the grid nor on the row count. MMA j of the step from input k multiplies
-// inputs k + 8 i + j over its index i, so each lane's operands are whole runs of 8 inputs: lane (fm, fn) loads
-// W[column fn, fn + 1][k + 8 fm, + 8) as B and x[row fm][k + 8 fn, + 16) as A, a column's runs 128 contiguous bytes
-// of bf16 over its eight lanes, and holds the destination [row fm][column fn, fn + 1] (sgmatrix::lane_map). The
-// weights load a step ahead. Even and odd MMAs accumulate apart, which halves each chain of fp32 sums at no cost in
-// time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
-// K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
-// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and GGUF_FLOAT_SPLITS, or those
-// of a decode step's few rows (gguf_float_few_*).
+// Output columns [8 tile, 8 tile + 8) of rows [32 y, 32 y + 32). Simdgroup s takes part s of the K steps, then
+// simdgroup f adds fragment f's parts in order, so a result depends neither on the grid nor on the row count.
 template <typename W, typename T, uint Fragments = kFragments, uint Splits = GGUF_FLOAT_SPLITS>
 inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
@@ -141,10 +117,8 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
     const auto b0 = next[0].values(), b1 = next[1].values();
     if (step + 1 < last) load(step + 1, next);
     const uint run = step * 8 + l.fn;
-    // Fragments past the live rows are skipped with continue, not ended with break: after a break the later fragments'
-    // MMAs sit under a loop exit the compiler cannot prove uniform (live is the same across the threadgroup, which it
-    // cannot know), and there one of a simdgroup's sums for the last fragment came out zero or another fragment's under
-    // shader validation (gguf-moe float-stress).
+    // `continue`, not `break`: after a loop exit the compiler cannot prove uniform, the last fragment's sums came out
+    // wrong under shader validation.
 #pragma unroll
     for (uint f = 0; f < Fragments; ++f) {
       if (f * 8 >= live) continue;
@@ -173,8 +147,7 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 
 static_assert(GGUF_FLOAT_SPLITS >= gguf_float::kFragments, "simdgroup f reduces fragment f");
 
-// Grid (the projections' output_size / GGUF_FLOAT_COLUMNS summed, ceil(rows / GGUF_FLOAT_ROWS)), or with p.rows_first
-// its transpose (ops::selectFloatPlan), GGUF_FLOAT_THREADS threads; named by the weights' and the output's types.
+// Grid (column tiles, row tiles), or with p.rows_first its transpose (ops::selectFloatPlan).
 #define GGUF_FLOAT_KERNEL(Name, W, T)                                                                          \
   kernel void Name(device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],      \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
@@ -192,10 +165,7 @@ GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
-// The projections of a decode step's few rows (a LoRA update's t = A x, ops/Lora.hpp): GGUF_FLOAT_FEW_ROWS rows, one
-// 8-row fragment, a threadgroup and GGUF_FLOAT_FEW_SPLITS K parts, a simdgroup each, so that the few steps of a part
-// are the dispatch's latency. Grid (the projections' output_size / GGUF_FLOAT_COLUMNS summed,
-// ceil(rows / GGUF_FLOAT_FEW_ROWS)), 32 GGUF_FLOAT_FEW_SPLITS threads.
+// A decode step's few rows (ops/Lora.hpp): one 8-row fragment a threadgroup, one K part a simdgroup.
 #define GGUF_FLOAT_FEW_KERNEL(Name, W, T)                                                                      \
   [[max_total_threads_per_threadgroup(32 * GGUF_FLOAT_FEW_SPLITS)]] kernel void Name(                          \
       device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],                    \
@@ -210,20 +180,13 @@ GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
   }
 GGUF_FLOAT_FEW_KERNEL(gguf_float_few_bf16_bf16, bfloat, bfloat)
 #undef GGUF_FLOAT_FEW_KERNEL
-// A quantized format's rows into fp32 (the MoE router's scores), by its kQuantFormats token: gguf_float_<token>_f32.
 #define GGUF_FLOAT_NATIVE(f, F) GGUF_FLOAT_KERNEL(gguf_float_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NATIVE)
 #undef GGUF_FLOAT_NATIVE
 #undef GGUF_FLOAT_KERNEL
 
-// The same projections on the neural accelerator (ops::FloatTile::NeuralAccelerator), whose matmul takes bf16 operands:
-// each F32 weight is split into three bf16 parts, its leading 8 significant bits, the next 8 and the last 8, so
-// hi + mid + lo == w exactly (fp32 has 24) and each part's product with a bf16 activation is exact in fp32; a BF16
-// weight is its own one part (the F32 tensor of its values splits into it and two zero parts, whose products add
-// zeros, so the two give the same bits). The results again differ from the fp64 products only by fp32 accumulation.
-// The accelerator adds a matmul's products to a destination with a few ulps of error, so the hi part accumulates apart
-// from the mid and lo parts: that cuts the error against fp64 2.2x (to 6.6e-9 of sum |x w| at the router's K = 2048,
-// near this file's fp32 kernel's 5.5e-9) for 3-6% of the kernel's time.
+// The same on the neural accelerator, whose matmul takes bf16: an F32 weight splits into three bf16 parts that sum
+// to it exactly. The hi part accumulates apart, as the accelerator's sums are a few ulps off.
 namespace gguf_float_na {
 
 constant constexpr ushort kRowsPerSimdgroup = GGUF_FRAGMENT_ROWS;   // the accelerator's row unit
@@ -233,15 +196,16 @@ constant constexpr ushort kColumns = GGUF_FLOAT_NA_COLUMNS;
 constant constexpr ushort kStep = GGUF_FLOAT_NA_STEP;   // inputs per stage
 constant constexpr ushort kPerThread = kColumns * kStep / (kSimdgroups * 32);
 constant constexpr uint kPlane = kColumns * kStep;
-// The bf16 parts of a weight of type W, one for BF16 values and three for fp32 ones (F32 values, a quantized format's
-// decoded), and the stage of a K step's (two such stages alternate).
-template <typename W> constant constexpr ushort kParts = is_same_v<W, bfloat> ? 1 : 3;
-template <typename W> constant constexpr uint kBuffer = kParts<W> * kPlane;
+// The bf16 parts of a weight, and the stage of one K step's; two stages alternate.
+constant constexpr ushort kParts = 3;
+constant constexpr uint kBuffer = kParts * kPlane;
 using gguf_float::Eight;
 static_assert(kPerThread == 8, "a thread stages one run of 8 weights of a step");
+// The sums a lane holds of a fragment. Loops up to get_capacity(), which the compiler does not see as a constant, cost
+// the bf16 tile a quarter of its speed.
+constant constexpr ushort kElements = kRowsPerSimdgroup * kColumns / 32;
 
-// The parts of w as bf16 bits: each truncates the remainder to its leading 8 significant bits, so every subtraction
-// is exact (Sterbenz) and the last remainder has at most 8 significant bits left.
+// Each part truncates the remainder to its leading 8 significant bits, so every subtraction is exact (Sterbenz).
 inline ushort3 split(float w) {
   const uint hi = as_type<uint>(w) & 0xFFFF0000u;
   const float r = w - as_type<float>(hi);
@@ -250,16 +214,11 @@ inline ushort3 split(float w) {
   return ushort3(ushort(hi >> 16), ushort(mid >> 16), ushort(as_type<uint>(lo) >> 16));
 }
 
-// One threadgroup: kColumns output columns of kRows rows, kRowsPerSimdgroup per simdgroup. Every thread splits
-// kPerThread weights of a K step into the stage's bf16 planes [part][column][input] (columns past the output stay
-// zero); after the barrier each simdgroup with live rows runs a matmul per part, and one past the rows only stages. A
-// simdgroup whose rows cross p.rows computes the 16 rows ending at p.rows instead and stores its own, so no row past
-// the input is read (p.rows >= 16).
+// A simdgroup whose rows cross p.rows computes the 16 rows ending there and stores its own, so no row past the
+// input is read (p.rows >= 16).
 template <typename W, typename T>
 inline void project(device bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     ushort sg, ushort lane, threadgroup bfloat *stage) {
-  constexpr ushort Parts = kParts<W>;
-  constexpr uint Buffer = kBuffer<W>;
   const uint K = p.input_size, steps = K / kStep;
   const uint row0 = y * kRows + sg * kRowsPerSimdgroup, first_row = min(row0, p.rows - kRowsPerSimdgroup);
   const uint col0 = projection.tile * kColumns;
@@ -272,36 +231,28 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   const auto plane = [&](uint buffer, uint part) {
     tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b(
-        stage + buffer * Buffer + part * kPlane, dextents<int, 2>{kStep, kColumns}, array<int, 2>{1, kStep});
+        stage + buffer * kBuffer + part * kPlane, dextents<int, 2>{kStep, kColumns}, array<int, 2>{1, kStep});
     return b.template slice<kStep, kColumns>(0, 0);
   };
-  // A weight of one part has no mid and lo planes: their views alias its one, and no matmul runs them. Its products
-  // never reach `low`, which keeps the +0 that the F32 tensor of its values sums from its zero parts.
-  constexpr uint mid = Parts == 3 ? 1 : 0, lo = Parts == 3 ? 2 : 0;
-  auto h0 = plane(0, 0), m0 = plane(0, mid), l0 = plane(0, lo), h1 = plane(1, 0), m1 = plane(1, mid), l1 = plane(1, lo);
+  auto h0 = plane(0, 0), m0 = plane(0, 1), l0 = plane(0, 2), h1 = plane(1, 0), m1 = plane(1, 1), l1 = plane(1, 2);
   auto a0 = a.template slice<kStep, kRowsPerSimdgroup>(0, 0);
   auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
   auto low = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
 #pragma unroll
-  for (ushort i = 0; i < high.get_capacity(); ++i) high[i] = low[i] = 0.0f;
+  for (ushort i = 0; i < kElements; ++i) high[i] = low[i] = 0.0f;
   Eight<W> next = Eight<W>::load(w, first, live_column);
   const bool owns_rows = row0 < p.rows;   // uniform per simdgroup
   for (uint step = 0; step < steps; ++step) {
     threadgroup ushort *parts =
-        reinterpret_cast<threadgroup ushort *>(stage + (step & 1) * Buffer) + column * kStep + first;
-    if constexpr (Parts == 1) {
-      *reinterpret_cast<threadgroup uint2 *>(parts) = next.pairs.xy;
-      *reinterpret_cast<threadgroup uint2 *>(parts + 4) = next.pairs.zw;
-    } else {
+        reinterpret_cast<threadgroup ushort *>(stage + (step & 1) * kBuffer) + column * kStep + first;
 #pragma unroll
-      for (ushort j = 0; j < kPerThread / 4; ++j) {
-        const ushort3 x = split(next[4 * j]), y = split(next[4 * j + 1]), z = split(next[4 * j + 2]),
-                      v = split(next[4 * j + 3]);
+    for (ushort j = 0; j < kPerThread / 4; ++j) {
+      const ushort3 x = split(next[4 * j]), y = split(next[4 * j + 1]), z = split(next[4 * j + 2]),
+                    v = split(next[4 * j + 3]);
 #pragma unroll
-        for (ushort part = 0; part < Parts; ++part)
-          *reinterpret_cast<threadgroup ushort4 *>(parts + part * kPlane + 4 * j) =
-              ushort4(x[part], y[part], z[part], v[part]);
-      }
+      for (ushort part = 0; part < kParts; ++part)
+        *reinterpret_cast<threadgroup ushort4 *>(parts + part * kPlane + 4 * j) =
+            ushort4(x[part], y[part], z[part], v[part]);
     }
     if (step + 1 < steps && live_column) next = Eight<W>::load(w, (step + 1) * kStep + first, true);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -309,23 +260,18 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
       auto slice = a.template slice<kStep, kRowsPerSimdgroup>(step * kStep, 0);
       if (step & 1) {
         operation.run(slice, h1, high);
-        if constexpr (Parts == 3) {
-          operation.run(slice, m1, low);
-          operation.run(slice, l1, low);
-        }
+        operation.run(slice, m1, low);
+        operation.run(slice, l1, low);
       } else {
         operation.run(slice, h0, high);
-        if constexpr (Parts == 3) {
-          operation.run(slice, m0, low);
-          operation.run(slice, l0, low);
-        }
+        operation.run(slice, m0, low);
+        operation.run(slice, l0, low);
       }
     }
   }
   if (!owns_rows) return;
 #pragma unroll
-  for (ushort i = 0; i < high.get_capacity(); ++i) {
-    if (!high.is_valid_element(i)) continue;
+  for (ushort i = 0; i < kElements; ++i) {
     const auto index = high.get_multidimensional_index(i);
     const uint row = first_row + index[1], column_out = col0 + index[0];
     if (row >= row0 && column_out < projection.output_size)
@@ -333,21 +279,79 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
   }
 }
 
+// bf16 weights need no parts and no stage: each lane holds its own in registers, where matmul2d reads them on Apple10
+// and Apple11 (MatmulLaneQuads). A simdgroup computes two fragments; the last one ends at p.rows, as above.
+template <typename T>
+inline void project_bf16(device bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
+                         ushort sg, ushort lane) {
+  const uint K = p.input_size, col0 = projection.tile * kColumns, row0 = (y * 2 + sg) * 2 * kRowsPerSimdgroup;
+  if (row0 >= p.rows) return;
+  constexpr auto descriptor = matmul2d_descriptor(kRowsPerSimdgroup, kColumns, kStep, false, true, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> operation;
+  const uint last = p.rows - kRowsPerSimdgroup, first0 = min(row0, last), first1 = min(row0 + kRowsPerSimdgroup, last);
+  device bfloat *x0 = input + ulong(first0) * K, *x1 = input + ulong(first1) * K;
+  const auto step = [K](device bfloat *x) __attribute__((always_inline)) {
+    return tensor(x, extents<int, kStep, kRowsPerSimdgroup>(), array<int, 2>{1, int(K)});
+  };
+  auto a = step(x0);
+  auto b = operation.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  // Two variables because cooperative tensors cannot be array elements.
+  auto s0 = operation.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+  auto s1 = operation.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+#pragma unroll
+  for (ushort e = 0; e < kElements; ++e) s0[e] = s1[e] = 0.0f;
+  // Element 16 h + 4 j + i of the weights is column y + 8 j, input 16 h + x + i of the step. Columns past the
+  // projection's last read its first.
+  const ushort2 at = MatmulLaneQuads::at(lane);
+  device const bfloat4 *w[4];
+#pragma unroll
+  for (ushort j = 0; j < 4; ++j) {
+    const uint column = col0 + at.y + 8 * j;
+    w[j] = reinterpret_cast<device const bfloat4 *>(
+        float_row<bfloat>(projection.weights, column < projection.output_size ? column : 0, K)) + at.x / 4;
+  }
+  for (uint k = 0; k < K; k += kStep) {
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      const bfloat4 low = w[j][k / 4], high = w[j][k / 4 + 4];
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        b[4 * j + i] = low[i];
+        b[16 + 4 * j + i] = high[i];
+      }
+    }
+    // Both run even where the second stores nothing: a branch here is slower.
+    auto a0 = step(x0 + k), a1 = step(x1 + k);
+    operation.run(a0, b, s0);
+    operation.run(a1, b, s1);
+  }
+  const auto store = [&](uint first, uint own, thread auto &sums) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort e = 0; e < kElements; ++e) {
+      const uint2 offset = MatmulLaneQuads::offset(e, kColumns / MatmulLaneQuads::Stride);
+      const uint row = first + at.y + offset.y, column = col0 + at.x + offset.x;
+      if (row >= own && column < projection.output_size)
+        projection.output[ulong(row) * projection.out_stride + projection.out_offset + column] = T(sums[e]);
+    }
+  };
+  store(first0, row0, s0);
+  store(first1, row0 + kRowsPerSimdgroup, s1);
+}
+
 } // namespace gguf_float_na
 
 static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread stages whole runs of one column");
 
-// Grid (the projections' ceil(output_size / GGUF_FLOAT_NA_COLUMNS) summed, ceil(rows / GGUF_FLOAT_NA_ROWS)), or with
-// p.rows_first its transpose (ops::selectFloatPlan), GGUF_FLOAT_NA_THREADS threads; rows >= GGUF_FRAGMENT_ROWS,
-// input_size a multiple of GGUF_FLOAT_NA_STEP (ops::floatAcceleratorRuns); named by the weights' and the output's
-// types.
+// Grid (column tiles, row tiles), or with p.rows_first its transpose; rows >= GGUF_FRAGMENT_ROWS and input_size a
+// multiple of GGUF_FLOAT_NA_STEP (ops::floatAcceleratorRuns).
 #define GGUF_FLOAT_NA_KERNEL(Name, W, T)                                                                       \
   kernel void Name(device bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],            \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
                    device T *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],                \
                    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],   \
                    ushort lane [[thread_index_in_simdgroup]]) {                                               \
-    threadgroup bfloat stage[2 * gguf_float_na::kBuffer<W>];                                                   \
+    threadgroup bfloat stage[2 * gguf_float_na::kBuffer];                                                      \
     const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
     gguf_float_na::project<W, T>(input,                                                                       \
                                  float_projection(p, at.x, gguf_float_na::kColumns, weights0, output0,        \
@@ -356,9 +360,21 @@ static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread s
   }
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bf16, float, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)
-GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_bf16, bfloat, bfloat)
-GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_f32, bfloat, float)
-// A quantized format's rows into fp32: gguf_float_na_<token>_f32.
+#define GGUF_FLOAT_NA_BF16_KERNEL(Name, T)                                                                     \
+  kernel void Name(device bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],            \
+                   device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
+                   device T *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],                \
+                   uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],   \
+                   ushort lane [[thread_index_in_simdgroup]]) {                                               \
+    const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
+    gguf_float_na::project_bf16<T>(input,                                                                     \
+                                   float_projection(p, at.x, gguf_float_na::kColumns, weights0, output0,      \
+                                                    weights1, output1),                                       \
+                                   p, at.y, sg, lane);                                                        \
+  }
+GGUF_FLOAT_NA_BF16_KERNEL(gguf_float_na_bf16_bf16, bfloat)
+GGUF_FLOAT_NA_BF16_KERNEL(gguf_float_na_bf16_f32, float)
+#undef GGUF_FLOAT_NA_BF16_KERNEL
 #define GGUF_FLOAT_NA_NATIVE(f, F) GGUF_FLOAT_NA_KERNEL(gguf_float_na_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)
 #undef GGUF_FLOAT_NA_NATIVE

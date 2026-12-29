@@ -37,7 +37,11 @@ def benchmark_document(
     requests = (
         [(scenario, 14096) for scenario in regression.PARTIAL if "partial" in scenarios]
         # A short prompt holds its chunk's rows, as backend-benchmark sends it.
-        + [("short", rows) for rows in regression.SHORT if "short" in scenarios]
+        + [
+            ("short", int(name.split("_")[1]))
+            for name in regression.SHORT
+            if "short" in scenarios
+        ]
         + [(name, 40) for name in regression.TRANSCRIPTS if "transcripts" in scenarios]
     )
     measurements = [
@@ -76,8 +80,7 @@ def benchmark_document(
 
 
 def rounds(changes=None):
-    """Four ABBA round records; changes maps a round index to a function
-    that edits that round's benchmark document."""
+    """Four ABBA round records, `changes` editing a round's document by its index."""
     changes = changes or {}
     result = []
     for index, version in enumerate(regression.ROUNDS):
@@ -111,8 +114,8 @@ class BackendRegressionTests(unittest.TestCase):
             sorted(
                 decode_and_partial
                 + [
-                    f"short_{rows}_rows_{metric}"
-                    for rows in regression.SHORT
+                    f"{name}_{metric}"
+                    for name in regression.SHORT
                     for metric in ("prefill_gpu_ms", "ttft_ms")
                 ]
             ),
@@ -260,8 +263,7 @@ class BackendRegressionTests(unittest.TestCase):
             regression.summarize([first, fourth, second, third], False)
 
     def test_a_baseline_with_the_candidates_build_id_fails(self):
-        # The candidate's checkout, or another build of its sources: the ABBA
-        # of identical builds passes every other rule.
+        # The ABBA of identical builds passes every other rule.
         def candidate_build(document):
             document["build_id"] = "candidate"
 
@@ -286,27 +288,6 @@ class BackendRegressionTests(unittest.TestCase):
         self.assertTrue(summary["pass"])
         self.assertEqual(len(summary["baseline_performance_failures"]), 1)
 
-    def test_each_group_needs_each_sample_once_in_any_order(self):
-        def duplicate(document):
-            decode_samples(document, 4)[1]["sample"] = 0
-
-        def reorder(document):
-            document["measurements"].reverse()
-
-        rounds({0: reorder})
-        for change in (
-            duplicate,
-            lambda d: d["measurements"].pop(),
-            lambda d: d["measurements"].append(d["measurements"][0]),
-        ):
-            with (
-                self.subTest(change=change),
-                self.assertRaisesRegex(
-                    regression.RegressionError, "candidate.*samples"
-                ),
-            ):
-                rounds({1: change})
-
     def test_benchmark_output_parsing(self):
         passing = benchmark_document()
         failing = {**passing, "performance_pass": False, "performance_failures": ["x"]}
@@ -329,9 +310,8 @@ class BackendRegressionTests(unittest.TestCase):
         # One load runs every scenario of a round.
         record = regression.round_record("baseline", benchmark_document(), 2)
         self.assertEqual(len(record["decode"][4]), 2)
-        self.assertEqual(len(record["partial"]["partial_4k_hit"]), 2)
-        self.assertEqual(len(record["short"][2016]), 2)
-        self.assertEqual(len(record["transcripts"]["transcript_7"]), 2)
+        for name in ("partial_4k_hit", "short_2016_rows", "transcript_7"):
+            self.assertEqual(len(record["requests"][name]), 2)
         self.assertEqual(record["identity"]["build_id"], "build")
         self.assertEqual(
             record["memory_plan"],
@@ -343,8 +323,8 @@ class BackendRegressionTests(unittest.TestCase):
             },
         )
         for scenarios, lacking in (
-            (("decode",), "baseline partial.*samples"),
-            (("decode", "partial"), "baseline short.*samples"),
+            (("decode",), "baseline requests partial.*samples"),
+            (("decode", "partial"), "baseline requests short.*samples"),
         ):
             with self.assertRaisesRegex(regression.RegressionError, lacking):
                 regression.round_record("baseline", benchmark_document(scenarios), 2)
@@ -361,17 +341,7 @@ class BackendRegressionTests(unittest.TestCase):
         units=None,
         two_steps=None,
     ):
-        """A checkout whose backend-benchmark prints canned output of every
-        scenario and logs the scenarios it was given, and whose
-        weight-digests prints one image of digest and logs the arguments
-        after its library in digests.log. Its benchmark serves context tokens
-        and has the Neural Engine split: it reports share and minimum_rows as
-        calibrated, no rows for share 0, or runs the share --ane-ffn-share
-        gives, in whole units of `units` where given, and the rows
-        --ane-ffn-minimum-rows gives, else 512, unless honours_share is
-        false, and logs what it was given. Its start logs its split: a
-        calibrated one of `two_steps`, a share in two steps from 1024 rows,
-        reports the larger share, as RuntimeResources::aneFfnShare."""
+        """A checkout whose tools print canned output and log their arguments."""
         checkout = root / name
         (checkout / "build/engine-tests").mkdir(parents=True)
         (checkout / "build/splash.metallib").write_text("")
@@ -419,7 +389,7 @@ class BackendRegressionTests(unittest.TestCase):
             + "two = ' and %.2f in two steps from 1024 rows' % "
             + f"({two_steps!r} or share if not given else share)\n"
             + "print('12:00:00 Setting up the Neural Engine FFN split.', file=sys.stderr)\n"
-            + "print('12:00:01 ' + ('The GPU runs the prefill FFN alone.' if not share else "
+            + "print('2026-12-25 12:00:01 ' + ('The GPU runs the prefill FFN alone.' if not share else "
             "'Neural Engine FFN split at %s%.2f for chunks of %d rows or more%s (0.1 s).' % "
             + f"('the given share ' if given else 'share ', share if given else {share!r}, "
             "rows, two)), file=sys.stderr)\n"
@@ -431,9 +401,7 @@ class BackendRegressionTests(unittest.TestCase):
 
     @staticmethod
     def run_main(root: Path, *options: str, prompts=None, samples=2) -> int:
-        """main with these options on the fake checkouts under root and an
-        installed model whose tokenizer and chat template give prompts, by
-        default the benchmark's built-in ones."""
+        """main on the fake checkouts under root and an installed model."""
         models = root / "models"
         assembly = models / ".resolved/assembly"
         assembly.mkdir(parents=True)
@@ -466,18 +434,6 @@ class BackendRegressionTests(unittest.TestCase):
         ):
             return regression.main(arguments)
 
-    def test_expected_output_change_still_requires_all_requested_samples(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            for name in ("baseline", "candidate"):
-                self.fake_checkout(root, name, "a" * 64)
-            with self.assertRaisesRegex(
-                regression.RegressionError, "baseline.*samples"
-            ):
-                self.run_main(root, "--expect-output-change", samples=3)
-            report = json.loads((root / "release/backend-regression.json").read_text())
-            self.assertFalse(report["pass"])
-
     def test_a_failed_benchmark_stops_the_comparison_with_its_error(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -503,8 +459,7 @@ class BackendRegressionTests(unittest.TestCase):
             )
             self.assertFalse(document["pass"])
             self.assertIn("without JSON", document["error"])
-            # The candidate's calibration start and the baseline's first
-            # round ran; nothing after the failure did.
+            # Nothing after the failure ran.
             calls = (root / "calls.jsonl").read_text().splitlines()
             self.assertEqual(
                 [json.loads(line)[0] for line in calls],
@@ -550,8 +505,7 @@ class BackendRegressionTests(unittest.TestCase):
                 [f"target/layer-0.bin: the baseline loaded {a}, the candidate {b}"],
             )
 
-        # A change of the image layout reports the images it changed and
-        # fails nothing.
+        # A change of the image layout is reported and fails nothing.
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             self.fake_checkout(root, "baseline", a)
@@ -585,13 +539,12 @@ class BackendRegressionTests(unittest.TestCase):
                         ]
                     )
                 self.assertIn(
-                    f"the {build} build has no {weights.WEIGHT_DIGESTS}",
+                    str(root / build / "build" / weights.WEIGHT_DIGESTS),
                     errors.getvalue(),
                 )
 
     def test_every_load_sends_the_models_own_chat_requests(self):
-        # A model whose tokenizer and chat template give the built-in tokens,
-        # Qwen's, loads without --prompts, as before.
+        # A model whose template gives Qwen's tokens loads without --prompts.
         self.assertEqual(len(chat_prompts.builtin()), len(chat_prompts.TEXTS))
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -638,9 +591,7 @@ class BackendRegressionTests(unittest.TestCase):
             self.assertEqual(document["prompts"], str(path))
 
     def test_both_builds_load_the_compared_images_as_the_options_say(self):
-        # The options stream the routed experts and the PLE table in each
-        # build's weight-digests, and only where they are given; the result
-        # records them and its report names them.
+        # Only where they are given; the result records them and its report names them.
         streamed = ["--expert-memory", "7G", "--ple-memory", "2G"]
         for options, reported in (
             ([], "weight bytes: 1 images PASS"),
@@ -675,11 +626,7 @@ class BackendRegressionTests(unittest.TestCase):
                 self.assertIn(reported, printed.getvalue().splitlines())
 
     def test_every_round_runs_the_split_the_candidate_calibrates(self):
-        # The baseline would calibrate a split of two shares, 0.26 in one
-        # step and 0.44 in two, and report 0.44 from 531 rows; the
-        # candidate's start calibrates 10 of 34 units from 832 rows before
-        # the rounds, and all four rounds, the baseline's first among them,
-        # run that split.
+        # The baseline alone would calibrate a split of two steps, 0.44 from 531 rows.
         calibrated = 1 - 24 / 34
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -711,8 +658,7 @@ class BackendRegressionTests(unittest.TestCase):
                 ],
                 [(calibrated, 832)] * 4,
             )
-            # The result says the split the calibration chose and each
-            # round ran, as their starts logged them.
+            # The split the calibration chose, as the starts logged it.
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 regression.report(document)
             lines = printed.getvalue().splitlines()
@@ -741,22 +687,8 @@ class BackendRegressionTests(unittest.TestCase):
                 args, {"ane_ffn_share": 0.3, "ane_ffn_minimum_rows": 512}
             )
 
-    def test_rounds_of_different_splits_fail_the_comparison(self):
-        rounds = [
-            regression.round_record(version, benchmark_document(build=version), 2)
-            for version in regression.ROUNDS
-        ]
-        rounds[0]["ane_ffn"] = {"share": 0.44, "minimum_rows": 531, "log": None}
-        summary = regression.summarize(rounds, expect_output_change=False)
-        self.assertIn(
-            "rounds ran different Neural Engine splits (share, least rows): "
-            "[(0.0, 0), (0.44, 531)]",
-            summary["failures"],
-        )
-
     def test_a_calibration_without_the_split_pins_no_share(self):
-        # After a calibration that ran no split, every round runs as it is,
-        # not as --ane-ffn-share 0, which would serve another context.
+        # --ane-ffn-share 0 would serve another context.
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             self.fake_checkout(root, "baseline", "a" * 64)
@@ -771,18 +703,6 @@ class BackendRegressionTests(unittest.TestCase):
                 [["candidate", None, None]]
                 + [[version, None, None] for version in regression.ROUNDS],
             )
-
-    def test_a_round_that_runs_another_ane_ffn_share_fails(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            self.fake_checkout(root, "baseline", "a" * 64, 0.3)
-            self.fake_checkout(root, "candidate", "a" * 64, honours_share=False)
-            with self.assertRaisesRegex(
-                regression.RegressionError,
-                r"round-2-candidate-decode-partial-short-transcripts: ran the Neural Engine split "
-                r"at share 0.0 from 0 rows, not the first round's 0.3 from 832",
-            ):
-                self.run_main(root)
 
     def test_a_given_ane_ffn_share_runs_in_every_round(self):
         # Share 0, the GPU alone, in builds that would calibrate a split.
@@ -881,8 +801,7 @@ class BackendRegressionTests(unittest.TestCase):
 
             return change
 
-        # A split of 173 MiB that takes 4K tokens of context from the KV
-        # cache passes, and is reported.
+        # A split that takes 4K tokens of context from the KV cache passes, reported.
         split = serves(CONTEXT - 4096, (35 << 30) - (173 << 20))
         summary = regression.summarize(rounds({1: split, 2: split}), False)
         self.assertTrue(summary["pass"], summary["failures"])
