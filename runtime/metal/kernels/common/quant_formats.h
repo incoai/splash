@@ -20,7 +20,13 @@ using namespace metal;
 //   QuantFloat8    values(Chunk) -> uint2, E4M3 bytes as QuantInt8's; s * 2^-8 * value, so s carries 2^8
 //   QuantFloat16   values(Chunk) -> uint4, laid out as QuantLinear's codes, each a Value (bfloat or half); s * value
 // Codebook and int8 formats also have Scale, the narrowest type that holds s exactly.
-enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+//   QuantFP4       indices(Chunk) -> uint, as QuantCodebook for E2M1; quant_fp4_pair decodes in registers, so s carries 2^15
+enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantFP4, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+
+// Two E2M1 nibbles at bits 0..3 and 16..19 of `pair` as halves 2^-15 times kFP4Values (twice E2M1), exact:
+// magnitude bits 0..2 go to half bits 9..11 (n=1 -> subnormal 0x0200 = 2^-15; n=2..7 -> normal), sign bit 3 to
+// half bit 15. `s` carries the 2^15 factor (as quant_e4m3_pair carries 2^8).
+inline half2 quant_fp4_pair(uint pair) { return as_type<half2>(((pair & 0x00070007u) << 9) | ((pair & 0x00080008u) << 12)); }
 
 // The E4M3 bytes at bits 0..7 and 16..23 as halves, exactly 2^-8 times their values, subnormals included. NaN
 // encodings come out finite; no weight holds one.
@@ -83,7 +89,7 @@ template <class F> constexpr QuantInt8Pairs quant_int8_pairs() {
 template <class F> constant constexpr QuantInt8Pairs kQuantInt8Pairs = quant_int8_pairs<F>();
 // Int8 codes to be multiplied by s: elements 4c..4c+3 in x, 16+4c..16+4c+3 in y.
 template <class F> inline uint2 quant_int8_codes(typename F::Chunk q) {
-  static_assert(F::Kind == QuantCodebook || F::Kind == QuantGrid || F::Kind == QuantInt8 ||
+  static_assert(F::Kind == QuantCodebook || F::Kind == QuantFP4 || F::Kind == QuantGrid || F::Kind == QuantInt8 ||
                     (F::Kind == QuantLinear && F::Zero == 0),
                 "codes of a codebook or a grid, or stored as they are");
   if constexpr (F::Kind == QuantInt8) {
@@ -91,7 +97,7 @@ template <class F> inline uint2 quant_int8_codes(typename F::Chunk q) {
   } else if constexpr (F::Kind == QuantLinear) {
     const uint4 pairs = F::codes(q), bytes = (pairs | (pairs >> 8)) & 0xFFFFu;
     return bytes.xz | (bytes.yw << 16);
-  } else if constexpr (F::Kind == QuantCodebook) {
+  } else if constexpr (F::Kind == QuantCodebook || F::Kind == QuantFP4) {
     const uchar4 p = as_type<uchar4>(F::indices(q));
     constant const ushort *pairs = kQuantInt8Pairs<F>.entries;
     return uint2(as_type<uint>(ushort2(pairs[p.x], pairs[p.y])), as_type<uint>(ushort2(pairs[p.z], pairs[p.w])));
@@ -519,23 +525,23 @@ template <uint F, class Scales> struct FmtQ5 {
 };
 typedef FmtQ5<GGUF_FMT_Q50, FmtQ40> FmtQ50;
 typedef FmtQ5<GGUF_FMT_Q51, FmtQ41> FmtQ51;
-// MXFP4: plane0 codebook indices; meta the E8M0 exponent e per group. value = 2^(e - 128) * kFP4Values, which are
-// twice the E2M1 values; for e < 2 the scale is subnormal.
+// MXFP4: plane0 E2M1 codes; meta the E8M0 exponent e per group. value = 2^(e - 128) * kFP4Values = 2^(e - 113) *
+// quant_fp4_pair (2^-15 * kFP4Values), a normal float for every e below 241.
 struct FmtMXFP4 {
-  QUANT_FORMAT(GGUF_FMT_MXFP4, QuantCodebook, 0, 32, false);
+  QUANT_FORMAT(GGUF_FMT_MXFP4, QuantFP4, 0, 32, false);
   struct Payload { uint4 a; }; typedef uint Chunk; typedef uchar Meta; typedef float Scale;
-  static half value(uint i) { return half(kFP4Values[i]); }
+  static constexpr half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
   static Meta loadMeta(device uchar *m) { return *m; }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
   static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint *)(p0 + 4 * c)); }
   static uint indices(Chunk q) { return q; }
-  static QuantCoef coef(Meta e, ushort) { return {float2(as_type<float>(e < 2 ? 0x00200000u << e : uint(e - 1) << 23))}; }
+  static QuantCoef coef(Meta e, ushort) { return {float2(as_type<float>(min(uint(e) + 14u, 255u) << 23))}; }
 };
-// NVFP4: plane0 codebook indices; meta 16 E4M3 scales, bytes 2j, 2j + 1 of group j, then the tensor's fp32 scale g.
-// value = g * e4m3 * E2M1, with the scale rounded only once.
+// NVFP4: plane0 E2M1 codes; meta the 16 E4M3 scales of the unit's 16-groups (bytes 2j, 2j + 1 of group j), then the
+// tensor's FP32 scale g. value = g * e4m3 * E2M1 = (2^22 g) * quant_e4m3 * quant_fp4_pair.
 struct FmtNVFP4 {
-  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantCodebook, 0, 16, false);
+  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantFP4, 0, 16, false);
   struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { packed_uint4 sc; float g; }; typedef float Scale;
   static constexpr half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
@@ -545,14 +551,14 @@ struct FmtNVFP4 {
   static uint indices(Chunk q) { return q; }
   static QuantCoef coef(Meta mt, ushort j) {
     const uint pair = quant_scale_pair(mt.sc, j);   // the E4M3 scales of both 16-groups
-    return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (128.0f * mt.g)};
+    return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (4194304.0f * mt.g)};
   }
 };
 // NVFP4_64: the same in 64-element blocks; meta 4 E4M3 scales, then g.
 struct FmtNVFP464 {
-  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantCodebook, 0, 16, false);
+  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantFP4, 0, 16, false);
   struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { uint sc; float g; }; typedef float Scale;
-  static half value(uint i) { return half(kFP4Values[i]); }
+  static constexpr half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
   static Meta loadMeta(device uchar *m) { Meta r; r.sc = *((device uint *)m); r.g = *((device float *)(m + 4)); return r; }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
@@ -560,7 +566,7 @@ struct FmtNVFP464 {
   static uint indices(Chunk q) { return q; }
   static QuantCoef coef(Meta mt, ushort j) {
     const uint pair = mt.sc >> (16u * (j & 1));   // the E4M3 scales of both 16-groups
-    return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (128.0f * mt.g)};
+    return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (4194304.0f * mt.g)};
   }
 };
 // FP8: plane0 E4M3 values (bytes 8c..8c+7 = chunk c); meta an fp32 scale g per block of 256 elements, 128 in FP8_128.
