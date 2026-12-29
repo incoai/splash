@@ -202,6 +202,11 @@ OPTIONS = {
         {"off": "off", "on": "on"},
         ("", "auto", "ON", "true"),
     ),
+    "--expert-cache-bias": values(
+        "--expert-cache-bias",
+        {"0": 0.0, "0.3": 0.3, "2": 2.0},
+        ("", "auto", "-0.1", "2.1", "nan", "inf"),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

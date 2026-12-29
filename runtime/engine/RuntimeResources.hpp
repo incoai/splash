@@ -124,6 +124,8 @@ struct RuntimeResourcesConfig {
   StreamedSetting expertMemory;
   // Allows cached reads of streamed experts during decode.
   bool expertFileCache = false;
+  // The bias of decode steps' routing toward streamed experts in memory; 0 routes by the model's scores alone.
+  double expertCacheBias = 0;
   // The target size of the hot block cache for spilled KV; none keeps its floor.
   std::optional<uint64_t> sparseKvMemory;
   // For validation: every request spills if the target can.

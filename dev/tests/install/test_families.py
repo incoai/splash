@@ -17,6 +17,7 @@ UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
         "--expert-file-cache",
+        "--expert-cache-bias",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -79,6 +80,7 @@ UNUSABLE = {
     "Muse-Glimmer-1.5-30B": {
         "--expert-memory",
         "--expert-file-cache",
+        "--expert-cache-bias",
         "--state-format",
         "--cached-states",
         "--ple-memory",

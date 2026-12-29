@@ -218,6 +218,8 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
+      {"expert_cache_bias", [](NativeArguments &read) { read.resources.expertCacheBias = 0.3; }},
+      {"expert_cache_bias_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -240,6 +242,7 @@ void testServerCommandLines(const char *path) {
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
+           a.expertCacheBias == b.expertCacheBias &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
@@ -386,6 +389,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *value : {"auto", "ON", "true", ""})
     refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
+  for (const char *value : {"auto", "-0.1", "2.1", "nan", "inf", ""})
+    refuses({"auto", "auto", "--expert-cache-bias", value}, "--expert-cache-bias requires a number from 0 to 2");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

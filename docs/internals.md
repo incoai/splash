@@ -570,7 +570,9 @@ shared expert, which run as experts of the same width
 into tiles and writes the grid of the two expert passes, gate/up and down, which
 are dispatched indirectly. The passes find an expert through the block's slot
 table, in the weights' image or, where experts stream, in the chunks of the
-[expert store](server.md#streamed-experts). A streamed block's passes run over the
+[expert store](server.md#streamed-experts). With `--expert-cache-bias` a decode
+step's selection reads that table too (`MoeResidentRouteParams`), as does the
+prediction of the next block's routes. A streamed block's passes run over the
 experts in memory beside the load of the others, then over those it brought.
 
 Mistral 5's routed experts read the streams from before the layer's mixer. So a

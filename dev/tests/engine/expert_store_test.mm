@@ -2365,6 +2365,60 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
 
 } // namespace
 
+// A cache bias reads fewer experts for the same decode steps, runs the experts it routed, counts the routes it swapped,
+// leaves prompts alone and changes nothing once every expert is in memory.
+int streamedCacheBias(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  int failures = 0;
+  const auto fail = [&](const char *what) {
+    printf("  cache bias: %s FAIL\n", what);
+    ++failures;
+  };
+  std::array<uint64_t, 2> read{};
+  for (const bool whole : {false, true})
+    for (const double bias : {0.0, 2.0}) {
+      std::mt19937 rng(97);
+      const Model m = makeModel(backend, shape, IQ3XXS, true, rng);
+      ExpertFile file(m, directory / "experts-bias.bin", false);
+      const uint64_t slots = whole ? 2 * shape.experts : shape.experts;
+      ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
+      options.cacheBias = bias;
+      ExpertStore store(backend, file.blocks, shape, options);
+      growToCap(store);
+      std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+      for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+      Buffers b;
+      // Prompts fill the store; their output is the resident experts' at any bias.
+      for (uint32_t block = 0; block < 2; ++block)
+        for (uint32_t chunk = 0; chunk < (whole ? 8 : 1); ++chunk) {
+          freshRows(backend, b, shape, rng);
+          const StepPlan step = prefillStep(shape, kRaggedChunkRows);
+          const std::vector<uint16_t> want = runWeights(backend, m.weights, b, residentStep(backend, m, step));
+          if (runWeights(backend, streamed[block], b, streamedStep(backend, m, step, 1)) != want)
+            fail("a prompt's output changed");
+        }
+      if (whole)
+        while (store.fillFree()) {}
+      if (whole != store.whole()) fail("the fixture's store is not as full as meant");
+      for (uint32_t index = 0; index < 24; ++index) {
+        freshRows(backend, b, shape, rng);
+        const StepPlan step = index % 2 ? shortLanesStep(shape) : decodeStep(shape, 1);
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+        const std::vector<uint16_t> got = runWeights(backend, streamed[index % 2], b, step);
+        if (!slotsHoldTheirExperts(m, streamed[index % 2], b, step.plan)) fail("a routed expert's slot holds another");
+        if ((bias == 0 || whole) && got != want) fail("the output differs from the model's");
+      }
+      const ExpertStoreStats stats = store.stats();
+      if (!whole) read[bias > 0] = stats.uses[1].read;
+      if (stats.cacheBias != bias || !stats.failure.empty()) fail("the store reports another bias, or failed");
+      if ((stats.swappedRoutes != 0) != (bias > 0 && !whole) || stats.swappedRoutes > stats.biasedRoutes / 2)
+        fail("the swapped routes are not a biased streaming decode's");
+    }
+  if (read[1] >= read[0]) fail("the bias saved no read");
+  printf("cache bias 2: %llu experts read for decode instead of %llu %s\n", (unsigned long long)read[1],
+         (unsigned long long)read[0], failures ? "FAIL" : "ok");
+  return failures;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     if (argc != 2) {
@@ -2382,6 +2436,7 @@ int main(int argc, const char *argv[]) {
                shape.expertIntermediateSize);
         failures += streamedExperts(backend, shape, directory.path()) +
                     streamedChunkOrder(backend, shape, directory.path()) +
+                    streamedCacheBias(backend, shape, directory.path()) +
                     streamedUnionLoads(backend, shape, directory.path()) +
                     streamedLoneBlockSize(backend, shape, directory.path()) +
                     streamedRounds(backend, shape, directory.path()) +
@@ -2409,6 +2464,7 @@ int main(int argc, const char *argv[]) {
       failures += streamedExperts(backend, kUngatedExperts, directory.path(),
                                   {{IQ3XXS, false}, {IQ2S, false}, {MXFP4, true}});
       failures += streamedUnionLoads(backend, kUngatedExperts, directory.path());
+      failures += streamedCacheBias(backend, kUngatedExperts, directory.path());
       failures += integerExpertsReadOnce(backend, directory.path());
       for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}, {257u, false}})
         failures += streamedLateReadAhead(backend, directory.path(), rows, decode);

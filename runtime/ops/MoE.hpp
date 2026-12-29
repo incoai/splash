@@ -207,7 +207,7 @@ struct BlockMoeWeights final {
   BlockExpertProjection down;
   // F32 [3][experts]: scales of the gate, up and down products, applied before rounding.
   metal::MetalBuffer expertScales;
-  // uint32 per expert, MOE_SLOT_ABSENT without a slot; where the block loads, only the grouping reads it.
+  // uint32 per expert, MOE_SLOT_ABSENT without a slot; where the block loads, only its routing reads it.
   metal::MetalBuffer slotTable;
   uint32_t slots = 0;
   const MoeExpertStream *stream = nullptr;
@@ -215,6 +215,9 @@ struct BlockMoeWeights final {
   // The slots of the experts routed, which the load's host step writes for the passes after it.
   metal::MetalBuffer loadSlotTable = {};
   ExpertChunks chunks = {};
+  // Added to the scores of the experts in memory in a decode step's selection, 0 for none, and where it counts.
+  float residentBias = 0;
+  metal::MetalBuffer residentCounts = {};
   // F32 [experts] (MoeShape::selectionBias).
   metal::MetalBuffer selectionBias = {};
   // Views of the shared expert for a layer whose adapter updates it.
@@ -242,6 +245,14 @@ struct BlockMoeWeights final {
 }
 // One chunk of all `slots` experts, slot e expert e.
 [[nodiscard]] ExpertChunks residentExpertChunks(const BlockMoeWeights &weights);
+
+// What a selection that prefers the experts in memory reads of its block and step, and counts (metal/abi/MoE.h).
+struct MoeResidentSelection final {
+  float bias = 0;
+  metal::MetalBuffer slotTable;
+  metal::MetalBuffer laneRows, counts;
+  uint32_t lanes = 0; // 0 counts nothing
+};
 
 struct MoeLoadPart final {
   const MoeBuffers *buffers = nullptr;
@@ -456,7 +467,7 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatPlan routerPlan);
+                        MoeShape shape, FloatPlan routerPlan, const MoeResidentSelection *residents = nullptr);
   // Repacks job j's projection z, whose plane s is at byte sources[(3j + z) * params.source_planes + s] of
   // `staging`, into slot slots[j]. The host step before it writes sources, slots and grid.
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,

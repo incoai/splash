@@ -451,6 +451,8 @@ struct ExpertStore::Impl {
   // The prediction of the next block's routes: fp32 router scores, then each row's experts and
   // weights. predictionSum: each expert's summed weight, negative when none.
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
+  // What the decode steps' selections counted since the last load (MOE_RESIDENT_*); empty without a cache bias.
+  metal::MetalBuffer residentCounts;
   std::vector<float> predictionSum;
   std::vector<uint32_t> predictionOrder;
   // A read-ahead, one expert a group, on the readers until halted (stage) or retired (retireAhead);
@@ -506,7 +508,7 @@ void ExpertStore::Impl::evict(Size &size, uint32_t slot) {
   const uint32_t expert = size.ownerExpert[slot];
   blocks[owner].slot[expert] = kNoSlot;
   --blocks[owner].resident;
-  // Only the grouping reads MOE_SLOT_ABSENT: it puts the expert's tiles past the resident ones,
+  // Only the routing reads MOE_SLOT_ABSENT: the grouping puts the expert's tiles past the resident ones,
   // whose passes run after the load and read the load table.
   static_cast<uint32_t *>(tables.contents())[uint64_t{owner} * shape.experts + expert] = MOE_SLOT_ABSENT;
   size.ownerBlock[slot] = size.ownerExpert[slot] = kNoSlot;
@@ -1147,6 +1149,11 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
   const Size &size = sizes[blocks[index].size];
   try {
     if (round == 0) {
+      // The GPU waits for this step, so no selection adds to them.
+      if (auto *counts = static_cast<uint32_t *>(residentCounts ? residentCounts.contents() : nullptr)) {
+        counters.biasedRoutes += std::exchange(counts[MOE_RESIDENT_ROUTES], 0);
+        counters.swappedRoutes += std::exchange(counts[MOE_RESIDENT_SWAPPED], 0);
+      }
       // The slot table would name slots no repack wrote.
       if (!pending.empty()) throw std::logic_error("an expert load follows one whose later rounds did not run");
       partTiles.clear();
@@ -1392,6 +1399,12 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.predictionRoutes = predictionBuffer(shape.routesPerToken(), "experts/prediction-routes");
   impl.predictionWeights = predictionBuffer(shape.routesPerToken(), "experts/prediction-weights");
   impl.predictionSum.assign(shape.experts, -1);
+  impl.counters.cacheBias = options.cacheBias;
+  if (options.cacheBias > 0) {
+    impl.residentCounts = backend.allocateBuffer(MOE_RESIDENT_COUNTS * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                                 "experts/resident-counts");
+    std::memset(impl.residentCounts.contents(), 0, MOE_RESIDENT_COUNTS * sizeof(uint32_t));
+  }
   impl.jobs = backend.allocateBuffer(uint64_t{shape.experts} * sizeof(uint32_t), metal::BufferStorage::Shared,
                                      "experts/jobs");
   impl.sources = backend.allocateBuffer(uint64_t{shape.experts} * 3 * geometry.sourcePlanes * sizeof(uint64_t),
@@ -1442,6 +1455,8 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   weights.slots = size.slots;
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
+  weights.residentBias = weights.stream ? static_cast<float>(impl.counters.cacheBias) : 0;
+  weights.residentCounts = impl.residentCounts;
 }
 
 void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -1467,10 +1482,16 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {rows, step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
+    // As the next block's own selection prefers its experts in memory, uncounted.
+    const ops::MoeResidentSelection residents{
+        static_cast<float>(impl.counters.cacheBias),
+        impl.backend.view(impl.tables, uint64_t{block + 1} * shape.experts * sizeof(uint32_t),
+                          uint64_t{shape.experts} * sizeof(uint32_t)),
+        step.laneRows, impl.residentCounts, 0};
     ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
                         next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights, rows,
-                        shape,
-                        parts.front().plan->configuration().router);
+                        shape, parts.front().plan->configuration().router,
+                        step.lanes && residents.bias > 0 ? &residents : nullptr);
   }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
   const metal::HostStepGpu gpu = Impl::cycleLoad(rows) ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
