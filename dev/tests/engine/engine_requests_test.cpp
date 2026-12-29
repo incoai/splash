@@ -2960,4 +2960,38 @@ TEST(StartsBehindACommandReadAhead) {
   h.runUntilIdle();
 }
 
+// A cold request, then one that restores its prefix: each record counts its own rows and the full wall of every command
+// it rode in.
+TEST(RequestTimingRecordsItsWork) {
+  test::EngineHarness h;
+  h.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 2.5};
+  };
+  h.model.decodeFinishes = false;
+  std::vector<uint32_t> prompt(300, 9);
+  EngineRequest cold = h.request(1, prompt);
+  cold.maxNewTokens = 4;
+  h.serve(std::move(cold));
+
+  const auto commandsOf = [&](WorkKind kind) {
+    return uint64_t(std::ranges::count_if(h.commands(), [&](const auto &command) {
+      return command.kind == kind && std::ranges::find(command.lanes, 1) != command.lanes.end();
+    }));
+  };
+  const uint64_t prefills = commandsOf(WorkKind::Prefill), decodes = commandsOf(WorkKind::Decode);
+  require(prefills > 0 && decodes > 0 &&
+              h.events.timings.at(1) == EngineRequestTiming{.prefilledTokens = 300,
+                                                            .prefillWallMicros = prefills * 2500,
+                                                            .decodeWallMicros = decodes * 2500,
+                                                            .decodeSteps = static_cast<uint32_t>(decodes)},
+          "a cold request's timing record does not match its work");
+
+  prompt.insert(prompt.end(), 20, 10);
+  h.serve(h.request(2, prompt));
+  const uint32_t restored = h.events.starts.back();
+  const EngineRequestTiming &timing = h.events.timings.at(2);
+  require(restored > 0 && timing.prefillStartTokens == restored && timing.prefilledTokens == prompt.size() - restored,
+          "a cache hit's record miscounted its start depth or prefill rows");
+}
+
 } // namespace

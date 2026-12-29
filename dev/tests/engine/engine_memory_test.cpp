@@ -2032,6 +2032,13 @@ TEST(RepeatedSuspensionKeepsTheFirstReplayEnd) {
     require(engine.snapshot().resourceReplayTokens == (again ? 2048 : 0) + 4096,
             again ? "a second suspension lowered the replay end of the first"
                   : "unprocessed prompt suffix was counted as cache replay");
+    const EngineRequestTiming &timing = events.timings.at(48);
+    require(timing.suspensions == 1u + again && timing.decodeSuspensions == 0 &&
+                timing.replayTokens == (again ? 2048 : 0) + 4096 &&
+                timing.prefilledTokens == 8192 + timing.replayTokens,
+            "a prefill suspension's record miscounted its suspensions or replay");
+    require(events.timings.at(49).suspensions == 0 && events.timings.at(49).replayTokens == 0,
+            "the foreground peer recorded the suspended lane's work");
   }
 }
 
@@ -2327,6 +2334,14 @@ TEST(DecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput) {
   require(executor.resumedPrompts == std::vector<std::vector<uint32_t>>{committedHistory, {252}} &&
               engine.snapshot().resourceReplayTokens == committedHistory.size(),
           "replay omitted or duplicated committed generated history");
+  const EngineRequestTiming &timing = events.timings.at(preempted);
+  require(timing.suspensions == 1 && timing.decodeSuspensions == 1 &&
+              timing.replayTokens == committedHistory.size() &&
+              timing.prefilledTokens == prompt + committedHistory.size(),
+          "a decode suspension's record miscounted its suspension or replay");
+  const EngineRequestTiming &survivor = events.timings.at(preempted == 250 ? 251 : 250);
+  require(survivor.suspensions == 0 && survivor.replayTokens == 0 && events.timings.at(252).decodeSuspensions == 0,
+          "a peer recorded the preempted lane's suspension or replay");
   require(events.outputs.at(250) == std::vector<uint32_t>(4, 42) &&
               events.outputs.at(251) == std::vector<uint32_t>(4, 42) &&
               events.usage.at(250) == std::pair<uint32_t, uint32_t>{prompt, 4} &&

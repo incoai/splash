@@ -293,6 +293,7 @@ private:
     uint32_t unreadDeduplicatedKvTokens = 0;
     uint32_t deduplicatedKvTokens = 0;
     SpeculativeCounts speculation;
+    EngineRequestTiming timing;
     // Chosen at each start attempt, then kept across suspensions; a conversion turns it to Spill once.
     KvMode kvMode = KvMode::Resident;
     bool converted = false;

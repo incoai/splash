@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace splash::engine {
@@ -95,6 +96,27 @@ struct EngineRequest final {
             flags,        thinkingBudget ? &*thinkingBudget : nullptr};
   }
 };
+
+// One request's engine work, handed to EngineEventSink::completed. Fixed size, so the engine adds into it per command
+// without allocating.
+struct EngineRequestTiming final {
+  // Cached depth the first admission restored; 0 for a cold request.
+  uint32_t prefillStartTokens = 0;
+  // Rows computed, replayed ones included.
+  uint32_t prefilledTokens = 0;
+  // The full wall of every command and pass the lane rode in, not a per-lane share; image units are left out.
+  uint64_t prefillWallMicros = 0;
+  uint64_t decodeWallMicros = 0;
+  uint32_t decodeSteps = 0;
+  // For memory or a higher priority, and those taken in the Decode or WaitingMask phase.
+  uint32_t suspensions = 0;
+  uint32_t decodeSuspensions = 0;
+  // Prefill rows that recomputed tokens processed before a suspension.
+  uint32_t replayTokens = 0;
+
+  bool operator==(const EngineRequestTiming &) const = default;
+};
+static_assert(std::is_trivially_copyable_v<EngineRequestTiming>);
 
 // How the engine ends a request other than by its own output. Cancelled and Stopped finish it; the rest fail it.
 enum class LaneOutcome : uint8_t {
@@ -237,7 +259,8 @@ public:
                          uint32_t promptTokens, uint32_t completionTokens,
                          uint32_t deduplicatedTokens,
                          std::span<const float> optionLogits,
-                         const SpeculativeCounts &speculation) = 0;
+                         const SpeculativeCounts &speculation,
+                         const EngineRequestTiming &timing) = 0;
   // retryAfterSeconds is 0 for at once. capacity is set for a request that does not fit even alone.
   virtual void failed(uint64_t requestId, LaneOutcome outcome,
                       std::string message, uint32_t retryAfterSeconds,

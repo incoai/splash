@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -18,6 +19,7 @@ constexpr double kMaskWaitMilliseconds = double(supervision::kMaskWait.count());
 constexpr uint32_t kMinimumJunctionGain = model::ExecutionLimits::draftContextTokens;
 // The GPU idles in pauses of at least this length: after an idle, however short, a command starts slower.
 constexpr double kGpuSharePauseMilliseconds = 50.0;
+constexpr double kMicrosecondsPerMillisecond = 1000.0;
 
 constexpr std::string_view kKvUnreadableMessage =
     "KV of an earlier part of the conversation could not be read from the SSD cache";
@@ -26,6 +28,11 @@ constexpr std::string_view kVisionUnreadableMessage =
 constexpr std::string_view kDiskQuotaTimeoutMessage =
     "the SSD cache's room for active KV did not become available within the resource wait "
     "limit: other long requests hold it";
+
+// A negative or NaN wall counts as 0.
+uint64_t wholeMicroseconds(double milliseconds) noexcept {
+  return milliseconds > 0.0 ? static_cast<uint64_t>(std::llround(milliseconds * kMicrosecondsPerMillisecond)) : 0;
+}
 
 void setPageTable(ModelBatchItem &item, PageTableView pageTable) {
   item.pageTable = pageTable.pages;
@@ -1100,6 +1107,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     ++counters_.resourceResumptions;
     return;
   }
+  active.timing.prefillStartTokens = resumeBoundary;
   scheduler_.resourcesReady(active.request.id, resumeBoundary);
   cache_.recordLookup(lookup);
   const StateSource source = !lookup.state ? StateSource::None
@@ -1698,6 +1706,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
   const model::CommandSample sample = ticket.sample();
   const bool rowsLeft = plan.kind == WorkKind::Prefill && !plan.commitsRows();
   const double wallMilliseconds = sample.wallMilliseconds;
+  const uint64_t wallMicros = wholeMicroseconds(wallMilliseconds);
   // The last pass ends the command, so that what it publishes takes memory as after a command of one pass.
   if (plan.passes > 1 && !rowsLeft)
     static_cast<void>(passCommand_.passCompleted(plan));
@@ -1733,6 +1742,9 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       deferEnd(active, {LaneOutcome::ModelResultInvalid, std::move(invalid)});
     }
     if (rowsLeft) {
+      // A pass is its lane's prefill work; an image unit runs none of its rows.
+      if (!plan.images)
+        active.timing.prefillWallMicros += wallMicros;
       schedulerResults.push_back({active.request.id, 0, false, result.nextDecodeStage});
       continue;
     }
@@ -1751,8 +1763,13 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const uint32_t promptProcessed =
           item.promptOffset + result.consumedPromptTokens;
       batch.inputTokens += result.consumedPromptTokens;
-      if (item.promptOffset < active.suspendedAt)
-        counters_.resourceReplayTokens += std::min(promptProcessed, *active.suspendedAt) - item.promptOffset;
+      active.timing.prefilledTokens += result.consumedPromptTokens;
+      active.timing.prefillWallMicros += wallMicros;
+      if (item.promptOffset < active.suspendedAt) {
+        const uint32_t replayed = std::min(promptProcessed, *active.suspendedAt) - item.promptOffset;
+        counters_.resourceReplayTokens += replayed;
+        active.timing.replayTokens += replayed;
+      }
       // The model captured every state but one taken from the lane, the last.
       const std::vector<LaneCapture> &reached = captures[index];
       const bool fromLane = !reached.empty() && reached.back().fromLane;
@@ -1804,6 +1821,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       active.speculation.draftedTokens += result.draftedTokens;
       active.speculation.acceptedDraftTokens += result.acceptedDraftTokens;
       active.speculation.cycles += result.draftedTokens != 0;
+      ++active.timing.decodeSteps;
+      active.timing.decodeWallMicros += wallMicros;
       // The last token is emitted without a KV row, so it never enters a cached block.
       const uint32_t storedTokens =
           static_cast<uint32_t>(active.exactTokens.size()) -
@@ -2137,7 +2156,7 @@ void Engine::finish(Request &active, EngineFinishReason reason,
       reason == EngineFinishReason::Length && completionTokens < active.request.maxNewTokens;
   events_.completed(active.request.id, reason, bounded, active.promptTokens,
                     completionTokens, active.deduplicatedKvTokens, optionLogits,
-                    active.speculation);
+                    active.speculation, active.timing);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
   const bool staged = reason != EngineFinishReason::Cancelled && saveStagedReply(active);
