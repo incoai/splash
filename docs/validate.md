@@ -7,6 +7,8 @@ make install test-real test-http-real MODEL=mlx-community/Qwen3.8-27B-4bit
 
 `make check` needs no model weights, but a Mac that Splash supports, as it runs the
 Metal tests. Its parts:
+See the [LoRA guide](lora.md#adapter-hot-swapping) for adapter validation and real adapter pairs.
+
 
 | Target | Runs |
 | --- | --- |

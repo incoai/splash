@@ -591,6 +591,11 @@ TEST(ProbeBindsImageIdentity) {
 
 // A cache salt keys the first block: salted and unsalted prompts never match each other.
 TEST(CacheSaltSeparatesPrompts) {
+  const AdapterCacheKey ordinary{7, 8}, first{7, 8, 11}, second{7, 8, 21};
+  require(blockIdentity(0, 32, {}, {}, ordinary) != blockIdentity(0, 32, {}, {}, first) &&
+              blockIdentity(0, 32, {}, {}, first) != blockIdentity(0, 32, {}, {}, second) &&
+              blockIdentity(32, 32, {}, {}, first) == BlockIdentity{},
+          "adapter activation did not distinguish the first block");
   const CacheSalt red{0x1111, 0x2222}, blue{0x3333, 0x4444};
   require(blockIdentity(0, 32, {}, {}) == BlockIdentity{} && blockIdentity(0, 32, {}, red) != BlockIdentity{} &&
               blockIdentity(0, 32, {}, red) != blockIdentity(0, 32, {}, blue) &&
@@ -613,6 +618,29 @@ TEST(CacheSaltSeparatesPrompts) {
   r.cachePrompt(2, prompt);
   require(cached({}) == 64 && cached(red) == 64 && cached(blue) == 64,
           "an unsalted prompt did not part from the salted ones");
+}
+
+TEST(CacheAdapterVersionsSeparatePrompts) {
+  const CacheSalt salt{11, 22};
+  const AdapterCacheKey a{11, 22}, b{11, 23};
+  const PromptIdentity identityA{{}, salt, a}, identityB{{}, salt, b}, base{{}, salt};
+  Rig r({.pages = 8});
+  const std::vector<uint32_t> prompt(65, 77);
+  r.cachePrompt(1, prompt, identityA);
+  auto probe = r.cache.probe(prompt, identityA);
+  require(r.cache.lookup(prompt, identityA, &probe).resumeBoundary() == 64 &&
+              r.cache.lookup(prompt, identityB, &probe).resumeBoundary() == 0 &&
+              r.cache.lookup(prompt, base, &probe).resumeBoundary() == 0 &&
+              r.cache.lookup(prompt, {{}, salt, b}).kvBoundary == 0,
+          "a prefix or admission probe crossed from A to B or base");
+  r.cache.refresh(probe, prompt, identityB);
+  require(probe.cachedTokens() == 0, "refresh retained A's prefix under B's identity");
+  r.cachePrompt(2, prompt, identityB);
+  r.cachePrompt(3, prompt, base);
+  r.cache.refresh(probe, prompt, identityB);
+  require(probe.cachedTokens() == 64 && r.cache.lookup(prompt, identityA).resumeBoundary() == 64 &&
+              r.cache.lookup(prompt, base).resumeBoundary() == 64,
+          "B or base displaced another version's prefix");
 }
 
 TEST(ProbeCannotCrossCaches) {

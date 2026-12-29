@@ -33,10 +33,10 @@ struct BlockIdentity final {
 [[nodiscard]] BlockIdentity
 blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
                    std::span<const ImageSpan> spans) noexcept;
-// Beside its parent and tokens. A persistent tier records it: a change needs a new kPersistentCacheFormat.
+// Beside its parent and tokens: images, salt and adapter key. Persistent changes need a new kPersistentCacheFormat.
 [[nodiscard]] BlockIdentity blockIdentity(uint64_t blockBegin, uint32_t blockTokens,
                                           std::span<const ImageSpan> spans,
-                                          CacheSalt salt) noexcept;
+                                          CacheSalt salt, AdapterCacheKey adapter = {}) noexcept;
 
 // KV blocks matched through their parents; resident ones form a subtree at the root. Owns one reference a page.
 class KvCache final {

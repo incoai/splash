@@ -110,6 +110,8 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u32(static_cast<uint32_t>(thinking.start.size()));
   out.u32(request.callOpening.tag);
   for (const uint32_t token : request.callOpening.mark) out.u32(token);
+  out.u32(static_cast<uint32_t>(request.adapter.size()));
+  out.u64(request.adapterLease);
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -126,7 +128,21 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.words(thinking.start);
   if (request.flags & kSpanFramesFlag)
     for (const ImageSpan &span : request.imageSpans) out.u32(span.frames);
+  out.raw(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(request.adapter.data()), request.adapter.size()));
   return FrameType::Request;
+}
+
+FrameType write(Writer &out, const AdapterCommandFrame &command) {
+  out.u64(command.correlationId);
+  out.u8(static_cast<uint8_t>(command.operation));
+  out.u32(static_cast<uint32_t>(command.name.size()));
+  out.u32(static_cast<uint32_t>(command.path.size()));
+  out.u64(command.lease);
+  out.u64(command.expiryUnixMicros);
+  out.u64(command.deadlineUnixMicros);
+  out.raw(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(command.name.data()), command.name.size()));
+  out.raw(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(command.path.data()), command.path.size()));
+  return FrameType::AdapterCommand;
 }
 
 FrameType write(Writer &out, const CancelFrame &cancel) {

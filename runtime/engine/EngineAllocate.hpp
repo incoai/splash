@@ -22,7 +22,7 @@ struct StateBuffers final {
 };
 
 inline PromptIdentity promptIdentity(const EngineRequest &request) noexcept {
-  return {request.images, request.cacheSalt};
+  return {request.images, request.cacheSalt, request.adapterCacheKey};
 }
 
 // KV pages on their way back count as a refusal for memory too: the ledger decides whether the claim waits.

@@ -771,24 +771,7 @@ than alone (1.6e-3 against 1.7e-3).
 
 ### LoRA updates
 
-The [adapter loader](../runtime/model/LoraAdapter.cpp) packs the matrices of a
-[LoRA adapter](models.md#lora-adapters) in BF16, divides the module's scale
-between `A` and `B`, and pads the rank to a multiple of 32. Modules that the
-image fuses share one update: the GDN's `in_proj_b` and `in_proj_a`, and Muse
-Glimmer's `q_proj` and `gate_proj`. A module whose `A` or `B` is all zero is
-checked and hashed but leaves its projection alone.
-
-An updated projection runs its usual tile without its epilogue
-(`LinearPlan::sums`), so that `W x` stays in fp32. `lora::addUpdate` computes
-`t = A x`, adds `B t` in fp32, and only then applies the epilogue and rounds. A
-gate/up pair with an update runs one after the other over the same scratch.
-
-An update to a dense FFN keeps the dense FFNs on the GPU; other adapters leave
-the [Neural Engine split](#neural-engine-prefill) alone. An update to the shared
-expert of a MoE runs that expert once more as a dense FFN, and
-`lora_shared_output` replaces its rows before the experts are combined. This
-repeats some work on the layers with an update, but keeps adapters out of
-routing, streaming and the expert kernels.
+See [how the engine applies LoRA updates](lora.md#lora-updates).
 
 ## Sparse attention
 
@@ -914,7 +897,7 @@ For a dense target, a prompt's FFN can run on the GPU and the Neural Engine
 channel: the GPU runs the leading channels on its usual tiles, the ANE the rest,
 and the GPU adds the two parts of the down projection. MoE targets, mixers,
 decode and the last layer of a prompt stay on the GPU, and so does the whole FFN
-if a [LoRA adapter](#lora-updates) changes one of its projections. Where the
+if a [LoRA update or saved replacement](#lora-updates) changes one of its projections. Where the
 FFN's output passes a post norm (Muse Glimmer), the norm runs in the join, as it
 needs the whole output.
 

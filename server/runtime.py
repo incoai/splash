@@ -476,6 +476,7 @@ class RuntimeCall:
 
 @dataclass(slots=True)
 class _StatusWaiter:
+    capture_status: bool = True
     event: threading.Event = field(default_factory=threading.Event)
     result: wire.StatusJsonEvent | None = None
     error: EngineRuntimeError | None = None
@@ -784,6 +785,72 @@ class MultiplexedRuntime:
         """The engine's status JSON; fail_unanswered fails a silent engine."""
         return self._status(timeout, None, fail_unanswered)
 
+    def adapter_command(
+        self,
+        operation: wire.AdapterCommandKind,
+        name: str = "",
+        path: str = "",
+        timeout: float = 5.0,
+        *,
+        lease: int = 0,
+        expiry_unix_micros: int = 0,
+        generation: int | None = None,
+    ) -> wire.StatusJsonEvent:
+        deadline = time.monotonic() + timeout
+        return self._status(
+            timeout,
+            generation,
+            False,
+            lambda correlation_id: wire.AdapterCommandFrame(
+                correlation_id,
+                operation,
+                name,
+                path,
+                lease,
+                expiry_unix_micros,
+                0
+                if operation == wire.AdapterCommandKind.LIST
+                else _wire_deadline(deadline)[0],
+            ),
+            capture_status=False,
+            deadline=deadline,
+        )
+
+    def release_adapter(
+        self, lease: int, generation: int, timeout: float = 5.0
+    ) -> None:
+        """Write cleanup to the pin's engine, or stop when that generation ends."""
+        with self._state_lock:
+            self._require_generation_ready_locked(generation)
+            correlation_id = next(self._status_ids)
+            self._last_status_id = correlation_id
+        deadline = time.monotonic() + timeout
+        encoded = wire.serialize_message(
+            wire.AdapterCommandFrame(
+                correlation_id,
+                wire.AdapterCommandKind.RELEASE,
+                "",
+                "",
+                lease,
+                0,
+                _MAX_U64,
+            )
+        )
+        while True:
+            try:
+                self._write_bytes(encoded, generation, deadline=deadline)
+                return
+            except TimeoutError:
+                # Only a zero-byte timeout can be retried. A written release needs no response.
+                if time.monotonic() >= deadline:
+                    self._fail_generation(
+                        generation,
+                        EngineUnhealthy("native adapter release write timed out"),
+                    )
+                    return
+                with self._state_lock:
+                    self._require_generation_ready_locked(generation)
+
     def release_weights(self, timeout: float = 5.0) -> wire.StatusJsonEvent:
         """Ask an idle engine to give its weights back until the next request."""
         return self._status(timeout, None, False, wire.ReleaseRequestFrame)
@@ -825,11 +892,15 @@ class MultiplexedRuntime:
         fail_unanswered: bool,
         frame: Callable[[int], wire.ClientMessage] = wire.StatusRequestFrame,
         written: Callable[[], None] | None = None,
+        *,
+        capture_status: bool = True,
+        deadline: float | None = None,
     ) -> wire.StatusJsonEvent:
         """Send a frame to `generation`, or the current one, for its status JSON."""
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("status timeout must be positive")
-        deadline = time.monotonic() + timeout
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         with self._state_lock:
             if self._closed:
                 raise RuntimeClosed("runtime is closed")
@@ -838,7 +909,7 @@ class MultiplexedRuntime:
             self._require_generation_ready_locked(generation)
             correlation_id = next(self._status_ids)
             self._last_status_id = correlation_id
-            waiter = _StatusWaiter()
+            waiter = _StatusWaiter(capture_status=capture_status)
             self._status_waiters[correlation_id] = waiter
         try:
             encoded = wire.serialize_message(frame(correlation_id))
@@ -1508,7 +1579,6 @@ class MultiplexedRuntime:
 
     def _dispatch_status(self, event: wire.StatusJsonEvent) -> None:
         with self._state_lock:
-            self._last_status = event
             waiter = self._status_waiters.pop(event.correlation_id, None)
             if waiter is None:
                 if 0 < event.correlation_id <= self._last_status_id:
@@ -1517,6 +1587,8 @@ class MultiplexedRuntime:
                     f"native status references unknown correlation "
                     f"{event.correlation_id}"
                 )
+            if waiter.capture_status:
+                self._last_status = event
             waiter.result = event
             waiter.event.set()
 

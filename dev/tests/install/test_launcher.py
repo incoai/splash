@@ -453,7 +453,8 @@ class LauncherTests(unittest.TestCase):
                     self.misused(name, *arguments)
 
     def test_the_apps_launch_options_are_the_serve_options(self):
-        # The app's table (LaunchOption.all), but for the options the app sets itself.
+        # The app's table (LaunchOption.all), except options it sets itself and
+        # CLI-only model and adapter options.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -469,6 +470,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--lora",
+            "--lora-root",
             "--chat-template-file",
             "--reasoning-effort",
         }

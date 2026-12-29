@@ -32,9 +32,9 @@ inline auto moe_tile_input_rows(uint live) {
 struct MoePlainSum {
   static float value(float v) { return v; }
 };
-// Projection: 0 gate, 1 up, 2 down (metal/abi/MoE.h). Threadgroup (x, y) computes 64 columns of tile y, 32 a simdgroup;
-// store(o, v) must round v, the fp32 sum's Epilogue::value, to bf16.
-template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Epilogue = MoePlainSum, class Store,
+// Store the epilogue of each expert sum, rounding to bf16 unless a full precision tail is requested.
+template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Epilogue = MoePlainSum,
+          bool FullPrecisionTail = false, class Store,
           class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -74,7 +74,17 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         0, steps, 0, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
-    // A partial tile parks its sums in the stage, which the products no longer read.
+    if constexpr (FullPrecisionTail) {
+      gguf_elements(acc, [&](uint row, uint column, float v) {
+        if (row < tile.rows) store(out + ulong(row) * p.output_size + origin + column, Epilogue::value(v * scale));
+      });
+      return;
+    }
+    // A tile of R live rows stores its sums as they are. A partial tile parks
+    // them as bf16 in the simdgroup's stage, which its walk no longer reads,
+    // and each lane stores its column of the live rows. On the down pass of a
+    // 35B 2048-row chunk (16-core M5 Pro), a guard on each element's row took
+    // 17% more time, and parking every tile 2%.
     if (tile.rows == R) {
       gguf_elements(acc, [&](uint row, uint column, float v) {
         store(out + ulong(row) * p.output_size + origin + column, Epilogue::value(v * scale));

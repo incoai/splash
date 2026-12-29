@@ -57,6 +57,16 @@ ACCEPTED_CONTEXTS = {
 REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
 # Every shared option: accepted arguments with their value, and refused ones.
 OPTIONS = {
+    "--lora-root": values(
+        "--lora-root",
+        {str(LOOP_ADAPTER.parent): LOOP_ADAPTER.parent},
+        (
+            "",
+            " ",
+            str(LOOP_ADAPTER / "loop_adapter_mlx.json"),
+            str(LOOP_ADAPTER / "missing"),
+        ),
+    ),
     # An address, which the bind checks, or a UNIX socket's path.
     "--host": values(
         "--host",

@@ -29,10 +29,11 @@
 
 namespace splash::engine {
 
-// What a prompt's KV blocks are cached under beside its tokens.
+// What a prompt's KV blocks are cached under beside its tokens: images, salt and adapter.
 struct PromptIdentity final {
   std::span<const ImageSpan> images;
   CacheSalt salt;
+  AdapterCacheKey adapter{};
 };
 
 struct CacheLookup final {
@@ -65,6 +66,7 @@ private:
   [[nodiscard]] std::span<const uint64_t> matchableChain(std::span<const uint64_t> chain) const noexcept;
   std::vector<uint64_t> blocks_;
   const Cache *owner_ = nullptr;
+  AdapterCacheKey adapter_{};
   uint64_t kvGeneration_ = 0;
   uint32_t cachedTokens_ = 0;
 };
