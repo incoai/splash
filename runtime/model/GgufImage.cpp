@@ -608,8 +608,12 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
   }
 }
 
-// The rotation must name every tensor whose segments read H (D x), and the token table the rotated
-// gather decodes.
+// A dense target's rotation names every repacked tensor except the optional
+// output.weight, and no others. Only named projections read rotated inputs;
+// float segments, including float alpha/beta, read the original inputs.
+// The token table may stay plain in any supported stored format, or be the
+// one rotated PQ2_0 table whose gather inverts H (D x). GDN value heads use
+// grouped order, and both rotation forms take blocks of 1024 inputs.
 void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const std::vector<Image> &images) {
   const GgufRotation &rotation = *file.rotation();
   if (g.ffnKind == QwenFfnKind::SparseMoe) throw GgufError("rotated weights are supported for dense targets only");
@@ -619,11 +623,26 @@ void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const 
   for (const Image &image : images)
     for (const Repack &repack : image.repacks)
       for (const TensorRows &source : repack.sources) repacked.insert(source.name);
-  if (rotation.weights != repacked)
-    throw GgufError("the rotation must name every quantized tensor of the target and nothing else");
-  if (rotation.tables != std::set<std::string, std::less<>>{"token_embd.weight"} ||
-      file.require("token_embd.weight").type != ggml::kPQ2_0)
-    throw GgufError("the rotation's one token table must be token_embd.weight in PQ2_0");
+  for (const std::string &name : rotation.weights)
+    if (!repacked.contains(name))
+      throw GgufError("the rotation names a tensor the planner does not repack: " + name);
+  for (const std::string &name : repacked)
+    if (name != "output.weight" && !rotation.weights.contains(name))
+      throw GgufError("the rotation must name every quantized tensor of the target but output.weight, which it "
+                      "may leave unrotated: " +
+                      name);
+  if (rotation.tables.empty()) {
+    const GgufTensor &table = file.require("token_embd.weight");
+    if (!quantizedType(table.type))
+      throw GgufError("an unrotated token table must be a supported stored format: token_embd.weight (" +
+                      ggmlTypeName(table.type) + ")");
+  } else {
+    if (rotation.tables != std::set<std::string, std::less<>>{"token_embd.weight"} ||
+        file.require("token_embd.weight").type != ggml::kPQ2_0)
+      throw GgufError("the rotation's one token table must be token_embd.weight in PQ2_0");
+    if (rotation.explicitPost)
+      throw GgufError("an explicit-post rotation's token table cannot be gathered: token_embd.weight");
+  }
 }
 
 } // namespace
@@ -1103,8 +1122,14 @@ std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimens
 
 StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns) {
   const GgufTensor &tensor = file.require(name);
-  if (file.rotation()) throw GgufError("the tables of a rotated GGUF do not stream: " + name);
-  // The writer rebuilds NVFP4 rows, so those of the file cannot stream.
+  // A table stored rotated gathers through the rotation kernels, not as
+  // stored, so its rows do not stream; an unrotated table of a rotated GGUF
+  // (the token table left plain) streams as any other.
+  if (const std::optional<GgufRotation> &rotation = file.rotation();
+      rotation && rotation->tables.contains(name))
+    throw GgufError("the tables of a rotated GGUF do not stream: " + name);
+  // A table's image holds its rows as stored (storedRowBytes), but for
+  // NVFP4's, which the writer rebuilds.
   if (!quantizedType(tensor.type) || tensor.type == ggml::kNVFP4)
     throw GgufError("a table of type " + ggmlTypeName(tensor.type) + " does not stream: " + name);
   if (tensor.columns() != columns || !tensor.rows()) throw GgufError("unexpected shape for " + name);

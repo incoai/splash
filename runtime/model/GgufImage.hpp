@@ -361,7 +361,11 @@ struct Section final {
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
                                                   const std::vector<Section> &head);
 
-// Where the GGUF holds the rows of table `name`; throws GgufError for a tensor its image would not copy as stored.
+// Where the GGUF holds the rows of the tensor `name`, a table of `columns`
+// values a row whose image copies its rows as stored (a family's
+// table), for reading them from the file. Throws GgufError for a tensor of a
+// type its image does not copy as stored, of another width, or a table a
+// rotation stores rotated.
 [[nodiscard]] StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns);
 
 } // namespace splash::model::gguf

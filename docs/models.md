@@ -283,7 +283,7 @@ for the model.
 
 **Types.** Projections, experts, the head and the token table load in
 Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ1_S, IQ1_M, IQ2_XXS,
-IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, MXFP4, NVFP4, [PQ2_0](#pq2_0), Q2_0,
+IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, MXFP4, NVFP4, [PQ2_0](#pq2_0), Q2_0, [TQ1_0](#tq1_0),
 and in BF16 and F16 ([16-bit weights](#16-bit-weights)). They load as stored;
 nothing is quantized again. The exceptions:
 
@@ -364,6 +364,25 @@ not define. Splash loads its rotated GGUFs of Qwen3.8-27B, such as
 PTQ1_0 or Q2_0. On an M5 such a model also writes with int8 activations, which
 `--activations bf16` turns off ([activation
 precision](server.md#activation-precision)).
+
+## TQ1_0
+
+TQ1_0 is GGML type 34: ternary weights in 54-byte blocks of 256, repacked at
+load as 2-bit codes with one half scale d per block, decoded as d (code - 1).
+Token tables in TQ1_0 are gathered from their stored blocks.
+
+`LoyalAI/loyal-6gb` uses TQ1_0 block projections with the explicit-post
+rotation D (H x), an unrotated Q3_K head and an unrotated Q2_K token table.
+It loads as a text-only Qwen3.8-27B model:
+
+```sh
+./splash serve --model LoyalAI/loyal-6gb --language-only
+```
+
+TQ1_0 projections use bf16 activations. The rotation must name every repacked
+tensor except the optional head, and keep GDN value heads in grouped order.
+An explicit-post rotated token table is refused because its inverse gather
+is not implemented; an unrotated table may use any supported stored format.
 
 ## Drafts
 

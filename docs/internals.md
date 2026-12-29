@@ -612,7 +612,7 @@ accelerators where the grid is wide enough.
 
 #### Rotated projections
 
-A projection with a rotation (Ternary-Bonsai's PQ2_0) rotates its input once,
+A projection with a rotation (PQ2_0 or TQ1_0) rotates its input once with signs before or after the transform,
 and all its quantized segments read that. In int8 activations on Apple10 the
 rotation writes int8 rows with a scale for each block, over which it spreads a
 row's values evenly.

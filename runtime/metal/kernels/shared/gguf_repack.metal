@@ -272,6 +272,20 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       gguf_copy_d(blk, j, meta);
       break;
     }
+    case GGUF_FMT_TQ10: {   // 256 weights: qs[0..31] hold 5 trits each, qs[32..47] another 5, qh[0..3] another 4.
+                            // Extract trit n as (((byte * 3^n) mod 256) * 3) >> 8, then store its 2-bit code.
+      for (uint e = 0; e < 32; ++e) {
+        const uint l = 32 * j + e, s = l >= 160 ? l - 160 : 0;
+        const uint byte = l < 160 ? blk[e] : l < 240 ? blk[32 + s % 16] : blk[48 + s % 4];
+        const uint n = l < 160 ? j : l < 240 ? s / 16 : (l - 240) / 4;
+        uint mul = 1;
+        for (uint i = 0; i < n; ++i) mul *= 3;
+        lo[quant_slot(e)] = uchar((((byte * mul) & 0xFF) * 3) >> 8);
+      }
+      gguf_store_bits(lo, 2, out0);
+      if (j == 0) { meta[0] = blk[52]; meta[1] = blk[53]; }
+      break;
+    }
     case GGUF_FMT_IQ2XXS: {   // {d, {qs[4], signs and scale}[8]}: entry l covers elements 8l..8l+7
       const uint2 q = gguf_words_at(blk + 2 + 8 * j);
       *(device uint2 *)out0 = uint2(gguf_byte_turns(q.x, q.x >> 16), gguf_xxs_word(q.y));
