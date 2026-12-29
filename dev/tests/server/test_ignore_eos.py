@@ -1,7 +1,12 @@
-import json
 import unittest
 
-from dev.tests.server_fixtures import FakeConstraintFactory, FakeRuntime, Harness, Plan
+from dev.tests.server_fixtures import (
+    FakeConstraintFactory,
+    FakeRuntime,
+    Harness,
+    Plan,
+    function_tool,
+)
 from server import protocol as wire
 
 CHAT = ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]})
@@ -23,11 +28,9 @@ class IgnoreEosTests(unittest.TestCase):
         for path, body in (CHAT, COMPLETION):
             for fields in ({}, {"ignore_eos": False}, {"ignore_eos": True}):
                 with self.subTest(path=path, fields=fields):
-                    status, _, payload = harness.request(
-                        "POST", path, {**body, "max_tokens": 1, **fields}
-                    )
-                    self.assertEqual(status, 200, payload)
-                    choice = json.loads(payload)["choices"][0]
+                    choice = harness.post(path, {**body, "max_tokens": 1, **fields})[
+                        "choices"
+                    ][0]
                     self.assertEqual(choice["finish_reason"], "length")
         self.assertEqual(
             [request.frame.flags for request in runtime.requests],
@@ -40,24 +43,22 @@ class IgnoreEosTests(unittest.TestCase):
             # A null ignore_eos is one left out.
             for value in (1, "true", {}):
                 with self.subTest(path=path, value=value):
-                    status, _, payload = harness.request(
-                        "POST", path, {**body, "ignore_eos": value}
+                    payload = harness.post(
+                        path, {**body, "ignore_eos": value}, status=400
                     )
-                    self.assertEqual(status, 400)
                     self.assertEqual(
-                        json.loads(payload)["error"]["message"],
+                        payload["error"]["message"],
                         "ignore_eos must be a boolean",
                     )
         self.assertEqual(runtime.requests, [])
 
     def test_grammar_constrained_generation_rejects_it(self):
-        # The grammar decides where constrained tool calls, output under
-        # tool_choice none and structured output end.
+        # The grammar decides where constrained output ends.
         factory = FakeConstraintFactory()
         harness, runtime = self.harness(
             Plan([[4]]), Plan([[4]]), constraint_factory=factory
         )
-        tools = [{"type": "function", "function": {"name": "weather"}}]
+        tools = [function_tool("weather")]
         schema = {"type": "json_schema", "json_schema": {"schema": {}}}
         for fields in (
             {"tools": tools, "tool_choice": "none"},
@@ -67,24 +68,19 @@ class IgnoreEosTests(unittest.TestCase):
             {"response_format": {"type": "json_object"}},
         ):
             with self.subTest(fields=fields):
-                status, _, payload = harness.request(
-                    "POST", CHAT[0], {**CHAT[1], **fields, "ignore_eos": True}
+                payload = harness.post(
+                    CHAT[0], {**CHAT[1], **fields, "ignore_eos": True}, status=400
                 )
-                self.assertEqual(status, 400)
                 self.assertEqual(
-                    json.loads(payload)["error"]["message"],
+                    payload["error"]["message"],
                     "ignore_eos cannot be combined with constrained tool calls, "
                     "tool_choice none or structured output",
                 )
         self.assertEqual((runtime.requests, factory.grammars), ([], []))
-        # Unconstrained text ignores end-of-sequence as asked, and so do tool
-        # calls that nothing constrains.
+        # Unconstrained text ignores end-of-sequence, and so do unconstrained calls.
         for fields in ({"response_format": {"type": "text"}}, {"tools": tools}):
             with self.subTest(fields=fields):
-                status, _, payload = harness.request(
-                    "POST", CHAT[0], {**CHAT[1], **fields, "ignore_eos": True}
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post(CHAT[0], {**CHAT[1], **fields, "ignore_eos": True})
                 self.assertEqual(runtime.requests[-1].frame.flags, IGNORE_EOS)
                 self.assertEqual(
                     runtime.requests[-1].frame.constraint, wire.ConstraintMode.NONE

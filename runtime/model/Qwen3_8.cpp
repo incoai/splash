@@ -52,9 +52,9 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
       rotate(gdn->outputProjection, named(prefix + "ssm_out.weight"));
       if (named(prefix + "ssm_out.weight")) gdn->outputHeadOrder = ops::GdnHeadOrder::Grouped;
     }
-    rotate(layer.gateProjection, named(prefix + "ffn_gate.weight"));
-    rotate(layer.upProjection, named(prefix + "ffn_up.weight"));
-    rotate(layer.downProjection, named(prefix + "ffn_down.weight"));
+    rotate(layer.ffn.gate, named(prefix + "ffn_gate.weight"));
+    rotate(layer.ffn.up, named(prefix + "ffn_up.weight"));
+    rotate(layer.ffn.down, named(prefix + "ffn_down.weight"));
   }
   rotate(weights.logitsProjection, named("output.weight"));
   if (rotation.tables.contains("token_embd.weight")) {
@@ -67,24 +67,14 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
 
 } // namespace
 
-const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &) noexcept { return nullptr; }
-std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept {
-  return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
-}
-
-Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                                  const QwenTargetFiles &files) {
-  const auto readFfn = [&](WeightFile &file, Qwen3_8LayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
-    layer.gateProjection =
-        format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
-    layer.upProjection =
-        format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
-    layer.downProjection =
-        format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
-  };
+Qwen3_8Weights loadTargetWeights(metal::MetalBackend &backend, Qwen3_8Layout layout, const QwenTargetFiles &files) {
   Qwen3_8Weights weights = loadQwenTarget<Qwen3_8Weights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
-        return readQwenTargetWeights<Qwen3_8Weights>(layout, loader, format, readFfn);
+        return readQwenTargetWeights<Qwen3_8Weights>(
+            layout, loader, format,
+            [&](WeightFile &file, Qwen3_8LayerWeights &layer, uint32_t) {
+              layer.ffn = readDenseFfn(file, format, layout);
+            });
       });
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);

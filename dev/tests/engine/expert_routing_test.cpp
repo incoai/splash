@@ -11,10 +11,9 @@ using namespace splash;
 
 namespace {
 
-// Only the fourth row visits experts 2 and 3. Reading the first eight ids
-// contiguously loses that row when a shared expert follows each pair.
+// Only the fourth row visits experts 2 and 3: a reader that skips no shared expert's id loses that row.
 void checkRouting(uint32_t shared) {
-  constexpr MoeGroupParams params{4, 2, 8, 256, 0, 0, 0, 1, 0};
+  constexpr MoeGroupParams params{4, 2, 8, 256, 0, 0, 0, 1, 0, 0};
   std::vector<uint32_t> ids;
   for (const uint32_t first : {0U, 0U, 0U, 2U}) {
     ids.push_back(first);

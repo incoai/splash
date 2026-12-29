@@ -13,26 +13,11 @@
 
 namespace splash::metal {
 
-// Holds every buffer of a backend in one residency set, wired between the
-// commands of its command queue. One request holds them only about two
-// seconds, so a heartbeat requests residency every 500 ms. After keepAlive
-// without a command, never when it is infinite, it ends residency, which Metal
-// applies at its next GPU operation on any queue: one dispatch of the kick
-// kernel, whose pipeline the backend builds with its library, on a queue of
-// its own, as the runtime keeps exactly one command in flight on the command
-// queue. Destruction ends residency without GPU work: a backend being torn
-// down must not start any. The backend's set is used only on the heartbeat's
-// serial queue.
-//
-// The set is never attached to the command queue or a command buffer: Metal
-// makes an attached set resident before every command buffer starts, so each
-// one would wait for all of its memory first, which slowed decode several
-// fold near the GPU's working set limit. A command makes resident only what
-// its encoders use (MetalBackend::setTableReach).
+// Keeps a backend's buffers resident: Metal holds a request about two seconds, so a heartbeat renews it until keepAlive
+// passes without a command. Never attach the set to the queue: each command would wait for all of it.
 class Residency final {
 public:
-  // A one-thread kernel that writes one word of its buffer 0
-  // (kernels/shared/residency.metal).
+  // Metal ends residency only at its next GPU operation: this kernel writes one word of its buffer 0.
   static constexpr std::string_view kKickPipeline = "residency_kick";
 
   Residency(id<MTLDevice> device, id<MTLComputePipelineState> kick,
@@ -57,8 +42,6 @@ public:
   ~Residency() {
     dispatch_source_cancel(heartbeat_);
     // Runs after any beat or request already queued: they use this object.
-    // Metal applies the end at the process's next GPU operation, or frees
-    // the set at exit.
     dispatch_sync(queue_, ^{
       std::lock_guard lock(mutex_);
       if (held_) [set_ endResidency];
@@ -68,9 +51,6 @@ public:
   Residency(const Residency &) = delete;
   Residency &operator=(const Residency &) = delete;
 
-  // Adds the buffer to the set and restarts the keep-alive: a held set wires
-  // it at the commit, and a lapsed one is requested again off the caller's
-  // thread (use()).
   void add(id<MTLBuffer> buffer) {
     dispatch_sync(queue_, ^{
       [set_ addAllocation:buffer];
@@ -86,8 +66,7 @@ public:
     });
   }
 
-  // Marks a command. A lapsed set is requested again at once, off the
-  // caller's thread, and the heartbeat resumes.
+  // Marks a command; a lapsed set is requested again off the caller's thread.
   void use() {
     {
       std::lock_guard lock(mutex_);

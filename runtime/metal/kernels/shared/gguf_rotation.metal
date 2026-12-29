@@ -1,6 +1,5 @@
-// Prism ML's input rotation (metal/abi/Gguf.h): the normalized Walsh-Hadamard transform of every block of
-// GGUF_ROTATION_BLOCK values, in fp32 and rounded once to bf16. Thread tid holds values tid + 256 i of a block;
-// butterfly stages of strides below 32 pair values of one simdgroup, the others pass through threadgroup memory.
+// Prism ML's input rotation (metal/abi/Gguf.h): each block's normalized Walsh-Hadamard transform. Thread tid holds
+// values tid + 256 i of a block.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
@@ -13,12 +12,10 @@
 using namespace metal;
 
 static_assert(GGUF_ROTATION_BLOCK == 4 * GGUF_ROTATION_THREADS, "a rotation thread holds four values of its block");
-// 1 / sqrt(GGUF_ROTATION_BLOCK), which normalizes the transform.
 constant constexpr float kRotationScale = 1.0f / 32.0f;
 static_assert(GGUF_ROTATION_BLOCK == 1024, "kRotationScale is 1 / sqrt(GGUF_ROTATION_BLOCK)");
 
-// The unnormalized transform of a block, v[i] being value tid + 256 i: each stage maps the pair (x, y) of values
-// `stride` apart to (x + y, x - y). The transformed block is left in `values`.
+// The unnormalized transform of a block, v[i] being value tid + 256 i, left in `values`.
 inline void rotation_butterflies(float4 v, threadgroup float *values, uint tid) {
   v = hadamard32(v, tid);
   for (uint i = 0; i < 4; ++i) values[tid + i * GGUF_ROTATION_THREADS] = v[i];
@@ -34,8 +31,7 @@ inline void rotation_butterflies(float4 v, threadgroup float *values, uint tid) 
   }
 }
 
-// The rotated input of a projection whose weights were stored for it: output = H (D input) per block of each row.
-// Grid (width / GGUF_ROTATION_BLOCK, rows).
+// output = H (D input) per block of each row. Grid (width / GGUF_ROTATION_BLOCK, rows).
 kernel void gguf_rotate(device const bfloat *input [[buffer(0)]], device const char *signs [[buffer(1)]],
                         device bfloat *output [[buffer(2)]], constant GgufRotationParams &p [[buffer(3)]],
                         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -88,7 +84,6 @@ kernel void gguf_rotate_int8(device const bfloat *input [[buffer(0)]], device co
   threadgroup float peak[GGUF_ROTATION_THREADS / 32];
   threadgroup uint simd_finite[GGUF_ROTATION_THREADS / 32];
   const uint K = p.width, column = group.x * GGUF_ROTATION_BLOCK;
-  // Row group z: its rows' inputs, and their int8 rows and scales, in a pipeline of several.
   if (kInt8RowGroups > 1) {
     input += ulong(group.z) * p.rows * K;
     output += group.z * gguf_rotation_int8_bytes(K, p.rows);
@@ -201,10 +196,8 @@ kernel void gguf_embed_rotated_pq20(device const uint *tokens [[buffer(0)]], dev
   }
 }
 
-// An oQh tensor's input rotation (ops::InputRotation with bit signs, metal/abi/Trellis.h): H (D x) / sqrt(Block) of
-// each block of a row (trellis_rotate_block) in bf16, and for the plans of an fp32 destination (`_f32`) the low parts
-// `low_offset` bytes past the rows, and the block sums of the rows, `sums_offset` bytes past them, for the codes whose
-// centre the tiles correct. Grid (width / Block, rows), trellis_rotation_threads(Block) threads.
+// Block sums lie `sums_offset` bytes into the output and, for _f32, low parts `low_offset`.
+// Grid (width / Block, rows), trellis_rotation_threads(Block) threads.
 #define GGUF_ROTATE_BITS_AS(Name, Block, Split)                                                                      \
   kernel void Name(device const bfloat *input [[buffer(0)]], device const uint *signs [[buffer(1)]],                 \
                    device uchar *output [[buffer(2)]], constant TrellisRotationParams &p [[buffer(3)]],             \

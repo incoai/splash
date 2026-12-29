@@ -5,7 +5,7 @@ RELEASE_VERSION ?= $(shell git describe --tags --always)
 PACKAGE_ARGS = --version "$(RELEASE_VERSION)" --macos-min "$(MACOS_MIN_VERSION)"
 
 .PHONY: package package-bottle package-check
-package: install-environment all
+package: install-environment verify-build-identity
 	$(PYTHON) dev/tools/package.py $(PACKAGE_ARGS)
 
 package-bottle:
@@ -23,10 +23,10 @@ SIGN_IDENTITY ?=
 APP_ARGS = $(PACKAGE_ARGS) \
 	$(if $(SIGN_IDENTITY),--sign "$(SIGN_IDENTITY)")
 .PHONY: app dmg check-app
-app: install-environment all
+app: install-environment verify-build-identity
 	$(PYTHON) dev/tools/package_app.py app $(APP_ARGS)
 
-dmg: install-environment all
+dmg: install-environment verify-build-identity
 	$(PYTHON) dev/tools/package_app.py dmg $(APP_ARGS)
 
 # dist/release/RELEASE_VERSION, release RELEASE_VERSION of Splash, made from
@@ -55,7 +55,7 @@ RELEASE_ARGS = $(APP_ARGS) --notes "$(RELEASE_NOTES)" \
 	$(if $(SPARKLE_KEY_FILE),--sparkle-key-file "$(SPARKLE_KEY_FILE)") \
 	$(if $(filter 1,$(DRY_RUN)),--dry-run)
 .PHONY: release-app
-release-app: install-environment all
+release-app: install-environment verify-build-identity
 	@test -n "$(RELEASE_NOTES)" || { echo "set RELEASE_NOTES to the release notes, a Markdown file"; exit 1; }
 	@test -z "$(filter-out 0 1,$(DRY_RUN))" || { echo "set DRY_RUN to 1 for a dry run, or leave it out"; exit 1; }
 	$(PYTHON) dev/tools/release_app.py $(RELEASE_ARGS)
@@ -63,8 +63,7 @@ release-app: install-environment all
 # The app's own tests, one at a time; the Python ones cover what packages it.
 # A test that pumps the main thread holds every other main-actor test, and the
 # app's own tasks such as following a server's start, until it returns, so beside
-# it they miss their clocks: run in parallel, a different test failed from run
-# to run (M6, 2 of 4 runs).
+# it they miss their clocks.
 check-app:
 	swift test --package-path app --no-parallel
 
@@ -78,7 +77,7 @@ publish-test:
 	$(PYTHON) dev/tools/publish_test.py $(PACKAGE_ARGS) --repo "$(TEST_RELEASE_REPO)"
 
 PYTHON_TEST_PATTERN ?= test_*.py
-PYTHON_TEST_JOBS ?= 1
+PYTHON_TEST_JOBS ?= 4
 # Comma-separated subset of claude,opencode,codex,hermes,pi for the real client
 # gates on a machine that lacks one of them; empty runs all five.
 AGENT_CLIENTS ?=
@@ -120,13 +119,13 @@ check-native-cpu: platform-check $(TARGET) test-engine-cpu
 
 check-native-metal: platform-check $(TARGET) test-engine-metal test-sanitizers-metal
 
-# Build every native test, benchmark and tool, the outputs TEST_CONFIG_TARGETS,
-# TEST_KERNEL_CONFIG_TARGETS and PRODUCTION_FLAG_TOOLS name, and run none but
-# kernel-memory-check, which reads the compiled kernels and needs no GPU:
-# hosted CI has no GPU the Metal tests support and no model for the real-model
-# tests and profiles, and builds them so that none breaks unnoticed.
+# Build every native test, benchmark and tool, the outputs TEST_CONFIG_TARGETS
+# and TEST_KERNEL_CONFIG_TARGETS name, and run none but kernel-memory-check,
+# which reads the compiled kernels and needs no GPU: hosted CI has no GPU the
+# Metal tests support and no model for the real-model tests and profiles, and
+# builds them so that none breaks unnoticed.
 check-native-build: platform-check $(TARGET) $(TEST_CONFIG_TARGETS) \
-	$(TEST_KERNEL_CONFIG_TARGETS) $(PRODUCTION_FLAG_TOOLS) kernel-memory-check
+	$(TEST_KERNEL_CONFIG_TARGETS) kernel-memory-check
 
 # Reads the compiled kernels: memory that one threadgroup of a dispatch writes
 # and another reads takes coherent(device) on both sides, which no test can tell
@@ -135,17 +134,12 @@ kernel-memory-check: platform-check install-environment $(PRODUCTION_AIRS)
 	$(PYTHON) dev/tools/check_kernel_memory.py $(PRODUCTION_AIRS)
 
 # Every Python test, each in the directory of what it tests (dev/tests/server,
-# install or tools). Discovering dev/tests keeps this gate complete as tests
-# are added; discovered from the checkout root (-t .), a module has the package
-# name it is imported by, so none loads twice. The installer tests check
-# configurations with the engine. With PYTHON_TEST_JOBS above 1 the same modules
-# run that many at a time, a process each (dev/tools/python_tests.py), as hosted
-# CI runs them: 4 on its 6 cores, in 3 minutes where they took 11 one after
-# another (12-02).
+# install or tools), PYTHON_TEST_JOBS modules at a time, a process each: what
+# unittest's discovery finds, so that this gate stays complete as tests are
+# added. The installer tests check configurations with the engine.
 test-python: install-development $(TARGET)
-	$(if $(filter-out 1,$(PYTHON_TEST_JOBS)),$(PYTHON) dev/tools/python_tests.py \
-		--jobs $(PYTHON_TEST_JOBS) --start dev/tests --pattern '$(PYTHON_TEST_PATTERN)', \
-		$(PYTHON) -m unittest discover -s dev/tests -t . -p '$(PYTHON_TEST_PATTERN)')
+	$(PYTHON) dev/tools/python_tests.py --jobs $(PYTHON_TEST_JOBS) --start dev/tests \
+		--pattern '$(PYTHON_TEST_PATTERN)'
 
 check-python: install-development test-python
 	$(PYTHON) -m compileall -q server install/*.py \
@@ -204,18 +198,16 @@ EXACT_STATES_MODEL ?= mlx-community/Qwen3.8-27B-4bit
 BASELINE ?=
 ANE_FFN_SHARE ?=
 ANE_FFN_SHARE_ARGS = $(if $(ANE_FFN_SHARE),--ane-ffn-share "$(ANE_FFN_SHARE)",)
-test-performance-real: preflight $(TARGET) $(TEST_BACKEND_BENCHMARK) $(LIB) \
-		$(if $(BASELINE),$(WEIGHT_DIGESTS))
+test-performance-real: preflight $(TARGET) $T/backend-benchmark $(LIB) \
+		$(if $(BASELINE),$T/weight-digests)
 	@mkdir -p "$(MODEL_RESULTS)"
-	@$(BUILD_ID_PYTHON) $(BUILD_ID_SCRIPT) check --root . \
-		--header $(BUILD_ID_HEADER) --stamp $(BUILD_ID_STAMP) \
-		$(BUILD_ID_CONSTANT_ARGS) --binary $(TEST_BACKEND_BENCHMARK)
+	@$(BUILD_ID_PYTHON) $(BUILD_ID_SCRIPT) check $(BUILD_ID_ARGS) --binary $T/backend-benchmark
 ifneq ($(BASELINE),)
 	$(PYTHON) -m dev.benchmarks.backend_regression --baseline "$(BASELINE)" \
 		--model-root "$(MODEL_ROOT)" --output-dir "$(MODEL_RESULTS)" \
 		$(ANE_FFN_SHARE_ARGS) $(WEIGHT_DIGESTS_ARGS)
 else
-	@$(TEST_BACKEND_BENCHMARK) $(LIB) "$(MODEL_ROOT)" \
+	@$T/backend-benchmark $(LIB) "$(MODEL_ROOT)" \
 		--scenario decode,partial,short --samples 3 $(ANE_FFN_SHARE_ARGS) \
 		--progress "$(MODEL_RESULTS)/backend-benchmark-progress.jsonl" \
 		> "$(MODEL_RESULTS)/backend-benchmark.json" \
@@ -251,10 +243,10 @@ test-pressure-real: preflight $(TARGET) verify-build-identity
 # both builds of the comparison with BASELINE, and leaves their bytes out of
 # the images (dev/tools/weight_digests.mm).
 WEIGHT_DIGESTS_ARGS ?=
-verify-models: preflight $(TARGET) $(WEIGHT_DIGESTS) $(LIB)
+verify-models: preflight $(TARGET) $T/weight-digests $(LIB)
 	@$(PYTHON) dev/tools/installer_restarts.py $(MODEL_ARGS)
 	@mkdir -p "$(MODEL_RESULTS)"
-	@$(WEIGHT_DIGESTS) $(LIB) "$(MODEL_ROOT)" $(WEIGHT_DIGESTS_ARGS) \
+	@$T/weight-digests $(LIB) "$(MODEL_ROOT)" $(WEIGHT_DIGESTS_ARGS) \
 		> "$(MODEL_RESULTS)/weights.json"
 	@echo "weight images: $(MODEL_RESULTS)/weights.json"
 

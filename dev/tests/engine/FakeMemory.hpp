@@ -27,13 +27,7 @@ struct HostEvent final {
   engine::MemoryPressure pressure = engine::MemoryPressure::Normal;
 };
 
-// Every fake that allocates (TestKvStorage's extents; the Executor's states,
-// per-request reads and pools; Weights) allocates through an admission (the
-// real MemoryGovernor's where the test has one), inside which FakeMemory
-// counts the bytes for their holder and sets metalStatistics(), which the
-// stand-in backend reports to the governor, as MetalBackend allocates inside
-// the reservation. It decides nothing. The host's available and spare memory
-// are what other applications and the engine leave of it. Script events at
+// Counts what every fake allocates inside an admission, and what the host and the device then report. Script events at
 // or before the clock's start apply at construction.
 class FakeMemory final {
 public:
@@ -62,9 +56,7 @@ public:
   FakeMemory &operator=(const FakeMemory &) = delete;
   ~FakeMemory() { metalStatistics() = {}; }
 
-  // Runs `admission` for `bytes`; admitted, `holder` holds them from inside
-  // the admitted operation; refused, nothing changes and the result names the
-  // cause.
+  // `holder` holds the bytes from inside the admitted operation; a refusal changes nothing.
   [[nodiscard]] metal::AllocationResult allocate(const metal::AllocationAdmission &admission,
                                                  std::string_view holder, uint64_t bytes) {
     return admission(bytes, [&] { change(holder, static_cast<int64_t>(bytes)); });
@@ -76,10 +68,7 @@ public:
       throw std::logic_error("fake memory released more than " + std::string(holder) + " holds");
     change(holder, -static_cast<int64_t>(bytes));
   }
-  // From now on the device holds `bytes` of Metal memory outside the
-  // backend's buffers (pipelines, driver allocations, other code in the
-  // process) beside what the fakes hold; the host's readings count only
-  // theirs.
+  // Metal memory outside the backend's buffers.
   void holdUntracked(uint64_t bytes) {
     untracked_ = bytes;
     metalStatistics().deviceCurrentAllocatedBytes = total_ + untracked_;
@@ -96,14 +85,12 @@ public:
   [[nodiscard]] uint64_t peakOverHost() const noexcept { return peakOverHost_; }
   [[nodiscard]] const std::vector<Change> &changes() const noexcept { return changes_; }
 
-  // The host as the governor samples it (MemoryGovernor::HostMemoryProvider):
-  // available = spare = what other applications and the engine leave, the
-  // engine's bytes as they stood the reading lag ago.
+  // What other applications and the engine leave, the engine's bytes as they stood the reading lag ago.
   [[nodiscard]] engine::MemoryGovernor::HostMemoryProvider hostMemory() {
     return [this]() -> std::optional<engine::HostMemory> {
       const uint64_t used = other_ + totalAt(now_ - config_.readingLagMilliseconds);
       const uint64_t free = used < config_.hostBytes ? config_.hostBytes - used : 0;
-      return engine::HostMemory{free, free};
+      return engine::HostMemory{free, free, other_};
     };
   }
   [[nodiscard]] engine::MemoryPressure pressure() const noexcept { return pressure_; }
@@ -201,9 +188,7 @@ struct GovernorLimits final {
   return {{0.0, otherBytes, engine::MemoryPressure::Warning}};
 }
 
-// Other applications hold `otherBytes` from the start and keep only
-// `laterBytes` from `releaseMilliseconds` on: an engine that starts short of
-// host memory.
+// `otherBytes` held from the start, `laterBytes` from `releaseMilliseconds` on.
 [[nodiscard]] inline std::vector<HostEvent> lowHostAtStart(uint64_t otherBytes, uint64_t laterBytes,
                                                            double releaseMilliseconds) {
   return {{0.0, otherBytes, engine::MemoryPressure::Normal},

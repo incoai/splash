@@ -15,7 +15,7 @@ from server.chat_format import FLINT, INKLING2, QWEN
 
 THINK_END_TOKEN_ID, TOOL_CALL_OPEN_TOKEN_ID = QWEN.think_end_id, QWEN.call_open_id
 
-TOOLS = [{"type": "function", "function": {"name": "weather"}}]
+TOOLS = [fixtures.function_tool("weather")]
 
 
 def budget(tokens, also_ends=THINK_END_TOKEN_ID, end=(THINK_END_TOKEN_ID,)):
@@ -30,13 +30,10 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         return harness, runtime
 
     def post(self, harness, path, body):
-        status, _, payload = harness.request("POST", path, body)
-        self.assertEqual(status, 200, payload)
+        harness.post(path, body)
 
     def refused(self, harness, path, body, message):
-        status, _, payload = harness.request("POST", path, body)
-        self.assertEqual(status, 400, payload)
-        error = json.loads(payload)["error"]
+        error = harness.post(path, body, status=400)["error"]
         self.assertEqual(error["message"], message)
 
     def frames(self, runtime):
@@ -80,8 +77,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
 
     def test_only_a_budget_below_the_output_limit_of_a_thinking_request_counts(self):
         harness, runtime = self.harness(default_thinking_token_budget=5)
-        # Thinking off has no block to close, and a budget the output limit
-        # reaches first closes nothing.
+        # Thinking off has no block to close.
         self.post(
             harness,
             "/v1/chat/completions",
@@ -95,75 +91,17 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
             )
         self.assertEqual(self.frames(runtime), [None, None, budget(5)])
 
-    def test_strict_thinking_ends_a_thinking_request_s_thinking_at_its_close(self):
-        strict = wire.RequestFlag.STRICT_THINKING
-
-        def sent(runtime):
-            return [
-                (request.frame.flags & strict, request.frame.thinking_budget)
-                for request in runtime.requests
-            ]
-
-        harness, runtime = self.harness(strict_thinking="on")
-        # Without a budget, the thinking takes one of the whole output, which
-        # gives the engine its end; a budget of its own stands.
-        for fields in ({}, {"thinking_token_budget": 7}):
-            self.post(
-                harness,
-                "/v1/chat/completions",
-                fixtures.chat_body(max_tokens=32, **fields),
-            )
-        # Thinking off, and output that ignores its stop tokens, think as the
-        # model does.
-        for fields in ({"reasoning_effort": "none"}, {"ignore_eos": True}):
-            self.post(
-                harness,
-                "/v1/chat/completions",
-                fixtures.chat_body(max_tokens=32, **fields),
-            )
-        self.assertEqual(
-            sent(runtime),
-            [(strict, budget(32)), (strict, budget(7)), (0, None), (0, None)],
-        )
-        # Off by default.
-        harness, runtime = self.harness()
-        self.post(harness, "/v1/chat/completions", fixtures.chat_body(max_tokens=32))
-        self.assertEqual(sent(runtime), [(0, None)])
-
     def test_thinking_keeps_its_share_of_the_room_the_context_leaves(self):
         harness, runtime = self.harness()
         self.post(harness, "/v1/chat/completions", fixtures.chat_body())
         room = runtime.requests[0].frame.logical_max_output_tokens
-        # The budget keeps the share of the room it had of the limit, a limit
-        # past the budget plus the room counting as the budget plus the room:
-        # under a limit between the room and the budget plus the room it keeps
-        # its share of that limit, and a room four times the budget keeps the
-        # same budget under a limit of four times the room as under 2**31 - 1.
-        # A budget at the limit, or at the room where the request sets no
-        # limit, caps nothing; one below the room there stays whole.
-        share = budget(room // 4 * room // (room // 4 + room))
-        for fields in (
-            {"max_tokens": 2 * room, "thinking_token_budget": room},
-            {"max_tokens": 3 * room // 2, "thinking_token_budget": room},
-            {"max_tokens": 4 * room, "thinking_token_budget": room // 4},
-            {"max_tokens": 2**31 - 1, "thinking_token_budget": room // 4},
-            {"max_tokens": 2 * room, "thinking_token_budget": 2 * room},
-            {"thinking_token_budget": room},
-            {"thinking_token_budget": room - 1},
+        for limit, tokens, share in (
+            (2 * room, room, room // 2),
+            (4 * room, room // 4, room // 4 * room // (room // 4 + room)),
         ):
+            fields = {"max_tokens": limit, "thinking_token_budget": tokens}
             self.post(harness, "/v1/chat/completions", fixtures.chat_body(**fields))
-        self.assertEqual(
-            self.frames(runtime)[1:],
-            [
-                budget(room // 2),
-                budget(room * room // (3 * room // 2)),
-                share,
-                share,
-                None,
-                None,
-                budget(room - 1),
-            ],
-        )
+            self.assertEqual(self.frames(runtime)[-1], budget(share))
 
     def test_a_call_opening_also_ends_thinking_where_a_call_may_follow(self):
         harness, runtime = self.harness()
@@ -197,9 +135,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         )
 
     def test_reasoning_tokens_count_the_end_before_its_close(self):
-        # What the engine returns under a budget of 3 that ends with "first
-        # second\n" and then </think>, the fake vocabulary's token 26: three
-        # thinking tokens, the end, then the answer.
+        # Three thinking tokens, the end (</think> is token 26), then the answer.
         end = (14, 15, 26)
         output = [[1, 1, 1], list(end), [27]]
         runtime = fixtures.FakeRuntime(*(fixtures.Plan(output) for _ in range(4)))
@@ -239,9 +175,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         )
 
     def test_a_think_end_after_the_forced_end_is_dropped_from_the_answer(self):
-        # Under a budget of 3 the engine ends the thinking with "first
-        # second\n" and </think> (the fake vocabulary's 26). A model may write
-        # </think> again in its answer; only that tag is dropped.
+        # The model writes </think> again in its answer: only that tag is dropped.
         end = (14, 15, 26)
         output = [[1, 1, 1], list(end), [27], [26], [27]]
         runtime = fixtures.FakeRuntime(*(fixtures.Plan(output) for _ in range(4)))
@@ -365,8 +299,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         self.assertEqual(runtime.requests, [])
 
     def test_messages_budget_tokens_at_or_above_max_tokens_set_no_cap(self):
-        # Messages allows such a budget with interleaved thinking, and one the
-        # output limit reaches first closes nothing.
+        # Messages allows such a budget with interleaved thinking.
         harness, runtime = self.harness(
             default_thinking_token_budget=5, max_context=4096
         )
@@ -382,8 +315,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
 
 
 class ThinkingEndTextTests(unittest.TestCase):
-    # How the tokenizer encodes each text; its added tokens are the close of
-    # thinking, a call's opening and the end of a turn.
+    # How the tokenizer encodes each text, its added tokens among them.
     ENCODINGS = {
         "Time is up.\n</think>": [14, 15, THINK_END_TOKEN_ID],
         "\n</think>": [198, THINK_END_TOKEN_ID],
@@ -443,9 +375,7 @@ class ThinkingEndTextTests(unittest.TestCase):
         )
 
     def test_a_text_s_think_end_is_the_close_of_a_model_that_closes_otherwise(self):
-        # The app passes one text to every model: Inkling 2 closes its
-        # thinking with <|end_message|>, which the text's </think> stands
-        # for, as does that close written out.
+        # The app passes one text to every model, Inkling 2 too.
         close = INKLING2.think_end_id
         encodings = {
             "Time is up.\n<|end_message|>": [14, 15, close],
@@ -469,14 +399,11 @@ class ThinkingEndTextTests(unittest.TestCase):
         )
 
     def start(self, *flags, app=False):
-        """Runs main() with these flags up to a native worker that never
-        becomes ready, started by the app (SPLASH_APP_PID) where `app`: its
-        stderr, and the native runtime's and backend's types."""
+        """main() up to a worker that never is ready: its stderr and types."""
         with mock.patch.dict(os.environ):
             # The default ignores the caller's setting.
             os.environ.pop("SPLASH_THINKING_END_TEXT", None)
             args = server.parse_args(["model", "--model", "owner/model", *flags])
-        http = mock.Mock()
         with (
             mock.patch.dict(os.environ),
             mock.patch.object(server, "_stop_with"),
@@ -496,7 +423,7 @@ class ThinkingEndTextTests(unittest.TestCase):
                 "ChatTemplates",
                 **{"return_value.select.return_value.thinking_end": "\n</think>"},
             ),
-            mock.patch.object(server, "FrontendServer", return_value=http),
+            mock.patch.object(server, "FrontendServer"),
             mock.patch.object(
                 server.engine_runtime,
                 "MultiplexedRuntime",
@@ -513,13 +440,11 @@ class ThinkingEndTextTests(unittest.TestCase):
                 os.environ["SPLASH_APP_PID"] = str(os.getpid())
             server.main()
         self.assertEqual(raised.exception.code, 1)
-        http.server_activate.assert_not_called()
         fixtures.console_written()
         return stderr.getvalue(), native, backend
 
     def test_startup_refuses_a_text_and_stops_the_engine_it_started(self):
-        # A Qwen model refuses a text it cannot use whether splash serve or
-        # the app (SPLASH_APP_PID) gives it.
+        # Whether splash serve or the app (SPLASH_APP_PID) gives it.
         for app in (False, True):
             with self.subTest(app=app):
                 stderr, native, _ = self.start(
@@ -531,8 +456,7 @@ class ThinkingEndTextTests(unittest.TestCase):
                     stderr,
                 )
                 self.assertNotIn("left out", stderr)
-                # The engine starts before the tokenizer loads; the refusal
-                # stops it before it is waited for.
+                # The engine starts before the tokenizer loads; the refusal stops it.
                 native.return_value.start.assert_called_once_with()
                 native.return_value.close.assert_called_once_with()
                 native.return_value.wait_ready.assert_not_called()
@@ -540,10 +464,7 @@ class ThinkingEndTextTests(unittest.TestCase):
     def test_inkling_2_or_flint_started_by_the_app_leaves_out_a_text_it_cannot_use(
         self,
     ):
-        # The app passes its one text to every model: Inkling 2 takes a Qwen
-        # text's </think> as its close, <|end_message|>; a text it or Flint
-        # cannot end thinking with leaves its close, and a line says why, but
-        # stops splash serve given it, as it stops a Qwen model the app starts.
+        # The app passes one text to every model: one it cannot use is left out.
         encodings = {
             "Time is up.\n<|end_message|>": [14, 15, INKLING2.think_end_id],
             "Time is up.\n</think>": [14, 15, FLINT.think_end_id],

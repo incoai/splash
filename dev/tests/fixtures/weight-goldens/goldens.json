@@ -32,7 +32,7 @@
   },
   "gguf_images": {
     "dense": {
-      "target/layer-0.bin": "c03f94f50978577a794cb120ae56594317e4c276400e79da7814ac76ee5feace",
+      "target/layer-0.bin": "cc23f8ece4c593f5c41e8b4e0ea7b3f13609a7dabbf28831d76d051f89cff22b",
       "target/layer-1.bin": "e67034a0f0faf58c95b4387293ec9718b29b57545ee213b8a24392479c3d72f4",
       "target/head.bin": "208fff3c19817727793b769680ceed0a35f549ed78d37abc866dd18c2276ef9f",
       "target/embedding.bin": "6d17df18962f4941a0ce6538aa0092dba1073c78848a62f577a666b81a89e159"

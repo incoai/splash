@@ -43,7 +43,6 @@ float bf16ToFloat(uint16_t bits) {
   std::memcpy(&value, &word, 4);
   return value;
 }
-// Round to nearest even, as the kernels' bfloat conversion.
 uint16_t floatToBf16(float value) {
   uint32_t word;
   std::memcpy(&word, &value, 4);
@@ -56,7 +55,6 @@ template <class T> MetalBuffer upload(MetalBackend &backend, const std::vector<T
   return buffer;
 }
 
-// Compares got with the fp32 reference bitwise and with the fp64 values within one bf16 step.
 int check(const char *what, const uint16_t *got, const std::vector<float> &fp32, const std::vector<double> &fp64) {
   size_t differ = 0, far = 0;
   for (size_t i = 0; i < fp32.size(); ++i) {
@@ -170,10 +168,8 @@ int main(int argc, char **argv) {
         failures += check("gguf_embed_rotated_pq20 D (H r)", static_cast<const uint16_t *>(out.contents()), fp32, fp64);
       }
 
-      {  // gguf_rotate_int8: 5 rows of three blocks in the storage of 8 (a tile's height), block b of row r drawn at
-         // 2^((r + 3b) mod 7 - 3), so that a scale or code taken from another block shows; a block that rotates to
-         // 63.5, 0.25 and -0.25 (the inputs D (H y) / 32 of that y are bf16 values, its butterflies exact), whose
-         // halves code to 0 by rounding to even, not to 1 and -1; a NaN in one block and an infinity in another row's.
+      {  // gguf_rotate_int8: blocks have scales of their own, 2^((r + 3b) mod 7 - 3), so that another block's shows; one
+         // has halves, which code to 0 by rounding to even; one row holds a NaN and one an infinity.
         constexpr uint32_t rows = 5, storage = 8, width = 3 * kBlock, blocks = width / kBlock;
         constexpr uint32_t kNaNRow = 1, kNaNBlock = 1, kInfiniteRow = 3, kInfiniteBlock = 2, kTieRow = 2, kTieBlock = 1;
         constexpr uint8_t kFill = 0xA5;
@@ -235,7 +231,7 @@ int main(int argc, char **argv) {
             for (uint32_t i = 0; i < kBlock; ++i)
               wrongCodes += codeOf(r, b * kBlock + i) != int8Code(rotated[i], block);
           }
-        // The tie block: scale 63.5 / 127 = 0.5, codes 127 and, for 0.25 / 0.5 and -0.25 / 0.5, 0.
+        // Scale 63.5 / 127 = 0.5: codes 127 and, for 0.25 and -0.25, 0.
         const uint32_t tie = kTieBlock * kBlock;
         const bool tied = scaleOf(kTieRow, kTieBlock) == std::bit_cast<uint32_t>(0.5f) &&
                           codeOf(kTieRow, tie + 9) == 127 && codeOf(kTieRow, tie + 300) == 0 &&

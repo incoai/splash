@@ -1,18 +1,8 @@
 #include "metal/kernels/common/chunk_attention_tile.h"
 
-// A prompt chunk's attention over every page of its history
-// (ops::PagedAttention, a plan of StepKind::Prefill), for the geometries and
-// page formats of the decode step's dense splits
-// (kernels/shared/paged_attention.metal): the split, a threadgroup of a
-// simdgroup per 32 dimensions of a head per KV head, part and split of the
-// dispatch's sequences, which writes the rows of a sequence of one split
-// itself, and the reduce of one other sequence's splits.
+// A prompt chunk over every page of its history: a threadgroup per KV head, part and split. The split of a sequence of
+// one split writes its rows itself.
 
-// Bindings: the staged queries, the partials and statistics (of a split that
-// writes its rows, its INT8 query codes and, between its passes, its state),
-// the packed rows, from which a gated geometry's gates are read, the
-// out-projection's input rows, the command's layout, a layer's sinks where its
-// geometry has them, then the parameters and the command's page tables.
 #define ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, GatesAfterQueries)    \
   kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                       \
                    device float *statistics [[buffer(2)]], device const bfloat *packed_qkv [[buffer(3)]],            \
@@ -41,8 +31,7 @@
         queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
         simd_group, sinks);                                                                                          \
   }
-// A geometry's splits (SPLASH_ATTENTION_DENSE_GEOMETRIES): INT8 and BF16
-// pages, and INT8 pages with INT8 queries.
+// q8q: INT8 pages with INT8 queries.
 #define ATTENTION_CHUNKS(Suffix, Heads, Group, HeadDim, Window, Output)                                              \
   ATTENTION_CHUNK_##Output(attention_q8_chunk##Suffix, Heads, Group, HeadDim, Window, int8_t, false)                 \
   ATTENTION_CHUNK_##Output(attention_q8q_chunk##Suffix, Heads, Group, HeadDim, Window, int8_t, true)                 \
@@ -55,10 +44,6 @@ ATTENTION_CHUNK_GATES_AFTER_QUERIES(attention_q4_chunk_kv2_g16_d128, 2, 16, 128,
 #undef ATTENTION_CHUNK_GATED
 #undef ATTENTION_CHUNK_GATE
 
-// Bindings: the partials and statistics, the packed rows, the
-// out-projection's input rows, the command's layout, a layer's sinks where its
-// geometry has them, then the parameters. A projection that reads a table
-// prepares it of these rows.
 #define ATTENTION_CHUNK_REDUCE_GATE(Suffix, Heads, Group, HeadDim, Window, GatesAfterQueries)                       \
   kernel void attention_chunk_reduce##Suffix(                                                                        \
       device const float *partials [[buffer(0)]], device const float *statistics [[buffer(1)]],                      \

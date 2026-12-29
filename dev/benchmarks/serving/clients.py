@@ -6,11 +6,10 @@ OpenAI API but different /status documents):
 
 - churn: three workers, each sending a long-output request whose prompt grows
   every round and every fourth round resending its previous conversation, the
-  first requests in a fixed arrival order (churn_ord.py of the 1.6.0 work,
-  whose request bodies these are byte for byte). /status every 2 s.
+  first requests in a fixed arrival order. /status every 2 s.
 - ttft: N conversations cache an ~8K-token prefix one at a time, then send it
-  with distinct ~300-token suffixes at the same instant, ROUNDS times
-  (ttft.py, whose prompts these are). /status every 0.5 s.
+  with distinct ~300-token suffixes at the same instant, ROUNDS times.
+  /status every 0.5 s.
 - serve1: one request at a time, cold prompts of about 300, 2K and 14K tokens:
   time to first token and decode milliseconds per token.
 - warm: a cached long prefix per depth, then short suffixes after it: the
@@ -45,8 +44,7 @@ OpenAI API but different /status documents):
   the server came back to idle.
   /status every 5 s.
 
-Every request timestamps the chunks of its stream, a churn request's record
-those that carry content and a load request's those that carry output of any
+Every request timestamps the chunks of its stream that carry output of any
 kind, reasoning and tool calls too, so a request's gaps, the waits between
 its token events (token_events), are measured by the client whatever the
 tree reports.
@@ -56,6 +54,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import contextlib
 import hashlib
 import http.client
 import itertools
@@ -70,20 +69,12 @@ import time
 
 API_KEY = "splash-local"
 HEADERS = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
-# Gaps of at least this long are listed one by one in a request's record.
-LONG_GAP_SECONDS = 1.0
-# A record's chunks closer than this are one token event's (token_events):
-# the server sends each token of an event as its own chunk, back to back, and
-# a lane's next event comes a decode command later, the shortest measured
-# being 17.3 ms. Half of that is the split farthest from both.
+# A record's chunks closer than this, half the shortest decode command, are one
+# token event's (token_events), which the server sends a chunk a token.
 TOKEN_EVENT_MS = 17.3 / 2
-# Log2 buckets of gap milliseconds: [0, 2), [2, 4), ..., [2^20, inf).
-GAP_BUCKETS = 21
-# How long a request may take from its send before it is one the server did
-# not answer in time: twice the longest request measured, 1068.4 s on the M5
-# Pro at --max-memory 18G, so that a slow Mac is not mistaken for a hang.
-DEADLINE_FACTOR = 2
-REQUEST_SECONDS = DEADLINE_FACTOR * 1068.4
+# How long a request may take from its send before it is one the server did not
+# answer in time: twice the longest measured on any Mac.
+REQUEST_SECONDS = 2 * 1068.4
 
 
 class RequestFailed(RuntimeError):
@@ -161,61 +152,30 @@ def percentile(ordered: list[float], point: float) -> float:
     return ordered[nearest_rank(point, len(ordered)) - 1]
 
 
-def gap_summary(chunks: list[float], run_start: float) -> dict:
-    """A request's gaps from the clock times of its content chunks: count,
-    max, p99, log2 histogram in milliseconds and every gap of at least
-    LONG_GAP_SECONDS as [seconds into the run at its end, length]."""
-    gaps = [later - earlier for earlier, later in zip(chunks, chunks[1:])]
-    histogram = [0] * GAP_BUCKETS
-    for gap in gaps:
-        milliseconds = gap * 1000
-        bucket = 0 if milliseconds < 2 else int(math.log2(milliseconds))
-        histogram[min(bucket, GAP_BUCKETS - 1)] += 1
-    ordered = sorted(gaps)
-    return {
-        "n": len(gaps),
-        "max_s": round(ordered[-1], 3) if gaps else 0,
-        "p99_s": round(percentile(ordered, 99), 3) if gaps else 0,
-        "hist_ms_log2": histogram,
-        "long": [
-            [round(end - run_start, 2), round(end - start, 3)]
-            for start, end in zip(chunks, chunks[1:])
-            if end - start >= LONG_GAP_SECONDS
-        ],
-    }
-
-
 class Stream:
-    """One streamed chat completion: its HTTP status, content chunk times
-    (appended to `chunks` as they arrive), the times of every chunk that
-    carried output of any kind (`arrivals`, likewise; the first is when the
-    reply `began`), text, reasoning and tool calls, usage and the server's
-    own metrics, and why the server failed it: the body of an HTTP error, or
-    the error event of a stream it had begun, which keeps status 200 (the
-    server sends it, then [DONE], when the request fails after its first
+    """One streamed chat completion: its HTTP status, the times of every chunk
+    that carried output of any kind (appended to `arrivals` as they come; the
+    first is when the reply `began`), text, reasoning and tool calls, usage and
+    the server's own metrics, and why the server failed it: the body of an HTTP
+    error, or the error event of a stream it had begun, which keeps status 200
+    (the server sends it, then [DONE], when the request fails after its first
     event), with its error code, and the seconds an HTTP error's Retry-After
-    asks the client to wait. With a barrier the request is sent once every
-    sender has connected, and its clock starts after the connection; without
-    one, before it. A request still streaming `timeout` seconds after its
-    send raises Deadline; the socket's own timeout, as long, ends one the
-    server went silent on. A stream that ends before its `data: [DONE]`
-    without an error event raises ConnectionError, as http.client does for a
-    connection the server closed before its response. With `cut`, the client
-    closes the connection once that many chunks carried output, at the
-    stream's first line for 0, as a client that gives up does, and the
-    stream is `cut`."""
+    asks the client to wait. A request still streaming `timeout` seconds after
+    its send raises Deadline; the socket's own timeout, as long, ends one the
+    server went silent on. A stream that ends before its `data: [DONE]` without
+    an error event raises ConnectionError, as http.client does for a connection
+    the server closed before its response. With `cut`, the client closes the
+    connection once that many chunks carried output, at the stream's first line
+    for 0, as a client that gives up does, and the stream is `cut`."""
 
     def __init__(
         self,
         port: int,
         body: str,
         timeout: float = REQUEST_SECONDS,
-        barrier=None,
-        chunks=None,
         arrivals=None,
         cut: int | None = None,
     ):
-        self.chunks: list[float] = [] if chunks is None else chunks
         self.arrivals: list[float] = [] if arrivals is None else arrivals
         self.text: list[str] = []
         self.reasoning: list[str] = []
@@ -226,66 +186,56 @@ class Stream:
         self.error_code = None
         self.retry_after = 0.0
         self.cut = False
+        self.sent = time.time()
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
-            if barrier is None:
-                self.sent = time.time()
-                connection.connect()
-            else:
-                connection.connect()
-                barrier.wait()
-                self.sent = time.time()
             connection.request("POST", "/v1/chat/completions", body, HEADERS)
-            response = connection.getresponse()
-            self.status = response.status
-            if response.status != 200:
-                text = response.read().decode(errors="replace")
-                self.error_body, self.error_code = text[:200], error_code(text)
-                self.retry_after = float(response.getheader("Retry-After") or 0)
-                return
-            finished = False
-            for line in response:
-                if time.time() - self.sent > timeout:
-                    raise Deadline(
-                        f"a request still streaming {timeout:g} s after its send"
-                    )
-                if cut is not None and len(self.arrivals) >= cut:
-                    self.cut = True
-                    response.close()
-                    return
-                finished = finished or line.startswith(b"data: [DONE]")
-                if not line.startswith(b"data: {"):
-                    continue
-                event = json.loads(line[6:])
-                if "error" in event:
-                    self.error_body = json.dumps(event["error"])[:200]
-                    self.error_code = event["error"].get("code")
-                self.usage = event.get("usage") or self.usage
-                self.metrics = event.get("metrics") or self.metrics
-                for choice in event.get("choices", []):
-                    delta = choice.get("delta") or {}
-                    piece, thought = (
-                        delta.get("content"),
-                        delta.get("reasoning_content"),
-                    )
-                    calls = delta.get("tool_calls") or []
-                    # One reading of the clock per delta, so that a reply
-                    # whose first delta is content began when that chunk came.
-                    now = time.time()
-                    if piece or thought or calls:
-                        self.arrivals.append(now)
-                    if piece:
-                        self.chunks.append(now)
-                        self.text.append(piece)
-                    if thought:
-                        self.reasoning.append(thought)
-                    for call in calls:
-                        self.call_delta(call)
-            if not finished and not self.error_body:
-                raise ConnectionError("the stream ended before its data: [DONE]")
+            with connection.getresponse() as response:
+                self.read(response, timeout, cut)
         finally:
             connection.close()
             self.ended = time.time()
+
+    def read(self, response, timeout: float, cut: int | None) -> None:
+        """Reads the response to its end, its deadline or its cut."""
+        self.status = response.status
+        if response.status != 200:
+            text = response.read().decode(errors="replace")
+            self.error_body, self.error_code = text[:200], error_code(text)
+            self.retry_after = float(response.getheader("Retry-After") or 0)
+            return
+        finished = False
+        for line in response:
+            if time.time() - self.sent > timeout:
+                raise Deadline(
+                    f"a request still streaming {timeout:g} s after its send"
+                )
+            if cut is not None and len(self.arrivals) >= cut:
+                self.cut = True
+                return
+            finished = finished or line.startswith(b"data: [DONE]")
+            if not line.startswith(b"data: {"):
+                continue
+            event = json.loads(line[6:])
+            if "error" in event:
+                self.error_body = json.dumps(event["error"])[:200]
+                self.error_code = event["error"].get("code")
+            self.usage = event.get("usage") or self.usage
+            self.metrics = event.get("metrics") or self.metrics
+            for choice in event.get("choices", []):
+                delta = choice.get("delta") or {}
+                piece, thought = delta.get("content"), delta.get("reasoning_content")
+                calls = delta.get("tool_calls") or []
+                if piece or thought or calls:
+                    self.arrivals.append(time.time())
+                if piece:
+                    self.text.append(piece)
+                if thought:
+                    self.reasoning.append(thought)
+                for call in calls:
+                    self.call_delta(call)
+        if not finished and not self.error_body:
+            raise ConnectionError("the stream ended before its data: [DONE]")
 
     def call_delta(self, delta: dict) -> None:
         """Adds a tool call's delta to its call: the first names it, the
@@ -304,10 +254,6 @@ class Stream:
     def ok(self) -> bool:
         """Whether the server served the request: status 200 and no error."""
         return self.status == 200 and not self.error_body
-
-    @property
-    def first(self) -> float | None:
-        return self.chunks[0] if self.chunks else None
 
     @property
     def began(self) -> float | None:
@@ -329,11 +275,11 @@ class Recorder:
     """A run's events (LABEL.events.jsonl) and /status samples
     (LABEL.status.jsonl), each line stamped with seconds since the run began."""
 
-    def __init__(self, directory: str, label: str, status_name: str = "status"):
+    def __init__(self, directory: str, label: str):
         self.start = time.time()
         self.lock = threading.Lock()
         self.events = open(os.path.join(directory, f"{label}.events.jsonl"), "w")
-        self.status = open(os.path.join(directory, f"{label}.{status_name}.jsonl"), "w")
+        self.status = open(os.path.join(directory, f"{label}.status.jsonl"), "w")
 
     def seconds(self, at: float | None = None) -> float:
         return round((time.time() if at is None else at) - self.start, 2)
@@ -358,20 +304,57 @@ class Recorder:
         self.status.close()
 
 
-def poll_status(
-    port: int, recorder: Recorder, until, period: float, observe=None
-) -> None:
-    """Records /status every `period` seconds until until() is true; with
-    `observe`, also hands it each sample."""
-    while not until():
-        try:
-            status = get_json(port, "/status", timeout=30)
-            recorder.sample(status)
-            if observe is not None:
+@contextlib.contextmanager
+def polled(port: int, recorder: Recorder, period: float, observe=lambda status: None):
+    """Records /status every `period` seconds while its block runs, and hands
+    each sample to `observe`."""
+    done = threading.Event()
+
+    def poll():
+        while not done.is_set():
+            try:
+                status = get_json(port, "/status", timeout=30)
+                recorder.sample(status)
                 observe(status)
-        except Exception as error:  # recorded: a run with gaps in its samples says so
-            recorder.emit("status_error", error=str(error)[:200])
-        time.sleep(period)
+            except Exception as error:  # a run with gaps in its samples says so
+                recorder.emit("status_error", error=str(error)[:200])
+            done.wait(period)
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    try:
+        yield
+    finally:
+        done.set()
+        poller.join(timeout=35)
+
+
+def run_clients(client, count: int) -> None:
+    """Runs client(index) for `count` clients, a thread each, to their ends. A
+    client's own exception ends it with a traceback and, once the others
+    finish, the run with ClientError."""
+    failures: list[Exception] = []
+
+    def run(index):
+        try:
+            client(index)
+        except Exception as error:
+            failures.append(error)
+            raise  # threading prints its traceback
+
+    threads = [
+        threading.Thread(target=run, args=(index,), daemon=True)
+        for index in range(count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failures:
+        error = failures[0]
+        raise ClientError(
+            f"a client failed: {type(error).__name__}: {error}"
+        ) from error
 
 
 # ---------------------------------------------------------------- churn
@@ -392,19 +375,24 @@ def churn_doc(seed: int, words: int) -> str:
     )
 
 
+def counting_messages(name: str, log: str) -> list[dict]:
+    """A request whose reply is long, whatever its log holds."""
+    return [
+        {
+            "role": "user",
+            "content": f"Log {name}:\n{log}\nIgnore the log. Write the numbers "
+            f"from 1 to {CHURN_OUTPUT_TOKENS}, one per line, nothing else.",
+        }
+    ]
+
+
 def churn_messages(worker: int, round_number: int, base: int, step: int) -> list[dict]:
     """A worker's request of one round, base + step x round words: its
     first, round 1, about 16.2K tokens at the default base and step (2,000
     words; DOC_TOKENS_PER_WORD), then 7.3K more each round."""
     words = base + step * round_number
     log = churn_doc(worker * 1000 + round_number, words)
-    return [
-        {
-            "role": "user",
-            "content": f"Log {worker}-{round_number}:\n{log}\nIgnore the log. Write the numbers "
-            f"from 1 to {CHURN_OUTPUT_TOKENS}, one per line, nothing else.",
-        }
-    ]
+    return counting_messages(f"{worker}-{round_number}", log)
 
 
 def churn_resend(messages: list[dict], answer: str) -> list[dict]:
@@ -413,36 +401,6 @@ def churn_resend(messages: list[dict], answer: str) -> list[dict]:
         {"role": "assistant", "content": answer},
         {"role": "user", "content": "Again, the same numbers."},
     ]
-
-
-def churn_body(model: str, messages: list[dict]) -> str:
-    return json.dumps(
-        {
-            "model": model,
-            "messages": messages,
-            "max_tokens": CHURN_OUTPUT_TOKENS,
-            "temperature": 0,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-    )
-
-
-def churn_status_event(status: dict) -> dict:
-    """The few /status values each churn sample also logs as an event."""
-    experts = status.get("streamed_experts") or {}
-    return {
-        "chunks": experts.get("chunks"),
-        "cap_chunks": experts.get("cap_chunks"),
-        "shrinks": experts.get("shrinks"),
-        "regrows": experts.get("regrows"),
-        "arena": experts.get("arena_bytes"),
-        "hit": dig(experts, "decode.hit_rate"),
-        "pressure": status.get("memory_pressure"),
-        "req": status.get("requests"),
-        "metal_ok": dig(status, "metal.healthy"),
-    }
 
 
 def run_churn(
@@ -460,9 +418,7 @@ def run_churn(
     finish the one they have in flight; the run ends 4 s after the last.
     Each request ends in one record: done, http_error (the server answered
     it with an error) or unanswered (chat), which also stops its worker.
-    Any other exception is the client's own: it ends its worker with a
-    traceback and, once the others finish, the run with ClientError. Each
-    /status sample also logs churn_status_event's values as an event."""
+    Any other exception is the client's own (run_clients)."""
     model = served_model(port)
     recorder = Recorder(directory, label)
     end = recorder.start + minutes * 60
@@ -476,17 +432,17 @@ def run_churn(
         does for its gaps, and why, and chat raises Unanswered: the server
         no longer answers it. Only the stream's own failures are
         unanswered."""
-        body = churn_body(model, messages)
-        chunks: list[float] = []
+        body = chat_body(model, messages, CHURN_OUTPUT_TOKENS)
+        arrivals: list[float] = []
         sent = time.time()
         try:
-            stream = Stream(port, body, timeout, chunks=chunks)
+            stream = Stream(port, body, timeout, arrivals=arrivals)
         except Exception as error:
             recorder.emit(
                 "unanswered",
                 tag=tag,
                 start=round(sent - recorder.start, 1),
-                chunks_ms=[round((t - sent) * 1000) for t in chunks],
+                chunks_ms=[round((t - sent) * 1000) for t in arrivals],
                 error=f"{type(error).__name__}: {error}",
             )
             raise Unanswered(tag) from error
@@ -497,7 +453,7 @@ def run_churn(
             )
             return None
         out = token_count(stream.usage.get("completion_tokens"))
-        first = stream.first or stream.ended
+        first = stream.began or stream.ended
         recorder.emit(
             "done",
             tag=tag,
@@ -509,8 +465,7 @@ def run_churn(
             if out is not None and out > 1
             else None,
             start=round(stream.sent - recorder.start, 1),
-            gap=gap_summary(stream.chunks, recorder.start),
-            chunks_ms=[round((t - stream.sent) * 1000) for t in stream.chunks],
+            chunks_ms=[round((t - stream.sent) * 1000) for t in stream.arrivals],
         )
         return "".join(stream.text)
 
@@ -532,44 +487,10 @@ def run_churn(
             if answer is not None and not resend:
                 previous = churn_resend(messages, answer)
 
-    # The exceptions of the clients' own that ended their workers.
-    failures: list[Exception] = []
-
-    def client(index):
-        try:
-            worker(index)
-        except Exception as error:
-            failures.append(error)
-            raise  # threading prints its traceback
-
-    def observe(status):
-        recorder.emit("status", **churn_status_event(status))
-
-    done = threading.Event()
-    poller = threading.Thread(
-        target=poll_status,
-        args=(port, recorder, done.is_set, poll_seconds, observe),
-        daemon=True,
-    )
-    poller.start()
-    workers = [
-        threading.Thread(target=client, args=(w,), daemon=True)
-        for w in range(CHURN_WORKERS)
-    ]
-    for thread in workers:
-        thread.start()
-    for thread in workers:
-        thread.join()
-    time.sleep(4)
-    recorder.emit("end")
-    done.set()
-    poller.join(timeout=poll_seconds + 35)
-    recorder.close()
-    if failures:
-        error = failures[0]
-        raise ClientError(
-            f"a churn client failed: {type(error).__name__}: {error}"
-        ) from error
+    with contextlib.closing(recorder), polled(port, recorder, poll_seconds):
+        run_clients(worker, CHURN_WORKERS)
+        time.sleep(4)
+        recorder.emit("end")
 
 
 # ----------------------------------------------------------------- ttft
@@ -643,38 +564,29 @@ def ttft_corpus() -> str:
 
 
 def excerpt(text: str, start: int, chars: int) -> str:
-    """`chars` characters of `text` from `start`, widened to whole lines."""
+    """The whole lines in the `chars` characters after the line `start` is in."""
     begin = text.find("\n", start) + 1
     end = text.rfind("\n", begin, begin + chars)
     if begin <= 0 or end <= begin:
-        raise ValueError("corpus too short for these slices")
+        raise ClientError("corpus too short for these slices")
     return text[begin:end]
 
 
-def ttft_conversation(
-    text: str, n: int, conversation: int, prefix_chars: int = TTFT_PREFIX_CHARS
-):
+def ttft_conversation(text: str, n: int, conversation: int):
     """The warm-up of conversation `conversation` at concurrency `n`, and its
     slot, distinct for every (N, conversation)."""
     slot = n * (n - 1) // 2 + conversation
-    prefix = excerpt(text, slot * prefix_chars, prefix_chars)
+    prefix = excerpt(text, slot * TTFT_PREFIX_CHARS, TTFT_PREFIX_CHARS)
     content = f"Conversation {n}.{conversation}. A source excerpt follows.\n\n{prefix}\n\nReply with OK."
     return [{"role": "user", "content": content}], slot
 
 
-def ttft_follow_up(
-    text: str,
-    warm: list[dict],
-    slot: int,
-    round_number: int,
-    prefix_chars: int = TTFT_PREFIX_CHARS,
-    suffix_chars: int = TTFT_SUFFIX_CHARS,
-):
+def ttft_follow_up(text: str, warm: list[dict], slot: int, round_number: int):
     start = (
-        TTFT_PREFIX_SLOTS * prefix_chars
-        + (slot * TTFT_ROUND_SLOTS + round_number) * suffix_chars
+        TTFT_PREFIX_SLOTS * TTFT_PREFIX_CHARS
+        + (slot * TTFT_ROUND_SLOTS + round_number) * TTFT_SUFFIX_CHARS
     )
-    suffix = excerpt(text, start, suffix_chars)
+    suffix = excerpt(text, start, TTFT_SUFFIX_CHARS)
     return warm + [
         {"role": "assistant", "content": "OK."},
         {
@@ -685,7 +597,7 @@ def ttft_follow_up(
     ]
 
 
-def ttft_body(model: str, messages: list[dict], max_tokens: int) -> str:
+def chat_body(model: str, messages: list[dict], max_tokens: int) -> str:
     return json.dumps(
         {
             "model": model,
@@ -700,41 +612,25 @@ def ttft_body(model: str, messages: list[dict], max_tokens: int) -> str:
 
 
 def busy(status: dict) -> bool:
-    """Whether the server still has work: a request, a queued, prefilling,
-    decoding or waiting lane, an admission wait, or (schema 7) memory owed to
-    a transfer. Restore points waiting for a copy (disk.write_behind.waiting)
-    are not work: nothing needs them yet."""
-    scheduler, requests = status.get("scheduler") or {}, status.get("requests") or {}
-    return bool(
-        status.get("active_requests")
-        or scheduler.get("queued")
-        or scheduler.get("prefilling")
-        or scheduler.get("decoding")
-        or scheduler.get("waiting_resources")
-        or scheduler.get("waiting_prefix")
-        or scheduler.get("waiting_mask")
-        or dig(status, "admission.waiting")
-        or dig(status, "memory_governor.owed.transfers")
-        or requests.get("submitted", 0)
-        != requests.get("completed", 0)
-        + requests.get("cancelled", 0)
-        + requests.get("timed_out", 0)
-        + requests.get("failed", 0)
+    """Whether the server still has work: a request not yet ended, whatever it
+    waits for, or memory owed to a transfer. Restore points waiting for a copy
+    (disk.write_behind.waiting) are not work: nothing needs them yet."""
+    submitted, *ended = (dig(status, path) or 0 for path in REQUEST_COUNTERS)
+    return submitted != sum(ended) or bool(
+        dig(status, "memory_governor.owed.transfers")
     )
 
 
 def wait_idle(port: int, settle: float, timeout: float = 600) -> dict:
     """/status once the server has had no work for `settle` seconds."""
-    deadline = time.time() + timeout
+    started = worked = time.time()
     while True:
-        status = get_json(port, "/status")
-        if not busy(status):
-            if settle <= 0:
-                return status
-            time.sleep(settle)
-            settle = 0
-            continue
-        if time.time() > deadline:
+        status, now = get_json(port, "/status"), time.time()
+        if busy(status):
+            worked = now
+        elif now - worked >= settle:
+            return status
+        if now - started > timeout:
             raise RuntimeError("server did not go idle")
         time.sleep(0.25)
 
@@ -779,17 +675,14 @@ def counter_deltas(
 
 def send_together(port: int, bodies: list[str], timeout: float) -> list:
     """Sends the requests at the same instant, each on a connection of its
-    own (Stream's barrier), and returns each one's Stream, or the exception
-    that ended it."""
+    own, and returns each one's Stream, or the exception that ended it."""
     barrier, streams = threading.Barrier(len(bodies)), [None] * len(bodies)
 
     def send(i):
+        barrier.wait()
         try:
-            streams[i] = Stream(port, bodies[i], timeout, barrier=barrier)
+            streams[i] = Stream(port, bodies[i], timeout)
         except Exception as error:  # its caller fails the requests and says why
-            # A sender that failed before the barrier releases the others
-            # waiting there.
-            barrier.abort()
             streams[i] = error
 
     threads = [threading.Thread(target=send, args=(i,)) for i in range(len(bodies))]
@@ -812,7 +705,7 @@ def largest_claims(claims: list) -> dict | None:
 
 def ttft_request_record(stream: Stream, recorder: Recorder) -> dict:
     lat = stream.metrics.get("request_latency") or {}
-    first = stream.first or stream.ended
+    first = stream.began or stream.ended
     return {
         "sent_s": recorder.seconds(stream.sent),
         "first_s": recorder.seconds(first),
@@ -826,7 +719,6 @@ def ttft_request_record(stream: Stream, recorder: Recorder) -> dict:
         "server_ttft_ms": lat.get("ttft_ms"),
         "queue_ms": lat.get("queue_to_start_ms"),
         "start_to_first_ms": lat.get("start_to_first_token_ms"),
-        "gap": gap_summary(stream.chunks, recorder.start),
     }
 
 
@@ -846,24 +738,20 @@ def run_ttft(
     LABEL.status.jsonl (/status every `poll_seconds`), and returns the
     summary. Each request may take `timeout` seconds (Stream)."""
     if rounds > TTFT_ROUND_SLOTS:
-        raise ValueError(f"at most {TTFT_ROUND_SLOTS} rounds")
+        raise ClientError(f"at most {TTFT_ROUND_SLOTS} rounds")
     text = ttft_corpus() if text is None else text
     model = served_model(port)
     recorder = Recorder(directory, label)
-    done = threading.Event()
     # The memory claims of the samples since the round began.
     claims: list = []
 
     def observe(status):
         claims.append(dig(status, "memory_governor.claims"))
 
-    poller = threading.Thread(
-        target=poll_status,
-        args=(port, recorder, done.is_set, poll_seconds, observe),
-        daemon=True,
-    )
-    poller.start()
-    try:
+    with (
+        contextlib.closing(recorder),
+        polled(port, recorder, poll_seconds, observe),
+    ):
         recorder.emit(
             "start", n=n, rounds=rounds, model=model, python=sys.version.split()[0]
         )
@@ -871,7 +759,7 @@ def run_ttft(
         conversations, digest = [], hashlib.sha256()
         for c in range(n):
             warm, slot = ttft_conversation(text, n, c)
-            stream = Stream(port, ttft_body(model, warm, 1), timeout)
+            stream = Stream(port, chat_body(model, warm, 1), timeout)
             if not stream.ok:
                 raise RequestFailed(f"warm-up {c}: {stream.status} {stream.error_body}")
             recorder.emit(
@@ -890,7 +778,7 @@ def run_ttft(
             claims.clear()
             streams = send_together(
                 port,
-                [ttft_body(model, messages, TTFT_MAX_TOKENS) for messages in requests],
+                [chat_body(model, messages, TTFT_MAX_TOKENS) for messages in requests],
                 timeout,
             )
             after = wait_idle(port, 0)
@@ -947,10 +835,6 @@ def run_ttft(
             )
         recorder.emit("summary", **summary)
         return summary
-    finally:
-        done.set()
-        poller.join(timeout=poll_seconds + 35)
-        recorder.close()
 
 
 # --------------------------------------------------------------- serve1
@@ -961,12 +845,8 @@ SERVE1_SIZES = (300, 2048, 14336)
 SERVE1_OUTPUT_TOKENS = 256
 # A prompt of churn_doc words ("amber-123456") takes DOC_FRAME_TOKENS +
 # DOC_TOKENS_PER_WORD x words tokens under the Qwen tokenizers, which split
-# digits one by one: fitted to the prompt_tokens the servers recorded, 75
-# words -> 662 and 512 -> 4,190 (serve1, smoke-s-serve1-pass-1-132500 and
-# smoke-a-mini-serve1-cand-1-201707), 2,000 -> 16,205-16,259 and 7,300 ->
-# 59,043-59,144 (churn first rounds, smoke-a-fn-churn-A1 and
-# smoke-a-s-fn-churn-18g-cand-A1-193918). The frame is the chat template
-# and the prompt's own text around the words.
+# digits one by one. The frame is the chat template and the prompt's own text
+# around the words.
 DOC_TOKENS_PER_WORD = 8.09
 DOC_FRAME_TOKENS = 50
 
@@ -979,13 +859,7 @@ def doc_words(tokens: int) -> int:
 
 def serve1_messages(size: int, sample: int) -> list[dict]:
     log = churn_doc(10**6 + size * 100 + sample, doc_words(size))
-    return [
-        {
-            "role": "user",
-            "content": f"Log s{size}-{sample}:\n{log}\nIgnore the log. Write the numbers "
-            f"from 1 to {CHURN_OUTPUT_TOKENS}, one per line, nothing else.",
-        }
-    ]
+    return counting_messages(f"s{size}-{sample}", log)
 
 
 def run_serve1(
@@ -1007,25 +881,16 @@ def run_serve1(
         for sample in range(samples):
             for size in sizes:
                 recorder.sample(wait_idle(port, settle))
-                body = json.dumps(
-                    {
-                        "model": model,
-                        "messages": serve1_messages(size, sample),
-                        "max_tokens": SERVE1_OUTPUT_TOKENS,
-                        "temperature": 0,
-                        "stream": True,
-                        "stream_options": {"include_usage": True},
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    }
-                )
+                messages = serve1_messages(size, sample)
+                body = chat_body(model, messages, SERVE1_OUTPUT_TOKENS)
                 stream = Stream(port, body, timeout)
-                if not stream.ok or not stream.chunks:
+                if not stream.ok or stream.began is None:
                     raise RequestFailed(
                         f"serve1 {size}: {stream.status} {stream.error_body}"
                     )
                 out = token_count(stream.usage.get("completion_tokens"))
                 decode = (
-                    (stream.chunks[-1] - stream.chunks[0]) * 1000 / (out - 1)
+                    (stream.arrivals[-1] - stream.began) * 1000 / (out - 1)
                     if out is not None and out > 1
                     else None
                 )
@@ -1033,7 +898,7 @@ def run_serve1(
                     "request",
                     size=size,
                     sample=sample,
-                    ttft_ms=round((stream.chunks[0] - stream.sent) * 1000, 1),
+                    ttft_ms=round((stream.began - stream.sent) * 1000, 1),
                     decode_ms_per_token=round(decode, 3) if decode else None,
                     prompt=stream.usage.get("prompt_tokens"),
                     cached=dig(stream.usage, "prompt_tokens_details.cached_tokens"),
@@ -1096,7 +961,7 @@ def run_warm(
         for depth in depths:
             prefix = warm_prefix(depth, trial)
             recorder.sample(wait_idle(port, settle))
-            cached = Stream(port, ttft_body(model, prefix, 1), timeout)
+            cached = Stream(port, chat_body(model, prefix, 1), timeout)
             if not cached.ok:
                 raise RequestFailed(
                     f"warm {depth}: {cached.status} {cached.error_body}"
@@ -1105,7 +970,7 @@ def run_warm(
                 recorder.sample(wait_idle(port, settle))
                 stream = Stream(
                     port,
-                    ttft_body(model, warm_suffix(prefix, depth, trial, index), 1),
+                    chat_body(model, warm_suffix(prefix, depth, trial, index), 1),
                     timeout,
                 )
                 if not stream.ok:
@@ -1183,12 +1048,22 @@ AGENT_TOOL = {
 EDIT_CONVERSATIONS = 2
 EDIT_TURNS = 8
 EDIT_OUTPUT_TOKENS = 128
+# The /status counter of the bytes each class of the SSD cache's writes took:
+# states, KV pages demoted by reclaims or copied ahead for restore points, and
+# Spill requests' writes through.
+WRITE_CAUSES = {
+    "states": "disk.written_by.states",
+    "kv_demotions": "disk.written_by.kv_demotions",
+    "kv_copies": "disk.written_by.kv_copies",
+    "kv_spill": "kv_spill.write_through.bytes",
+}
 # /status counters whose change each turn reports, and gauges read after it:
 # what the SSD cache wrote and read, the counts that tell its writes apart,
 # and what the requests reused.
 WRITE_COUNTERS = (
     "disk.written_bytes",
     "disk.read_bytes",
+    *WRITE_CAUSES.values(),
     "disk.kv_demotions",
     "disk.kv_demotions_refused",
     "disk.kv_copies",
@@ -1196,7 +1071,6 @@ WRITE_COUNTERS = (
     "disk.write_behind.durable",
     "disk.write_behind.unneeded",
     "disk.write_behind.refused",
-    "kv_spill.write_through.bytes",
     "state.publications",
     "state.offloads",
     "state.offload_failures",
@@ -1242,49 +1116,30 @@ def material(text: str, slot: int, tokens: int) -> str:
     return excerpt(text, slot * chars % max(1, len(text) - 2 * chars), chars)
 
 
-def written_by_cause(deltas: dict, page_bytes: int) -> dict:
-    """The bytes the cache wrote in a window, by what wrote them as far as
-    /status counts it: the KV pages reclaims demoted, those copied ahead for
-    restore points and those Spill requests wrote through, each a page of
-    `page_bytes`, and the rest, the states (/status disk.written_by splits
-    the bytes by class too, as their slots count them)."""
-    causes = {
-        "kv_demotions": deltas.get("disk.kv_demotions", 0) * page_bytes,
-        "kv_copies": deltas.get("disk.kv_copies", 0) * page_bytes,
-        "kv_spill": deltas.get("kv_spill.write_through.bytes", 0),
-    }
-    # A page's write counts in the bytes as it is written and in its counter
-    # once it has landed, so a window may count a page it did not finish.
-    states = deltas.get("disk.written_bytes", 0) - sum(causes.values())
-    return {"states": max(0, states), **causes}
-
-
 # A drift run's turn that sends a turn's request again under a cache_salt of
 # its own, for a prefill the cache serves none of (run_drift): its request
 # counts in a summary's writes and first tokens, and in none of its reuse.
 FRESH_TURN = "fresh"
 
 
-def write_summary(
-    requests: list[dict],
-    turns: list[dict],
-    tail: dict,
-    page_bytes: int,
-) -> dict:
+def write_summary(requests: list[dict], turns: list[dict], tail: dict) -> dict:
     """What a conversation scenario measured, from its request records, its
     turns' counter changes and those after the last turn (the tail): the
     bytes the cache wrote during the turns, per request (one turn of one
-    conversation) and per 1,000 prompt tokens, by cause, and after them; of
-    the requests the cache could serve, all but a fresh prefill's
-    (FRESH_TURN), their prompts' tokens, those the cache held and their share
-    (the reuse rate); and each kind of turn's time to first token. A rate
-    whose denominator is zero is None. `kv_page_bytes` is what the causes
-    count a KV page at."""
+    conversation) and per 1,000 prompt tokens, by cause (WRITE_CAUSES), and
+    after them; of the requests the cache could serve, all but a fresh
+    prefill's (FRESH_TURN), their prompts' tokens, those the cache held and
+    their share (the reuse rate); and each kind of turn's time to first token.
+    A rate whose denominator is zero is None."""
 
     def total(records, key):
         return sum(record.get(key) or 0 for record in records)
 
+    def by_cause(counters):
+        return {cause: counters[path] for cause, path in WRITE_CAUSES.items()}
+
     during = {path: total(turns, path) for path in WRITE_COUNTERS}
+    after = {path: tail.get(path, 0) for path in WRITE_COUNTERS}
     prompt, written = total(requests, "prompt"), during["disk.written_bytes"]
     reusable = [r for r in requests if r["turn_kind"] != FRESH_TURN]
     asked, held = total(reusable, "prompt"), total(reusable, "cached")
@@ -1305,12 +1160,11 @@ def write_summary(
         "written_bytes_per_1k_prompt_tokens": round(written * 1000 / prompt)
         if prompt
         else None,
-        "written_by_cause": written_by_cause(during, page_bytes),
-        "kv_page_bytes": page_bytes,
-        "tail_written_bytes": tail.get("disk.written_bytes", 0),
-        "tail_written_by_cause": written_by_cause(tail, page_bytes),
+        "written_by_cause": by_cause(during),
+        "tail_written_bytes": after["disk.written_bytes"],
+        "tail_written_by_cause": by_cause(after),
         "counters": during,
-        "tail_counters": {path: tail.get(path, 0) for path in WRITE_COUNTERS},
+        "tail_counters": after,
         "ttft_ms": {
             kind: {
                 "n": len(samples),
@@ -1394,7 +1248,6 @@ class Turns:
             **parameters,
         )
         self.status = wait_idle(port, 0)
-        self.page_bytes = dig(self.status, "memory_plan.model.kv_page_bytes") or 0
         self.recorder.sample(self.status, turn=0)
 
     def material(self, text: str, slot: int, tokens: int) -> str:
@@ -1476,7 +1329,7 @@ class Turns:
         self.recorder.sample(status, tail=True)
         self.recorder.emit("tail", seconds=round(time.time() - started, 1), **tail)
         summary = {
-            **write_summary(self.requests, self.turns, tail, self.page_bytes),
+            **write_summary(self.requests, self.turns, tail),
             "material_sha256": self.digest.hexdigest()[:16],
         }
         self.recorder.emit("summary", **summary)
@@ -1488,15 +1341,11 @@ class Turns:
 
 
 def turn_request_record(stream: Stream, recorder: Recorder) -> dict:
-    """ttft_request_record's fields, the first token being the first output
-    of any kind (an agent's turn may answer with reasoning and a tool call
-    alone), and what else the server counted of the request: the tokens
-    whose KV it read from cached blocks past its cached prefix, its
-    reasoning tokens and its tool calls."""
+    """ttft_request_record's fields and what else the server counted of the
+    request: the tokens whose KV it read from cached blocks past its cached
+    prefix, its reasoning tokens and its tool calls."""
     return {
         **ttft_request_record(stream, recorder),
-        "first_s": recorder.seconds(stream.began),
-        "ttft_ms": round((stream.began - stream.sent) * 1000, 1),
         "deduplicated": dig(stream.metrics, "cache.deduplicated_tokens"),
         "reasoning": dig(stream.usage, "completion_tokens_details.reasoning_tokens"),
         "calls": len(stream.calls),
@@ -1634,7 +1483,7 @@ def run_edit(
     original conversation, whole, goes on for one (return). Returns the
     summary (write_summary)."""
     if not edit_depths(turns):
-        raise ValueError("an edit run needs an earlier turn to go back to: 2 turns")
+        raise ClientError("an edit run needs an earlier turn to go back to: 2 turns")
     text = ttft_corpus() if text is None else text
     run = Turns(
         port,
@@ -1657,7 +1506,7 @@ def run_edit(
 
     def ask(kind, c, messages):
         (stream,) = run.turn(
-            kind, [(c, ttft_body(run.model, messages, EDIT_OUTPUT_TOKENS))]
+            kind, [(c, chat_body(run.model, messages, EDIT_OUTPUT_TOKENS))]
         )
         return stream.message()
 
@@ -1758,7 +1607,7 @@ def run_drift(
             chat.append(
                 edit_user(0, turn, run.material(text, turn, turn_tokens), False)
             )
-            body = ttft_body(run.model, chat, DRIFT_OUTPUT_TOKENS)
+            body = chat_body(run.model, chat, DRIFT_OUTPUT_TOKENS)
             (served,) = run.turn("first" if turn == 0 else "loop", [(0, body)])
             if turn % DRIFT_EVERY == 1:
                 salted = json.dumps({**json.loads(body), "cache_salt": f"drift {turn}"})
@@ -1798,10 +1647,7 @@ LOAD_COLD_TOKENS = 16384
 # (LOAD_DECODE_TOKENS). A reply that runs to its max_tokens is as long on
 # every build; one that ends on its own ends where the build's greedy
 # choices take it, and without max_tokens (--no-max-tokens) every reply
-# ends where the model ends it, or at the context's end. Qwen3.8-27B MLX
-# 4-bit took the ask this replaces, to ignore the guide and write the
-# numbers from 1 to some hundreds, for an injection and answered in 136
-# tokens at the median.
+# ends where the model ends it, or at the context's end.
 LOAD_DECODE_ASK = (
     "Explain the code above to a new contributor line by line: quote each "
     "line, then say what it does and why. Go through every line, in order."
@@ -1836,8 +1682,7 @@ LOAD_WINDOWS = 12
 # the Metal memory no account of the memory governor charges and the
 # footprint outside Metal memory, the host's own, and of the bytes the
 # cached states and cached KV pages hold in memory the states' share
-# (STATE_SHARE) and the cached KV tokens a cached state (STATE_TOKENS), on
-# 1.8.2's 48 GB M5 Pro at eight clients 66 % and 549 on average; and
+# (STATE_SHARE) and the cached KV tokens a cached state (STATE_TOKENS); and
 # counters, whose rise each window reports. The lanes in use
 # (state.active_lanes) are those prefilling and those decoding.
 PRESSURE_LEVELS = ("normal", "warning", "critical")
@@ -1857,8 +1702,7 @@ LOAD_LEAKS = {
 }
 # The state pool's idle buffers by kind, which it keeps for the lanes to
 # come until the engine has held no request for 10 s, when it gives back
-# those beyond the next lane's, or a reclaim gives them back (1.8.2's only
-# so).
+# those beyond the next lane's, or a reclaim gives them back.
 IDLE_POOL = (
     "state.idle_gdn_cells",
     "state.idle_draft_rings",
@@ -1909,8 +1753,7 @@ REQUEST_COUNTERS = (
 )
 # How long after the server went idle the idle after a load is read: past the
 # state pool's trim, after 10 s without a request (WriteBehind's delay, which
-# /status does not report), which on the 48 GB M5 Pro gave the pool back
-# 10.2 to 10.7 s after a burst ended.
+# /status does not report).
 POOL_TRIM_SECONDS = 12.0
 # The first burst after the trim allocates its lanes' state buffers again.
 # After the idle past it, once the cache's writes have gone quiet
@@ -1981,7 +1824,7 @@ def chat_session(model, text, session):
         asked = messages + [edit_user(session, turn, part, revised=False)]
         stream = yield (
             f"chat{session}-t{turn}",
-            ttft_body(model, asked, EDIT_OUTPUT_TOKENS),
+            chat_body(model, asked, EDIT_OUTPUT_TOKENS),
         )
         if stream is not None:
             messages = asked + [stream.message()]
@@ -1992,7 +1835,7 @@ def cold_session(model, session):
     """One cold prompt of about LOAD_COLD_TOKENS tokens, serve1's, sent once
     whatever its answer: sent again, it would be cached."""
     messages = serve1_messages(LOAD_COLD_TOKENS, session)
-    yield f"cold{session}", ttft_body(model, messages, SERVE1_OUTPUT_TOKENS)
+    yield f"cold{session}", chat_body(model, messages, SERVE1_OUTPUT_TOKENS)
 
 
 def decode_session(model, guide, session):
@@ -2003,7 +1846,7 @@ def decode_session(model, guide, session):
     tokens = low + session % LOAD_LEVEL_SESSIONS * step % (high - low)
     request = (
         f"decode{session}",
-        ttft_body(model, [{"role": "user", "content": ask}], tokens),
+        chat_body(model, [{"role": "user", "content": ask}], tokens),
     )
     while (yield request) is None:
         pass
@@ -2126,7 +1969,7 @@ def load_request_record(stream: Stream, recorder: Recorder) -> dict:
     }
 
 
-def percentiles(counts: collections.Counter, points=(50, 95, 99)) -> dict:
+def percentiles(counts: collections.Counter, points) -> dict:
     """How many values `counts` counts, by value, their percentiles at
     `points` by nearest rank and their largest; the count alone of none."""
     ordered = sorted(counts.items())
@@ -2367,7 +2210,7 @@ def burst_body(model: str, text: str, n: int, index: int) -> str:
     bursts the same short allowance and still require actual output."""
     part = material(text, index, BURST_TOKENS)
     content = f"Burst {index} of level {n}. An excerpt:\n\n{part}\n\nReply with OK."
-    return ttft_body(model, [{"role": "user", "content": content}], 8)
+    return chat_body(model, [{"role": "user", "content": content}], 8)
 
 
 def burst(
@@ -2480,8 +2323,6 @@ def run_load(
     }
     totals, tally = LoadSummary(minutes * 60), threading.Lock()
     samples = [(0.0, load_values(before))]
-    # The exceptions of the clients' own that ended them.
-    failures: list[Exception] = []
 
     def send(index, tag, body, cut):
         """Sends one request and records how it ended; returns its outcome
@@ -2546,25 +2387,11 @@ def run_load(
             )
             time.sleep(max(0.0, min(wait, end - time.time())))
 
-    def run_client(index):
-        try:
-            client(index)
-        except Exception as error:
-            failures.append(error)
-            raise  # threading prints its traceback
-
     def observe(status):
         samples.append((recorder.seconds(), load_values(status)))
 
-    done = threading.Event()
-    poller = threading.Thread(
-        target=poll_status,
-        args=(port, recorder, done.is_set, poll_seconds, observe),
-        daemon=True,
-    )
     recorder.sample(before)
-    poller.start()
-    try:
+    with contextlib.closing(recorder):
         recorder.emit(
             "start",
             scenario="load",
@@ -2583,25 +2410,12 @@ def run_load(
             decode_ask=LOAD_DECODE_ASK if "decode" in roles else None,
             decode_tokens=LOAD_DECODE_TOKENS if "decode" in roles else None,
         )
-        threads = [
-            threading.Thread(target=run_client, args=(index,), daemon=True)
-            for index in range(n)
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        if failures:
-            error = failures[0]
-            raise ClientError(
-                f"a load client failed: {type(error).__name__}: {error}"
-            ) from error
-        finished = time.time()
-        wait_idle(port, 0)
-        done.set()
-        idle = time.time()
+        with polled(port, recorder, poll_seconds, observe):
+            run_clients(client, n)
+            finished = time.time()
+            wait_idle(port, 0)
+            idle = time.time()
         after = wait_idle(port, POOL_TRIM_SECONDS)
-        poller.join(timeout=poll_seconds + 35)
         recovery = {
             "idle_s": round(idle - finished, 2),
             "idle_at": recorder.seconds(idle),
@@ -2634,7 +2448,3 @@ def run_load(
         recorder.emit("summary", **summary)
         recorder.emit("end")
         return summary
-    finally:
-        done.set()
-        poller.join(timeout=poll_seconds + 35)
-        recorder.close()
