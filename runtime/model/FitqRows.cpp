@@ -86,9 +86,10 @@ void readLinearRows(const FitqMatrix &matrix, uint64_t first, uint64_t count, ui
           const uint32_t *tile = streams.data() + (uint64_t{i / 16} * (k / 16) + j / 16) * matrix.code;
           for (uint32_t r = 0; r < 16; ++r)
             for (uint32_t q = 0; q < 4; ++q) {
-              const auto v = trellis_quad(tile, matrix.code, r, q);
+              const uint32_t v = trellis_bytes(tile, matrix.code, r, q);
               double *at = values.data() + uint64_t{i + r} * k + j + 4 * q;
-              std::ranges::copy(v, at);
+              for (uint32_t l = 0; l < 4; ++l)
+                at[l] = float((v >> (8 * l)) & 255u) - trellis_centre(matrix.code);
             }
         }
     } else {

@@ -1,10 +1,10 @@
 #include "TestChecks.hpp"
 #include "TestJson.hpp"
 #include "TestModel.hpp"
+#include "TestRegistry.hpp"
 #include "engine/MemoryAudit.hpp"
 
 #include <cstdlib>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -12,6 +12,8 @@ using namespace splash;
 using namespace splash::engine;
 
 namespace {
+
+constexpr std::string_view testArea = "memory-audit";
 
 using splash::test::require;
 
@@ -63,7 +65,7 @@ ActualMemoryReport report(const EngineMemoryPlan &memoryPlan,
   return result;
 }
 
-void testUnifiedDynamicAudit() {
+TEST(UnifiedDynamicAudit) {
   EngineMemoryPlan memoryPlan = plan();
   ActualMemoryReport actual = report(memoryPlan);
   auto valid = auditActualMemory(memoryPlan, actual);
@@ -86,11 +88,7 @@ void testUnifiedDynamicAudit() {
           "dynamic state/KV budget overflow was accepted");
 }
 
-// The expert store starts at its floor, the 1 GiB of chunks above it the
-// plan's all the same: startup's state may take what the store has not
-// grown into, 512 MiB past the dynamic budget, but not once the store has
-// grown into 768 MiB of it.
-void testStateMayTakeWhatTheStoreHasNotGrownInto() {
+TEST(StateMayTakeWhatTheStoreHasNotGrownInto) {
   const EngineMemoryPlan memoryPlan = plan(kGiB, 0, 0, 0, kGiB);
   const auto withState = [&](uint64_t stateBytes, uint64_t weightsGrown) {
     ActualMemoryReport actual = report(memoryPlan);
@@ -111,7 +109,7 @@ void testStateMayTakeWhatTheStoreHasNotGrownInto() {
           "startup state in what the expert store had grown into was accepted");
 }
 
-void testOptionalVisionAudit() {
+TEST(OptionalVisionAudit) {
   const auto textOnly = plan(0);
   require(auditActualMemory(textOnly, report(textOnly)).valid,
           "text-only warmup requires nonexistent vision weights");
@@ -119,7 +117,7 @@ void testOptionalVisionAudit() {
 
 // Weights are planned from what loaded, so their rows have no bound of their
 // own; a buffer a loader does not report counts against the reserves.
-void testUnreportedAllocationsCountAgainstReserves() {
+TEST(UnreportedAllocationsCountAgainstReserves) {
   const auto memoryPlan = plan();
   const auto &budget = memoryPlan.breakdown();
   const uint64_t reserves =
@@ -135,10 +133,7 @@ void testUnreportedAllocationsCountAgainstReserves() {
           "unreported allocations beyond the reserves were accepted");
 }
 
-// The plan sets the disk tier's state staging aside beside the reserves, so the
-// audit bounds it by that plan: it is neither charged to the reserves nor
-// counted a second time beside the backend's peak that includes it.
-void testStateStagingHasItsOwnBound() {
+TEST(StateStagingHasItsOwnBound) {
   // One Qwen3.8-27B state (docs/server.md, SSD cache).
   const uint64_t staging = 187 * kMiB;
   const auto memoryPlan = plan(kGiB, staging);
@@ -164,10 +159,8 @@ void testStateStagingHasItsOwnBound() {
           "a plan with state staging failed without a started disk tier");
 }
 
-// The prefill FFN's Neural Engine split is planned as a category of its own:
-// the audit bounds it by that plan, apart from the reserves, and passes a
-// start that ran without it.
-void testNeuralEngineSplitHasItsOwnBound() {
+// Also for a start that ran without it.
+TEST(NeuralEngineSplitHasItsOwnBound) {
   // Qwen3.8-27B's split at the M6's share (docs/internals.md, Neural Engine prefill).
   const uint64_t surfaces = 508 * kMiB;
   const auto memoryPlan = plan(kGiB, 0, surfaces);
@@ -191,10 +184,8 @@ void testNeuralEngineSplitHasItsOwnBound() {
   require(audit(0, 0).valid, "a start without the split failed its audit");
 }
 
-// The streamed table's row cache is host memory the plan sets aside: the
-// audit bounds it by that plan and counts it toward the hard budget beside
-// Metal's footprint, not toward Metal's categories.
-void testStreamedTableHasItsOwnBound() {
+// Host memory: toward the hard budget, not toward Metal's categories.
+TEST(StreamedTableHasItsOwnBound) {
   // Flash-Next's PLE table cached in 2 GiB (docs/server.md, PLE table streaming).
   const uint64_t table = 2 * kGiB;
   const auto memoryPlan = plan(kGiB, 0, 0, table);
@@ -220,10 +211,8 @@ void testStreamedTableHasItsOwnBound() {
           "a Metal peak that leaves the streamed table no room was accepted");
 }
 
-// A spill-capable target's readers of spilled KV, the hot block cache and a
-// prefill's history staging, are KV memory the plan bounds: each by its own
-// plan, together within the dynamic budget.
-void testSpilledKvReadersHaveTheirBounds() {
+// Each by its own plan, together within the dynamic budget.
+TEST(SpilledKvReadersHaveTheirBounds) {
   DeviceCapabilities device;
   device.deviceName = "test";
   device.appleGpuFamily = 9;
@@ -262,7 +251,7 @@ void testSpilledKvReadersHaveTheirBounds() {
           "a reader of spilled KV beyond its plan was accepted");
 }
 
-void testFixedCategoryAndPeakFailures() {
+TEST(FixedCategoryAndPeakFailures) {
   EngineMemoryPlan memoryPlan = plan();
   ActualMemoryReport actual = report(memoryPlan);
   actual.sharedDecodeBytes = memoryPlan.breakdown().sharedDecodeBytes + 1;
@@ -285,9 +274,7 @@ void testFixedCategoryAndPeakFailures() {
 }
 
 // The reserves bound the memory no category covers; they do not predict it.
-// A correct warmup passes whatever part of them that memory takes, however
-// small the model, and a device peak the accounting misses still fails.
-void testDevicePeakDeviationExcludesReserves() {
+TEST(DevicePeakDeviationExcludesReserves) {
   DeviceCapabilities device;
   device.deviceName = "test";
   device.appleGpuFamily = 9;
@@ -336,22 +323,4 @@ void testDevicePeakDeviationExcludesReserves() {
 
 } // namespace
 
-int main() {
-  try {
-    testUnifiedDynamicAudit();
-    testStateMayTakeWhatTheStoreHasNotGrownInto();
-    testOptionalVisionAudit();
-    testUnreportedAllocationsCountAgainstReserves();
-    testStateStagingHasItsOwnBound();
-    testNeuralEngineSplitHasItsOwnBound();
-    testStreamedTableHasItsOwnBound();
-    testSpilledKvReadersHaveTheirBounds();
-    testFixedCategoryAndPeakFailures();
-    testDevicePeakDeviationExcludesReserves();
-    std::cout << "elastic memory audit tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "elastic memory audit tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("memory-audit", argc, argv); }

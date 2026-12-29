@@ -12,7 +12,8 @@ tests, so it needs a Mac that Splash supports; the real-model checks a change
 may need are in [Validate](docs/validate.md).
 
 [The documentation](docs/README.md) covers building from source, configuration,
-the API, the models Splash loads, its internals and the test suite.
+the API, the models Splash loads, its internals and the test suite. New to the
+code? Start with [the tour](docs/tour.md).
 
 ## Engineering rules
 
@@ -28,11 +29,12 @@ the API, the models Splash loads, its internals and the test suite.
   installer and the app) reaches the engine through the wire protocol alone.
   The engine (`runtime/engine/`: requests, scheduling, memory, cache) uses the
   model through its interface headers alone, except engine assembly
-  (`Bootstrap`, `NativeArguments`, `RuntimeResources`, `StreamedMemoryPlan`),
-  the one part that builds the concrete model. The model (`runtime/model/`:
-  architectures, formats, weights and the runtime that encodes commands), ops
-  (`runtime/ops/`: operators and their kernel selection), and kernels
-  (`runtime/metal/`, `*.metal`: Metal shaders and their ABI) follow.
+  (`AneFfnModel`, `Bootstrap`, `DiskTier`, `NativeArguments`,
+  `RuntimeResources`, `StreamedMemoryPlan`), the one part that builds the
+  concrete model. The model (`runtime/model/`: architectures, formats, weights
+  and the runtime that encodes commands), ops (`runtime/ops/`: operators and
+  their kernel selection), and kernels (`runtime/metal/`, `*.metal`: Metal
+  shaders and their ABI) follow.
 - `make architecture-check` enforces these; its exception lists only shrink.
 - What one threadgroup of a dispatch hands to another goes through
   `coherent(device)` pointers on both sides, between the fences of

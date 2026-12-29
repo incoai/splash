@@ -2,9 +2,9 @@
 # decode-profile sends its chat and counting requests in the model's own
 # tokens: built in for the Qwen families and Flint, by --chat-tokens for
 # another family's model, whose vocabulary lacks Qwen's tokens. Without
-# --chat-tokens such a model, a malformed --chat-tokens file or a prompt
-# token outside the vocabulary is refused before a device or metallib is
-# opened.
+# --chat-tokens such a model, a malformed --chat-tokens file, a prompt token
+# outside the vocabulary or a thinking budget is refused before a device or
+# metallib is opened.
 set -eu
 binary=$1
 configs=$2/inkling-2-mini
@@ -31,7 +31,7 @@ refuses() {
         exit 1
     fi
 }
-refuses "--answer-tokens must be at least 2 to profile decoding" --answer-tokens 1
+refuses '--answer-tokens requires integers from 2 to 4294967295' --answer-tokens 1
 refuses "the built-in prompts are the Qwen families' and Flint's tokens, not thinkingmachines/Inkling-2-Mini's: \
 --chat-tokens FILE gives its own, as \`python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE\` renders them"
 refuses "the built-in prompts are the Qwen families' and Flint's tokens, not thinkingmachines/Inkling-2-Mini's: \
@@ -53,6 +53,7 @@ refuses "--prompt token 201024 lies outside the model's vocabulary of 201024 tok
 
 # Tokens inside the vocabulary pass: the profile goes on to open the metallib.
 printf '1 2\n3\n4\n5 201023\n' >"$work/chat"
+refuses '--thinking-budget takes a Qwen target' --chat-tokens "$work/chat" --thinking-budget 8
 status=0
 "$binary" "$work/missing.metallib" "$model" --chat-tokens "$work/chat" >"$work/out" 2>"$work/err" || status=$?
 if [ "$status" -ne 1 ] || ! grep -Fq 'missing.metallib' "$work/err"; then

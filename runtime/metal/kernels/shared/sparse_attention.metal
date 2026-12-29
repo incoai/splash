@@ -1,20 +1,8 @@
 #include "metal/kernels/common/attention_gate.h"
 #include "metal/kernels/common/sparse_attention_tile.h"
 
-// Sparse attention (metal/abi/PagedAttention.h): the block lists a tile's
-// parts' rows' block masks make, and the split and reduce entries that attend
-// through them, for the GQA groups of twelve and eight over two KV heads on a
-// KV layout that keeps values token-major (Qwen3.8-Flash-Next's and
-// Qwen4-35B-A3B's), in INT8 and BF16, and Qwen4-35B-A3B's in NVFP4 too.
+// Attention over token-major values through block lists.
 
-// Threadgroup per list, group.x the list and group.y the sequence
-// (SplashAttentionBlockListParams), whose rows are its entry of the
-// command's layout (`layout`): only the blocks of the list's rows' history
-// are listed (the tail bit of a row whose token completes its block names the
-// next block), and every thread takes a contiguous run of their words, so the
-// entries keep block order. A list keeps to its stride whatever the masks
-// hold; a list of the sequence's bound's tiles past its rows, or of a layout
-// entry past its bound or the command's rows, lists nothing.
 constant constexpr uint kBlockListThreads = SPLASH_ATTENTION_BLOCK_LIST_THREADS;
 
 // The bits of mask word `w` that name one of the first `blocks` blocks.
@@ -23,6 +11,8 @@ inline uint splash_history_word_bits(uint blocks, uint w) {
   return remaining >= 32 ? ~0u : (1u << remaining) - 1u;
 }
 
+// group.x is the list and group.y the sequence. Every thread takes a contiguous run of mask words, so the entries keep
+// block order, a pair's within each of its three runs. A list never passes its stride, whatever the masks hold.
 kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
                                   device uint *lists [[buffer(1)]],
                                   device uint *counts [[buffer(2)]],
@@ -32,7 +22,7 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint simd_counts[kBlockListThreads / 32];
+  threadgroup uint3 simd_counts[kBlockListThreads / 32];
   if (group.y >= min(p.sequences, uint(SPLASH_MAXIMUM_BATCH_WIDTH)))
     return;
   const SplashAttentionBlockListSequence s = p.sequence[group.y];
@@ -40,68 +30,71 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   const uint sequence_rows =
       entry.rows <= s.row_bound && ulong(entry.first) + entry.rows <= p.rows ? entry.rows : 0;
   constexpr uint Rows = SPLASH_ATTENTION_LIST_ROWS;
-  const uint index = group.x, first_row = index * Rows;
+  const uint index = group.x, first_row = index * p.list_rows;
   if (first_row >= sequence_rows) {
-    // A list of its bound's tiles past its rows (a decode lane of fewer rows
-    // than the step's lane cap, or the last tile's part past its bound) is
-    // empty, which the spilled K/V's resolve reads with the others
-    // (model::KvBlockCache::addResolve).
-    if (tid == 0 && index / SPLASH_SPARSE_PARTS * SPLASH_ATTENTION_TILE_ROWS < s.row_bound)
+    // A list past the sequence's rows but within its bound's tiles is read with the others, so it must be empty.
+    if (tid == 0 && first_row / SPLASH_ATTENTION_TILE_ROWS * SPLASH_ATTENTION_TILE_ROWS < s.row_bound)
       counts[s.list + index] = 0;
     return;
   }
-  const uint rows = min(Rows, sequence_rows - first_row);
+  const uint rows = min(min(Rows, p.list_rows), sequence_rows - first_row);
   const uint blocks = splash_sparse_history_blocks(s.first_position + first_row, rows);
   const uint words = min((blocks + 31) / 32, p.mask_words);
   const uint per = (words + kBlockListThreads - 1) / kBlockListThreads;
   const uint w0 = min(tid * per, words), w1 = min(w0 + per, words);
   device const uint *bits = mask + (ulong(entry.first) + first_row) * p.mask_words;
-  // A list's rows, unrolled, so that each row's word stays in a register; a
-  // short last list's missing rows read as zero.
-  uint attended = 0;
-  for (uint w = w0; w < w1; ++w) {
-    uint any = 0;
-#pragma unroll
-    for (uint r = 0; r < Rows; ++r)
-      any |= r < rows ? bits[ulong(r) * p.mask_words + w] : 0u;
-    attended += popcount(any & splash_history_word_bits(blocks, w));
-  }
-  const uint inclusive = simd_prefix_inclusive_sum(attended);
-  if (lane == 31)
-    simd_counts[sg] = inclusive;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint before = inclusive - attended;
-  for (uint g = 0; g < sg; ++g)
-    before += simd_counts[g];
   device uint *list = lists + ulong(s.list + index) * p.stride;
-  for (uint w = w0; w < w1; ++w) {
-    uint row_bits[Rows];
+  const bool pair = p.list_rows == SPLASH_ATTENTION_PAIR_ROWS;
+  // The blocks of each run in word `w`, all in the first unless the list is a pair's. Unrolled, so that each row's word
+  // stays in a register; a short last list's missing rows read as zero.
+  const auto run_bits = [&](uint w, thread uint *row_bits) __attribute__((always_inline)) {
     uint any = 0;
 #pragma unroll
     for (uint r = 0; r < Rows; ++r) {
       row_bits[r] = r < rows ? bits[ulong(r) * p.mask_words + w] : 0u;
       any |= row_bits[r];
     }
-    any &= splash_history_word_bits(blocks, w);
-    while (any) {
-      const uint b = ctz(any);
-      any &= any - 1;
-      uint entry = (w * 32 + b) << SPLASH_ATTENTION_BLOCK_ROW_BITS;
+    const uint3 runs = pair ? uint3(row_bits[0] & row_bits[1], row_bits[0] & ~row_bits[1], row_bits[1] & ~row_bits[0])
+                            : uint3(any, 0u, 0u);
+    return runs & splash_history_word_bits(blocks, w);
+  };
+  uint row_bits[Rows];
+  uint3 attended = 0u;
+  for (uint w = w0; w < w1; ++w)
+    attended += popcount(run_bits(w, row_bits));
+  const uint3 inclusive = simd_prefix_inclusive_sum(attended);
+  if (lane == 31)
+    simd_counts[sg] = inclusive;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint3 before = inclusive - attended, total = 0u;
+  for (uint g = 0; g < kBlockListThreads / 32; ++g) {
+    before += g < sg ? simd_counts[g] : uint3(0u);
+    total += simd_counts[g];
+  }
+  before += uint3(0u, total.x, total.x + total.y);
+  for (uint w = w0; w < w1; ++w) {
+    const uint3 runs = run_bits(w, row_bits);
 #pragma unroll
-      for (uint r = 0; r < Rows; ++r)
-        entry |= (row_bits[r] >> b & 1u) << r;
-      if (before < p.stride)
-        list[before] = entry;
-      ++before;
+    for (uint run = 0; run < 3; ++run) {
+      uint any = runs[run];
+      while (any) {
+        const uint b = ctz(any);
+        any &= any - 1;
+        uint entry = (w * 32 + b) << SPLASH_ATTENTION_BLOCK_ROW_BITS;
+#pragma unroll
+        for (uint r = 0; r < Rows; ++r)
+          entry |= (row_bits[r] >> b & 1u) << r;
+        if (before[run] < p.stride)
+          list[before[run]] = entry;
+        ++before[run];
+      }
     }
   }
-  if (tid == kBlockListThreads - 1)
-    counts[s.list + index] = min(before, p.stride);
+  if (tid == 0)
+    counts[s.list + index] = min(total.x + total.y + total.z, p.stride);
 }
 
-// A part's list, null without a stride, the locations of its entries where
-// the split binds them (an array of the lists' shape: a list's locations sit
-// where the list does), and its entries' count.
+// Entries are null without a stride, and locations where the split binds none.
 struct SplashSparseList {
   device const uint *entries;
   device const uint *locations;
@@ -116,21 +109,8 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
           splash_sparse_list_count(counts, stride, index, first_position, active_rows)};
 }
 
-// Split: group.x is the KV head, part and split, KV head first (x = (split *
-// Parts + part) * Heads + head), and group.y the dispatch's tile, whose
-// sequence's tile t's part p attends through list block_list + t * Parts + p;
-// the reduce takes the KV head in group.x and the tile in group.z. A part
-// runs its rows of the tile over the split's entries of its list. A sparse
-// part's list fills only the first of the dispatch's splits: an M5 Max spread
-// this one-dimensional order better than a two-dimensional one (x the KV
-// head, y the split), which ran up to 1.7x slower on most grids of more than
-// 32 splits. The located split reads each entry's block where the list's
-// locations name. Every split binds the step's tree rows after its
-// statistics and the command's layout after them, as the dense split does,
-// and after the lists' counts the row masks of a tree's rows that attend
-// through them (ops::AttentionBlocks::rowMasks, a word per row of the command
-// at the tree rows' places), and reaches the command's page tables after its
-// parameters; the reduce binds the layout after its output.
+// group.x = (split * Parts + part) * Heads + head, and group.y is the dispatch's tile. One dimension, as a grid of KV
+// heads by splits is slower at most counts.
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,        \
                           Locations, LocationPages)                            \
     constexpr uint Parts = SPLASH_SPARSE_PARTS;                                \
@@ -187,8 +167,6 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
                       nullptr, nullptr)                                        \
   }
 
-// The located split binds the lists' locations and their pages after the
-// row masks.
 #define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement)        \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
@@ -208,30 +186,22 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true,               \
                       locations, location_pages)                               \
   }
-// Each geometry's split, and its split that reads located blocks.
 #define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
   SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement)               \
   SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim, CacheElement)
 SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, 256, int8_t)
 SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, 256, bfloat)
-// Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
+// Qwen4-35B-A3B's.
 SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, 256, int8_t)
 SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
-// NVFP4, the KV format Qwen4-35B-A3B was trained with (kv_nvfp4.h), its
-// alone.
+// The KV format Qwen4-35B-A3B was trained with.
 SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 #undef SPARSE_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
 
-// Combines the splits that took entries of the row's part's list, and writes
-// the row as the out-projection's input (splash_attention_output_row, gated
-// by its query head's gate in its packed row), with Table into its Table16
-// input too. Bindings: the partials and statistics, the packed rows, the
-// out-projection's input rows, its table and the table's sums (other buffers
-// of the dispatch without a table), the command's layout, the lists' counts,
-// then the parameters.
+// Also writes the out-projection's Table16 input with Table.
 #define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table)                 \
   kernel void Name(                                                            \
       device const float *partials [[buffer(0)]],                              \

@@ -1,8 +1,6 @@
 #pragma once
 
-// The memory checks the harness runs after every tick when the test's engine
-// allocates through FakeMemory: I1, the allocators' counts, and I2, the
-// ledger's relations.
+// Run after every tick of a harness whose engine allocates through FakeMemory.
 
 #include "FakeMemory.hpp"
 #include "TestEngine.hpp"
@@ -34,9 +32,7 @@ struct MemoryHolders final {
   const engine::Engine *engine = nullptr;
 };
 
-// I1: FakeMemory agrees with each allocator's own count and the governor
-// charges at least what it holds. I2: the ledger's accounts, limit,
-// transfers and claims agree with the engine.
+// The fakes' counts agree with FakeMemory's, the governor charges at least that, and the ledger agrees with the engine.
 inline void checkMemory(const MemoryHolders &holders) {
   holders.memory.check();
   const auto agree = [&](std::string_view holder, uint64_t counted) {

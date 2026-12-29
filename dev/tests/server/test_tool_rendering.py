@@ -1,7 +1,4 @@
-"""The same tool reaches the chat template as the same object through Chat,
-Messages and Responses, so a template that prints a tool's JSON as it is,
-as Qwen's does, renders the same prompt and one dialect's cached prompt
-serves the others (serving-probe-cache.md, group I)."""
+"""The same tool reaches the template alike through each API, for one cached prompt."""
 
 import json
 import unittest
@@ -21,8 +18,7 @@ SCHEMA = {
 
 
 def bodies(description=True, strict=None):
-    """A Chat, a Messages and a Responses request of one conversation and
-    one tool, each as its clients write it."""
+    """One conversation and one tool, as each API's clients write them."""
     chat_function = {"name": "weather"}
     messages_tool = {"name": "weather"}
     responses_tool = {"type": "function", "name": "weather"}
@@ -70,8 +66,7 @@ def bodies(description=True, strict=None):
 
 class ToolRenderingTests(unittest.TestCase):
     def rendered(self, path, body):
-        """The tools the template received, as JSON in their key order, and
-        the prompt it rendered."""
+        """The tools the template received, as JSON in key order, and its prompt."""
         tokenizer = fixtures.TemplateTokenizer(QWEN_TEMPLATE)
         harness = fixtures.Harness(
             fixtures.FakeRuntime(fixtures.Plan([[4]])),
@@ -79,8 +74,7 @@ class ToolRenderingTests(unittest.TestCase):
             max_context=8192,
         )
         self.addCleanup(harness.close)
-        status, _, payload = harness.request("POST", path, body)
-        self.assertEqual(status, 200, payload)
+        harness.post(path, body)
         messages, options = tokenizer.templates[-1]
         prompt = tokenizer.renderer.apply_chat_template(
             messages, **(options | {"tokenize": False})

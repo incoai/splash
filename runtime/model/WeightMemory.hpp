@@ -6,39 +6,20 @@
 
 namespace splash::model {
 
-// Memory the engine gives back while idle and takes again before it runs the
-// next request: a model's weights, which can be written again from their
-// sources (WeightImages), with whatever else the engine gives back with them,
-// or a test's stand-in.
+// Memory the engine gives back while idle and takes again before its next request.
 class WeightMemory {
 public:
   virtual ~WeightMemory() = default;
-  // From release() until restore() has written the last image back.
+  // From release() until restore() has written the last part back.
   [[nodiscard]] virtual bool released() const noexcept = 0;
-  // Gives the memory back while no command is in flight. During a restore it
-  // gives back the parts restore() took back, which the next restore() starts
-  // over from.
+  // Only while no command is in flight. During a restore it gives back the parts already restored.
   virtual void release() = 0;
-  // Takes back the next part released, such as an image whose memory `admit`
-  // admits and which it writes again, in one admission; true once none is
-  // left. A part whose memory admission or the driver refuses stays released
-  // and throws metal::MetalAllocationError with the cause. Memory a part can
-  // do without, such as an expert store's chunks above its floor
-  // (model::ExpertStore), does not come back: the store grows it again as
-  // memory allows. On any other failure the weights are unusable: the engine
-  // stops.
-  // A part may go on being written on a thread of its own once the call
-  // returns (WeightImages), which calls the completion notifier as it ends:
-  // writing() is true until then, and the next call, which may come only
-  // after it, throws that write's failure as the call that wrote the part
-  // would have.
+  // Takes back one part under `admit`; true once none is left. A refusal throws
+  // metal::MetalAllocationError and can be retried; after any other failure the weights are unusable.
   [[nodiscard]] virtual bool restore(const metal::AllocationAdmission &admit) = 0;
-  // A part restore() took back is still being written on its thread, which
-  // may allocate and run commands on the backend meanwhile.
+  // A part is still written on its own thread; the next restore() must wait for it and throws its failure.
   [[nodiscard]] virtual bool writing() const noexcept { return false; }
-  // Wakes the engine's loop as the write of a part on its thread ends, for
-  // the writes restore() starts from then on; a part written before restore()
-  // returns never calls it.
+  // Called as a part's write on its own thread ends.
   virtual void setCompletionNotifier(std::function<void()>) {}
 };
 

@@ -2,8 +2,6 @@
 #include "Checked.hpp"
 #include "engine/Json.hpp"
 
-#include <algorithm>
-#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -37,8 +35,6 @@ std::string_view memoryAuditErrorName(MemoryAuditError error) {
     return "hard_budget_exceeded";
   case MemoryAuditError::DevicePeakDeviation:
     return "device_peak_deviation";
-  case MemoryAuditError::ArithmeticOverflow:
-    return "arithmetic_overflow";
   }
   return "unknown";
 }
@@ -46,8 +42,6 @@ std::string_view memoryAuditErrorName(MemoryAuditError error) {
 MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                                     ActualMemoryReport actual) {
   const EngineMemoryBreakdown &budget = plan.breakdown();
-  // Vision weights are absent without a vision tower. Loading already
-  // requires them for a model with vision.
   if (!actual.targetWeightsBytes || !actual.draftWeightsBytes ||
       !actual.stateAllocatedBytes || !actual.sharedPrefillBytes ||
       !actual.sharedDecodeBytes || !actual.kvAllocatedBytes ||
@@ -57,21 +51,9 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                 "warmup memory report is incomplete", actual);
   }
 
-  // The plan takes the weight categories from what loaded, so they are
-  // counted but have no bound of their own. A buffer a loader does not report
-  // is unclassified backend memory, which the pipeline and runtime reserves
-  // bound; only the arenas, KV storage, the readers of spilled KV and their
-  // tables, the disk tier's state staging, the Neural Engine split and the
-  // streamed table have planned category bounds.
-  uint64_t categorized = 0;
-  for (const uint64_t weights : {actual.targetWeightsBytes,
-                                 actual.draftWeightsBytes,
-                                 actual.visionWeightsBytes}) {
-    if (!checkedAdd(categorized, weights, categorized)) {
-      return fail(MemoryAuditError::ArithmeticOverflow,
-                  "categorized memory sum overflowed", actual);
-    }
-  }
+  // Weights and states have no bound of their own here; the reserves bound a buffer no category reports.
+  uint64_t categorized = actual.targetWeightsBytes + actual.draftWeightsBytes +
+                         actual.visionWeightsBytes + actual.stateAllocatedBytes;
   struct Category {
     const char *name;
     uint64_t actual;
@@ -94,41 +76,21 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
               << " exceed planned bytes " << category.planned;
       return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
     }
-    if (!checkedAdd(categorized, category.actual, categorized)) {
-      return fail(MemoryAuditError::ArithmeticOverflow,
-                  "categorized memory sum overflowed", actual);
-    }
+    categorized += category.actual;
   }
-  // The streamed table's row cache is host memory: bounded by its plan like
-  // the categories, but outside Metal's footprint, beside which it takes its
-  // part of the hard budget.
+  // Host memory: part of the hard budget, but outside Metal's footprint.
   if (actual.streamedTableBytes > budget.streamedTableBytes) {
     std::ostringstream message;
     message << "streamed table actual bytes " << actual.streamedTableBytes
             << " exceed planned bytes " << budget.streamedTableBytes;
     return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
   }
-  const uint64_t metalBudget =
-      budget.hardBudgetBytes -
-      std::min(budget.hardBudgetBytes, actual.streamedTableBytes);
-  uint64_t dynamic = 0;
-  for (const uint64_t bytes : {actual.stateAllocatedBytes, actual.kvAllocatedBytes, actual.spilledKvHotBytes,
-                               actual.spilledKvStagingBytes, actual.spilledKvTableBytes})
-    if (!checkedAdd(dynamic, bytes, dynamic)) {
-      return fail(MemoryAuditError::ArithmeticOverflow,
-                  "elastic memory sum overflowed", actual);
-    }
-  if (!checkedAdd(categorized, actual.stateAllocatedBytes, categorized)) {
-    return fail(MemoryAuditError::ArithmeticOverflow,
-                "elastic memory sum overflowed", actual);
-  }
-  // The expert store starts at its floor, the chunks above it the plan's
-  // all the same (hostHeldBackBytes): until it grows into them, state and
-  // KV may take what it has not, which the ledger takes back for its growth.
-  const uint64_t weightsGrown = actual.targetWeightsBytes > budget.targetWeightsBytes
-                                    ? actual.targetWeightsBytes - budget.targetWeightsBytes
-                                    : 0;
-  const uint64_t ungrownBytes = budget.hostHeldBackBytes > weightsGrown ? budget.hostHeldBackBytes - weightsGrown : 0;
+  const uint64_t metalBudget = saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes);
+  const uint64_t dynamic = actual.stateAllocatedBytes + actual.kvAllocatedBytes + actual.spilledKvHotBytes +
+                           actual.spilledKvStagingBytes + actual.spilledKvTableBytes;
+  // State and KV may take the held-back bytes the expert store has not grown into.
+  const uint64_t ungrownBytes = saturatingSubtract(
+      budget.hostHeldBackBytes, saturatingSubtract(actual.targetWeightsBytes, budget.targetWeightsBytes));
   if (dynamic > budget.dynamicBudgetBytes + ungrownBytes) {
     return fail(MemoryAuditError::CategoryExceedsPlan,
                 "allocated state, KV and the readers of spilled KV exceed the "
@@ -143,49 +105,31 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                 actual);
   }
 
-  uint64_t backendUnclassified = actual.backendAllocatedBytes - categorized;
-  uint64_t deviceUntracked =
+  const uint64_t backendUnclassified = actual.backendAllocatedBytes - categorized;
+  const uint64_t deviceUntracked =
       actual.deviceCurrentAllocatedBytes - actual.backendAllocatedBytes;
   const uint64_t reserves =
       budget.pipelineReserveBytes + budget.runtimeOverheadReserveBytes;
-  uint64_t backendPeakWithReserves = 0;
-  if (!checkedAdd(actual.backendPeakAllocatedBytes, reserves,
-                  backendPeakWithReserves)) {
-    return fail(MemoryAuditError::ArithmeticOverflow,
-                "backend peak with the reserves overflowed", actual);
-  }
   if (actual.deviceCurrentAllocatedBytes > metalBudget ||
       actual.devicePeakAllocatedBytes > metalBudget ||
-      backendPeakWithReserves > metalBudget) {
+      actual.backendPeakAllocatedBytes + reserves > metalBudget) {
     return fail(MemoryAuditError::HardBudgetExceeded,
                 "actual Metal footprint or the backend's peak with the "
                 "reserves exceeds hard budget",
                 actual);
   }
-  uint64_t unclassified = 0;
-  if (!checkedAdd(backendUnclassified, deviceUntracked, unclassified)) {
-    return fail(MemoryAuditError::ArithmeticOverflow,
-                "unclassified memory sum overflowed", actual);
-  }
-  if (unclassified > reserves) {
+  if (backendUnclassified + deviceUntracked > reserves) {
     return fail(
         MemoryAuditError::RuntimeReserveExceeded,
         "pipeline and runtime allocations exceed their explicit reserve",
         actual);
   }
-  // Metal's device peak holds the backend's buffers at their peak and the
-  // memory outside them (pipelines, driver allocations). Predict it from the
-  // backend's own peak and that memory as measured, rather than the reserves
-  // that bound it, so that the rule measures the accounting rather than the
-  // reserves' unused part. Within the reserves, the sum cannot overflow.
+  // From what was measured, not the reserves, so that only the accounting is tested.
   const uint64_t predicted = actual.backendPeakAllocatedBytes + deviceUntracked;
-  uint64_t difference = actual.devicePeakAllocatedBytes > predicted
-                            ? actual.devicePeakAllocatedBytes - predicted
-                            : predicted - actual.devicePeakAllocatedBytes;
-  uint64_t basisPoints =
-      difference > std::numeric_limits<uint64_t>::max() / 10'000
-          ? std::numeric_limits<uint64_t>::max()
-          : difference * 10'000 / predicted;
+  const uint64_t difference = actual.devicePeakAllocatedBytes > predicted
+                                  ? actual.devicePeakAllocatedBytes - predicted
+                                  : predicted - actual.devicePeakAllocatedBytes;
+  const uint64_t basisPoints = difference * 10'000 / predicted;
   if (basisPoints > kMaximumDevicePeakDeviationBasisPoints) {
     return fail(MemoryAuditError::DevicePeakDeviation,
                 "Metal's device peak differs by more than 5% from the "

@@ -17,18 +17,8 @@
 
 namespace splash::test {
 
-// The extents of a KV pool in CPU-visible memory, for the kernel tests and
-// benchmarks that fill and read pages on the host. Page p sits in extent
-// p / extentPages at index p % extentPages, every layer's region where
-// splash_kv_offset places the layer's slot (kv::Layout::slot), on the page
-// of its block that holds it (kv::Layout::blockPage), and the index plane
-// after them, as in production extents (kv::PageStorage); an extent of Index
-// pages holds only the index plane. Kernels reach a page
-// only through its entries, in a GPU table that names the extents' memory
-// (reachThrough), as kv::PageStorage's tables do. The constructors size each extent exactly, so
-// an access past one fails under shader validation; contiguous() extents
-// lie extentStride() apart in one region, and an access past one runs into
-// its neighbour unchecked.
+// Each extent is sized exactly, so that an access past it fails under shader validation; contiguous() ones have
+// neighbours.
 class HostKvExtents final {
 public:
   struct Extent final {
@@ -41,17 +31,14 @@ public:
                                             kv::PageForm form = kv::PageForm::Full) noexcept {
     return uint64_t{extentPages} * layout.bytesPerModelPage(form);
   }
-  // The distance between extents laid out one after another in a buffer:
-  // every extent starts 16 KiB-aligned, as page entries need.
+  // Page entries need every extent 16 KiB-aligned.
   [[nodiscard]] static uint64_t extentStride(kv::Layout layout,
                                              uint32_t extentPages) noexcept {
     constexpr uint64_t alignment = uint64_t{SPLASH_KV_PAGE_INDEX_MASK} + 1;
     return (extentBytes(layout, extentPages) + alignment - 1) / alignment * alignment;
   }
 
-  // Extents of a test pool of at least `pages` pages: three or more, of a
-  // page count that is not a power of two, so that a page table crosses
-  // extents and an index computed with a shift or a mask would fail.
+  // Three extents or more of a page count that is no power of two, so that an index by shift or mask would fail.
   struct Geometry final {
     uint32_t extentPages = 0;
     uint32_t extents = 0;
@@ -61,9 +48,7 @@ public:
     if (std::has_single_bit(extentPages)) ++extentPages;
     return {extentPages, std::max(3U, (pages + extentPages - 1) / extentPages)};
   }
-  // Extents of a pool of at least `pages` pages for measurements: whole
-  // alignment units, so that every region starts 64 KiB-aligned as in
-  // production, and as few extents as the page index allows.
+  // Whole alignment units, as in production, and as few extents as the page index allows, for measurements.
   [[nodiscard]] static Geometry aligned(kv::Layout layout, uint32_t pages) noexcept {
     const uint32_t unit = layout.extentAlignmentPages();
     const uint32_t largest = SPLASH_KV_PAGE_INDEX_MASK / unit * unit;
@@ -71,9 +56,7 @@ public:
     return {extentPages, (pages + extentPages - 1) / extentPages};
   }
 
-  // Shared buffers of the backend, zero-filled and addressed
-  // (metal::BufferReach) as the pool's extents. `extents` Full extents, or an
-  // extent of each form of `forms`.
+  // `extents` Full extents, or one of each form of `forms`, zero-filled.
   HostKvExtents(metal::MetalBackend &backend, kv::Layout layout,
                 uint32_t extentPages, uint32_t extents)
       : HostKvExtents(backend, layout, extentPages, std::vector(extents, kv::PageForm::Full)) {}
@@ -92,16 +75,14 @@ public:
     validate();
   }
 
-  // Extents the caller allocated, sized by extentBytes(), which it makes
-  // resident for its own commands: only the host writes tables of them.
+  // Extents that the caller allocated and makes resident: only the host writes tables of them.
   HostKvExtents(kv::Layout layout, uint32_t extentPages,
                 std::vector<Extent> extents)
       : layout_(layout), extentPages_(extentPages), extents_(std::move(extents)) {
     validate();
   }
 
-  // `extents` extents one after another from the start of `base`, an
-  // Addressed buffer of the backend's, extentStride() bytes each.
+  // `base` is an Addressed buffer; extents lie extentStride() bytes apart.
   [[nodiscard]] static HostKvExtents contiguous(metal::MetalBackend &backend, kv::Layout layout,
                                                 uint32_t extentPages, uint32_t extents,
                                                 const metal::MetalBuffer &base) {
@@ -123,7 +104,6 @@ public:
   [[nodiscard]] uint32_t pageCount() const noexcept {
     return extentPages_ * extentCount();
   }
-  // Every byte of one extent.
   [[nodiscard]] std::span<std::byte> bytes(uint32_t index) const {
     const Extent &extent = extents_.at(index);
     return {extent.contents, extentBytes(layout_, extentPages_, extent.form)};
@@ -133,8 +113,7 @@ public:
       throw std::out_of_range("host KV layer is outside the layout");
     return splash_kv_layer(extentPages_, dataBytes(), scaleBytes(), layout_.slot(index));
   }
-  // Writes the entries of `pages` to the start of a CPU-visible table, as
-  // kv::PageStorage::writeEntries: SPLASH_KV_PAGE_ABSENT for an Index page.
+  // As kv::PageStorage::writeEntries: SPLASH_KV_PAGE_ABSENT for an Index page.
   void writeTable(std::span<const uint32_t> pages, void *table) const {
     auto *entries = static_cast<SplashKvPage *>(table);
     for (size_t index = 0; index < pages.size(); ++index) {
@@ -144,24 +123,17 @@ public:
                            : splash_kv_page_entry(placed.gpuAddress, pages[index] % extentPages_);
     }
   }
-  // Names the extents' memory as what a GPU table of their entries reaches
-  // (metal::MetalBackend::setTableReach), as kv::PageStorage does for each
-  // table it writes. std::logic_error for extents the caller allocated.
+  // std::logic_error for extents the caller allocated.
   void reachThrough(const metal::MetalBuffer &table) const {
     if (!backend_)
       throw std::logic_error("host KV extents the caller allocated reach no GPU table of theirs");
     backend_->setTableReach(table, buffers_);
   }
-  // Writes a GPU table, a Shared buffer, and names what it reaches.
   void writeTable(std::span<const uint32_t> pages, const metal::MetalBuffer &table) const {
     writeTable(pages, table.contents());
     reachThrough(table);
   }
-  // The same for an index table (kv::PageStorage::writeIndexEntries): the
-  // entries that reach the pages' block index, in their extent's index
-  // plane. std::logic_error without an index, and for a Full extent whose
-  // plane leaves no room for the page index, which only extents of whole
-  // alignment units (aligned()) rule out.
+  // std::logic_error without an index, and for a Full extent whose plane leaves no room for the page index.
   void writeIndexTable(std::span<const uint32_t> pages, void *table) const {
     if (!layout_.indexDimension)
       throw std::logic_error("host KV pages of a layout without an index have no index entries");
@@ -174,16 +146,13 @@ public:
       entries[index] = splash_kv_page_entry(plane, pages[index] % extentPages_);
     }
   }
-  // Where a layer's block index sits in every extent's index plane, as
-  // kv::PageStorage::indexOffset places it.
+  // As kv::PageStorage::indexOffset.
   [[nodiscard]] uint64_t indexOffset(uint32_t layer) const {
     if (!layout_.indexDimension || layer >= layout_.attentionLayers)
       throw std::out_of_range("host KV layer has no index region");
     return uint64_t{extentPages_} * layer * layout_.indexBytesPerLayerPage();
   }
-  // A page's bytes as kv::PageStorage::layerSpans and indexSpans give them:
-  // one layer's tensors, by SPLASH_KV_KEYS to SPLASH_KV_VALUE_SCALES (empty
-  // scales for BF16), and each layer's block index.
+  // As kv::PageStorage::layerSpans and indexSpans.
   [[nodiscard]] std::array<std::span<std::byte>, 4> layerSpans(uint32_t page, uint32_t layer) const {
     if (layer >= layout_.attentionLayers)
       throw std::out_of_range("host KV layer is outside the layout");
@@ -202,14 +171,15 @@ public:
                           bytes);
     return result;
   }
-  // Where one value of a KV head sits in a page's slab of values, in the
-  // layout's value order (kv::Layout::valuesTokenMajor).
+  // Where a KV head's key or value sits in a page's slab, in the layout's order.
+  [[nodiscard]] uint64_t keyElement(uint32_t head, uint32_t token, uint32_t dimension) const noexcept {
+    return layout_.inBlocks() ? splash_kv_block_element(head, token, dimension, layout_.headDimension)
+                              : splash_kv_key_element(head, token, dimension, layout_.headDimension);
+  }
   [[nodiscard]] uint64_t valueElement(uint32_t head, uint32_t token, uint32_t dimension) const noexcept {
-    return layout_.valuesTokenMajor ? splash_kv_key_element(head, token, dimension, layout_.headDimension)
+    return layout_.valuesTokenMajor ? keyElement(head, token, dimension)
                                     : splash_kv_value_element(head, token, dimension, layout_.headDimension);
   }
-  // The host address of one tensor of one page in one layer, on a page that
-  // holds K/V: the layer's slot there.
   template <typename T>
   [[nodiscard]] T *slab(uint32_t layer, uint32_t tensor, uint32_t page) const {
     const Extent &placed = extent(page);
@@ -217,10 +187,7 @@ public:
       throw std::logic_error("host KV page holds only its index");
     return reinterpret_cast<T *>(placed.contents + offset(layer, tensor, page % extentPages_));
   }
-  // A KV head's token's row of a page's keys, token-major values or scales in
-  // one layer, as T: the format's bytes a (KV head, token) (kv::Layout::
-  // dataBytesPerTokenHead, scaleBytesPerTokenHead), where the kernels'
-  // SplashKvAddressing places them.
+  // Of keys, token-major values or scales, where the kernels' SplashKvAddressing places it.
   template <typename T>
   [[nodiscard]] T *row(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head, uint32_t token) const {
     if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor)
@@ -229,14 +196,12 @@ public:
     return reinterpret_cast<T *>(slab<std::byte>(layer, tensor, page) +
                                  (uint64_t{head} * kv::kPageTokens + token) * width);
   }
-  // Every byte a KV head's token holds of a tensor of a page in one layer, in
-  // order: its row (row()), or of dimension-major values each dimension's
-  // element; none of a format's scales it has none of.
+  // In order.
   [[nodiscard]] std::vector<std::byte *> tokenBytes(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head,
                                                     uint32_t token) const {
     std::vector<std::byte *> bytes;
     if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor) {
-      // A dimension-major plane transposes whole bytes (pairs of dimensions for Q4).
+      // A dimension-major plane transposes whole bytes, pairs of dimensions for Q4.
       const uint32_t width = layout_.dataBytesPerTokenHead();
       const uint32_t element = std::max(1U, width / layout_.headDimension), columns = width / element;
       std::byte *values = slab<std::byte>(layer, tensor, page);
@@ -246,12 +211,16 @@ public:
       return bytes;
     }
     const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
+    if (layout_.inBlocks() && tensor % 2 == 0) {
+      for (uint32_t dimension = 0; dimension < width; ++dimension)
+        bytes.push_back(slab<std::byte>(layer, tensor, page) + keyElement(head, token, dimension));
+      return bytes;
+    }
     std::byte *first = width ? row<std::byte>(layer, tensor, page, head, token) : nullptr;
     for (uint64_t byte = 0; byte < width; ++byte) bytes.push_back(first + byte);
     return bytes;
   }
-  // `count` distinct pages of a pool for a request's table: the first and
-  // last page of every extent, then the others, each group shuffled.
+  // The first and last page of every extent, then the others, each group shuffled.
   [[nodiscard]] static std::vector<uint32_t>
   mixedPages(Geometry geometry, uint32_t count, uint32_t seed) {
     std::vector<uint32_t> boundaries, interior;
@@ -288,7 +257,7 @@ private:
       throw std::out_of_range("host KV page is outside the extents");
     return extents_[page / extentPages_];
   }
-  // Where an extent's index plane starts: after the regions its form holds.
+  // After the regions its form holds.
   [[nodiscard]] uint64_t indexPlaneOffset(kv::PageForm form) const noexcept {
     return uint64_t{extentPages_} * layout_.regions(form) * layout_.bytesPerLayerPage();
   }
@@ -304,8 +273,7 @@ private:
 
   kv::Layout layout_;
   uint32_t extentPages_ = 0;
-  // The backend of the extents' memory, and the buffers that hold it: null
-  // and none for extents the caller allocated.
+  // Null and none for extents the caller allocated.
   metal::MetalBackend *backend_ = nullptr;
   std::vector<Extent> extents_;
   std::vector<metal::MetalBuffer> buffers_;

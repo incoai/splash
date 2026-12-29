@@ -1,6 +1,4 @@
-"""OpenAI's Chat and text completions: their routes, answers and builders.
-A completion answers whole, or as chunks in server-sent events. Text
-completions have no tools."""
+"""OpenAI's Chat and text completions: their routes, answers and builders."""
 
 from functools import partial
 
@@ -25,13 +23,12 @@ def post_chat_count_tokens(exchange, body, deadline):
 
 
 def _post(exchange, body, deadline, prepare, *, chat):
-    """Prepare a Chat or text completion, and the answer that writes its
-    output: whole, or as a stream."""
+    """Prepare a completion and the answer that writes its output."""
     streamed, flags = request_fields.generation(body)
-    stream_options = _stream_options(body)
+    include_usage = _include_usage(body)
     job = prepare(body, deadline=deadline, flags=flags)
     if streamed:
-        return job, partial(stream, exchange, stream_options=stream_options, chat=chat)
+        return job, partial(stream, exchange, include_usage=include_usage, chat=chat)
     return job, partial(complete, exchange, chat=chat)
 
 
@@ -46,18 +43,13 @@ def _image_paths(body):
                     yield f"messages[{i}].content[{j}].{kind}"
 
 
-def _stream_options(body):
-    """A Chat or text completion request's stream_options."""
+def _include_usage(body):
     options = body.get("stream_options", {})
-    if not isinstance(options, dict):
-        raise APIError(400, "invalid streaming options")
-    # A null include_usage is one left out, as a null field is.
-    include_usage = options.get("include_usage")
-    if include_usage is None:
-        include_usage = False
-    if not isinstance(include_usage, bool):
-        raise APIError(400, "invalid streaming options")
-    return {"include_usage": include_usage}
+    if isinstance(options, dict):
+        include_usage = options.get("include_usage")
+        if include_usage is None or isinstance(include_usage, bool):
+            return bool(include_usage)
+    raise APIError(400, "invalid streaming options")
 
 
 def complete(exchange, job, *, chat):
@@ -80,7 +72,7 @@ def complete(exchange, job, *, chat):
     )
 
 
-def stream(exchange, job, stream_options, *, chat):
+def stream(exchange, job, include_usage, *, chat):
     chunk = partial(
         stream_chunk if chat else text_completion_chunk,
         exchange.app.response_model,
@@ -101,10 +93,8 @@ def stream(exchange, job, stream_options, *, chat):
             exchange.sse(chunk({"role": "assistant", "content": ""}))
 
     def keepalive():
-        # After the start, a chunk that adds nothing: tool arguments of
-        # arrays and objects are buffered until complete, which can take
-        # minutes, and clients that time out on missing data events ignore
-        # SSE comments.
+        # A chunk that adds nothing, as clients that time out on missing data events ignore SSE
+        # comments.
         if started:
             exchange.sse(chunk(empty))
         else:
@@ -130,7 +120,7 @@ def stream(exchange, job, stream_options, *, chat):
                 timings=timings_dict(result),
             )
         )
-        if stream_options.get("include_usage"):
+        if include_usage:
             exchange.sse(
                 chunk(empty, usage=usage_dict(result, job), metrics=result.metrics)
             )
@@ -144,109 +134,54 @@ def stream(exchange, job, stream_options, *, chat):
 
 
 def finish_reason(result, called):
-    """OpenAI finish_reason: tool_calls when the output's tool calls count as
-    made (Collected.called)."""
+    """OpenAI's finish_reason; `called` is whether the output's tool calls count as made."""
     if called:
         return "tool_calls"
     return result.reason
 
 
-def completion_response(model, job, result, message, called):
+def _response(model, job, result, id_prefix, object_type, choice):
     return {
-        "id": f"chatcmpl-{job.public_id}",
-        "object": "chat.completion",
+        "id": f"{id_prefix}-{job.public_id}",
+        "object": object_type,
         "created": job.created_at,
         "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": finish_reason(result, called),
-            }
-        ],
+        "choices": [{"index": 0, **choice}],
         "usage": usage_dict(result, job),
         "metrics": result.metrics,
         "timings": timings_dict(result),
     }
+
+
+def completion_response(model, job, result, message, called):
+    choice = {"message": message, "finish_reason": finish_reason(result, called)}
+    return _response(model, job, result, "chatcmpl", "chat.completion", choice)
 
 
 def text_completion_response(model, job, result, text):
+    choice = {"text": text, "logprobs": None, "finish_reason": result.reason}
+    return _response(model, job, result, "cmpl", "text_completion", choice)
+
+
+def _chunk(chunk_id, object_type, created, model, choice, **rest):
+    """`rest` is the chunk's usage, metrics and timings; one with the usage has no choice."""
     return {
-        "id": f"cmpl-{job.public_id}",
-        "object": "text_completion",
-        "created": job.created_at,
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "text": text,
-                "logprobs": None,
-                "finish_reason": result.reason,
-            }
-        ],
-        "usage": usage_dict(result, job),
-        "metrics": result.metrics,
-        "timings": timings_dict(result),
-    }
-
-
-def _chunk(object_type, chunk_id, created, model, choice, usage, metrics, timings):
-    chunk = {
         "id": chunk_id,
         "object": object_type,
         "created": created,
         "model": model,
-        "choices": [choice],
+        "choices": [] if "usage" in rest else [{"index": 0, **choice}],
+        **rest,
     }
-    if usage is not None:
-        chunk["choices"] = []
-        chunk["usage"] = usage
-    if metrics is not None:
-        chunk["metrics"] = metrics
-    if timings is not None:
-        chunk["timings"] = timings
-    return chunk
 
 
-def stream_chunk(
-    model,
-    request_id,
-    created,
-    delta,
-    finish_reason=None,
-    usage=None,
-    metrics=None,
-    timings=None,
-):
-    return _chunk(
-        "chat.completion.chunk",
-        f"chatcmpl-{request_id}",
-        created,
-        model,
-        {"index": 0, "delta": delta, "finish_reason": finish_reason},
-        usage,
-        metrics,
-        timings,
-    )
+def stream_chunk(model, request_id, created, delta, finish_reason=None, **rest):
+    chunk_id, object_type = f"chatcmpl-{request_id}", "chat.completion.chunk"
+    choice = {"delta": delta, "finish_reason": finish_reason}
+    return _chunk(chunk_id, object_type, created, model, choice, **rest)
 
 
-def text_completion_chunk(
-    model,
-    request_id,
-    created,
-    text,
-    finish_reason=None,
-    usage=None,
-    metrics=None,
-    timings=None,
-):
-    return _chunk(
-        "text_completion",
-        f"cmpl-{request_id}",
-        created,
-        model,
-        {"index": 0, "text": text, "logprobs": None, "finish_reason": finish_reason},
-        usage,
-        metrics,
-        timings,
-    )
+def text_completion_chunk(model, request_id, created, text, finish_reason=None, **rest):
+    chunk_id, object_type = f"cmpl-{request_id}", "text_completion"
+    choice = {"text": text, "logprobs": None, "finish_reason": finish_reason}
+    return _chunk(chunk_id, object_type, created, model, choice, **rest)

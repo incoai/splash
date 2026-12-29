@@ -28,34 +28,25 @@ sys.path.insert(0, str(ROOT))
 
 from dev.tools import appcast, package, package_app  # noqa: E402
 
-# The tap incoai/homebrew-tap: the command line's formula, splash, and the
-# app's cask, splash-app.
 TAP = "incoai/tap"
 FORMULA = "splash"
 CASK = "splash-app"
-# A Developer ID Application identity as codesign takes it, by its name, whose
-# team, a person's or an organization's, is all that tells their releases
-# apart, or by its certificate's SHA-1, which tells apart two of one name.
+# A signing identity by name, or by its certificate's SHA-1 where two share a name.
 IDENTITY = re.compile(r"Developer ID Application: .+ \(([A-Z0-9]{10})\)")
 SHA1 = re.compile(r"[0-9A-F]{40}")
-# A release's version, which its tag is: x.y.z, or x.y.z-rc.N for a release
-# candidate.
 RELEASE_VERSION = re.compile(r"\d+\.\d+\.\d+(-rc\.\d+)?")
-# What a dry run prints for an identity, notary credentials or a submission it
-# does not have, and commands print for the folder a disk image is attached at.
+# What a dry run prints for values it does not have.
 UNSET_IDENTITY = "Developer ID Application: NAME (TEAMID)"
 UNSET_TEAM = "TEAMID"
 UNSET_NOTARY = ("--keychain-profile", "NOTARY_PROFILE")
 UNSET_SUBMISSION = "SUBMISSION_ID"
 MOUNTED = "MOUNTED_IMAGE"
-# The source spctl names for code signed with a Developer ID and notarized.
+# What spctl prints for an app signed with a Developer ID and notarized.
 NOTARIZED = "source=Notarized Developer ID"
 
 
 class Runner:
-    """Prints and runs the commands that need the Developer ID or the notary
-    service; a dry run only prints them. A path in shown is printed as what
-    it stands for: a temporary folder as the one it becomes."""
+    """Prints and runs the release's commands; a dry run only prints them, with `shown` paths replaced."""
 
     def __init__(self, dry_run):
         self.dry_run = dry_run
@@ -157,8 +148,7 @@ def parse_args(argv=None):
 
 
 def notary_options(args):
-    """notarytool's options for the credentials args names: a keychain
-    profile, or an App Store Connect API key; None for none."""
+    """notarytool's options for the credentials args names; None for none."""
     if args.notary_profile:
         return ["--keychain-profile", args.notary_profile]
     if args.notary_key:
@@ -168,9 +158,7 @@ def notary_options(args):
 
 
 def checkout_problems(version):
-    """Why the checkout is not release version's: a release is built from a
-    clean checkout, untracked files included, of the commit its annotated tag
-    names."""
+    """Why the checkout is not a clean one of the commit version's annotated tag names."""
 
     def git(*arguments):
         return subprocess.run(
@@ -178,7 +166,7 @@ def checkout_problems(version):
         ).stdout.rstrip()
 
     problems = []
-    # Untracked files whatever status.showUntrackedFiles says.
+    # Whatever status.showUntrackedFiles says.
     status = git("status", "--porcelain", "--untracked-files=normal")
     changed = [line[3:] for line in status.splitlines()]
     if changed:
@@ -192,9 +180,7 @@ def checkout_problems(version):
 
 
 def previous_release(version):
-    """The release before version, the latest x.y.z, release candidates aside,
-    whose annotated tag is below version's x.y.z, and the build number of its
-    app, its tagged commit's (package_app.build_number); None for none."""
+    """The latest full release below version and its app's build number; None for none."""
     tags = subprocess.run(
         ["git", "for-each-ref", "--format=%(objecttype) %(refname:short)", "refs/tags"],
         cwd=ROOT,
@@ -219,11 +205,7 @@ def previous_release(version):
 
 
 def keychain_identity(identity):
-    """The identity valid for signing code that the keychains hold for
-    identity, its name or its certificate's SHA-1, as security find-identity
-    lists it: its name. Raises LookupError when none does, or when two
-    have its name, as while a renewed certificate and the one it renews are
-    both valid, which codesign would refuse as ambiguous."""
+    """The name of the one valid identity; LookupError for none, or for two of one name, which codesign refuses."""
     listed = subprocess.run(
         ["security", "find-identity", "-v", "-p", "codesigning"],
         check=True,
@@ -247,8 +229,7 @@ def keychain_identity(identity):
 
 
 def signer(identity):
-    """The name and team of identity, SIGN_IDENTITY, and why a release cannot
-    sign with it, or None when it can."""
+    """The identity's name and team, and why a release cannot sign with it or None."""
     if not identity:
         return (
             UNSET_IDENTITY,
@@ -271,13 +252,7 @@ def signer(identity):
 
 
 def command_line(version, macos_min):
-    """The command line's files of release version, as make package and make
-    package-bottle leave them in dist/: the runtime archive, its checksum file
-    and the bottles, which the release carries, and the formula, which goes to
-    the tap; and why they are not ready, or None. The archive must be built
-    from a clean checkout of HEAD, the commit the release makes the app of, as
-    its release.json records (package.main), and the formula must name it and
-    the bottles, which Homebrew builds from it."""
+    """The archive, checksum and bottles in dist/, the formula, and why they are not ready or None."""
     dist = ROOT / "dist"
     name = package.archive_name(version, macos_min)
     archive = dist / f"{name}.tar.gz"
@@ -297,12 +272,9 @@ def command_line(version, macos_min):
 
 
 def command_line_problem(version, files, formula):
-    """Check both the proposed files and the copies and links the release
-    made of them. A concurrent package build can replace a path in dist/."""
+    """Checked on dist/ and again on the release's copies, as a concurrent build can replace files in dist/."""
     archive, sidecar, *bottles = files
     name = archive.name.removesuffix(".tar.gz")
-    # An archive whose release.json is missing or unreadable, as one copied
-    # in by hand or damaged, records no checkout.
     try:
         with tarfile.open(archive) as opened:
             record = opened.extractfile(f"{name}/release.json")
@@ -325,8 +297,7 @@ def command_line_problem(version, files, formula):
     checksum = package.digest(archive)
     if sidecar.read_bytes().strip() != checksum.encode():
         return f"{sidecar.name} does not match {archive.name}"
-    # The generated formula declares the archive's sha256 alone and each
-    # bottle's against its platform tag. A hash in a comment names neither.
+    # The formula's sha256 lines: the archive's alone, each bottle's after its platform tag.
     expected = [("", checksum)]
     for bottle in bottles:
         tag = bottle.name.removeprefix(f"splash-{version}.").removesuffix(
@@ -349,10 +320,7 @@ def command_line_problem(version, files, formula):
 
 
 def precheck(app):
-    """Run the notary service's checks on app before it is submitted, as
-    syspolicy_check notary-submission does, print what they find, counted,
-    and stop on what the service would reject. It accepts their warnings,
-    among them one for each of the runtime's Mach-O files in Resources."""
+    """Run the notary service's checks locally and stop on what it would reject; warnings pass."""
     print(f"The notary service's checks of {app.name} (syspolicy_check):")
     checked = subprocess.run(
         ["syspolicy_check", "notary-submission", str(app), "--json"],
@@ -385,10 +353,7 @@ def precheck(app):
 
 
 def notarize(path, notary, log, run):
-    """Have the notary service check path, an app, which notarytool takes
-    zipped, or a disk image; keep the submission's log in log, which Apple
-    asks to be read even when it accepts, for its warnings; and staple the
-    ticket to path, for Gatekeeper to find without the network."""
+    """Notarize an app or a disk image, keep the submission's log and staple the ticket."""
     print(f"{'Would notarize' if run.dry_run else 'Notarizing'} {path.name}:")
     with tempfile.TemporaryDirectory(prefix=".notarize-", dir=path.parent) as temporary:
         archive = path
@@ -436,8 +401,7 @@ def mounted(image):
 
 
 def signing_team(app):
-    """The team app's signature names, as codesign shows it: "not set" for an
-    ad hoc signature."""
+    """The team app's signature names: "not set" for an ad hoc one."""
     shown = subprocess.run(
         ["codesign", "-dv", "--verbose=2", str(app)],
         check=True,
@@ -448,11 +412,7 @@ def signing_team(app):
 
 
 def verify(image, version, team, run):
-    """Check image and the app in it as a Mac that downloads image gets them:
-    the app's identity, versions and update keys, its signature and the team
-    it names, then that Gatekeeper takes both as notarized from their stapled
-    tickets. A dry run's app, signed ad hoc, is checked as far as an ad hoc
-    signature allows; the rest is printed."""
+    """Check image and its app as a Mac that downloads them would; a dry run prints what ad hoc signing can't pass."""
     with mounted(image) as volume:
         run.shown[str(volume)] = MOUNTED
         app = volume / "Splash.app"
@@ -463,7 +423,7 @@ def verify(image, version, team, run):
             "CFBundleShortVersionString": package_app.short_version(version),
             "CFBundleVersion": package_app.build_number(),
             "SUFeedURL": package_app.APPCAST_URL,
-            "SUPublicEDKey": package_app.SPARKLE_PUBLIC_KEY or None,
+            "SUPublicEDKey": package_app.SPARKLE_PUBLIC_KEY,
         }
         found = {key: info.get(key) for key in expected}
         if found != expected:
@@ -498,18 +458,11 @@ def verify(image, version, team, run):
 
 
 def checksums(*paths):
-    """SHA256SUMS of paths, as shasum -a 256 writes it."""
     return "".join(f"{package.digest(path)}  {path.name}\n" for path in paths)
 
 
 def cask(version, checksum, macos_min):
-    """The Homebrew cask of release version, whose disk image's SHA-256 is
-    checksum. A cask names a major macOS, so macos: is macos_min's, 26,
-    Tahoe, and the caveat names its minor one and the Apple M3 the app needs,
-    which a cask cannot require. zap removes what the app alone keeps and the
-    caches, the engine's among them; not what the command line shares in
-    Application Support/Splash, its models, locks and runtime, nor the
-    Hugging Face cache other tools share."""
+    """The Homebrew cask; its zap spares what the command line and other tools share."""
     return f"""cask "{CASK}" do
   version "{version}"
   sha256 "{checksum}"
@@ -549,15 +502,11 @@ end
 
 
 def make(args, folder, identity, team, carried, release_key, run):
-    """Make release args.version in folder: take the checked command line
-    files before the two notarizations, build, sign, notarize and check the
-    app and its disk image, then add the checksums, the notes, the
-    appcast, unless there is no release_key to sign it with, and, unless it
-    is a release candidate, the cask."""
+    """Build, sign, notarize and check the release in folder, then add its checksums, notes, appcast and cask."""
     if carried:
         files, formula = carried
         for path in files:
-            # The small checksum may be edited in dist/ after release.
+            # Copied, not linked: it may be edited in dist/ after the release.
             if path.suffix == ".sha256":
                 shutil.copyfile(path, folder / path.name)
             else:
@@ -592,14 +541,13 @@ def make(args, folder, identity, team, carried, release_key, run):
     notarize(image, notary, folder / "notary" / f"{image.name}.json", run)
     verify(image, args.version, team, run)
     os.link(image, folder / "Splash.dmg")
-    # The disk images and the archives, not the files that describe them.
     (folder / "SHA256SUMS").write_text(
         checksums(
             *sorted(path for path in folder.iterdir() if path.suffix in (".dmg", ".gz"))
         )
     )
     shutil.copyfile(args.notes, folder / "notes.md")
-    if package_app.SPARKLE_PUBLIC_KEY and release_key:
+    if release_key:
         feed = appcast.generate(image, args.notes, args.version, args.sparkle_key_file)
         appcast.check(
             feed,
@@ -610,13 +558,8 @@ def make(args, folder, identity, team, carried, release_key, run):
             previous_release(args.version),
         )
         (folder / "appcast.xml").write_bytes(feed)
-    elif package_app.SPARKLE_PUBLIC_KEY:
-        print("Skipped appcast.xml: there is no release key.")
     else:
-        print(
-            "Skipped appcast.xml: SPARKLE_PUBLIC_KEY in dev/tools/package_app.py "
-            "is empty."
-        )
+        print("Skipped appcast.xml: there is no release key.")
     if "-rc." not in args.version:
         (folder / "Casks").mkdir()
         (folder / "Casks" / f"{CASK}.rb").write_text(
@@ -625,11 +568,7 @@ def make(args, folder, identity, team, carried, release_key, run):
 
 
 def publishing(version, folder, assets):
-    """What publishing release version from folder takes, which release_app.py
-    prints and never runs: the tag, a draft release of assets, the folder's
-    files, checked before it is published, and then, unless it is a release
-    candidate, the tap's formula and cask. Paths are the folder's own, so that
-    another Mac can publish a copy of it."""
+    """The commands that publish the release, printed and never run; paths are relative to folder."""
     candidate = "-rc." in version
     repository = ["--repo", package.REPOSITORY]
     lines = [
@@ -675,11 +614,10 @@ def publishing(version, folder, assets):
 
 
 def finish(staged, folder, dry_run):
-    """Only a completed dry run may replace its predecessor. A real release
-    must not replace even an empty directory created during notarization."""
+    """Only a dry run may replace its predecessor; a real release never replaces a folder."""
     if dry_run and folder.exists():
         shutil.rmtree(folder)
-    # macOS renamex_np checks for an existing name and renames in one call.
+    # renamex_np checks for an existing name and renames in one call.
     rename_excl = 0x00000004  # RENAME_EXCL, sys/stdio.h
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.renamex_np(os.fsencode(staged), os.fsencode(folder), rename_excl):
@@ -699,16 +637,9 @@ def main(argv=None):
             "there are no notary credentials: NOTARY_PROFILE, or NOTARY_KEY, "
             "NOTARY_KEY_ID and NOTARY_ISSUER"
         )
-    # The release key's private half, which signs the appcast once both
-    # notarizations are done: SPARKLE_KEY_FILE's, or the keychain item
-    # generate_appcast reads.
+    # The key that signs the appcast: SPARKLE_KEY_FILE's, or the keychain item generate_appcast reads.
     release_key = bool(args.sparkle_key_file) or appcast.keychain_holds_key()
-    if not package_app.SPARKLE_PUBLIC_KEY:
-        problems.append(
-            "SPARKLE_PUBLIC_KEY in dev/tools/package_app.py is empty, and apps "
-            "built without it check for no update"
-        )
-    elif not release_key:
+    if not release_key:
         problems.append(
             f"there is no release key: no keychain holds one for {appcast.ACCOUNT}, "
             "and SPARKLE_KEY_FILE is not set"
@@ -761,7 +692,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # Line by line, so that what it prints keeps its place among the output of
-    # the tools it runs when it goes to a file.
+    # Keeps the output in order with that of the tools it runs.
     sys.stdout.reconfigure(line_buffering=True)
     main()
