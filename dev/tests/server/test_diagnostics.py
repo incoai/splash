@@ -165,6 +165,30 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertEqual(len(ends), 1, ends)
                 self.assertRegex(ends[0], r"Error · request \d+ · request_timeout$")
 
+    def test_console_keeps_milliseconds_below_one_second(self):
+        for ms, seconds in (
+            (19.8, "0.02"),
+            (49.9, "0.05"),
+            (50, "0.05"),
+            (400, "0.4"),
+            (999.4, "0.999"),
+            (999.7, "1.0"),
+            (1000, "1.0"),
+            (1774.29, "1.8"),
+        ):
+            with (
+                self.subTest(ms=ms),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+            ):
+                printed(
+                    {
+                        "outcome": "stop",
+                        "prompt_tokens": 1,
+                        "metrics": {"request_latency": {"ttft_ms": ms}},
+                    }
+                )
+                self.assertTrue(output.getvalue().endswith(f" · TTFT {seconds}s\n"))
+
     def test_console_names_tokens_read_from_cached_blocks(self):
         # A cold request may read cached KV in later chunks.
         record = {
@@ -683,7 +707,7 @@ class DiagnosticsTests(HarnessTestCase):
                 "metrics": {
                     "cache": {"matched_tokens": 1024},
                     "request_latency": {
-                        "ttft_ms": 400,
+                        "ttft_ms": 31.25,
                         "stream_tokens_per_second": 36.8,
                     },
                     "speculation": {"accepted_draft_tokens": 9, "cycles": 10},
