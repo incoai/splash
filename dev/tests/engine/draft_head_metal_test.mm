@@ -1,15 +1,5 @@
-// A DFlash draft's head and selection on the device (model::DFlashDraft::
-// addHead and addSelection), from the layers' last hidden rows to each lane's
-// tree, over a small vocabulary head of 4-bit weights: a lane's candidates,
-// their scores and its tree are bit for bit those of a step of that lane
-// alone, whatever lanes run beside it and whatever vocabularies they propose
-// from, where the step's rows keep the lane's tiles (sameTiles), and within a
-// tile's rounding of them in a wider step; its anchor's query row, which
-// proposes nothing, is read by neither and computes no logits: the head runs
-// seven rows a lane, and its rows that a lane's text does not need only for the
-// lanes that do.
-//
-//   draft-head METALLIB
+// A draft's head and selection (DFlashDraft::addHead, addSelection): a lane's tree is that of a step of the lane alone,
+// whatever runs beside it: draft-head METALLIB.
 #include "MoeFixture.hpp"
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
@@ -48,14 +38,10 @@ constexpr uint32_t kWidth = 2048, kVocabulary = 8192, kRank = SPLASH_DRAFT_SELEC
 constexpr uint32_t kQueryRows = SPLASH_DRAFT_QUERY_ROWS, kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS, kRanked = kPositions * SPLASH_DRAFT_CANDIDATES;
 constexpr DraftVocabulary kNarrow{2048, 7936}, kSubset{4096, 7936};
-// The most a candidate's score may differ between two tiles, a share of its
-// position's highest (at most 8.7e-5 at 10 to 64 lanes on a 10-core M4, 1.6e-6
-// on a 12-core M6, none on a 32-core M5 Max), and the largest share seen.
+// The most a score may differ between two tiles, as a share of its position's highest, and the largest share seen.
 constexpr float kTileRounding = 2.5e-4F;
 float largestRounding = 0.0F;
 
-// A draft of no layers' weights but its final norm's, its selector's and its
-// codebooks', and its target's head, all of random values of its own seed.
 struct Draft final {
   model::DFlashDraftWeights weights;
   ops::Projection head;
@@ -83,7 +69,6 @@ private:
   }
 };
 
-// What a step leaves of its lanes' proposals.
 struct Proposals final {
   ops::DraftSelectorBuffers buffers;
   CommandGraph graph;
@@ -93,8 +78,7 @@ struct Proposals final {
   }
 };
 
-// A step of `lanes` (each a lane's hidden query rows and the tokens it read,
-// its anchor the last), through the draft's head and its selector.
+// A lane's hidden query rows and the tokens it read, its anchor the last.
 struct Lane final {
   std::vector<float> hidden;
   std::vector<uint32_t> tokens;
@@ -102,10 +86,9 @@ struct Lane final {
 
 Proposals run(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft, std::span<const Lane> lanes) {
   const uint32_t count = uint32_t(lanes.size());
-  const model::DFlashDraft drafting(draft.weights, backend, plans, draft.head, kSubset, {.tokens = kVocabulary},
-                                    ops::StopTokens{}, kNarrow);
+  const model::DFlashDraft drafting(draft.weights, draft.weights.layout.longestBlock, backend, plans, draft.head,
+                                    kSubset, {.tokens = kVocabulary}, ops::StopTokens{}, kNarrow);
   std::vector<float> hidden;
-  std::vector<uint32_t> lengths(count, 64);
   std::vector<std::span<const uint32_t>> tokens;
   std::vector<ops::DraftTreeLane> trees;
   for (const Lane &lane : lanes) {
@@ -143,21 +126,17 @@ Proposals run(MetalBackend &backend, const ops::ExecutionPlans &plans, const Dra
                                zeros(backend, treeRows * sizeof(ops::TreeRow), "tree rows"),
                                zeros(backend, treeRows * 8, "tree scores"),
                                zeros(backend, uint64_t{count} * 4, "tree sizes"),
-                               zeros(backend, treeRows * SPLASH_TREE_CHILDREN, "tree draws"),
-                               zeros(backend, treeRows * SPLASH_DRAFT_CANDIDATES * 4, "tree next"),
                                zeros(backend, treeRows * 4, "tree caps"),
-                               {}, {}, {}, {}},
+                               {}, {}, {}},
                    .graph = {}};
-  const model::DFlashDraftStep step = drafting.step(lengths, tokens, trees);
+  const model::DFlashDraftStep step = drafting.step(tokens, trees);
   drafting.addHead(result.graph, buffers, step);
   drafting.addSelection(result.graph, result.buffers, step);
   static_cast<void>(backend.submitCommandAsync(result.graph.dispatches()).wait());
   return result;
 }
 
-// Lane `index` of a step: hidden rows of its own, which its index and text
-// seed, its anchor's at NaN, after text of token `text` + index: in the
-// narrower subset by default.
+// The anchor's row is NaN: nothing may read it.
 constexpr uint32_t kSubsetText = kNarrow.leading + 5, kWholeText = kSubset.leading + 5;
 Lane laneOf(uint32_t index, uint32_t text = 5) {
   std::seed_seq seeds{index, text};
@@ -167,10 +146,7 @@ Lane laneOf(uint32_t index, uint32_t text = 5) {
   return lane;
 }
 
-// Whether the head and the selector's projection run the rows of `lanes` lanes
-// on the tiles they run one lane's on, each of which gives a row the same bits
-// at any rows: Apple9's register tile holds 32 rows, and the selector's
-// projection runs the prefill tile past 64 on Apple10 and Apple11.
+// Whether `lanes` lanes run on one lane's tiles, which give a row the same bits at any rows.
 bool sameTiles(const ops::ExecutionPlans &plans, const Draft &draft, uint32_t lanes) {
   const auto same = [&](const ops::Linear &linear, const ops::Projection &projection) {
     const auto tile = [&](uint32_t rows) { return linear.plan(projection, rows).configuration().tile; };
@@ -179,10 +155,7 @@ bool sameTiles(const ops::ExecutionPlans &plans, const Draft &draft, uint32_t la
   return same(plans.decodeLinear(), draft.head) && same(plans.draftLinear(), draft.weights.selectorProjection);
 }
 
-// A lane's candidates of a step whose rows run on other tiles than one lane's:
-// each position's scores, the highest first, within a rounding of those the
-// lane finds alone, and each candidate one of its own at such a score but at
-// the last places, where another token's score may lie within it.
+// On other tiles only the last candidates may differ, where another token's score lies within the rounding.
 void requireWithinRounding(const Proposals &step, uint32_t lane, const Proposals &alone, const std::string &label) {
   constexpr uint32_t candidates = SPLASH_DRAFT_CANDIDATES;
   const float *scores = step.of<float>(step.buffers.unary, lane, kRanked), *own = alone.of<float>(alone.buffers.unary, 0, kRanked);
@@ -229,8 +202,7 @@ void requireAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, con
   }
 }
 
-// The dispatches of `graph` that bind the first plane of `head`, the target's
-// head or a view of its rows.
+// The dispatches that bind the first plane of `head`.
 std::vector<const metal::ComputeDispatch *> headDispatches(const CommandGraph &graph, const ops::Projection &head) {
   const MetalBuffer &plane = head.blocks().segments.front().plane0;
   std::vector<const metal::ComputeDispatch *> reading;
@@ -240,26 +212,25 @@ std::vector<const metal::ComputeDispatch *> headDispatches(const CommandGraph &g
   return reading;
 }
 
-// Whether a step's graph runs `head` over `rows` activation rows: in the
-// kernels, grids and parameters the head alone takes for them
-// (ops::Linear::addHead).
+// Whether a step's graph runs `head` over `rows` rows, as ops::Linear plans them.
 bool runsRows(MetalBackend &backend, const ops::ExecutionPlans &plans, const CommandGraph &step,
               const ops::Projection &head, uint32_t rows) {
   const ops::Linear &linear = plans.decodeLinear();
-  const uint64_t stored = linear.headStorageRows(rows, head.shape());
+  const uint64_t stored = linear.storageRows(rows, head.shape());
   const ops::LinearScratchSize scratch = linear.scratchSize(head.shape(), uint32_t(stored));
   CommandGraph alone;
-  (void)linear.addHead(alone, backend,
-                       {.input = zeros(backend, stored * kWidth * 2, "head input"),
-                        .output = zeros(backend, stored * head.outputSize * 4, "head output"),
-                        .scratch = {.input = zeros(backend, scratch.input, "linear input"),
-                                    .sums = zeros(backend, scratch.sums, "linear sums"),
-                                    .partials = zeros(backend, scratch.partials, "linear partials"),
-                                    .counters = zeros(backend, scratch.counters, "linear counters")}},
-                       head, rows);
+  (void)linear.add(alone,
+                   {.input = zeros(backend, stored * kWidth * 2, "head input"),
+                    .output = zeros(backend, stored * head.outputSize * 4, "head output"),
+                    .scratch = {.input = zeros(backend, scratch.input, "linear input"),
+                                .sums = zeros(backend, scratch.sums, "linear sums"),
+                                .partials = zeros(backend, scratch.partials, "linear partials"),
+                                .counters = zeros(backend, scratch.counters, "linear counters")}},
+                   head, linear.plan(head, rows));
   return std::ranges::equal(headDispatches(step, head), headDispatches(alone, head), [](const auto *a, const auto *b) {
-    return a->pipelineName == b->pipelineName && a->threadgroups.x == b->threadgroups.x &&
-           a->threadgroups.y == b->threadgroups.y && a->threadgroups.z == b->threadgroups.z &&
+    return a->pipelineName == b->pipelineName && a->constants == b->constants &&
+           a->threadgroups.x == b->threadgroups.x && a->threadgroups.y == b->threadgroups.y &&
+           a->threadgroups.z == b->threadgroups.z &&
            std::ranges::equal(a->bytes, b->bytes, [](const auto &x, const auto &y) {
              return x.sizeBytes == y.sizeBytes && !std::memcmp(x.data, y.data, x.sizeBytes);
            });
@@ -272,8 +243,7 @@ std::vector<Lane> lanesOf(uint32_t count) {
   return lanes;
 }
 
-// The head's rows that the draft's vocabulary `index`, the narrowest first,
-// adds to the one before it, as the draft runs them.
+// The head's rows that vocabulary `index` adds to the one before it.
 ops::Projection headOf(MetalBackend &backend, const Draft &draft, size_t index) {
   constexpr std::array<DraftVocabulary, 3> vocabularies{kNarrow, kSubset, DraftVocabulary{}};
   const std::array<ops::Projection::RowRange, 2> added =
@@ -283,9 +253,7 @@ ops::Projection headOf(MetalBackend &backend, const Draft &draft, size_t index) 
 
 void lanesProposeAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft) {
   for (const uint32_t count : {1U, 2U, 4U, 5U, 9U}) requireAsAlone(backend, plans, draft, lanesOf(count));
-  // The head runs the proposal rows alone, seven a lane, in a step of one plan
-  // and of several; an anchor's row beside them would be seen in nine lanes'
-  // 72 on every device's tile.
+  // An anchor's row beside the seven would show in nine lanes' 72 on every device's tile.
   const ops::Projection head = headOf(backend, draft, 0);
   for (const uint32_t count : {9U, 16U, 20U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}}) {
     const Proposals step = run(backend, plans, draft, lanesOf(count));
@@ -295,10 +263,7 @@ void lanesProposeAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans
   }
 }
 
-// Lanes of every mix of the three vocabularies, the wider ones' first, last,
-// apart and alone, and of steps whose rows pass the tiles of fewer, up to a
-// batch's. A step runs the rows of the head past the narrower subset for the
-// one lane whose text leaves it, and not at all where no lane's does.
+// The rows past the narrower subset run for the one lane whose text leaves it, and not at all where none does.
 void lanesProposeFromTheirOwnVocabularies(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft) {
   const std::array<uint32_t, 8> mixed{kSubsetText, 5, kWholeText, 5, kSubsetText, kWholeText, kWholeText, 5};
   for (const std::vector<uint32_t> &texts :

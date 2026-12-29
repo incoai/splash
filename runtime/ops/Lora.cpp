@@ -10,27 +10,25 @@
 #include <array>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 namespace splash::ops::lora {
 namespace {
 
-// A kernel's B rows of a segment's `columns` columns.
 void requireB(const metal::MetalBuffer &b, uint32_t columns, uint32_t rank) {
   if (columns % GGUF_STAGED_COLUMNS || !rank || rank % GGUF_STAGED_STEP)
     throw std::invalid_argument("a LoRA update takes whole column tiles and whole steps of rank");
   requireBytes(b, uint64_t{columns} * rank * sizeof(uint16_t), "LoRA B");
 }
 
-// The small decode kernel splits K across simdgroups; a prefill's rows run as
-// every float projection's do, by its own rows (Linear::floatPlan).
+// Steps of up to this many rows run the small decode kernel, which splits K across simdgroups.
+constexpr uint32_t kSmallStepRows = 128;
 void addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer x, uint32_t rows,
              const ProjectionLora &update, metal::MetalBuffer t, bool decode) {
   const uint32_t inputs = update.a.inputSize, values = update.values();
   requireBytes(x, uint64_t{rows} * inputs * sizeof(uint16_t), "LoRA down input");
   requireBytes(t, rowsBytes(rows, values), "LoRA t");
-  if (decode && rows <= kMaximumStagedRows) {
+  if (decode && rows <= kSmallStepRows) {
     const GgufFloatParams params{rows, inputs, {values, 0}, {values, values}, {0, 0}, 0};
     graph.add("gguf_float_few_bf16_bf16", {x, update.a.plane0, t, update.a.plane0, t}, params,
               {values / GGUF_FLOAT_COLUMNS, (rows + GGUF_FLOAT_FEW_ROWS - 1) / GGUF_FLOAT_FEW_ROWS, 1},
@@ -70,8 +68,7 @@ void addUpdate(metal::CommandGraph &graph, const Linear &linear, const LinearBuf
                                             : epilogue == LinearEpilogue::Residual ? "lora_tile_r"
                                                                                    : "lora_tile_g",
                                             destination);
-  // Every segment's rows take the epilogue, a segment without a correction its sums alone: up to three consecutive
-  // segments a dispatch, each correction's B in its slot, a slot without one binding another buffer no tile reads.
+  // Consecutive segments share a dispatch; one without a correction binds another buffer, which no tile reads.
   constexpr size_t kDispatchSegments = std::extent_v<decltype(LoraTileParams::cols)>;
   for (size_t first = 0; segments.size() > first; first += kDispatchSegments) {
     const size_t count = std::min(kDispatchSegments, segments.size() - first);
@@ -107,7 +104,7 @@ void replaceSharedOutput(metal::CommandGraph &graph, const MoeBuffers &buffers, 
   requireBytes(scratch.routeRows, uint64_t{rows} * stride * sizeof(uint32_t), "shared expert route rows");
   requireBytes(scratch.expertOutput, plan.workspace().expertOutputBytes, "grouped expert output");
   graph.add("lora_shared_output", {buffers.output, scratch.routeRows, scratch.expertOutput},
-            MoeCombineParams{rows, hidden, stride}, {hidden / 256, rows, 1}, {32, 1, 1});
+            MoeCombineParams{rows, hidden, stride, 0}, {hidden / 256, rows, 1}, {32, 1, 1});
 }
 
 } // namespace splash::ops::lora

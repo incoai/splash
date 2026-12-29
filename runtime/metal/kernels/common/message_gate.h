@@ -6,24 +6,19 @@
 
 #include <metal_stdlib>
 
-// What both forms of the message gates (metal/abi/MessageGate.h) share: the
-// simdgroup MMA's (kernels/shared/message_gate.metal) and the neural
-// accelerators' (message_gate_matrix.metal).
+// Shared by both forms of the message gates (metal/abi/MessageGate.h).
 
-// Gate g's binding of three.
 template <typename T> inline T message_gate_pick(uint g, T first, T second, T third) {
   return g == 0 ? first : g == 1 ? second : third;
 }
 
-// The parts of MESSAGE_GATE_PART_INPUTS inputs that split `split` of a down
-// projection's takes, [x, y), of x's and then as many of the message's.
+// The input parts [x, y) that split `split` of a down projection takes.
 inline uint2 message_gate_parts(constant MessageGateParams &p, uint split) {
   const uint parts = 2 * p.hidden / MESSAGE_GATE_PART_INPUTS;
   return uint2(split * parts, (split + 1) * parts) / p.splits;
 }
 
-// What takes a row's x to the down projection's input, and its states to its
-// message's: x's inverse RMS, and the message's coefficients times its own.
+// x's inverse RMS, and the message's coefficients times its own.
 struct MessageGateScales {
   float input;
   float2 message;
@@ -34,7 +29,6 @@ inline MessageGateScales message_gate_scales(device const MessageGateRow *rows, 
   const uint m = p.messages[g];
   return {of.input_inverse[p.inputs[g]], float2(of.coefficients[m][0], of.coefficients[m][1]) * of.message_inverse[m]};
 }
-// A message's values from its states', by their scales or coefficients.
 template <typename Values> inline Values message_gate_mix(float2 by, Values earlier, Values later) {
   return fma(by.x, earlier, by.y * later);
 }
@@ -43,33 +37,22 @@ inline float2 message_gate_coefficients(device const MessageGateRow *rows, uint 
   return float2(rows[row].coefficients[p.messages[g]][0], rows[row].coefficients[p.messages[g]][1]);
 }
 
-// (1 - tanh(forget)) x + tanh(gain) m. With a = 1 + exp(2 forget) and
-// b = 1 + exp(2 gain), the first factor is 2 / a, which does not cancel as
-// its difference does, and the second 1 - 2 / b: one reciprocal, of a b, for
-// both. Past 20 either way both are their limits in fp32, which keeps a b
-// within its range.
+// (1 - tanh(forget)) x + tanh(gain) m as 2 / a and 1 - 2 / b, a = 1 + exp(2 forget),
+// b = 1 + exp(2 gain), without cancellation; both are at their fp32 limits past +-20.
 template <typename Values> inline Values message_gated(Values forget, Values gain, Values x, Values m) {
   const Values a = 1.0f + exp(clamp(2.0f * forget, -40.0f, 40.0f)), b = 1.0f + exp(clamp(2.0f * gain, -40.0f, 40.0f));
   const Values twice = 2.0f / (a * b);
   return fma(twice * b, x, fma(-twice, a, 1.0f) * m);
 }
 
-// The memory of an apply threadgroup of Rows rows: their rank values, each
-// row's squares of each piece of its columns, of which its inverse RMS takes
-// the first slot, and the arrival of split_arrive_last.
+// A row's first slot of squares then takes its inverse RMS.
 template <uint Rows> struct MessageGateShared {
   alignas(16) bfloat ranks[Rows][MESSAGE_GATE_RANK];
   alignas(16) float squares[Rows][MESSAGE_GATE_MAXIMUM_PIECES];
   uint arrival;
 };
 
-// The rank values of the tile's `live` rows from row `first` of gate g, the
-// down projection's splits' sums added in split order and rounded to bf16 as
-// its output is, staged once a threadgroup by its threads, a quad each, ahead
-// of a barrier: every simdgroup multiplies all of them, and where each read
-// the splits' sums itself a call of 18 splits took 13.4 us in place of 8.4
-// (one row, a 32-core M5 Max). A thread issues the loads of six splits before
-// it adds them.
+// Sums the splits in split order; the caller's barrier must follow. Loads are issued in batches.
 template <uint Rows>
 __attribute__((always_inline)) inline void message_gate_stage_ranks(device const float *sums,
                                                                     constant MessageGateParams &p, uint g, uint first,
@@ -94,9 +77,7 @@ __attribute__((always_inline)) inline void message_gate_stage_ranks(device const
   }
 }
 
-// The inverse RMS of a row of `hidden` values from its pieces' squares, whole
-// float4s of them: four sums of every fourth piece in column order, then
-// theirs.
+// Adds every fourth piece in column order, then the four sums.
 template <class Quads> inline float message_gate_inverse(Quads squares, uint hidden) {
   static_assert(MESSAGE_GATE_ROW_COLUMNS % (4 * MESSAGE_GATE_PIECE_COLUMNS) == 0, "a row's pieces are whole float4s");
   float4 total = 0.0f;
@@ -104,9 +85,7 @@ template <class Quads> inline float message_gate_inverse(Quads squares, uint hid
   return rsqrt(fma(((total.x + total.y) + total.z) + total.w, 1.0f / hidden, kRmsEpsilon));
 }
 
-// Where the slices of tile `tile` of gate g, of `tile_rows` rows, leave their
-// values, rows of `hidden`, and squares, MESSAGE_GATE_MAXIMUM_PIECES a row,
-// and the tile's counter.
+// Offsets of a tile's values, squares and counter.
 struct MessageGateTile {
   ulong values;
   uint squares;
@@ -117,8 +96,7 @@ inline MessageGateTile message_gate_tile(constant MessageGateParams &p, uint g, 
   return {ulong(index) * tile_rows * p.hidden, index * tile_rows * MESSAGE_GATE_MAXIMUM_PIECES, index};
 }
 
-// The end of a slice: the one that arrives last writes the tile's `live` rows
-// through the weighted RMS norm, the threads striding the rows' quads.
+// The slice that arrives last writes the tile's rows through the weighted RMS norm.
 template <uint Rows>
 __attribute__((always_inline)) inline void message_gate_finish(
     device coherent(device) float *values, device coherent(device) float *squares, device atomic_uint *counter,

@@ -1,7 +1,4 @@
-// The GDN decode kernels of sixteen simdgroups a threadgroup (_sg16,
-// GDN::decodeSimdgroups), gdn.metal's of eight: a library module of their
-// own, so that gdn.metal's kernels, and the helpers they leave for the other
-// modules' (gguf_sg::write_input), compile as they do without them.
+// The GDN decode kernels of sixteen simdgroups a threadgroup, apart so that gdn.metal's compile unchanged.
 #include "metal/kernels/common/gdn_decode.h"
 
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \

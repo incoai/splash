@@ -1,7 +1,5 @@
-"""Hidden reasoning a client carries between turns as an encrypted signature,
-under a key file in the data directory, which every server of this user that
-keeps its data there shares (load_thinking_key), so that a signature stays
-readable after a restart or by another of those servers."""
+"""Hidden reasoning a client carries between turns as an encrypted signature, under a
+key file that every server with the same data directory shares (load_thinking_key)."""
 
 import os
 import stat
@@ -43,7 +41,7 @@ def _read_key(path):
 
 
 def load_thinking_key(path=None):
-    path = paths.DATA / "thinking.key" if path is None else Path(path)
+    path = paths.THINKING_KEY if path is None else Path(path)
     try:
         try:
             return _read_key(path)
@@ -94,7 +92,7 @@ class ThinkingCodec:
             )
         try:
             return self.cipher.decrypt(signature.encode("ascii")).decode("utf-8")
-        except (InvalidToken, UnicodeError, ValueError):
+        except (InvalidToken, ValueError):
             raise APIError(
                 400,
                 "invalid signature in thinking block; hidden thinking must be returned "

@@ -90,10 +90,9 @@ private:
   double wallMilliseconds_ = 0.0;
 };
 
-// A command of two, as a prefill command whose images are encoded ahead of
-// it (model::Runtime): the first runs until the test sets `first`, from any
-// thread, and the second completes once the engine's advance() has run it
-// after that.
+// A command of two parts, as a decode cycle whose selection waits for its
+// masks: the first runs until the test sets `first`, from any thread, and the
+// second completes once the engine's advance() has run it after that.
 class StagedTicket final : public ModelBatchTicket {
 public:
   StagedTicket(std::vector<ModelStepResult> results, std::shared_ptr<std::atomic<bool>> first)

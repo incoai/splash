@@ -3,11 +3,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-// One KV head of one context row at `position` of a draft of KVHeads KV
-// heads: the row's keys, then its values (KWidth each), at `source`, and its
-// RoPE rows. The keys are normalized, their norm of Epsilon (rms_inverse.h),
-// and rotated into the ring slot of the position; the values are copied
-// there.
+// One KV head of the context row at `source` into the ring slot of `position`, its keys normalized and rotated.
 template <uint KVHeads, class Epsilon>
 inline void draft_context_kv_phase(
     device const bfloat *source, device const bfloat *k_norm,

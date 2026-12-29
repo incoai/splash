@@ -1,24 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// A choice of a `PopupMenu`.
 struct PopupItem: Identifiable, Hashable {
     let id: String
     let title: String
-    /// A word beside the title, such as Default.
     var badge: String?
-    /// Set apart from the items before it by a line.
     var separated = false
-    /// Shown faded, as a menu's item that can't be chosen now: the pointer and the arrow keys pass
-    /// it by.
     var disabled = false
 }
 
-/// A menu in Splash's own style: a rounded panel under the control that opens it, or over it,
-/// with any header and its items, each a title and any badge, the chosen one checked. It opens at
-/// once, its control held while it is open. The arrow keys move through it, Return or Space picks;
-/// a choice, a click or a scroll elsewhere, Escape or any other key, or its control going away
-/// closes it, fading out, a choice still highlighted.
+/// A menu in Splash's own style: a panel at the control that opens it.
 struct PopupMenu<Label: View>: View {
     var header: String?
     let items: [PopupItem]
@@ -40,23 +31,20 @@ struct PopupMenu<Label: View>: View {
     }
 }
 
-/// The panel of a `PopupMenu`, apart from the control, the item under the pointer or the arrow
-/// keys highlighted.
+/// The panel of a `PopupMenu`, apart from the control.
 struct PopupList: View {
     let header: String?
     let items: [PopupItem]
     let chosen: String?
     @Binding var highlighted: String?
     @FocusState private var focused: String?
-    /// The height its items scroll in, where they take more room than the panel has; nil where they
-    /// all show.
+    /// The height the items scroll in; nil where they all fit.
     var height: CGFloat?
     let choose: (String) -> Void
 
     var body: some View {
         Group {
             if let height {
-                // The item the arrow keys reach scrolls into view.
                 ScrollViewReader { proxy in
                     ScrollView { rows }
                         .frame(height: height)
@@ -72,8 +60,7 @@ struct PopupList: View {
         .background(Self.ground, in: .rect(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
         .onChange(of: highlighted, initial: true) { _, id in focused = id }
-        // Focus moved by anything else, VoiceOver's cursor for one, takes the highlight along, which
-        // Return picks.
+        // Focus moved by anything else, such as VoiceOver's cursor, takes the highlight along.
         .onChange(of: focused) { _, id in if let id { highlighted = id } }
     }
 
@@ -100,14 +87,11 @@ struct PopupList: View {
         }
     }
 
-    /// What the panel stands on: white, or near black in dark mode, solid.
     private static let ground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 0.17, alpha: 1) : .white
     })
 }
 
-/// An item, highlighted as `HoverStyle` highlights, but one at a time, for the pointer and the
-/// arrow keys alike.
 private struct PopupRow: View {
     let item: PopupItem
     let chosen: Bool
@@ -136,13 +120,11 @@ private struct PopupRow: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            // Concentric with the panel's corners.
             .background(.quaternary.opacity(highlighted == item.id ? 0.75 : 0), in: .rect(cornerRadius: 7))
             .contentShape(.rect(cornerRadius: 7))
         }
         .buttonStyle(.plain)
         .disabled(item.disabled)
-        // As `HoverStyle` fades a button disabled.
         .opacity(item.disabled ? 0.4 : 1)
         .onHover { inside in
             if inside, !item.disabled { highlighted = item.id } else if highlighted == item.id { highlighted = nil }
@@ -151,8 +133,7 @@ private struct PopupRow: View {
     }
 }
 
-/// A borderless window must opt in to receiving keyboard focus. Without an initial first responder,
-/// it gives the first row no focus as it shows: the highlight places the focus.
+/// A borderless window must opt in to receiving keyboard focus.
 private final class PopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var initialFirstResponder: NSView? {
@@ -161,13 +142,10 @@ private final class PopupPanel: NSPanel {
     }
 }
 
-/// The open panel of a `PopupMenu`: a borderless child window of the control's, at its trailing
-/// edge, under it or over it as asked where the screen has room, else the other way. One is open at
-/// a time.
+/// The open panel of a `PopupMenu`, a borderless child window of the control's; one is open at a time.
 @MainActor @Observable
 final class Popup {
     @ObservationIgnored weak var anchor: NSView?
-    /// The item the pointer, the arrow keys or the keyboard focus are on.
     var highlighted: String?
     private(set) var isOpen = false
     @ObservationIgnored private var panel: NSPanel?
@@ -176,7 +154,6 @@ final class Popup {
     @ObservationIgnored private var choose: (String) -> Void = { _ in }
     @ObservationIgnored private var monitors: [Any] = []
     @ObservationIgnored private var resigned: NSObjectProtocol?
-    /// The popup open in the app.
     private static weak var open: Popup?
 
     func toggle(header: String?, items: [PopupItem], chosen: String?, above: Bool, choose: @escaping (String) -> Void) {
@@ -184,7 +161,7 @@ final class Popup {
         Self.open?.close()
         guard let anchor, let window = anchor.window else { return }
         (self.items, self.chosen, self.choose) = (items, chosen, choose)
-        // Only a choice opens highlighted: with none, Return and Space close the menu, picking nothing.
+        // With no item highlighted, Return and Space close the menu, picking nothing.
         highlighted = items.first { !$0.disabled && $0.id == chosen }?.id
         var list = PopupList(header: header, items: items, chosen: chosen,
                              highlighted: Binding { self.highlighted } set: { self.highlighted = $0 }) { [weak self] in self?.pick($0) }
@@ -192,8 +169,6 @@ final class Popup {
         var size = host.fittingSize
         let control = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
         let screen = window.screen?.visibleFrame ?? .infinite
-        // Taller than the room on the control's roomier side, or than some twelve items, its items
-        // scroll in that height, less the panel's padding.
         let room = min(max(control.minY - screen.minY, screen.maxY - control.maxY) - 14, 400)
         if size.height > room {
             list.height = room - 10
@@ -203,8 +178,6 @@ final class Popup {
         let under = control.minY - 6 - size.height, over = control.maxY + 6
         let roomUnder = under >= screen.minY + 8, roomOver = over + size.height <= screen.maxY - 8
         let y = above ? (roomOver || !roomUnder ? over : under) : (roomUnder || !roomOver ? under : over)
-        // Toward the window's middle: from the control's leading edge in the window's left half,
-        // from its trailing edge in its right half.
         let x = control.midX < window.frame.midX ? control.minX : control.maxX - size.width
         let origin = NSPoint(x: min(max(x, screen.minX + 8), screen.maxX - size.width - 8),
                              y: min(max(y, screen.minY + 8), screen.maxY - size.height - 8))
@@ -212,7 +185,6 @@ final class Popup {
                                backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        // A hairline sets it off, no shadow.
         panel.hasShadow = false
         panel.contentView = host
         window.addChildWindow(panel, ordered: .above)
@@ -222,13 +194,12 @@ final class Popup {
         Self.open = self
         monitors = [
             NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
-                // A click on the control is its own: it closes the panel itself.
+                // A click on the control closes the panel itself.
                 if let self, event.window !== panel, event.type == .scrollWheel || !onAnchor(event) { close() }
                 return event
             },
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
-                // A sheet or another window can take the keyboard without a click.
                 // Arrow and keypad events can carry .function and .numericPad.
                 guard event.window === panel,
                       event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) else {
@@ -254,7 +225,6 @@ final class Popup {
         }
     }
 
-    /// Closes the panel, which fades out as a menu does, taking no more clicks meanwhile.
     func close() {
         monitors.forEach(NSEvent.removeMonitor)
         monitors = []
@@ -277,7 +247,6 @@ final class Popup {
         }
     }
 
-    /// Takes the choice at once, under the panel fading out with it highlighted.
     private func pick(_ id: String) {
         guard panel != nil else { return } // Ignore a button action delivered during the fade.
         highlighted = id
@@ -286,8 +255,6 @@ final class Popup {
         choose(id)
     }
 
-    /// Moves the highlight `step` items on, of those that can be chosen, starting at the chosen item
-    /// when none is highlighted.
     private func move(_ step: Int) {
         let items = self.items.filter { !$0.disabled }
         guard !items.isEmpty else { return }
@@ -305,7 +272,12 @@ final class Popup {
     }
 }
 
-/// The AppKit view behind a SwiftUI view, handed to `found` as it is made and updated.
+/// Held by reference, so that setting it changes no view state.
+final class Anchor {
+    weak var view: NSView?
+}
+
+/// Hands the AppKit view behind a SwiftUI view to `found`.
 struct ViewAnchor: NSViewRepresentable {
     let found: (NSView) -> Void
 
@@ -320,9 +292,7 @@ struct ViewAnchor: NSViewRepresentable {
     }
 }
 
-/// Reveal the rows a disclosure adds, keeping its heading visible. SwiftUI gives the card's
-/// new layout height at once, but moves its bottom marker (pushed) frame by frame. Move the
-/// same fraction of the way so the scroll never runs ahead of the unfolding.
+/// Scrolls to the rows a disclosure adds, moving the same fraction of the way as SwiftUI's unfolding.
 @MainActor
 final class ScrollTarget: NSObject {
     weak var view: NSView?
@@ -332,13 +302,12 @@ final class ScrollTarget: NSObject {
     var height: CGFloat = 0
     private(set) var link: CADisplayLink?
     private var start: (y: CGFloat, pushed: CGFloat, height: CGFloat)?
-    /// Where it put the content last, to tell the reader's scrolling, and where `pushed` was then.
+    /// Where it put the content last, to tell the reader's own scrolling.
     private var placed: (y: CGFloat, pushed: CGFloat)?
-    /// How long `pushed` has stood still, in the frames the link has called `step` for: a main
-    /// thread too busy to draw holds SwiftUI's frames and these alike, and its wait counts as one.
+    /// How long `pushed` has stood still, counted in drawn frames so that a busy main thread is not stillness.
     private var still: TimeInterval = 0
 
-    /// Measure before the click changes the layout, even when Reduce Motion skips the animation.
+    /// Measures before the click changes the layout.
     func disclosure(_ open: Binding<Bool>, at heading: @escaping () -> NSView?) -> Binding<Bool> {
         Binding(get: { open.wrappedValue }, set: { show in
             self.stop()
@@ -359,7 +328,6 @@ final class ScrollTarget: NSObject {
         link?.add(to: .main, forMode: .common)
     }
 
-    /// Leaves the content where it is.
     private func stop() {
         link?.invalidate()
         link = nil
@@ -370,7 +338,7 @@ final class ScrollTarget: NSObject {
         else { return stop() }
         let clip = scrollView.contentView
         let y = clip.bounds.minY
-        // Moved by someone else since: the reader scrolls.
+        // The reader has scrolled.
         if let placed, abs(y - placed.y) > 0.5 { return stop() }
         let at = pushed.convert(pushed.bounds, to: document).maxY
         let foot = top.convert(top.bounds, to: document).minY + height

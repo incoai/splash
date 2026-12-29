@@ -1,8 +1,5 @@
-"""POST /v1/gpu-share over HTTP: a request sets the share of the time the
-engine keeps the GPU at work, a whole percent from 50 to 100, and the answer
-is the engine's report of it."""
+"""POST /v1/gpu-share over HTTP."""
 
-import http.client
 import json
 import unittest
 from unittest import mock
@@ -14,9 +11,7 @@ from server import runtime as engine_runtime
 class GpuShareTests(HarnessTestCase):
     def post(self, harness, body, headers=None):
         """A POST of `body` as JSON, and its status and body."""
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",
@@ -84,8 +79,7 @@ class GpuShareTests(HarnessTestCase):
                 self.assertEqual((status, payload["error"]["code"]), (503, code))
 
     def test_a_share_the_engine_has_not_answered_yet_is_accepted(self):
-        # Written to an engine in a long command, which takes it once the
-        # command ends: 202, with the share it takes.
+        # To an engine in a long command, which takes it once the command ends: 202.
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         with mock.patch.object(runtime, "set_gpu_share", return_value=None):
