@@ -2469,22 +2469,33 @@ TEST(HostStepCheckBoundsOutlastItsDelays) {
                     " ms, before its release after " + std::to_string(kSpinCheckDelays[spin] * 1e3) + " ms");
 }
 
-// The first host step runs before submission returns.
+// The first host step runs before submission returns. A fast Mac encodes 20,000 dispatches in a few ms, less
+// than its GPU takes to take over the first buffer, so the command doubles until the step wins: one never
+// handed on early loses at every size, and every size must still run all of its work.
 TEST(EarlyBuffersRunWhileTheRestEncodes) {
-    constexpr uint32_t kDispatchesAfter = 20000;
+    constexpr uint32_t kFirstDispatches = 20000, kMostDispatches = 640000;
     MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
-    *value = 0;
     const uint32_t count = 1, one = 1;
-    const std::vector<ComputeDispatch> dispatches(kDispatchesAfter + 1, addition(buffer, count, one));
-    std::atomic<bool> submitted{false}, ranBeforeSubmitted{false};
-    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, [&] { ranBeforeSubmitted = !submitted; }}};
-    CommandTicket ticket = backend.submitCommandAsync(Command{dispatches, steps});
-    submitted = true;
-    (void)ticket.wait();
-    require(*value == kDispatchesAfter + 1 && ranBeforeSubmitted,
-            "a host step after a command's first buffer did not run before its submission returned");
+    uint32_t ranFirst = 0;
+    for (uint32_t after = kFirstDispatches; after <= kMostDispatches && !ranFirst; after *= 2) {
+        *value = 0;
+        const std::vector<ComputeDispatch> dispatches(after + 1, addition(buffer, count, one));
+        std::atomic<bool> submitted{false}, early{false};
+        const std::vector<EventStep> steps{
+            {1, {}, 0, EventStep::Kind::Host, [&] { early = !submitted; }}};
+        CommandTicket ticket = backend.submitCommandAsync(Command{dispatches, steps});
+        submitted = true;
+        (void)ticket.wait();
+        require(*value == after + 1,
+                "a command of " + std::to_string(after + 1) + " dispatches did not run all of its work");
+        if (early) ranFirst = after;
+    }
+    require(ranFirst,
+            "a host step after a command's first buffer did not run before its submission returned, at " +
+                std::to_string(kMostDispatches) + " dispatches at most");
+    std::cout << "  the first host step ran before the return, with " << ranFirst + 1 << " dispatches\n";
 }
 
 // One submission and one ticket; its wall time includes building the second part.
