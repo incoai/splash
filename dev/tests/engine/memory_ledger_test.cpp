@@ -24,17 +24,16 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using test::FakeElasticPool;
-using test::FakeMemory;
-using test::HostEvent;
-using test::require;
+constexpr std::string_view testArea = "ledger";
 
 constexpr uint64_t kGiB = 1ULL << 30;
 constexpr uint64_t kMiB = 1ULL << 20;
 
+using test::require;
 // An allocation the test expects granted.
 void require(const metal::AllocationResult &granted, std::string_view message) {
   test::require(static_cast<bool>(granted), message);
@@ -257,7 +256,7 @@ uint64_t accountCurrent(const MemoryGovernorSnapshot &snapshot, std::string_view
 
 // Over seeded sequences of allocations and releases, the accounts sum to the charged bytes, the fixed account
 // holding the rest.
-void testAccountsSumToCharged() {
+TEST(AccountsSumToCharged) {
   for (uint64_t seed = 1; seed <= 200; ++seed) {
     std::mt19937_64 random(seed);
     Fixture fixture(host(32 * kGiB));
@@ -305,7 +304,7 @@ void testAccountsSumToCharged() {
 
 // Each account renders its floor, current, cap, unit and moves; owed bytes come from what is returning, claims from
 // the waiting ones.
-void testSnapshotRendersEveryAccount() {
+TEST(SnapshotRendersEveryAccount) {
   Fixture fixture(host(32 * kGiB));
   fixture.memory.hold("kv", 3 * kGiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 4, 3);
@@ -338,7 +337,7 @@ void testSnapshotRendersEveryAccount() {
 
 // A waiting claim holds what it lacks against every claim ranked below it (lower priority, or a later submission at
 // its priority).
-void testWaitingClaimHoldsRoomForItsRank() {
+TEST(WaitingClaimHoldsRoomForItsRank) {
   Fixture fixture(host(32 * kGiB), 10 * kGiB);
   fixture.memory.hold("weights", 9 * kGiB);
   MemoryLedger &ledger = fixture.ledger();
@@ -364,7 +363,7 @@ void testWaitingClaimHoldsRoomForItsRank() {
 }
 
 // A claim that does not wait holds nothing.
-void testShortClaimHoldsNothing() {
+TEST(ShortClaimHoldsNothing) {
   Fixture fixture(host(32 * kGiB), 10 * kGiB);
   fixture.memory.hold("weights", 9 * kGiB);
   const ClaimId high = fixture.ledger().open(request(1, RequestPriority::Foreground));
@@ -375,7 +374,7 @@ void testShortClaimHoldsNothing() {
 
 // What a take allocates runs in its claim's scope: one refused says nothing of what the claim lacks, which its
 // refusal goes on saying (the control pass sizes the host's target by it).
-void testARefusalInsideATakeLeavesTheClaims() {
+TEST(ARefusalInsideATakeLeavesTheClaims) {
   Fixture fixture(host(32 * kGiB), 10 * kGiB);
   fixture.memory.hold("weights", 9 * kGiB);
   MemoryLedger &ledger = fixture.ledger();
@@ -396,7 +395,7 @@ void testARefusalInsideATakeLeavesTheClaims() {
 
 // A scope restores the one it replaced: refusals go to the innermost claim, and with none open admission is as
 // before.
-void testNestedScopesRestore() {
+TEST(NestedScopesRestore) {
   Fixture fixture(host(32 * kGiB), 10 * kGiB);
   fixture.memory.hold("weights", 9 * kGiB);
   MemoryLedger &ledger = fixture.ledger();
@@ -427,7 +426,7 @@ void testNestedScopesRestore() {
 
 // A claim's id names it alone for the ledger's life: ids only grow, and are 64 bits wide, so a
 // long-running server never wraps onto a claim still open.
-void testClaimIdsNeverRepeat() {
+TEST(ClaimIdsNeverRepeat) {
   require(std::numeric_limits<decltype(ClaimId::value)>::digits == 64, "claim ids are narrower than 64 bits");
   MemoryLedger ledger;
   const ClaimId kept = ledger.open(request(1, RequestPriority::Normal));
@@ -442,7 +441,7 @@ void testClaimIdsNeverRepeat() {
 }
 
 // KV pages a waiting claim lacks are held, by form, against the claims ranked below it.
-void testHeldPagesFollowRank() {
+TEST(HeldPagesFollowRank) {
   MemoryLedger ledger;
   const ClaimId high = ledger.open(request(1, RequestPriority::Foreground));
   const ClaimId mid = ledger.open(request(2, RequestPriority::Normal));
@@ -461,7 +460,7 @@ void testHeldPagesFollowRank() {
 
 // A waiting claim's bytes are held as each form's pages against lower-ranked claims (10,000 bytes: 3 Full pages of
 // 4096, 4 Index of 3000); a claim free() found short is held against no one, and nothing is held at or above its rank.
-void testWaitingBytesHoldPagesOfEachForm() {
+TEST(WaitingBytesHoldPagesOfEachForm) {
   MemoryLedger ledger;
   ledger.setPageBytes({4096, 3000});
   const ClaimId waiting = ledger.open(request(5, RequestPriority::Normal));
@@ -480,7 +479,7 @@ void testWaitingBytesHoldPagesOfEachForm() {
 
 // A request's wait spans its allocations: a met free() for another of them keeps the claim waiting, a short one
 // ends the wait.
-void testAMetNeedKeepsTheWaitAShortOneEndsIt() {
+TEST(AMetNeedKeepsTheWaitAShortOneEndsIt) {
   MemoryLedger ledger;
   TestSource cache("cache");
   Victim leaf = unit(1, 0);
@@ -503,7 +502,7 @@ void testAMetNeedKeepsTheWaitAShortOneEndsIt() {
 
 // One host rule for every class: the floor passes, other work needs the margin (in service, or an exemption), and
 // macOS's pressure levels refuse in order.
-void testOneHostRule() {
+TEST(OneHostRule) {
   const auto admits = [](uint64_t headroom, MemoryPressure pressure, ClaimClass cls, uint64_t bytes,
                          bool exempt = false) {
     Fixture fixture(host(headroom, pressure));
@@ -540,7 +539,7 @@ void testOneHostRule() {
 
 // Memory a lane in service takes anyway (ClaimSpec::laneNeeds) is judged by the host as that lane's growth, which may
 // pass the margin.
-void testTheHostJudgesWhatALaneNeedsAsItsGrowth() {
+TEST(TheHostJudgesWhatALaneNeedsAsItsGrowth) {
   const ClaimSpec needed{.cls = ClaimClass::Optional, .requestId = 1, .laneNeeds = true};
   const ClaimSpec optional{.cls = ClaimClass::Optional, .requestId = 1};
   for (const MemoryPressure pressure : {MemoryPressure::Normal, MemoryPressure::Warning, MemoryPressure::Critical}) {
@@ -558,7 +557,7 @@ void testTheHostJudgesWhatALaneNeedsAsItsGrowth() {
 
 // A critical pass that finds nothing to take is Short while memory lands: the host's claim at critical pressure
 // waits for no write, so it never stays pending.
-void testACriticalPassThatFindsNothingIsShortWhileMemoryLands() {
+TEST(ACriticalPassThatFindsNothingIsShortWhileMemoryLands) {
   Fixture fixture(host(8 * kGiB, MemoryPressure::Critical));
   fixture.ledger().setReturning([] { return Returning{.landingBytes = kGiB, .transfers = 1}; },
                                 [](std::span<const uint64_t>) { return Returning{}; });
@@ -566,7 +565,7 @@ void testACriticalPassThatFindsNothingIsShortWhileMemoryLands() {
 }
 
 // Every host pass gives back the idle state buffers, which cost nothing, whatever else it finds.
-void testEveryHostPassGivesBackIdleBuffers() {
+TEST(EveryHostPassGivesBackIdleBuffers) {
   Fixture fixture(host(512 * kMiB));
   TestSource engine("engine", &fixture.memory);
   Victim buffers = unit(1, 0);
@@ -582,7 +581,7 @@ void testEveryHostPassGivesBackIdleBuffers() {
 
 // The host deficit is the margin plus what host-refused waiting claims lack: with nothing waiting a pass frees only
 // what restores the margin.
-void testDeficitCountsHostRefusedClaimsNotAnIdleMargin() {
+TEST(DeficitCountsHostRefusedClaimsNotAnIdleMargin) {
   // 800 MiB of headroom beside the cache's 2 GiB: the deficit is 224 MiB of
   // M, and 512 MiB more for a start the host refused and that waits.
   for (const bool waits : {false, true}) {
@@ -605,7 +604,7 @@ void testDeficitCountsHostRefusedClaimsNotAnIdleMargin() {
 }
 
 // A start the host refused is admitted within two control passes rather than held to its wait limit.
-void testAHostRefusedStartIsAdmittedWithinTwoPasses() {
+TEST(AHostRefusedStartIsAdmittedWithinTwoPasses) {
   struct Case final {
     uint64_t headroom, need;
     bool later;
@@ -642,7 +641,7 @@ void testAHostRefusedStartIsAdmittedWithinTwoPasses() {
 
 // A pool's growth leaves the host what the starts it refused wait for, so the room freed for a start goes to it;
 // the store regrows once the start is done.
-void testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor() {
+TEST(GrowthLeavesTheHostWhatAStartItRefusedWaitsFor) {
   constexpr uint64_t kChunk = 117 * kMiB;
   constexpr uint64_t kNeed = 300 * kMiB;
   struct Case final {
@@ -682,7 +681,7 @@ void testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor() {
 }
 
 // Inside a source its own order holds: a unit behind another waits for it.
-void testSourceOrderIsKeptWithinASource() {
+TEST(SourceOrderIsKeptWithinASource) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB), unit(2, kGiB)};
@@ -718,7 +717,7 @@ public:
 
 // free() takes the units of a source keyed by place, each at its place after the takes before it; a unit the
 // claim passes over (one that lands later, for a claim that does not wait for writes) stays.
-void testUnitsKeyedByTheirPlaceAreTakenAsChosen() {
+TEST(UnitsKeyedByTheirPlaceAreTakenAsChosen) {
   MemoryLedger ledger;
   PlacedSource placed;
   TestSource other("other");
@@ -738,7 +737,7 @@ void testUnitsKeyedByTheirPlaceAreTakenAsChosen() {
 
 // The take table, row by row (one claim per row of the rules' table): what
 // each claimant may take.
-void testTakeRightsTable() {
+TEST(TakeRightsTable) {
   using Reuse = TakeRights::CertainReuse;
   using Reserves = TakeRights::Reserves;
   using LaneStart = TakeRights::LaneStart;
@@ -843,7 +842,7 @@ void testTakeRightsTable() {
 
 // A Floor claim is a host rule only: asking the ledger to take or count
 // units for one is a caller's error, not an empty take.
-void testAFloorClaimTakesNothing() {
+TEST(AFloorClaimTakesNothing) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kMiB)};
@@ -858,7 +857,7 @@ void testAFloorClaimTakesNothing() {
 }
 
 // Only what the ledger itself takes; what the sources leave out is theirs to test.
-void testThePoolsAndWritesEachClaimTakes() {
+TEST(ThePoolsAndWritesEachClaimTakes) {
   FakeMemory memory({});
   FakeElasticPool pool("experts", memory, 32 * kMiB, 0, 1, 2, 1);
   FakeElasticPool rebuilt("vision_arena", memory, 64 * kMiB, 0, 1, 1, 1);
@@ -900,7 +899,7 @@ void testThePoolsAndWritesEachClaimTakes() {
 
 // A need the host refused takes only what frees now, whatever its class: no conversion, pass command or unit in
 // use; short when that does not cover it.
-void testAHostRefusedNeedTakesOnlyWhatFreesNow() {
+TEST(AHostRefusedNeedTakesOnlyWhatFreesNow) {
   for (const uint32_t pages : {1u, 2u}) {
     MemoryLedger ledger;
     TestSource cache("cache"), engine("engine");
@@ -927,7 +926,7 @@ void testAHostRefusedNeedTakesOnlyWhatFreesNow() {
 
 // A claim whose need fits the free room but for the room waiting claims ranked above it hold waits for them,
 // taking nothing.
-void testRoomHeldForHigherRanksMakesAWait() {
+TEST(RoomHeldForHigherRanksMakesAWait) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB)};
@@ -942,7 +941,7 @@ void testRoomHeldForHigherRanksMakesAWait() {
 
 // A claim the units would meet but for the room held for higher ranks waits, taking nothing; a need they would not
 // meet anyway, or an Immediate one, is short.
-void testUnitsHeldForHigherRanksMakeAWait() {
+TEST(UnitsHeldForHigherRanksMakeAWait) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB)};
@@ -967,7 +966,7 @@ void testUnitsHeldForHigherRanksMakeAWait() {
 }
 
 // So with KV pages: a lane that lacks no more than the free pages held above it waits for them, and yields for more.
-void testPagesHeldForHigherRanksMakeAWait() {
+TEST(PagesHeldForHigherRanksMakeAWait) {
   MemoryLedger ledger;
   const ClaimId high = ledger.open(request(1, RequestPriority::Foreground));
   waitForItsCopies(ledger, high, {.pages = 4});
@@ -987,7 +986,7 @@ void testPagesHeldForHigherRanksMakeAWait() {
 }
 
 // A stream's growth leads even a prompt that waited for memory and arrived first; a higher priority still leads it.
-void testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts() {
+TEST(DecodeGrowthHoldsRoomAheadOfPrefillAndStarts) {
   const auto decoding = [](uint64_t id, RequestPriority priority) {
     ClaimSpec spec = growth(id, priority);
     spec.rank.decoding = true;
@@ -1050,7 +1049,7 @@ void testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts() {
 
 // Landings count first, then victims in the fixed order, then owed copies: a claim takes a victim before it waits
 // for another lane's write-through.
-void testLandingThenVictimsThenOwed() {
+TEST(LandingThenVictimsThenOwed) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB)};
@@ -1072,7 +1071,7 @@ void testLandingThenVictimsThenOwed() {
 }
 
 // An Immediate claim does not wait for landings and takes nothing that lands later.
-void testImmediateSkipsLandings() {
+TEST(ImmediateSkipsLandings) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB, true), unit(2, kGiB)};
@@ -1088,7 +1087,7 @@ void testImmediateSkipsLandings() {
 }
 
 // One that frees only once its write lands it passes over.
-void testImmediateTakesAWriteThatFreesNowAfterRebuiltPools() {
+TEST(ImmediateTakesAWriteThatFreesNowAfterRebuiltPools) {
   FakeMemory memory({});
   FakeElasticPool vision("vision", memory, 256 * kMiB, 0, 1, 1, 1);
   vision.rebuildOnly = true;
@@ -1115,7 +1114,7 @@ void testImmediateTakesAWriteThatFreesNowAfterRebuiltPools() {
 
 // What lands and what the claim's own lanes owe count before victims in part too: a waiting claim takes victims
 // only for the rest and waits for the landing.
-void testLandingCountsBeforeVictimsInPart() {
+TEST(LandingCountsBeforeVictimsInPart) {
   struct Case final {
     Returning all;
     Returning own;
@@ -1250,7 +1249,7 @@ private:
 };
 
 // The pool keeps a lane's buffers: of an empty pool the first state's buffer gives nothing, the second's its bytes.
-void testStateBuffersCountBeyondThoseThePoolKeeps() {
+TEST(StateBuffersCountBeyondThoseThePoolKeeps) {
   MemoryLedger ledger;
   BufferPool pool(kGiB);
   pool.kept = 1;
@@ -1269,7 +1268,7 @@ void testStateBuffersCountBeyondThoseThePoolKeeps() {
 }
 
 // A state's buffer refills the lane's first. Any other need, or a claim that cannot wait, leaves them.
-void testTheBuffersALaneStartsFromGoLast() {
+TEST(TheBuffersALaneStartsFromGoLast) {
   struct Case final {
     std::string name;
     ClaimSpec spec;
@@ -1309,7 +1308,7 @@ void testTheBuffersALaneStartsFromGoLast() {
 
 // The buffers a state frees meet a need of bytes, counted at what the pool releases of them; a need of buffers in
 // place keeps them pooled.
-void testStateBuffersMeetANeedOfBytes() {
+TEST(StateBuffersMeetANeedOfBytes) {
   MemoryLedger ledger;
   BufferPool pool(64 * kMiB);
   CachedStates cache(pool);
@@ -1337,7 +1336,7 @@ void testStateBuffersMeetANeedOfBytes() {
 
 // Idle buffers go first and the fit is tried again: a refusal they cover takes nothing in place; a need that
 // refused no bytes is met in place.
-void testIdleBuffersThatCoverARefusalTakeNothingInPlace() {
+TEST(IdleBuffersThatCoverARefusalTakeNothingInPlace) {
   for (const bool pages : {false, true}) {
     MemoryLedger ledger;
     BufferPool pool(64 * kMiB);
@@ -1368,7 +1367,7 @@ void testIdleBuffersThatCoverARefusalTakeNothingInPlace() {
 
 // A need the host refused is met in place first; failing that, in-service work is exempted from the host for its
 // retries and a start is short.
-void testHostRefusedNeedIsMetInPlaceFirst() {
+TEST(HostRefusedNeedIsMetInPlaceFirst) {
   Fixture fixture(host(1200 * kMiB));
   TestSource cache("cache", &fixture.memory);
   fixture.memory.hold("cache", kGiB);
@@ -1398,7 +1397,7 @@ void testHostRefusedNeedIsMetInPlaceFirst() {
 }
 
 // Memory not landed yet, or that the host still needs, cannot pay.
-void testAStartExchangePaysForOneRetryBesideTheLanes() {
+TEST(AStartExchangePaysForOneRetryBesideTheLanes) {
   enum class Case { Fits, Short, Landing, Deficit, Unreleased, Nested, Abandoned, Driver };
   for (const Case test : {Case::Fits, Case::Short, Case::Landing, Case::Deficit, Case::Unreleased, Case::Nested,
                           Case::Abandoned, Case::Driver}) {
@@ -1444,7 +1443,7 @@ void testAStartExchangePaysForOneRetryBesideTheLanes() {
 }
 
 // It is paid whole once the writes have landed.
-void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
+TEST(AStartExchangeHasTheCacheItLacksWrittenAndTakesNothing) {
   Fixture f(host(2 * kGiB, MemoryPressure::Warning), 160);
   TestSource cache("cache", &f.memory);
   cache.units = {unit(1, 96), unit(2, 64, true)};
@@ -1474,7 +1473,7 @@ void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
 
 // What a lane needs (ClaimSpec::laneNeeds), refused by the host, is met in place by any unit its class may take
 // before it passes the host.
-void testWhatALaneNeedsIsMetInPlaceBeforeTheHost() {
+TEST(WhatALaneNeedsIsMetInPlaceBeforeTheHost) {
   Fixture fixture(host(1200 * kMiB));
   TestSource cache("cache", &fixture.memory);
   fixture.memory.hold("cache", kGiB);
@@ -1494,7 +1493,7 @@ void testWhatALaneNeedsIsMetInPlaceBeforeTheHost() {
 
 // A host exemption covers the whole retried allocation: each of its reservations passes the host, not only the
 // first.
-void testAnExemptRetryPassesTheHostWithEachReservation() {
+TEST(AnExemptRetryPassesTheHostWithEachReservation) {
   constexpr uint64_t extent = 108'527'616;
   Fixture fixture(host(kHostMarginBytes + extent / 2));
   const ClaimId lane = fixture.ledger().open(request(1, RequestPriority::Normal));
@@ -1518,7 +1517,7 @@ void testAnExemptRetryPassesTheHostWithEachReservation() {
 }
 
 // Units that cost nothing and are sized only when taken go first.
-void testZeroCostUnsizedUnitsGoFirst() {
+TEST(ZeroCostUnsizedUnitsGoFirst) {
   MemoryLedger ledger;
   TestSource engine("engine"), cache("cache");
   Victim buffers = unit(1, 0);
@@ -1537,7 +1536,7 @@ void testZeroCostUnsizedUnitsGoFirst() {
 
 // The host's claim takes its target: the idle buffers that go first count in it. Taking the whole target beyond
 // them gave the host 256 MiB more than it asked for here.
-void testTheHostClaimCountsTheIdleBuffersInItsTarget() {
+TEST(TheHostClaimCountsTheIdleBuffersInItsTarget) {
   MemoryLedger ledger;
   TestSource engine("engine"), cache("cache");
   Victim buffers = unit(1, 0);
@@ -1557,7 +1556,7 @@ void testTheHostClaimCountsTheIdleBuffersInItsTarget() {
 
 // The engine's own optional work, an Optional claim of no request, takes no unit (TakeRights::units):
 // only what costs nothing and what lands. A request's optional work takes them.
-void testAClaimThatTakesNoUnitsTakesNone() {
+TEST(AClaimThatTakesNoUnitsTakesNone) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, 512 * kMiB), unit(2, 512 * kMiB)};
@@ -1574,7 +1573,7 @@ void testAClaimThatTakesNoUnitsTakesNone() {
 
 // A claim that takes no units counts none: it peeks a source only for the units that cost nothing, and asks no
 // copies ahead of cache it would not take copied either.
-void testAClaimThatTakesNoUnitsCountsNone() {
+TEST(AClaimThatTakesNoUnitsCountsNone) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB, true), unit(2, kGiB)};
@@ -1588,7 +1587,7 @@ void testAClaimThatTakesNoUnitsCountsNone() {
 }
 
 // available() counts the room, the cache and pool units above the floor up to the need, and takes nothing.
-void testAvailableTakesNothing() {
+TEST(AvailableTakesNothing) {
   FakeMemory memory({});
   FakeElasticPool pool("experts", memory, kGiB, 1, 3, 4, 3);
   MemoryLedger ledger;
@@ -1606,7 +1605,7 @@ void testAvailableTakesNothing() {
 
 // free() and available() peek no unit past the one that covers the lack: a count costs what the claim takes, not
 // the cache behind it.
-void testCountsStopAtTheLack() {
+TEST(CountsStopAtTheLack) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, 2 * kGiB), unit(2, kGiB)};
@@ -1625,7 +1624,7 @@ void testCountsStopAtTheLack() {
 
 // available() counts what free() would take, taking nothing: what lands and what the claim's request owes count for
 // a claim that can wait, not for an Immediate one.
-void testAvailableCountsWhatLandsForAClaimThatCanWait() {
+TEST(AvailableCountsWhatLandsForAClaimThatCanWait) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, 256 * kMiB)};
@@ -1647,7 +1646,7 @@ void testAvailableCountsWhatLandsForAClaimThatCanWait() {
 
 // Free room beyond the lanes' projected growth regrows the pools one unit per quiet period, never into what the
 // lanes project.
-void testGrowthRetakesFreeRoomBeyondLaneDemand() {
+TEST(GrowthRetakesFreeRoomBeyondLaneDemand) {
   Fixture fixture(host(32 * kGiB), 8 * kGiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 8, 9, 2);
   fixture.memory.hold("weights", 3 * kGiB);
@@ -1676,7 +1675,7 @@ void testGrowthRetakesFreeRoomBeyondLaneDemand() {
 }
 
 // Also while a request's claim waits. It grows again once its cap is back.
-void testAPoolGivesBackWhatItHoldsAboveItsCap() {
+TEST(APoolGivesBackWhatItHoldsAboveItsCap) {
   Fixture fixture(host(32 * kGiB), 8 * kGiB);
   FakeElasticPool staging("staging", fixture.memory, 20 * kMiB, 0, 1, 1, 1);
   staging.rebuildOnly = true;
@@ -1700,7 +1699,7 @@ void testAPoolGivesBackWhatItHoldsAboveItsCap() {
 
 // After a burst shrank the store, each quiet period regrows a unit from cache that frees now, never what is in use,
 // reused or unwritten; unwritten cache gets copies ahead.
-void testGrowthTakesIdleCacheAfterABurst() {
+TEST(GrowthTakesIdleCacheAfterABurst) {
   Fixture fixture(host(32 * kGiB), 10 * kGiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 1, 4, 4, 4);
   fixture.memory.hold("weights", 3 * kGiB);
@@ -1736,7 +1735,7 @@ void testGrowthTakesIdleCacheAfterABurst() {
 
 // Under critical pressure the host claim takes the margin once per settle time in the one order (cache, store above
 // floor, in use), never below the floor or unwritten cache.
-void testCriticalTakesTheMarginASettledSecondInTheOrder() {
+TEST(CriticalTakesTheMarginASettledSecondInTheOrder) {
   Fixture fixture(host(8 * kGiB, MemoryPressure::Critical));
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 5, 4);
   TestSource cache("cache", &fixture.memory);
@@ -1759,7 +1758,7 @@ void testCriticalTakesTheMarginASettledSecondInTheOrder() {
 }
 
 // Under critical pressure the host claim takes what it finds up to its target at once, whatever is on its way back.
-void testCriticalTakesWhatItFindsWhateverLands() {
+TEST(CriticalTakesWhatItFindsWhateverLands) {
   Fixture fixture(host(8 * kGiB, MemoryPressure::Critical));
   TestSource cache("cache", &fixture.memory);
   fixture.memory.hold("cache", 400 * kMiB);
@@ -1775,7 +1774,7 @@ void testCriticalTakesWhatItFindsWhateverLands() {
 }
 
 // macOS's warning alone, with no deficit, takes nothing.
-void testWarningWithoutADeficitTakesNothing() {
+TEST(WarningWithoutADeficitTakesNothing) {
   Fixture fixture(host(1536 * kMiB + 3 * kGiB, MemoryPressure::Warning));
   TestSource cache("cache", &fixture.memory);
   for (uint64_t key = 1; key <= 6; ++key)
@@ -1789,7 +1788,7 @@ void testWarningWithoutADeficitTakesNothing() {
 }
 
 // The deficit counts what is landing: a pass frees only the rest.
-void testDeficitNetOfReturning() {
+TEST(DeficitNetOfReturning) {
   // 512 MiB of headroom beside the cache's 800 MiB: a deficit of 512 MiB,
   // all of it landing (no pass), or 312 MiB of it beyond 200 MiB landing.
   for (const uint64_t landing : {512 * kMiB, 200 * kMiB}) {
@@ -1808,7 +1807,7 @@ void testDeficitNetOfReturning() {
 }
 
 // Missing telemetry holds elective work back but gives no cache back: no deficit is measured.
-void testMissingTelemetryGivesNoCacheBack() {
+TEST(MissingTelemetryGivesNoCacheBack) {
   bool measured = true;
   metal::MetalBackend backend("");
   MemoryGovernor governor(backend, 8 * kGiB, 2 * kGiB, 2 * kGiB, [&]() -> std::optional<HostMemory> {
@@ -1824,7 +1823,7 @@ void testMissingTelemetryGivesNoCacheBack() {
 }
 
 // A host pass that waits on landings asks for another pass at the next command-free point.
-void testRerunWhileTheDeficitWaitsOnLandings() {
+TEST(RerunWhileTheDeficitWaitsOnLandings) {
   // 512 MiB of headroom beside the cache's 1 GiB: a deficit of 512 MiB.
   Fixture fixture(host(512 * kMiB + kGiB));
   TestSource cache("cache", &fixture.memory);
@@ -1837,7 +1836,7 @@ void testRerunWhileTheDeficitWaitsOnLandings() {
 
 // What lands counts once: the deficit is net of it, and the host's claim takes the rest at once. Counted again
 // by the claim, 640 MiB landing met its 384 MiB claim, and the host stayed short for the whole landing.
-void testTheHostClaimTakesTheDeficitBeyondWhatLands() {
+TEST(TheHostClaimTakesTheDeficitBeyondWhatLands) {
   // No headroom beside the cache's 1 GiB: 1 GiB short of the margin, 640 MiB
   // of it landing.
   Fixture fixture(host(kGiB));
@@ -1855,7 +1854,7 @@ void testTheHostClaimTakesTheDeficitBeyondWhatLands() {
 
 // A host pass that finds nothing while memory lands waits for it, judged again once the host has settled: run at
 // every command-free point, the whole control pass reran each loop iteration while the landing lasted.
-void testAHostPassWaitingOnLandingsRunsOncePerSettle() {
+TEST(AHostPassWaitingOnLandingsRunsOncePerSettle) {
   Fixture fixture(host(kGiB));
   fixture.memory.hold("cache", kGiB);
   fixture.ledger().setReturning([] { return Returning{.landingBytes = 640 * kMiB}; },
@@ -1866,7 +1865,7 @@ void testAHostPassWaitingOnLandingsRunsOncePerSettle() {
 }
 
 // A deficit under macOS's warning takes about the deficit of cache, never a pool unit or a conversion.
-void testAWarningDeficitTakesNoPoolUnit() {
+TEST(AWarningDeficitTakesNoPoolUnit) {
   Fixture fixture(host(800 * kMiB + 3 * kGiB, MemoryPressure::Warning));
   FakeElasticPool experts("experts", fixture.memory, kGiB, 1, 3, 4, 2);
   TestSource cache("cache", &fixture.memory), engine("engine");
@@ -1886,7 +1885,7 @@ void testAWarningDeficitTakesNoPoolUnit() {
 
 // Short of critical pressure the host claim takes no store unit and still refuses a start; under critical pressure
 // the store goes to its floor.
-void testTheHostTakesNoStoreUnitShortOfCritical() {
+TEST(TheHostTakesNoStoreUnitShortOfCritical) {
   constexpr uint64_t kLarge = 1023 * kMiB, kSmall = 188'000'000, kFloor = 7210 * kMiB;
   constexpr uint64_t kShort = 343'617'126;  // 327.7 MiB
   constexpr uint64_t kAll = kFloor + kLarge + kSmall;
@@ -1917,7 +1916,7 @@ void testTheHostTakesNoStoreUnitShortOfCritical() {
 
 // While a request's start waits, the store does not grow into the room it waits for: the start and its state
 // buffer are met from that room with no unit taken back, and the unit grows back once nothing waits.
-void testAPoolDoesNotGrowWhileAClaimWaits() {
+TEST(APoolDoesNotGrowWhileAClaimWaits) {
   Fixture fixture(host(32 * kGiB), 16 * kGiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 104, 3);
   MemoryLedger &ledger = fixture.ledger();
@@ -1964,7 +1963,7 @@ void testAPoolDoesNotGrowWhileAClaimWaits() {
 
 // Only a request's waiting claim holds the pools' growth into free room; claims of no request never hold the store
 // down.
-void testOnlyARequestsWaitingClaimHoldsFreeRoom() {
+TEST(OnlyARequestsWaitingClaimHoldsFreeRoom) {
   Fixture fixture(host(32 * kGiB), 16 * kGiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 104, 3);
   MemoryLedger &ledger = fixture.ledger();
@@ -1997,7 +1996,7 @@ void testOnlyARequestsWaitingClaimHoldsFreeRoom() {
 
 // A claim lacks its need plus the room held above it, beyond the free room: it takes units only once they cover
 // both, and waits meanwhile.
-void testAClaimLacksTheRoomHeldAboveIt() {
+TEST(AClaimLacksTheRoomHeldAboveIt) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB)};
@@ -2018,7 +2017,7 @@ void testAClaimLacksTheRoomHeldAboveIt() {
 }
 
 // A need met in place asks admission for no bytes, so the room held above it is not part of what it lacks.
-void testANeedMetInPlaceLacksNoHeldBytes() {
+TEST(ANeedMetInPlaceLacksNoHeldBytes) {
   MemoryLedger ledger;
   TestSource cache("cache");
   Victim leaf = unit(1, 0);
@@ -2043,7 +2042,7 @@ void testANeedMetInPlaceLacksNoHeldBytes() {
 
 // A store that started short of host memory regrows to its cap within two passes once the host frees room, with no
 // quiet period.
-void testShortStartRegrowsWhenTheHostFrees() {
+TEST(ShortStartRegrowsWhenTheHostFrees) {
   // Headroom 512 MiB beside the store's 2 GiB until 60 s, then M + 1.5 units.
   const uint64_t store = 2 * kGiB;
   Fixture fixture({.hostBytes = 64 * kGiB,
@@ -2062,7 +2061,7 @@ void testShortStartRegrowsWhenTheHostFrees() {
 }
 
 // A converted lane waits for its own copies before it takes a store unit.
-void testALoneConvertedLaneWaitsForItsOwnCopies() {
+TEST(ALoneConvertedLaneWaitsForItsOwnCopies) {
   FakeMemory memory({});
   FakeElasticPool experts("experts", memory, kGiB, 1, 3, 4, 3);
   MemoryLedger ledger;
@@ -2078,7 +2077,7 @@ void testALoneConvertedLaneWaitsForItsOwnCopies() {
 }
 
 // A claim that converted its lane waits for that lane's copies: its retries take nothing else.
-void testARetryAfterItsConversionTakesNothingElse() {
+TEST(ARetryAfterItsConversionTakesNothingElse) {
   MemoryLedger ledger;
   TestSource engine("engine");
   Victim conversion = unit(1, kGiB, true);
@@ -2101,7 +2100,7 @@ void testARetryAfterItsConversionTakesNothingElse() {
 }
 
 // Another lane's owed copies do not hold a claim back from a store unit.
-void testOneConversionDoesNotStallTheStore() {
+TEST(OneConversionDoesNotStallTheStore) {
   FakeMemory memory({});
   FakeElasticPool experts("experts", memory, kGiB, 1, 3, 4, 3);
   MemoryLedger ledger;
@@ -2117,7 +2116,7 @@ void testOneConversionDoesNotStallTheStore() {
 }
 
 // Copies ahead are asked for only after a free() reached uncopied cache, and only for a while after it.
-void testCopiesAheadOnlyAfterDemandReachedUncopiedCache() {
+TEST(CopiesAheadOnlyAfterDemandReachedUncopiedCache) {
   MemoryLedger ledger;
   TestSource cache("cache");
   cache.units = {unit(1, kGiB, true), unit(2, kGiB)};
@@ -2136,7 +2135,7 @@ void testCopiesAheadOnlyAfterDemandReachedUncopiedCache() {
 }
 
 // A shortfall of X frees at most X and one pool unit, also when the smallest unit goes first.
-void testAShortfallTakesAtMostOneUnitBeyondIt() {
+TEST(AShortfallTakesAtMostOneUnitBeyondIt) {
   for (const uint64_t unitBytes : {kGiB, 512 * kMiB}) {
     FakeMemory memory({});
     FakeElasticPool experts("experts", memory, unitBytes, 0, 8, 9, 8);
@@ -2161,7 +2160,7 @@ void testAShortfallTakesAtMostOneUnitBeyondIt() {
 }
 
 // A host reading that lags its release takes nothing more: the next pass waits for the host to settle.
-void testALaggingHostReadingTakesNoSecondRelease() {
+TEST(ALaggingHostReadingTakesNoSecondRelease) {
   // 512 MiB of headroom beside the cache's 2 GiB; after the pass other
   // applications' bytes hide the 512 MiB it returns for 800 ms.
   Fixture fixture(host(2560 * kMiB, MemoryPressure::Normal, {at(1001.0, 2 * kGiB), at(1800.0, 2560 * kMiB)}));
@@ -2180,7 +2179,7 @@ void testALaggingHostReadingTakesNoSecondRelease() {
 }
 
 // A pool's floor bounds every take: a pool whose floor is its cap gives nothing, one below it gives down to the floor.
-void testPoolFloorBoundsEveryTake() {
+TEST(PoolFloorBoundsEveryTake) {
   for (const uint32_t floor : {20u, 17u}) {
     FakeMemory memory({});
     FakeElasticPool experts("experts", memory, 256 * kMiB, floor, 20, 21, 20);
@@ -2197,7 +2196,7 @@ void testPoolFloorBoundsEveryTake() {
 }
 
 // A start refused by the host distinguishes its short line from an unmarked one and logs once per kind across retries.
-void testAStartLogsTheHostRefusal() {
+TEST(AStartLogsTheHostRefusal) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2215,7 +2214,7 @@ void testAStartLogsTheHostRefusal() {
 }
 
 // A logged decision logs one line, a met one with what it took; a retry that decides the same again logs nothing.
-void testEachDecisionLogsOneLine() {
+TEST(EachDecisionLogsOneLine) {
   FakeMemory memory({});
   FakeElasticPool experts("experts", memory, kGiB, 0, 1, 1, 1);
   MemoryLedger ledger;
@@ -2233,7 +2232,7 @@ void testEachDecisionLogsOneLine() {
 }
 
 // Nor does it mark the decision logged: the same need met next at a cost logs its take.
-void testARequestMetFromCacheLogsNothing() {
+TEST(ARequestMetFromCacheLogsNothing) {
   FakeMemory memory({});
   FakeElasticPool experts("experts", memory, kGiB, 0, 1, 1, 1);
   FakeElasticPool vision("vision", memory, 256 * kMiB, 0, 1, 1, 1);
@@ -2266,7 +2265,7 @@ void testARequestMetFromCacheLogsNothing() {
 }
 
 // Else a start granted its lane's state at each attempt logs its refused restore every time.
-void testAGrantOfOtherMemoryKeepsAKvNeedsLines() {
+TEST(AGrantOfOtherMemoryKeepsAKvNeedsLines) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2287,7 +2286,7 @@ void testAGrantOfOtherMemoryKeepsAKvNeedsLines() {
 
 // A grant of KV pages ends the logged wait of the KV need, whatever else the
 // claim logged after it: here a wait for pages, logged once it lasted, then a need of other memory met past the host.
-void testAKvGrantEndsTheKvNeedsLoggedWait() {
+TEST(AKvGrantEndsTheKvNeedsLoggedWait) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2311,7 +2310,7 @@ void testAKvGrantEndsTheKvNeedsLoggedWait() {
 }
 
 // After no logged wait, or after a met that cost work later, the grant logs nothing.
-void testAGrantEndsALoggedWait() {
+TEST(AGrantEndsALoggedWait) {
   FakeMemory memory({});
   FakeElasticPool experts("experts", memory, kGiB, 0, 1, 1, 1);
   MemoryLedger ledger;
@@ -2341,7 +2340,7 @@ void testAGrantEndsALoggedWait() {
 }
 
 // Else a reply at the memory limit would log two lines for every page that waits a tick for its copies.
-void testABriefWaitLogsNothing() {
+TEST(ABriefWaitLogsNothing) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2361,7 +2360,7 @@ void testABriefWaitLogsNothing() {
 
 // A need the engine refused again after free() met it logs so, the ledger having counted room the attempt did not
 // find: a request's claim once since its last grant, a claim of no request each time.
-void testAMetRefusedAgainLogsOnce() {
+TEST(AMetRefusedAgainLogsOnce) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2389,7 +2388,7 @@ void testAMetRefusedAgainLogsOnce() {
 }
 
 // Each outcome logs once a kind of need until a grant, however much the need still lacks.
-void testARetryBackToALoggedOutcomeLogsNothing() {
+TEST(ARetryBackToALoggedOutcomeLogsNothing) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2415,7 +2414,7 @@ void testARetryBackToALoggedOutcomeLogsNothing() {
 }
 
 // Not as short: the prefill runs.
-void testAHostExemptionLogsMetPastTheHost() {
+TEST(AHostExemptionLogsMetPastTheHost) {
   Fixture fixture(host(32 * kGiB), 16 * kGiB);
   std::vector<std::string> lines;
   fixture.ledger().setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2432,7 +2431,7 @@ void testAHostExemptionLogsMetPastTheHost() {
 
 // The fixed take order: cache, rebuild-only pools, a lane's release, then the store, each only for what the ones
 // before leave.
-void testTheOrderTakesCacheThenRebuiltPoolsThenReleasesThenTheStore() {
+TEST(TheOrderTakesCacheThenRebuiltPoolsThenReleasesThenTheStore) {
   FakeMemory memory({});
   FakeElasticPool experts("experts", memory, kGiB, 2, 6, 7, 6);
   FakeElasticPool vision("vision", memory, 256 * kMiB, 0, 1, 1, 1);
@@ -2499,7 +2498,7 @@ private:
 };
 
 // The status snapshot counts such a run (memory_governor.count_checks).
-void testUnitsThatCountOnePageTwiceOvercount() {
+TEST(UnitsThatCountOnePageTwiceOvercount) {
   for (const bool twice : {true, false}) {
     Fixture fixture(host(32 * kGiB));
     MemoryLedger &ledger = fixture.ledger();
@@ -2521,7 +2520,7 @@ void testUnitsThatCountOnePageTwiceOvercount() {
 }
 
 // A state's buffer that the start then takes from the pool counts in the count and in the take.
-void testAStartsCountOfAStateWhoseBufferItTakesIsMet() {
+TEST(AStartsCountOfAStateWhoseBufferItTakesIsMet) {
   Fixture fixture(host(32 * kGiB));
   MemoryLedger &ledger = fixture.ledger();
   BufferPool pool(64);
@@ -2546,7 +2545,7 @@ void testAStartsCountOfAStateWhoseBufferItTakesIsMet() {
 }
 
 // Credited as released, the buffer would meet the start, which then allocates it again.
-void testAStartsTakeOfABufferItWouldTakeCreditsNothing() {
+TEST(AStartsTakeOfABufferItWouldTakeCreditsNothing) {
   Fixture fixture(host(32 * kGiB));
   MemoryLedger &ledger = fixture.ledger();
   BufferPool pool(64);
@@ -2570,7 +2569,7 @@ void testAStartsTakeOfABufferItWouldTakeCreditsNothing() {
 }
 
 // Growth counts what the host's reading does not show yet, so a lagging reading grows no unit that later goes back.
-void testGrowthCountsWhatTheHostDoesNotShowYet() {
+TEST(GrowthCountsWhatTheHostDoesNotShowYet) {
   // M + 1.5 GiB of headroom beside the store's 2 GiB.
   FakeMemory::Config config = host(2 * kGiB + kGiB + 1536 * kMiB);
   config.readingLagMilliseconds = 1000.0;
@@ -2588,7 +2587,7 @@ void testGrowthCountsWhatTheHostDoesNotShowYet() {
 
 // A release the host does not show yet is not owed again beside a growth it shows, and a growth it does not show yet
 // counts beside a release it shows.
-void testAChangeTheHostDoesNotShowCountsBesideOneItShows() {
+TEST(AChangeTheHostDoesNotShowCountsBesideOneItShows) {
   for (const bool growthShown : {true, false}) {
     Fixture f(host(2 * kGiB + 256 * kMiB));
     int64_t late = 0;
@@ -2624,7 +2623,7 @@ void testAChangeTheHostDoesNotShowCountsBesideOneItShows() {
 
 // Growth leaves the host what the lanes in service will grow into, or the host would take the unit back, and beside a
 // lent unit another.
-void testGrowthLeavesTheHostWhatTheLanesGrowInto() {
+TEST(GrowthLeavesTheHostWhatTheLanesGrowInto) {
   Fixture fixture(host(2 * kGiB + kGiB + 1536 * kMiB));
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 6, 7, 2);
   MemoryLedger &ledger = fixture.ledger();
@@ -2644,7 +2643,7 @@ void testGrowthLeavesTheHostWhatTheLanesGrowInto() {
 
 // A start and the host take a pool's lent units before any cached state, the host only until it admits work again, and
 // one comes back only long after the host was short, from free room that holds another beside it.
-void testLentUnitsGoBeforeTheCacheAndReturnFromFreeRoom() {
+TEST(LentUnitsGoBeforeTheCacheAndReturnFromFreeRoom) {
   Fixture fixture(host(32 * kGiB, MemoryPressure::Normal,
                        {at(1000.0, 5 * kGiB + 512 * kMiB), at(2000.0, 32 * kGiB)}),
                   5 * kGiB);
@@ -2675,7 +2674,7 @@ void testLentUnitsGoBeforeTheCacheAndReturnFromFreeRoom() {
 
 // Only a request claim that is not met, or that takes costly units, restarts the regrowth quiet period; claims met
 // from cache do not.
-void testRequestsMetFromCacheLeaveRegrowthQuiet() {
+TEST(RequestsMetFromCacheLeaveRegrowthQuiet) {
   Fixture fixture(host(32 * kGiB), 8 * kGiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 5, 2);
   fixture.memory.hold("weights", 3 * kGiB);
@@ -2715,7 +2714,7 @@ void testRequestsMetFromCacheLeaveRegrowthQuiet() {
 
 // Under macOS's warning only a unit the cache funds whole regrows, never one that needs free room or any while the
 // host has a deficit.
-void testWarningRegrowsOnlyWhatTheCacheFunds() {
+TEST(WarningRegrowsOnlyWhatTheCacheFunds) {
   enum class Case { Funded, Deficit, FreeRoom };
   for (const Case each : {Case::Funded, Case::Deficit, Case::FreeRoom}) {
     const uint64_t cacheBytes = each == Case::FreeRoom ? 0 : each == Case::Deficit ? 3 * 512 * kMiB : kGiB;
@@ -2751,7 +2750,7 @@ void testWarningRegrowsOnlyWhatTheCacheFunds() {
 
 // Under macOS's warning a unit the cache funds whole regrows though the room lacks less than the unit: the host
 // judges what the cache frees of the whole unit, not only of what the room lacks.
-void testWarningRegrowsAUnitTheCacheFundsBeyondTheLack() {
+TEST(WarningRegrowsAUnitTheCacheFundsBeyondTheLack) {
   Fixture fixture(host(8 * kGiB + 7 * kGiB, MemoryPressure::Warning), 7 * kGiB + 512 * kMiB);
   FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 3, 4, 2);
   fixture.memory.hold("weights", 3 * kGiB);
@@ -2767,7 +2766,7 @@ void testWarningRegrowsAUnitTheCacheFundsBeyondTheLack() {
 
 // A bytes need beside buffers no state can give is met by the bytes of the states it evicts, which leave the
 // model's pool; its retry's decision, short once they went, says it lacks such a buffer, not a count of them.
-void testABytesNeedBesideBuffersNoStateGivesFreesTheirBytes() {
+TEST(ABytesNeedBesideBuffersNoStateGivesFreesTheirBytes) {
   MemoryLedger ledger;
   std::vector<std::string> lines;
   ledger.setDecisionLog([&](std::string_view line) { lines.emplace_back(line); });
@@ -2791,7 +2790,7 @@ void testABytesNeedBesideBuffersNoStateGivesFreesTheirBytes() {
 }
 
 // A need of only a buffer no cached state holds reaches no cached state, so it asks no copies ahead.
-void testABufferNoStateHoldsReachesNoCachedState() {
+TEST(ABufferNoStateHoldsReachesNoCachedState) {
   MemoryLedger ledger;
   BufferPool pool(64 * kMiB);
   CachedStates cache(pool);
@@ -2805,7 +2804,7 @@ void testABufferNoStateHoldsReachesNoCachedState() {
 }
 
 // The pools grow before Ready by the host rule at the current pressure: a warning holds them at their floors.
-void testStartGrowthFollowsThePressureNow() {
+TEST(StartGrowthFollowsThePressureNow) {
   for (const MemoryPressure pressure : {MemoryPressure::Warning, MemoryPressure::Normal}) {
     Fixture fixture(host(32 * kGiB, MemoryPressure::Normal, {at(100.0, 32 * kGiB, pressure)}));
     FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 5, 2);
@@ -2821,114 +2820,7 @@ void testStartGrowthFollowsThePressureNow() {
 
 } // namespace
 
-std::span<const test::TestCase> ledgerTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testAStartExchangePaysForOneRetryBesideTheLanes", testAStartExchangePaysForOneRetryBesideTheLanes},
-      {"testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing",
-       testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing},
-      {"testAccountsSumToCharged", testAccountsSumToCharged},
-      {"testSnapshotRendersEveryAccount", testSnapshotRendersEveryAccount},
-      {"testWaitingClaimHoldsRoomForItsRank", testWaitingClaimHoldsRoomForItsRank},
-      {"testShortClaimHoldsNothing", testShortClaimHoldsNothing},
-      {"testARefusalInsideATakeLeavesTheClaims", testARefusalInsideATakeLeavesTheClaims},
-      {"testNestedScopesRestore", testNestedScopesRestore},
-      {"testClaimIdsNeverRepeat", testClaimIdsNeverRepeat},
-      {"testHeldPagesFollowRank", testHeldPagesFollowRank},
-      {"testWaitingBytesHoldPagesOfEachForm", testWaitingBytesHoldPagesOfEachForm},
-      {"testAMetNeedKeepsTheWaitAShortOneEndsIt", testAMetNeedKeepsTheWaitAShortOneEndsIt},
-      {"testOneHostRule", testOneHostRule},
-      {"testTheHostJudgesWhatALaneNeedsAsItsGrowth", testTheHostJudgesWhatALaneNeedsAsItsGrowth},
-      {"testWhatALaneNeedsIsMetInPlaceBeforeTheHost", testWhatALaneNeedsIsMetInPlaceBeforeTheHost},
-      {"testEveryHostPassGivesBackIdleBuffers", testEveryHostPassGivesBackIdleBuffers},
-      {"testACriticalPassThatFindsNothingIsShortWhileMemoryLands",
-       testACriticalPassThatFindsNothingIsShortWhileMemoryLands},
-      {"testDeficitCountsHostRefusedClaimsNotAnIdleMargin", testDeficitCountsHostRefusedClaimsNotAnIdleMargin},
-      {"testAHostRefusedStartIsAdmittedWithinTwoPasses", testAHostRefusedStartIsAdmittedWithinTwoPasses},
-      {"testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor", testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor},
-      {"testSourceOrderIsKeptWithinASource", testSourceOrderIsKeptWithinASource},
-      {"testUnitsKeyedByTheirPlaceAreTakenAsChosen", testUnitsKeyedByTheirPlaceAreTakenAsChosen},
-      {"testThePoolsAndWritesEachClaimTakes", testThePoolsAndWritesEachClaimTakes},
-      {"testAFloorClaimTakesNothing", testAFloorClaimTakesNothing},
-      {"testTakeRightsTable", testTakeRightsTable},
-      {"testAHostRefusedNeedTakesOnlyWhatFreesNow", testAHostRefusedNeedTakesOnlyWhatFreesNow},
-      {"testRoomHeldForHigherRanksMakesAWait", testRoomHeldForHigherRanksMakesAWait},
-      {"testUnitsHeldForHigherRanksMakeAWait", testUnitsHeldForHigherRanksMakeAWait},
-      {"testPagesHeldForHigherRanksMakeAWait", testPagesHeldForHigherRanksMakeAWait},
-      {"testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts", testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts},
-      {"testLandingThenVictimsThenOwed", testLandingThenVictimsThenOwed},
-      {"testImmediateSkipsLandings", testImmediateSkipsLandings},
-      {"testImmediateTakesAWriteThatFreesNowAfterRebuiltPools", testImmediateTakesAWriteThatFreesNowAfterRebuiltPools},
-      {"testLandingCountsBeforeVictimsInPart", testLandingCountsBeforeVictimsInPart},
-      {"testStateBuffersCountBeyondThoseThePoolKeeps", testStateBuffersCountBeyondThoseThePoolKeeps},
-      {"testStateBuffersMeetANeedOfBytes", testStateBuffersMeetANeedOfBytes},
-      {"testTheBuffersALaneStartsFromGoLast", testTheBuffersALaneStartsFromGoLast},
-      {"testIdleBuffersThatCoverARefusalTakeNothingInPlace", testIdleBuffersThatCoverARefusalTakeNothingInPlace},
-      {"testHostRefusedNeedIsMetInPlaceFirst", testHostRefusedNeedIsMetInPlaceFirst},
-      {"testAnExemptRetryPassesTheHostWithEachReservation", testAnExemptRetryPassesTheHostWithEachReservation},
-      {"testZeroCostUnsizedUnitsGoFirst", testZeroCostUnsizedUnitsGoFirst},
-      {"testTheHostClaimCountsTheIdleBuffersInItsTarget", testTheHostClaimCountsTheIdleBuffersInItsTarget},
-      {"testAClaimThatTakesNoUnitsTakesNone", testAClaimThatTakesNoUnitsTakesNone},
-      {"testAClaimThatTakesNoUnitsCountsNone", testAClaimThatTakesNoUnitsCountsNone},
-      {"testAvailableTakesNothing", testAvailableTakesNothing},
-      {"testCountsStopAtTheLack", testCountsStopAtTheLack},
-      {"testAvailableCountsWhatLandsForAClaimThatCanWait", testAvailableCountsWhatLandsForAClaimThatCanWait},
-      {"testGrowthRetakesFreeRoomBeyondLaneDemand", testGrowthRetakesFreeRoomBeyondLaneDemand},
-      {"testGrowthTakesIdleCacheAfterABurst", testGrowthTakesIdleCacheAfterABurst},
-      {"testAPoolGivesBackWhatItHoldsAboveItsCap", testAPoolGivesBackWhatItHoldsAboveItsCap},
-      {"testCriticalTakesTheMarginASettledSecondInTheOrder", testCriticalTakesTheMarginASettledSecondInTheOrder},
-      {"testCriticalTakesWhatItFindsWhateverLands", testCriticalTakesWhatItFindsWhateverLands},
-      {"testWarningWithoutADeficitTakesNothing", testWarningWithoutADeficitTakesNothing},
-      {"testDeficitNetOfReturning", testDeficitNetOfReturning},
-      {"testMissingTelemetryGivesNoCacheBack", testMissingTelemetryGivesNoCacheBack},
-      {"testRerunWhileTheDeficitWaitsOnLandings", testRerunWhileTheDeficitWaitsOnLandings},
-      {"testTheHostClaimTakesTheDeficitBeyondWhatLands", testTheHostClaimTakesTheDeficitBeyondWhatLands},
-      {"testAHostPassWaitingOnLandingsRunsOncePerSettle", testAHostPassWaitingOnLandingsRunsOncePerSettle},
-      {"testAWarningDeficitTakesNoPoolUnit", testAWarningDeficitTakesNoPoolUnit},
-      {"testTheHostTakesNoStoreUnitShortOfCritical", testTheHostTakesNoStoreUnitShortOfCritical},
-      {"testAPoolDoesNotGrowWhileAClaimWaits", testAPoolDoesNotGrowWhileAClaimWaits},
-      {"testOnlyARequestsWaitingClaimHoldsFreeRoom", testOnlyARequestsWaitingClaimHoldsFreeRoom},
-      {"testAClaimLacksTheRoomHeldAboveIt", testAClaimLacksTheRoomHeldAboveIt},
-      {"testANeedMetInPlaceLacksNoHeldBytes", testANeedMetInPlaceLacksNoHeldBytes},
-      {"testShortStartRegrowsWhenTheHostFrees", testShortStartRegrowsWhenTheHostFrees},
-      {"testALoneConvertedLaneWaitsForItsOwnCopies", testALoneConvertedLaneWaitsForItsOwnCopies},
-      {"testARetryAfterItsConversionTakesNothingElse", testARetryAfterItsConversionTakesNothingElse},
-      {"testOneConversionDoesNotStallTheStore", testOneConversionDoesNotStallTheStore},
-      {"testCopiesAheadOnlyAfterDemandReachedUncopiedCache", testCopiesAheadOnlyAfterDemandReachedUncopiedCache},
-      {"testAShortfallTakesAtMostOneUnitBeyondIt", testAShortfallTakesAtMostOneUnitBeyondIt},
-      {"testALaggingHostReadingTakesNoSecondRelease", testALaggingHostReadingTakesNoSecondRelease},
-      {"testPoolFloorBoundsEveryTake", testPoolFloorBoundsEveryTake},
-      {"testAStartLogsTheHostRefusal", testAStartLogsTheHostRefusal},
-      {"testEachDecisionLogsOneLine", testEachDecisionLogsOneLine},
-      {"testARequestMetFromCacheLogsNothing", testARequestMetFromCacheLogsNothing},
-      {"testAGrantOfOtherMemoryKeepsAKvNeedsLines", testAGrantOfOtherMemoryKeepsAKvNeedsLines},
-      {"testAKvGrantEndsTheKvNeedsLoggedWait", testAKvGrantEndsTheKvNeedsLoggedWait},
-      {"testAGrantEndsALoggedWait", testAGrantEndsALoggedWait},
-      {"testABriefWaitLogsNothing", testABriefWaitLogsNothing},
-      {"testAMetRefusedAgainLogsOnce", testAMetRefusedAgainLogsOnce},
-      {"testARetryBackToALoggedOutcomeLogsNothing", testARetryBackToALoggedOutcomeLogsNothing},
-      {"testAHostExemptionLogsMetPastTheHost", testAHostExemptionLogsMetPastTheHost},
-      {"testTheOrderTakesCacheThenRebuiltPoolsThenReleasesThenTheStore",
-       testTheOrderTakesCacheThenRebuiltPoolsThenReleasesThenTheStore},
-      {"testUnitsThatCountOnePageTwiceOvercount", testUnitsThatCountOnePageTwiceOvercount},
-      {"testAStartsCountOfAStateWhoseBufferItTakesIsMet", testAStartsCountOfAStateWhoseBufferItTakesIsMet},
-      {"testAStartsTakeOfABufferItWouldTakeCreditsNothing", testAStartsTakeOfABufferItWouldTakeCreditsNothing},
-      {"testGrowthCountsWhatTheHostDoesNotShowYet", testGrowthCountsWhatTheHostDoesNotShowYet},
-      {"testAChangeTheHostDoesNotShowCountsBesideOneItShows", testAChangeTheHostDoesNotShowCountsBesideOneItShows},
-      {"testGrowthLeavesTheHostWhatTheLanesGrowInto", testGrowthLeavesTheHostWhatTheLanesGrowInto},
-      {"testLentUnitsGoBeforeTheCacheAndReturnFromFreeRoom", testLentUnitsGoBeforeTheCacheAndReturnFromFreeRoom},
-      {"testRequestsMetFromCacheLeaveRegrowthQuiet", testRequestsMetFromCacheLeaveRegrowthQuiet},
-      {"testWarningRegrowsOnlyWhatTheCacheFunds", testWarningRegrowsOnlyWhatTheCacheFunds},
-      {"testWarningRegrowsAUnitTheCacheFundsBeyondTheLack", testWarningRegrowsAUnitTheCacheFundsBeyondTheLack},
-      {"testABytesNeedBesideBuffersNoStateGivesFreesTheirBytes",
-       testABytesNeedBesideBuffersNoStateGivesFreesTheirBytes},
-      {"testABufferNoStateHoldsReachesNoCachedState", testABufferNoStateHoldsReachesNoCachedState},
-      {"testStartGrowthFollowsThePressureNow", testStartGrowthFollowsThePressureNow},
-  };
-  return kTests;
-}
-
 // memory-ledger [--list] [--filter ...]
 int main(int argc, char **argv) {
-  const test::TestGroup groups[] = {{"ledger", ledgerTests()}};
-  return test::runTests("memory-ledger", groups, argc, argv, [] { test::metalStatistics() = {}; });
+  return test::runTests("memory-ledger", argc, argv, [] { test::metalStatistics() = {}; });
 }

@@ -71,12 +71,19 @@ struct SectionSource final {
   uint64_t first = 0, rows = 0; // rows 0: all from `first`
   // Takes column window `window` of `windows` equal ones.
   uint32_t windows = 1, window = 0;
-  // reversed: a transposed tensor's rows, last first; widened: BF16 read as F32; centered: w stored for 1 + w.
-  bool transposed = false, reversed = false, widened = false, centered = false;
+  // Of the rows it takes, before a transposition.
+  gguf::RowOrder order{};
+  // widened: BF16 read as F32; centered: w stored for 1 + w; decay: A_log stored for -exp(A_log).
+  bool transposed = false, widened = false, centered = false, decay = false;
+  // x stored for offset + factor * sigmoid(x).
+  struct Logistic final {
+    double offset, factor;
+  };
+  std::optional<Logistic> logistic{};
   // Every weight of a norm that the checkpoint leaves to its model's code.
   std::optional<float> value{};
 };
-// The sources of a section, gathered in order: gate, up and down for routed experts, else usually one.
+// The sources of a section, gathered in order: gate, if there is one, up and down for routed experts, else usually one.
 using SectionSources = std::function<std::vector<SectionSource>(const gguf::Section &)>;
 
 // For a family that lists its own sections. The checkpoint must outlive the images.

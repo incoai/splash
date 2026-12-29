@@ -538,7 +538,6 @@ void Engine::deferWait(Request &active) {
     kept.diskQuota = active.resourceWait.diskQuota;
     kept.pendingSinceMilliseconds = active.resourceWait.pendingSinceMilliseconds;
     kept.holdEnded = active.resourceWait.holdEnded;
-    kept.admittedBefore = active.resourceWait.admittedBefore;
   }
   active.resourceWait = kept;
   // Its claim holds no room from here on, so that the starts tried after it in this pass may take that room.

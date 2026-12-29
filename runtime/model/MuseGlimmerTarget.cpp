@@ -17,7 +17,7 @@ MuseGlimmerTarget::MuseGlimmerTarget(const MuseGlimmerWeights &weights, const Qw
                 "the layout states the attention its target's layers run");
   requireLayers(weights.layers.size(), weights.layers.size());
   requireSharedAttention();
-  requireDraftRows(false, false);
+  requireDraftRows(DraftReads::LayerOutputs, false);
 }
 
 std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGraph &graph,

@@ -30,8 +30,7 @@ class TokenConstraintTest(unittest.TestCase):
         tokenizer, guidance = grammar_tokenizers()
         cls.tokenizer = tokenizer
 
-        # What an engine whose vocabulary is the tokenizer's, which stops at
-        # <eos>, announces, with the mask rows of a draft of eight.
+        # What an engine of the tokenizer's vocabulary announces.
         cls.ready = wire.ReadyEvent(
             4, 4096, False, guidance.vocab_size, 9, (tokenizer.token_to_id("<eos>"),)
         )
@@ -39,8 +38,7 @@ class TokenConstraintTest(unittest.TestCase):
         cls.matcher = LLMatcher(
             guidance, '%llguidance {}\nstart: "ab" | "ac"\n', log_level=0
         )
-        # A grammar whose paths branch: after "x", "ab" then any "c"s, or
-        # "b" then "d" or "e"; "!" ends it.
+        # After "x", "ab" then any "c"s, or "b" then "d" or "e"; "!" ends it.
         cls.branching = LLMatcher(
             guidance,
             '%llguidance {}\nstart: "x" ("ab" "c"* | "b" ("d" | "e")) "!"\n',
@@ -135,15 +133,13 @@ class TokenConstraintTest(unittest.TestCase):
         self.assertEqual(self.rows(constraint.masks((), ())[0]), [[x]])
 
     def test_tree_masks_match_a_matcher_copy_per_path(self):
-        """The state after the path's tokens up to the first rejected; no forced token
-        past a rejection or before the anchor."""
+        """The state after the path's tokens up to the first rejected."""
         generator = random.Random(1114)
         vocabulary = self.ready.vocabulary_size
         bitmask = allocate_token_bitmask(1, vocabulary)
 
         def reference(path):
-            """The mask after the path's tokens up to the first rejected, and the tokens
-            forced after the whole path."""
+            """The mask after the path's tokens, and those forced after it."""
             matcher = self.json.deep_copy()
             reached = True
             for token in path:
@@ -177,8 +173,7 @@ class TokenConstraintTest(unittest.TestCase):
                 tokens.append(token)
                 parents.append(parent)
                 paths.append([*path, token])
-            # Children in any order after their parents, as well as in
-            # preorder.
+            # Children in any order after their parents, as well as in preorder.
             with self.subTest(trial=trial):
                 masks, forced = constraint.masks(tuple(tokens), tuple(parents))
                 masks = np.frombuffer(masks, dtype=np.int32).reshape(-1, self.width)
@@ -200,8 +195,7 @@ class TokenConstraintTest(unittest.TestCase):
                 )
 
     def test_rows_carry_the_tokens_their_grammar_forces(self):
-        """As pairs of a row and a token: "abc!" once "xa" begins it, nothing after a
-        free choice, a rejected token or before the anchor."""
+        """As pairs of a row and a token: "abc!" once "xa" begins it."""
         x, a, b, c, d, z, bang = map(self.tokenizer.token_to_id, "xabcdz!")
         guidance = grammar_tokenizers()[1]
         matcher = LLMatcher(
@@ -213,8 +207,7 @@ class TokenConstraintTest(unittest.TestCase):
         self.assertEqual(forced, (2, b, 2, c, 2, bang, 3, c, 3, bang, 5, d, 5, bang))
 
     def test_forced_tokens_fit_the_response_the_engine_takes(self):
-        """As many tokens as a request simulates after each row: 144 words for 8, where
-        an unbounded run of 40 forced tokens would send 576."""
+        """As many tokens as a request simulates after each row: 144 words for 8."""
         run = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN!"
         guidance = grammar_tokenizers()[1]
         matcher = LLMatcher(
@@ -236,8 +229,7 @@ class TokenConstraintTest(unittest.TestCase):
         )
 
     def test_masks_walk_forward_without_advancing_the_committed_matcher(self):
-        """No matcher takes a token back (masks()): the walk goes forward on
-        copies of the committed matcher, which moves only by commits."""
+        """The walk goes forward on copies of the committed matcher."""
 
         class ForwardOnly:
             """A matcher, and every copy of it, refusing to roll back."""
@@ -263,8 +255,7 @@ class TokenConstraintTest(unittest.TestCase):
         self.assertEqual(self.rows(constraint.masks((), ())[0]), rows[1:2])
 
     def test_the_next_row_0_is_the_committed_path_s_mask(self):
-        """LLGuidance keeps its last mask by lexer state and row index alone, which
-        "[[1,2],[3" and "[[1],[2,3" share: after a rollback one can get the other's."""
+        """LLGuidance keeps its last mask by a key two paths can share."""
         guidance = grammar_tokenizers()[1]
         schema = {
             "type": "array",
@@ -293,8 +284,7 @@ class TokenConstraintTest(unittest.TestCase):
         paths = ["[[", *("[[" + "1" + retained[:depth] for depth in range(7))]
         paths += ["[[1" + other[: depth + 1] for depth in range(6)]
         self.assertEqual(rows, [fresh(path) for path in paths])
-        # The retained branch's last row admits ",", which the target draws
-        # as its anchor.
+        # The last row admits ",", which the target draws as its anchor.
         comma = tokens(",")[0]
         self.assertIn(comma, rows[7])
         constraint.commit(tokens("1" + retained))
