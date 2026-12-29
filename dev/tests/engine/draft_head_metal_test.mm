@@ -276,15 +276,27 @@ void lanesProposeFromTheirOwnVocabularies(MetalBackend &backend, const ops::Exec
     requireAsAlone(backend, plans, draft, lanes);
   }
   std::vector<Lane> lanes = lanesOf(8);
-  for (const bool wider : {false, true}) {
-    if (wider) lanes[3] = laneOf(3, kWholeText);
+  const auto check = [&](size_t lastHead) {
     const Proposals step = run(backend, plans, draft, lanes);
     for (const size_t past : {size_t{1}, size_t{2}}) {
       const ops::Projection head = headOf(backend, draft, past);
-      require(wider ? runsRows(backend, plans, step.graph, head, kPositions) : headDispatches(step.graph, head).empty(),
-              "a step does not run the head's rows past the narrower subset for the lanes that leave it alone");
+      require(past <= lastHead ? runsRows(backend, plans, step.graph, head, kPositions)
+                               : headDispatches(step.graph, head).empty(),
+              "unexpected draft head dispatch for block " + std::to_string(past) +
+                  " with lane 3 ending at block " + std::to_string(lastHead));
     }
-  }
+  };
+  check(0);
+  auto &tokens = lanes[3].tokens;
+  tokens.back() = kSubsetText;
+  check(1);
+  tokens.push_back(kWholeText);
+  check(2);
+  // The anchor counts toward the window. Keep the wide token just inside, then move it one position out.
+  tokens.insert(tokens.end(), model::DFlashDraft::kVocabularyWindow - 1, 5);
+  check(2);
+  tokens.push_back(5);
+  check(0);
 }
 
 } // namespace
