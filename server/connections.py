@@ -58,24 +58,27 @@ class HttpAdmission:
 
 
 def _ready(connection):
-    """Whether a peek shows a whole request head, a closed client or HEAD_WAIT_BYTES."""
+    """What a peek makes of a connection: SERVING with a whole request head or a closed
+    client, READING where a thread must read on, None while it waits."""
     try:
         sent = connection.recv(HEAD_WAIT_BYTES, socket.MSG_PEEK | socket.MSG_DONTWAIT)
     except BlockingIOError:
-        return False
+        return None
     except OSError:
         # Reset, or closed once it gave its slot away.
-        return True
-    if not sent or len(sent) == HEAD_WAIT_BYTES:
-        return True
+        return ConnectionSlots.SERVING
+    if not sent or b"\n\n" in sent or b"\n\r\n" in sent:
+        return ConnectionSlots.SERVING
+    if len(sent) == HEAD_WAIT_BYTES:
+        return ConnectionSlots.READING
     line, newline, _ = sent.partition(b"\n")
     if not newline:
-        return False
+        return None
     words = str(line, "iso-8859-1").split()
     version = _HEADER_VERSION.fullmatch(words[-1]) if len(words) == 3 else None
     if version is None or (int(version[1]), int(version[2])) >= (2, 0):
-        return True
-    return b"\n\n" in sent or b"\n\r\n" in sent
+        return ConnectionSlots.READING
+    return None
 
 
 def _drain(connection):
@@ -229,8 +232,8 @@ class WaitingConnections:
                 return
             for connection, address, deadline in given:
                 descriptor = connection.fileno()
-                if _ready(connection):
-                    self._serve(events, connection, address)
+                if state := _ready(connection):
+                    self._serve(events, connection, address, state)
                 else:
                     waiting[descriptor] = [connection, address, deadline]
                     _watch(events, descriptor, watch)
@@ -261,9 +264,12 @@ class WaitingConnections:
                         pass
                 elif descriptor in waiting:
                     connection, address, _ = waiting[descriptor]
-                    if event.flags & select.KQ_EV_EOF or _ready(connection):
+                    state = _ready(connection)
+                    if event.flags & select.KQ_EV_EOF:
+                        state = ConnectionSlots.SERVING
+                    if state:
                         del waiting[descriptor]
-                        self._serve(events, connection, address, descriptor)
+                        self._serve(events, connection, address, state, descriptor)
                 elif descriptor in lingering:
                     connection, _ = lingering[descriptor]
                     if not _drain(connection):
@@ -280,9 +286,9 @@ class WaitingConnections:
                     del lingering[descriptor]
                     _close_at_once(connection)
 
-    def _serve(self, events, connection, address, watched=None):
+    def _serve(self, events, connection, address, state, watched=None):
         """Dispatch a ready connection unless it has given its slot away."""
-        if not self.slots.arrived(connection):
+        if not self.slots.arrived(connection, state):
             return
         if watched is not None:
             _watch(events, watched, select.KQ_EV_DELETE)
@@ -291,9 +297,11 @@ class WaitingConnections:
 
 class ConnectionSlots:
     """At most `capacity` connections, each served once its request's head arrives; the
-    longest awaiting its head or draining a refused upload gives way to a new one."""
+    longest whose head is not whole or that drains a refused upload gives way to a new one."""
 
     WAITING = "waiting for its request"
+    # A thread reads the rest of its request's head.
+    READING = "reading its request"
     SERVING = "serving"
     DRAINING = "draining"
 
@@ -318,18 +326,23 @@ class ConnectionSlots:
                     (
                         held
                         for held, state in self.holders.items()
-                        if state == self.DRAINING
-                        or (state == self.WAITING and not _ready(held))
+                        if state in (self.READING, self.DRAINING)
+                        or (state == self.WAITING and _ready(held) != self.SERVING)
                     ),
                     None,
                 )
                 if giving_way is None:
                     return False
-                if self.holders.pop(giving_way) == self.WAITING:
+                state = self.holders.pop(giving_way)
+                if state == self.WAITING:
                     self.refuse(giving_way)
                 else:
                     # Release takes the lock before a close: still its descriptor.
                     try:
+                        if state == self.READING:
+                            giving_way.send(
+                                CONNECTION_OVERLOADED_RESPONSE, socket.MSG_DONTWAIT
+                            )
                         giving_way.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
@@ -346,12 +359,12 @@ class ConnectionSlots:
             pass
         self.waiting.close(connection)
 
-    def arrived(self, connection):
-        """Keep the slot until release; False once it has been given away."""
+    def arrived(self, connection, state=SERVING):
+        """Keep the slot, until release once SERVING; False once it has been given away."""
         with self.lock:
             if connection not in self.holders:
                 return False
-            self.holders[connection] = self.SERVING
+            self.holders[connection] = state
             return True
 
     def draining(self, connection):

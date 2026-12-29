@@ -16,11 +16,12 @@ struct MoeTrellisRotateParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t projection;     // the region whose signs it reads: 0 gate and up, 2 down
+  uint32_t tiles;          // MOE_TILES_*
   uint32_t routes_per_row;
   uint32_t source;         // MOE_TRELLIS_*
   uint32_t sums_offset;    // bytes from the output rows to their block sums
 };
-static_assert(sizeof(MoeTrellisRotateParams) == 36, "MoE trellis rotation parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeTrellisRotateParams) == 40, "MoE trellis rotation parameters are 40 bytes on both sides");
 
 // moe_trellis_pass_m<rows>: the experts' tensors over the rotated rows, gate and up into [grouped row][gate, then up].
 struct MoeTrellisPassParams {
@@ -31,11 +32,12 @@ struct MoeTrellisPassParams {
   uint32_t shared_code;  // and of the shared expert's
   uint32_t floor_slots;
   uint32_t chunk_slots;
+  uint32_t tiles;        // MOE_TILES_*
   uint32_t block;        // the input rotation's block
   uint32_t sums_offset;  // bytes from the input rows to their block sums
   uint32_t projection;   // 0 the gate and up, 2 the down
 };
-static_assert(sizeof(MoeTrellisPassParams) == 40, "MoE trellis pass parameters are 40 bytes on both sides");
+static_assert(sizeof(MoeTrellisPassParams) == 44, "MoE trellis pass parameters are 44 bytes on both sides");
 
 // The simdgroups that split K of each strip; on 32-row tiles one walks all of it.
 inline constexpr uint32_t moe_trellis_parts(uint32_t tile_rows, bool staged) {

@@ -8,12 +8,23 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace splash::test {
+
+// `count` consecutive tokens from `first` on, and a prompt of `pages` pages of them and one token more.
+inline std::vector<uint32_t> tokensFrom(uint32_t first, size_t count) {
+  std::vector<uint32_t> tokens(count);
+  std::iota(tokens.begin(), tokens.end(), first);
+  return tokens;
+}
+inline std::vector<uint32_t> promptOf(uint32_t first, uint32_t pages) {
+  return tokensFrom(first, pages * engine::KvCache::pageTokens + 1);
+}
 
 // Publishes the request's committed blocks and returns the deepest one, 0
 // while no block is complete.
@@ -65,6 +76,14 @@ inline engine::FreeResult takeFirst(engine::Cache &cache, const engine::ClaimSpe
   const engine::VictimQuery query = test::query(spec, need);
   const std::optional<engine::Victim> unit = cache.peek(query, nullptr);
   return unit ? cache.take(query, *unit) : engine::FreeResult{};
+}
+
+// Every unit the cache offers the query, in order.
+inline std::vector<engine::Victim> offered(const engine::Cache &cache, const engine::VictimQuery &query) {
+  std::vector<engine::Victim> units;
+  for (std::optional<engine::Victim> unit = cache.peek(query, nullptr); unit; unit = cache.peek(query, &*unit))
+    units.push_back(*unit);
+  return units;
 }
 
 // As the engine tells its ledger what the cache's transfers return.

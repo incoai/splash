@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "engine/KvCache.hpp"
 #include "TestKvPool.hpp"
+#include "TestRegistry.hpp"
 
 #include <array>
 #include <algorithm>
@@ -16,6 +17,8 @@ using namespace splash::engine;
 
 namespace {
 
+constexpr std::string_view testArea = "kv-page-cache";
+
 using splash::test::rejects;
 using splash::test::require;
 
@@ -30,7 +33,7 @@ std::optional<CacheEvictionCandidate> oldestLeaf(const KvCache &cache, uint64_t 
   return cache.leafCandidate({.dead = true}, after);
 }
 
-void testImageIdentityKeysBlocks() {
+TEST(ImageIdentityKeysBlocks) {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -90,7 +93,7 @@ void testImageIdentityKeysBlocks() {
 }
 
 // A later process must find what an earlier one recorded: a change to blockIdentity bumps kPersistentCacheFormat.
-void testBlockIdentitiesArePinned() {
+TEST(BlockIdentitiesArePinned) {
   const CacheSalt salt{0x0123456789abcdefULL, 0xfedcba9876543210ULL};
   // Two images in the first block, the second through the third.
   const std::array<ImageSpan, 2> images{
@@ -112,7 +115,7 @@ void testBlockIdentitiesArePinned() {
   std::cout << "KV block identities pinned ok\n";
 }
 
-void testExactChainedBlocksAndPhysicalOwnership() {
+TEST(ExactChainedBlocksAndPhysicalOwnership) {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -185,7 +188,7 @@ void testExactChainedBlocksAndPhysicalOwnership() {
           "page cache erase leaked physical references");
 }
 
-void testErasedLeafParentInheritsRecency() {
+TEST(ErasedLeafParentInheritsRecency) {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -225,7 +228,7 @@ void testErasedLeafParentInheritsRecency() {
           "recency test leaked physical references");
 }
 
-void testInputValidation() {
+TEST(InputValidation) {
   test::TestKvStorage storage(2, 100, 1);
   KvPool pool(storage, 2);
   CacheRecency recency;
@@ -254,7 +257,7 @@ void testInputValidation() {
           "a second KV cache on one pool was accepted");
 }
 
-void testCandidateOrderThroughChurn() {
+TEST(CandidateOrderThroughChurn) {
   constexpr uint32_t count = 256;
   test::TestKvStorage storage(count, 100, 1);
   KvPool pool(storage, count);
@@ -342,7 +345,7 @@ void testCandidateOrderThroughChurn() {
 }
 
 // subtree() returns every block below a block, parents first, or nothing while one of them is in use.
-void testSubtreeThroughChurn() {
+TEST(SubtreeThroughChurn) {
   constexpr uint32_t steps = 1000;
   test::TestKvStorage storage(steps, 100, 1);
   KvPool pool(storage, steps);
@@ -427,7 +430,7 @@ struct FakeSlot final : engine::KvDiskSlot {
 };
 
 // A window leaves the order during its transfer, and is a redundant disk copy after its write and last pin.
-void testWindowWriteOrders() {
+TEST(WindowWriteOrders) {
   struct WindowSlot final : KvDiskSlot {
     uint64_t bytes() const noexcept override { return 200; }
     uint64_t bytes(kv::Component part) const noexcept override { return presence(part) == Presence::None ? 0 : 100; }
@@ -473,7 +476,7 @@ void testWindowWriteOrders() {
 }
 
 // A unit may be written once no lane holds it, though one holds the base page; a compaction that moves both is no release.
-void testAUnitIsWrittenOnceNoLaneHoldsIt() {
+TEST(AUnitIsWrittenOnceNoLaneHoldsIt) {
   test::TestKvStorage storage(16, 100, 8);
   KvPool pool(storage, 16);
   CacheRecency recency;
@@ -501,7 +504,7 @@ void testAUnitIsWrittenOnceNoLaneHoldsIt() {
 }
 
 // Changes at and below an active page must survive until its last holder lets go, in either order.
-void testActivePageRestoresTheLatestReasons() {
+TEST(ActivePageRestoresTheLatestReasons) {
   using Keep = KvCache::Keep;
   constexpr auto busy = KvCache::keepBit(Keep::Busy), writer = KvCache::keepBit(Keep::Writer),
                  uncopied = KvCache::keepBit(Keep::Uncopied);
@@ -551,7 +554,7 @@ void testActivePageRestoresTheLatestReasons() {
   }
 }
 
-void testPageReachFollowsItsRule() {
+TEST(PageReachFollowsItsRule) {
   using Keep = KvCache::Keep;
   constexpr uint32_t count = 48;
   test::TestKvStorage storage(count, 100, 1);
@@ -812,7 +815,7 @@ void testPageReachFollowsItsRule() {
   std::cout << "pageReach follows its rule: " << checks << " counts\n";
 }
 
-void testDiskTierTransitions() {
+TEST(DiskTierTransitions) {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -906,7 +909,7 @@ void testDiskTierTransitions() {
 }
 
 // A poisoned block leaves with its last user, taking a poisoned parent once its subtree is gone.
-void testDiskOnlyAdoptionAndPoison() {
+TEST(DiskOnlyAdoptionAndPoison) {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -961,7 +964,7 @@ void testDiskOnlyAdoptionAndPoison() {
           "a poisoned parent outlived its subtree");
 }
 
-void testMatchableExcludesPoisonedBlocks() {
+TEST(MatchableExcludesPoisonedBlocks) {
   test::TestKvStorage storage(8, 100, 1);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -986,7 +989,7 @@ void testMatchableExcludesPoisonedBlocks() {
 
 
 // Neither RAM reclaim nor quota takes a held block or its copy; without a spill policy nothing is held.
-void testRequestsHoldTheirBlocks() {
+TEST(RequestsHoldTheirBlocks) {
   for (const bool spill : {true, false}) {
     test::TestKvStorage storage(8, 100, 1, 10);
     KvPool pool(storage, 8);
@@ -1023,7 +1026,7 @@ void testRequestsHoldTheirBlocks() {
 }
 
 // Quota takes the copy only with the block; back on a Full page the copy is redundant again.
-void testSpilledBlocksTakeTheirPagesForm() {
+TEST(SpilledBlocksTakeTheirPagesForm) {
   test::TestKvStorage storage(16, 100, 4, 10);
   KvPool pool(storage, 4);
   CacheRecency recency;
@@ -1071,7 +1074,7 @@ void countRamState(KvCache &cache, uint64_t block, bool added, const KvCache::Ta
   }
 }
 
-void testStateTailsCountOnBoundedWindows() {
+TEST(StateTailsCountOnBoundedWindows) {
   test::TestKvStorage storage(32, 100, 4);
   KvPool pool(storage, 4);
   CacheRecency recency;
@@ -1128,7 +1131,7 @@ void testStateTailsCountOnBoundedWindows() {
 }
 
 // A transfer keeps a unit past its last pin until it ends.
-void testWindowUnitsLiveWhileATailHoldsThem() {
+TEST(WindowUnitsLiveWhileATailHoldsThem) {
   test::TestKvStorage storage(64, 100, 4);
   KvPool pool(storage, 4);
   CacheRecency recency;
@@ -1191,7 +1194,7 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
 }
 
 // A writer moves onto its block's page while a write reads it, and keeps its own while a restore fills it.
-void testWritersAndTheContentOfABlock() {
+TEST(WritersAndTheContentOfABlock) {
   for (const bool spill : {true, false}) {
     test::TestKvStorage storage(8, 100, 1, 10);
     KvPool pool(storage, 8);
@@ -1240,7 +1243,7 @@ void testWritersAndTheContentOfABlock() {
 }
 
 // A reader that outlives the block's last request, as a command's cut does, keeps the slot until it lets go.
-void testCopiesLeaveWithTheirBlocks() {
+TEST(CopiesLeaveWithTheirBlocks) {
   test::TestKvStorage storage(8, 100, 1, 10);
   KvPool pool(storage, 8);
   CacheRecency recency;
@@ -1276,32 +1279,4 @@ void testCopiesLeaveWithTheirBlocks() {
 }
 } // namespace
 
-int main() {
-  try {
-    testExactChainedBlocksAndPhysicalOwnership();
-    testImageIdentityKeysBlocks();
-    testBlockIdentitiesArePinned();
-    testErasedLeafParentInheritsRecency();
-    testInputValidation();
-    testCandidateOrderThroughChurn();
-    testSubtreeThroughChurn();
-    testDiskTierTransitions();
-    testActivePageRestoresTheLatestReasons();
-    testPageReachFollowsItsRule();
-    testDiskOnlyAdoptionAndPoison();
-    testMatchableExcludesPoisonedBlocks();
-    testRequestsHoldTheirBlocks();
-    testSpilledBlocksTakeTheirPagesForm();
-    testStateTailsCountOnBoundedWindows();
-    testWindowUnitsLiveWhileATailHoldsThem();
-    testWindowWriteOrders();
-    testAUnitIsWrittenOnceNoLaneHoldsIt();
-    testWritersAndTheContentOfABlock();
-    testCopiesLeaveWithTheirBlocks();
-    std::cout << "KV page cache tests passed\n";
-    return 0;
-  } catch (const std::exception &error) {
-    std::cerr << "KV page cache test failed: " << error.what() << '\n';
-    return 1;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("kv-page-cache", argc, argv); }

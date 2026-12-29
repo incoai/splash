@@ -68,10 +68,11 @@ class Normalization final {
 public:
   // Throws, naming `name`, unless both weights hold `width` bf16 columns.
   static void requireLayer(const LayerNormWeights &weights, uint32_t width, const std::string &name);
-  // (x - mean) / sqrt(variance + epsilon) * weight + bias of fp32 rows; Float32 output may be in place.
+  // (x - mean) / sqrt(variance + epsilon) * weight + bias; Float32 output of Float32 rows may be in place.
   static void addLayer(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                        const LayerNormWeights &weights, const metal::MetalBuffer &output, uint32_t width,
-                       uint32_t rows, float epsilon, FloatOutput outputElement = FloatOutput::BFloat16);
+                       uint32_t rows, float epsilon, FloatOutput outputElement = FloatOutput::BFloat16,
+                       FloatOutput inputElement = FloatOutput::Float32);
   // Also writes the consumer's `layout` table into `scratch` when it is not Plain, for bf16 output alone. Fp32 output
   // may be in place.
   static PreparedInput addRms(metal::CommandGraph &graph, NormRows input, const NormWeights &weight,
