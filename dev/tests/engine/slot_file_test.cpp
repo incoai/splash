@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -36,6 +37,8 @@
 
 // Fails the slot file's pwrite, which this binary defines.
 static std::atomic<int> failingWrites{0};
+// The file of the last one: the only way to a temporary file, which has no name.
+static std::atomic<int> writtenDescriptor{-1};
 
 extern "C" ssize_t pwrite(int descriptor, const void *data, size_t bytes, off_t offset) {
   if (const int error = failingWrites.load()) {
@@ -44,6 +47,7 @@ extern "C" ssize_t pwrite(int descriptor, const void *data, size_t bytes, off_t 
   }
   using Write = ssize_t (*)(int, const void *, size_t, off_t);
   static const auto next = reinterpret_cast<Write>(::dlsym(RTLD_NEXT, "pwrite"));
+  writtenDescriptor = descriptor;
   return next(descriptor, data, bytes, offset);
 }
 
@@ -70,8 +74,11 @@ extern "C" int fcntl(int descriptor, int command, ...) {
 
 using splash::AwakeClock;
 using splash::kHostPageBytes;
+using splash::model::applyCipher;
 using splash::model::DiskBudget;
 using splash::model::SlotFile;
+using splash::model::SlotKey;
+using splash::model::SlotNonce;
 using splash::model::SlotRecord;
 using splash::model::slotFileDamage;
 using splash::model::SsdReaders;
@@ -83,6 +90,7 @@ static_assert(SlotFile::slotBytesFor(1) == kHostPageBytes &&
 
 using splash::test::capturedStderr;
 using splash::test::dataBytes;
+using splash::test::flipByte;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -276,6 +284,27 @@ static void testCancelledDirectWrite() {
           "a cancelled write of aligned runs left its slot readable or closed the file");
 }
 
+// A read cancelled on its way stops there. One may end before the cancellation reaches it, so one of several will do.
+static void testCancelledReadStopsOnItsWay() {
+  constexpr size_t size = 32 << 20;
+  auto budget = std::make_shared<DiskBudget>(size);
+  SlotFile file(size, budget);
+  auto slot = file.acquire();
+  std::vector<std::byte> memory;
+  const auto span = placeSpans(memory, {{size, true}}).front();
+  require(file.write(slot, {span}, {})->wait(), "the slot of a read to cancel could not be written");
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    const uint64_t before = budget->readBytes();
+    auto read = file.read(slot, {span}, {});
+    while (budget->readBytes() == before && !read->ready())
+      std::this_thread::yield();
+    read->cancel();
+    if (!read->wait() && budget->readBytes() - before < size)
+      return;
+  }
+  require(false, "no cancelled read stopped before its end");
+}
+
 // A freed slot gives its blocks back: two files filling one quota in turn
 // occupy what the quota holds on disk, not twice it.
 static void testFreedSlotsReturnTheirBlocks() {
@@ -334,11 +363,12 @@ public:
   Directory(const Directory &) = delete;
   Directory &operator=(const Directory &) = delete;
 
+  static constexpr SlotKey kKey{std::byte{1}, std::byte{2}};
   [[nodiscard]] std::filesystem::path slots() const { return path_ / "slots"; }
   [[nodiscard]] std::filesystem::path records() const { return path_ / "records"; }
-  [[nodiscard]] SlotFile::Persistence persistence(std::string_view tag = "cache") const {
+  [[nodiscard]] SlotFile::Persistence persistence(std::string_view tag = "cache", const SlotKey &key = kKey) const {
     const auto bytes = std::as_bytes(std::span(tag));
-    return {slots(), records(), {bytes.begin(), bytes.end()}, sizeof(uint64_t)};
+    return {slots(), records(), key, {bytes.begin(), bytes.end()}, sizeof(uint64_t)};
   }
 
 private:
@@ -349,17 +379,6 @@ static std::vector<std::byte> labelOf(uint64_t value) {
   std::vector<std::byte> label(sizeof(value));
   std::memcpy(label.data(), &value, sizeof(value));
   return label;
-}
-
-// Flips one byte of a file in place, as damage after the fact would.
-static void flipByte(const std::filesystem::path &path, off_t offset) {
-  const int descriptor = ::open(path.c_str(), O_RDWR);
-  require(descriptor >= 0, "file to damage could not be opened");
-  std::byte value{};
-  require(::pread(descriptor, &value, 1, offset) == 1, "byte to damage could not be read");
-  value ^= std::byte{0xff};
-  require(::pwrite(descriptor, &value, 1, offset) == 1, "byte could not be damaged");
-  ::close(descriptor);
 }
 
 static uint64_t sizeOf(const std::filesystem::path &path) {
@@ -563,8 +582,8 @@ static void testAnAdoptedSlotsFirstBytesNeedTheSegmentsRoom() {
           "an adopted slot's first bytes were read without its segment's room, or not with it");
 }
 
-// A file written for another tag empties when it opens; so does a record
-// whose bytes changed, alone.
+// A file written for another tag empties when it opens, one under another key once nothing of it is adopted; a record
+// whose bytes changed goes alone.
 static void testForeignFilesAndDamagedRecordsAreDropped() {
   constexpr size_t size = kHostPageBytes;
   Directory directory;
@@ -586,6 +605,13 @@ static void testForeignFilesAndDamagedRecordsAreDropped() {
     SlotFile other(size, std::make_shared<DiskBudget>(4 * size), directory.persistence("two"));
     require(other.records().empty() && sizeOf(directory.slots()) == 0,
             "a file written for another tag was taken back");
+  }
+  fill("one", 2);
+  {
+    SlotFile other(size, std::make_shared<DiskBudget>(4 * size), directory.persistence("one", {std::byte{3}}));
+    require(other.records().empty(), "records under another key were taken back");
+    other.finishAdoption();
+    require(sizeOf(directory.slots()) == 0, "a file under another key was not emptied");
   }
   fill("one", 2);
   // The second record starts one record after the first, past the header.
@@ -1129,40 +1155,169 @@ static void testReadAtBesideTheWorker() {
   require(!wrong.load(), "a read beside the worker's writes and punches returned the wrong bytes");
 }
 
-// A one-segment file keeps version 1 records byte for byte (on-disk format).
-static void testOneSegmentKeepsVersionOneRecords() {
+// The records file, its one record deciphered past its nonce.
+static std::vector<std::byte> decipheredRecords(const Directory &directory) {
+  std::vector<std::byte> file = contentsOf(directory.records());
+  SlotNonce nonce;
+  std::memcpy(nonce.data(), file.data() + 4096, nonce.size());
+  const auto rest = std::span(file).subspan(4096 + nonce.size());
+  require(applyCipher(Directory::kKey, nonce, 0, rest, rest.data()), "a record could not be deciphered");
+  return file;
+}
+
+// The records file is `file`, a header, and slot 0's record. The two nonces, which are random, are taken as found; the
+// slot's deciphers its payload.
+static void requireRecord(const Directory &directory, std::vector<std::byte> file, std::span<const std::byte> payload,
+                          const std::vector<uint32_t> &checksums, uint64_t label) {
+  const std::vector<std::byte> found = decipheredRecords(directory);
+  const size_t sums = checksums.size() * sizeof(uint32_t);
+  file.resize(4096 + (48 + sums + 63) / 64 * 64);
+  std::copy_n(found.begin() + 4096, 12, file.begin() + 4096);
+  put(file, 4108, uint32_t{0x53524543});
+  std::copy_n(found.begin() + 4112, 12, file.begin() + 4112);
+  put(file, 4124, uint64_t{payload.size()});
+  std::memcpy(file.data() + 4132, checksums.data(), sums);
+  put(file, 4132 + sums, label);
+  put(file, 4140 + sums, splash::model::crc32c(std::span(file).subspan(4108, 32 + sums)));
+  require(found == file, "a records file is not laid out as its version says");
+  SlotNonce nonce;
+  std::memcpy(nonce.data(), found.data() + 4112, nonce.size());
+  std::vector<std::byte> slot = contentsOf(directory.slots());
+  require(applyCipher(Directory::kKey, nonce, 0, slot, slot.data()) &&
+              std::ranges::equal(payload, std::span(slot).first(payload.size())),
+          "a record's nonce does not decipher its slot");
+}
+
+// Counter mode as NIST SP 800-38A F.5.5 has it, whole or from any block on.
+static void testTheCipher() {
+  const auto bytesOf = [](std::string_view hex) {
+    std::vector<std::byte> bytes;
+    for (size_t at = 0; at < hex.size(); at += 2)
+      bytes.push_back(static_cast<std::byte>(std::stoi(std::string(hex.substr(at, 2)), nullptr, 16)));
+    return bytes;
+  };
+  SlotKey key;
+  SlotNonce nonce;
+  std::ranges::copy(bytesOf("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"), key.begin());
+  std::ranges::copy(bytesOf("f0f1f2f3f4f5f6f7f8f9fafb"), nonce.begin());
+  std::vector<std::byte> block = bytesOf("6bc1bee22e409f96e93d7e117393172a");
+  require(applyCipher(key, nonce, uint64_t{0xfcfdfeff} * 16, block, block.data()) &&
+              block == bytesOf("601ec313775789a5b7a7f504bbf3d228"),
+          "the cipher is not AES-256 in counter mode");
+  const std::vector<std::byte> plain = patterned(3 * 4096 + 100, 1);
+  std::vector<std::byte> whole(plain.size()), parts(plain.size());
+  require(applyCipher(key, nonce, 0, plain, whole.data()) && whole != plain, "a payload was not enciphered");
+  for (size_t at = 0; at < whole.size(); at += 4096)
+    require(applyCipher(key, nonce, at, std::span(whole).subspan(at, std::min<size_t>(4096, whole.size() - at)),
+                        parts.data() + at),
+            "a part was not deciphered");
+  require(parts == plain, "the parts of a payload do not decipher by themselves");
+}
+
+// Nothing of a payload, its padding, its label or its checksum is on the disk as it is, in a temporary file either,
+// and a payload written twice is not the same twice.
+static void testFilesHoldNothingPlain() {
+  constexpr size_t size = 3 * kHostPageBytes;
+  const std::vector<std::byte> payload = patterned(size - 100, 5);
+  const uint32_t checksum = splash::model::crc32c(payload);
+  const auto holds = [](const std::vector<std::byte> &file, std::span<const std::byte> bytes) {
+    return !std::ranges::search(file, bytes).empty();
+  };
+  const auto fill = [&](SlotFile &file) {
+    std::vector<std::shared_ptr<SlotFile::Slot>> kept{file.acquire(), file.acquire()};
+    for (const auto &slot : kept) {
+      require(file.write(slot, {payload}, {})->wait(), "a slot could not be written");
+      file.label(slot, labelOf(0x1122334455667788));
+    }
+    return kept;
+  };
+  const auto requireNothingPlain = [&](const std::vector<std::byte> &slots) {
+    require(slots.size() == 2 * size, "two slots do not fill their file");
+    for (size_t at = 0; at + 16 <= payload.size(); at += 1024)
+      require(!holds(slots, std::span(payload).subspan(at, 16)), "a payload is in its file as it is");
+    require(!holds(slots, std::vector<std::byte>(16)), "a payload's padding is in its file as it is");
+    require(!std::equal(slots.begin(), slots.begin() + 4096, slots.begin() + size), "two writes share a keystream");
+  };
+  {
+    SlotFile temporary(size, std::make_shared<DiskBudget>(2 * size));
+    const auto kept = fill(temporary);
+    std::vector<std::byte> slots(2 * size);
+    require(::pread(writtenDescriptor, slots.data(), slots.size(), 0) == static_cast<ssize_t>(slots.size()),
+            "a temporary file could not be read");
+    requireNothingPlain(slots);
+  }
+  Directory directory;
+  SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence());
+  file.finishAdoption();
+  const auto kept = fill(file);
+  require(file.synchronize()->wait(), "a persistent file did not synchronize");
+  requireNothingPlain(contentsOf(directory.slots()));
+  const std::vector<std::byte> records = contentsOf(directory.records());
+  require(!holds(records, labelOf(0x1122334455667788)) && !holds(records, std::as_bytes(std::span(&checksum, 1))),
+          "a label or a payload's checksum is in the records as it is");
+}
+
+// Each slot has a nonce of its own, so one that lies where another was fails its checksum.
+static void testSwappedSlotsAreMisses() {
+  constexpr size_t size = kHostPageBytes;
+  Directory directory;
+  const std::vector<std::byte> payload = patterned(size, 6);
+  {
+    SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence());
+    file.finishAdoption();
+    const std::vector<std::shared_ptr<SlotFile::Slot>> kept{file.acquire(), file.acquire()};
+    for (const auto &slot : kept) {
+      require(file.write(slot, {payload}, {})->wait(), "persistent write failed");
+      file.label(slot, labelOf(1));
+    }
+    require(file.synchronize()->wait(), "a persistent file did not synchronize");
+    file.seal();
+  }
+  std::vector<std::byte> slots = contentsOf(directory.slots());
+  std::ranges::rotate(slots, slots.begin() + size);
+  std::ofstream(directory.slots(), std::ios::binary).write(reinterpret_cast<const char *>(slots.data()), 2 * size);
+  SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence());
+  require(file.records().size() == 2, "the records of two written slots did not come back");
+  const std::vector<std::shared_ptr<SlotFile::Slot>> kept{file.adopt(file.records()[0]), file.adopt(file.records()[1])};
+  file.finishAdoption();
+  std::vector<std::byte> output(size);
+  static_cast<void>(capturedStderr([&] {
+    for (const auto &slot : kept)
+      require(!file.read(slot, {output}, {})->wait(), "a slot read back from another's place");
+  }));
+}
+
+// The record's bytes on disk, and a label written again under a nonce of its own.
+static void testRecordsOfOneSegment() {
   constexpr size_t size = kHostPageBytes;
   const std::vector<std::byte> payload = patterned(size - 100, 5);
   for (const SlotFile::Options &options : {SlotFile::Options{}, SlotFile::Options{.segments = {size - 100}}}) {
     Directory directory;
-    {
-      SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence("tag"), options);
-      file.finishAdoption();
-      auto slot = file.acquire();
-      require(file.write(slot, {payload}, {})->wait(), "persistent write failed");
+    SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence("tag"), options);
+    file.finishAdoption();
+    auto slot = file.acquire();
+    require(file.write(slot, {payload}, {})->wait(), "persistent write failed");
+    std::vector<std::byte> header(4096);
+    std::memcpy(header.data(), "SPLASHSF", 8);
+    put(header, 8, uint32_t{3});
+    put(header, 12, uint32_t{sizeof(uint64_t)});
+    put(header, 16, uint64_t{size});
+    put(header, 24, uint32_t{3});
+    std::memcpy(header.data() + 32, "tag", 3);
+    put(header, 28, splash::model::crc32c(std::span(header).first(35)));
+    std::vector<std::vector<std::byte>> nonces;
+    for (int written = 0; written < 2; ++written) {
       file.label(slot, labelOf(9));
       require(file.synchronize()->wait(), "a persistent file did not synchronize");
-      file.seal();
+      requireRecord(directory, header, payload, {splash::model::crc32c(payload)}, 9);
+      const std::vector<std::byte> records = contentsOf(directory.records());
+      nonces.emplace_back(records.begin() + 4096, records.begin() + 4108);
     }
-    std::vector<std::byte> expected(4096 + 64);
-    std::memcpy(expected.data(), "SPLASHSF", 8);
-    put(expected, 8, uint32_t{1});
-    put(expected, 12, uint32_t{sizeof(uint64_t)});
-    put(expected, 16, uint64_t{size});
-    put(expected, 24, uint32_t{3});
-    std::memcpy(expected.data() + 32, "tag", 3);
-    put(expected, 28, splash::model::crc32c(std::span(expected).first(35)));
-    put(expected, 4096, uint32_t{0x53524543});
-    put(expected, 4100, splash::model::crc32c(payload));
-    put(expected, 4104, uint64_t{payload.size()});
-    put(expected, 4112, uint64_t{9});
-    put(expected, 4120, splash::model::crc32c(std::span(expected).subspan(4096, 24)));
-    require(contentsOf(directory.records()) == expected, "a file of one segment did not keep version 1 records");
+    require(nonces[0] != nonces[1], "a label written again kept its record's nonce");
   }
 }
 
-// A segmented file keeps a CRC-32C per segment in version 2 records; a reader expecting other
-// segments starts empty.
+// A segmented file keeps a CRC-32C per segment; a reader expecting other segments starts empty.
 static void testSegmentedRecords() {
   constexpr size_t size = 2 * kHostPageBytes;
   const std::vector<uint64_t> segments{8192, 4160, 4160, 4160, 4160};
@@ -1184,26 +1339,19 @@ static void testSegmentedRecords() {
     checksums.push_back(splash::model::crc32c(std::span(payload).subspan(start, bytes)));
     start += bytes;
   }
-  std::vector<std::byte> expected(4096 + 64);
-  std::memcpy(expected.data(), "SPLASHSF", 8);
-  put(expected, 8, uint32_t{2});
-  put(expected, 12, uint32_t{sizeof(uint64_t)});
-  put(expected, 16, uint64_t{size});
-  put(expected, 24, uint32_t{3 + 2 * 16});
-  std::memcpy(expected.data() + 32, "tag", 3);
+  std::vector<std::byte> header(4096);
+  std::memcpy(header.data(), "SPLASHSF", 8);
+  put(header, 8, uint32_t{3});
+  put(header, 12, uint32_t{sizeof(uint64_t)});
+  put(header, 16, uint64_t{size});
+  put(header, 24, uint32_t{3 + 2 * 16});
+  std::memcpy(header.data() + 32, "tag", 3);
   for (size_t run = 0; const auto [bytes, count] : {std::pair<uint64_t, uint64_t>{8192, 1}, {4160, 4}}) {
-    put(expected, 35 + 16 * run, bytes);
-    put(expected, 43 + 16 * run++, count);
+    put(header, 35 + 16 * run, bytes);
+    put(header, 43 + 16 * run++, count);
   }
-  put(expected, 28, splash::model::crc32c(std::span(expected).first(67)));
-  put(expected, 4096, uint32_t{0x53524543});
-  put(expected, 4100, checksums.front());
-  put(expected, 4104, uint64_t{payload.size()});
-  std::memcpy(expected.data() + 4112, checksums.data() + 1, 16);
-  put(expected, 4128, uint64_t{4});
-  put(expected, 4136, splash::model::crc32c(std::span(expected).subspan(4096, 40)));
-  require(contentsOf(directory.records()) == expected,
-          "a file of several segments did not keep version 2 records naming them");
+  put(header, 28, splash::model::crc32c(std::span(header).first(67)));
+  requireRecord(directory, header, payload, checksums, 4);
   {
     SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence("tag"), options);
     require(file.records().size() == 1 && file.records()[0].checksums == checksums &&
@@ -1253,7 +1401,7 @@ static void testAdoptedReadsCheckTheirSegments() {
     file.seal();
   }
   // The second slot's third segment, its second record.
-  flipByte(directory.slots(), static_cast<off_t>(size + 8192 + 4160 + 10));
+  flipByte(directory.slots(), size + 8192 + 4160 + 10);
   auto budget = std::make_shared<DiskBudget>(4 * size);
   SlotFile file(size, budget, directory.persistence(), options);
   require(file.records().size() == 3, "the records of three written slots did not come back");
@@ -1428,6 +1576,7 @@ int main() {
     testScatteredSpans();
     testAlignedRunsMoveDirectly();
     testCancelledDirectWrite();
+    testCancelledReadStopsOnItsWay();
     testFreedSlotsReturnTheirBlocks();
     testPunchedSlotIsReusable();
     testPersistentSlotsComeBack();
@@ -1449,7 +1598,10 @@ int main() {
     testFullVolumeIsReported();
     testReadAtReadsAlignedUnits();
     testReadAtBesideTheWorker();
-    testOneSegmentKeepsVersionOneRecords();
+    testTheCipher();
+    testFilesHoldNothingPlain();
+    testSwappedSlotsAreMisses();
+    testRecordsOfOneSegment();
     testSegmentedRecords();
     testAdoptedReadsCheckTheirSegments();
     testAnAdoptedSlotsFirstBytesNeedTheSegmentsRoom();

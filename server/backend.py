@@ -162,10 +162,6 @@ class Job:
     priority: wire.RequestPriority = wire.RequestPriority.NORMAL
     stop_sequences: tuple[str, ...] = ()
     thinking: bool = False
-    # The generation prompt opened the model's answer.
-    answering: bool = False
-    # The response leaves out the model's reasoning, so stop strings are not searched for in it.
-    reasoning_withheld: bool = False
     # None for a request without a chat template, as is chat_format.
     reasoning: ReasoningRequest | None = None
     chat_format: ChatFormat | None = None
@@ -220,18 +216,14 @@ class Job:
         return offers_calls(self.tool_policy)
 
     @property
-    def begun_header(self):
-        """What the generation prompt wrote of the first message's header, which the output continues, or None."""
+    def in_header(self):
+        """Whether the output goes on in a message's header, which the generation prompt began."""
         chat_format = self.chat_format
-        if (
-            chat_format is None
-            or chat_format.header_tag is None
-            or not chat_format.prompt_opens
-            or self.thinking
-            or self.answering
-        ):
-            return None
-        return chat_format.prompt_opens.removeprefix(chat_format.header_tag)
+        return (
+            chat_format is not None
+            and bool(chat_format.header_tag and chat_format.prompt_opens)
+            and not self.thinking
+        )
 
     @property
     def output_clamped_to_context(self):
@@ -250,8 +242,7 @@ class CallbackStreamer:
         on_stop=None,
         tags=(),
         header_tag=None,
-        begun_header=None,
-        withheld_header=None,
+        in_header=False,
     ):
         self.tokenizer = tokenizer
         self.callback = callback
@@ -259,14 +250,11 @@ class CallbackStreamer:
         self.on_stop = on_stop
         self.backend = tokenizer.backend_tokenizer
         # A message's header is the text between header_tag and the next tag. Clients never receive it, so stop
-        # sequences are not searched for in it, nor in a message whose header is withheld_header.
+        # sequences are not searched for in it.
         self.header_id = (
             None if header_tag is None else self.backend.token_to_id(header_tag)
         )
-        self.header = begun_header is not None and self.header_id is not None
-        self.header_text = begun_header or ""
-        self.withheld_header = withheld_header
-        self.withheld = False
+        self.header = in_header and self.header_id is not None
         # The chat format's single-token tags, by id: sent as text, they split the output into runs decoded separately.
         self.visible = {}
         for tag in tags:
@@ -342,11 +330,7 @@ class CallbackStreamer:
         else:
             self.pending.append((text, tag))
         self.pending_length += len(text)
-        if (self.header or self.withheld) and not tag:
-            # Never searched for stops. The header is read only as far as needed to recognise withheld_header.
-            if self.header and self.withheld_header is not None:
-                if len(self.header_text) <= len(self.withheld_header):
-                    self.header_text += text
+        if self.header and not tag:
             self.stops.reset()
             self._send_pending(self.pending_length)
             return
@@ -375,9 +359,7 @@ class CallbackStreamer:
             self.text_starts.append(self.text_length)
             if tag_text is not None:
                 self._emit(tag_text, tag=True)
-                self.withheld = self.header and self.header_text == self.withheld_header
                 self.header = token_id == self.header_id
-                self.header_text = ""
                 if self.stop_sequence is not None:
                     break
                 continue
@@ -1055,6 +1037,8 @@ class NativeBackend:
         if budget is not None and requested is not None:
             # Scale the budget to the output the context leaves, so that the answer keeps its share.
             budget = budget * max_new // min(requested, budget + max_new)
+        if budget is not None:
+            budget = max(budget, job.chat_format.least_budget)
         # A model that opens its reasoning itself spends the opening's tokens first, less those the prompt wrote.
         # A budget past the output limit closes nothing, but strict thinking still needs one.
         chat_format = job.chat_format
@@ -1134,8 +1118,7 @@ class NativeBackend:
             stop_matched,
             () if chat_format is None else chat_format.tags,
             None if chat_format is None else chat_format.header_tag,
-            job.begun_header,
-            chat_format.reasoning_header if job.reasoning_withheld else None,
+            job.in_header,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)

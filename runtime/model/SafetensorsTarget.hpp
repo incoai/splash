@@ -23,12 +23,11 @@ struct SafetensorsTargetPlan final {
     bool float32Norms = true;
   };
   uint32_t layerImages = 0;
-  uint32_t firstMoeLayer = 0;
   std::function<Images(const SafetensorsCheckpoint &, gguf::PlanOptions)> images;
 };
 // A family that plans its own images declares its overload beside its layout.
 template <class Layout> [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Layout &layout) {
-  return {layout.layers, layout.leadingDenseLayers,
+  return {layout.layers,
           [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const safetensors::NormStorage norms = safetensors::normStorage(checkpoint, layout);
             return SafetensorsTargetPlan::Images{safetensors::planImages(checkpoint, layout, norms, options),

@@ -11,6 +11,8 @@
 
 // The taps of the short convolution. A state cell carries SPLASH_GDN_CONVOLUTION_TAPS - 1 rows of every channel.
 #define SPLASH_GDN_CONVOLUTION_TAPS 4u
+// Added to the sum of a query's or a key's squares, where an RMS norm adds its own to their mean.
+#define SPLASH_GDN_QK_EPSILON 1e-6f
 
 // The compiled head layouts as X(suffix, key heads, value heads), every head of 128 dimensions.
 #define SPLASH_GDN_HEAD_LAYOUTS(X) \
@@ -27,6 +29,12 @@ struct GDNPrefillParams {
 static_assert(sizeof(GDNPrefillParams) == 8,
               "GDN prefill parameters are 8 bytes on both sides");
 
+// A prepared token's gates for a scan by tokens: a decay a value head, then what its held keys, and then its held
+// queries, leave of their lengths (GdnLength), one a key head.
+inline constexpr uint32_t gdn_gate_values(uint32_t key_heads, uint32_t value_heads) {
+  return value_heads + 2 * key_heads;
+}
+
 // The rows of a prefill block, over which the delta rule is three matrix products and a triangular solve.
 #define SPLASH_GDN_BLOCK_ROWS 16u
 // A key head's block of keys, then of queries, in bf16; rows past the run's last are zeros.
@@ -39,10 +47,12 @@ static_assert(sizeof(GDNPrefillParams) == 8,
 // One value head's solution of a block. With S the state before it and r_t = v_t - A_t S k_t, the state after it is A S
 // + sum_s (sum_t C[s][t] r_t) k_s' and token t's output is A_t S q_t + sum_s Y[t][s] r_s.
 struct GDNBlockSolution {
-  float decay[SPLASH_GDN_BLOCK_ROWS]; // A_t, the product of the decays to token t
-  // What decay[last] rounds off, carried from block to block: the same rounding in each would add up.
-  float decay_rest;
-  uint32_t padding[3];
+  // A_t, the product of the decays to token t, times what its held key leaves of its length, then times what its held
+  // query does: by turns of four tokens, so that a scan reads both from one cache line.
+  float decays[2 * SPLASH_GDN_BLOCK_ROWS];
+  // The last A_t and what it rounds off, carried from block to block: the same rounding in each would add up.
+  float decay, decay_rest;
+  uint32_t padding[2];
   // [C | Y], a row a residual's token. Each column is scaled by a power of two to the top of half's range and held as
   // two half parts; `inverse` undoes the scales.
   float inverse[2 * SPLASH_GDN_BLOCK_ROWS];
@@ -53,19 +63,19 @@ struct GDNBlockSolution {
 #endif
 };
 
-static_assert(sizeof(GDNBlockSolution) == 80 + 128 + 2048,
+static_assert(sizeof(GDNBlockSolution) == 144 + 128 + 2048,
               "a GDN block's solution is the same size on both sides");
 
 // The same solution for the ALUs, which take fp32 operands whole.
 struct GDNBlockSolutionAlu {
-  float decay[SPLASH_GDN_BLOCK_ROWS];
-  float decay_rest;
-  uint32_t padding[3];
+  float decays[2 * SPLASH_GDN_BLOCK_ROWS];
+  float decay, decay_rest;
+  uint32_t padding[2];
   // C, then Y, a row a residual's token: tiles (0, 0), (0, 1) and (1, 1) of 8 x 8.
   float tiles[2][3][8][8];
 };
 
-static_assert(sizeof(GDNBlockSolutionAlu) == 80 + 1536,
+static_assert(sizeof(GDNBlockSolutionAlu) == 144 + 1536,
               "a GDN block's solution for the ALUs is the same size on both sides");
 
 // GDN_TILED_HEADS puts value head h of the output at (h % heads per key) * key heads + h / heads per key, GGUF's order,
@@ -94,7 +104,7 @@ static_assert(sizeof(GDNGateCodesParams) == 20,
               "GDN prefill gate codes parameters are 20 bytes on both sides");
 
 // One layer's decode tape: for SPLASH_TARGET_VERIFY_ROWS rows each, the convolution inputs (bf16), k then v (bf16), the
-// decays (fp32) and the betas (bf16).
+// decays and what the held keys leave of their lengths (fp32) and the betas (bf16).
 inline constexpr uint64_t gdn_tape_kv_offset(uint32_t conv_dim) {
   return uint64_t(SPLASH_TARGET_VERIFY_ROWS) * conv_dim * 2;
 }
@@ -103,10 +113,16 @@ inline constexpr uint64_t gdn_tape_decay_offset(uint32_t conv_dim,
   return gdn_tape_kv_offset(conv_dim) +
          uint64_t(SPLASH_TARGET_VERIFY_ROWS) * kv_width * 2;
 }
+inline constexpr uint64_t gdn_tape_length_offset(uint32_t conv_dim,
+                                                 uint32_t kv_width,
+                                                 uint32_t value_heads) {
+  return gdn_tape_decay_offset(conv_dim, kv_width) +
+         uint64_t(SPLASH_TARGET_VERIFY_ROWS) * value_heads * 4;
+}
 inline constexpr uint64_t gdn_tape_beta_offset(uint32_t conv_dim,
                                                uint32_t kv_width,
                                                uint32_t value_heads) {
-  return gdn_tape_decay_offset(conv_dim, kv_width) +
+  return gdn_tape_length_offset(conv_dim, kv_width, value_heads) +
          uint64_t(SPLASH_TARGET_VERIFY_ROWS) * value_heads * 4;
 }
 // One layer's tape, a multiple of 16 bytes.

@@ -162,7 +162,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, resources.maximumVideoBytes))
         throw UsageError("--max-video-bytes requires a positive integer byte count");
     } else if (option == "--persistent-cache") {
-      resources.persistentCache = isFirst("on", "off");
+      if (value.empty())
+        throw UsageError("--persistent-cache requires a key file");
+      resources.persistentCacheKey = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, resources.cacheDiskWritesPerDay))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
@@ -264,15 +266,15 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     resources.mongrelKv.hmacKey.assign(reinterpret_cast<const uint8_t *>(rawKey),
                                        reinterpret_cast<const uint8_t *>(rawKey) + std::strlen(rawKey));
   }
-  if (resources.persistentCache && !resources.cacheDisk.automatic && !resources.cacheDisk.bytes)
+  if (!resources.persistentCacheKey.empty() && !resources.cacheDisk.automatic && !resources.cacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (resources.cacheDiskWritesPerDay && !resources.cacheDisk.automatic && !resources.cacheDisk.bytes)
     throw UsageError("--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (resources.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !resources.cacheDisk.automatic &&
       !resources.cacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
-  if (!resources.cacheRoot.empty() && !resources.persistentCache)
-    throw UsageError("--cache-dir requires --persistent-cache on");
+  if (!resources.cacheRoot.empty() && resources.persistentCacheKey.empty())
+    throw UsageError("--cache-dir requires --persistent-cache");
   resources.modelRoot = requireModelRoot(argv[2]);
   if (resources.mongrelKv.enabled()) {
     try {

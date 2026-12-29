@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
+from install import paths
+
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
@@ -29,6 +31,8 @@ DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
+# Each request has a thread from the start, and a Mac of 16 GB gives a process 4,096.
+MAX_QUEUE_SIZE = 3000
 # Both must equal the engine's own values.
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
@@ -291,11 +295,11 @@ def _whole(value, least, most, wanted):
 
 
 def parse_queue_size(value):
-    """'auto' (None), or a positive number of requests."""
+    """'auto' (None), or a number of requests up to MAX_QUEUE_SIZE."""
     if value.strip().lower() == "auto":
         return None
-    wanted = "must be 'auto' or a positive number of requests such as 32"
-    return _whole(value, 1, math.inf, wanted)
+    wanted = f"must be 'auto' or a number of requests from 1 to {MAX_QUEUE_SIZE}"
+    return _whole(value, 1, MAX_QUEUE_SIZE, wanted)
 
 
 def queue_size(args):
@@ -592,10 +596,12 @@ SERVE_OPTIONS = (
             "rest from the SSD; off loads the whole table, 28.8 GB of "
             "Flash-Next's IQ4_NL GGUF, 11.5 GB of Qwen4-35B-A3B's "
             "(default: auto, a cache of at most the "
-            "rows of a 128K-token prompt, less where memory is short)",
+            "rows of a 128K-token prompt, less where memory is short); the same "
+            "for Mistral 5 Nano's token table, which auto loads where the "
+            "experts load and memory is left",
         ),
         engine=EngineArgument("--ple-memory"),
-        needs="ple_table",
+        needs="streamed_table",
     ),
     ServeOption(
         "--ple-file-cache",
@@ -615,7 +621,7 @@ SERVE_OPTIONS = (
             "pressure (default: auto)",
         ),
         engine=EngineArgument("--ple-file-cache"),
-        needs="ple_table",
+        needs="streamed_table",
     ),
     ServeOption(
         "--expert-memory",
@@ -661,7 +667,7 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, the memory the plan "
+            "1200M; one below its floor is refused (default: auto, the memory the plan "
             "sets aside to read their history)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
@@ -763,9 +769,9 @@ SERVE_OPTIONS = (
             type=parse_max_cache_disk_writes,
             default=0,
             metavar="SIZE",
-            help="the most the SSD cache writes a day, e.g. 200G; once it is "
-            "spent the cache keeps to memory until it refills (default: 0, no "
-            "limit)",
+            help="the most the SSD cache writes a day on average, e.g. 200G; "
+            "once it is spent the cache keeps to memory until it refills "
+            "(default: 0, no limit)",
         ),
         engine=EngineArgument("--max-cache-disk-writes"),
     ),
@@ -789,9 +795,11 @@ SERVE_OPTIONS = (
         dict(
             action="store_true",
             default=False,
-            help="keep the SSD cache across restarts",
+            help="keep the SSD cache across restarts, encrypted",
         ),
-        engine=EngineArgument("--persistent-cache", text=_spelled("on")),
+        engine=EngineArgument(
+            "--persistent-cache", text=lambda _kept: str(paths.THINKING_KEY)
+        ),
     ),
     ServeOption(
         "--cache-dir",
@@ -840,8 +848,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, else the value that leaves the "
-            "logits unchanged)",
+            "temperature, top_p, top_k and min_p, else the value that leaves "
+            "the logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),
@@ -855,7 +863,7 @@ SERVE_OPTIONS = (
             "the request asks: "
             + ", ".join(REASONING_EFFORTS[:-1])
             + f" or {REASONING_EFFORTS[-1]}; none (or off) turns thinking off "
-            "(default: SPLASH_REASONING_EFFORT, else each request's own)",
+            "where the model can (default: SPLASH_REASONING_EFFORT, else each request's own)",
         ),
         environment="SPLASH_REASONING_EFFORT",
         needs="reasoning_switch",
@@ -995,7 +1003,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="REQUESTS",
             help="requests admitted at once, running or waiting, at least "
-            "--max-concurrent-requests; more get 503 (default: auto, twice "
+            f"--max-concurrent-requests and at most {MAX_QUEUE_SIZE}; more get "
+            "503 (default: auto, twice "
             f"--max-concurrent-requests and at least {DEFAULT_QUEUE_SIZE})",
         ),
     ),
@@ -1102,7 +1111,7 @@ SERVE_OPTIONS = (
             "weights in groups of 64 and GGUF Q8_0, Q5_K, Q4_K and most IQ2 "
             "to IQ4 ones (int8-activation prefill), Muse Glimmer decode, on an "
             "M5 rotated PQ2_0 decode, and attention over the INT8 KV cache (but "
-            "Muse Glimmer's); there it "
+            "Muse Glimmer's and Mistral 5's); there it "
             "also holds the residual streams of Qwen4 and Qwen3.8-Flash-Next "
             "in bf16, not fp32; bf16 does neither, for evaluations and bf16 parity "
             "(default: bf16 for Inkling-2, auto for every other model)",

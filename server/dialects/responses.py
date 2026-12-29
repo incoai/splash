@@ -69,8 +69,8 @@ def delete(exchange, response_id):
 
 @dataclass(slots=True)
 class Conversation:
-    """What an answer needs of its conversation; `items` is None when not stored, and
-    only the rules and tools of one that the answer, a summary, replaces (`compacts`)."""
+    """What an answer needs of its conversation; `items` is None when not stored. An
+    answer that `compacts` is a summary, which replaces all but its rules and tools."""
 
     previous_id: str | None
     store: bool
@@ -121,20 +121,12 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                 output_field="max_output_tokens",
                 responses_tools=named,
             )
-        compacts = _compacts(items)
-        if compacts:
-            items = [
-                item
-                for item in items
-                if item.get("type") == "additional_tools"
-                or item.get("role") in ("system", "developer")
-            ]
         conversation = Conversation(
-            previous_id, store, items if store else None, compacts
+            previous_id, store, items if store else None, _compacts(items)
         )
         # Charged to the request body budget until the job is released.
         job.retained_input = conversation.items
-        if store and not compacts and job.pixel_provider is not None:
+        if store and job.pixel_provider is not None:
             # A PDF is still a file here: only the provider holds its page URLs.
             job.retained_image_bytes = sum(
                 map(len, media_urls(chat["messages"], "image_url"))
@@ -145,7 +137,11 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
 def persist(app, conversation, response, output):
     if not conversation.store:
         return
-    history = [*conversation.items, *output]
+    items = conversation.items
+    if conversation.compacts:
+        # Without a summary, the trigger alone goes.
+        items = _rules(items) if output else items[:-1]
+    history = [*items, *output]
     if not app.response_store.put(response, history):
         response["store"] = False
         conversation.store = False
@@ -260,6 +256,16 @@ def _content(content):
 
 def _compacts(items):
     return items[-1].get("type") == "compaction_trigger"
+
+
+def _rules(items):
+    """The items that a summary does not replace."""
+    return [
+        item
+        for item in items
+        if item.get("type") == "additional_tools"
+        or item.get("role") in ("system", "developer")
+    ]
 
 
 def _summary(item):
@@ -609,8 +615,9 @@ def to_chat_body(body, items):
         chat["tools"], top = to_chat_tools(body["tools"])
         # The input declares its tools after these.
         named = _merged_names(top, named)
-    compacts = _compacts(items)
-    choice = "none" if compacts else body.get("tool_choice")
+    if _compacts(items):
+        body = {**body, "tool_choice": "none", "text": None, "stop": None}
+    choice = body.get("tool_choice")
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom") or not isinstance(
             choice.get("name"), str
@@ -630,7 +637,7 @@ def to_chat_body(body, items):
         raise APIError(400, "reasoning must be an object")
     if reasoning and reasoning.get("effort") is not None:
         chat["reasoning_effort"] = reasoning["effort"]
-    response_format = None if compacts else _response_format(body.get("text"))
+    response_format = _response_format(body.get("text"))
     if response_format is not None:
         chat["response_format"] = response_format
     aliases = {"max_output_tokens": "max_completion_tokens"}
@@ -662,7 +669,7 @@ def complete(exchange, job, *, conversation):
     incomplete = result.reason == "length"
     blocks = sequencer.finish(collected.cut, collected.reasoning_open)
     if conversation.compacts:
-        blocks = [_summary_block(blocks)]
+        blocks = [] if incomplete else [_summary_block(blocks)]
     output = output_items(job, blocks)
     response = response_object(
         app.response_model,
@@ -831,7 +838,7 @@ def stream(exchange, job, *, conversation):
         result = collected.result
         incomplete = result.reason == "length"
         blocks = sequencer.finish(collected.cut, collected.reasoning_open)
-        if compacts:
+        if compacts and not incomplete:
             summary = _summary_block(blocks)
             open_item(0, summary)
             close_item(0, summary)
