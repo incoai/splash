@@ -22,6 +22,7 @@ void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
   if (failure) {
     const std::lock_guard lock(mutex_);
     failures_.emplace_back(index, std::move(failure));
+    hasFailures_.store(true, std::memory_order_release);
   }
   ends_[index].store(true, std::memory_order_release);
   ends_[index].notify_all();
@@ -46,16 +47,19 @@ void SsdReaders::Batch::wait() {
 }
 
 bool SsdReaders::Batch::failed(size_t index) const {
+  if (!hasFailures_.load(std::memory_order_acquire)) return false;
   const std::lock_guard lock(mutex_);
   return std::ranges::any_of(failures_, [index](const auto &failure) { return failure.first == index; });
 }
 
 SsdReaders::Tally SsdReaders::Batch::tally() const {
+  if (!hasFailures_.load(std::memory_order_acquire)) return {retries_.load(std::memory_order_relaxed), 0};
   const std::lock_guard lock(mutex_);
   return {retries_.load(std::memory_order_relaxed), failures_.size()};
 }
 
 std::exception_ptr SsdReaders::Batch::failure() const {
+  if (!hasFailures_.load(std::memory_order_acquire)) return nullptr;
   const std::lock_guard lock(mutex_);
   if (failures_.empty()) return nullptr;
   return std::ranges::min(failures_, {}, [](const auto &failure) { return failure.first; }).second;
@@ -161,15 +165,22 @@ void SsdReaders::runNow(const std::shared_ptr<Batch> &batch) {
   wakeReaders(left ? left - 1 : 0);
   work(batch, false);
   batch->wait();
-  bool background;
+  size_t backgroundWake = 0;
   {
-    // Under the lock, so that a reader that passed the background over is woken for it.
+    // Under the lock, so that a reader that passed the background over while
+    // this batch ran is woken for it, without thundering-herd waking all pool
+    // threads for halted or exhausted background batches.
     const std::lock_guard lock(mutex_);
     std::erase(now_, batch);
-    running_->fetch_sub(1, std::memory_order_acq_rel);
-    background = !background_.empty();
+    if (running_->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      std::erase_if(background_, [](const std::shared_ptr<Batch> &queued) { return queued->exhausted(); });
+      for (const std::shared_ptr<Batch> &queued : background_) {
+        if (queued->working_ < queued->readers_)
+          backgroundWake += std::min<size_t>(queued->left(), queued->readers_ - queued->working_);
+      }
+    }
   }
-  if (background) wake_.notify_all();
+  if (backgroundWake) wakeReaders(backgroundWake);
 }
 
 void SsdReaders::wakeReaders(size_t count) {

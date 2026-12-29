@@ -96,6 +96,7 @@ struct WeightSource::Impl {
       close(file);
       throw std::runtime_error("weight source is not a regular file: " + path.string());
     }
+    if (reads == WeightReads::Uncached) static_cast<void>(fcntl(file, F_RDAHEAD, 0));
   }
   ~Impl() { close(file); }
 };

@@ -294,6 +294,12 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
     }
   }
 
+  if (missing.size() > 1) {
+    // Sort missing row indices by ascending row id so parallel SSD readers
+    // sweep monotonically across the table instead of issuing random-order pread() seeks.
+    std::sort(missing.begin(), missing.end(),
+              [&](uint32_t a, uint32_t b) { return distinct.key(a) < distinct.key(b); });
+  }
   std::atomic<uint32_t> cachedRows{0};
   // Once run() returns, even by an exception, no reader writes into `rows` any more.
   SsdReaders::Tally tally;
