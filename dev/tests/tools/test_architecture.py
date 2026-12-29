@@ -339,6 +339,8 @@ class ArchitectureTests(unittest.TestCase):
             ("runtime/engine/RuntimeResources.mm", "ops/ExecutionPlans.hpp"),
             ("runtime/engine/RuntimeResources.mm", "metal/abi/PagedAttention.h"),
             ("runtime/engine/Scheduler.cpp", "model/Model.hpp"),
+            ("runtime/engine/Cache.hpp", "model/KvTier.hpp"),
+            ("runtime/engine/RuntimeResources.hpp", "model/KvPageTier.hpp"),
             ("runtime/engine/Scheduler.cpp", "AwakeClock.hpp"),
             ("runtime/model/QwenTarget.cpp", "ops/Linear.hpp"),
             ("runtime/model/QwenTarget.cpp", "metal/MetalBackend.hpp"),
@@ -354,6 +356,7 @@ class ArchitectureTests(unittest.TestCase):
         forbidden = (
             ("runtime/main.mm", "model/QwenTarget.hpp", "startup", "model"),
             ("runtime/engine/Scheduler.cpp", "model/QwenTarget.hpp", "engine", "model"),
+            ("runtime/engine/Cache.hpp", "model/KvPageTier.hpp", "engine", "model"),
             ("runtime/engine/Status.cpp", "model/QwenTarget.hpp", "engine", "model"),
             ("runtime/engine/Scheduler.cpp", "ops/GDN.hpp", "engine", "ops"),
             (

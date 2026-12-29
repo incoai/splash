@@ -209,7 +209,7 @@ struct Process final {
     for (const kv::Component part : kv::kAllComponents)
       for (const auto &label : part == kv::Component::Base ? kv : windows)
         blocks.push_back({label,
-                          [this, part](std::shared_ptr<KvDiskSlot> into) { return tier.adopt(part, std::move(into)); },
+                          [this, part](std::shared_ptr<model::KvDiskSlot> into) { return tier.adopt(part, std::move(into)); },
                           part});
     std::vector<PersistedState> recorded;
     for (const auto &label : states)
@@ -947,7 +947,7 @@ std::vector<std::vector<std::byte>> writeThreeStates(const model::SlotFile::Pers
 void adoptStates(Process &next, model::SlotFile &file, const std::vector<std::vector<std::byte>> &kv) {
   std::vector<PersistedKv> blocks;
   for (const auto &label : kv)
-    blocks.push_back({label, [&](std::shared_ptr<KvDiskSlot> into) {
+    blocks.push_back({label, [&](std::shared_ptr<model::KvDiskSlot> into) {
                         return next.tier.adopt(kv::Component::Base, std::move(into));
                       }});
   std::vector<PersistedState> states;
@@ -2270,7 +2270,7 @@ TEST(AFailedWriteGivesUpBothParts) {
   require(test::stateStep(process.cache).gave() && test::evictStep(process.cache, ReclaimClass::Ordinary).gave() &&
               budget->usedBytes() == 200 && process.cache.snapshot().kvTier.diskBlocks == 1,
           "the leaf's copy did not start with both parts");
-  process.tier.fail(engine::WriteClass::Reclaim);
+  process.tier.fail(model::WriteClass::Reclaim);
   static_cast<void>(process.cache.pollTransfers());
   require(budget->usedBytes() == 0 && process.cache.snapshot().kvTier.diskBlocks == 0 &&
               process.cache.snapshot().pool.pagesPrefix == 2 * 2,
@@ -2557,7 +2557,7 @@ TEST(RefusedDemotionTakesTheLeafBesideCopiesAhead) {
       require(holder != Holder::Leased || (lookup.state && lookup.state->kvBlock() == point),
               "the point's state was not leased");
       // The copies of the chain's first blocks, root first, stay in flight.
-      process.tier.writeLimits[static_cast<size_t>(WriteClass::Persist)] = copies;
+      process.tier.writeLimits[static_cast<size_t>(model::WriteClass::Persist)] = copies;
       const PersistStatus started = process.cache.persist(point);
       static_cast<void>(process.cache.pollTransfers());
       require(started == PersistStatus::Started && process.tier.inFlight() == copies,

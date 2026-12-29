@@ -403,7 +403,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << " index " << kv.indexDimension << ' ' << kv.indexName() << ' ' << kv.indexTokens;
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
-  canonical << KvPageTier::slotFormatToken(kv) << '\n'
+  canonical << model::KvPageTier::slotFormatToken(kv) << '\n'
             << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
             << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
             << ' ' << gdn.recurrentColumns
@@ -495,7 +495,7 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
       model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
   stateStorage_ = std::make_unique<model::QwenStateStorage>(*backend_, admission, states, disk.states);
   if (!disk.kv.empty())
-    kvTier_ = std::make_unique<KvPageTier>(*kvPages_, kvFormat, disk.kv, readers_);
+    kvTier_ = std::make_unique<model::KvPageTier>(*kvPages_, kvFormat, disk.kv, readers_);
   std::optional<CacheSpillPolicy> spillPolicy;
   if (spill.enabled)
     spillPolicy = CacheSpillPolicy{
@@ -1016,7 +1016,7 @@ void RuntimeResources::adoptPersistentCache() {
     const kv::Component part = kv::kAllComponents[index];
     for (const model::SlotRecord &record : persistentCache_.kv[index]->records())
       blocks.push_back({record.label,
-                        [this, record, part](std::shared_ptr<KvDiskSlot> into) {
+                        [this, record, part](std::shared_ptr<model::KvDiskSlot> into) {
                           return kvTier_->adopt(record, part, std::move(into));
                         },
                         part});

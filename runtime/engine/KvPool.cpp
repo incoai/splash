@@ -256,7 +256,7 @@ void KvPool::releaseExtent(uint32_t extent) {
       std::max(extentReleaseMaxMilliseconds_, millisecondsSince(start));
 }
 
-std::optional<uint32_t> KvPool::compactable(kv::PageForm form, std::span<const uint32_t> fixed) const noexcept {
+std::optional<uint32_t> KvPool::compactable(kv::PageForm form) const noexcept {
   // Pages move only into extents that already hold some: an empty one is released, never filled.
   const auto holds = [&](const ExtentRecord &extent) { return extent.form == form && extent.usedPages; };
   uint32_t freeInUse = 0;
@@ -268,17 +268,26 @@ std::optional<uint32_t> KvPool::compactable(kv::PageForm form, std::span<const u
     const ExtentRecord &extent = extents_[index];
     if (holds(extent) && extent.usedPages <= freeInUse - extent.freePages.count &&
         (!emptied || extent.usedPages < extents_[*emptied].usedPages) &&
-        std::ranges::none_of(fixed, [&](uint32_t page) { return extentOf(page) == index; }))
+        extentFixedStamp_[index] != extentFixedGeneration_)
       emptied = index;
   }
   return emptied;
 }
 
 KvPageMoves KvPool::compactExtent(std::span<const uint32_t> fixed, std::optional<kv::PageForm> form) {
+  if (extentFixedStamp_.size() != extents_.size())
+    extentFixedStamp_.assign(extents_.size(), 0);
+  if (++extentFixedGeneration_ == 0) {
+    std::ranges::fill(extentFixedStamp_, 0);
+    extentFixedGeneration_ = 1;
+  }
+  for (const uint32_t page : fixed)
+    if (page < pageCount())
+      extentFixedStamp_[extentOf(page)] = extentFixedGeneration_;
   std::optional<uint32_t> found;
   for (const kv::PageForm each : kv::kAllPageForms)
     if (!found && (!form || *form == each))
-      found = compactable(each, fixed);
+      found = compactable(each);
   if (!found)
     return {};
   const uint32_t emptied = *found;

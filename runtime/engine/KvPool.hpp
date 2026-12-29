@@ -140,7 +140,7 @@ private:
   static constexpr uint32_t noIndex = std::numeric_limits<uint32_t>::max();
 
   // The extent compactExtent() empties, ties to the lowest index; none when other extents' free pages don't cover it.
-  [[nodiscard]] std::optional<uint32_t> compactable(kv::PageForm form, std::span<const uint32_t> fixed) const noexcept;
+  [[nodiscard]] std::optional<uint32_t> compactable(kv::PageForm form) const noexcept;
 
   // A record's place in an IndexList.
   struct Link {
@@ -255,6 +255,8 @@ private:
   uint64_t pagesMoved_ = 0;
   std::vector<PageRecord> pages_;
   std::vector<ExtentRecord> extents_;
+  std::vector<uint32_t> extentFixedStamp_;
+  uint32_t extentFixedGeneration_ = 0;
   // By kv::PageForm.
   std::array<FormRecord, kv::kPageForms> forms_;
   std::function<void(uint32_t page)> activity_;

@@ -3,7 +3,7 @@
 #include "AwakeClock.hpp"
 #include "engine/KvCache.hpp"
 #include "engine/KvPool.hpp"
-#include "engine/KvTier.hpp"
+#include "model/KvTier.hpp"
 #include "engine/MemoryLedger.hpp"
 #include "engine/ReclaimClass.hpp"
 #include "engine/StateCache.hpp"
@@ -270,7 +270,7 @@ enum class KvRestoreStatus : uint8_t { None, Pending, Failed };
 // A slot an earlier process left. A KV slot is one part of a copy: pass the copy with the others as `into`.
 struct PersistedKv final {
   std::vector<std::byte> label;
-  std::function<std::shared_ptr<KvDiskSlot>(std::shared_ptr<KvDiskSlot> into)> adopt;
+  std::function<std::shared_ptr<model::KvDiskSlot>(std::shared_ptr<model::KvDiskSlot> into)> adopt;
   kv::Component part = kv::Component::Base;
 };
 struct PersistedState final {
@@ -288,7 +288,7 @@ struct DiskWorth final {
 class Cache final : public VictimSource {
 public:
   // `diskBudget` also serves the states' file, so it may be set without a tier.
-  Cache(KvPool &pool, KvTier *kvTier, std::shared_ptr<model::DiskBudget> diskBudget,
+  Cache(KvPool &pool, model::KvTier *kvTier, std::shared_ptr<model::DiskBudget> diskBudget,
         std::optional<CacheSpillPolicy> spill = std::nullopt,
         std::optional<CacheWindowPolicy> window = std::nullopt);
   Cache(const Cache &) = delete;
@@ -682,8 +682,8 @@ private:
   // A page being written to the tier. With `unit`, a reclaim writes only the window part and frees only the unit.
   struct Write final {
     uint64_t block = 0;
-    WriteClass write = WriteClass::Reclaim;
-    std::unique_ptr<KvTransfer> transfer;
+    model::WriteClass write = model::WriteClass::Reclaim;
+    std::unique_ptr<model::KvTransfer> transfer;
     kv::Components parts = 0;
     AwakeClock::time_point started = AwakeClock::now();
     bool unit = false;
@@ -692,12 +692,12 @@ private:
   struct UnitRead final {
     uint64_t block = 0;
     std::vector<uint32_t> pages;
-    std::unique_ptr<KvTransfer> transfer;
+    std::unique_ptr<model::KvTransfer> transfer;
     std::vector<uint64_t> waiters;
   };
   struct Restore final {
     // Null until the tier has room for it.
-    std::unique_ptr<KvTransfer> transfer;
+    std::unique_ptr<model::KvTransfer> transfer;
     std::vector<uint64_t> waiters;
     AwakeClock::time_point started;
   };
@@ -989,10 +989,10 @@ private:
   [[nodiscard]] LeafReclaim reclaimKvLeaf(const Walk &walk, uint64_t block, ReclaimTiming timing);
   [[nodiscard]] LeafReclaim demoteKv(const Walk &walk, uint64_t block, bool unit = false);
   // Writes the parts into `slot`, which with `into` is the block's present copy; on false they were given back.
-  [[nodiscard]] bool startKvWrite(uint64_t block, std::shared_ptr<KvDiskSlot> slot, kv::Components parts, bool into,
-                                  WriteClass write, bool unit = false);
+  [[nodiscard]] bool startKvWrite(uint64_t block, std::shared_ptr<model::KvDiskSlot> slot, kv::Components parts, bool into,
+                                  model::WriteClass write, bool unit = false);
   // Must be called for parts acquired and not written, else the copy counts them as taken for ever.
-  void giveSlotBack(const std::shared_ptr<KvDiskSlot> &slot, kv::Components parts, bool into);
+  void giveSlotBack(const std::shared_ptr<model::KvDiskSlot> &slot, kv::Components parts, bool into);
   // A state restores through its own block and every block above it.
   [[nodiscard]] bool kvNeededByState(uint64_t block) const {
     return states_.contains(block) || kv_.stateBelow(block);
@@ -1012,9 +1012,9 @@ private:
   // Wakes the requests waiting for the read; a block that could not be read is given up.
   void endRead(uint64_t block, std::span<const uint64_t> waiters, bool restored);
   // Null when the quota has no room and nothing worth less can give way. With `into`, the parts join that copy.
-  [[nodiscard]] std::shared_ptr<KvDiskSlot> acquireDiskSlot(kv::Components parts, model::DiskBudget::Draw draw,
+  [[nodiscard]] std::shared_ptr<model::KvDiskSlot> acquireDiskSlot(kv::Components parts, model::DiskBudget::Draw draw,
                                                             bool inUse, bool ahead = false,
-                                                            const std::shared_ptr<KvDiskSlot> &into = {},
+                                                            const std::shared_ptr<model::KvDiskSlot> &into = {},
                                                             Worth worth = {});
   // By nextDiskReplacement's ranks, then age, among what is worth less than the write; false when none is left.
   [[nodiscard]] bool freeDiskSpace(bool inUse, bool active, bool ahead = false, Worth worth = {});
@@ -1045,12 +1045,12 @@ private:
   [[nodiscard]] bool evictStateOnDiskLeaf();
   // Revokes spill commitments, newest first, then gives up idle copies; returns how many copies went.
   uint32_t fitDiskLimit();
-  void labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot, kv::Components parts);
+  void labelKv(uint64_t block, const std::shared_ptr<model::KvDiskSlot> &slot, kv::Components parts);
   // The parts a write of the block still needs, and the present copy they join; without `into` they start a new copy.
   static constexpr kv::Components kAnyParts = 0xff;
   struct CopyParts final {
     kv::Components parts = 0;
-    std::shared_ptr<KvDiskSlot> into;
+    std::shared_ptr<model::KvDiskSlot> into;
   };
   [[nodiscard]] CopyParts copyParts(uint64_t block, kv::Components want = kAnyParts) const;
   template <class Predicate>
@@ -1115,7 +1115,7 @@ private:
   // Whether the block's page may move to the index form: past the dense pages, allowed by `rule`, and held, by requests
   // that all spill and whose windows have passed it. `converts`: this holder counts as one that spills.
   [[nodiscard]] bool spillable(uint64_t block, const ReleaseRule &rule = {}, const Request *converts = nullptr) const;
-  [[nodiscard]] uint32_t writes(WriteClass write) const noexcept;
+  [[nodiscard]] uint32_t writes(model::WriteClass write) const noexcept;
   // The most pages a reclaim write frees as it lands.
   [[nodiscard]] uint32_t writePages(const Write &write) const;
   // Pages in flight that move to the index form as their copies land.
@@ -1145,7 +1145,10 @@ private:
   // For an Index page.
   [[nodiscard]] model::KvPageSource sourceOf(uint32_t page) const;
   KvPool &pool_;
-  KvTier *tier_;
+  std::vector<uint32_t> moveDest_;
+  std::vector<uint32_t> moveStamp_;
+  uint32_t moveGeneration_ = 0;
+  model::KvTier *tier_;
   // The parts a whole copy has: each of the tier's components.
   kv::Components parts_ = 0;
   // Must exceed the serial of every copy an earlier process labelled.

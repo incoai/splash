@@ -1655,6 +1655,10 @@ tier's limit covers its own cache and those in its directory that no process hol
 the latter go first. When a write finds the volume full although it seems to have
 room, for a second time, the tier keeps to what it holds from then on.
 
+The engine reaches disk copies through `model::KvTier`. The model owns the slot
+layout, reader buffers and transfers. Index and whole restores wait in separate
+queues. The tier keeps at most twice the whole-reader limit in idle read buffers.
+
 `--max-cache-disk-writes` is a budget for each day, a bucket that refills over
 time. One gate reads it before the engine starts a write (`DiskBudget::admits`),
 so a write that was started is never refused. Once spent, the gate stays closed

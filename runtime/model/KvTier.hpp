@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace splash::engine {
+namespace splash::model {
 
 // A block's copy on the disk tier, a slot per component; releasing the last handle frees every slot.
 class KvDiskSlot {
@@ -86,4 +86,4 @@ public:
   virtual void poll() = 0;
 };
 
-} // namespace splash::engine
+} // namespace splash::model

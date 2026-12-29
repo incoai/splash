@@ -4528,7 +4528,7 @@ TEST(LoneGrowthWaitsForCopiesAheadAboveTheLeaves) {
   tier.capacity = 64;
   tier.transferLimit = 8;
   // The copies ahead of the chain's three top blocks stay in flight; those below have not started.
-  tier.writeLimits[static_cast<size_t>(WriteClass::Persist)] = 3;
+  tier.writeLimits[static_cast<size_t>(model::WriteClass::Persist)] = 3;
   {
     const test::ClaimScope fixture(host.governor, ClaimClass::Floor);
     cache.beginRequest(900);
@@ -4547,7 +4547,7 @@ TEST(LoneGrowthWaitsForCopiesAheadAboveTheLeaves) {
   // Every write but the copies ahead lands as it is due.
   const auto landWrites = [&] {
     for (const auto &each : tier.transfers)
-      if (each->write != WriteClass::Persist && !each->finished)
+      if (each->write != model::WriteClass::Persist && !each->finished)
         each->ready = true;
   };
   double now = 1;

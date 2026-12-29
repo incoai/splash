@@ -2964,7 +2964,7 @@ TEST(PendingDemotionLeavesOtherKvOpen) {
   {
     const CacheLookup held = r.cache.lookup(oldest, {});
     r.land();
-    require(r.evictStep().gave() && !r.tier.canDemote(WriteClass::Reclaim),
+    require(r.evictStep().gave() && !r.tier.canDemote(model::WriteClass::Reclaim),
             "the second demotion did not fill the tier");
   }
   const uint64_t state = r.conversation(4, 1, ram());
@@ -3103,7 +3103,7 @@ TEST(SpillMovesLandedPagesToTheIndexForm) {
           "the commitment did not lock the request's quota");
   require(
       s.cache.writeThrough() == 6 && s.tier.writes.size() == 6 &&
-          std::ranges::all_of(s.tier.writes, [](const auto &write) { return write.write == WriteClass::Spill; }) &&
+          std::ranges::all_of(s.tier.writes, [](const auto &write) { return write.write == model::WriteClass::Spill; }) &&
           std::ranges::all_of(s.tier.draws, [](auto draw) { return draw == model::DiskBudget::Draw::Commitment; }) &&
           s.budget->committedBytes() == 0 && s.budget->usedBytes() == 600,
       "the published pages were not written through on the request's commitment");
@@ -4104,7 +4104,7 @@ TEST(BlocksAreWrittenOnce) {
 TEST(OwedCopiesReturnWhileAnyIsWritten) {
   // A dense history of four pages; one write at a time.
   Spilling s(CacheSpillPolicy{4, 1, true});
-  s.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 1;
+  s.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 1;
   const std::vector<uint32_t> tokens = promptOf(1, 12);
   s.start(1, tokens, 12);
   // Whether an in-service claim that lacks `pages` beyond the free ones waits for what lands and is owed.
@@ -5755,9 +5755,9 @@ TEST(AFullWriteShareAsksOnceForUnwrittenUnits) {
     SsdPoints s(points, 8, kUnit, 8);
     Work work{.units = s.units()};
     // One unit's write takes the tier's only share, and stays in flight.
-    s.tier.writeLimits[static_cast<size_t>(WriteClass::Reclaim)] = 1;
+    s.tier.writeLimits[static_cast<size_t>(model::WriteClass::Reclaim)] = 1;
     static_cast<void>(s.takeStep(test::kInServiceGrowth, {.pages = kUnit}));
-    require(s.tier.demotions == 1 && s.tier.inFlight() == 1 && !s.tier.canDemote(WriteClass::Reclaim),
+    require(s.tier.demotions == 1 && s.tier.inFlight() == 1 && !s.tier.canDemote(model::WriteClass::Reclaim),
             "fixture: no write filled the tier's share");
     const Need need{.pages = 4 * kUnit};
     uint64_t from = s.cache.reachVisits(), refusals = s.asked();
@@ -6439,7 +6439,7 @@ TEST(ImmediateEvictionCountsNoLandingPage) {
 // What spilling returns splits into landing (in-flight writes that spill) and owed (copies not started); per request.
 TEST(ReturningSplitsLandingAndOwed) {
   Spilling s;
-  s.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 2;
+  s.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 2;
   s.start(1, promptOf(1000, 8), 8);
   s.start(2, promptOf(5000, 4), 4);
   require(s.cache.writeThrough() == 2, "the first copies were not written");
@@ -6508,6 +6508,28 @@ TEST(ResumePointAndWantedChainsAreCertainReuse) {
     require(states(spec) == 3, "a claim of class " + std::to_string(static_cast<int>(spec.cls)) +
                                    " was not offered the resume point and the wanted chain's state");
   require(states({.cls = ClaimClass::Host}) == 1, "the host's pass for its margin alone was offered certain reuse");
+  // Tip equality ignores queue order and empty chains, but preserves
+  // duplicates. Exercise both bounded and sorted comparisons at their boundary:
+  // replacing the last copy of another tip must release that state's keep.
+  const CacheProbe probe = r.cache.probe(promptOf(1000, 2), {});
+  const CacheProbe otherProbe = r.cache.probe(promptOf(2000, 2), {});
+  for (const size_t count : {16u, 17u}) {
+    std::vector<std::span<const uint64_t>> chains(count, probe.restoredChain());
+    chains.back() = otherProbe.restoredChain();
+    r.cache.setWantedChains(chains);
+    require(states({.cls = ClaimClass::Growth}) == 0,
+            "a wanted tip did not protect its state");
+    std::ranges::reverse(chains);
+    chains.push_back({});
+    r.cache.setWantedChains(chains);
+    require(states({.cls = ClaimClass::Growth}) == 0,
+            "reordering wanted tips or adding an empty chain changed their keeps");
+    chains.front() = probe.restoredChain();
+    r.cache.setWantedChains(chains);
+    require(states({.cls = ClaimClass::Growth}) == 1,
+            "replacing a wanted tip's last occurrence did not release its state");
+    r.cache.checkInvariants();
+  }
   // They free prompt 2's pages alone, and every extent but theirs.
   uint32_t pages = 0;
   for (const engine::Victim &unit : test::offered(r.cache, test::query({.cls = ClaimClass::Growth}, {.pages = 1})))

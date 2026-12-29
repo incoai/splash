@@ -6512,7 +6512,7 @@ public:
     }
   }
 
-  // Restores the spilled pages whole from their copies, as KvPageTier's restore does, over poisoned K/V; the request
+  // Restores the spilled pages whole from their copies, as model::KvPageTier's restore does, over poisoned K/V; the request
   // spills no more.
   void unspill(SpillRequest &request) {
     request.spills = false;

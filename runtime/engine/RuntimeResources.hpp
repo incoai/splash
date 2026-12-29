@@ -7,7 +7,7 @@
 #include "engine/DiskTier.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryGovernor.hpp"
-#include "engine/KvPageTier.hpp"
+#include "model/KvPageTier.hpp"
 #include "ops/PageStorage.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/ExpertStoreStats.hpp"
@@ -279,7 +279,7 @@ private:
   std::unique_ptr<MemoryGovernor::Scope> startScope_;
   std::unique_ptr<kv::PageStorage> kvPages_;
   std::unique_ptr<model::QwenStateStorage> stateStorage_;
-  std::unique_ptr<KvPageTier> kvTier_;
+  std::unique_ptr<model::KvPageTier> kvTier_;
   std::unique_ptr<DiskSpace> diskSpace_;
   std::unique_ptr<KvPool> kvPool_;
   std::unique_ptr<engine::Cache> cache_;

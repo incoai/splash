@@ -2,7 +2,7 @@
 
 #include "engine/CacheRecency.hpp"
 #include "engine/KvPool.hpp"
-#include "engine/KvTier.hpp"
+#include "model/KvTier.hpp"
 #include "engine/RecencyOrder.hpp"
 #include "engine/Types.hpp"
 #include "model/Model.hpp"
@@ -47,6 +47,7 @@ public:
   struct BlockMatch {
     uint64_t id = 0;
     uint32_t physicalPage = noPage;
+    uint64_t indexHash = 0;
   };
 
   // Filling: a restore, whose bytes are not valid until it lands. Draining: a write, whose bytes are final.
@@ -63,6 +64,8 @@ public:
           uint32_t windowPages = 0, uint32_t unitPages = 0)
       : pool_(pool), recency_(recency), spill_(spill), persistent_(persistent), windowPages_(windowPages),
         unitPages_(unitPages), blockOnPage_(pool.pageCount()) {
+    blocks_.reserve(pool.pageCount());
+    index_.reserve(pool.pageCount());
     pool_.observeActivity([this](uint32_t page) { pageActivity(page); });
   }
   KvCache(const KvCache &) = delete;
@@ -72,6 +75,16 @@ public:
   [[nodiscard]] std::optional<BlockMatch> find(uint64_t parentBlock,
                                                std::span<const uint32_t> tokens,
                                                BlockIdentity identity) const;
+  // find() with the parent's indexHash supplied (0 when parentBlock is 0):
+  // the caller that just matched the parent threads its BlockMatch hash
+  // through, saving a hash-map find of the parent per probed block. The
+  // hash must be the parent's; a wrong one can miss but cannot return a
+  // different key (equality still checks parent, identity and tokens).
+  [[nodiscard]] std::optional<BlockMatch> find(uint64_t parentBlock,
+                                               std::span<const uint32_t> tokens,
+                                               BlockIdentity identity,
+                                               uint64_t parentIndexHash) const;
+  [[nodiscard]] uint64_t parent(uint64_t blockId) const { return block(blockId).parent; }
   // Returns the existing page unless a restore fills it; a disk-only block, or with a window a still one, the writer's.
   [[nodiscard]] BlockMatch insert(uint64_t parentBlock,
                                   std::span<const uint32_t> tokens,
@@ -81,7 +94,7 @@ public:
   // From an earlier process, parents before children. False, taking nothing, when another block has the key.
   [[nodiscard]] bool adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
                                     std::span<const uint32_t> tokens, BlockIdentity identity,
-                                    std::shared_ptr<KvDiskSlot> slot, uint64_t lastUsed);
+                                    std::shared_ptr<model::KvDiskSlot> slot, uint64_t lastUsed);
   // New ids follow this one, which an earlier process recorded.
   void continueIdsAfter(uint64_t blockId) noexcept;
   // What a persistent tier records with a block's copy.
@@ -140,6 +153,12 @@ public:
   [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
 
   // A block in transfer is neither evicted nor dropped until the transfer is cleared.
+  struct LookupFacts final {
+    uint32_t page = noPage;
+    bool heldReply = false;
+    bool hadState = false;
+  };
+  [[nodiscard]] LookupFacts lookupFacts(uint64_t blockId) const;
   [[nodiscard]] uint32_t page(uint64_t blockId) const { return block(blockId).page; }
   // The pages beside the base page for the window's K/V, all of them or none; pages() puts the base page first.
   [[nodiscard]] std::span<const uint32_t> window(uint64_t blockId) const { return block(blockId).window; }
@@ -154,7 +173,7 @@ public:
   [[nodiscard]] bool holdsUnit(uint64_t blockId) const { return !block(blockId).window.empty(); }
   // The block whose base or window page this is; 0 for none.
   [[nodiscard]] uint64_t blockOn(uint32_t page) const { return blockOnPage_.at(page); }
-  [[nodiscard]] std::shared_ptr<KvDiskSlot> slot(uint64_t blockId) const { return block(blockId).slot; }
+  [[nodiscard]] std::shared_ptr<model::KvDiskSlot> slot(uint64_t blockId) const { return block(blockId).slot; }
   // A copy of the block's own K/V, with a part for each unit it holds; a copy of another command's does not count.
   [[nodiscard]] bool kvCopied(uint64_t blockId) const;
   // The parts its pages hold, and whether its copy, whoever computed it, has them all.
@@ -338,7 +357,7 @@ public:
   // One transfer at a time; None ends it.
   void setTransfer(uint64_t blockId, Transfer transfer);
   // Null drops the copy, which only a block whose page holds its K/V may do; a disk-only block is erased instead.
-  void setSlot(uint64_t blockId, std::shared_ptr<KvDiskSlot> slot);
+  void setSlot(uint64_t blockId, std::shared_ptr<model::KvDiskSlot> slot);
   // Only for a resident leaf that has a disk copy.
   void dropPage(uint64_t blockId);
   // For a disk-only block whose parent is resident; the content follows, by restore or from a writer.
@@ -418,7 +437,7 @@ private:
     BlockIdentity identity;
     uint32_t page = noPage;
     std::vector<uint32_t> window;
-    std::shared_ptr<KvDiskSlot> slot;
+    std::shared_ptr<model::KvDiskSlot> slot;
     // Of its copy, as noteCopy() last found them: the quota it takes and the parts it has.
     uint64_t copyBytes = 0;
     kv::Components copyParts = 0;
@@ -458,10 +477,11 @@ private:
     bool countedUnit = false, countedBehind = false;
     // In leaves_ while a resident leaf.
     RecencyOrder::Node ramNode = RecencyOrder::allocate();
-    RecencyOrder::Node diskNode = RecencyOrder::allocate();
-    RecencyOrder::Node unneededNode = RecencyOrder::allocate();
+    mutable uint32_t reachPassed = 0, reachOut = 0, reachNow = 0, reachWritten = 0;
+    RecencyOrder::Node diskNode;
+    RecencyOrder::Node unneededNode;
     // In one of two orders: a window part cannot wait for its write and be on disk already.
-    RecencyOrder::Node windowNode = RecencyOrder::allocate();
+    RecencyOrder::Node windowNode;
     // Input and results of reasons(). The child counts stay current while the page is held, so a release needs no scan.
     StateMarks state;
     // Not a reason to stay: it places a resident leaf.
@@ -506,9 +526,9 @@ private:
     bool unneededWindow = false;
   };
 
-  [[nodiscard]] Block &insertBlock(uint64_t id, uint64_t parent, std::span<const uint32_t> tokens,
+  [[nodiscard]] Block &insertBlock(uint64_t id, const Block *above, std::span<const uint32_t> tokens,
                                    BlockIdentity identity, uint32_t page = noPage);
-  void linkParent(Block &child);
+  void linkParent(Block &child, Block *above);
   [[nodiscard]] Block &block(uint64_t blockId);
   [[nodiscard]] const Block &block(uint64_t blockId) const;
   // One order for the dead leaves, and one per combination of the other flags.
@@ -551,7 +571,7 @@ private:
   void placeLeaf(Block &entry, const Orders &placed) noexcept;
   void linkCopyOrders(Block &entry, const Orders &placed) noexcept;
   void linkUnitOrders(Block &entry, const Orders &placed) noexcept;
-  void giveDiskCopy(Block &entry, std::shared_ptr<KvDiskSlot> slot);
+  void giveDiskCopy(Block &entry, std::shared_ptr<model::KvDiskSlot> slot);
   // Call when the copy changed, so that the block's orders and reasons ask no slot.
   void noteCopy(Block &entry) noexcept;
   // The caller reindexes the block.
@@ -620,6 +640,7 @@ private:
   std::array<uint32_t, size_t{2} << kKeeps> unwrittenCounts_{};
   RecencyOrder unwritten_;
   RecencyOrder unneededWindows_;
+  mutable uint32_t reachGeneration_ = 4;
   mutable uint64_t reachVisits_ = 0;
   bool checkReaches_ = false;
   mutable std::vector<HistoryChange> historyChanges_;
