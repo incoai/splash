@@ -267,6 +267,14 @@ of streamed chunks, from a server that sends no usage. `--temperature`, `--top-p
 `--thinking on|server` and `--extra-body` change the requests. A second run against
 the same server finds the short prompts cached: `--nonce SEED` gives it other tags.
 
+Where a server returns `metrics.speculation`, the last columns show draft
+tokens verified per cycle, the fraction accepted, and tokens per cycle
+(1 plus accepted tokens per cycle), from the summed counts. Compare
+`long` and `long replay` at several lengths with the same draft and output
+limit. A lower yield can come from verifying fewer proposals or accepting
+a smaller fraction. Repeat with `--verify-rows all` to hold the draft block
+size fixed. Slower cycles alone reduce throughput without changing yield.
+
 To compare engines, use one Mac, plugged in and idle, one engine at a time, and the
 same model file and options. Then print the runs as one table, which notes where
 their Macs, settings or prompts differ:

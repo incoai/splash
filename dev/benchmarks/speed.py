@@ -122,6 +122,14 @@ def stream(url: str, key: str | None, body: dict, timeout: float) -> dict:
             # together, so one event alone cannot time a decode interval.
             received = time.perf_counter()
             row["usage"] = event.get("usage") or row["usage"]
+            metrics = event.get("metrics")
+            if isinstance(metrics, dict):
+                counts = metrics.get("speculation")
+                if isinstance(counts, dict) and all(
+                    type(counts.get(k)) is int and counts[k] >= 0
+                    for k in ("drafted_tokens", "accepted_draft_tokens", "cycles")
+                ):
+                    row["speculation"] = counts
             for choice in event.get("choices") or []:
                 delta = choice.get("delta") or {}
                 content = delta.get("content") or ""
@@ -266,6 +274,14 @@ def summarize(rows: list) -> list:
         if concurrency > 1 and done:
             wall = max(row["end"] for row in done) - min(row["start"] for row in done)
             line["aggregate_tps"] = sum(row["completion_tokens"] for row in done) / wall
+        drafts = [row["speculation"] for row in done if row.get("speculation")]
+        cycles = sum(d["cycles"] for d in drafts)
+        proposed = sum(d["drafted_tokens"] for d in drafts)
+        accepted = sum(d["accepted_draft_tokens"] for d in drafts)
+        if cycles and proposed:
+            line["tokens_per_cycle"] = 1 + accepted / cycles
+            line["proposals_per_cycle"] = proposed / cycles
+            line["acceptance"] = accepted / proposed
         line["counted"] = any(row["tokens_from"] == "chunks" for row in done)
         line["reasoning"] = sum(row["reasoning_chunks"] > 0 for row in done)
         lines.append(line)
@@ -279,8 +295,8 @@ def number(value, digits=0) -> str:
 def table(lines: list) -> str:
     out = [
         "| engine | case | c | ok | prompt tok | cached | output tok | TTFT ms"
-        " | prefill tok/s | decode tok/s | aggregate tok/s |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        " | prefill tok/s | decode tok/s | aggregate tok/s | draft/cycle | accepted | tok/cycle |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for line in lines:
         mark = "~" if line["counted"] else ""
@@ -301,6 +317,9 @@ def table(lines: list) -> str:
             number(line["prefill_tps"]),
             mark + decode,
             "-" if aggregate is None else mark + number(aggregate, 1),
+            number(line.get("proposals_per_cycle"), 2),
+            f"{line['acceptance']:.1%}" if "acceptance" in line else "-",
+            number(line.get("tokens_per_cycle"), 2),
         )
         out.append("| " + " | ".join(map(str, cells)) + " |")
     return "\n".join(out)

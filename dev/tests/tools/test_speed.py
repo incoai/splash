@@ -141,6 +141,22 @@ class StreamTests(unittest.TestCase):
         body = speed.request_body("fake-model", "hi", 16, arguments(**changes))
         return speed.measure(speed.stream(server.url, None, body, 10))
 
+    def test_draft_yield_counts_verified_proposals_and_cycles_separately(self):
+        counts = {"drafted_tokens": 30, "accepted_draft_tokens": 12, "cycles": 3}
+        frame = USAGE | {"metrics": {"speculation": counts}}
+        row = self.request(self.serve([(0, chunk("a")), (0, frame)]))
+        self.assertEqual(row["speculation"], counts)
+        other = {"drafted_tokens": 6, "accepted_draft_tokens": 2, "cycles": 1}
+        rows = [
+            dict(row, engine="e", case="long", concurrency=1, speculation=values)
+            for values in (counts, other)
+        ]
+        (line,) = speed.summarize(rows)
+        self.assertEqual(line["tokens_per_cycle"], 4.5)
+        self.assertEqual(line["proposals_per_cycle"], 9)
+        self.assertEqual(line["acceptance"], 14 / 36)
+        self.assertIn("38.9%", speed.table([line]))
+
     def test_times_and_rates_follow_the_stream_and_its_usage(self):
         # A role, keepalive or usage frame does not extend the interval.
         frames = [
