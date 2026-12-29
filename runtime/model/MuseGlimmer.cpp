@@ -1,5 +1,6 @@
 #include "model/MuseGlimmer.hpp"
 
+#include "metal/abi/AneFfn.h"
 #include "model/QwenTargetLoader.hpp"
 
 #include <algorithm>
@@ -39,4 +40,23 @@ MuseGlimmerWeights loadTargetWeights(metal::MetalBackend &backend, MuseGlimmerLa
       });
 }
 
+std::optional<ops::Projection::RowRange> attentionGate(const MuseGlimmerLayerWeights &layer) noexcept {
+  const ops::Projection &input = layer.mixer.inputProjection;
+  const uint32_t width = layer.mixer.outputProjection.inputSize;
+  if (input.rotation || input.lora || input.isTrellis() || width % ANE_FFN_INTERMEDIATE_BLOCK ||
+      input.outputSize < 2 * width)
+    return std::nullopt;
+  for (const ops::QuantizedSegment &segment : input.blocks().segments)
+    if (segment.columnOffset <= width && segment.columnOffset + segment.outputSize >= 2 * width)
+      return segment.isFloat() ? std::nullopt : std::optional(ops::Projection::RowRange{width, width});
+  return std::nullopt;
+}
+
+const ops::Projection *attentionOutput(const MuseGlimmerLayerWeights &layer) noexcept {
+  return &layer.mixer.outputProjection;
+}
+
+SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &layout) {
+  return {.stageRows = familySplitPrefillRows(layout)};
+}
 } // namespace splash::model

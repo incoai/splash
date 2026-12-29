@@ -267,6 +267,7 @@ public:
                     .scoreTokens = {request.scoreTokens.begin(),
                                     request.scoreTokens.end()}});
         prompts[request.id].assign(request.prompt.begin(), request.prompt.end());
+        requests.at(request.id).prefillRows = request.prompt.size();
         return {lane, StateFailure::None};
       }
     }
@@ -315,6 +316,7 @@ public:
         entry.resident = true;
         entry.position = 0;
         entry.replaying = true;
+        entry.prefillRows = request.prompt.size();
         resumedPrompts.emplace_back(request.prompt.begin(), request.prompt.end());
         ++resumptions;
         return {lane, StateFailure::None};
@@ -349,6 +351,8 @@ public:
     std::vector<ModelStepResult> result;
     for (const auto &item : items) {
       requireRows(item, item.logicalPosition);
+      if (item.logicalPosition + item.tokenCount + item.rowsAfter != requests.at(item.requestId).prefillRows)
+        throw std::logic_error("a prefill chunk does not name the prompt's rows past it");
       if (kv) {
         const uint64_t end = item.logicalPosition + item.tokenCount;
         for (uint64_t row = (item.logicalPosition + engine::KvCache::pageTokens - 1) /
@@ -566,7 +570,7 @@ public:
     } else if (plan.kind == WorkKind::Prefill && holdPrefillUntil) {
       heldCompletion = std::move(completion);
       ticket = std::make_unique<HeldTicket>(prefill(plan, items),
-                                            holdPrefillUntil, 1.0);
+                                            holdPrefillUntil, 1.0, heldGiveUps);
     } else if (plan.kind == WorkKind::Prefill && plan.pass + 1 < plan.passes) {
       // A pass before a command's last commits nothing, as the production
       // runtime's returns.
@@ -583,7 +587,8 @@ public:
   }
   // A command holds groupRows rows in up to `passes` passes, and streams the history of one lane at most.
   model::CommandLimits commandLimits() const noexcept override {
-    return {.commandRows = groupRows,
+    return {.commandRows = std::max(groupRows, loneRows),
+            .loneRows = loneRows,
             .layers = passes,
             .minimumUnitRows = splitRows ? splitRows : 1u,
             .lanes = lanes,
@@ -862,6 +867,8 @@ public:
     uint32_t position = 0;
     bool resident = false;
     bool replaying = false;
+    // The rows its prefill, or its replay, ends at.
+    uint64_t prefillRows = 0;
     bool constrained = false;
     std::vector<uint32_t> scoreTokens;
     // Waits for its first token's mask.
@@ -978,6 +985,8 @@ public:
   bool firstTokens = false;
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
+  // Set, a held prefill command may be given up (ModelBatchTicket::giveUp), and counts it.
+  std::shared_ptr<uint32_t> heldGiveUps;
   // Set, each prefill command is two: the first runs until the flag is
   // true, and the engine's advance() then runs the second (StagedTicket).
   std::shared_ptr<std::atomic<bool>> stagePrefillUntil;
@@ -1005,6 +1014,9 @@ public:
   // The most rows of a prefill command (CommandLimits::commandRows): a
   // chunk's, or a prefill group's, as where experts stream.
   uint32_t groupRows = model::ExecutionLimits::prefillTokenBudget;
+  // The rows of a lone prompt's command of the split's steps
+  // (CommandLimits::loneRows), none without them.
+  uint32_t loneRows = 0;
   // The target's layers, over which a prefill command runs in as many passes
   // at most (CommandLimits::layers).
   uint32_t passes = 1;

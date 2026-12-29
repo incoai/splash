@@ -744,7 +744,7 @@ void testSyntheticModel(MetalBackend &backend,
                 "target full-attention layer has the wrong typed layout");
         require(loadedTarget.files.size() == target.layers + 2,
                 "target file records are incomplete");
-        require(model.draft.files.size() == draft.layers + 1,
+        require(model.draft.files.size() == 2 * (draft.layers + 1),
                 "draft file records are incomplete");
         require(declaredBytes(loadedTarget.files) == expected.targetBytes,
                 "target declared byte accounting is wrong");

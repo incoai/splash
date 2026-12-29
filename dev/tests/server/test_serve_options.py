@@ -164,6 +164,13 @@ OPTIONS = {
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
     ),
+    "--ane-layers": (
+        [
+            (["--ane-layers", "/a/b c"], Path("/a/b c")),
+            (["--ane-layers", "~/a"], Path(os.path.expanduser("~/a"))),
+        ],
+        [["--ane-layers", ""], ["--ane-layers", "/a", "--disable-ane"]],
+    ),
     "--activations": values(
         "--activations", {"auto": "auto", "bf16": "bf16"}, ("", "on", "off", "BF16")
     ),
@@ -585,8 +592,9 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but for those refused together, each without the other.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--ane-layers"),
+            ("--default-reasoning-effort", "--disable-ane", "--recalibrate-ane"),
+            ("--reasoning-effort", "--recalibrate-ane", "--ane-layers"),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)
@@ -771,6 +779,143 @@ class ServeOptionsTests(unittest.TestCase):
                 "1000000",
             ],
         )
+
+    def test_ane_option_conflicts_and_duplicates(self):
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__, case="defaults"):
+                defaults = parse(required)
+                self.assertFalse(defaults.disable_ane)
+                self.assertFalse(defaults.recalibrate_ane)
+                self.assertIsNone(defaults.ane_layers)
+                self.assertEqual(serve_options.serve_argv(defaults), [])
+                self.assertEqual(serve_options.engine_argv(defaults), ["auto", "auto"])
+            for (
+                arguments,
+                expected_disable,
+                expected_recalibrate,
+                expected_layers,
+                expected_serve,
+                expected_engine,
+            ) in (
+                (
+                    ["--disable-ane", "--disable-ane"],
+                    True,
+                    False,
+                    None,
+                    ["--disable-ane"],
+                    ["auto", "auto", "--ane", "off"],
+                ),
+                (
+                    ["--recalibrate-ane", "--recalibrate-ane"],
+                    False,
+                    True,
+                    None,
+                    ["--recalibrate-ane"],
+                    ["auto", "auto", "--ane-calibration", "again"],
+                ),
+                (
+                    ["--ane-layers", "/a", "--ane-layers", "/b"],
+                    False,
+                    False,
+                    Path("/b"),
+                    ["--ane-layers=/b"],
+                    ["auto", "auto", "--ane-layers", "/b"],
+                ),
+                (
+                    ["--ane-layers=/a", "--ane-layers=/b"],
+                    False,
+                    False,
+                    Path("/b"),
+                    ["--ane-layers=/b"],
+                    ["auto", "auto", "--ane-layers", "/b"],
+                ),
+            ):
+                with self.subTest(parser=parse.__module__, arguments=arguments):
+                    parsed = parse([*required, *arguments])
+                    self.assertIs(parsed.disable_ane, expected_disable)
+                    self.assertIs(parsed.recalibrate_ane, expected_recalibrate)
+                    self.assertEqual(parsed.ane_layers, expected_layers)
+                    self.assertEqual(serve_options.serve_argv(parsed), expected_serve)
+                    self.assertEqual(serve_options.engine_argv(parsed), expected_engine)
+            for arguments, expected_flags in (
+                (
+                    ["--recalibrate-ane", "--disable-ane"],
+                    ("--recalibrate-ane", "--disable-ane"),
+                ),
+                (
+                    ["--disable-ane", "--recalibrate-ane"],
+                    ("--recalibrate-ane", "--disable-ane"),
+                ),
+                (
+                    ["--ane-layers", "/a", "--disable-ane"],
+                    ("--ane-layers", "--disable-ane"),
+                ),
+                (
+                    ["--disable-ane", "--ane-layers", "/a"],
+                    ("--ane-layers", "--disable-ane"),
+                ),
+                (
+                    ["--ane-layers=/a", "--disable-ane"],
+                    ("--ane-layers", "--disable-ane"),
+                ),
+                (
+                    ["--disable-ane", "--ane-layers=/a"],
+                    ("--ane-layers", "--disable-ane"),
+                ),
+                (
+                    ["--ane-layers", "/a", "--recalibrate-ane"],
+                    ("--ane-layers", "--recalibrate-ane"),
+                ),
+                (
+                    ["--recalibrate-ane", "--ane-layers", "/a"],
+                    ("--ane-layers", "--recalibrate-ane"),
+                ),
+                (
+                    ["--ane-layers=/a", "--recalibrate-ane"],
+                    ("--ane-layers", "--recalibrate-ane"),
+                ),
+                (
+                    ["--recalibrate-ane", "--ane-layers=/a"],
+                    ("--ane-layers", "--recalibrate-ane"),
+                ),
+                (
+                    ["--ane-layers", "/a", "--recalibrate-ane", "--ane-layers", "/b"],
+                    ("--ane-layers", "--recalibrate-ane"),
+                ),
+                (
+                    ["--disable-ane", "--recalibrate-ane", "--ane-layers", "/a"],
+                    ("--recalibrate-ane", "--disable-ane"),
+                ),
+                (
+                    ["--ane-layers", "/a", "--recalibrate-ane", "--disable-ane"],
+                    ("--recalibrate-ane", "--disable-ane"),
+                ),
+                (
+                    ["--recalibrate-ane", "--ane-layers", "/a", "--disable-ane"],
+                    ("--recalibrate-ane", "--disable-ane"),
+                ),
+                (["--ane-layers", "/a", "--ane-layers", ""], ("--ane-layers",)),
+            ):
+                with self.subTest(parser=parse.__module__, rejected=arguments):
+                    message = self.refuse(parse, [*required, *arguments])
+                    for flag in expected_flags:
+                        self.assertIn(flag, message)
+
+    def test_help_lists_ane_options(self):
+        for parse, arguments in (
+            (api.parse_args, ["--help"]),
+            (launcher.parse_args, ["serve", "--help"]),
+        ):
+            with (
+                self.subTest(parser=parse.__module__),
+                mock.patch("sys.stdout", io.StringIO()) as stdout,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                parse(arguments)
+            self.assertEqual(raised.exception.code, 0)
+            help_text = stdout.getvalue()
+            for flag in ("--disable-ane", "--recalibrate-ane", "--ane-layers"):
+                self.assertIn(flag, help_text)
 
 
 if __name__ == "__main__":

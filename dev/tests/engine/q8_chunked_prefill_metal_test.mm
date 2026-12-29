@@ -283,7 +283,8 @@ void fillCurrent(Case &data, uint32_t variant = 0, uint32_t queryOffset = 0) {
 
 SplashAttentionParams sequenceParams(const Case &data, uint32_t splits = 0) {
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = data.params.chunk_tokens,
-                               .trees = 0, .last_rows = 0, .kv = data.layer, .sequence = {}, .tile_sequence = {}};
+                               .trees = 0, .last_rows = 0, .shared_pages = 0, .kv = data.layer, .sequence = {},
+                               .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = data.params.committed_tokens,
                         .row_bound = data.params.chunk_tokens,
                         .layout_row = 0,
@@ -807,7 +808,7 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
       HostKvExtents::mixedPages(geometry, 2 * lanes, lanes);
 
   SplashAttentionParams params{.sequences = lanes, .first_sequence = 0, .rows = lanes * rows,
-                               .trees = 0, .last_rows = 0, .kv = pool.pages->layer(kLayer),
+                               .trees = 0, .last_rows = 0, .shared_pages = 0, .kv = pool.pages->layer(kLayer),
                                .sequence = {}, .tile_sequence = {}};
   id<MTLBuffer> layout = makeBuffer(device, lanes * sizeof(SplashLaneRows));
   std::array<std::array<uint32_t, 2>, lanes> tables{};
@@ -917,10 +918,10 @@ void testContract() {
   static_assert(offsetof(SplashAttentionSequence, first_slot) == 32);
   static_assert(offsetof(SplashAttentionSequence, block_stride) == 36);
   static_assert(offsetof(SplashAttentionSequence, block_list) == 40);
-  static_assert(offsetof(SplashAttentionParams, kv) == 20 && offsetof(SplashAttentionParams, sequence) == 28 &&
-                offsetof(SplashAttentionParams, tile_sequence) == 28 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+  static_assert(offsetof(SplashAttentionParams, kv) == 24 && offsetof(SplashAttentionParams, sequence) == 32 &&
+                offsetof(SplashAttentionParams, tile_sequence) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH &&
                 sizeof(SplashAttentionParams) ==
-                    28 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES);
+                    32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES);
   // An indirect dispatch reads the grid that leads the list.
   static_assert(offsetof(SplashAttentionSplits, threadgroups) == 0 && offsetof(SplashAttentionSplits, first_slot) == 12 &&
                 offsetof(SplashAttentionSplits, split_count) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH &&

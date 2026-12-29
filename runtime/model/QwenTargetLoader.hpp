@@ -87,7 +87,16 @@ void readQwenTargetHead(Weights &result, const Layout &layout, Files &&files, co
     result.logitsProjection = readHead(file, layout.vocabularySize, layout.hiddenSize);
     result.files.push_back(file.finish());
   }
-  {
+  if (std::optional<TargetImages::StreamedTable> table = files.streamTable()) {
+    // Rows retain the file's format and are gathered from step staging.
+    if (table->store->table().rows != layout.vocabularySize)
+      throw WeightStoreError("the token table does not match the vocabulary");
+    result.tokenEmbedding.outputSize = layout.vocabularySize;
+    result.tokenEmbedding.inputSize = layout.hiddenSize;
+    result.streamedTokenFormat = table->format;
+    result.streamedTable = std::move(table->store);
+    result.files.push_back(std::move(table->record));
+  } else {
     WeightFile file = files.embedding();
     result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
     result.files.push_back(file.finish());

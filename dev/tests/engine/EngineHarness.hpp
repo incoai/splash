@@ -48,6 +48,8 @@ struct HarnessOptions final {
   std::function<void(Executor &)> shape;
   std::optional<engine::CacheWindowPolicy> window;
   std::shared_ptr<model::DiskBudget> writeBudget{};
+  // What the parts of EngineConfig::turns hold, which a tick may change.
+  std::function<uint64_t()> turnState{};
 };
 
 class EngineHarness final {
@@ -130,6 +132,8 @@ public:
         advanceTo(nextInstant());
     require(done(), what);
   }
+  // Moves the clock on to the next instant anything is due, as the native loop sleeps after a tick without progress.
+  void sleep() { advanceTo(nextInstant()); }
   void runUntilIdle(uint32_t steps = 100'000) {
     runUntil([&] { return idle(engine); }, "the engine did not become idle", steps);
   }
@@ -257,6 +261,7 @@ private:
                                  snapshot.resources.stateCache.bytes,
                                  snapshot.resources.kvTier.usedBytes,
                                  engine.commandInFlight(),
+                                 options_.turnState ? options_.turnState() : 0,
                                  cache.transfersInFlight(),
                                  cache.copyingAheadBytes(),
                                  storage.allocatedBytes(),

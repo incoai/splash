@@ -28,7 +28,9 @@ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root
 
 VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
                                      const VisionLoader *loader, bool deferred) {
-  return loader ? loadVisionTowerWeights(backend, images, *loader, deferred) : VisionTowerWeights{};
+  if (!loader) return {};
+  if (auto stream = loader->stream()) return streamVisionTowerWeights(std::move(stream), images, *loader);
+  return loadVisionTowerWeights(backend, images, *loader, deferred);
 }
 
 namespace {
@@ -137,7 +139,12 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
+  const size_t beforeDraft = images.count();
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  // Draft images hold layer and model context weights first, then proposal weights.
+  result.lastProposalImage = images.count();
+  if ((result.lastProposalImage - beforeDraft) % 2) throw std::logic_error("a draft's images are not in two halves");
+  result.firstProposalImage = beforeDraft + (result.lastProposalImage - beforeDraft) / 2;
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <system_error>
 
 namespace splash::model {
@@ -177,6 +178,79 @@ ImagePlan VisionLoader::image() const {
           vision::imageFormats(planned_->plan)};
 }
 
+namespace {
+
+// A Muse Glimmer stream uses two block-sized slots, alternating blocks so one is never written while in use.
+class MuseGlimmerStream final : public ops::VisionStream {
+public:
+  MuseGlimmerStream(ops::VisionLayout layout, MuseGlimmerVisionParts parts, std::function<void()> checkUnchanged)
+      : layout_(layout), parts_(std::make_shared<const MuseGlimmerVisionParts>(std::move(parts))),
+        checkUnchanged_(std::move(checkUnchanged)) {}
+
+  [[nodiscard]] uint64_t bytes() const noexcept override {
+    return parts_->ends.bytes + kSlots * parts_->blocks.front().bytes;
+  }
+
+  [[nodiscard]] Opened open(metal::MetalBackend &backend) const override {
+    // Runner-held handles keep slot buffers alive; do not rewrite a slot until its block is no longer held.
+    struct Slots {
+      std::array<metal::MetalBuffer, kSlots> buffers;
+      std::array<std::optional<uint32_t>, kSlots> holds;
+    };
+    const auto slots = std::make_shared<Slots>();
+    const metal::MetalBuffer ends =
+        backend.allocateBuffer(parts_->ends.bytes, metal::BufferStorage::Shared, "vision tower ends");
+    for (metal::MetalBuffer &slot : slots->buffers)
+      slot = backend.allocateBuffer(parts_->blocks.front().bytes, metal::BufferStorage::Shared, "vision tower block");
+    vision::writeVision(contentsOf(ends), parts_->ends);
+
+    Opened opened;
+    opened.slots = slots->buffers;
+    opened.load = [slots, parts = parts_, checkUnchanged = checkUnchanged_](uint32_t block) {
+      const uint32_t slot = block % kSlots;
+      if (slots->holds[slot] == block) return;
+      slots->holds[slot].reset();
+      vision::writeVision(contentsOf(slots->buffers[slot]), parts->blocks.at(block));
+      checkUnchanged();
+      slots->holds[slot] = block;
+    };
+    opened.weights.layout = layout_;
+    const auto file = [&](const metal::MetalBuffer &buffer, const vision::Plan &plan) {
+      return WeightFile(backend, buffer, "vision/model.bin", kVisionMagic, layout_.depth, 0, plan.bytes, {});
+    };
+    WeightFile endsFile = file(ends, parts_->ends);
+    readMuseGlimmerEnds(endsFile, layout_, parts_->ends, opened.weights);
+    endsFile.finish();
+    std::array<ops::VisionBlock, kSlots> views;
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+      opened.load(slot);
+      WeightFile block = file(slots->buffers[slot], parts_->blocks[slot]);
+      views[slot] = readMuseGlimmerBlock(block, layout_, parts_->blocks[slot], slot);
+      block.finish();
+    }
+    for (uint32_t index = 0; index < layout_.depth; ++index) opened.weights.blocks.push_back(views[index % kSlots]);
+    return opened;
+  }
+
+private:
+  ops::VisionLayout layout_;
+  std::shared_ptr<const MuseGlimmerVisionParts> parts_;
+  std::function<void()> checkUnchanged_;
+};
+
+} // namespace
+
+std::shared_ptr<const ops::VisionStream> VisionLoader::stream() const {
+  if (planned_->layout.tower != ops::VisionTower::MuseGlimmer || !planned_->mmproj ||
+      planned_->layout.depth < ops::VisionStream::kSlots)
+    return nullptr;
+  std::optional<MuseGlimmerVisionParts> parts = splitMuseGlimmerVision(planned_->plan);
+  if (!parts) return nullptr;
+  // Keep the source open while any stream reads from it.
+  return std::make_shared<const MuseGlimmerStream>(planned_->layout, std::move(*parts),
+                                                   [planned = planned_] { planned->checkUnchanged(); });
+}
+
 void VisionLoader::check() const {
   const ImagePlan plan = image();
   const uint64_t bytes = plan.bytes;
@@ -196,6 +270,17 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   result.files.push_back(file.finish());
   result.actualAllocatedBytes =
       images.deferredBytes() + metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
+  return result;
+}
+
+VisionTowerWeights streamVisionTowerWeights(std::shared_ptr<const ops::VisionStream> stream, const WeightImages &images,
+                                            const VisionLoader &source) {
+  const ImagePlan image = source.image();
+  VisionTowerWeights result;
+  result.tensors.layout = source.layout();
+  result.tensors.stream = std::move(stream);
+  result.files.push_back({image.component, image.magic, image.layer, image.type, image.bytes, images.contentIdentity(),
+                          image.formats});
   return result;
 }
 

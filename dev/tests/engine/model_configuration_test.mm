@@ -2121,6 +2121,7 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
       R"("quantization_config":{"quant_method":"fractional_q4","bits":4,"group_size":256,"format":"packed"})");
   auto expected = descriptor.draft;
   expected.fractionalQ4 = true;
+  expected.contextByLayers = true;
   require(inspect(packedDraft).draft == expected, "the packed assistant changed Muse Glimmer's draft geometry");
   refuses(packedDraft.with(&SourceModel::draft, R"("group_size":256)", R"("group_size":128)"),
           "quantization_config of fractional_q4 must be 4 bits in groups of 256", "an INT4 draft of group 128 loaded");

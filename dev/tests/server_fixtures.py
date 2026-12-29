@@ -1049,6 +1049,7 @@ def main_args(**overrides):
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
             "recalibrate_ane": False,
+            "ane_layers": None,
             "activations": None,
             "loop_adapter": None,
             "verify_rows": "auto",

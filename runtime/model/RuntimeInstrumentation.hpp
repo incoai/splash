@@ -22,11 +22,14 @@ public:
   // fp32, the target's vocabulary per row; valid until the next command. A decode step's hold every logit only while
   // capturing (captureTargetLogits).
   [[nodiscard]] static std::span<const float> lastLogits(const Runtime &runtime, uint32_t lane);
-  // Of the first chunk of the last prefill command: bf16 rows of each target layer the draft reads, hiddenSize values
-  // each; valid until the next prefill.
-  [[nodiscard]] static std::span<const uint16_t> lastCapturedRows(const Runtime &runtime);
+  // Return the last command's captured draft rows for a chunk, after the preceding chunks captured before rows. The
+  // span is valid until the next prefill.
+  [[nodiscard]] static std::span<const uint16_t> lastCapturedRows(const Runtime &runtime, uint32_t chunk = 0,
+                                                                  uint32_t before = 0);
+  // Return lane's draft key and value rings, followed by its context window.
+  [[nodiscard]] static std::vector<uint8_t> draftContext(const Runtime &runtime, uint32_t lane);
   // Of the same chunk, three (t, h, w) per row.
-  [[nodiscard]] static std::span<const uint32_t> lastTargetPositions(const Runtime &runtime);
+  [[nodiscard]] static std::span<const uint32_t> lastTargetPositions(const Runtime &runtime, uint32_t chunk = 0);
   // Whether a command may lead: commandLimits() says no under VerifyRows::All.
   [[nodiscard]] static bool leads(const Runtime &runtime);
   // Whether a group's chunks run their experts in pairs.

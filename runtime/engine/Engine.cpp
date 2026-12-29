@@ -1,5 +1,6 @@
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
+#include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "engine/EngineAllocate.hpp"
 
@@ -70,6 +71,8 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
     throw std::invalid_argument("a target that can spill needs its page and slot sizes");
   if (config_.weights)
     weights_.emplace(*config_.weights);
+  if (config_.turns)
+    turns_.emplace(*config_.turns);
   // In this order on a tie. The callbacks must not capture the engine, which the cache and the model outlive.
   MemoryLedger &ledger = config_.governor->ledger();
   ledger.addSource(cache_);
@@ -130,7 +133,8 @@ void Engine::submit(EngineRequest value) {
   requestState.request = std::move(value);
   Request &stored =
       requests_.emplace(id, std::move(requestState)).first->second;
-  scheduler_.submit({.id = id, .priority = stored.request.priority, .prefillTokens = stored.promptTokens});
+  scheduler_.submit({.id = id, .priority = stored.request.priority, .prefillTokens = stored.promptTokens,
+                     .answers = stored.request.maxNewTokens > 1});
   ++counters_.submitted;
   // Only an in-process caller can submit a request carrying pixels.
   if (stored.request.imagePixels.capacity())
@@ -337,6 +341,11 @@ bool Engine::tick(double now) {
     scheduler_.setLimits(model_.commandLimits());
   progressed = admitQueued(now, waitingStarts) || progressed;
   sweepTerminal(now);
+  if (turns_ && !passCommand_.progress() && !takeTurn(now)) {
+    sweepTerminal(now);
+    // Recheck refusals and Neural Engine waits at nextWakeupMilliseconds.
+    return progressed || (!turnRefused_ && !turnWaits_);
+  }
   // Ends, as each plan sent back excludes a lane, caps its rows or converts it. A runnable lane keeps no retry time.
   std::vector<uint64_t> excluded, refused;
   for (auto &[id, active] : requests_)
@@ -386,8 +395,10 @@ bool Engine::tick(double now) {
         settleEnded(passCommand_.yield(true));
       tickHosts_.add(static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(AwakeClock::now() - planning).count()));
+      BatchPlan command = *plan;
+      command.proposes = proposes_;
       std::unique_ptr<ModelBatchTicket> ticket =
-          model_.submit(*plan, items, completionNotifier_);
+          model_.submit(command, items, completionNotifier_);
       if (!ticket) {
         throw std::logic_error("model returned an empty command ticket");
       }
@@ -529,6 +540,10 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
       by(unitWait_->until);
     if (pause_)
       by(pause_->until);
+    if (turnRefused_)
+      by(turnRefused_->retry);
+    if (turnWaits_)
+      by(*turnWaits_);
   }
   // A retry time that neither a lane nor admission would act on must not wake the loop: a completion will.
   const std::optional<RequestPriority> tier = suspendedTier();
@@ -1052,7 +1067,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
       active.replayPoint = cache_.useState(lookup.state->kvBlock());
     }
   }
-  model_.setDraftContextPlan(active.request.id, std::move(draft));
+  setDraftPlan(active, std::move(draft));
   if (!active.boundCounted && active.outputLimit < active.request.maxNewTokens) {
     active.boundCounted = true;
     ++counters_.spill.bounded;
@@ -1204,6 +1219,11 @@ bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after, bool co
   return changed;
 }
 
+void Engine::setDraftPlan(Request &active, DraftContextPlan plan) {
+  active.draftPlan = plan;
+  model_.setDraftContextPlan(active.request.id, std::move(plan));
+}
+
 DraftContextPlan Engine::pendingDraftStatePlan(const Request &active,
                                                uint32_t stateBoundary) const {
   std::vector<uint32_t> boundaries;
@@ -1302,8 +1322,7 @@ void Engine::publishReachedStateBoundaries(
   if (captured != captures.size())
     throw std::logic_error("prefill captured a state boundary it did not reach");
   if (checkPeers && addSharedPrefillBoundaries(active, promptProcessed, endedAtBoundary))
-    model_.setDraftContextPlan(
-        active.request.id, pendingDraftStatePlan(active, promptProcessed));
+    setDraftPlan(active, pendingDraftStatePlan(active, promptProcessed));
   if (active.stateBoundaryCursor == active.stateBoundaries.size())
     discardPendingStateBoundaries(active);
 }
@@ -1557,10 +1576,11 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     item.logicalPosition = prefill ? scheduled.promptOffset : active.exactTokens.size();
     item.tokenCount = scheduled.tokenCount;
     setPageTable(item, cache_.cutPageTable(active.request.id, item.logicalPosition, item.tokenCount));
-    if (prefill)
-      item.inputTokens =
-          std::span<const uint32_t>(active.exactTokens)
-              .subspan(scheduled.promptOffset, scheduled.tokenCount);
+    if (prefill) {
+      const std::span<const uint32_t> rest = std::span<const uint32_t>(active.exactTokens).subspan(scheduled.promptOffset);
+      item.inputTokens = rest.first(scheduled.tokenCount);
+      item.rowsAfter = static_cast<uint32_t>(rest.size() - scheduled.tokenCount);
+    }
     active.fittingRows += std::min(active.fittingRows, std::numeric_limits<uint32_t>::max() - active.fittingRows);
     item.stateCaptures = std::move(states[index]);
     items.push_back(std::move(item));
@@ -1577,12 +1597,20 @@ bool Engine::gainsIndexPages(std::optional<KvMode> mode, uint64_t processed) con
 std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> candidates) const {
   std::vector<LaneShape> shapes;
   const auto spills = [&](KvMode mode) { return config_.spill.always && mode == KvMode::Spill; };
+  // A long command ends where the draft memory no longer holds its captured rows.
+  const auto reach = [&](uint64_t id, const Request &active) {
+    constexpr uint32_t any = std::numeric_limits<uint32_t>::max();
+    const uint32_t rows = model_.commandLimits().loneRows, begin = scheduler_.promptProcessed(id);
+    if (!rows) return any;
+    const uint32_t held = draftCaptureReach(active.draftPlan, begin, rows);
+    return held < rows ? held : any;
+  };
   for (const auto &[id, active] : requests_)
     if (active.lane && scheduler_.phase(id) == Phase::Prefill)
       shapes.push_back({.requestId = id,
                         .indexPages = cache_.indexPages(id),
                         .gainsIndexPages = gainsIndexPages(active.kvMode, scheduler_.promptProcessed(id)),
-                        .rowCap = std::min(active.rowCap.value_or(active.fittingRows), active.fittingRows),
+                        .rowCap = std::min({active.rowCap.value_or(active.fittingRows), active.fittingRows, reach(id, active)}),
                         .spill = spills(active.kvMode) || cache_.holdsIndexPages(id),
                         .ended = active.pendingEnd.has_value()});
   for (const PrefillAdmission &candidate : candidates) {
@@ -1878,13 +1906,20 @@ void Engine::settle(Request &active, LaneEnd end) {
   const uint64_t id = active.request.id;
   const bool running = inFlight(id);
   if (active.restore || running || passCommand_.holds(id)) {
+    const bool ended = active.pendingEnd.has_value();
     deferEnd(active, std::move(end));
     if (active.restore) {
       if (active.restore->ticket)
         active.restore->ticket->cancel();
     } else {
-      if (running)
+      if (running) {
         pending_->ticket->abandonMask(id);
+        // A whole prompt command whose requests have all ended.
+        if (!ended && pending_->plan.kind == WorkKind::Prefill && pending_->plan.passes <= 1 &&
+            std::ranges::all_of(pending_->plan.items,
+                                [&](const BatchItem &item) { return request(item.requestId).pendingEnd.has_value(); }))
+          pending_->ticket->giveUp();
+      }
       settleEnded(passCommand_.laneEnded(id, running));
     }
     return;
@@ -2181,10 +2216,12 @@ void Engine::sweepTerminal(double now) {
 }
 
 bool Engine::releaseIdleWeights(double now) {
-  return weights_.value().release(idle(), now - idleSinceMilliseconds_);
+  return weights_.value().release(idle() && (!turns_ || turns_->settled()), now - idleSinceMilliseconds_);
 }
 
-bool Engine::releaseWeights() { return weights_.value().release(idle(), std::nullopt); }
+bool Engine::releaseWeights() {
+  return weights_.value().release(idle() && (!turns_ || turns_->settled()), std::nullopt);
+}
 
 void Engine::setGpuShare(uint32_t percent, double now) {
   if (percent < kLeastGpuSharePercent || percent > 100)
@@ -2208,6 +2245,60 @@ WeightsSnapshot Engine::weightsSnapshot() const {
                           return !entry.second.finalized;
                         }));
   return snapshot;
+}
+
+bool Engine::takeTurn(double now) {
+  MemoryTurns::Need need;
+  bool prompts = false;
+  for (const auto &[id, active] : requests_) {
+    if (!active.lane || active.finalized) continue;
+    if (scheduler_.phase(id) != Phase::Prefill) {
+      need.decode = true;
+      continue;
+    }
+    prompts = true;
+    // Count remaining prompt rows, including rows past the replay point captured by reserveCaptures.
+    need.promptTokens =
+        std::max(need.promptTokens, active.replayTokens - std::min(scheduler_.promptProcessed(id), active.replayTokens));
+  }
+  need.decode = need.decode || !prompts;
+  // Memory returned by one part covers the other; advanceWeights restores what the Floor claim lacks.
+  ClaimHandle claim;
+  claim.governor = &governor();
+  claim.id = governor().ledger().open({.cls = ClaimClass::Floor, .timing = NeedTiming::Immediate});
+  const MemoryGovernor::Scope scope(governor(), claim.id);
+  MemoryTurns::Step step;
+  turnWaits_.reset();
+  try {
+    step = turns_->advance(need);
+  } catch (const metal::MetalAllocationError &refusal) {
+    if (!turnRefused_) {
+      turnRefused_ = TurnRefusal{.since = now};
+      logLine("The draft's weights wait for memory: ", metal::allocationFailureName(refusal.failure()));
+    }
+    turnRefused_->failure = refusal.failure();
+    turnRefused_->retry = now + kTurnRetryMilliseconds;
+    if (now - turnRefused_->since >= config_.resourceWaitTimeoutMilliseconds) {
+      for (auto &[id, active] : requests_)
+        if (active.lane && !active.finalized && !active.pendingEnd)
+          settle(active, {LaneOutcome::ResourceTimeout, resourceTimeoutMessage(refusal.failure())});
+      turnRefused_->since = now;
+    }
+    return false;
+  }
+  turnRefused_.reset();
+  proposes_ = step.proposes;
+  // Command limits include the split when its chunks use it, and exclude it otherwise.
+  if (step.changed) scheduler_.setLimits(model_.commandLimits());
+  if (step.ready || step.changed) {
+    turnWaitsSince_.reset();
+    return step.ready;
+  }
+  if (!turnWaitsSince_) turnWaitsSince_ = now;
+  if (now - *turnWaitsSince_ >= kTurnLimitMilliseconds)
+    throw std::runtime_error("the Neural Engine did not end what it runs over the draft's weights");
+  turnWaits_ = now + kTurnLookMilliseconds;
+  return false;
 }
 
 bool Engine::advanceWeights(double now) {

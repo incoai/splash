@@ -7,6 +7,7 @@
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Lora.hpp"
@@ -268,6 +269,17 @@ void checkGateUpLayers() {
                     sizes[uint32_t(model::PrefillTensor::LinearCounters)] >= required.counters,
                 "the short-prefill split scratch is too small");
       }
+      for (uint32_t columns = 512; columns <= up.outputSize; columns += 512)
+        for (uint32_t rows = 1; rows <= 64; ++rows)
+          for (const auto epilogue : {ops::LinearEpilogue::None, ops::LinearEpilogue::GateUp}) {
+            const auto required = plans.linear().plan({{columns, up.inputSize}, rows, epilogue}, up).scratchSize();
+            require(sizes[uint32_t(model::PrefillTensor::LinearPartials)] >= required.partials &&
+                        sizes[uint32_t(model::PrefillTensor::LinearCounters)] >= required.counters &&
+                        sizes[uint32_t(model::PrefillTensor::LinearTable)] >= required.input &&
+                        sizes[uint32_t(model::PrefillTensor::LinearSums)] >= required.sums,
+                    "the prefill scratch does not hold " + std::to_string(columns) + " channels of a split gate and up over " +
+                        std::to_string(rows) + " rows, family " + std::to_string(family));
+          }
     }
     // Even at one or two rows a mixed pair cannot use the column tile, and updating either tensor separates the plans.
     mixed.ffn.gate = planes(GGUF_FMT_Q4K);
@@ -468,14 +480,19 @@ void checkDraftLogits(const model::LoadedModel &loaded) {
                                                      model::StreamedParts::loaded(loaded),
                                                      model::ExecutionLimits::maximumBatchWidth);
   const auto &target = geometry.target;
-  const uint32_t narrow = target.narrowDraftVocabulary.columns(target.vocabularySize),
-                 subset = target.draftVocabulary.columns(target.vocabularySize);
+  const uint32_t subset = target.draftVocabulary.columns(target.vocabularySize),
+                 narrow = target.narrowDraftVocabulary == ops::DraftVocabulary{}
+                              ? subset
+                              : target.narrowDraftVocabulary.columns(target.vocabularySize);
   for (uint32_t family : {9U, 10U, 11U})
     for (uint32_t cores : {10U, 20U, 60U, 64U, 80U}) {
       const ops::ExecutionPlans plans = plansOf(family, cores);
       const uint64_t share = model::decodeTensorBytes(geometry, plans)[uint32_t(model::DecodeTensor::Logits)];
       for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
         uint64_t bytes = 0;
+        require(uint64_t{narrow} + (subset - narrow) + (target.vocabularySize - subset) == target.vocabularySize &&
+                    narrow <= subset && subset <= target.vocabularySize,
+                "a draft step's blocks are not the head's rows once");
         for (const uint32_t columns : {narrow, subset - narrow, target.vocabularySize - subset})
           for (ops::ProjectionShape shape : target.decodeProjections)
             if (columns && shape.outputSize == subset && shape.inputSize == target.hiddenSize && !shape.planOutputs) {
@@ -981,6 +998,182 @@ void checkMuseGlimmer() {
           "a family's drafts take another finish than theirs");
 }
 
+// Muse Glimmer prefills in chunks of 1,024 rows (MuseGlimmerLayout::
+// prefillRows), each of two halves, which the Neural Engine's split pipelines:
+// a command holds one, its buffers and its table's stage take
+// its rows, the memory plan charges them, and its cache keeps eight states. A
+// family without rows of its own keeps kPrefillRows. Prints the prompt
+// arena's tensors at both.
+void checkMusePrefillChunk() {
+  model::LoadedModel loaded = loadedModel<model::MuseGlimmerWeights>();
+  DeviceCapabilities device;
+  device.appleGpuFamily = 9;
+  device.gpuCoreCount = 20;
+  device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
+  const auto geometry = [&] {
+    return model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
+  };
+  auto &family = std::get<model::MuseGlimmerLayout>(loaded.descriptor.target);
+  const model::RuntimeGeometry small = geometry();
+  family.prefillRows = model::kPrefillRows;
+  const model::RuntimeGeometry large = geometry();
+  family.prefillRows = model::MuseGlimmerLayout{}.prefillRows;
+  require(small.prefillChunks == 2 && small.prefillChunkRows() == 512 && small.commandChunkRows() == 1024 &&
+              model::commandLimits(small, 0).commandRows == 1024 &&
+              large.prefillChunks == 2 && large.commandChunkRows() == model::kPrefillRows &&
+              model::commandLimits(large, 0).commandRows == model::kPrefillRows,
+          "Muse Glimmer's commands do not hold 1,024 rows");
+  require(model::familyPrefillRows(model::Qwen3_8Layout{}) == model::kPrefillRows &&
+              model::streamedTableRows(family).stageRows == 2048,
+          "a family's chunk rows or table stage are not its own");
+  // The split's own chunks: 2,048 rows in two halves, in an arena of the same tensors as chunks of that size have, as
+  // pieces that lie apart. Its workspace's transient part lies in the usual arena's workspace.
+  const std::optional<model::RuntimeGeometry> split = small.splitGeometry();
+  require(split && split->prefillChunks == 2 && split->prefillChunkRows() == 1024 &&
+              split->commandChunkRows() == ops::AneFfn::kMaximumRows && !split->splitGeometry() &&
+              model::commandLimits(*split, 256).commandRows == 2048 && !large.splitGeometry() &&
+              !model::RuntimeGeometry::from(loadedModel<model::Qwen3_8Weights>(), kv::Format::Int8,
+                                            ops::GdnStateFormat::Float32).splitGeometry(),
+          "the split's own chunks are not 2,048 rows, or a family has them that prefills in as many");
+  {
+    const model::PrefillArenaLayout own = model::prefillArenaLayout(*split, plans),
+                                    whole = model::prefillArenaLayout(large, plans);
+    const std::vector<uint64_t> pieces = own.pieces();
+    require(own.bytes == whole.bytes && own.sizes == whole.sizes &&
+                std::accumulate(pieces.begin(), pieces.end(), uint64_t{0}) == own.bytes &&
+                std::ranges::all_of(pieces, [](uint64_t bytes) { return bytes && bytes % kHostPageBytes == 0; }),
+            "the pieces of the split's arena are not the whole arena's pages");
+    require(pieces[0] == own.workspaceBytes - own.target.carriedBytes && pieces[1] == own.target.carriedBytes &&
+                pieces[0] <= model::prefillArenaLayout(small, plans).workspaceBytes,
+            "the usual arena's workspace does not hold the transient part of the split's");
+  }
+  // Commands of more steps: each a chunk of 1,024 rows, in an arena of no memory of its own but what the draft lends.
+  // Every carried tensor's copies and every other of the prompt's own have a place, apart from one another and from what
+  // the usual arena keeps between commands: its context tables, and the constants of both.
+  for (const uint32_t steps : {3u, 4u, 6u, 8u}) {
+    family.splitPrefillSteps = steps;
+    const model::RuntimeGeometry usual = geometry();
+    const std::optional<model::RuntimeGeometry> longer = usual.splitGeometry();
+    const std::string of = " of commands of " + std::to_string(steps) + " steps";
+    require(longer && longer->sharesRows && longer->prefillChunks == steps && longer->commandChunkRows() == 1024 &&
+                model::commandLimits(*longer, 256).commandRows == steps * 1024 &&
+                model::commandLimits(*longer, 256).attentionPairs > model::commandLimits(usual, 256).attentionPairs &&
+                model::commandLimits(usual, 256).commandRows == 1024 && !usual.sharesRows && !split->sharesRows,
+            "the geometry" + of + " is another");
+    const model::PrefillArenaLayout from = model::prefillArenaLayout(usual, plans),
+                                    whole = model::prefillArenaLayout(*longer, plans);
+    const model::SplitArenaPlan plan = model::splitArenaPlan(usual, *longer, plans);
+    // The scratch holds what the GPU's part of a gate and an up needs, whatever its units and the step's rows.
+    for (const uint32_t gpu : {9u, 10u, 11u}) {
+      DeviceCapabilities other = device;
+      other.appleGpuFamily = gpu;
+      const ops::ExecutionPlans its(other, ops::Int8Activations::Off);
+      const auto scratch = model::prefillArenaLayout(*longer, its).sizes;
+      for (ops::ProjectionShape part : longer->target.gateUpProjections)
+        for (uint32_t channels = 512; channels < part.outputSize; channels += 512)
+          for (const uint32_t rows : {64u, 128u, 256u, 512u, 1024u}) {
+            const auto needed = its.linear().scratchSize({channels, part.inputSize}, rows);
+            require(scratch[uint32_t(model::PrefillTensor::LinearPartials)] >= needed.partials &&
+                        scratch[uint32_t(model::PrefillTensor::LinearCounters)] >= needed.counters &&
+                        scratch[uint32_t(model::PrefillTensor::LinearTable)] >= needed.input &&
+                        scratch[uint32_t(model::PrefillTensor::LinearSums)] >= needed.sums,
+                    "the scratch" + of + " does not hold " + std::to_string(channels) + " channels over " +
+                        std::to_string(rows) + " rows on family " + std::to_string(gpu));
+          }
+    }
+    require(plan.transientOffset == from.target.carriedBytes &&
+                plan.transientBytes == whole.workspaceBytes - whole.target.carriedBytes &&
+                plan.transientOffset + plan.transientBytes <= from.workspaceBytes,
+            "the usual arena's workspace does not hold the transient part" + of);
+    // What a usual command finds in its arena, and where the split's transient part lies.
+    std::vector<std::pair<uint64_t, uint64_t>> taken{{plan.transientOffset, from.workspaceBytes - plan.transientOffset}};
+    const auto constant = [](model::PrefillTensor tensor) {
+      return tensor == model::PrefillTensor::TargetInverseFrequencies ||
+             tensor == model::PrefillTensor::DraftInverseFrequencies || tensor == model::PrefillTensor::LinearCounters;
+    };
+    for (uint32_t index = 0; index < from.sizes.size(); ++index)
+      if (from.sizes[index] && (constant(static_cast<model::PrefillTensor>(index)) ||
+                                model::prefillContextTensor(static_cast<model::PrefillTensor>(index))))
+        taken.push_back({from.offsets[index], from.sizes[index]});
+    uint64_t pieces = 0, lent = 0;
+    for (const model::SplitArenaPlan::Piece &piece : plan.pieces) {
+      pieces += piece.bytes;
+      require(piece.bytes && piece.bytes % kHostPageBytes == 0, "a piece" + of + " is not of whole pages");
+      if (!piece.usualOffset) {
+        lent += piece.bytes;
+        continue;
+      }
+      require(piece.target || !constant(piece.prefill), "a constant" + of + " lies where usual commands write");
+      require(*piece.usualOffset + piece.bytes <= from.bytes, "a piece" + of + " ends past the usual arena");
+      for (const auto &[at, bytes] : taken)
+        require(*piece.usualOffset >= at + bytes || at >= *piece.usualOffset + piece.bytes,
+                "a piece" + of + " lies over another, or over what the usual arena keeps");
+      taken.push_back({*piece.usualOffset, piece.bytes});
+    }
+    const std::vector<uint64_t> each = plan.lentBytes();
+    uint64_t own = whole.target.carriedBytes;
+    for (uint32_t index = 0; index < whole.sizes.size(); ++index)
+      if (whole.sizes[index] && !model::prefillContextTensor(static_cast<model::PrefillTensor>(index)))
+        own += (whole.sizes[index] + kHostPageBytes - 1) / kHostPageBytes * kHostPageBytes;
+    require(pieces == own && std::accumulate(each.begin(), each.end(), uint64_t{0}) == lent,
+            "the pieces" + of + " are not every tensor's copies");
+    // Two copies of the normalized rows, one of the sublayers' outputs, and the captured rows of the draft's window, a page more and a whole tile of 32 past them.
+    const auto copies = [&](model::TargetTensor tensor) {
+      return std::ranges::count_if(plan.pieces, [&](const auto &piece) { return piece.target == tensor; });
+    };
+    require(copies(model::TargetTensor::Hidden0) == steps && copies(model::TargetTensor::Normalized) == 2 &&
+                copies(model::TargetTensor::AttentionOutput) == 1 &&
+                whole.sizes[static_cast<uint32_t>(model::PrefillTensor::Captured)] ==
+                    uint64_t{2048 + 32 + 32} * usual.target.capturedHiddenSize() * 2,
+            "the chunks" + of + " share other rows: " + std::to_string(copies(model::TargetTensor::Hidden0)) + " hidden, " +
+                std::to_string(copies(model::TargetTensor::Normalized)) + " normalized, " +
+                std::to_string(copies(model::TargetTensor::AttentionOutput)) + " outputs, captured " +
+                std::to_string(whole.sizes[static_cast<uint32_t>(model::PrefillTensor::Captured)]) + " of " +
+                std::to_string(uint64_t{2048 + 32 + 32} * usual.target.capturedHiddenSize() * 2) + " bytes");
+    std::printf("commands of %u steps: arena %llu, lent %llu in %zu pieces, the usual arena's idle tensors hold %llu\n",
+                steps, (unsigned long long)(own + plan.transientBytes), (unsigned long long)lent, each.size(),
+                (unsigned long long)(pieces - lent));
+  }
+  family.splitPrefillSteps = model::MuseGlimmerLayout{}.splitPrefillSteps;
+  rejects([&] { static_cast<void>(model::splitArenaPlan(small, *split, plans)); }, "shares no rows",
+          "chunks that share no rows were placed apart");
+  const auto prefill = model::prefillArenaLayout(small, plans), before = model::prefillArenaLayout(large, plans);
+  const auto rows = [&](const model::RuntimeGeometry &at) {
+    return model::targetTensorBytes(at.target, model::prefillTargetRows(at, plans));
+  };
+  const auto smallRows = rows(small), largeRows = rows(large);
+  for (uint32_t index = 0; index < smallRows.size(); ++index)
+    if (largeRows[index])
+      std::printf("target tensor %u: %llu -> %llu\n", index, (unsigned long long)largeRows[index],
+                  (unsigned long long)smallRows[index]);
+  for (uint32_t index = 0; index < prefill.sizes.size(); ++index)
+    if (before.sizes[index])
+      std::printf("prefill tensor %u%s: %llu -> %llu\n", index,
+                  model::prefillContextTensor(static_cast<model::PrefillTensor>(index)) ? " (context table)" : "",
+                  (unsigned long long)before.sizes[index], (unsigned long long)prefill.sizes[index]);
+  std::printf("target tensors: %llu -> %llu (carried %llu -> %llu)\nprefill arena: %llu -> %llu\n",
+              (unsigned long long)before.target.bytes, (unsigned long long)prefill.target.bytes,
+              (unsigned long long)before.target.carriedBytes, (unsigned long long)prefill.target.carriedBytes,
+              (unsigned long long)before.bytes, (unsigned long long)prefill.bytes);
+  // The context buffers hold a chunk's rows, a part of the draft's window.
+  const auto size = [&](model::PrefillTensor tensor) { return prefill.sizes[static_cast<uint32_t>(tensor)]; };
+  require(size(model::PrefillTensor::ContextHidden) == uint64_t{1024} * small.draft.hiddenSize * 2 &&
+              size(model::PrefillTensor::DraftRopeCos) == uint64_t{1024} * small.draftRotaryPairs() * 4 &&
+              size(model::PrefillTensor::Captured) == uint64_t{1024} * small.target.capturedHiddenSize() * 2,
+          "a buffer of a prompt chunk does not hold 1,024 rows");
+  const model::ModelMemoryPlan plan = model::plannedRuntimeMemory(loaded.descriptor, small.target, plans,
+                                                                 kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                                 model::StreamedParts::loaded(loaded), 1, true);
+  const uint64_t oneLane = model::plannedPrefillBytes(
+      model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                   model::StreamedParts::loaded(loaded), 1),
+      plans);
+  require(plan.sharedPrefillPlannedAllocatedBytes == oneLane && oneLane < before.bytes * 3 / 5,
+          "the memory plan does not report the smaller prompt arena: " +
+              std::to_string(plan.sharedPrefillPlannedAllocatedBytes) + " of " + std::to_string(oneLane));
+}
+
 // A draft's vocabulary subset must be whole tiles of the head's rows, or its logits width would wrap.
 void checkDraftVocabulary() {
   const model::Qwen3_8Layout shipped;
@@ -1155,6 +1348,7 @@ int main() {
     checkCaptureLayers();
     checkGdnWidths();
     checkMuseGlimmer();
+    checkMusePrefillChunk();
     checkDraftVocabulary();
     checkNarrowDraftArenas<model::Qwen3_8Weights>("Qwen3.8-27B", {}, test::qwen3_8Draft());
     checkNarrowDraftArenas<model::Qwen3_6MoeWeights>("Qwen3.6-35B-A3B", {}, test::qwen3_6MoeDraft());
@@ -1195,7 +1389,7 @@ int main() {
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {147'800'064, 143'425'536}, {460'718'080, 380'895'232, 380'895'232});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
-                              {123'863'040, 104'251'392}, {481'427'456, 510'410'752, 510'410'752});
+                              {123'863'040, 104'251'392}, {268'566'528, 273'104'896, 273'104'896});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

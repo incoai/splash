@@ -151,6 +151,7 @@ kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences
                              .rows = rows.rows,
                              .trees = rows.tree ? 1U : 0U,
                              .last_rows = 0,
+                             .shared_pages = 0,
                              .kv = layer,
                              .sequence = {},
                              .tile_sequence = {}};
@@ -475,6 +476,49 @@ AttentionPlan PagedAttention::lastTiles(const AttentionPlan &plan) {
   return tails;
 }
 
+AttentionPlan PagedAttention::shared(const AttentionPlan &plan, uint32_t pages) {
+  if (!pages) return plan;
+  if (plan.sparse || plan.chunk || plan.stepSplits() || plan.lastRows() || plan.sequenceCount_ != 1)
+    throw std::invalid_argument("the host shares the history of one dense prompt sequence in tiles");
+  AttentionPlan own = plan;
+  AttentionPlan::Sequence &sequence = own.sequences_.front();
+  const uint32_t every = (sequence.historyTokens + sequence.rows + kv::kPageTokens - 1) / kv::kPageTokens;
+  if (pages > sequence.historyTokens / kv::kPageTokens || sequence.sharedPages)
+    throw std::invalid_argument("the host's pages of a history are whole ones before the step's rows");
+  // Return the host partial and statistics slot for a tile part and KV head. The part's rows must follow the shared
+  // pages.
+  const uint32_t most = listedSlots(own.workspaceSlots) / sequence.tiles();
+  const auto splits = static_cast<uint32_t>((uint64_t{sequence.splits} * (every - pages) + every - 1) / every);
+  if (most < 2) throw std::invalid_argument("the attention workspace holds no slot for the host's part");
+  sequence.splits = std::min(std::max(splits, 1U) + 1, most);
+  sequence.sharedPages = pages;
+  group(own);
+  if (own.dispatchCount_ != 1) throw std::logic_error("the host's part of a history takes one dispatch");
+  return own;
+}
+
+uint32_t PagedAttention::hostParts(const AttentionPlan &plan) noexcept {
+  return denseTileParts(plan.queryHeads, plan.layout);
+}
+
+uint32_t PagedAttention::hostRows(const AttentionPlan &plan) noexcept {
+  return kv::kAttentionTileRows * (plan.queryHeads / plan.layout.kvHeads) / hostParts(plan);
+}
+
+// For shared attention, listed splits exclude the host slots; dispatch only the listed GPU splits.
+uint64_t PagedAttention::hostSlot(const AttentionPlan &plan, uint32_t tile, uint32_t kvHead, uint32_t part) {
+  const AttentionPlan::Sequence &sequence = plan.sequences_.front();
+  const uint32_t parts = hostParts(plan), partRows = kv::kAttentionTileRows / parts;
+  const uint32_t first = tile * kv::kAttentionTileRows + part * partRows;
+  if (!sequence.sharedPages || kvHead >= plan.layout.kvHeads || part >= parts || first >= sequence.rows)
+    throw std::invalid_argument("a history's part the host does not share");
+  const uint32_t seen = sequence.historyTokens + std::min(first + partRows, sequence.rows);
+  const uint32_t pages = (seen + kv::kPageTokens - 1) / kv::kPageTokens - sequence.sharedPages;
+  const uint32_t own = sequence.splits - 1, each = (pages + own - 1) / own, written = (pages + each - 1) / each;
+  return (uint64_t{tile} * plan.layout.kvHeads + kvHead) * sequence.splits * parts + uint64_t{part} * sequence.splits +
+         written;
+}
+
 void PagedAttention::group(AttentionPlan &plan) {
   const std::span<const AttentionPlan::Sequence> sequences = plan.sequences();
   if (!plan.chunk) {
@@ -579,7 +623,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            const LaneTable &pageTables, std::span<const AttentionHistory> histories,
                                            const AttentionRows &rows, const AttentionOutputRows &output,
-                                           metal::MetalBuffer sinks) {
+                                           metal::MetalBuffer sinks, const std::function<void()> &beforeReduce) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -630,6 +674,10 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
   requireSinks(sinks, plan.sinks, plan.queryHeads);
+  if (beforeReduce && (plan.chunk || plan.stepSplits() || plan.dispatches().size() != 1))
+    throw std::invalid_argument("an attention shared with the host runs one dispatch in tiles");
+  for (const AttentionPlan::Sequence &sequence : planned)
+    if (sequence.sharedPages && !beforeReduce) throw std::invalid_argument("no one waits for the host's attention");
   // A dispatch binds one set of lists.
   const auto dispatchBlocks = [&](const AttentionPlan::Dispatch &dispatch) {
     AttentionBlocks blocks{};
@@ -650,6 +698,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                .rows = rows.rows,
                                .trees = rows.tree ? 1U : 0U,
                                .last_rows = last ? 1U : 0U,
+                               .shared_pages = planned.front().sharedPages,
                                .kv = layer,
                                .sequence = {},
                                .tile_sequence = {}};
@@ -700,9 +749,13 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
                                                      : listSplits(params, plan.layout.kvHeads,
                                                                   denseTileParts(plan.queryHeads, plan.layout));
-    graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
+    // Number of whole history pages handled by the host; `splits` includes their slot.
+    const metal::DispatchSize groups =
+        params.shared_pages ? metal::DispatchSize{listed.threadgroups[0], listed.threadgroups[1], 1} : plan.splitGroups(dispatch);
+    graph.add(splitPipeline, std::move(split), params, groups, threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
+    if (beforeReduce) beforeReduce();
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
     if (!plan.sparse) graph.alsoBind(listed);
     return slot;
@@ -721,6 +774,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                                     .rows = rows.rows,
                                                     .trees = 0,
                                                     .last_rows = last ? 1U : 0U,
+                                                    .shared_pages = 0,
                                                     .kv = layer,
                                                     .sequence = {},
                                                     .tile_sequence = {}},

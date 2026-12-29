@@ -4,6 +4,7 @@
 #include "engine/Cache.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "engine/MemoryTurns.hpp"
 #include "engine/PassCommand.hpp"
 #include "engine/Scheduler.hpp"
 #include "engine/Types.hpp"
@@ -59,6 +60,8 @@ struct EngineConfig final {
   EngineSpillConfig spill;
   // Empty where no weights are released while idle.
   std::optional<WeightResidencyConfig> weights;
+  // Draft proposal weights and prefill split buffers take turns in memory. Empty when both fit or no split exists.
+  std::optional<MemoryTurnsConfig> turns;
   // Tokens of KV that a lone request may hold beside its lane's state and this many more bytes.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
 };
@@ -212,6 +215,8 @@ public:
   [[nodiscard]] bool idle() const noexcept {
     return requests_.empty() && !pending_;
   }
+  // Number of memory turn changes.
+  [[nodiscard]] uint64_t memoryTurns() const noexcept { return turns_ ? turns_->changes() : 0; }
   [[nodiscard]] std::optional<double> nextWakeupMilliseconds() const;
   [[nodiscard]] EngineSnapshot snapshot() const;
   [[nodiscard]] ResourceWaitSnapshot resourceWaitSnapshot(double nowMilliseconds) const;
@@ -317,6 +322,8 @@ private:
     std::optional<uint32_t> rowCap;
     // The most rows of a lone lane's next prefill command: halved on a refusal, doubled after a run.
     uint32_t fittingRows = std::numeric_limits<uint32_t>::max();
+    // Rows captured for the lane's draft plan.
+    DraftContextPlan draftPlan;
     // States reserved for a plan that was sent back; the new plan takes them if it runs the same rows this tick.
     struct KeptCaptures final {
       uint32_t start = 0, end = 0;
@@ -400,6 +407,17 @@ private:
     Replan,
   };
   double nextHealthCheckMilliseconds_ = 0.0;
+
+  // Between commands after admission, give memory to the next lane work: proposals for decodes or no prompt, split for
+  // prompts alone. Return false while decode waits for proposals; each completed write wakes the loop, and refused
+  // memory is retried until the wait limit fails waiting lanes.
+  [[nodiscard]] bool takeTurn(double now);
+  // Whether decodes planned since the last turn check use the draft proposals.
+  bool proposes_ = true;
+  static constexpr double kTurnRetryMilliseconds = 20.0;
+  // Interval between checks while evaluations outlast the split stop; cap checks before they write draft weights.
+  static constexpr double kTurnLookMilliseconds = 5.0;
+  static constexpr double kTurnLimitMilliseconds = 15'000.0;
 
   [[nodiscard]] Request &request(uint64_t requestId);
   // True on progress. `waiting` receives the starts that could take a lane but still wait.
@@ -512,6 +530,8 @@ private:
                                                 bool completeAfter);
   [[nodiscard]] DraftContextPlan
   pendingDraftStatePlan(const Request &request, uint32_t stateBoundary) const;
+  // Apply and retain the lane's draft plan; laneShapes determines command reach.
+  void setDraftPlan(Request &request, DraftContextPlan plan);
   void discardPendingStateBoundaries(Request &request) noexcept;
   // Another unfinished lane also recovers from this lane's checkpoint.
   [[nodiscard]] bool checkpointShared(const Request &request) const;
@@ -725,6 +745,16 @@ private:
 
   EngineConfig config_;
   std::optional<WeightResidency> weights_;
+  std::optional<MemoryTurns> turns_;
+  // Start time and retry time for a decode refused proposal memory, plus the allocation failure; retry each tick within
+  // kTurnRetryMilliseconds.
+  struct TurnRefusal final {
+    double since = 0.0, retry = 0.0;
+    metal::AllocationFailure failure = metal::AllocationFailure::None;
+  };
+  std::optional<TurnRefusal> turnRefused_;
+  // When a memory turn waits for the Neural Engine to finish, and when that wait began.
+  std::optional<double> turnWaits_, turnWaitsSince_;
   Cache &cache_;
   WriteBehind writeBehind_;
   model::Model &model_;

@@ -43,9 +43,12 @@
     }
   },
   "draft_images": {
-    "draft/layer-0.bin": "8637be24bbcd5a226af083bc03c2f1079e689438bf136e43fb0f91d46b9cb1fd",
-    "draft/layer-1.bin": "251c109c5eb6171450d65f640f7bb64a8a2302dcd505eaba446101528341896f",
-    "draft/model.bin": "f7668ca67754d696e89ee19793e726a5abf8db7b8e9d2ee68f9f03bb504da729"
+    "draft/layer-0.bin": "805fcdcee25b562a4408b2499490517a3a8aeeda6e162de4f5149e2ef42ab2a3",
+    "draft/layer-1.bin": "3afbb6bd4977e1f501ffec05bf2a8345e603d982463e6977b356dc654380093f",
+    "draft/model.bin": "8df41c17059f8a896e6e0807967dbf0f261aa1dd3b860241115c3624627da534",
+    "draft/proposal-0.bin": "4aefe7124d56c9707acffbf9035060463dea23e0725ea111c1f7d2fd22083877",
+    "draft/proposal-1.bin": "a9bf1dfa0d935a7d69bd93bf0b29710e395ab2f007a151e8b3abcda814016acc",
+    "draft/proposal.bin": "af01c4af88f4d99c562e91d34f1666beecde69c10bd2564d7438a688e48029a1"
   },
   "vision_image": "f1a165335c42384479f73d83e69146cfa46d4964d66ed13c663b158fed08cdd5"
 }

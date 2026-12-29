@@ -7234,7 +7234,8 @@ int main(int argc, char **argv) {
       ane::ProgramInstrumentation::arm({.failingEvaluation = aneFfnFault});
     }
     const engine::AneFfnModel aneFfnModel =
-        engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, {});
+        engine::aneFfnModel(backend, model, operators, format, model::ExecutionLimits::defaultLanes,
+                            "model-runtime-oracle " SPLASH_BUILD_ID, {});
     engine::AneFfnStart aneFfnStart =
         engine::startAneFfn(aneFfnModel, aneFfnSetting, {.tokens = checksContext}, planMemory, {});
     std::cout << "ane_ffn_outcome=" << aneFfnStart.outcome.reason << '\n';
@@ -7334,7 +7335,8 @@ int main(int argc, char **argv) {
       engine::AneFfnTiming timing;
       timing.buffers = [&](const engine::AneFfnTiming::Use &use) { runtime->withPrefillFfn(use); };
       engine::AneFfnFinished finished = engine::finishAneFfn(
-          engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, timing),
+          engine::aneFfnModel(backend, model, operators, format, model::ExecutionLimits::defaultLanes,
+                            "model-runtime-oracle " SPLASH_BUILD_ID, timing),
           aneFfnStart, prefillMilliseconds, {});
       std::cout << "ane_ffn_finished=" << finished.outcome.reason << '\n';
       require(finished.outcome.kind != engine::AneFfnOutcome::Kind::Unavailable,

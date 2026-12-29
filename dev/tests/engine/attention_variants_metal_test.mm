@@ -8,12 +8,14 @@
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
 #include "TestLanes.hpp"
+#include "cpu/HistoryAttention.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
 #include "model/MuseGlimmer.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/AttentionPlanning.hpp"
+#include "ops/HistoryShare.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/RoPE.hpp"
@@ -22,6 +24,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +36,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -664,6 +669,155 @@ void checkVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queri
             << largest << " of its bound PASS\n";
 }
 
+// Histories whose pages hold values of far other magnitudes, as a split that carries FP16 weights must rescale between
+// them (paged_attention_lanes.h, `gain`): pages 2^3 times as large each as the one before them, over 2^36 and again from
+// the least, the same falling, and a page of zeros first, among and after them. Every row lies within checkOutput's
+// bound of what it sums, a long chunk's and a verify step's.
+void checkValueRange(metal::MetalBackend &backend, bool int8Queries, ops::AttentionVariant variant) {
+  constexpr uint32_t kHistory = 1500, kRows = 70, kSteps = 13;
+  double largest = 0;
+  for (const bool rising : {true, false})
+    for (const bool verify : {false, true}) {
+      const Case data = makeCase(backend, kv::Format::Int8, int8Queries, variant, 1, verify ? kLaneRows : kRows, {kHistory});
+      for (uint32_t token = 0; token < kHistory; ++token) {
+        const uint32_t page = token / kPageTokens, step = page % kSteps;
+        const bool zeros = page == 0 || page == 20 || page == 40;
+        for (uint32_t head = 0; head < kKvHeads; ++head)
+          data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, data.page(0, token))[
+              splash_kv_scale_element(head, token % kPageTokens)] *=
+              zeros ? 0.0f : std::ldexp(1.0f, 3 * int(rising ? step : kSteps - 1 - step) - 18);
+      }
+      const Staging staging = stage(backend, data, 0, verify ? kLaneRows : kRows, verify ? kPageTokens : 3 * kPageTokens);
+      const ops::StepKind step = verify ? ops::StepKind::Decode : ops::StepKind::Prefill;
+      run(backend, data, staging, planOf(data, staging, step), {}, step);
+      largest = std::max(largest, checkOutput(data, staging, describe(data, verify ? "verify" : "prefill") +
+                                                                 (rising ? ", pages of rising values" : ", pages of falling values")));
+    }
+  std::cout << "value range " << formatLabel(kv::Format::Int8, int8Queries)
+            << (variant.windowTokens ? " window" : " whole") << ": pages of zeros and of values 2^36 apart, rising and "
+            << "falling, largest error " << largest << " of its bound PASS\n";
+}
+
+// The bits of a step's output rows.
+std::vector<uint16_t> outputBits(metal::MetalBackend &backend, const Case &data, const Staging &staging, ops::StepKind step) {
+  run(backend, data, staging, planOf(data, staging, step), {}, step);
+  const auto *begin = contents<uint16_t>(staging.output);
+  return std::vector<uint16_t>(begin, begin + staging.output.sizeBytes() / 2);
+}
+
+// What a page's slots past a step's rows hold is nothing's: another chat's, or never written. Whatever is there moves no
+// bit of the output, nor does what a later row of the step stores move one of an earlier row's.
+void checkLeftovers(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::AttentionVariant variant) {
+  constexpr uint32_t kRows = kLaneRows;
+  const bool quantized = format == kv::Format::Int8;
+  for (const ops::StepKind step : {ops::StepKind::Decode, ops::StepKind::Prefill})
+    for (const uint32_t history : {3U, 127U, 1100U, kWindow + 60}) {
+      const Case data = makeCase(backend, format, int8Queries, variant, 1, kRows, {history});
+      const uint32_t used = (history + kRows - 1) % kPageTokens + 1;
+      require(used < kPageTokens, "a case without slots past its rows");
+      const uint32_t id = data.page(0, history + kRows - 1);
+      const auto leave = [&](float scale, float code) {
+        for (uint32_t head = 0; head < kKvHeads; ++head)
+          for (uint32_t place = used; place < kPageTokens; ++place)
+            for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
+              if (quantized)
+                data.pool.slab<float>(kLayer, tensor + 1, id)[splash_kv_scale_element(head, place)] = scale;
+              for (uint32_t d = 0; d < kHeadDimension; ++d) {
+                const uint64_t at = tensor == SPLASH_KV_KEYS ? splash_kv_key_element(head, place, d, kHeadDimension)
+                                                             : data.pool.valueElement(head, place, d);
+                if (quantized)
+                  data.pool.slab<int8_t>(kLayer, tensor, id)[at] = int8_t(code);
+                else
+                  data.pool.slab<uint16_t>(kLayer, tensor, id)[at] = floatToBf16(code * scale);
+              }
+            }
+      };
+      const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
+      const std::string what = describe(data, step == ops::StepKind::Decode ? "verify" : "prefill");
+      leave(0.0f, 0.0f);
+      const std::vector<uint16_t> clean = outputBits(backend, data, staging, step);
+      static_cast<void>(checkOutput(data, staging, what));
+      std::vector<float> scales{1.0f, 1e9f, 1e30f};
+      if (quantized) scales.insert(scales.end(), {INFINITY, NAN});
+      for (const float scale : scales)
+        for (const float code : {127.0f, -127.0f}) {
+          leave(scale, code);
+          require(outputBits(backend, data, staging, step) == clean,
+                  what + ": the slots past its rows, of scale " + std::to_string(scale) + ", changed its output");
+        }
+      leave(0.0f, 0.0f);
+      // The last row's values 2^40 times as large.
+      for (uint32_t head = 0; head < kKvHeads; ++head)
+        for (uint32_t d = 0; d < kHeadDimension; ++d) {
+          uint16_t &value = contents<uint16_t>(
+              staging.values)[uint64_t{head} * staging.stride * kHeadDimension + uint64_t{d} * staging.stride + kRows - 1];
+          value = floatToBf16(std::ldexp(bf16ToFloat(value), 40));
+        }
+      const std::vector<uint16_t> loud = outputBits(backend, data, staging, step);
+      const uint64_t earlier = uint64_t{kRows - 1} * kQueryHeads * kHeadDimension;
+      require(std::equal(clean.begin(), clean.begin() + earlier, loud.begin()),
+              what + ": the last row's values changed an earlier row's output");
+    }
+  std::cout << "leftovers: " << formatLabel(format, int8Queries) << (variant.windowTokens ? " window" : " whole")
+            << ": slots past a step's rows, and its later rows, change no bit PASS\n";
+}
+
+// Values and queries near a float's least: the inverse of their power of two is past its largest. The output is as near
+// the reference as any other's, less what flushing subnormal numbers takes.
+void checkTiny(metal::MetalBackend &backend, bool int8Queries, ops::AttentionVariant variant) {
+  constexpr uint32_t kHistory = 300, kRows = kLaneRows;
+  const auto finite = [](const std::vector<uint16_t> &bits) {
+    return std::all_of(bits.begin(), bits.end(), [](uint16_t value) { return std::isfinite(bf16ToFloat(value)); });
+  };
+  for (const ops::StepKind step : {ops::StepKind::Decode, ops::StepKind::Prefill}) {
+    const char *const phase = step == ops::StepKind::Decode ? "verify" : "prefill";
+    // Values of 2^-110 to 2^-132, by their scales; the rows' own as they are read from the pages.
+    for (const int power : {-110, -122, -124, -126, -132}) {
+      const Case data = makeCase(backend, kv::Format::Int8, int8Queries, variant, 1, kRows, {kHistory});
+      for (uint32_t token = 0; token < kHistory; ++token)
+        for (uint32_t head = 0; head < kKvHeads; ++head)
+          data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, data.page(0, token))[
+              splash_kv_scale_element(head, token % kPageTokens)] = std::ldexp(1.0f, power);
+      const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
+      std::fill_n(contents<uint16_t>(staging.values), staging.values.sizeBytes() / 2, floatToBf16(std::ldexp(1.0f, power)));
+      const std::vector<uint16_t> bits = outputBits(backend, data, staging, step);
+      const std::string what = describe(data, phase) + ": values of 2^" + std::to_string(power);
+      require(finite(bits), what + " gave an output that is not finite");
+      for (const uint16_t value : bits)
+        require(std::fabs(bf16ToFloat(value)) <= std::ldexp(128.0f, power), what + " gave a larger output");
+    }
+    // Queries so small that every token scores nothing: each row is its tokens' plain mean.
+    if (kFamily.sinks) continue;
+    for (const int power : {-100, -120, -126, -130, -133}) {
+      const Case data = makeCase(backend, kv::Format::Int8, int8Queries, variant, 1, kRows, {kHistory});
+      const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
+      auto *const queries = contents<uint16_t>(staging.queries);
+      for (uint64_t at = 0; at < staging.queries.sizeBytes() / 2; ++at)
+        queries[at] = floatToBf16(at % 3 ? std::ldexp(1.0f, power) : -std::ldexp(1.0f, power));
+      const std::vector<uint16_t> bits = outputBits(backend, data, staging, step);
+      const std::string what = describe(data, phase) + ": queries of 2^" + std::to_string(power);
+      const StoredKv kv = stored(data, 0, 0, kHistory + kRows);
+      for (uint32_t row = 0; row < kRows; ++row)
+        for (uint32_t head = 0; head < kQueryHeads; ++head)
+          for (uint32_t d = 0; d < kHeadDimension; ++d) {
+            double mean = 0, mass = 0;
+            for (uint32_t token = 0; token <= kHistory + row; ++token) {
+              const double value = kv.values[kv.index(head / kGroup, token, d)];
+              mean += value;
+              mass += std::fabs(value);
+            }
+            mean /= kHistory + row + 1;
+            mass /= kHistory + row + 1;
+            const double actual = bf16ToFloat(bits[staging.outputIndex(0, head, row, d)]);
+            require(std::isfinite(actual) && std::fabs(actual - mean) <= mass / 256 + ulpBf16(float(mean)),
+                    what + " gave " + std::to_string(actual) + ", the tokens' mean " + std::to_string(mean));
+          }
+    }
+  }
+  std::cout << "tiny values and queries: " << formatLabel(kv::Format::Int8, int8Queries)
+            << (variant.windowTokens ? " window" : " whole") << " PASS\n";
+}
+
 // Each row's parent; the anchor has none.
 struct Tree final {
   std::vector<uint32_t> parent;
@@ -840,7 +994,7 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       std::memset(statistics.contents(), 0xff, statistics.sizeBytes());
       std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
       SplashAttentionParams params{.sequences = data.lanes, .first_sequence = 0, .rows = data.lanes * kLaneRows,
-                                   .trees = 0, .last_rows = 0, .kv = data.layer,
+                                   .trees = 0, .last_rows = 0, .shared_pages = 0, .kv = data.layer,
                                    .sequence = {}, .tile_sequence = {}};
       for (uint32_t lane = 0; lane < data.lanes; ++lane) {
         params.sequence[lane] = {.committed_tokens = sequences[lane].committed_tokens,
@@ -1544,11 +1698,269 @@ void checkLanes(metal::MetalBackend &backend, kv::Format format, bool int8Querie
 
 } // namespace
 
+// Page `id` as the host attends it.
+cpu::HistoryAttention::Page hostPage(const Case &data, uint32_t id) {
+  if (data.layout.format == kv::Format::BFloat16)
+    return {data.pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, id), data.pool.slab<uint16_t>(kLayer, SPLASH_KV_VALUES, id)};
+  return {data.pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id), data.pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id),
+          data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id), data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)};
+}
+
+// The host attends the first pages of a history (PagedAttention::shared,
+// cpu::HistoryAttention), and the GPU's reduce joins its part with those of the
+// splits over the others: the reference still, for any share of whole pages up
+// to all of them, steps of whole tiles and not, and a step after others of its
+// command. A share of none is the plan as it was. Without the host's part, whose
+// slots hold NaNs, every row is zeros, as the reduce writes any row whose
+// statistics are NaN (checkNonFiniteQueries).
+void checkHostShare(metal::MetalBackend &backend) {
+  if (!cpu::HistoryAttention::supported()) {
+    std::cout << "a history shared with the host: no matrix units\n";
+    return;
+  }
+  using Elements = cpu::HistoryAttention::Elements;
+  cpu::HistoryAttention codes({kKvHeads, kGroup, 256}), wide({kKvHeads, kGroup, 256, Elements::Bf16});
+  // INT8 queries take the tile kernel, bf16 ones the kernel in SIMD lanes, whose splits skip the host's pages too.
+  for (const auto &[format, int8Queries] :
+       {std::pair{kv::Format::Int8, true}, std::pair{kv::Format::Int8, false}, std::pair{kv::Format::BFloat16, false}})
+  for (const auto &[history, before, rows, pages] :
+       {std::tuple{4103U, 0U, 64U, 51U}, std::tuple{4103U, 0U, 64U, 1U}, std::tuple{4096U, 0U, 64U, 128U},
+        std::tuple{3000U, 130U, 77U, 40U}, std::tuple{700U, 0U, 5U, 12U}, std::tuple{4096U, 1024U, 1024U, 45U}}) {
+    cpu::HistoryAttention &host = format == kv::Format::BFloat16 ? wide : codes;
+    Case data = makeCase(backend, format, int8Queries, kWhole, 1, before + rows, {history});
+    data.parts = false; // Apple9's, whose chunks attend in tiles
+    const Staging staging = stage(backend, data, before, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens);
+    if (before) { // the rows before, into their pages
+      const Staging first = stage(backend, data, 0, before, (before + kPageTokens - 1) / kPageTokens * kPageTokens);
+      run(backend, data, first, planOf(data, first, ops::StepKind::Prefill));
+    }
+    const ops::AttentionPlan alone = planOf(data, staging, ops::StepKind::Prefill);
+    require(ops::PagedAttention::shared(alone, 0).sequences()[0].splits == alone.sequences()[0].splits,
+            "a share of no pages changes the plan");
+    run(backend, data, staging, alone);
+    const std::string what = describe(data, "host's share") + " of " + std::to_string(pages) + " pages of " +
+                             std::to_string(history + before) + " tokens";
+    const double gpu = checkOutput(data, staging, what + ", the GPU alone");
+
+    const ops::AttentionPlan plan = ops::PagedAttention::shared(alone, pages);
+    const uint32_t parts = ops::PagedAttention::hostParts(plan), partRows = ops::PagedAttention::hostRows(plan),
+                   stepParts = (rows * kGroup + partRows - 1) / partRows;
+    std::vector<uint64_t> slots;
+    for (uint32_t head = 0; head < kKvHeads; ++head)
+      for (uint32_t part = 0; part < stepParts; ++part)
+        slots.push_back(ops::PagedAttention::hostSlot(plan, part / parts, head, part % parts));
+    auto kept = std::make_shared<cpu::HistoryAttention::History>();
+    for (uint32_t page = 0; page < pages; ++page) kept->push_back(hostPage(data, data.pages[0][page]));
+    for (const bool attends : {true, false}) {
+      const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
+      const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
+      std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
+      if (attends) {
+        std::atomic<bool> done{false};
+        host.queue({[] { return true; }, kept, contents<uint16_t>(staging.queries), staging.stride, rows, partRows, slots,
+                    contents<float>(partials), contents<float>(statistics), [&] { done = true; }});
+        for (int i = 0; !done; ++i) {
+          require(i < 100000, what + ": the host never ended");
+          std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+      }
+      metal::CommandGraph graph;
+      const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, staging);
+      const ops::AttentionRows command{staging.layout, rows, {}, staging.splits};
+      const std::vector<ops::AttentionHistory> histories(1, {data.layer});
+      size_t waits = 0;
+      test::addStagedStore(graph, data.layer, staging.keys, staging.values, data.tables, sequences, command, data.layout);
+      static_cast<void>(ops::PagedAttention::addAttention(
+          graph, plan, staging.queries, partials, statistics, sequences, data.tables, histories, command,
+          ops::AttentionOutputRows{staging.packed, staging.output}, data.sinks,
+          [&] { waits = waits * 100 + graph.dispatches().size(); }));
+      require(waits == 2 && graph.dispatches().size() == 3, what + ": the host is not awaited between split and reduce");
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (attends) {
+        const double both = checkOutput(data, staging, what);
+        std::cout << what << ": " << both << " of the bound, the GPU alone " << gpu << '\n';
+      } else {
+        for (uint64_t i = 0; i < uint64_t{rows} * kQueryHeads * kHeadDimension; ++i)
+          require(bf16ToFloat(contents<uint16_t>(staging.output)[i]) == 0.0f,
+                  what + ": a row without the host's part is " +
+                      std::to_string(bf16ToFloat(contents<uint16_t>(staging.output)[i])) + ", not the zeros of a NaN sum");
+      }
+    }
+  }
+  std::cout << "a history shared with the host PASS\n";
+}
+
+// The same through ops::HistoryShare, as a prompt command uses it: two steps of
+// one layer in one command, which share the pages before the command, the second
+// attending the first's rows on the GPU. A job past its bound fails the command,
+// which ends all the same; a step out of its order is refused.
+void checkHistoryShare(metal::MetalBackend &backend, kv::Format format) {
+  if (!cpu::HistoryAttention::supported()) return;
+  using namespace std::chrono_literals;
+  constexpr uint32_t history = 4103, rows = 64;
+  Case data = makeCase(backend, format, format == kv::Format::Int8, kWhole, 1, 2 * rows, {history});
+  data.parts = false;
+  const auto refused = [](const std::string &what, auto &&call) {
+    try {
+      call();
+    } catch (const std::logic_error &) { // std::invalid_argument is one
+      return;
+    }
+    throw std::runtime_error("HistoryShare takes " + what);
+  };
+  for (const double part : {0.0, 1.0, -0.5, double(NAN)})
+    refused("a part of " + std::to_string(part), [&] { ops::HistoryShare(backend, part, kQueryHeads, data.layout, 1s); });
+  refused("Q4 pages", [&] { ops::HistoryShare(backend, 0.5, kQueryHeads, layoutOf(kv::Format::Q4), 1s); });
+
+  ops::HistoryShare share(backend, 0.5, kQueryHeads, data.layout, 5s);
+  constexpr uint32_t least = ops::HistoryShare::kLeastPages, most = ops::HistoryShare::kMostPages;
+  for (const auto &[committed, end, expected] :
+       {std::tuple{0U, 8192U, 0U}, std::tuple{least * 32 - 1, 8192U, 0U}, std::tuple{least * 32, 8192U, least},
+        std::tuple{4096U, 4096U, 64U}, std::tuple{4032U, 4032U, 0U}, std::tuple{8192U, 12288U, 192U},
+        std::tuple{40960U, 45056U, most}, std::tuple{126976U, 131072U, most}})
+    require(share.pages(committed, end) == expected, "HistoryShare takes " + std::to_string(share.pages(committed, end)) +
+                                                         " pages of " + std::to_string(committed) + " to " +
+                                                         std::to_string(end) + " tokens, not " + std::to_string(expected));
+
+  const uint32_t pages = share.pages(history, history + 2 * rows);
+  require(pages == 66, "the command's share is not half its pages");
+  uint32_t asked = 0;
+  const auto kept = [&] {
+    ++asked;
+    cpu::HistoryAttention::History of;
+    for (uint32_t page = 0; page < pages; ++page) of.push_back(hostPage(data, data.pages[0][page]));
+    return of;
+  };
+  struct Step final {
+    Staging staging;
+    ops::AttentionPlan plan;
+    metal::MetalBuffer partials, statistics;
+  };
+  const auto encode = [&](ops::HistoryShare &by, metal::CommandGraph &graph) {
+    std::vector<Step> steps;
+    for (uint32_t first = 0; first < 2 * rows; first += rows) {
+      Staging staging = stage(backend, data, first, rows, rows);
+      ops::AttentionPlan plan = ops::PagedAttention::shared(planOf(data, staging, ops::StepKind::Prefill), pages);
+      metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes),
+                         statistics = poisoned(backend, plan.workspace().statisticsBytes);
+      steps.push_back({std::move(staging), std::move(plan), std::move(partials), std::move(statistics)});
+    }
+    by.begin();
+    for (const Step &step : steps) {
+      const Staging &staging = step.staging;
+      const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, staging);
+      const ops::AttentionRows command{staging.layout, rows, {}, staging.splits};
+      const std::vector<ops::AttentionHistory> histories(1, {data.layer});
+      test::addStagedStore(graph, data.layer, staging.keys, staging.values, data.tables, sequences, command, data.layout);
+      by.add(graph, kLayer, step.plan, staging.queries, staging.stride, step.partials, step.statistics, kept);
+      require(!by.joined(), "HistoryShare is joined before its part is awaited");
+      static_cast<void>(ops::PagedAttention::addAttention(
+          graph, step.plan, staging.queries, step.partials, step.statistics, sequences, data.tables, histories, command,
+          ops::AttentionOutputRows{staging.packed, staging.output}, data.sinks, [&] { by.wait(graph); }));
+    }
+    return steps;
+  };
+  for (uint32_t round = 0; round < 3; ++round) { // the pages packed for one command are not the next one's
+    metal::CommandGraph graph;
+    asked = 0;
+    const std::vector<Step> steps = encode(share, graph);
+    require(asked == 1, "HistoryShare asks for a layer's pages " + std::to_string(asked) + " times a command");
+    metal::CommandTicket ticket = backend.submitCommandAsync(graph.command());
+    share.queue();
+    static_cast<void>(ticket.wait());
+    require(share.finish().has_value(), "HistoryShare failed: " + share.reason());
+    for (const Step &step : steps) static_cast<void>(checkOutput(data, step.staging, "HistoryShare's step"));
+  }
+  // A command nobody reads, whose GPU work never raises what the jobs wait for: they are done at once without a value
+  // written, the share goes on, and the next command's rows are right.
+  {
+    ops::HistoryShare stopped(backend, 0.5, kQueryHeads, data.layout, 2s);
+    for (uint32_t round = 0; round < 2; ++round) {
+      metal::CommandGraph graph;
+      const std::vector<Step> steps = encode(stopped, graph);
+      stopped.queue();
+      std::this_thread::sleep_for(20ms); // the pages are packed, or being so
+      require(!stopped.idle(), "HistoryShare's jobs ran before the GPU's rows were there");
+      const auto from = std::chrono::steady_clock::now();
+      stopped.giveUp();
+      const auto took = std::chrono::steady_clock::now() - from;
+      require(stopped.idle() && took < 500ms, "HistoryShare's jobs go on after a command was given up");
+      require(stopped.finish().has_value(), "a command given up stops HistoryShare: " + stopped.reason());
+      for (const Step &step : steps)
+        for (const metal::MetalBuffer &buffer : {step.partials, step.statistics}) {
+          const metal::MetalBuffer untouched = poisoned(backend, buffer.sizeBytes());
+          require(!std::memcmp(buffer.contents(), untouched.contents(), buffer.sizeBytes()), "a job nobody reads did its work");
+        }
+      metal::CommandGraph next;
+      const std::vector<Step> read = encode(stopped, next);
+      metal::CommandTicket ticket = backend.submitCommandAsync(next.command());
+      stopped.queue();
+      static_cast<void>(ticket.wait());
+      require(stopped.finish().has_value(), "HistoryShare failed after a command given up: " + stopped.reason());
+      for (const Step &step : read) static_cast<void>(checkOutput(data, step.staging, "HistoryShare's step after one given up"));
+    }
+  }
+  {
+    ops::HistoryShare late(backend, 0.5, kQueryHeads, data.layout, 1us);
+    metal::CommandGraph graph;
+    const std::vector<Step> steps = encode(late, graph);
+    metal::CommandTicket ticket = backend.submitCommandAsync(graph.command());
+    late.queue();
+    static_cast<void>(ticket.wait()); // ends, whatever its rows hold
+    require(!late.finish().has_value(), "HistoryShare calls a job on time that ran past 1 us");
+    for (int i = 0; !late.idle(); ++i) {
+      require(i < 100000, "HistoryShare's late job never ended");
+      std::this_thread::sleep_for(100us);
+    }
+  }
+  {
+    metal::CommandGraph graph;
+    const Staging staging = stage(backend, data, 0, rows, rows);
+    const ops::AttentionPlan alone = planOf(data, staging, ops::StepKind::Prefill);
+    const ops::AttentionPlan plan = ops::PagedAttention::shared(alone, pages);
+    const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes),
+                             statistics = poisoned(backend, plan.workspace().statisticsBytes);
+    const auto add = [&](uint32_t layer, const ops::AttentionPlan &of, const metal::MetalBuffer &to, auto &&from) {
+      share.add(graph, layer, of, staging.queries, staging.stride, to, statistics, from);
+    };
+    share.begin();
+    refused("a wait for nothing", [&] { share.wait(graph); });
+    refused("a plan that shares nothing", [&] { add(kLayer, alone, partials, kept); });
+    refused("fewer pages than the plan's", [&] {
+      add(kLayer, plan, partials, [&] {
+        cpu::HistoryAttention::History of = kept();
+        of.pop_back();
+        return of;
+      });
+    });
+    share.begin();
+    refused("partials that end early", [&] { add(kLayer, plan, poisoned(backend, 4096), kept); });
+    add(kLayer, plan, partials, kept);
+    refused("a second part before the first is awaited", [&] { add(kLayer, plan, partials, kept); });
+    share.cancel("the test ends here");
+    require(share.idle(), "a cancelled HistoryShare still reads a command's buffers");
+  }
+  std::cout << "HistoryShare over " << (format == kv::Format::Int8 ? "INT8" : "BF16") << " pages PASS\n";
+}
+
 int main(int argc, char **argv) {
   try {
-    require(argc == 2, "usage: attention-variants METALLIB");
+    const bool alone = argc == 3 && argv[2] == std::string_view("leftovers");
+    require(argc == 2 || alone, "usage: attention-variants METALLIB [leftovers]");
     metal::MetalBackend backend(argv[1]);
+    for (const ops::AttentionVariant variant : {kWindowed, kWhole}) {
+      for (const bool int8Queries : {false, true}) {
+        checkLeftovers(backend, kv::Format::Int8, int8Queries, variant);
+        checkTiny(backend, int8Queries, variant);
+      }
+      checkLeftovers(backend, kv::Format::BFloat16, false, variant);
+    }
+    if (alone) return 0;
     checkPlans(backend);
+    if (kKvHeads == 2) {
+      checkHostShare(backend);
+      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) checkHistoryShare(backend, format);
+    }
     checkRopeTables(backend);
     if (kKvHeads == 2) {
       constexpr auto q4 = kv::Format::Q4;
@@ -1585,6 +1997,8 @@ int main(int argc, char **argv) {
       checkPrefill(backend, format, int8Queries, kWhole, 0, 300);
       checkPrefill(backend, format, int8Queries, kWhole, 300, 517, {129});
       checkWindowEdges(backend, format, int8Queries);
+      if (format == kv::Format::Int8)
+        for (const ops::AttentionVariant variant : {kWindowed, kWhole}) checkValueRange(backend, int8Queries, variant);
       checkChunkSplits(backend, format, int8Queries);
       checkChunkPasses(backend, format, int8Queries);
       checkChunkReferences(backend, format, int8Queries);

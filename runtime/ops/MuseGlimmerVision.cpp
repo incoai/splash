@@ -100,11 +100,15 @@ uint64_t MuseGlimmerVision::scratchBytes(const VisionLayout &layout, uint32_t ma
 // The arena's padding rows stay finite: only finite rows are written over them.
 MuseGlimmerVision::MuseGlimmerVision(metal::MetalBackend &backend, const VisionWeights &model,
                                      uint32_t maximumPatches)
-    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
-      attention_(backend.capabilities()) {
-  // Check the layout and sizes before the weights.
-  static_cast<void>(scratchBytes(model.layout, maximumPatches));
-  requireWeights(model);
+    // Load both initial blocks before encoding. Thereafter the CPU loads the block after next into the slot just freed
+    // by the GPU.
+    : opened_((static_cast<void>(scratchBytes(model.layout, maximumPatches)),
+               model.stream ? model.stream->open(backend) : VisionStream::Opened{})),
+      streamedBytes_(model.stream ? model.stream->bytes() : 0), model_(model.stream ? opened_.weights : model),
+      maximumPatches_(maximumPatches), dense_(backend.capabilities()), attention_(backend.capabilities()) {
+  requireWeights(model_);
+  if (model.stream && (!opened_.load || model_.layout != model.layout))
+    throw std::invalid_argument("a vision tower's stream opened another tower");
   arena_ = ScratchArena(backend, scratchLayout(model.layout, maximumPatches));
 }
 
@@ -159,6 +163,7 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
       first += rows;
     }
 
+  const auto addBegin = [&] {
   graph.add("muse_glimmer_vision_patchify", {pixels, scratch(Scratch::Patches)}, frameParams, {tokens, 1, 1});
   // The patch embedding adds to the positions, and the LayerNorm after it starts the residual stream.
   graph.add("muse_glimmer_vision_prepare_positions",
@@ -167,8 +172,9 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
   dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches), hidden,
              tokens, DenseEpilogue::Residual);
   Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon, FloatOutput::Float32);
+  };
 
-  for (uint32_t index = 0; index < layout.depth; ++index) {
+  const auto addBlock = [&](uint32_t index) {
     const VisionBlock &block = model_.blocks[index];
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 2 * hiddenSize, hiddenSize, normalized, queryKey, tokens);
@@ -185,6 +191,26 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
                  from(normalized, first, hiddenSize, kBf16Bytes), intermediate, rows, DenseEpilogue::GeluErf);
       dense_.add(graph, block.downProjection, hiddenSize, layout.intermediateSize, intermediate,
                  from(hidden, first, hiddenSize, kFloatBytes), rows, DenseEpilogue::Residual);
+    }
+  };
+
+  if (!opened_.load) {
+    addBegin();
+    for (uint32_t index = 0; index < layout.depth; ++index) addBlock(index);
+  } else {
+    // Opened stream state; `load` is empty for an in-memory tower.
+    static_assert(VisionStream::kSlots == 2);
+    const auto &load = opened_.load;
+    graph.host([load] { load(0); load(1); }, {}, metal::HostStepGpu::Idle, {}, addBegin,
+               {opened_.slots.begin(), opened_.slots.end()});
+    addBlock(0);
+    for (uint32_t index = 1; index < layout.depth; ++index) {
+      if (index + 1 == layout.depth) {
+        addBlock(index);
+        break;
+      }
+      graph.host([load, next = index + 1] { load(next); }, {}, metal::HostStepGpu::Idle, {}, [&] { addBlock(index); },
+                 {opened_.slots[(index + 1) % VisionStream::kSlots]});
     }
   }
 

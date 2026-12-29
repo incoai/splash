@@ -116,6 +116,9 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
   else return s;
 }
 
+// Grid-format sums over 256-input blocks [first, last). Each lane unpacks its two columns' whole groups once because
+// unpacking costs more than multiplication. A simdgroup steps through four groups; each MMA takes two elements. Weight
+// times group scale is exact in half (at most 62 * 31 quarters); block scale multiplies the input sum.
 template <class F, uint L>
 inline void accumulate_grid(device const vec<bfloat, 8> *table, device uchar *w0, device uchar *w1, device uchar *meta,
                             uint K, uint plane_tile, uint plane_row, uint first, uint last, sgmatrix::Lane l,
@@ -124,13 +127,16 @@ inline void accumulate_grid(device const vec<bfloat, 8> *table, device uchar *w0
                     Shape<F>::UnitSpans == 4,
                 "a block of eight groups under one scale is a coefficient unit");
   const uint groups = K / 32, c = l.fn / 2;
+  // Read whole payloads and scales using 32-bit indices, as decode() does.
   struct Plane0 { uchar b[F::P0]; };
   struct Plane1 { uchar b[F::P1 ? F::P1 : 1]; };
   device Plane0 *g0 = reinterpret_cast<device Plane0 *>(w0) + (plane_tile * groups * QUANT_TILE_ROWS + plane_row + l.fm);
   device Plane1 *g1 = reinterpret_cast<device Plane1 *>(w1) + (plane_tile * groups * QUANT_TILE_ROWS + plane_row + l.fm);
   device ushort *scales = reinterpret_cast<device ushort *>(meta) +
                           (plane_tile * (groups / 8) * QUANT_TILE_ROWS + plane_row + l.fm);
+  // MMA input row `fm` selects element `fm % 2` of group `fm / 2` in the current step.
   table += (l.fm / 2 * 8 + l.fm % 2) * 4 + c;
+  // Prefetch the next step's groups and block scale.
   typename F::Payload next[2];
   ushort next_scale[2];
   const auto load = [&](uint group) __attribute__((always_inline)) {

@@ -34,6 +34,9 @@ struct PrefillLead final {
 // The capabilities of one prefill command that differ between models; the scheduler takes them anew between commands.
 struct CommandLimits final {
   uint32_t commandRows = 0;      // of one command, all lanes together
+  uint32_t loneRows = 0;         // rows of a command whose steps the Neural Engine's split runs one behind another,
+                                 // When rows exceed a chunk, no pass or cut ends early; plan only for lone prompts. 0
+                                 // means none.
   uint32_t layers = 1;           // the target's, and the most passes
   uint32_t tableLayer = 0;       // the layer that reads a streamed table's rows, where a prompt may lead; else 0
   // The fewest rows the command's faster path takes; commands below it are priced apart.

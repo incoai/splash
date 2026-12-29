@@ -724,6 +724,8 @@ void ggufPlans() {
                        m3.plan({down.matrix, kMaximumDecodeTileRows, LinearEpilogue::Residual},
                                blockProjection(5120, 17408, 1)).scratchSize().partials),
           "Apple9 GGUF decode scratch bound");
+  // Apple9 stages the IQ1 formats, Q2_K from two lanes, and the IQ2 formats and IQ3_XXS from three, where every
+  // segment's format does.
   for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
     const auto plan = [&](std::initializer_list<uint32_t> formats) {
       const uint32_t n = uint32_t(formats.size()) * 1024;
@@ -1042,7 +1044,7 @@ void shapesBoundTheirPlans() {
   }
 }
 
-// A plan of 3 to 64 rows is that of its table tiles' rows (8 a tile), those past its own padding.
+// A plan beyond the column tile is that of its table tiles' rows (8 a tile), those past its own padding.
 void decodeTileRows() {
   const Projection down = blockProjection(5120, 17408, 1), iq = blockProjection(17408, 5120, 1, GGUF_FMT_IQ2XXS),
                    af4 = blockProjection(17408, 5120, 1, GGUF_FMT_AF4G64),
@@ -1915,15 +1917,48 @@ void leadingInputViews(metal::MetalBackend &backend) {
   const auto refuses = [&](const Projection &view, const LinearPlan &plan) {
     metal::CommandGraph graph;
     rejects([&] { (void)linear.add(graph, buffersOf(plan), view, plan); },
-            "a view of leading inputs runs only the quantized prefill residual tiles",
+            "a view of leading inputs runs only the quantized plain and residual prefill tiles",
             "a view of leading inputs ran on a plan without its instance");
     require(graph.empty(), "a refused view of leading inputs encoded a dispatch");
   };
   // Its own plan is a prefill tile's at any rows, where the projection's would be another tile's.
   require(linear.plan(gguf, 8, LinearEpilogue::Residual).configuration() == LinearConfig{.tile = LinearTile::GgufPrefill},
           "a view of leading inputs planned a tile that cannot read it");
-  for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::UpWithGate})
-    refuses(gguf, residualPrefill({.tile = LinearTile::GgufPrefill}, epilogue));
+  refuses(gguf, residualPrefill({.tile = LinearTile::GgufPrefill}, LinearEpilogue::UpWithGate));
+  // A view of any whole block of the inputs (Projection::inputs): the planes from the block's first groups and meta
+  // units on, to their end, and the plain tile as the residual one with the planes' own inputs in its parameters.
+  {
+    const Projection whole(n, wide, BlockWeights{{wideSegment}}), second = whole.inputs(backend, k, k);
+    const QuantizedSegment &planes = second.blocks().segments.front();
+    const auto from = [&](const metal::MetalBuffer &plane, uint32_t groups, uint32_t unitBytes) {
+      const uint64_t skipped = uint64_t{groups} * QUANT_TILE_ROWS * unitBytes;
+      return backend.view(plane, skipped, plane.sizeBytes() - skipped);
+    };
+    require(second.inputSize == k && second.outputSize == n && second.planeInputs() == wide && planes.inputSize == k &&
+                planes.plane0.sameView(from(wideSegment.plane0, k / 32, q5k.plane0_bytes)) &&
+                planes.plane1.sameView(from(wideSegment.plane1, k / 32, q5k.plane1_bytes)) &&
+                planes.meta.sameView(from(wideSegment.meta, k / 32 / q5k.meta_groups, q5k.meta_bytes)),
+            "a view of inputs does not begin at its groups of the planes");
+    const LinearPlan plain = residualPrefill({.tile = LinearTile::GgufPrefill}, LinearEpilogue::None);
+    metal::CommandGraph graph;
+    (void)linear.add(graph, buffersOf(plain), second, plain);
+    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_prefill_q5k_a" &&
+                static_cast<const GgufPrefillParams *>(graph.dispatches()[0].bytes[0].data)->plane_input_size == wide,
+            "a view of inputs did not encode the plain prefill tile with its planes' inputs");
+    // The last block's planes end with the tensor's: one unit shorter is refused.
+    QuantizedSegment shorter = wideSegment;
+    shorter.plane0 = backend.view(wideSegment.plane0, 0, wideSegment.plane0.sizeBytes() - q5k.plane0_bytes);
+    metal::CommandGraph refused;
+    rejects([&] { (void)linear.add(refused, buffersOf(plain), Projection(n, wide, BlockWeights{{shorter}}).inputs(backend, k, k), plain); },
+            "projection plane0 buffer holds", "a view of the last inputs read past its planes");
+    constexpr std::string_view kBlocks = "a view of inputs takes whole quant groups and meta units of the projection's";
+    rejects([&] { (void)whole.inputs(backend, 0, 0); }, kBlocks, "a view of no inputs");
+    rejects([&] { (void)whole.inputs(backend, 64, 256); }, kBlocks, "a view of inputs from inside a meta unit");
+    rejects([&] { (void)whole.inputs(backend, 0, 64); }, kBlocks, "a view of part of a meta unit");
+    rejects([&] { (void)whole.inputs(backend, k, k + 256); }, kBlocks, "a view of inputs past the projection's");
+    rejects([&] { (void)second.inputs(backend, 0, 256); }, "a view of leading inputs takes one unrotated quantized tensor",
+            "a view of a view's inputs");
+  }
   refuses(gguf, Linear::plan({{n, k}, 32, LinearEpilogue::Residual},
                              {.tile = LinearTile::GgufStaged}, FloatOutput::BFloat16));
   refuses(rotated, ggufPlan);

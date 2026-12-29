@@ -1,6 +1,7 @@
 // What a prefill command may hold (model::commandLimits) and what a pass of it computes (prefillCommandWork).
 #include "TestChecks.hpp"
 #include "model/Flint.hpp"
+#include "model/PromptArena.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -178,6 +179,33 @@ void testPassesCountTheirOwnLayers() {
   }
 }
 
+// Which arena a prompt command runs in (model::promptArenaOf): the split's for more rows than a usual chunk's alone,
+// its constants written once a turn, and never over memory lent back or a reply's state.
+void testPromptArenas() {
+  using model::PromptArena;
+  using model::promptArenaOf;
+  constexpr uint32_t kUsual = 1024, kSplit = 2048;
+  const model::PromptArenaState written{.placed = true, .held = true, .turn = 3, .writtenTurn = 3};
+  model::PromptArenaState state = written;
+  require(promptArenaOf(kUsual, kUsual, state) == PromptArena::Usual, "a usual chunk took the split's arena");
+  require(promptArenaOf(kUsual + 1, kUsual, state) == PromptArena::Split, "a row past a usual chunk took the usual arena");
+  require(promptArenaOf(kSplit, kUsual, state) == PromptArena::Split, "the split's chunk took another arena");
+  state.turn = 4;
+  require(promptArenaOf(kSplit, kUsual, state) == PromptArena::SplitUnwritten, "a new turn kept the lender's bytes");
+  require(promptArenaOf(kUsual, kUsual, state) == PromptArena::Usual, "a usual chunk wrote the split's constants");
+  state = written, state.held = false;
+  splash::test::rejects([&] { static_cast<void>(promptArenaOf(kSplit, kUsual, state)); }, "lent back",
+                        "a command ran over memory lent back");
+  require(promptArenaOf(kUsual, kUsual, state) == PromptArena::Usual, "a usual chunk waited for the split's memory");
+  // Without an arena of its own the split's larger commands run in the usual one, in several chunks.
+  require(promptArenaOf(kSplit, kUsual, {}) == PromptArena::Usual, "a runtime without the split's arena chose it");
+  for (const uint32_t rows : {kUsual, kSplit}) {
+    state = written, state.replyInWorkspace = true;
+    splash::test::rejects([&] { static_cast<void>(promptArenaOf(rows, kUsual, state)); }, "a reply's state",
+                          "a prompt command overwrote a reply's state");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -191,6 +219,7 @@ int main() {
     testFlashNextKeepsItsGroupAtAnyDepth();
     testLimitsAreTheRuntimes();
     testPassesCountTheirOwnLayers();
+    testPromptArenas();
     std::cout << "command limits tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

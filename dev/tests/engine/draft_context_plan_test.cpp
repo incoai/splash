@@ -105,6 +105,38 @@ void testFinalFullBlockBound() {
           "Page32-aligned prompt lost a required draft-context row");
 }
 
+// How far a command of more than a chunk reaches: to the row past those the
+// draft's memory holds of the ones it captures.
+void testACommandEndsWhereTheDraftsMemoryIsFull() {
+  constexpr uint32_t kWindow = model::ExecutionLimits::draftContextTokens, kLong = 3 * kWindow;
+  constexpr uint32_t kPage = model::ExecutionLimits::commandCaptureRows - kWindow;
+  // Checkpoints a command apart: every command holds one window.
+  const std::array<uint32_t, 5> apart{kLong, 2 * kLong, 3 * kLong, 4 * kLong, 5 * kLong};
+  const DraftContextPlan even = planDraftContext(0, 32'768, apart);
+  for (uint32_t begin = 0; begin < 32'768; begin += kLong)
+    require(draftCaptureReach(even, begin, std::min(kLong, 32'768 - begin)) == std::min(kLong, 32'768 - begin),
+            "a command from " + std::to_string(begin) + " was cut though it captures one window");
+  // Any start between them too.
+  for (uint32_t begin = 0; begin + 2 * kLong < 32'768; begin += 41)
+    require(draftCaptureReach(even, begin, kLong) == kLong, "a command between the checkpoints was cut");
+  // Two windows apart: the second one's rows end the command before it.
+  const std::array<uint32_t, 3> close{4096, 8192, 12'288};
+  const DraftContextPlan twice = planDraftContext(0, 20'000, close);
+  require(draftCaptureReach(twice, 0, kLong) == kLong && draftCaptureReach(twice, kLong, kLong) == 4096 + kPage &&
+              draftCaptureReach(twice, 7000, kLong) == 10'240 + (kWindow + kPage - 1192) - 7000,
+          "a command captured more rows than the draft's memory holds");
+  // What it takes, the captured rows of any command so cut fit the memory.
+  for (uint32_t begin = 0; begin < 20'000; begin += 97) {
+    const uint32_t rows = draftCaptureReach(twice, begin, std::min(kLong, 20'000 - begin));
+    uint32_t captured = 0;
+    for (const DraftCaptureSpan &span : twice.captureSpans)
+      captured += std::max(std::min(span.end, begin + rows), begin) > std::max(span.begin, begin)
+                      ? std::min(span.end, begin + rows) - std::max(span.begin, begin) : 0;
+    require(rows && captured <= kWindow + kPage, "a command from " + std::to_string(begin) + " captures " + std::to_string(captured));
+  }
+  require(draftCaptureReach({}, 5, 77) == 77, "a plan without captures cut a command");
+}
+
 void testBenchmarkWorkIncludesRecoveryPoints() {
   const uint32_t interval = engine::kPrefillCheckpointTokens;
   using benchmark::expectedDraftContextRows;
@@ -298,6 +330,7 @@ int main() {
     testPartialHit();
     testFinalFullBlockBound();
     testBenchmarkWorkIncludesRecoveryPoints();
+    testACommandEndsWhereTheDraftsMemoryIsFull();
     testJunctionDistancesAndReservation();
     testJunctionAndLatestReplayAreBothMaterialized();
     testCompactDispatchCaptures();

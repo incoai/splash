@@ -76,7 +76,10 @@ protected:
   // Null for a family without a table.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {
     const size_t index = layers_ + 2;
-    return index < images_->size() ? &(*images_)[index] : nullptr;
+    if (index < images_->size()) return &(*images_)[index];
+    // A family without a separate token table may stream token rows instead.
+    const gguf::Image &tokens = (*images_)[layers_ + 1];
+    return tokens.streamedRows ? &tokens : nullptr;
   }
   [[nodiscard]] const SparseRowStoreOptions &tableOptions() const noexcept { return table_; }
   // `planes`: every row is built from a quantized tensor's planes.

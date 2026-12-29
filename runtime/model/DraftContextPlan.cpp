@@ -82,4 +82,18 @@ draftCaptureSpansForDispatch(const DraftContextPlan &plan,
   return result;
 }
 
+uint32_t draftCaptureReach(const DraftContextPlan &plan, uint32_t begin, uint32_t rows) noexcept {
+  uint32_t room = model::ExecutionLimits::commandCaptureRows;
+  const uint64_t end = uint64_t{begin} + rows;
+  for (const DraftCaptureSpan &span : plan.captureSpans) {
+    const uint64_t from = std::max(span.begin, begin), to = std::min<uint64_t>(span.end, end);
+    if (from >= to)
+      continue;
+    if (to - from > room)
+      return static_cast<uint32_t>(from - begin) + room;
+    room -= static_cast<uint32_t>(to - from);
+  }
+  return rows;
+}
+
 } // namespace splash

@@ -72,11 +72,20 @@ private:
 class HeldTicket final : public ModelBatchTicket {
 public:
   HeldTicket(std::vector<ModelStepResult> results,
-             std::shared_ptr<std::atomic<bool>> ready, double wallMilliseconds)
-      : results_(std::move(results)), ready_(std::move(ready)),
-        wallMilliseconds_(wallMilliseconds) {}
+             std::shared_ptr<std::atomic<bool>> ready, double wallMilliseconds,
+             std::shared_ptr<uint32_t> givenUp = {})
+      : results_(std::move(results)), ready_(std::move(ready)), givenUp_(std::move(givenUp)), wallMilliseconds_(wallMilliseconds) {}
 
   [[nodiscard]] bool ready() const noexcept override { return *ready_; }
+  // With `givenUp`, which counts the calls, it ends at once, as a model that leaves out the rest does.
+  bool giveUp() override {
+    if (!givenUp_) return false;
+    ++*givenUp_;
+    for (ModelStepResult &result : results_)
+      result = {.requestId = result.requestId, .consumedPromptTokens = result.consumedPromptTokens};
+    *ready_ = true;
+    return true;
+  }
   [[nodiscard]] std::vector<ModelStepResult> wait() override {
     return std::move(results_);
   }
@@ -87,6 +96,7 @@ public:
 private:
   std::vector<ModelStepResult> results_;
   std::shared_ptr<std::atomic<bool>> ready_;
+  std::shared_ptr<uint32_t> givenUp_;
   double wallMilliseconds_ = 0.0;
 };
 

@@ -4,6 +4,7 @@
 #include "ReadsInFlight.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
+#include "cpu/Doze.hpp"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
@@ -35,7 +36,11 @@
 #include <unordered_map>
 #include <utility>
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/clonefile.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace splash::metal {
@@ -278,9 +283,33 @@ NSString *checkedNSString(std::string_view value, std::string_view field) {
     return result;
 }
 
+// Maps a clone of the library file so the mapping survives path replacement. Returns null if the volume cannot clone
+// files or the temporary directory is on another volume.
+dispatch_data_t mappedClone(const std::string &path) {
+    std::error_code error;
+    const std::filesystem::path directory = std::filesystem::temp_directory_path(error);
+    if (error) return nullptr;
+    char suffix[48];
+    std::snprintf(suffix, sizeof(suffix), "splash-library-%d-%08x", getpid(), arc4random());
+    const std::string clone = (directory / suffix).string();
+    if (clonefile(path.c_str(), clone.c_str(), 0) != 0) return nullptr;
+    const int file = open(clone.c_str(), O_RDONLY | O_CLOEXEC);
+    unlink(clone.c_str());
+    if (file < 0) return nullptr;
+    struct stat status {};
+    const bool sized = fstat(file, &status) == 0 && status.st_size > 0;
+    const size_t bytes = sized ? size_t(status.st_size) : 0;
+    void *mapping = sized ? mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, file, 0) : MAP_FAILED;
+    close(file);
+    if (mapping == MAP_FAILED) return nullptr;
+    return dispatch_data_create(mapping, bytes, nullptr, ^{ munmap(mapping, bytes); });
+}
+
 id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath) {
     NSString *path = checkedNSString(metallibPath, "metallib path");
     NSError *error = nil;
+    dispatch_data_t data = mappedClone(metallibPath);
+    if (!data) {
     // Mapped, so that its 100 MiB are file pages, which macOS may drop, and not the process's own memory. A build or an
     // update puts another file in its place and leaves this one as it was.
     NSData *fileData = [NSData dataWithContentsOfFile:path
@@ -291,8 +320,11 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
             "unable to read metallib " + metallibPath + ": " +
             errorDescription(error));
     }
-    dispatch_data_t data = dispatch_data_create(
+        // The dispatch data retains these file bytes without copying them, so replacing the path does not change the
+        // library data.
+        data = dispatch_data_create(
         fileData.bytes, fileData.length, nullptr, ^{ (void)fileData; });
+    }
     error = nil;
     id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
     if (!library) {
@@ -769,7 +801,10 @@ private:
         const auto spinEnd = AwakeClock::now() + kHostStepSpin;
         while (event.signaledValue < value) {
             if (ended()) return false;
-            if (AwakeClock::now() < spinEnd) continue;
+            if (AwakeClock::now() < spinEnd) {
+                cpu::doze();
+                continue;
+            }
             while (![event waitUntilSignaledValue:value timeoutMS:kStopCheckMilliseconds])
                 if (ended()) return false;
             return true;
@@ -852,6 +887,88 @@ struct HostStepSpin {
     // The release value of the last spin encoded.
     uint32_t sequence = 0;
 };
+
+struct CommandPace::State final {
+    explicit State(uint32_t ahead_) : ahead(std::max(ahead_, 1u)) {}
+
+    // Commits held buffers while fewer than `ahead` are running. The mutex orders all command commits.
+    void go() {
+        for (; running < ahead && !held.empty(); held.pop_front()) {
+            ++running;
+            commit(held.front());
+        }
+        if (held.empty() && last && !givenUp) commit(std::exchange(last, nil));
+    }
+    // Commits each paced buffer after all host steps.
+    void commit(id<MTLCommandBuffer> buffer) {
+        if (hostSteps) hostSteps->commitAfter(buffer, hostSteps->steps.size());
+        else [buffer commit];
+    }
+    // The completion block owns `state` by value; it copies `steps` into the state.
+    static void add(std::shared_ptr<State> state, id<MTLCommandBuffer> buffer,
+                    const std::shared_ptr<HostSteps> &steps) {
+        [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+            ended(state);
+        }];
+        std::lock_guard lock(state->mutex);
+        state->hostSteps = steps;
+        state->held.push_back(buffer);
+        state->go();
+    }
+    static void finish(const std::shared_ptr<State> &state, id<MTLCommandBuffer> buffer,
+                       const std::shared_ptr<HostSteps> &steps) {
+        std::lock_guard lock(state->mutex);
+        state->hostSteps = steps;
+        state->last = buffer;
+        state->go();
+    }
+    static void ended(const std::shared_ptr<State> &state) {
+        {
+            std::lock_guard lock(state->mutex);
+            --state->running;
+            if (!state->givenUp) return state->go();
+            if (state->running) return;
+        }
+        drained(state);
+    }
+    // The last handed-off buffer completed after the remaining buffers were given up.
+    static void drained(std::shared_ptr<State> state) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            try {
+                if (state->drain) state->drain();
+            } catch (...) {
+            }
+            std::lock_guard lock(state->mutex);
+            state->drain = {};
+            state->commit(std::exchange(state->last, nil));
+        });
+    }
+
+    const uint32_t ahead;
+    std::mutex mutex;
+    std::deque<id<MTLCommandBuffer>> held; // not handed on, in order
+    __strong id<MTLCommandBuffer> last = nil;
+    uint32_t running = 0; // handed on and not ended
+    bool givenUp = false;
+    std::function<void()> drain;
+    std::shared_ptr<HostSteps> hostSteps;
+};
+
+CommandPace::CommandPace(uint32_t ahead) : state_(std::make_shared<State>(ahead)) {}
+
+bool CommandPace::giveUp(std::function<void()> drain) {
+    {
+        std::lock_guard lock(state_->mutex);
+        if (state_->givenUp || state_->held.empty() || !state_->last) return false;
+        state_->givenUp = true;
+        state_->drain = std::move(drain);
+        // The ticket retains held buffers uncommitted until the command ends.
+        state_->held.clear();
+        if (state_->running) return true;
+    }
+    State::drained(state_);
+    return true;
+}
 
 struct CommandTicket::State {
     std::shared_ptr<BackendAsyncState> backend;
@@ -1280,6 +1397,8 @@ struct MetalBackend::Impl {
 #endif
     __strong id<MTLDevice> device = nil;
     __strong id<MTLCommandQueue> queue = nil;
+    // The queue used by submitAside(), starting with its first work item.
+    __strong id<MTLCommandQueue> asideQueue = nil;
     // Runs the notify() callbacks of the backend's shared events, on a serial queue.
     __strong MTLSharedEventListener *eventListener = nil;
     // Allocations hold it weakly: they may outlive the backend.
@@ -1759,7 +1878,13 @@ struct MetalBackend::Impl {
                          const std::function<Command()> &rest = {},
                          const std::function<Command()> &tailPart = {},
                          bool continuesTail = false,
-                         std::function<void(bool, double)> firstEnded = {}) {
+                         std::function<void(bool, double)> firstEnded = {},
+                         const std::shared_ptr<CommandPace::State> &pace = {}) {
+        if (pace) {
+            const auto host = [](const EventStep &step) { return step.kind == EventStep::Kind::Host; };
+            if (std::ranges::any_of(std::ranges::find_if_not(events, host), events.end(), host))
+                throw MetalBackendError("a paced command has a host step after an event of another agent");
+        }
         // Take the tail only once the submission began: a command refused before then leaves it to the next one.
         std::shared_ptr<CommandTail> continued;
         if (continuesTail) {
@@ -1800,7 +1925,9 @@ struct MetalBackend::Impl {
                 }
                 ticketState->wallStart = wallStart;
                 const auto commitEncoded = [&](id<MTLCommandBuffer> buffer) {
-                    if (const std::shared_ptr<HostSteps> &steps = ticketState->hostSteps)
+                    if (pace)
+                        CommandPace::State::add(pace, buffer, ticketState->hostSteps);
+                    else if (const std::shared_ptr<HostSteps> &steps = ticketState->hostSteps)
                         steps->commitAfter(buffer, steps->steps.size());
                     else
                         [buffer commit];
@@ -1987,7 +2114,11 @@ struct MetalBackend::Impl {
                         id<MTLCommandBuffer> completed) {
                         if (auto ticket = weakTicket.lock())
                             ticket->finishCommand(completed);
-                    }, commitEncoded);
+                    },
+                    [&](id<MTLCommandBuffer> buffer) {
+                        if (pace) CommandPace::State::finish(pace, buffer, ticketState->hostSteps);
+                        else commitEncoded(buffer);
+                    });
                 // A tail that cannot be built is a mistake, thrown once the command ended. One that Metal gives no
                 // buffer or encoder is left out: the next command finds none to continue.
                 std::optional<PreparedCommand> preparedTail;
@@ -2165,6 +2296,8 @@ void *SharedEvent::nativeHandle() const noexcept {
 void SharedEvent::signal(uint64_t value) const noexcept {
     if (*this) impl_->event.signaledValue = value;
 }
+
+uint64_t SharedEvent::value() const noexcept { return *this ? impl_->event.signaledValue : 0; }
 
 void SharedEvent::notify(uint64_t value, std::function<void()> callback) const {
     if (!*this) throw MetalBackendError("an empty shared event cannot notify");
@@ -2594,7 +2727,8 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
     Impl::PreparedCommand prepared = impl_->prepare(command.dispatches, command.events);
     return impl_->commit(prepared.dispatches, prepared.tables, command.events,
                          std::move(prepared.retainedAllocations),
-                         std::move(completion));
+                         std::move(completion), {}, {}, false, {},
+                         command.pace ? command.pace->state_ : nullptr);
 }
 
 CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
@@ -2625,6 +2759,50 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const 
 uint64_t MetalBackend::tailFollows() const noexcept { return impl_->tail ? impl_->tail->after : 0; }
 
 void MetalBackend::settleTail() { impl_->settleTail(); }
+
+void MetalBackend::submitAside(const Aside &work) {
+    checkOperation();
+    const SharedEvent work_signal = work.signal;
+    const uint64_t work_value = work.value;
+    const std::function<void(bool)> done = work.done;
+    Impl::PreparedCommand prepared = impl_->prepare(work.dispatches);
+    for (const ComputeDispatch &dispatch : work.dispatches)
+        if (dispatch.addresses.buffers || dispatch.indirectThreadgroups.buffer)
+            throw MetalBackendError("work aside binds an address table or an indirect grid");
+    @autoreleasepool {
+        if (!impl_->asideQueue)
+            impl_->asideQueue = [impl_->device newCommandQueueWithMaxCommandBufferCount:kMaximumCommandBuffers];
+        id<MTLCommandBuffer> command = [impl_->asideQueue commandBuffer];
+        if (!command) throw MetalBackendError("unable to create a Metal command buffer for work aside");
+        for (const auto &[event, value] : work.waits)
+            [command encodeWaitForEvent:(__bridge id<MTLSharedEvent>)event.nativeHandle() value:value];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        if (!encoder) throw MetalBackendError("unable to create a Metal compute encoder for work aside");
+        for (const Impl::PreparedDispatch &item : prepared.dispatches) {
+            [encoder setComputePipelineState:item.pipeline];
+            for (const BufferBinding &binding : item.source->buffers) {
+                const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
+                [encoder setBuffer:buffer.allocation->buffer offset:buffer.offsetBytes atIndex:binding.index];
+            }
+            for (const BytesBinding &binding : item.source->bytes)
+                [encoder setBytes:binding.data length:binding.sizeBytes atIndex:binding.index];
+            [encoder dispatchThreadgroups:item.groups threadsPerThreadgroup:item.threads];
+        }
+        [encoder endEncoding];
+        [command encodeSignalEvent:(__bridge id<MTLSharedEvent>)work.signal.nativeHandle() value:work.value];
+        // Retain allocations until the command buffer completes, even if other owners release them.
+        auto retained = std::make_shared<std::vector<std::shared_ptr<MetalAllocation>>>(
+            std::move(prepared.retainedAllocations));
+        [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
+            const bool ran = ended.status == MTLCommandBufferStatusCompleted;
+            // A buffer that fails may end without its signal.
+            if (!ran) work_signal.signal(work_value);
+            retained->clear();
+            if (done) done(ran);
+        }];
+        [command commit];
+    }
+}
 
 void MetalBackend::preparePipelines(
     std::span<const ComputeDispatch> dispatches) {

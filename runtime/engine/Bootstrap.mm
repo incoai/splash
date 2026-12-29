@@ -209,7 +209,8 @@ void ServingRuntime::sampleThermalState() {
 RuntimeBootstrapReport ServingRuntime::requireWarmup(
     const EngineMemoryPlan &memoryPlan, std::span<const uint32_t> prefillRowClasses,
     model::RuntimeModel &modelRuntime, KvPool &kvPool, WarmupProgress progress,
-    ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp) {
+    ActualMemoryReporter memoryReporter,
+    const std::function<uint32_t(double, uint32_t)> &setUp) {
   RuntimeBootstrapReport report = reportForPlan(memoryPlan);
   // Each step counts as done when it ends, whatever its outcome.
   protocol::WarmingEvent warming{.steps = static_cast<uint32_t>(prefillRowClasses.size()) +
@@ -246,16 +247,17 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
   };
 
   double mostRowsMilliseconds = 0.0;
+  uint32_t prefillWarmupRows = 0;
   {
     const KvPool::RunwayHold runway(kvPool);
     model::WarmupStepResult maximumPrefill =
         run(RuntimeBootstrapStage::MaximumPrefill, report.warmup.maximumPrefill,
             [&] {
               const double before = modelRuntime.telemetry().totalPrefillGpuSeconds;
-              // The split's set-up needs the time of every layer.
-              model::WarmupStepResult result =
-                  modelRuntime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
-                                             setUp ? model::PrefillWarmup::Run : model::PrefillWarmup::RunFirstLayers);
+              prefillWarmupRows = modelRuntime.maximumPrefillWarmupRows();
+              model::WarmupStepResult result = modelRuntime.warmupPrefill(
+                  prefillWarmupRows,
+                  setUp ? model::PrefillWarmup::Run : model::PrefillWarmup::RunFirstLayers);
               mostRowsMilliseconds = 1000.0 * (modelRuntime.telemetry().totalPrefillGpuSeconds - before);
               return result;
             });
@@ -324,7 +326,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     WarmupStepStatus status = WarmupStepStatus::Pending;
     run(RuntimeBootstrapStage::AneFfnSetUp, status, [&] {
       const auto started = AwakeClock::now();
-      if (const uint32_t rows = setUp(mostRowsMilliseconds)) {
+      if (const uint32_t rows = setUp(mostRowsMilliseconds, prefillWarmupRows)) {
         const KvPool::RunwayHold runway(kvPool, kv::pagesOf(rows) * memoryPlan.model().targetKvLayout.blockPages());
         return modelRuntime.warmupPrefill(rows);
       }
@@ -449,6 +451,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),
         .idleReleaseMilliseconds = 1000.0 * config.resources.idleReleaseSeconds};
+    config.nativeLoop.engine.turns = resources->memoryTurns();
     nativeLoop = std::make_unique<NativeRuntime>(
         config.nativeLoop, resources->cache(),
         *modelRuntime, std::move(output), limits);
@@ -460,10 +463,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   model::RuntimeModel *modelPointer = modelRuntime.get();
   NativeRuntime *loopPointer = nativeLoop.get();
   // Given the GPU time of the warmup's full-chunk prefill; returns the fewest rows the split takes.
-  std::function<uint32_t(double)> aneFfn;
+  std::function<uint32_t(double, uint32_t)> aneFfn;
   if (resources->aneFfnPending())
-    aneFfn = [resourcesPointer, modelPointer](double gpuMilliseconds) {
-      resourcesPointer->finishAneFfn(gpuMilliseconds, *modelPointer);
+    aneFfn = [resourcesPointer, modelPointer](double gpuMilliseconds, uint32_t prefillRows) {
+      resourcesPointer->finishAneFfn(gpuMilliseconds, *modelPointer, prefillRows);
       return resourcesPointer->aneFfnMinimumRows();
     };
   RuntimeBootstrapReport report = requireWarmup(

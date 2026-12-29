@@ -288,6 +288,10 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
 draftCaptureSpansForDispatch(const DraftContextPlan &plan,
                              uint32_t dispatchBegin, uint32_t dispatchEnd);
 
+// A command captures at most commandCaptureRows after begin. A longer chunk may reach the capture window at a second
+// boundary.
+[[nodiscard]] uint32_t draftCaptureReach(const DraftContextPlan &plan, uint32_t begin, uint32_t rows) noexcept;
+
 struct BatchItem final {
   uint64_t requestId = 0;
   uint32_t tokenCount = 0;
@@ -307,6 +311,9 @@ struct BatchPlan final {
   model::PrefillLead lead{};
   // The most a decode cycle may take by its predicted cost; infinite while no prefill of its priority waits.
   double cycleBoundMilliseconds = std::numeric_limits<double>::infinity();
+  // A decode command does not propose while proposal weights return (engine::MemoryTurns); each lane verifies only its
+  // anchor row and takes one token.
+  bool proposes = true;
 
   [[nodiscard]] bool empty() const noexcept { return items.empty(); }
   [[nodiscard]] uint32_t width() const noexcept {
@@ -356,6 +363,8 @@ struct ModelBatchItem final {
   // Null while no page holds only its index. The command lets it go before its ticket's wait() returns.
   std::shared_ptr<const model::KvPageSources> pageSources{};
   std::span<const uint32_t> inputTokens{};
+  // Rows after this prefill chunk are run by later commands.
+  uint32_t rowsAfter = 0;
   // Ascending page boundaries in (logicalPosition, logicalPosition + tokenCount]; at most one for a decode cycle.
   std::vector<StateCapture> stateCaptures{};
   // Table j holds, by logical page, the j-th page of each block's window unit. Empty without a window.
@@ -424,6 +433,9 @@ public:
   }
   virtual void abandonMask(uint64_t) noexcept {}
   [[nodiscard]] virtual bool ready() const noexcept = 0;
+  // A ticket may give up only after all requests end and no one reads its results. Results then contain only tokens
+  // consumed by each item.
+  virtual bool giveUp() { return false; }
   // A ticket that waits for masks must be ready().
   [[nodiscard]] virtual std::vector<ModelStepResult> wait() = 0;
   // Valid once wait() has returned.
@@ -579,6 +591,9 @@ struct ExecutionLimits final {
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   static constexpr uint32_t targetVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
   static constexpr uint32_t draftContextTokens = SPLASH_DRAFT_SLIDING_WINDOW;
+  // A prefill command captures at most draftContextTokens plus one KV page: the draft window and replay rows in one
+  // command.
+  static constexpr uint32_t commandCaptureRows = draftContextTokens + kv::kPageTokens;
   static constexpr uint32_t maximumDraftTargetLayers = 8;
   static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
   // The retained verify rows, and a last token that never receives a KV row.
@@ -592,6 +607,28 @@ static_assert(ExecutionLimits::draftQueryRows ==
 static_assert(ExecutionLimits::draftQueryRows <= ExecutionLimits::targetVerifyRows);
 static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchWidth * ExecutionLimits::draftQueryRows,
               "a decode step holds eight rows of each of the most lanes");
+
+// Use layout.prefillRows when present; otherwise cap family chunks at prefillTokenBudget, the kernel limit.
+template <class Layout> [[nodiscard]] constexpr uint32_t familyPrefillRows(const Layout &layout) noexcept {
+  if constexpr (requires { layout.prefillRows; })
+    return layout.prefillRows;
+  else
+    return ExecutionLimits::prefillTokenBudget;
+}
+// Use layout.splitPrefillRows when present; otherwise the split takes each family's full prefill chunk.
+template <class Layout> [[nodiscard]] constexpr uint32_t familySplitPrefillRows(const Layout &layout) noexcept {
+  if constexpr (requires { layout.splitPrefillRows; })
+    return layout.splitPrefillRows;
+  else
+    return familyPrefillRows(layout);
+}
+// Use layout.splitPrefillSteps when present; otherwise a split command runs two steps, one chunk's halves.
+template <class Layout> [[nodiscard]] constexpr uint32_t familySplitPrefillSteps(const Layout &layout) noexcept {
+  if constexpr (requires { layout.splitPrefillSteps; })
+    return layout.splitPrefillSteps;
+  else
+    return 2;
+}
 
 // The rows of a lane that fit in `room`: all, or whole attention tiles, so that a lane keeps the tiles it has alone.
 [[nodiscard]] constexpr uint32_t chunkPartRows(uint32_t room, uint32_t rows) noexcept {
@@ -829,6 +866,9 @@ public:
   // The default fits a model that reads no spilled K/V.
   [[nodiscard]] virtual CommandLimits commandLimits() const noexcept {
     return {.commandRows = ExecutionLimits::prefillTokenBudget};
+  }
+  [[nodiscard]] virtual uint32_t maximumPrefillWarmupRows() const noexcept {
+    return std::min(ExecutionLimits::prefillTokenBudget, commandLimits().commandRows);
   }
   // By default dense attention in one layer, with nothing read.
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes) const override {

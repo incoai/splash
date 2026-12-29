@@ -26,14 +26,14 @@ void validate(LinearWorkload w) {
 // In bf16, which is also enough for the int8 rows with their fp32 scale per rotation block.
 constexpr uint64_t rotatedBytes(uint32_t width, uint64_t rows) noexcept { return uint64_t{width} * rows * 2; }
 
-// Only the unrotated prefill residual tiles can read the leading inputs of wider weight rows.
+// Leading-input views require unrotated quantized plain or residual prefill tiles.
 void requireLeadingInputs(const LinearPlan &plan, const Projection &p) {
   if (!p.planeInputs()) return;
   const LinearWorkload w = plan.workload();
   const LinearTile tile = plan.configuration().tile;
-  if (w.epilogue != LinearEpilogue::Residual || (tile != LinearTile::GgufPrefill && tile != LinearTile::GgufPrefillInt8) ||
-      p.rotation)
-    throw std::invalid_argument("a view of leading inputs runs only the quantized prefill residual tiles");
+  if ((w.epilogue != LinearEpilogue::Residual && w.epilogue != LinearEpilogue::None) ||
+      (tile != LinearTile::GgufPrefill && tile != LinearTile::GgufPrefillInt8) || p.rotation)
+    throw std::invalid_argument("a view of leading inputs runs only the quantized plain and residual prefill tiles");
 }
 
 void requirePlaneViews(const Projection &p) {
@@ -104,6 +104,30 @@ bool Projection::takesPlaneViews() const noexcept {
   return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
 }
 
+namespace {
+// Row views must cover whole `QUANT_TILE_ROWS` tiles; each plane stores tile rows contiguously.
+QuantizedSegment rowsOf(const metal::MetalBackend &backend, const QuantizedSegment &tensor, Projection::RowRange range) {
+  if (range.first % QUANT_TILE_ROWS || range.count % QUANT_TILE_ROWS ||
+      uint64_t{range.first} + range.count > tensor.outputSize)
+    throw std::invalid_argument("a view of rows takes whole QUANT_TILE_ROWS tiles of the tensor's rows");
+  // A plane row occupies `rowBytes` bytes.
+  const auto view = [&](const metal::MetalBuffer &plane, uint64_t rowBytes) {
+    return rowBytes ? backend.view(plane, range.first * rowBytes, range.count * rowBytes) : metal::MetalBuffer{};
+  };
+  if (tensor.isFloat())
+    return QuantizedSegment::rows(tensor.formatId, range.count, tensor.inputSize,
+                                  view(tensor.plane0, QuantizedSegment::rowBytes(tensor.formatId, tensor.inputSize)));
+  const QuantFormat &format = tensor.format();
+  const uint64_t groups = tensor.inputSize / 32;
+  QuantizedSegment segment = QuantizedSegment::planes(
+      tensor.formatId, range.count, tensor.inputSize, view(tensor.plane0, groups * format.plane0_bytes),
+      view(tensor.plane1, groups * format.plane1_bytes), view(tensor.meta, groups / format.meta_groups * format.meta_bytes));
+  segment.codes = tensor.codes;
+  segment.norms = view(tensor.norms, tensor.norms ? sizeof(float) : 0);
+  return segment;
+}
+} // namespace
+
 // Every plane holds its rows in tiles of QUANT_TILE_ROWS in order, so the rows of whole tiles are one range of each.
 Projection Projection::rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const {
   if (weights_.segments.size() != 1 || planeInputs_)
@@ -120,25 +144,8 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   update.segments.clear();
   uint32_t columns = 0;
   for (const RowRange range : ranges) {
-    if (range.first % QUANT_TILE_ROWS || range.count % QUANT_TILE_ROWS ||
-        uint64_t{range.first} + range.count > tensor.outputSize)
-      throw std::invalid_argument("a view of rows takes whole QUANT_TILE_ROWS tiles of the tensor's rows");
     if (!range.count) continue;
-    QuantizedSegment segment;
-    if (tensor.isFloat()) {
-      segment = QuantizedSegment::rows(tensor.formatId, range.count, inputSize,
-                                       view(tensor.plane0, QuantizedSegment::rowBytes(tensor.formatId, inputSize),
-                                            range));
-    } else {
-      const QuantFormat &format = tensor.format();
-      const uint64_t groups = inputSize / 32;
-      segment = QuantizedSegment::planes(tensor.formatId, range.count, inputSize,
-                                         view(tensor.plane0, groups * format.plane0_bytes, range),
-                                         view(tensor.plane1, groups * format.plane1_bytes, range),
-                                         view(tensor.meta, groups / format.meta_groups * format.meta_bytes, range));
-      segment.codes = tensor.codes;
-      segment.norms = view(tensor.norms, tensor.norms ? sizeof(float) : 0, range);
-    }
+    QuantizedSegment segment = rowsOf(backend, tensor, range);
     segment.columnOffset = columns;
     columns += range.count;
     weights.segments.push_back(std::move(segment));
@@ -167,6 +174,33 @@ bool Projection::ranks(uint32_t rows) const noexcept {
          weights_.segments.front().codes == QuantizedSegment::Codes::Split;
 }
 
+Projection Projection::outputView(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const {
+  if (planeInputs_ || rotation || isTrellis())
+    throw std::invalid_argument("a view of outputs takes an unrotated projection, not a view of its inputs");
+  Projection result = *this;
+  result.weights_.segments.clear();
+  uint32_t reached = 0;
+  for (const RowRange range : ranges) {
+    if (range.first < reached || uint64_t{range.first} + range.count > outputSize)
+      throw std::invalid_argument("a view of outputs takes ascending ranges of the projection's");
+    reached = range.first + range.count;
+    uint32_t covered = range.first;
+    for (const QuantizedSegment &segment : weights_.segments) {
+      const uint32_t first = std::max(covered, segment.columnOffset),
+                     end = std::min(reached, segment.columnOffset + segment.outputSize);
+      if (first != covered || first >= end) continue;
+      QuantizedSegment part = rowsOf(backend, segment, {first - segment.columnOffset, end - first});
+      part.columnOffset = first;
+      result.weights_.segments.push_back(std::move(part));
+      covered = end;
+    }
+    if (covered != reached) throw std::invalid_argument("a view of outputs takes some that no segment holds");
+  }
+  if (result.weights_.segments.empty()) throw std::invalid_argument("a view of outputs takes at least a tile");
+  result.lora = {};
+  return result;
+}
+
 Projection Projection::leadingInputs(uint32_t inputs) const {
   requirePlaneViews(*this);
   const QuantizedSegment &segment = weights_.segments.front();
@@ -175,6 +209,29 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
   QuantizedSegment view = segment;
   view.inputSize = inputs;
   Projection result(outputSize, inputs, BlockWeights{{std::move(view)}});
+  result.planeInputs_ = inputSize;
+  return result;
+}
+
+// Input views must align to whole quant groups and meta units; each plane stores each group's rows contiguously.
+Projection Projection::inputs(const metal::MetalBackend &backend, uint32_t first, uint32_t count) const {
+  requirePlaneViews(*this);
+  if (lora) throw std::invalid_argument("a view of inputs would lose the projection's update of all of them");
+  const QuantizedSegment &segment = weights_.segments.front();
+  const QuantFormat &format = segment.format();
+  const uint32_t unit = 32 * format.meta_groups;
+  if (!count || first % unit || count % unit || uint64_t{first} + count > inputSize)
+    throw std::invalid_argument("a view of inputs takes whole quant groups and meta units of the projection's");
+  const auto from = [&](const metal::MetalBuffer &plane, uint32_t blocks, uint32_t unitBytes) {
+    const uint64_t skipped = uint64_t{blocks} * QUANT_TILE_ROWS * unitBytes;
+    return backend.view(plane, skipped, plane.sizeBytes() - skipped);
+  };
+  QuantizedSegment view = segment;
+  view.inputSize = count;
+  view.plane0 = from(segment.plane0, first / 32, format.plane0_bytes);
+  if (format.plane1_bytes) view.plane1 = from(segment.plane1, first / 32, format.plane1_bytes);
+  view.meta = from(segment.meta, first / unit, format.meta_bytes);
+  Projection result(outputSize, count, BlockWeights{{std::move(view)}});
   result.planeInputs_ = inputSize;
   return result;
 }

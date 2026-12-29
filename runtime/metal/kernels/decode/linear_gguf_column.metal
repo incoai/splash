@@ -7,6 +7,7 @@
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/split_reduce.h"
 
+// Rows for this dispatch, or 0 for a pipeline supporting any count up to GGUF_COLUMN_ROWS.
 constant uint kColumnRows [[function_constant(GGUF_CONSTANT_COLUMN_ROWS)]];
 
 namespace gguf_column {

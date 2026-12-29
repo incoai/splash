@@ -7,6 +7,7 @@
 #include "ane/Program.hpp"
 #include "engine/AneFfnStartup.hpp"
 #include "engine/Bootstrap.hpp"
+#include "engine/SplitLoan.hpp"
 #include "metal/MetalBackend.hpp"
 
 #include <array>
@@ -15,11 +16,14 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -142,6 +146,13 @@ struct Fake {
   std::optional<std::string> unavailable;
   uint64_t unitBytes = 128 * kMiB;
   uint32_t units = 34, layers = 64;
+  // AneFfnModel's of the same names.
+  uint32_t cpuUnits = 0, lentUnits = 0, steps = 2;
+  uint32_t prefillRows = AneFfn::kMaximumRows;
+  double prefillGpuAlone = 0.0;
+  std::optional<ChunkTimings::Gpu> chunksPrefillGpu;
+  std::optional<uint32_t> timedPrefillRows, chunkPrefillRows;
+  AneFfn::End end = AneFfn::End::Residual;
   double mixer = 2.0;
   std::function<Timings()> time = measured;
   // The full chunk at the units calibration first chooses.
@@ -185,13 +196,19 @@ struct Fake {
     };
     result.units = units;
     result.layers = layers;
+    result.cpuUnits = cpuUnits;
+    result.lentUnits = lentUnits;
+    result.steps = steps;
+    result.prefillRows = prefillRows;
+    result.end = end;
     result.plannedBytes = [this](uint32_t aneUnits) { return bytes(aneUnits); };
     result.time = [this](uint32_t most) {
       ++timings;
       timedMost = most;
       Timings timed = time();
-      // finishAneFfn takes the mixer from the prefill.
       timed.mixer = 0.0;
+      timed.prefillRows = timedPrefillRows.value_or(prefillRows);
+      timed.prefillGpuAlone = prefillGpuAlone > 0.0 ? prefillGpuAlone : timed.gpuAlone;
       return timed;
     };
     result.timeAt = [this](uint32_t aneUnits) {
@@ -202,7 +219,16 @@ struct Fake {
       prepared = {shares.oneStep, timeChunks};
       preparedUnits.push_back(shares.oneStep);
       preparations.push_back({shares.oneStep, shares.twoSteps, rows.oneStep, rows.twoSteps, timeChunks});
-      return prepare(shares, timeChunks);
+      AneFfnPrepared result = prepare(shares, timeChunks);
+      if (timeChunks && !result.chunks.functions.empty() && !result.chunks.prefillGpu.rows) {
+        if (chunksPrefillGpu)
+          result.chunks.prefillGpu = *chunksPrefillGpu;
+        else if (chunkPrefillRows)
+          result.chunks.prefillGpu = {*chunkPrefillRows, result.chunks.gpu[1].milliseconds};
+        else if (prefillRows == AneFfn::kMaximumRows)
+          result.chunks.prefillGpu = result.chunks.gpu[1];
+      }
+      return result;
     };
     result.recall = [this](uint32_t maxAneUnits) {
       recalled = maxAneUnits;
@@ -230,10 +256,13 @@ Fake refitted() {
 // A full chunk's prefill on the GPU alone: each layer the FFN as the recalled calibration, or else time(), has it, and
 // the mixer.
 double prefillMilliseconds(Fake &fake, const AneFfnStart &start) {
-  if (start.calibration && start.calibration->aneUnits)
-    return (start.calibration->gpu[1].milliseconds + fake.mixer) * fake.layers;
+  if (start.calibration && start.calibration->aneUnits) {
+    const double scaledMixer = fake.mixer * start.calibration->prefillGpu.rows / AneFfn::kMaximumRows;
+    return (start.calibration->prefillGpu.milliseconds + scaledMixer) * fake.layers;
+  }
   try {
-    return (fake.time().gpuAlone + fake.mixer) * fake.layers;
+    const double gpu = fake.prefillGpuAlone > 0.0 ? fake.prefillGpuAlone : fake.time().gpuAlone;
+    return (gpu + fake.mixer * fake.prefillRows / AneFfn::kMaximumRows) * fake.layers;
   } catch (const std::exception &) {
     return 0.0;
   }
@@ -258,7 +287,7 @@ struct Finished {
 Finished finish(Fake &fake, const Started &started, double prefill, std::function<bool()> cancelled = {}) {
   Finished result;
   result.log = test::capturedStderr(
-      [&] { result.finished = finishAneFfn(fake.model(), started.start, prefill, cancelled); });
+      [&] { result.finished = finishAneFfn(fake.model(), started.start, prefill, cancelled, fake.prefillRows); });
   return result;
 }
 
@@ -457,7 +486,8 @@ void testPending() {
               started.start.outcome.reason == "set up once the engine has prefilled a full chunk",
           "a start that may split did more than decide: " + started.log);
   for (const Calibration &record :
-       {Calibration{9, 700, gpu}, Calibration{9, 700, gpu, 0, 13, 2.0}, Calibration{.refusals = 1}}) {
+       {Calibration{9, 700, gpu, 0, 0, 0.0, gpu[1]}, Calibration{9, 700, gpu, 0, 13, 2.0, gpu[1]},
+        Calibration{.refusals = 1}}) {
     fake = {};
     fake.stored = record;
     started = start(fake);
@@ -546,7 +576,7 @@ void testDeterministicContext() {
   };
   const auto slowChunks = [](AneFfn::Shares, bool) { return preparedSplit(true, 21.0); };
   const auto fails = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw std::runtime_error("an evaluation failed"); };
-  const Calibration nine{9, 700, {{{512, 5.0}, {2048, 20.0}}}};
+  const Calibration nine{9, 700, {{{512, 5.0}, {2048, 20.0}}}, 0, 0, 0.0, {2048, 20.0}};
   const uint32_t most = Fake{}.largestSplitContext();
   require(most && most < contextWith(Fake{}.bytes(1)), "the largest split holds no less context");
   struct Case {
@@ -1211,7 +1241,7 @@ void testARefusedSplitIsNotCalibratedInALoop() {
 void testRefusalsCountInARow() {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
-  fake.stored = Calibration{9, 700, gpu};
+  fake.stored = Calibration{9, 700, gpu, 0, 0, 0.0, gpu[1]};
   fake.prepare = [](AneFfn::Shares shares, bool timed) -> AneFfnPrepared {
     if (shares.oneStep == 9) throw ane::Refused("ANE compilation failed");
     return Fake{}.prepare(shares, timed);
@@ -1241,7 +1271,7 @@ void testRefusalsCountInARow() {
           "a split refused twice in a row after one that served did not leave the GPU alone: " + ran.log);
 
   fake = {};
-  fake.stored = Calibration{6, 553, gpu, 1};
+  fake.stored = Calibration{6, 553, gpu, 1, 0, 0.0, gpu[1]};
   ran = run(fake);
   require(ran.outcome().kind == Kind::Split && !fake.timings && fake.remembered && fake.remembered->aneUnits == 6 &&
               fake.remembered->minimumRows == 553 && !fake.remembered->refusals,
@@ -1257,7 +1287,7 @@ void testRefusalsCountInARow() {
 void testAFailureThatIsNotARefusalKeepsTheCalibration() {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
-  fake.stored = Calibration{9, 700, gpu};
+  fake.stored = Calibration{9, 700, gpu, 0, 0, 0.0, gpu[1]};
   fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared {
     throw metal::MetalAllocationError("the prefill arena was not allocated", metal::AllocationFailure::DriverRejected);
   };
@@ -1277,7 +1307,7 @@ void testAFailureThatIsNotARefusalKeepsTheCalibration() {
 void testRemembered() {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
-  fake.stored = Calibration{9, 700, gpu};
+  fake.stored = Calibration{9, 700, gpu, 0, 0, 0.0, gpu[1]};
   const Started started = start(fake);
   require(started.start.outcome.kind == Kind::Pending && !fake.prepared && !fake.timings && started.log.empty(),
           "a start set the remembered split up before its runtime's prefill: " + started.log);
@@ -1289,8 +1319,9 @@ void testRemembered() {
                                 "GPU alone on the Neural Engine's part (set up as calibrated before"),
           "the remembered calibration was not taken: " + finished.log);
   // Of both kinds, and at the edges of the rows a record may hold.
-  for (const Calibration &record : {Calibration{9, 700, gpu, 0, 4, 2.0}, Calibration{9, 1023, gpu, 0, 4, 2.0},
-                                    Calibration{9, AneFfn::kMaximumRows, gpu}}) {
+  for (const Calibration &record : {Calibration{9, 700, gpu, 0, 4, 2.0, gpu[1]},
+                                    Calibration{9, 1023, gpu, 0, 4, 2.0, gpu[1]},
+                                    Calibration{9, AneFfn::kMaximumRows, gpu, 0, 0, 0.0, gpu[1]}}) {
     fake = {};
     fake.stored = record;
     const Ran ran = run(fake);
@@ -1303,7 +1334,7 @@ void testRemembered() {
             "the remembered calibration " + record.text() + " was not taken: " + text(fake.preparations) + ran.log);
   }
   fake = {};
-  fake.stored = Calibration{9, 0, gpu, 0, 4, 2.0};
+  fake.stored = Calibration{9, 0, gpu, 0, 4, 2.0, gpu[1]};
   Ran alone = run(fake);
   require(alone.outcome().kind == Kind::Split && !fake.timings && !fake.remembered &&
               fake.preparations == std::vector<Preparation>{{9, 4, 0, AneFfn::kTwoStepRows, false}} &&
@@ -1389,7 +1420,8 @@ void testGivenShare() {
 // A calibration whose mixer reads more than a tenth longer than this start's was taken on a busier Mac, and is taken
 // again.
 void testABusierCalibrationIsTakenAgain() {
-  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789};
+  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789,
+                              {2048, 36.9545938}};
   const auto prefill = [&](const Fake &fake, double mixer) { return (underLoad.gpu[1].milliseconds + mixer) * fake.layers; };
   const auto recalled = [&](double mixer) {
     struct Result {
@@ -1617,6 +1649,247 @@ void testSharesWithinTheLimitAreUnchanged() {
                                           " within, " + std::to_string(past) + " past");
 }
 
+// Memory the draft lends bounds the units calibration may choose and a given share takes, and so does the CPU's share.
+void testLentUnits() {
+  Fake fake;
+  fake.lentUnits = 6;
+  require(fake.largestUnits() > 6, "the fake's plan holds too few units to test the lent memory's");
+  const Started started = start(fake);
+  require(pending(fake, started, 6), "the Neural Engine's most units were not those the lent memory holds");
+  const Ran ran = run(fake);
+  require(ran.outcome().kind == Kind::Split && !fake.preparedUnits.empty() &&
+              std::ranges::all_of(fake.preparedUnits, [](uint32_t units) { return units && units <= 6; }),
+          "a calibrated split took more units than the lent memory holds: " + ran.log);
+  Fake given;
+  given.lentUnits = 6;
+  const Ran fixed = run(given, {.given = AneFfnSetting::Given{0.9}});
+  require(fixed.outcome().kind == Kind::Split && given.preparedUnits.back() == 6,
+          "a given share took more units than the lent memory holds");
+  given.cpuUnits = 7;
+  given.lentUnits = 30;
+  require(given.model().mostAneUnits() == 27, "the lent memory gave the Neural Engine units of the CPU's");
+  require(Fake{}.model().mostAneUnits() == 33, "a split left the GPU no unit");
+}
+
+// The programs of a layer each take the shares and rows measured with them; a command of more than two steps needs a
+// given share, whose least rows may then lie below those of two.
+void testThroughLayers() {
+  const AneFfnSetting setting = AneFfnSetting::throughLayers("/a/directory");
+  require(setting.enabled && setting.layers == "/a/directory" && setting.layerUnits == 36 && setting.given,
+          "programs of a layer each are not taken as given");
+  Fake fake;
+  fake.unitBytes = 64 * kMiB, fake.units = 39, fake.layers = 52, fake.end = AneFfn::End::PostNorm;
+  fake.cpuUnits = setting.cpuUnits, fake.steps = AneFfnSetting::kCommandSteps;
+  const Ran ran = run(fake, setting);
+  require(ran.outcome().kind == Kind::Split &&
+              fake.preparations == std::vector<Preparation>{{21, 36, AneFfn::kLeastCommandRows, AneFfn::kLeastStagedRows}} &&
+              has(ran.log, "on the CPU's matrix units"),
+          "a start through a layer's programs prepared other shares: " + text(fake.preparations) + ran.log);
+  test::rejects([&] { static_cast<void>(run(fake)); }, "need a given share", "a calibrated split took six steps");
+  Fake two;
+  test::rejects([&] { static_cast<void>(run(two, {.given = AneFfnSetting::Given{0.5, AneFfn::kLeastCommandRows}})); },
+                "no function of 65 rows", "a split of two steps took a command of 65 rows");
+  Fake preparedTwo;
+  preparedTwo.steps = 2;
+  test::rejects([&] { static_cast<void>(run(preparedTwo, setting)); }, "at least 4 steps",
+                "prepared layers ran on a two-step command");
+  Fake preparedThree = fake;
+  preparedThree.preparations.clear();
+  preparedThree.steps = AneFfn::kLayerSteps - 1;
+  test::rejects([&] { static_cast<void>(run(preparedThree, setting)); }, "at least 4 steps",
+                "prepared layers ran on a three-step command");
+  Fake preparedFour = fake;
+  preparedFour.preparations.clear();
+  preparedFour.steps = AneFfn::kLayerSteps;
+  const Ran preparedFourRun = run(preparedFour, setting);
+  require(preparedFourRun.outcome().kind == Kind::Split &&
+              preparedFour.preparations ==
+                  std::vector<Preparation>{{21, 36, AneFfn::kLeastCommandRows, AneFfn::kLeastStagedRows}},
+          "prepared layers did not run on a four-step command: " + text(preparedFour.preparations) +
+              preparedFourRun.log);
+  AneFfnSetting belowMinimum = setting;
+  belowMinimum.given->minimumRows = AneFfn::kLeastCommandRows - 1;
+  Fake belowFake = fake;
+  belowFake.preparations.clear();
+  test::rejects([&] { static_cast<void>(run(belowFake, belowMinimum)); }, "no function of 64 rows",
+                "prepared layers clamped 64 rows");
+}
+
+void testApplyAneLayers() {
+  struct WithSteps final {
+    uint32_t splitPrefillRows = 2048;
+    uint32_t splitPrefillSteps = 2;
+  };
+  struct WithoutSteps final {
+    uint32_t prefillRows = 2048;
+  };
+  using Target = std::variant<WithSteps, WithoutSteps>;
+
+  Target unchanged = WithSteps{};
+  uint32_t checkpoint = 4096;
+  applyAneLayers(AneFfnSetting{}, unchanged, checkpoint);
+  require(std::get<WithSteps>(unchanged).splitPrefillSteps == 2 && checkpoint == 4096,
+          "empty layer setting changed split steps or checkpoints");
+
+  const AneFfnSetting layers = AneFfnSetting::throughLayers("/a/directory");
+  Target bumped = WithSteps{};
+  checkpoint = 4096;
+  applyAneLayers(layers, bumped, checkpoint);
+  require(std::get<WithSteps>(bumped).splitPrefillSteps == AneFfnSetting::kCommandSteps && checkpoint == 12288,
+          "layer setting did not apply command steps and checkpoint window");
+
+  Target preserved = WithSteps{};
+  checkpoint = 16384;
+  applyAneLayers(layers, preserved, checkpoint);
+  require(std::get<WithSteps>(preserved).splitPrefillSteps == AneFfnSetting::kCommandSteps && checkpoint == 16384,
+          "layer setting shrank a larger checkpoint window");
+
+  Target plain = WithoutSteps{};
+  checkpoint = 4096;
+  applyAneLayers(layers, plain, checkpoint);
+  require(std::get<WithoutSteps>(plain).prefillRows == 2048 && checkpoint == 4096,
+          "layer setting modified a layout without split steps");
+}
+
+// Short commands take two steps from kLeastStagedRows where they have shares of their own, else from kTwoStepRows, and
+// never within one step's rows.
+void testShortCommandsOfTwoSteps() {
+  const auto from = [](AneFfn::End end, double share, uint32_t least) {
+    Fake fake;
+    fake.unitBytes = 64 * kMiB, fake.cpuUnits = 4, fake.steps = 6, fake.end = end;
+    const Ran ran = run(fake, {.given = AneFfnSetting::Given{share, least}});
+    require(ran.outcome().kind == Kind::Split && fake.preparations.back().oneStepRows == least,
+            "a given share was not split");
+    return fake.preparations.back().twoStepRows;
+  };
+  constexpr AneFfn::End kPost = AneFfn::End::PostNorm;
+  constexpr uint32_t kStaged = AneFfn::kLeastStagedRows;
+  require(from(kPost, 0.9, 65) == kStaged && from(kPost, 0.9, kStaged - 1) == kStaged,
+          "short commands did not take two steps");
+  require(from(kPost, 0.9, kStaged + 27) == kStaged + 28, "two steps began within the one step's rows");
+  require(from(kPost, 0.8, 65) == AneFfn::kTwoStepRows && from(AneFfn::End::Residual, 0.9, 65) == AneFfn::kTwoStepRows,
+          "a split without short commands' shares took them in two steps");
+}
+
+void testMatchedPrefillRowsCalibration() {
+  const auto make1024 = [] {
+    Fake fake;
+    fake.prefillRows = 1024;
+    fake.time = pipelined;
+    fake.prefillGpuAlone = 10.0;
+    fake.chunksPrefillGpu = ChunkTimings::Gpu{1024, 10.5};
+    return fake;
+  };
+  constexpr double kWarmupPrefill = (10.0 + 5.0) * 64;
+  require(kWarmupPrefill / 64 < pipelined().gpuAlone,
+          "test fixture would stay positive even if subtracting 2048-row FFN time");
+
+  Fake fresh = make1024();
+  Started pending = start(fresh);
+  Finished calibrated = finish(fresh, pending, kWarmupPrefill);
+  require(calibrated.finished.outcome.kind == Kind::Split && fresh.timings == 1 && fresh.remembered &&
+              fresh.remembered->twoStepUnits == 13 && fresh.remembered->prefillGpu.rows == 1024 &&
+              near(fresh.remembered->prefillGpu.milliseconds, 10.5) && near(fresh.remembered->mixer, 9.0) &&
+              has(calibrated.log, "0.38 in two steps from 1024 rows") &&
+              has(calibrated.log, "against 29.0"),
+          "1024-row fresh calibration did not match row counts: " + calibrated.log);
+
+  Fake same = fresh;
+  Started recalled = start(same);
+  Finished reused = finish(same, recalled, kWarmupPrefill);
+  require(reused.finished.outcome.kind == Kind::Split && same.timings == 1 &&
+              has(reused.log, "set up as calibrated before, its mixer 9.0 ms a full chunk's layer, 9.0 now"),
+          "1024-row recalled calibration did not reuse matching nonzero mixer: " + reused.log);
+
+  Fake busier = fresh;
+  recalled = start(busier);
+  reused = finish(busier, recalled, (10.5 + 6.0) * 64);
+  require(reused.finished.outcome.kind == Kind::Split && busier.timings == 1 &&
+              has(reused.log, "its mixer 9.0 ms a full chunk's layer, 12.0 now"),
+          "1024-row recalled calibration did not keep a quiet calibration on a busier start: " + reused.log);
+
+  Fake quieter = fresh;
+  recalled = start(quieter);
+  reused = finish(quieter, recalled, (10.5 + 3.5) * 64);
+  require(reused.finished.outcome.kind == Kind::Split && quieter.timings == 2 &&
+              has(reused.log, "busier Mac (its mixer 9.0 ms a full chunk's layer, 7.0 now)"),
+          "1024-row recalled calibration did not recalibrate when the Mac got quieter: " + reused.log);
+
+  Fake rowMismatch = make1024();
+  rowMismatch.stored = Calibration{8, 553, {{{512, 5.0}, {2048, 20.0}}}, 0, 13, 9.0, {2048, 20.0}};
+  recalled = start(rowMismatch);
+  reused = finish(rowMismatch, recalled, kWarmupPrefill);
+  require(reused.finished.outcome.kind == Kind::Split && rowMismatch.timings == 1 &&
+              rowMismatch.remembered && rowMismatch.remembered->prefillGpu.rows == 1024 &&
+              has(reused.log, "measured its mixer at 2048 rows, not 1024; the start calibrates it again."),
+          "recalled 2048-row calibration was reused for a 1024-row warmup: " + reused.log);
+
+  Fake below = make1024();
+  pending = start(below);
+  calibrated = finish(below, pending, 8.0 * 64);
+  require(calibrated.finished.outcome.kind == Kind::Split && below.remembered && below.remembered->mixer == 0.0 &&
+              below.remembered->twoStepUnits == 8 && has(calibrated.log, "against 19.0"),
+          "prefill genuinely below matched FFN time did not clamp mixer to zero: " + calibrated.log);
+
+  Fake timedWrong = make1024();
+  timedWrong.timedPrefillRows = AneFfn::kMaximumRows;
+  pending = start(timedWrong);
+  calibrated = finish(timedWrong, pending, kWarmupPrefill);
+  require(calibrated.finished.outcome.kind == Kind::Unavailable && !timedWrong.remembered &&
+              has(calibrated.log, "did not measure the warmup's rows"),
+          "mismatched timing row count was accepted: " + calibrated.log);
+
+  Fake chunksWrong = make1024();
+  chunksWrong.chunksPrefillGpu = ChunkTimings::Gpu{AneFfn::kMaximumRows, 18.990};
+  pending = start(chunksWrong);
+  calibrated = finish(chunksWrong, pending, kWarmupPrefill);
+  require(calibrated.finished.outcome.kind == Kind::Unavailable && !chunksWrong.remembered &&
+              has(calibrated.log, "did not measure the warmup's rows"),
+          "mismatched chunk GPU row count was accepted: " + calibrated.log);
+
+  Fake invalid = make1024();
+  pending = start(invalid);
+  for (const uint32_t badRows : {0u, AneFfn::kMaximumRows + 1})
+    rejects([&] { static_cast<void>(finishAneFfn(invalid.model(), pending.start, kWarmupPrefill, {}, badRows)); },
+            "out of range", "out-of-range prefill row count was accepted");
+  invalid.prefillRows = AneFfn::kMaximumRows;
+  rejects([&] { static_cast<void>(finishAneFfn(invalid.model(), pending.start, kWarmupPrefill, {}, 1024)); },
+          "row counts differ", "mismatched model and warmup row counts were accepted");
+}
+
+void testPiecesLieInTheFirstImageWithRoom() {
+  using Place = engine::LentPlace;
+  const std::vector<uint64_t> sizes{100, 60, 90};
+  const auto placed = [&](std::vector<uint64_t> pieces) { return engine::placePieces(sizes, pieces); };
+  const std::vector<uint64_t> pieces{70, 60, 30, 20, 70};
+  const auto places = placed(pieces);
+  require(places && *places == std::vector<Place>{{0, 0}, {1, 0}, {0, 70}, {2, 0}, {2, 20}},
+          "a piece does not lie in the first image with room past those before it");
+  require(engine::leftPast(sizes, pieces, *places) == std::vector<uint64_t>{0, 0, 0}, "full images have room left");
+  require(engine::leftPast(sizes, std::vector<uint64_t>{70, 10}, *placed({70, 10})) == std::vector<uint64_t>{20, 60, 90},
+          "what pieces leave of an image is not what lies past them");
+  require(!placed({101}) && !placed({70, 60, 90, 31}) && placed({70, 60, 90, 30}),
+          "pieces were placed in images without room, or not where they have it");
+}
+
+void testTheFewestLastImagesAreLent() {
+  const std::vector<uint64_t> sizes{900, 900, 30, 40, 50};
+  const auto first = [&](uint64_t need, size_t from) {
+    return engine::fewestLast(sizes, from, [&](std::span<const uint64_t> last) {
+      return std::accumulate(last.begin(), last.end(), uint64_t{0}) >= need;
+    });
+  };
+  require(first(50, 2) == 4 && first(51, 2) == 3 && first(120, 2) == 2, "not the fewest last images were chosen");
+  require(!first(121, 2) && first(121, 1) == 1, "an image before the draft's proposals was chosen");
+  require(!first(1, 5), "images were chosen among none");
+}
+
+void testTheLargestLentShare() {
+  const auto upTo = [&](uint32_t holds) { return [holds](uint32_t units) { return units <= holds; }; };
+  require(engine::mostLent(32, upTo(31)) == 31 && engine::mostLent(32, upTo(40)) == 32 && !engine::mostLent(3, upTo(0)),
+          "a loan gave another share than the largest that has room");
+}
+
 } // namespace
 
 int main() {
@@ -1655,6 +1928,14 @@ int main() {
     testARefitPastTheLimitTakesTheUnitsWithin();
     testAGivenSharePastTheLimitTakesTheUnitsWithin();
     testSharesWithinTheLimitAreUnchanged();
+    testLentUnits();
+    testThroughLayers();
+    testApplyAneLayers();
+    testShortCommandsOfTwoSteps();
+    testMatchedPrefillRowsCalibration();
+    testPiecesLieInTheFirstImageWithRoom();
+    testTheFewestLastImagesAreLent();
+    testTheLargestLentShare();
     std::cout << "ane ffn startup tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

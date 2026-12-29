@@ -10,6 +10,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/PromptArena.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -119,6 +120,14 @@ public:
 
   bool ready() const noexcept override { return !submit_ && ticket_.ready(); }
 
+  // A successful giveUp leaves the unsubmitted remainder of the command out.
+  void letGiveUp(std::function<bool()> giveUp) { giveUp_ = std::move(giveUp); }
+  bool giveUp() override {
+    if (!giveUp_ || submit_ || !completion_ || !giveUp_()) return false;
+    representativePrefillTiming_ = false;
+    return true;
+  }
+
   // Lets go of the command's page sources before the engine applies the results, which may give up their tier copies.
   std::vector<ModelStepResult> wait() override {
     if (!completion_) {
@@ -163,6 +172,7 @@ private:
   // Set while the ticket is still the encodes'.
   Submission submit_;
   CommandTicket ticket_;
+  std::function<bool()> giveUp_;
   CommandTiming encodes_;
   double wallMilliseconds_ = 0.0;
   double imageEncodeMilliseconds_ = 0.0;
@@ -241,8 +251,9 @@ ops::LinearScratch prefillScratch(const PrefillArena &arena) {
           .loraRows = arena.get(PrefillTensor::LinearLoraRows)};
 }
 
-DFlashPrefillBuffers draftPrefillBuffers(const PrefillArena &arena, uint32_t chunk) {
-  return {arena.get(PrefillTensor::Captured, chunk), prefillScratch(arena),
+// Use the arena tensors read by the draft context prefill for chunk `chunk` (prefillGroupTensor).
+DFlashPrefillBuffers draftPrefillBuffers(const PrefillArena &arena, uint32_t chunk, MetalBuffer captured) {
+  return {std::move(captured), prefillScratch(arena),
           arena.get(PrefillTensor::ContextProjected), arena.get(PrefillTensor::ContextHidden),
           arena.get(PrefillTensor::ContextKv), arena.get(PrefillTensor::DraftRopeCos, chunk),
           arena.get(PrefillTensor::DraftRopeSin, chunk)};
@@ -253,6 +264,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   const auto t = [&](TargetTensor tensor) { return target.get(tensor, chunk); };
   buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
   buffers.normalized = t(TargetTensor::Normalized);
+  buffers.sharesNormalized = target.shape().sharesRows;
   buffers.gdnPacked = t(TargetTensor::GdnPacked);
   buffers.gdnKeyRows = t(TargetTensor::GdnKeyRows);
   buffers.gdnValues = t(TargetTensor::GdnValues);
@@ -275,6 +287,14 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.moe = target.moeScratch(chunk);
   buffers.transient = t(TargetTensor::Transient);
   return buffers;
+}
+
+// Use chunk-indexed group tensors for this chunk and shared arena tensors otherwise. Split verification writes two
+// hidden rows: from chunk zero, or from chunks zero and one when the second has enough rows for the last layer.
+std::array<MetalBuffer, 2> splitCheckRows(const PrefillArena &arena) {
+  return {arena.target().get(TargetTensor::Hidden0, 0), arena.target().shape().sharesOutputs
+                                                            ? arena.target().get(TargetTensor::Hidden0, 1)
+                                                            : arena.target().get(TargetTensor::Hidden1, 0)};
 }
 
 // Tensors asked for without `chunk` are shared by the group's chunks.
@@ -381,11 +401,12 @@ struct Runtime::Impl {
     // The lookup chain its current cycle verifies beside the draft's tree, and its match's length; empty without one.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
-    // Chances of the anchor's children in its latest draft tree, best first. `joined` are those on the lookup
-    // chain's path; they count only in a cycle without a host chain.
+    // Draft child chances are averaged over `trees` and sorted best first. `joined` counts the latest lookup-chain path
+    // only when no host chain exists.
     struct Chances final {
       std::vector<float> draft;
       std::vector<float> joined;
+      uint32_t trees = 0;
     };
     std::optional<Chances> chances;
   };
@@ -458,6 +479,16 @@ struct Runtime::Impl {
   kv::PageStorage &kvPages;
   QwenStateStorage &states;
   std::unique_ptr<PrefillArena> prefillArena;
+  // The split arena serves commands larger than a usual chunk. It uses memory lent by the draft and workspace in the
+  // usual arena; the runtime owns it while the split is not parked.
+  std::optional<RuntimeGeometry> splitGeometry;
+  std::unique_ptr<PrefillArena> splitArena;
+  CommandLimits splitLimits;
+  // The split turn in which commands find the arena constants written (ops::AneFfn::turns).
+  uint64_t splitArenaTurn = 0;
+  // The prompt arena and chunk rows selected by choosePromptArena().
+  const PrefillArena *promptArena = nullptr;
+  uint32_t promptChunkRows = 0;
   std::unique_ptr<DecodeArena> decodeArena;
   // The arenas and the target's scratch, given back with the weights while the engine holds no request.
   std::optional<StepScratch> scratch;
@@ -681,7 +712,7 @@ struct Runtime::Impl {
         draftModel(value.model.draft, geometry.draft.longestBlock, value.backend, operators,
                    withoutLora(targetModel->vocabularyProjection()).leadingBits(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
-                   geometry.target.narrowDraftVocabulary),
+                   geometry.target.narrowDraftVocabulary, geometry.target.draftVocabularyMisses),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -690,6 +721,9 @@ struct Runtime::Impl {
           "model runtime resources do not match the loaded model");
     }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
+    promptArena = prefillArena.get();
+    promptChunkRows = geometry.commandChunkRows();
+    if (!value.splitArena.empty()) placeSplitArena(value.splitArena);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     std::vector<MetalBuffer> scratchBuffers = targetModel->scratchBuffers();
     std::ranges::copy(decodeArena->buffers(), std::back_inserter(scratchBuffers));
@@ -737,6 +771,10 @@ struct Runtime::Impl {
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
     prefillClasses = operators.prefillRowClasses(moe, geometry.target.hyperConnected());
     if (geometry.target.joinsExperts()) prefillClasses.push_back(geometry.target.expertRows);
+    // A class larger than the family's chunks has no command.
+    std::erase_if(prefillClasses, [&](uint32_t rows) {
+      return rows > std::max(geometry.commandChunkRows(), geometry.target.expertRows);
+    });
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
@@ -1068,7 +1106,7 @@ struct Runtime::Impl {
         return loaded;
     const uint64_t encoderBytes =
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
-            ? ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
+            ? ops::ImageEncoder::plannedBytes(model.vision.tensors, encodePatches)
             : 0;
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
@@ -1116,7 +1154,7 @@ struct Runtime::Impl {
       bytes += alignUp(pixelBytes(span)) + alignUp(embeddingBytes(span));
       encodePatches = std::max(encodePatches, span.gridHeight * span.gridWidth);
     }
-    return encodePatches ? bytes + ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
+    return encodePatches ? bytes + ops::ImageEncoder::plannedBytes(model.vision.tensors, encodePatches)
                          : bytes;
   }
 
@@ -1126,6 +1164,11 @@ struct Runtime::Impl {
       const std::shared_ptr<ImageRows> rows = entry.second.lock();
       return rows && !rows->encoded;
     });
+  }
+
+  // Release streamed tower weights when no image is waiting; retain encoder scratch for the next image.
+  void releaseStreamedVision() noexcept {
+    if (model.vision.tensors.stream && vision && vision.use_count() == 1 && visionIdle()) vision.reset();
   }
 
   // Encodes every image whose rows first appear in this chunk and writes the image rows over the chunk's
@@ -1240,8 +1283,49 @@ struct Runtime::Impl {
 
   // Must run before anything of the command is encoded or written.
   void requireCommand(const BatchPlan &plan, std::span<const ModelBatchItem> items) const {
-    if (const std::optional<std::string_view> broken = commandViolation(limits, plan, items))
+    const CommandLimits &held = holdsSplitArena() ? splitLimits : limits;
+    if (const std::optional<std::string_view> broken = commandViolation(held, plan, items))
       throw std::invalid_argument(std::string(*broken));
+  }
+
+  // Place the split arena in lent memory and the usual arena's workspace.
+  void placeSplitArena(std::span<const MetalBuffer> lent) {
+    splitGeometry = geometry.splitGeometry();
+    if (!splitGeometry) throw std::invalid_argument("memory lent to a prefill arena the target has no chunks for");
+    splitLimits = splash::model::commandLimits(*splitGeometry, aneFfn ? aneFfn->minimumRows() : 0);
+    if (splitGeometry->sharesRows) {
+      splitArena = std::make_unique<PrefillArena>(backend, *splitGeometry, operators,
+                                                  splitArenaPlan(geometry, *splitGeometry, operators),
+                                                  prefillArena->buffer(), lent);
+      return;
+    }
+    const uint64_t transient = prefillArenaLayout(*splitGeometry, operators).pieces().front();
+    const MetalBuffer workspace = prefillArena->workspace(backend);
+    if (transient > workspace.sizeBytes())
+      throw std::invalid_argument("the prefill arena's workspace does not hold the split's chunks'");
+    std::vector<MetalBuffer> pieces{backend.view(workspace, 0, transient)};
+    std::ranges::copy(lent, std::back_inserter(pieces));
+    splitArena = std::make_unique<PrefillArena>(backend, *splitGeometry, operators, pieces);
+  }
+
+  // The split arena is held while it exists and the ANE is not parked.
+  [[nodiscard]] bool holdsSplitArena() const noexcept { return splitArena && aneFfn && !aneFfn->parked(); }
+
+  // Use the split arena for rows beyond a usual chunk when its constants were rewritten since the last split turn;
+  // otherwise use the usual arena.
+  void choosePromptArena(uint32_t rows) {
+    const uint64_t turn = aneFfn ? aneFfn->turns() : 0;
+    const PromptArena arena = promptArenaOf(rows, geometry.commandChunkRows(),
+                                            {.placed = splitArena != nullptr, .held = holdsSplitArena(),
+                                             .replyInWorkspace = replyDraft != nullptr, .turn = turn,
+                                             .writtenTurn = splitArenaTurn});
+    const bool split = arena != PromptArena::Usual;
+    if (arena == PromptArena::SplitUnwritten) {
+      splitArena->writeConstants(*splitGeometry);
+      splitArenaTurn = turn;
+    }
+    promptArena = split ? splitArena.get() : prefillArena.get();
+    promptChunkRows = split ? splitGeometry->commandChunkRows() : geometry.commandChunkRows();
   }
 
   [[nodiscard]] CommandLimits limitsWith(const ops::AneFfn *split) const noexcept {
@@ -1272,7 +1356,7 @@ struct Runtime::Impl {
         {.target_rows = rotatedRows,
          .draft_rows = draftRows,
          .target_scale = geometry.target.ropeScaling.attentionFactor()},
-        kPrefillRows, geometry.target.rotaryPairs);
+        promptChunkRows, geometry.target.rotaryPairs);
   }
 
   // A constrained lane keeps its final prompt row, at its lane's row of Hidden0, until its first mask arrives.
@@ -1617,11 +1701,13 @@ struct Runtime::Impl {
     std::vector<PrefillStateCapture> stateCaptures;
   };
 
-  // At most kPrefillRows rows, its lanes' in lane order, in the prefill arena's place of its index.
+  // Each chunk holds at most commandChunkRows() rows, split across lanes in lane order.
   struct PrefillChunk final {
     std::vector<PrefillSequence> sequences;
     uint32_t rows = 0;
     uint32_t capturedRows = 0;
+    // The rows captured by preceding chunks.
+    uint32_t firstCaptured = 0;
   };
 
   MetalBuffer prefillOutputRow(const MetalBuffer &tensor, uint32_t row) const {
@@ -1691,9 +1777,9 @@ struct Runtime::Impl {
   }
 
   void writePromptRows(const Request &entry, const ModelBatchItem &item, uint32_t row, uint32_t chunk = 0) {
-    auto *tokens = contents<uint32_t>(prefillArena->get(PrefillTensor::InputTokens, chunk), "prefill input tokens");
+    auto *tokens = contents<uint32_t>(promptArena->get(PrefillTensor::InputTokens, chunk), "prefill input tokens");
     auto *positions =
-        contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions, chunk), "target RoPE positions");
+        contents<uint32_t>(promptArena->get(PrefillTensor::TargetPositions, chunk), "target RoPE positions");
     for (uint32_t index = 0; index < item.tokenCount; ++index) {
       const uint32_t token = item.inputTokens[index];
       if (token >= geometry.target.vocabularySize) throw std::invalid_argument("prompt token is out of vocabulary");
@@ -1725,11 +1811,15 @@ struct Runtime::Impl {
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
                                            bool begins) {
     std::vector<PrefillChunk> chunks(1);
-    // A chunk may end only after whole attention tiles of a lane that runs past it. Under the ANE split the first
-    // chunk instead ends at the split's first step, wherever that cuts a lane.
+    // Chunks end on whole attention tiles for lanes that continue past them. ANE split chunks end at the split step,
+    // even mid-lane.
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    uint32_t room = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    choosePromptArena(rows);
+    // If the GPU reruns a split command alone, retain the chunks from its multi-step run.
+    const bool split = aneFfn && aneFfn->splits(rows);
+    const uint32_t chunkRows = split ? aneFfn->firstStepRows(rows) : promptChunkRows;
+    uint32_t room = chunkRows;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const ModelBatchItem &item = items[lane];
       Request &entry = prefillLane(item);
@@ -1742,8 +1832,9 @@ struct Runtime::Impl {
       size_t nextCapture = 0;
       for (uint32_t offset = 0; offset < item.tokenCount;) {
         if (!room) {
-          chunks.emplace_back();
-          room = kPrefillRows;
+          const uint32_t before = chunks.back().firstCaptured + geometry.capturedStride(chunks.back().capturedRows);
+          chunks.emplace_back().firstCaptured = before;
+          room = chunkRows;
         }
         const uint32_t left = item.tokenCount - offset;
         const uint32_t partRows = aneFfn ? std::min(room, left) : chunkPartRows(room, left);
@@ -1783,15 +1874,20 @@ struct Runtime::Impl {
       if (nextCapture != item.stateCaptures.size())
         throw std::logic_error("a prefill command left a state capture behind");
     }
+    uint32_t captured = 0;
+    for (const PrefillChunk &chunk : chunks) captured += chunk.capturedRows;
+    if (promptArena->sharesRows() && captured > ExecutionLimits::commandCaptureRows)
+      throw std::logic_error("a prefill command captures more rows for the draft than its arena holds");
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       PrefillChunk &chunk = chunks[c];
-      auto *layout = contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, c), "prompt lane rows");
+      // Each sequence's chunk rows, read by its attention layers.
+      auto *layout = contents<SplashLaneRows>(promptArena->get(PrefillTensor::LaneLayout, c), "prompt lane rows");
       for (size_t s = 0; s < chunk.sequences.size(); ++s)
         layout[s] = {chunk.sequences[s].rowBegin, chunk.sequences[s].part.tokenCount};
       for (PrefillSequence &sequence : chunk.sequences)
         writePromptRows(*sequence.entry, sequence.part, sequence.rowBegin, c);
       auto *draftPositions =
-          contents<uint32_t>(prefillArena->get(PrefillTensor::DraftPositions, c), "draft RoPE positions");
+          contents<uint32_t>(promptArena->get(PrefillTensor::DraftPositions, c), "draft RoPE positions");
       for (const PrefillSequence &sequence : chunk.sequences)
         for (const DispatchDraftCaptureSpan &capture : sequence.captures)
           for (uint32_t row = capture.absoluteBegin; row < capture.absoluteEnd; ++row)
@@ -1800,21 +1896,26 @@ struct Runtime::Impl {
     return chunks;
   }
 
-  void addDraftRebuild(CommandGraph &graph, uint32_t lane, const Request::DraftRebuild &rebuild) const {
-    auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
-    ops::RoPE::addDraftRangeTables(graph, prefillArena->get(PrefillTensor::DraftInverseFrequencies),
+  // Process at most one chunk's rows at a time; context buffers and RoPE tables are sized for that bound.
+  void addDraftRebuild(CommandGraph &graph, uint32_t lane, const Request::DraftRebuild &rebuild,
+                       const PrefillArena &arena, uint32_t chunkRows) const {
+    auto p = [&](PrefillTensor tensor) { return arena.get(tensor, 0); };
+    for (uint32_t done = 0; done < rebuild.rows; done += chunkRows) {
+      const uint32_t rows = std::min(chunkRows, rebuild.rows - done), begin = rebuild.begin + done;
+      ops::RoPE::addDraftRangeTables(graph, arena.get(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
-                                   rebuild.rows, rebuild.begin, kPrefillRows);
-    draftModel.addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
-                                 states.draft(lane), rebuild.rows, rebuild.begin);
+                                     rows, begin, chunkRows);
+      draftModel.addContextRebuild(graph, draftPrefillBuffers(arena, 0, arena.get(PrefillTensor::Captured, 0)), states.window(lane), states.draft(lane), rows,
+                                   begin);
+    }
   }
 
-  // Creates the pipelines without running them.
-  void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
+  // Prepare pipelines for a draft rebuild of rows on lane, in chunkRows-sized chunks, without running the rebuild.
+  void prepareDraftRebuild(uint32_t lane, uint32_t rows, const PrefillArena &arena, uint32_t chunkRows) const {
     // The ops add their plans' alternates too.
     CommandGraph graph;
     graph.prepareAlternates();
-    addDraftRebuild(graph, lane, {0, rows});
+    addDraftRebuild(graph, lane, {0, rows}, arena, chunkRows);
     backend.preparePipelines(graph.dispatches());
   }
 
@@ -1840,7 +1941,7 @@ struct Runtime::Impl {
 
   // Creates the pipelines of a chunk after the longest history, without running it. It overwrites the chunk's
   // inputs, which every prompt writes anew. The FFN is planned on the GPU, where it runs once the ANE split stops.
-  void prepareLongestPrefill(const Request &entry, uint32_t rows) {
+  void prepareLongestPrefill(const Request &entry, uint32_t rows, const PrefillArena &arena) {
     const uint32_t context = geometry.target.contextTokens(), history = context - rows;
     const std::vector<uint32_t> tokens(context);
     const std::vector<uint32_t> pages(kv::pagesOf(context));
@@ -1859,7 +1960,7 @@ struct Runtime::Impl {
                                              .recurrentOut = out.recurrentLayers,
                                              .auxiliaryIn = in.auxiliary,
                                              .auxiliaryOut = out.auxiliary};
-    const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
+    const QwenTargetPrefillChunk chunk{prefillBuffers(arena, 0), std::span(&sequence, 1), rows, nullptr};
     // The ops add their plans' alternates too.
     CommandGraph graph;
     graph.prepareAlternates();
@@ -1970,14 +2071,14 @@ struct Runtime::Impl {
     const PrefillChunk &chunk = chunks[index];
     if (!chunk.capturedRows) return;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
-    if (replacedCaptures) {
+    if (replacedCaptures && !geometry.draft.contextByLayers) {
       const uint32_t width = geometry.target.capturedHiddenSize();
       for (const PrefillSequence &sequence : chunk.sequences)
         for (const DispatchDraftCaptureSpan &capture : sequence.captures) {
           if (capture.absoluteEnd > replacedCaptureRows)
             throw std::invalid_argument("the replaced captured rows end before a prompt's");
           ops::RowCopy::add(graph, *replacedCaptures, {capture.absoluteBegin, width, 0},
-                            prefillArena->get(PrefillTensor::Captured, index),
+                            promptArena->captured(backend, index, chunk.firstCaptured),
                             {sequence.captureBegin + capture.compactDestinationRow, width, 0},
                             capture.absoluteEnd - capture.absoluteBegin, width);
         }
@@ -2009,8 +2110,28 @@ struct Runtime::Impl {
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows, spans,
-                                 windowCaptures);
+    draftModel.addContextPrefill(
+        graph, draftPrefillBuffers(*promptArena, index, promptArena->captured(backend, index, chunk.firstCaptured)),
+        chunk.capturedRows, spans, windowCaptures);
+  }
+
+  // Copy the chunk's captured target-layer rows for slot into the draft context; sum is their sum.
+  void takeCapturedLayer(CommandGraph &graph, const PrefillChunk &chunk, uint32_t slot, const MetalBuffer &layer,
+                         const MetalBuffer &sum, const ops::LinearScratch &scratch) {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (replacedCaptures) {
+      const uint32_t hidden = geometry.target.hiddenSize, width = geometry.target.capturedHiddenSize();
+      for (const PrefillSequence &sequence : chunk.sequences)
+        for (const DispatchDraftCaptureSpan &capture : sequence.captures) {
+          if (capture.absoluteEnd > replacedCaptureRows)
+            throw std::invalid_argument("the replaced captured rows end before a prompt's");
+          ops::RowCopy::add(graph, *replacedCaptures, {capture.absoluteBegin, width, slot * hidden}, layer,
+                            {sequence.captureBegin + capture.compactDestinationRow, hidden, 0},
+                            capture.absoluteEnd - capture.absoluteBegin, hidden);
+        }
+    }
+#endif
+    draftModel.addContextLayer(graph, slot, layer, sum, chunk.capturedRows, scratch);
   }
 
   // What a prefill command leaves its completion of a lane. No later work in the command writes `lastRow`.
@@ -2065,7 +2186,7 @@ struct Runtime::Impl {
         const auto [c, s] = parts[lane][index];
         const PrefillSequence &sequence = chunks[c].sequences[s];
         const GdnParityBuffers *cell =
-            (parts[lane].size() - index) % 2 ? &states.next(entries[lane]->stateLane) : prefillArena->groupCell();
+            (parts[lane].size() - index) % 2 ? &states.next(entries[lane]->stateLane) : promptArena->groupCell();
         if (!cell) throw std::logic_error("a prefill group has no scratch cell");
         for (const PrefillStateCapture &capture : sequence.stateCaptures)
           if (!capture.atEnd && capture.row == sequence.part.tokenCount)
@@ -2077,7 +2198,7 @@ struct Runtime::Impl {
     // overwrite the oldest window slots it reads.
     for (uint32_t lane = 0; begins && lane < lanes; ++lane)
       if (const auto &rebuild = entries[lane]->draftRebuild)
-        addDraftRebuild(graph, entries[lane]->stateLane, *rebuild);
+        addDraftRebuild(graph, entries[lane]->stateLane, *rebuild, *promptArena, promptChunkRows);
 
     // The cells of each lane's states so far: `scanned` holds the recurrent ones, whose scans go on in place in the
     // lane's next cell, `from` the others.
@@ -2095,9 +2216,16 @@ struct Runtime::Impl {
     modelChunks.reserve(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const PrefillChunk &chunk = chunks[c];
-      const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
+      const auto p = [&](PrefillTensor tensor) { return promptArena->get(tensor, c); };
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
-      model.buffers = prefillBuffers(*prefillArena, c);
+      model.buffers = prefillBuffers(*promptArena, c);
+      model.buffers.captured = promptArena->captured(backend, c, chunk.firstCaptured);
+      if (geometry.draft.contextByLayers && chunk.capturedRows) {
+        model.buffers.capturedLayer = p(PrefillTensor::CapturedLayer);
+        model.buffers.takeCapturedLayer = [this, &chunk, buffers = model.buffers](CommandGraph &into, uint32_t slot) {
+          takeCapturedLayer(into, chunk, slot, buffers.capturedLayer, buffers.captured, buffers.linearScratch);
+        };
+      }
       model.rows = chunk.rows;
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
@@ -2592,12 +2720,15 @@ struct Runtime::Impl {
       chained |= 1U << row;
       parent = row;
     }
-    Request::Chances &kept = entry.chances.emplace();
+    Request::Chances &kept = entry.chances ? *entry.chances : entry.chances.emplace();
+    std::vector<float> latest;
+    kept.joined.clear();
     for (uint32_t row = 1; row < size; ++row)
       if (drafted(row))
-        (chained >> row & 1U ? kept.joined : kept.draft).push_back(scores[2 * row + 1]);
-    std::ranges::sort(kept.draft, std::greater<>());
+        (chained >> row & 1U ? kept.joined : latest).push_back(scores[2 * row + 1]);
+    std::ranges::sort(latest, std::greater<>());
     std::ranges::sort(kept.joined, std::greater<>());
+    VerifyBudget::averageChances(kept.draft, latest, ++kept.trees);
   }
 
   // A lane's chances for a cycle's rows, at most `depth`. Before its first tree every draft row counts as 1; without
@@ -3394,8 +3525,12 @@ Runtime::prefillAsync(const BatchPlan &plan,
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
   if (impl_->aneFfn) {
     uint32_t rows = 0;
-    for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
+    bool followed = false;       // by another command the split takes
+    for (const ModelBatchItem &item : items) {
+      rows += item.tokenCount;
+      followed |= ends && impl_->aneFfn->layersTake(item.rowsAfter);
+    }
+    impl_->aneFfn->begin(impl_->aneFfn->steps(rows), std::max(impl_->aneFfn->stepCount(rows), 2U), followed, rows);
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
@@ -3416,6 +3551,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // chunk is committed above: the rerun must find state, lengths and image rows as the first run did.
     if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
       reads->end();
+      const ops::AneFfn::Alone alone(*impl->aneFfn);
       CommandGraph again, encodes;
       // The rerun may split the rows differently, so its row and capture spans replace the first run's.
       outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
@@ -3425,6 +3561,16 @@ Runtime::prefillAsync(const BatchPlan &plan,
       ++impl->counters.aneFfnReruns;
     }
     reads->end();
+    if (impl->aneFfn && impl->aneFfn->gaveUp()) {
+      // The command results are unused and no state is committed.
+      std::vector<ModelStepResult> results(items.size());
+      for (uint32_t lane = 0; lane < items.size(); ++lane) {
+        entries[lane]->resultInvalid = true;
+        results[lane].requestId = entries[lane]->id;
+        results[lane].consumedPromptTokens = items[lane].tokenCount;
+      }
+      return results;
+    }
     for (const KvReadFailure &failure : reads->failures())
       entries.at(failure.lane)->unreadableBlocks.push_back(failure.block);
     // A pass before the last commits nothing.
@@ -3565,6 +3711,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
         if (image.rows && image.rows->encoding)
           image.rows->encoding = false;
     }
+    impl->releaseStreamedVision();
     impl->counters.lastPrefillWallSeconds = timing.wallSeconds;
     impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
     impl->counters.lastPrefillGpuSeconds = timing.gpuSeconds;
@@ -3581,7 +3728,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   WorkCount count(prefillCommandWork(impl_->geometry.target, std::span(lanes).first(items.size()), plan.layer,
                                      plan.passes - plan.pass),
                   impl_->model.expertStore(), reads);
-  std::unique_ptr<ModelBatchTicket> ticket;
+  std::unique_ptr<DeferredMetalTicket> ticket;
   if (encodes.empty()) {
     ticket = std::make_unique<DeferredMetalTicket>(submit(), std::move(finish), std::move(count));
   } else {
@@ -3590,6 +3737,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     ticket = std::make_unique<DeferredMetalTicket>(impl_->backend.submitCommandAsync(encodes.command(), completion),
                                                    submit, std::move(finish), std::move(count));
   }
+  if (impl_->aneFfn) ticket->letGiveUp([impl] { return impl->aneFfn->giveUp(); });
   for (uint32_t lane = 0; lane < items.size(); ++lane)
     Impl::followPrompt(*entries[lane], items[lane].logicalPosition + items[lane].tokenCount);
   return ticket;
@@ -3613,7 +3761,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   // Wait for a tail this cycle does not continue before writing what it reads.
   const Impl::DraftLayers layers =
-      impl_->continuesDraftAhead(items) ? Impl::DraftLayers::RanAhead : Impl::DraftLayers::Run;
+      impl_->continuesDraftAhead(items) && plan.proposes ? Impl::DraftLayers::RanAhead : Impl::DraftLayers::Run;
   if (layers == Impl::DraftLayers::Run)
     impl_->backend.settleTail();
 
@@ -3650,7 +3798,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
-    depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
+    depths[lane] = plan.proposes ? std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1 : 0;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // A forced chain grows no tree beside it.
@@ -3711,6 +3859,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->prepareDecodeCapture(entry, item, laneResult);
     maximumRetained[lane] = laneResult.maximumRetained;
   }
+  // The split may still be returning the draft's proposal weights.
+  drafted = drafted && plan.proposes;
+  ahead = ahead && plan.proposes;
   for (Impl::DecodeLaneResult &lane : lanes)
     lane.drafted = drafted;
 
@@ -3767,6 +3918,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   };
   // The tail runs the next cycle's draft layers, so the GPU does not idle while the host takes these results.
   CommandGraph tail = impl_->newGraph(Impl::GraphSite::DecodeAhead);
+  // Token-table streaming stages draft rows on the CPU; only results provide the anchor.
+  ahead = ahead && !impl_->targetModel->streamsTokens();
   const std::function<metal::Command()> tailPart = [&] {
     impl_->encodeDraftAhead(tail, entries, std::span(logicalPositions).first(width));
     impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
@@ -3808,7 +3961,8 @@ bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode
 std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   const auto layout = impl_->states.layout();
   const uint64_t cell = layout.target.cachedCellBytes();
-  if (!cell)
+  // The split arena starts with the same bytes; replies cannot retain state there while it may be written.
+  if (!cell || impl_->holdsSplitArena())
     return {};
   const uint32_t slot = impl_->replyDraft ? impl_->replyDraft->slot ^ 1 : 0;
   auto &backend = impl_->backend;
@@ -3861,7 +4015,9 @@ Runtime::snapshotToDisk(uint64_t requestId, std::function<void()> completion) {
 }
 
 CommandLimits Runtime::commandLimits() const noexcept {
-  CommandLimits limits = impl_->limits;
+  // Use split chunks only while the split runs; when it pauses or stops, the GPU uses the usual chunks.
+  const bool split = impl_->holdsSplitArena() && impl_->aneFfn->splits(impl_->splitGeometry->commandChunkRows());
+  CommandLimits limits = split ? impl_->splitLimits : impl_->limits;
   if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows)) limits.minimumUnitRows = 1;
   // --verify-rows all promises a request alone the same rows each time, whatever the store holds and the SSD takes.
   if (!impl_->verifyBudget)
@@ -3869,6 +4025,10 @@ CommandLimits Runtime::commandLimits() const noexcept {
   else if (const ExpertStore *store = impl_->model.expertStore())
     limits.streamsWeights = !store->whole();
   return limits;
+}
+
+uint32_t Runtime::maximumPrefillWarmupRows() const noexcept {
+  return std::min(impl_->geometry.commandChunkRows(), ExecutionLimits::prefillTokenBudget);
 }
 
 bool Runtime::readIdle() {
@@ -3983,6 +4143,7 @@ void Runtime::end(uint64_t requestId) {
     impl_->releaseLane(found->second);
   impl_->requests.erase(found);
   impl_->releaseLeftStaging();
+  impl_->releaseStreamedVision();
 }
 
 namespace {
@@ -4076,7 +4237,6 @@ void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchI
   requireLanesSucceeded(prefill(plan, prompts));
   for (uint32_t lane = 0; lane < width; ++lane) prepareWarmupDecode(prompts[lane].requestId, tokens[lane]);
 }
-
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
   // Relative attention variants, or without any each attention layer's paged one.
@@ -4099,7 +4259,8 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
 }
 
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows, PrefillWarmup warmup) {
-  if (!rows || rows > (warmup == PrefillWarmup::PipelinesOnly ? impl_->geometry.target.expertRows : kPrefillRows))
+  const uint32_t chunkRows = impl_->geometry.commandChunkRows();
+  if (!rows || rows > (warmup == PrefillWarmup::PipelinesOnly ? impl_->geometry.target.expertRows : chunkRows))
     throw std::invalid_argument("invalid prefill warmup row count");
   // Create the vision tower's pipelines without an image, so that the first image does not stall serving. Do it
   // before the warmup's lane allocates its state, so that the buffers this needs are free again by then.
@@ -4144,11 +4305,18 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows, PrefillWarmup warmup) {
     }
     wallSeconds = std::chrono::duration<double>(AwakeClock::now() - phaseStart).count();
     // A restore's draft rebuild runs in no other command, and memory may rule out the restore warmup.
-    impl_->prepareDraftRebuild(0, std::min(rows, ExecutionLimits::draftContextTokens));
+    impl_->prepareDraftRebuild(0, std::min(rows, ExecutionLimits::draftContextTokens), *impl_->prefillArena, chunkRows);
     // No warmup captures a state inside its chunk or runs the state codec.
     impl_->prepareInsideCapture(0);
     // Kernels also change with a chunk's history, and this chunk has none.
-    impl_->prepareLongestPrefill(impl_->request(id), std::min(rows, kPrefillRows));
+    impl_->prepareLongestPrefill(impl_->request(id), std::min(rows, chunkRows), *impl_->prefillArena);
+    // Warmup skips split chunks because their arena holds draft memory and remains unwritten.
+    if (impl_->splitArena && rows == chunkRows) {
+      const uint32_t splitRows = impl_->splitGeometry->commandChunkRows();
+      impl_->prepareDraftRebuild(0, std::min(splitRows, ExecutionLimits::draftContextTokens), *impl_->splitArena,
+                                 splitRows);
+      impl_->prepareLongestPrefill(impl_->request(id), splitRows, *impl_->splitArena);
+    }
     end(id);
   } catch (...) {
     end(id);
@@ -4470,11 +4638,21 @@ ModelMemoryActual Runtime::actualRuntimeMemory() const {
 void Runtime::setAneFfn(ops::AneFfn *split) {
   impl_->aneFfn = split;
   impl_->limits = impl_->limitsWith(split);
+  if (impl_->splitArena)
+    impl_->splitLimits = splash::model::commandLimits(*impl_->splitGeometry, split ? split->minimumRows() : 0);
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
-  const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
-  use(buffers.ffn(), buffers.hidden);
+  // Use the split arena while it is held; it occupies memory lent to the split.
+  const PrefillArena *arena = impl_->prefillArena.get();
+  if (impl_->splitArena) {
+    // The start timing runs before setAneFfn() lends memory to the split.
+    if (impl_->aneFfn && impl_->aneFfn->parked())
+      throw std::logic_error("a check of the split found its arena lent back");
+    impl_->splitArena->writeConstants(*impl_->splitGeometry);
+    arena = impl_->splitArena.get();
+  }
+  use(prefillBuffers(*arena, 0).ffn(), splitCheckRows(*arena));
 }
 
 ModelTelemetry Runtime::telemetry() const noexcept {
@@ -4511,14 +4689,63 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
       model.target);
 }
 
+std::vector<const ops::Projection *> aneAttentionOutputs(const LoadedModel &model) {
+  return std::visit(
+      [](const auto &weights) {
+        std::vector<const ops::Projection *> outputs;
+        for (const auto &layer : weights.layers) {
+          const ops::Projection *const output = attentionOutput(layer);
+          if (!output) return std::vector<const ops::Projection *>{};
+          outputs.push_back(output);
+        }
+        return outputs;
+      },
+      model.target);
+}
+
+std::vector<ops::AttentionGate> aneFfnGates(const metal::MetalBackend &backend, const LoadedModel &model) {
+  return std::visit(
+      [&](const auto &weights) {
+        std::vector<ops::AttentionGate> gates;
+        std::optional<ops::Projection::RowRange> first;
+        for (const auto &layer : weights.layers) {
+          const std::optional<ops::Projection::RowRange> gate = attentionGate(layer);
+          if (!first) first = gate;
+          if (!gate || gate->first != first->first || gate->count != first->count) return std::vector<ops::AttentionGate>{};
+          if constexpr (requires { layer.mixer.inputProjection; })
+            gates.push_back(ops::AttentionGate::of(backend, layer.mixer.inputProjection, *gate));
+        }
+        return gates;
+      },
+      model.target);
+}
+
 void withPrefillArena(
     MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,
-    const std::function<void(const ops::PrefillFfnBuffers &, const std::array<MetalBuffer, 2> &)> &use) {
-  // The arena holds no state cell, so either state format sizes it.
-  const PrefillArena arena(backend, RuntimeGeometry::from(model, format, ops::GdnStateFormat::Float32),
-                           operators);
-  const QwenTargetPrefillBuffers buffers = prefillBuffers(arena, 0);
-  use(buffers.ffn(), buffers.hidden);
+    uint32_t lanes, std::span<const MetalBuffer> lent, const std::function<void(const ops::PrefillFfnBuffers &, const std::array<MetalBuffer, 2> &)> &use) {
+  // A prefill arena has no state cell, so either state format gives it the same size.
+  const RuntimeGeometry geometry =
+      RuntimeGeometry::from(model, format, ops::GdnStateFormat::Float32, StreamedParts::loaded(model), lanes);
+  if (lent.empty()) {
+    const PrefillArena arena(backend, geometry, operators);
+    return use(prefillBuffers(arena, 0).ffn(), splitCheckRows(arena));
+  }
+  const std::optional<RuntimeGeometry> split = geometry.splitGeometry();
+  if (!split) throw std::invalid_argument("memory lent to a prefill arena the target has no chunks for");
+  if (split->sharesRows) {
+    // Use the usual arena's part, which no runtime holds yet.
+    const MetalBuffer usual = backend.allocateBuffer(prefillArenaLayout(geometry, operators).bytes,
+                                                     metal::BufferStorage::Shared, "split-prefill-usual");
+    const PrefillArena arena(backend, *split, operators, splitArenaPlan(geometry, *split, operators), usual, lent);
+    arena.writeConstants(*split);
+    return use(prefillBuffers(arena, 0).ffn(), splitCheckRows(arena));
+  }
+  std::vector<MetalBuffer> pieces{backend.allocateBuffer(prefillArenaLayout(*split, operators).pieces().front(),
+                                                         metal::BufferStorage::Shared, "split-prefill-workspace")};
+  std::ranges::copy(lent, std::back_inserter(pieces));
+  const PrefillArena arena(backend, *split, operators, pieces);
+  arena.writeConstants(*split);
+  use(prefillBuffers(arena, 0).ffn(), splitCheckRows(arena));
 }
 
 namespace {
@@ -4617,9 +4844,10 @@ std::span<const float> RuntimeInstrumentation::lastLogits(const Runtime &runtime
           rows.rows * vocabulary};
 }
 
-std::span<const uint16_t> RuntimeInstrumentation::lastCapturedRows(const Runtime &runtime) {
+std::span<const uint16_t> RuntimeInstrumentation::lastCapturedRows(const Runtime &runtime, uint32_t chunk,
+                                                                   uint32_t before) {
   const Runtime::Impl &impl = *runtime.impl_;
-  const MetalBuffer captured = impl.prefillArena->get(PrefillTensor::Captured, 0);
+  const MetalBuffer captured = impl.promptArena->captured(impl.backend, chunk, before);
   return {contents<uint16_t>(captured, "captured target rows"), captured.sizeBytes() / sizeof(uint16_t)};
 }
 
@@ -4629,9 +4857,23 @@ bool RuntimeInstrumentation::joinsExperts(const Runtime &runtime) {
   return runtime.impl_->geometry.target.joinsExperts();
 }
 
-std::span<const uint32_t> RuntimeInstrumentation::lastTargetPositions(const Runtime &runtime) {
+std::vector<uint8_t> RuntimeInstrumentation::draftContext(const Runtime &runtime, uint32_t lane) {
+  std::vector<uint8_t> result;
+  const auto append = [&](const MetalBuffer &buffer) {
+    const uint8_t *bytes = contents<uint8_t>(buffer, "draft context");
+    result.insert(result.end(), bytes, bytes + buffer.sizeBytes());
+  };
+  for (const DFlashDraftRingLayer &layer : runtime.impl_->states.draft(lane)) {
+    append(layer.keys);
+    append(layer.values);
+  }
+  append(runtime.impl_->states.window(lane));
+  return result;
+}
+
+std::span<const uint32_t> RuntimeInstrumentation::lastTargetPositions(const Runtime &runtime, uint32_t chunk) {
   const Runtime::Impl &impl = *runtime.impl_;
-  const MetalBuffer positions = impl.prefillArena->get(PrefillTensor::TargetPositions, 0);
+  const MetalBuffer positions = impl.promptArena->get(PrefillTensor::TargetPositions, chunk);
   return {contents<uint32_t>(positions, "target RoPE positions"), positions.sizeBytes() / sizeof(uint32_t)};
 }
 

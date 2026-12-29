@@ -134,6 +134,12 @@ On M5 and later Macs, Splash reads prompts with
 it, except on Inkling-2-Mini. Eligible models use the Neural Engine for prefill
 when faster.
 
+Prepared Neural Engine layer programs keep their source files on disk while
+macOS may clear the compiled copies. For Muse Glimmer 1.5's 52 layers, the
+source files use about 19 GB and rebuilding all cleared copies needs about
+20.56 GB plus Splash's 16 GB reserve, or about 36.56 GB free. On an M4 Pro, a
+hot Neural Engine measured about 30% slower than a cool one in earlier runs.
+
 The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see
 [server configuration](docs/server.md#server-configuration) or

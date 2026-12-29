@@ -27,6 +27,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -56,6 +57,7 @@ using splash::metal::CommandTicket;
 using splash::metal::CommandTiming;
 using splash::metal::ComputeDispatch;
 using splash::metal::DispatchSnapshot;
+using splash::metal::CommandPace;
 using splash::metal::EventStep;
 using splash::metal::HostStepGpu;
 using splash::metal::HostStepTiming;
@@ -1920,18 +1922,18 @@ void malformedEventStepsRefused(const std::string &metallibPath) {
             "more dispatches than its command has",
             "an event step past the command's dispatches was submitted");
     std::vector<EventStep> signals;
-    for (uint64_t signal = 1; signal <= 512; ++signal)
+    for (uint64_t signal = 1; signal <= 16384; ++signal)
         signals.push_back({2, event, signal, Signal});
     rejects([&] { (void)submit(signals); }, "more command buffers than its queue holds",
-            "a command of 512 signals was submitted");
+            "a command of 16,384 signals was submitted");
     // A host step takes a command buffer, and one more when it keeps the GPU
     // awake.
-    const std::vector<EventStep> hostSteps(512, EventStep{2, {}, 0, Host, [] {}});
+    const std::vector<EventStep> hostSteps(16384, EventStep{2, {}, 0, Host, [] {}});
     rejects([&] { (void)submit(hostSteps); }, "more command buffers than its queue holds",
-            "a command of 512 host steps was submitted");
-    const std::vector<EventStep> awakeSteps(256, EventStep{2, {}, 0, Host, [] {}, {}, HostStepGpu::Awake});
+            "a command of 16,384 host steps was submitted");
+    const std::vector<EventStep> awakeSteps(8192, EventStep{2, {}, 0, Host, [] {}, {}, HostStepGpu::Awake});
     rejects([&] { (void)submit(awakeSteps); }, "more command buffers than its queue holds",
-            "a command of 256 awake host steps was submitted");
+            "a command of 8,192 awake host steps was submitted");
     // A host step's alone, within the command, with no event step among them and no empty buffer.
     EventStep besideSignal{1, event, 1, Signal};
     besideSignal.beside = 1;
@@ -1952,22 +1954,31 @@ void malformedEventStepsRefused(const std::string &metallibPath) {
     beside.beside = 1;
     rejects([&] { (void)submit({beside, {1, event, 1, Signal}}); }, "among a host step's beside dispatches",
             "an event step among beside dispatches was submitted");
-    // 511 host steps take 512 command buffers; beside dispatches one more.
-    std::vector<EventStep> besideSteps(511, EventStep{2, {}, 0, Host, [] {}});
+    // 16,383 host steps take 16,384 command buffers; beside dispatches one more.
+    std::vector<EventStep> besideSteps(16383, EventStep{2, {}, 0, Host, [] {}});
     besideSteps.front() = beside;
     rejects([&] { (void)submit(besideSteps); }, "more command buffers than its queue holds",
-            "a command of 511 host steps, one with beside dispatches, was submitted");
+            "a command of 16,383 host steps, one with beside dispatches, was submitted");
     require(backend.healthy() && BackendInstrumentation::submittedCommands(backend) == 0,
             "a refused event step marked the backend unhealthy or submitted work");
-    // 511 signals take 512 command buffers, as many as the queue holds.
+    // 16,383 signals take 16,384 command buffers, as many as the queue holds.
     signals.pop_back();
     auto submitted = std::async(std::launch::async, [&] { return submit(signals); });
     require(submitted.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
             "a command of as many command buffers as its queue holds did not finish");
     (void)submitted.get();
     id<MTLSharedEvent> native = (__bridge id<MTLSharedEvent>)event.nativeHandle();
-    require(*value == 2 && native.signaledValue == 511,
-            "a command of 511 signals did not run");
+    require(*value == 2 && native.signaledValue == 16383,
+            "a command of 16,383 signals did not run");
+    // The images of one command stream their tower again each: thousands of
+    // steps, past the 2,048 buffers a queue once held, all run and in order.
+    uint32_t ran = 0;
+    bool ordered = true;
+    std::vector<EventStep> many;
+    for (uint32_t step = 0; step < 5000; ++step)
+        many.push_back({2, {}, 0, Host, [&ran, &ordered, step] { ordered = ordered && ran++ == step; }});
+    (void)submit(many);
+    require(ordered && ran == 5000, "a command of 5,000 host steps ran others, or out of order");
     std::cout << "PASS malformed event steps are refused\n";
 }
 
@@ -2082,6 +2093,93 @@ void failedBufferStillSignals(const std::string &metallibPath) {
             "a command did not drain promptly past its failed buffer: " +
                 std::to_string(seconds) + " seconds, value " + std::to_string(*value));
     std::cout << "PASS a failed command buffer still delivers its signal\n";
+}
+
+// Work on the queue aside: it waits for its events, runs in order and signals, in both directions with a command in
+// flight, which would wait for ever were the two in one queue.
+void workAside(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    const uint32_t count = 1, one = 1, ten = 10, hundred = 100;
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const SharedEvent there = backend.newSharedEvent(), back = backend.newSharedEvent();
+    std::atomic<int> ran = 0, failed = 0;
+    const auto done = [&](bool success) { ++(success ? ran : failed); };
+    const std::array twice{addition(buffer, count, ten), addition(buffer, count, ten)};
+    const std::array first{std::pair{there, uint64_t{1}}};
+    // Submitted before the command it waits for.
+    backend.submitAside({twice, first, back, 1, done});
+    const std::vector<ComputeDispatch> dispatches{addition(buffer, count, one), addition(buffer, count, hundred)};
+    const std::vector<EventStep> events{{0, there, 2, EventStep::Kind::Wait},
+                                        {1, there, 3, EventStep::Kind::Signal},
+                                        {1, back, 1, EventStep::Kind::Wait}};
+    CommandTicket ticket = backend.submitCommandAsync(Command{dispatches, events});
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(*value == 0 && ran == 0 && back.value() == 0, "work aside ran before its event reached the value");
+    there.signal(2);
+    (void)ticket.wait();
+    require(*value == 121 && waitFor([&] { return ran == 1; }, std::chrono::seconds(10)) && failed == 0,
+            "work aside did not run between the command's two parts: " + std::to_string(*value));
+
+    // Two waits, both needed; and the next one after it, though its own event is there.
+    const SharedEvent other = backend.newSharedEvent(), after = backend.newSharedEvent();
+    const std::array both{std::pair{there, uint64_t{4}}, std::pair{other, uint64_t{7}}};
+    backend.submitAside({twice, both, after, 1, done});
+    backend.submitAside({{twice.data(), 1}, {}, after, 2, done});
+    there.signal(4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(*value == 121 && after.value() == 0, "work aside waited for one of its events, or did not keep its order");
+    other.signal(7);
+    require(waitFor([&] { return ran == 3; }, std::chrono::seconds(10)) && *value == 151 && after.value() == 2,
+            "work aside did not run once both its events were there");
+
+    // Its buffers live until it ends, though nobody else holds them.
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    {
+        const MetalBuffer own = sharedBuffer(backend, sizeof(uint32_t));
+        const std::array only{addition(own, count, one)};
+        const std::array held{std::pair{there, uint64_t{5}}};
+        backend.submitAside({only, held, after, 3, done});
+    }
+    require(backend.memoryStats().allocatedBytes > before, "work aside let go of a buffer it had yet to read");
+    there.signal(5);
+    require(waitFor([&] { return ran == 4 && backend.memoryStats().allocatedBytes == before; }, std::chrono::seconds(10)),
+            "work aside kept a buffer after it ended");
+
+    // What it cannot bind is refused before anything is submitted.
+    ComputeDispatch grid = addition(buffer, count, one);
+    grid.indirectThreadgroups.buffer = sharedBuffer(backend, 3 * sizeof(uint32_t));
+    rejects([&] { backend.submitAside({{&grid, 1}, {}, after, 4, done}); }, "address table or an indirect grid",
+            "an indirect grid was accepted aside");
+    require(after.value() == 3 && ran == 4 && failed == 0, "refused work aside signalled or reported");
+    require(backend.healthy(), "work aside harmed the backend");
+    std::cout << "PASS work aside\n";
+}
+
+// Work aside that fails still raises its event, so that nobody waits for it for ever, and says that it failed.
+void failedWorkAsideStillSignals(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, 10.0);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    const uint32_t count = 1, one = 1;
+    const std::array only{addition(buffer, count, one)};
+    const SharedEvent event = backend.newSharedEvent();
+    std::atomic<int> outcome = -1;
+    faultedEvent = (__bridge id<MTLSharedEvent>)event.nativeHandle();
+    id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
+    bool raised = false;
+    {
+        MethodReplacement signal(command, @selector(encodeSignalEvent:value:), reinterpret_cast<IMP>(failBeforeSignal));
+        originalSignalEncoding = signal.original;
+        MethodReplacement status(command, @selector(status), reinterpret_cast<IMP>(terminalCommandStatus));
+        originalCommandStatus = status.original;
+        backend.submitAside({only, {}, event, 1, [&](bool success) { outcome = success; }});
+        raised = waitFor([&] { return event.value() >= 1 && outcome >= 0; }, std::chrono::seconds(10));
+    }
+    failedCommand.store(nullptr);
+    faultedEvent = nil;
+    require(raised && outcome == 0, "failed work aside did not raise its event, or reported " + std::to_string(outcome));
+    std::cout << "PASS failed work aside still delivers its signal\n";
 }
 
 // Again while a busy GPU keeps it from deciding, ten times at most; then none, with a SKIP line naming `test`.
@@ -3599,6 +3697,49 @@ void blockedHostStepRunnerStopsPromptly(const std::string &metallibPath) {
     require(teardown < 0.5, "destroying a backend whose runner blocked on a step took " + std::to_string(teardown) + " s");
 }
 
+double footprintMegabytes() {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    require(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS,
+            "the task's footprint could not be read");
+    return double(info.phys_footprint) / 1e6;
+}
+
+// A library's file, whatever its size, takes none of the footprint, leaves no clone behind, and one that is not there
+// is named.
+void aLibraryTakesNoFootprint(const std::string &metallibPath) {
+    constexpr size_t kPadding = 96u << 20;
+    TemporaryMetallib large;
+    {
+        std::ifstream from(metallibPath, std::ios::binary);
+        std::ofstream to(large.path, std::ios::binary | std::ios::trunc);
+        to << from.rdbuf();
+        const std::string block(1u << 20, 'x');
+        for (size_t written = 0; written < kPadding; written += block.size()) to << block;
+        require(bool(to.flush()), "could not write the padded metallib");
+    }
+    const auto clones = [] {
+        size_t found = 0;
+        const std::string own = "splash-library-" + std::to_string(getpid()) + "-";
+        for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+            found += entry.path().filename().string().starts_with(own);
+        return found;
+    };
+    { MetalBackend warm(metallibPath); }
+    const double before = footprintMegabytes();
+    MetalBackend backend(large.path);
+    const double grown = footprintMegabytes() - before;
+    require(grown < 24.0, "a library of 96 MB took " + std::to_string(grown) + " MB of the footprint");
+    require(clones() == 0, "loading a library left its clone behind");
+    try {
+        MetalBackend missing(large.path + "-not-there");
+        fail("a library that is not there was loaded");
+    } catch (const MetalBackendError &error) {
+        require(std::string(error.what()).find("unable to read metallib") != std::string::npos,
+                std::string("a missing library's error says: ") + error.what());
+    }
+}
+
 void run(const std::string &metallibPath) {
     NSMutableData *libraryData = [NSMutableData dataWithContentsOfFile:
         [NSString stringWithUTF8String:metallibPath.c_str()]];
@@ -3631,6 +3772,9 @@ void run(const std::string &metallibPath) {
 
     NSData *replacement = [@"replaced after library loading"
         dataUsingEncoding:NSUTF8StringEncoding];
+    // First the file's own bytes, then its name.
+    require([replacement writeToFile:temporaryPath options:0 error:nullptr],
+            "could not write over the temporary metallib");
     require([replacement writeToFile:temporaryPath
                             options:NSDataWritingAtomic error:nullptr],
             "could not replace temporary metallib");
@@ -3913,11 +4057,94 @@ std::string metallib;
 
 // Tests of what the backend does, its threads' interplay among it, which
 // test-sanitizers-metal also runs under ThreadSanitizer.
+// A command handed to the GPU as it comes to it (CommandPace): whole, it runs every buffer in order; given up at a
+// buffer the GPU waits in, it runs those handed on and the last alone, after `drain`, once, and the next command runs.
+void aPacedCommandIsGivenUp(const std::string &metallibPath) {
+    constexpr uint32_t kBuffers = 64, kAhead = 3, kHeldAt = 10;
+    MetalBackend backend(metallibPath);
+    const uint32_t one = 1;
+    // With host steps before its events, as a prompt whose words the SSD holds has, the first of which takes 50 ms.
+    for (const auto [givenUp, hosted] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true},
+                                         std::pair{true, true}, std::pair{false, false}}) {
+        const MetalBuffer word = sharedBuffer(backend, sizeof(uint32_t));
+        *static_cast<uint32_t *>(word.contents()) = 0;
+        const std::vector<ComputeDispatch> adds(kBuffers + 1, addition(word, one, one));
+        const SharedEvent passed = backend.newSharedEvent(), gate = backend.newSharedEvent(), last = backend.newSharedEvent();
+        std::vector<EventStep> events;
+        std::atomic<uint32_t> hosts{0}, early{0};
+        for (uint32_t step = 0; hosted && step < 2; ++step) {
+            EventStep host{0, {}, 0, EventStep::Kind::Host};
+            host.work = [&, step] {
+                if (!step) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                early += *static_cast<uint32_t *>(word.contents());
+                ++hosts;
+            };
+            events.push_back(std::move(host));
+        }
+        for (uint32_t buffer = 0; buffer < kBuffers; ++buffer) {
+            if (buffer == kHeldAt) events.push_back({buffer, gate, 1, EventStep::Kind::Wait});
+            events.push_back({buffer + 1, passed, buffer + 1, EventStep::Kind::Signal});
+        }
+        events.push_back({kBuffers, last, 1, EventStep::Kind::Wait});
+        CommandPace pace(kAhead);
+        Command command{adds, events};
+        command.pace = &pace;
+        CommandTicket ticket = backend.submitCommandAsync(command);
+        std::promise<void> held;
+        passed.notify(kHeldAt, [&] { held.set_value(); });
+        require(held.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                "a paced command did not reach its gate");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::atomic<uint32_t> drained{0}, seen{0};
+        const auto drain = [&] {
+            seen = *static_cast<uint32_t *>(word.contents());
+            ++drained;
+            last.signal(1);
+        };
+        if (givenUp) {
+            require(pace.giveUp(drain), "a paced command with buffers left was not given up");
+            require(!pace.giveUp(drain), "a paced command was given up twice");
+            require(!ticket.ready() && !drained, "a paced command ended before the buffers handed on did");
+        }
+        gate.signal(1);
+        if (!givenUp) last.signal(1);
+        (void)ticket.wait();
+        const uint32_t ran = *static_cast<uint32_t *>(word.contents());
+        if (givenUp)
+            require(drained == 1 && seen == kHeldAt + kAhead && ran == kHeldAt + kAhead + 1,
+                    "a command given up in buffer 10 ran " + std::to_string(ran) + " buffers, " + std::to_string(seen) +
+                        " of them before its drain, of which there were " + std::to_string(drained));
+        else
+            require(ran == kBuffers + 1 && !pace.giveUp(drain) && !drained,
+                    "a paced command ran " + std::to_string(ran) + " of 65 buffers");
+        require(backend.healthy(), "a paced command left the backend unhealthy");
+        require(hosts == (hosted ? 2 : 0) && !early, "a paced command ran ahead of its host steps");
+    }
+    // Of no signals; and none with a host step after an event, whose buffer may never go.
+    const MetalBuffer word = sharedBuffer(backend, sizeof(uint32_t));
+    *static_cast<uint32_t *>(word.contents()) = 0;
+    const ComputeDispatch add = addition(word, one, one);
+    CommandPace pace(1), refused(1);
+    Command whole{{&add, 1}, {}};
+    whole.pace = &pace;
+    (void)backend.submitCommandAsync(whole).wait();
+    require(*static_cast<uint32_t *>(word.contents()) == 1 && !pace.giveUp({}), "a paced command of one buffer did not run");
+    EventStep host{1, {}, 0, EventStep::Kind::Host};
+    host.work = [] {};
+    const EventStep late[] = {{1, backend.newSharedEvent(), 1, EventStep::Kind::Signal}, host};
+    Command stepped{{&add, 1}, late};
+    stepped.pace = &refused;
+    rejects([&] { (void)backend.submitCommandAsync(stepped); }, "a host step after an event",
+            "a paced command took a host step after an event");
+    std::cout << "PASS a paced command runs whole, or is given up at the buffers handed on\n";
+}
+
 std::span<const splash::test::TestCase> behaviourTests() {
     static constexpr splash::test::TestCase kTests[] = {
         {"testACommandOutOfMemoryIsClassed", [] { testACommandOutOfMemoryIsClassed(); }},
         {"completionDoesNotWaitForMemoryTelemetry", [] { completionDoesNotWaitForMemoryTelemetry(metallib); }},
         {"terminalCommandRecovers", [] { terminalCommandRecovers(metallib, false); }},
+        {"aPacedCommandIsGivenUp", [] { aPacedCommandIsGivenUp(metallib); }},
         {"terminalCommandRecoversFailedAtCommit", [] { terminalCommandRecovers(metallib, false, true); }},
         {"terminalCommandRecoversFailed", [] { terminalCommandRecovers(metallib, true); }},
         {"pendingCommandStillTimesOut", [] { pendingCommandStillTimesOut(metallib); }},
@@ -3949,6 +4176,8 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"hostStepSpinFallsBack", [] { hostStepSpinFallsBack(metallib); }},
         {"hostStepSpinEndedEarlyDecidesNothing", [] { hostStepSpinEndedEarlyDecidesNothing(metallib); }},
         {"pipelinesCreatedWhileServingAreCounted", [] { pipelinesCreatedWhileServingAreCounted(metallib); }},
+        {"workAside", [] { workAside(metallib); }},
+        {"failedWorkAsideStillSignals", [] { failedWorkAsideStillSignals(metallib); }},
         {"hostStepCheckSpinsOutlastTheirRelease", [] { hostStepCheckSpinsOutlastTheirRelease(metallib); }},
         {"earlyBuffersRunWhileTheRestEncodes", [] { earlyBuffersRunWhileTheRestEncodes(metallib); }},
         {"commandInTwoParts", [] { commandInTwoParts(metallib); }},
@@ -3979,6 +4208,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"tablesBringWhatTheyReach", [] { tablesBringWhatTheyReach(metallib); }},
         {"encodersDeclareEachUseOnce", [] { encodersDeclareEachUseOnce(metallib); }},
         {"run", [] { run(metallib); }},
+        {"aLibraryTakesNoFootprint", [] { aLibraryTakesNoFootprint(metallib); }},
     };
     return kTests;
 }

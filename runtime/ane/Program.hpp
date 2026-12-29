@@ -20,8 +20,10 @@ namespace splash::ane {
 struct Surface final {
   enum class Element : uint8_t { Float16, Int8 };
 
+  // Creates a surface over whole pages of `memory`, when supplied, or over owned memory. The surface is valid only
+  // while those pages remain allocated.
   [[nodiscard]] static Surface create(metal::MetalBackend &backend, uint32_t rows, uint32_t width,
-                                      Element element);
+                                      Element element, const metal::MetalBuffer &memory = {});
   // rowBytes() with the padding, bytes() in whole pages.
   [[nodiscard]] static uint32_t rowBytes(uint32_t width, Element element) noexcept;
   [[nodiscard]] static uint64_t bytes(uint32_t rows, uint32_t width, Element element) noexcept;
@@ -73,6 +75,19 @@ public:
   // Keeps the source and `weights` in `cache` under the service's key, so that later processes load without compiling.
   Program(std::string_view mil, std::span<const uint8_t> weights, Limits limits,
           const std::filesystem::path &cache = cacheDirectory());
+  // A cached program whose source and blob remain on disk, but whose compiled model is not loaded. The first `load()`
+  // throws if the service no longer holds the compilation. A kept key names all program dependencies and selects the
+  // files' directory.
+  struct Kept final {
+    std::string key;
+  };
+  Program(std::string_view mil, std::span<const uint8_t> weights, const Kept &kept, Limits limits,
+          const std::filesystem::path &cache);
+  Program(const Kept &kept, Limits limits, const std::filesystem::path &cache);
+  // Removes the kept program's files and the service's compiled copy, which retains the weights after files are
+  // removed. No Program for this key may remain. Removes files even if the service is unavailable, then throws its
+  // error.
+  static void discard(const Kept &kept, Limits limits, const std::filesystem::path &cache);
   // Does not throw; an unload whose wait ended stays queued.
   ~Program();
   Program(const Program &) = delete;
@@ -92,19 +107,35 @@ public:
   };
   [[nodiscard]] Binding bind(uint32_t procedure, std::span<const Surface> inputs, const Surface &output) const;
 
+  // Queues an evaluation after `waited` reaches `wait`, then raises `signalled` to `signal` on success. Throws if
+  // unbound, unloaded, or unable to queue; then `done` is not called. Otherwise `done` runs at most once with the
+  // service result, on a service thread or before `enqueue()` returns. A service that never reports never calls it.
+  void enqueue(const Binding &binding, const metal::SharedEvent &waited, uint64_t wait,
+               const metal::SharedEvent &signalled, uint64_t signal, std::function<void(bool)> done);
   // Starts once `event` reaches `wait` and raises it to `signal`, unless the evaluation fails. `done` gets
   // whether it ran, on a thread of the service's or before enqueue() returns; the caller ignores all but the first
   // report, and any for an enqueue() that threw.
   void enqueue(const Binding &binding, const metal::SharedEvent &event, uint64_t wait, uint64_t signal,
-               std::function<void(bool)> done);
+               std::function<void(bool)> done) {
+    enqueue(binding, event, wait, event, signal, std::move(done));
+  }
 
   // No evaluation may be in flight. The service keeps the compilation.
   void unload(Limits limits);
-  // Never compiles: throws, leaving the program unloaded, if the service no longer holds the compilation.
-  void load(Limits limits);
+  // Loads the service's compilation under `limits`; does nothing if loaded. Throws and leaves it unloaded if procedures
+  // differ from the constructor or first kept-program load. If the service lost the compilation, recompiles from the
+  // files only when `compiling` is true; otherwise throws `not compiled`. Returns true if it compiled.
+  bool load(Limits limits, bool compiling = false);
+  // Checks whether the service holds the compilation, recompiling from files if absent. Returns true when it
+  // recompiles.
+  [[nodiscard]] bool compiled(Limits limits);
+  bool compile(Limits limits);
 
 private:
   struct Impl;
+  static std::shared_ptr<Impl> made();
+  void construct(std::string_view mil, std::span<const uint8_t> weights, const std::string &key,
+                 const std::filesystem::path &cache);
   // Shared with the work this program queues on the service's queue.
   std::shared_ptr<Impl> impl_;
   Limits limits_;

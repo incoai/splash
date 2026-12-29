@@ -565,8 +565,8 @@ Dispatch runLanes(id<MTLDevice> device, id<MTLCommandQueue> queue,
       std::copy(data.rowMasks.begin(), data.rowMasks.end(), static_cast<uint32_t *>(rowMasks.contents) + first[lane]);
   }
   SplashAttentionParams params{.sequences = width, .first_sequence = 0, .rows = uint32_t(rows),
-                               .trees = trees ? 1U : 0U, .last_rows = 0, .kv = data.pool->layer(kLayer),
-                               .sequence = {}, .tile_sequence = {}};
+                               .trees = trees ? 1U : 0U, .last_rows = 0, .shared_pages = 0,
+                               .kv = data.pool->layer(kLayer), .sequence = {}, .tile_sequence = {}};
   id<MTLBuffer> layout = makeBuffer(device, width * sizeof(SplashLaneRows));
   for (uint32_t lane = 0; lane < width; ++lane) {
     static_cast<SplashLaneRows *>(layout.contents)[lane] = {first[lane], lanes[lane].rows};
@@ -1065,7 +1065,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const uint32_t committed = splits * splitTokens - activeRows;
   const uint32_t pages = splits * splitTokens / 32;
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .trees = 0,
-                               .last_rows = 0, .kv = {1, 0}, .sequence = {}, .tile_sequence = {}};
+                               .last_rows = 0, .shared_pages = 0, .kv = {1, 0}, .sequence = {}, .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = committed,
                         .row_bound = activeRows,
                         .layout_row = 0,

@@ -28,16 +28,20 @@ struct Job final {
 } // namespace
 
 struct Handoff::State final {
-  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
-      : events(std::move(events)), bound(bound) {}
+  State(metal::SharedEvent ready, metal::SharedEvent done, AwakeClock::duration bound)
+      : ready(std::move(ready)), done(std::move(done)), bound(bound) {}
 
+  void raise() const {
+    ready.signal(value);
+    done.signal(value);
+  }
   // Keeps the first reason and raises the events to the highest values allocated. Under `mutex`.
   void retire(std::string why) {
     if (!retired) {
       retired = true;
       reason = std::move(why);
     }
-    for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
+    raise();
     changed.notify_all();
   }
   // Under `mutex`.
@@ -94,10 +98,10 @@ struct Handoff::State final {
 
   std::mutex mutex;
   std::condition_variable changed;
-  const std::array<metal::SharedEvent, kLanes> events;
+  const metal::SharedEvent ready, done;
   const AwakeClock::duration bound;
-  // The highest value of each event allocated.
-  std::array<uint64_t, kLanes> values{};
+  // Highest event value allocated.
+  uint64_t value = 0;
   AwakeClock::time_point lastReport{};
   // The jobs of the command queued last, until finish() or cancel().
   std::unordered_map<uint64_t, Job> jobs;
@@ -109,7 +113,7 @@ struct Handoff::State final {
 };
 
 Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound)) {}
+    : state_(std::make_shared<State>(backend.newSharedEvent(), backend.newSharedEvent(), bound)) {}
 
 Handoff::~Handoff() {
   try {
@@ -118,17 +122,17 @@ Handoff::~Handoff() {
   }
 }
 
-const metal::SharedEvent &Handoff::event(uint32_t lane) const { return state_->events.at(lane); }
+const metal::SharedEvent &Handoff::ready() const noexcept { return state_->ready; }
+const metal::SharedEvent &Handoff::done() const noexcept { return state_->done; }
 
-uint64_t Handoff::next(uint32_t lane) {
+uint64_t Handoff::next() {
   std::lock_guard lock(state_->mutex);
-  const uint64_t value = ++state_->values.at(lane);
-  if (state_->retired) state_->events[lane].signal(value);
-  return value;
+  ++state_->value;
+  if (state_->retired) state_->raise();
+  return state_->value;
 }
 
-void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t lane) {
-  const metal::SharedEvent &event = state_->events.at(lane);
+void Handoff::queue(uint64_t ready, uint64_t done, const Start &start) {
   uint64_t id = 0;
   {
     std::lock_guard lock(state_->mutex);
@@ -142,8 +146,9 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
   }
   std::string failure;
   try {
-    start(event, ready, done, [state = state_, id](bool success) { State::reported(state, id, success); });
-    event.notify(ready, [state = state_, id] { State::reached(state, id); });
+    start(state_->ready, ready, state_->done, done,
+          [state = state_, id](bool success) { State::reported(state, id, success); });
+    state_->ready.notify(ready, [state = state_, id] { State::reached(state, id); });
     return;
   } catch (const std::exception &error) {
     failure = std::string("an evaluation could not start: ") + error.what();
@@ -189,6 +194,14 @@ void Handoff::cancel(std::string reason) {
   state.retire(std::move(reason));
   state.jobs.clear();
   state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
+}
+
+void Handoff::giveUp() {
+  State &state = *state_;
+  std::unique_lock lock(state.mutex);
+  state.ready.signal(state.value);
+  state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
+  state.done.signal(state.value);
 }
 
 void Handoff::retire(std::string reason) {

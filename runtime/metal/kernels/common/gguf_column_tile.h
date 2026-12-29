@@ -5,6 +5,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// The column tile: a GEMV of few rows in registers, a lane an output column. Includers set
+// `#pragma clang fp reassociate(off)` first.
+
+// Each row's sum over groups [g_begin, g_end) of K, of the first `rows` rows; row r lies at row_at(r). Written as
+// multiplies and adds since `reassociate(off)` does not bind Metal's fma(); a row's bits do not depend on the others.
 template <class F, ushort Rows, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
@@ -20,7 +25,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
       F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
   typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
   for (uint g = g_begin; g < g_end; ++g) {
-    half4 v[8];
+    half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
                         [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
                           v[c] = lo;
@@ -49,6 +54,9 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
     }
   }
 }
+// The row count specializes the pipeline. Rows take turns through independent chains every four weights to hide
+// multiply-add latency; a runtime bound makes these loops several times slower. Grid-format half group sums are exact
+// in half; the block scale multiplies each sum.
 template <class F, ushort Rows>
 inline void column_dot_turns(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                              device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
@@ -64,7 +72,7 @@ inline void column_dot_turns(device const bfloat *x, uint rows, uint input_size,
       F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
   typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
   for (uint g = g_begin; g < g_end; ++g) {
-    half4 v[8];
+    half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     float2 scales = 1.0f;
     if constexpr (F::Kind == QuantGrid) {
       scales = F::coef(m, F::chunk(w, 0)).s;

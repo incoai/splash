@@ -1068,6 +1068,20 @@ SERVE_OPTIONS = (
         needs="dense_ffn",
     ),
     ServeOption(
+        "--ane-layers",
+        "requests",
+        dict(
+            type=parse_cache_dir,
+            default=None,
+            metavar="DIRECTORY",
+            help="run long prompts of Muse Glimmer through the Neural Engine "
+            "programs of a layer each that `ane-layers` wrote to DIRECTORY, "
+            "with the CPU's matrix units beside it (M4 and later)",
+        ),
+        engine=EngineArgument("--ane-layers"),
+        needs="dense_ffn",
+    ),
+    ServeOption(
         "--activations",
         "requests",
         dict(
@@ -1167,6 +1181,12 @@ def check_serve_arguments(parser, args):
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
+        )
+    if args.ane_layers is not None and args.disable_ane:
+        parser.error("--ane-layers needs the Neural Engine --disable-ane turns off")
+    if args.ane_layers is not None and args.recalibrate_ane:
+        parser.error(
+            "--recalibrate-ane cannot be used with --ane-layers, which uses a fixed share"
         )
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(

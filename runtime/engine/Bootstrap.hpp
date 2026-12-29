@@ -124,7 +124,7 @@ public:
         KvPool &kvPool,
         WarmupProgress progress,
         ActualMemoryReporter memoryReporter,
-        const std::function<uint32_t(double gpuMilliseconds)> &setUp = {});
+        const std::function<uint32_t(double gpuMilliseconds, uint32_t prefillRows)> &setUp = {});
 
     ServingRuntime(const ServingRuntime &) = delete;
     ServingRuntime &operator=(const ServingRuntime &) = delete;

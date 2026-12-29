@@ -708,7 +708,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  const auto specializeColumn = [&](std::span<const QuantizedSegment *const> decoded) {
+  const auto specialize = [&](std::span<const QuantizedSegment *const> decoded) {
     specializeFormats(graph, decoded);
     if (calibration_.projection.columnRows > GGUF_COLUMN_ROWS && w.epilogue != LinearEpilogue::HyperMix)
       graph.specialize({{GGUF_CONSTANT_COLUMN_ROWS, w.rows}});
@@ -718,7 +718,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     graph.add(std::move(name), std::move(bindings),
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits},
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-    specializeColumn(std::array{&s});
+    specialize(std::array{&s});
   };
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
@@ -735,7 +735,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
               {GGUF_COLUMN_THREADS, 1, 1});
-    specializeColumn(order);
+    specialize(order);
     return;
   }
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -745,7 +745,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     graph.add("gguf_column_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits},
               {hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-    specializeColumn(std::array{&s});
+    specialize(std::array{&s});
     return;
   }
   for (const QuantizedSegment &s : segments) {

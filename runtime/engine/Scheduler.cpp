@@ -29,15 +29,6 @@ bool listed(std::span<const uint64_t> ids, uint64_t id) noexcept {
   return std::find(ids.begin(), ids.end(), id) != ids.end();
 }
 
-// Splits the chunks evenly over the fewest groups, as a short last group would pay a whole fixed cost for few rows.
-uint32_t uncontendedRows(uint32_t remaining, uint32_t groupRows) noexcept {
-  if (remaining <= kChunk || groupRows <= kChunk)
-    return std::min(remaining, kChunk);
-  const uint32_t chunks = (remaining + kChunk - 1) / kChunk;
-  const uint32_t groups = (chunks + groupRows / kChunk - 1) / (groupRows / kChunk);
-  return std::min(remaining, (chunks + groups - 1) / groups * kChunk);
-}
-
 uint64_t rowsOf(std::span<const model::PrefillLane> lanes) noexcept {
   uint64_t rows = 0;
   for (const model::PrefillLane &lane : lanes)
@@ -46,6 +37,14 @@ uint64_t rowsOf(std::span<const model::PrefillLane> lanes) noexcept {
 }
 
 } // namespace
+
+uint32_t uncontendedRows(uint32_t remaining, uint32_t groupRows, uint32_t chunk) noexcept {
+  if (remaining <= chunk || groupRows <= chunk)
+    return std::min(remaining, chunk);
+  const uint32_t chunks = (remaining + chunk - 1) / chunk;
+  const uint32_t groups = (chunks + groupRows / chunk - 1) / (groupRows / chunk);
+  return std::min(remaining, (chunks + groups - 1) / groups * chunk);
+}
 
 Scheduler::Scheduler(SchedulerConfig config, const model::CommandLimits &limits, const model::PrefillWorkSource &work)
     : config_(config), limits_(limits), work_(work) {
@@ -402,12 +401,24 @@ bool Scheduler::groups(const Lane &lane) const {
   return limits_.streamsWeights || lane.shape.indexPages || lane.shape.gainsIndexPages;
 }
 
+// Rows for a command without groups: one chunk, capped by the model's command row limit.
+uint32_t Scheduler::chunkRows() const { return std::min(kChunk, limits_.commandRows); }
+
 uint32_t Scheduler::groupRows(const Lane &lane) const {
-  return groups(lane) ? limits_.commandRows : kChunk;
+  return groups(lane) ? limits_.commandRows : chunkRows();
+}
+
+uint32_t Scheduler::loneRows(const Lane &lane) const {
+  if (limits_.loneRows <= chunkRows() || groups(lane) || !lane.request->spec.answers || lane.remaining() <= chunkRows())
+    return groupRows(lane);
+  const bool beside = std::ranges::any_of(requests_, [&](const auto &entry) {
+    return &entry.second != lane.request && !terminal(entry.second.phase);
+  });
+  return beside ? groupRows(lane) : limits_.loneRows;
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
+  return tilesDown(std::min({uncontendedRows(lane.remaining(), loneRows(lane), chunkRows()), limits_.commandRows,
                              lane.shape.rowCap}),
                    lane.remaining());
 }
@@ -605,8 +616,9 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader)}};
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
-  // Joiners never take a unit past its rows, nor a cut one past the decode gap or its leader's own time.
-  const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
+  // Joiners stop at their unit's row bound, including empty chunk endings: group or chunk rows, or promotion rows while
+  // a higher-priority request waits. Never cut beyond G or the leader's deadline.
+  const uint32_t unitRows = bounded(*leader.request) ? chunkRows() : loneRows(leader);
   uint32_t rows = std::min(unitRows, lanes.front().rows);
   if (cut)
     std::tie(rows, result.unit.cause) = cutRows(leader, rows);
@@ -627,7 +639,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     const uint32_t joins = std::min(
         view->remaining(), tilesUp((view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1));
     // A first token waits for the whole command, so here a joiner takes several chunks only to end its own prompt.
-    if (joins > kChunk &&
+    if (joins > chunkRows() &&
         (bounded(*view->request) || (lanes.front().rows == leader.remaining() && joins < view->remaining())))
       continue;
     std::vector<model::PrefillLane> with = lanes;

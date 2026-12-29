@@ -116,8 +116,14 @@ uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximum
                                               : Vision::scratchBytes(layout, maximumPatches);
 }
 
+uint64_t ImageEncoder::plannedBytes(const VisionWeights &model, uint32_t maximumPatches) {
+  return scratchBytes(model.layout, maximumPatches) + (model.stream ? model.stream->bytes() : 0);
+}
+
 std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, const VisionWeights &model,
                                                  uint32_t maximumPatches) {
+  if (model.stream && model.layout.tower != VisionTower::MuseGlimmer)
+    throw std::invalid_argument("only Muse Glimmer's vision encoder streams its tower");
   if (model.layout.tower == VisionTower::Inkling)
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
   if (model.layout.tower == VisionTower::MuseGlimmer)

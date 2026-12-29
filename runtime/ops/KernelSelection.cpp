@@ -155,6 +155,7 @@ bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8
 
 uint32_t projectionClassRows(const KernelCalibration &calibration, uint32_t rows, bool trellis) noexcept {
   const auto whole = [&](uint32_t step) { return (rows + step - 1) / step * step; };
+  // Select a fixed-row pipeline when the column tile supports more than `GGUF_COLUMN_ROWS`.
   const uint32_t columnRows = calibration.projection.columnRows;
   if (rows <= columnRows) return columnRows > GGUF_COLUMN_ROWS ? rows : GGUF_COLUMN_ROWS;
   if (calibration.matmulLanes == MatmulLanes::Quads) return whole(rows <= 8 ? 8 : rows <= 64 ? 16 : rows <= 128 ? 32 : 64);

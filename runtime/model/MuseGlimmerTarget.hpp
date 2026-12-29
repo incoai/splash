@@ -35,6 +35,8 @@ private:
   // Norms the token rows in place, after the image rows were written over them.
   void addPrefillBegin(PrefillStep &step) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  // Rest of a layer whose attention output the split projects (PrefillStep::splitsOutput).
+  void addPrefillRest(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t) const { return nullptr; }
   void addPrefillExperts(PrefillStep &, uint32_t) const {}
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const;

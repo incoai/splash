@@ -1,27 +1,49 @@
 #pragma once
 
 #include "engine/MemoryPlan.hpp"
+#include "metal/MetalBackend.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/AneFfnCalibration.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
+#include <vector>
 
 namespace splash::engine {
 
 // Whether the prefill FFN's Neural Engine split may run, and the split a dev tool gives instead of calibrating one.
 struct AneFfnSetting final {
+  // Channel units multiplied by a layer program and the maximum command steps that run them.
+  static constexpr uint32_t kLayerUnits = 36, kCommandSteps = 6;
   // The ANE takes the channel units nearest `share`, over chunks of `minimumRows` rows or more.
   struct Given final {
     double share = 0.0;
     uint32_t minimumRows = ops::AneFfn::kMinimumRows;
+    // Share for a one-step command, which cannot overlap two steps; use `share` when there is no separate short-command
+    // share.
+    std::optional<double> shortShare = {};
   };
   bool enabled = true;
   std::optional<Given> given;
   bool recalibrate = false;
+  // Channel units assigned to the CPU matrix units beside the ANE.
+  uint32_t cpuUnits = 0;
+  // Directory containing one model program per layer, each with `layerUnits` channel units; commands can run several
+  // steps. Empty means unset.
+  std::filesystem::path layers;
+  uint32_t layerUnits = kLayerUnits;
+  // Fraction of long-prompt history attended by the CPU in layers that see the full history.
+  double history = 0.0;
+
+  // Choose the fastest split through `directory`'s programs for Muse Glimmer 1.5 30B prompts: 39 units per layer on a
+  // 20-GPU-core M4 Pro.
+  [[nodiscard]] static AneFfnSetting throughLayers(std::filesystem::path directory);
 
   // Throws for least rows without a share; a share of 0 runs the GPU alone.
   [[nodiscard]] static AneFfnSetting fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows);
@@ -42,7 +64,29 @@ struct AneFfnModel final {
   // Why this Mac cannot run the split; none when it can.
   std::function<std::optional<std::string>()> unavailable;
   uint32_t units = 0, layers = 0;
+  // Channel units assigned to the CPU matrix units.
+  uint32_t cpuUnits = 0;
+  // Maximum ANE units in memory lent by the draft; zero means none is lent.
+  uint32_t lentUnits = 0;
+  // Reserve one unit for the CPU, or for the GPU when no CPU units are assigned.
+  [[nodiscard]] uint32_t mostAneUnits() const {
+    const uint32_t most = units - std::max(cpuUnits, 1U);
+    return lentUnits ? std::min(lentUnits, most) : most;
+  }
+  // Attention gate outputs assigned to the CPU beside the ANE; zero when the target has none.
+  uint32_t cpuGate = 0;
+  // Maximum command steps used by the split; more than two applies only to a given share, calibrated against two-step
+  // commands.
+  uint32_t steps = 2;
+  uint32_t prefillRows = ops::AneFfn::kMaximumRows;
+  // Whether short commands use their own shares.
+  ops::AneFfn::End end = ops::AneFfn::End::Residual;
   std::function<uint64_t(uint32_t aneUnits)> plannedBytes;
+  // Inclusive range of draft weight images lent to the split while it is timed or prepared, including when parked.
+  // plannedBytes covers other memory.
+  std::optional<std::pair<size_t, size_t>> lent;
+  // Split chunk arena buffers backed by the lent images.
+  std::vector<metal::MetalBuffer> splitArena;
   std::function<ops::ane_ffn::Timings(uint32_t most)> time;
   std::function<ops::ane_ffn::Timing(uint32_t aneUnits)> timeAt;
   std::function<AneFfnPrepared(ops::AneFfn::Shares shares, ops::AneFfn::Rows rows, bool timeChunks)> prepare;
@@ -100,7 +144,22 @@ struct AneFfnFinished final {
   AneFfnOutcome outcome;
 };
 [[nodiscard]] AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start,
-                                          double prefillMilliseconds, const std::function<bool()> &cancelled);
+                                          double prefillMilliseconds, const std::function<bool()> &cancelled,
+                                          uint32_t prefillRows = ops::AneFfn::kMaximumRows);
+
+template <class TargetVariant>
+void applyAneLayers(const AneFfnSetting &setting, TargetVariant &target, uint32_t &prefillCheckpointTokens) {
+  if (setting.layers.empty()) return;
+  std::visit(
+      [&](auto &layout) {
+        if constexpr (requires { layout.splitPrefillSteps; }) {
+          layout.splitPrefillSteps = AneFfnSetting::kCommandSteps;
+          prefillCheckpointTokens =
+              std::max(prefillCheckpointTokens, layout.splitPrefillSteps * layout.splitPrefillRows);
+        }
+      },
+      target);
+}
 
 // Whether startAneFfn would find the split refused by the memory plan; times, sets up and logs nothing.
 [[nodiscard]] bool aneFfnRefused(const AneFfnModel &model, const AneFfnSetting &setting,

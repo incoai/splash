@@ -43,6 +43,7 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 // Whether a staged tile splits K, as the code that adds partials slows a tile that does not, and a fragment tile's rows.
 #define GGUF_CONSTANT_STAGED_SPLIT 9
 #define GGUF_CONSTANT_STAGED_ROWS 10
+// Rows supported by the column pipeline; 0 allows any count up to GGUF_COLUMN_ROWS.
 #define GGUF_CONSTANT_COLUMN_ROWS 11
 // One simdgroup staging the same GGUF_STAGED_COLUMNS columns of both tensors of a gate/up pair.
 #define GGUF_GATE_UP_THREADS 32u
@@ -80,6 +81,7 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 // Column tile: a GEMV of at most GGUF_COLUMN_ROWS live rows, one column a lane.
 // GGUF_COLUMN_SPLITS simdgroups each sum their part of K.
 #define GGUF_COLUMN_ROWS 2u
+// For dense projections, four rows are faster than a tile of eight on the GPU (ops::ProjectionCalibration::columnRows).
 #define GGUF_COLUMN_MOST_ROWS 4u
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u

@@ -185,9 +185,11 @@ inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint3
     splits.split_count[s] = params.sequence[s].split_count;
   }
   uint32_t listed = 0;
+  // The host history part takes one listed slot, so GPU splits use the remaining slots.
+  const uint32_t host = params.shared_pages ? 1 : 0;
   for (uint32_t split = 0; split < most; ++split) {
     for (uint32_t s = 0; s < params.sequences; ++s) {
-      if (split >= splits.split_count[s]) continue;
+      if (split + host >= splits.split_count[s]) continue;
       const uint32_t count = denseParts(params.sequence[s].row_bound, parts);
       if (count > SPLASH_ATTENTION_LISTED_SPLITS - listed)
         throw std::invalid_argument("a dense attention dispatch takes more splits than it lists");

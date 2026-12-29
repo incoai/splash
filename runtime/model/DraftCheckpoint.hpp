@@ -21,19 +21,22 @@ public:
   DraftCheckpointLoader(const DraftCheckpointLoader &) = delete;
   DraftCheckpointLoader &operator=(const DraftCheckpointLoader &) = delete;
 
-  [[nodiscard]] WeightFile layer(uint32_t index);
-  [[nodiscard]] WeightFile model();
-  // Whether model.bin holds kDraftMaskEmbedding, after the selector's
-  // codebooks.
+  // Context images load prompt chunks; proposal images load only DFlashDraftWeights.
+  [[nodiscard]] WeightFile layerContext(uint32_t layer);
+  [[nodiscard]] WeightFile modelContext();
+  [[nodiscard]] WeightFile layerProposal(uint32_t layer);
+  [[nodiscard]] WeightFile modelProposal();
+  // Whether proposal.bin contains kDraftMaskEmbedding after the selector codebooks.
   [[nodiscard]] bool hasMaskEmbedding() const noexcept;
 
 private:
   struct Planned {
     explicit Planned(const std::filesystem::path &directory) : checkpoint(directory) {}
     SafetensorsCheckpoint checkpoint;
-    std::vector<gguf::Image> images; // layers, then model.bin
+    std::vector<gguf::Image> images; // planDraftImages()
   };
   [[nodiscard]] WeightFile open(size_t index);
+  [[nodiscard]] size_t layerIndex(uint32_t layer) const;
 
   metal::MetalBackend &backend_;
   WeightImages &images_;
@@ -44,8 +47,8 @@ private:
 // file of its own.
 inline constexpr std::string_view kDraftMaskEmbedding = "mask_embedding";
 
-// The layers, then model.bin. The checkpoint must outlive the images, which
-// read its tensors.
+// Context images are layer-N.bin files followed by model.bin; proposal images follow the same pattern. The checkpoint
+// must outlive images that read its tensors.
 [[nodiscard]] std::vector<gguf::Image> planDraftImages(const SafetensorsCheckpoint &checkpoint,
                                                        const DFlashDraftLayout &layout);
 

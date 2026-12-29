@@ -12,6 +12,7 @@
 #include "engine/RuntimeResources.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "engine/SplitLoan.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
@@ -39,6 +40,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -636,6 +638,28 @@ void testWeightBudgetBeforeLoading(const char *metallibPath) {
   }
 }
 
+void testMissingAneLayersRefuseStartup(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-missing-ane-layers");
+  RuntimeResourcesConfig config = test::museGlimmerConfig(metallibPath, root.path());
+  const std::filesystem::path layers = root.path() / "layers";
+  config.aneFfn = engine::AneFfnSetting::throughLayers(layers);
+  config.aneFfn.layerUnits = 1;
+
+  try {
+    static_cast<void>(RuntimeResources::create(config, 0));
+  } catch (const std::exception &error) {
+    const std::string_view message(error.what());
+    require(message.find("0 of 4 layers are in " + layers.string() + " (--ane-layers); write them") !=
+                std::string_view::npos,
+            "missing Neural Engine layers were not named in the startup refusal: " + std::string(message));
+    require(message.find("splash ane-layers " + layers.string() + " " + root.path().string()) !=
+                std::string_view::npos,
+            "startup refusal did not give the command to prepare Neural Engine layers: " + std::string(message));
+    return;
+  }
+  throw std::runtime_error("startup accepted a model with missing Neural Engine layers");
+}
+
 // No retry changes it, so it goes before any pressure.
 void testIncompleteModelIsNamed(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-incomplete");
@@ -964,7 +988,7 @@ void testStartGrowsThroughHostPressure(const char *metallibPath) {
     // The warmup's lane state; it throws if refused.
     {
       const KvPool::RunwayHold runway(resources->kvPool());
-      static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
+      static_cast<void>(runtime->warmupPrefill(runtime->maximumPrefillWarmupRows(),
                                                model::PrefillWarmup::RunFirstLayers));
       static_cast<void>(runtime->warmupDecodeBatch(1));
     }
@@ -1067,14 +1091,14 @@ void testYarnRuntime(const char *metallibPath) {
                                   [&] { runtime = model::createRuntime(context); })),
           "the YaRN runtime's arenas were refused");
   const KvPool::RunwayHold runway(resources->kvPool());
-  static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
+  static_cast<void>(runtime->warmupPrefill(runtime->maximumPrefillWarmupRows(),
                                            model::PrefillWarmup::RunFirstLayers));
   static_cast<void>(runtime->warmupDecodeBatch(1));
 }
 
 // As a start warms prefill (Bootstrap).
 void warmPrefill(model::RuntimeModel &runtime) {
-  static_cast<void>(runtime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
+  static_cast<void>(runtime.warmupPrefill(runtime.maximumPrefillWarmupRows(),
                                           model::PrefillWarmup::RunFirstLayers));
   for (const uint32_t rows : runtime.prefillRowClasses())
     static_cast<void>(runtime.warmupPrefill(rows, model::PrefillWarmup::PipelinesOnly));
@@ -1110,7 +1134,7 @@ void testRuntimesOfOtherLanesWarm(const char *metallibPath) {
     const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
     require(runtime->commandLimits().lanes == lanes, "a runtime of " + std::to_string(lanes) + " lanes runs others");
     const KvPool::RunwayHold runway(resources->kvPool());
-    static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
+    static_cast<void>(runtime->warmupPrefill(runtime->maximumPrefillWarmupRows(),
                                              model::PrefillWarmup::RunFirstLayers));
     for (uint32_t width = 1; width <= lanes; ++width) static_cast<void>(runtime->warmupDecodeBatch(width));
     static_cast<void>(test::capturedStderr([&] { static_cast<void>(runtime->warmupCompositeStateRestore()); }));
@@ -1254,6 +1278,276 @@ void testANarrowCausalDraftServes(const char *metallibPath) {
   require(config.model.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
           "the narrow causal draft made another attention");
   requireTwoLanesServe(config, "the narrow causal draft's model");
+}
+
+// The arena of the split's own chunks over memory lent in pieces (model::PrefillArena's constructor over them) holds
+// what an arena of its own memory holds: every tensor of the same size, two of them in shared memory where the other
+// arena's are and nowhere else, each inside one piece, and the same constants once written, whatever the lender left.
+// Pieces of other sizes are refused, as is the loan of a workspace such an arena does not own.
+void testAnArenaOverLentPieces(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-lent-arena");
+  const RuntimeResourcesConfig config = test::museGlimmerConfig(metallibPath, root.path());
+  metal::MetalBackend backend(metallibPath);
+  const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model);
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
+  const std::optional<model::RuntimeGeometry> geometry =
+      model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32).splitGeometry();
+  require(geometry.has_value(), "a small Muse Glimmer has no chunks of the split's own");
+  std::vector<metal::MetalBuffer> pieces;
+  for (const uint64_t bytes : model::prefillArenaLayout(*geometry, plans).pieces()) {
+    pieces.push_back(backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "lent-piece"));
+    std::memset(pieces.back().contents(), 0xA7, bytes);
+  }
+  const model::PrefillArena own(backend, *geometry, plans), lent(backend, *geometry, plans, pieces);
+  const auto untouched = [&] {
+    return std::ranges::all_of(pieces, [](const metal::MetalBuffer &piece) {
+      const auto *bytes = static_cast<const uint8_t *>(piece.contents());
+      return std::all_of(bytes, bytes + piece.sizeBytes(), [](uint8_t byte) { return byte == 0xA7; });
+    });
+  };
+  require(untouched(), "an arena over lent memory wrote to it before it was told to");
+  // Every tensor of both arenas, a group's by its last chunk's view, which ends where the tensor ends.
+  std::vector<std::pair<metal::MetalBuffer, metal::MetalBuffer>> tensors;
+  const auto add = [&](const metal::MetalBuffer &a, const metal::MetalBuffer &b, const std::string &name) {
+    require(static_cast<bool>(a) == static_cast<bool>(b) && (!a || a.sizeBytes() == b.sizeBytes()),
+            "an arena over lent memory holds another " + name);
+    if (a) tensors.push_back({a, b});
+  };
+  for (uint32_t chunk = 0; chunk < geometry->prefillChunks; ++chunk) {
+    for (uint32_t index = 0; index < model::prefillTensorCount; ++index)
+      add(own.get(static_cast<model::PrefillTensor>(index), chunk), lent.get(static_cast<model::PrefillTensor>(index), chunk),
+          "prefill tensor " + std::to_string(index));
+    for (uint32_t index = 0; index < model::targetTensorCount; ++index)
+      add(own.target().get(static_cast<model::TargetTensor>(index), chunk),
+          lent.target().get(static_cast<model::TargetTensor>(index), chunk), "target tensor " + std::to_string(index));
+  }
+  const auto within = [](const metal::MetalBuffer &view, const metal::MetalBuffer &whole) {
+    const auto *at = static_cast<const uint8_t *>(view.contents()), *from = static_cast<const uint8_t *>(whole.contents());
+    return at >= from && at + view.sizeBytes() <= from + whole.sizeBytes();
+  };
+  const auto meet = [](const metal::MetalBuffer &a, const metal::MetalBuffer &b) {
+    const auto *x = static_cast<const uint8_t *>(a.contents()), *y = static_cast<const uint8_t *>(b.contents());
+    return x < y + b.sizeBytes() && y < x + a.sizeBytes();
+  };
+  size_t shared = 0;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    require(std::ranges::count_if(pieces, [&](const auto &piece) { return within(tensors[i].second, piece); }) == 1,
+            "a tensor of an arena over lent memory does not lie in one piece");
+    for (size_t j = 0; j < i; ++j) {
+      const bool expected = meet(tensors[i].first, tensors[j].first);
+      shared += expected;
+      require(meet(tensors[i].second, tensors[j].second) == expected,
+              "tensors " + std::to_string(j) + " and " + std::to_string(i) + " of an arena over lent memory " +
+                  (expected ? "do not share memory" : "share memory"));
+    }
+  }
+  require(tensors.size() > 20 && shared, "the arenas' tensors were not compared");
+  lent.writeConstants(*geometry);
+  for (const model::PrefillTensor tensor : {model::PrefillTensor::TargetInverseFrequencies,
+                                            model::PrefillTensor::DraftInverseFrequencies,
+                                            model::PrefillTensor::LinearCounters})
+    require(!own.get(tensor) || !std::memcmp(own.get(tensor).contents(), lent.get(tensor).contents(), own.get(tensor).sizeBytes()),
+            "an arena over lent memory holds other constants");
+  require(!lent.borrowTarget(backend, 4096, 0), "an arena over lent memory lent on what it does not own");
+  std::swap(pieces[0], pieces[1]);
+  rejects([&] { const model::PrefillArena refused(backend, *geometry, plans, pieces); }, "not of its pieces' sizes",
+          "an arena took pieces of other sizes");
+  std::swap(pieces[0], pieces[1]);
+  pieces.pop_back();
+  rejects([&] { const model::PrefillArena refused(backend, *geometry, plans, pieces); }, "not of its pieces' sizes",
+          "an arena took a piece too few");
+}
+
+// The arena of commands of more than two of the split's steps (model::SplitArenaPlan) lies in the usual arena's idle
+// tensors and in lent memory. Whatever its commands write, the usual arena keeps its constants, and whatever the usual
+// commands write in what lies between commands, the split's keeps its own; a carried tensor's copies are its chunks' in
+// turn, and no two tensors of one phase meet; and a chunk's captured rows begin past those of the chunks before,
+// those of the draft's sum past the whole tiles its passes write (DFlashDraftLayout::contextByLayers).
+void testAnArenaInTheUsualOnesIdleTensors(const char *metallibPath, bool byLayers) {
+  const test::TemporaryDirectory root("splash-shared-arena");
+  RuntimeResourcesConfig config = test::museGlimmerConfig(metallibPath, root.path());
+  std::get<model::MuseGlimmerLayout>(config.model.target).splitPrefillSteps = 6;
+  config.model.draft.contextByLayers = byLayers;
+  metal::MetalBackend backend(metallibPath);
+  const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model);
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
+  const model::RuntimeGeometry geometry =
+      model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
+  const model::RuntimeGeometry split = geometry.splitGeometry().value();
+  require(split.sharesRows && split.prefillChunks == 6, "a small Muse Glimmer has no commands of six steps");
+  const model::PrefillArena usual(backend, geometry, plans);
+  const model::SplitArenaPlan plan = model::splitArenaPlan(geometry, split, plans);
+  std::vector<metal::MetalBuffer> pieces;
+  for (const uint64_t bytes : plan.lentBytes()) {
+    pieces.push_back(backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "lent-piece"));
+    std::memset(pieces.back().contents(), 0xA7, bytes);
+  }
+  const model::PrefillArena arena(backend, split, plans, plan, usual.buffer(), pieces);
+  constexpr std::array kConstants{model::PrefillTensor::TargetInverseFrequencies,
+                                  model::PrefillTensor::DraftInverseFrequencies, model::PrefillTensor::LinearCounters};
+  const auto read = [&](const model::PrefillArena &from) {
+    std::vector<uint8_t> bytes;
+    for (const model::PrefillTensor tensor : kConstants)
+      if (const metal::MetalBuffer buffer = from.get(tensor)) {
+        const auto *at = static_cast<const uint8_t *>(buffer.contents());
+        bytes.insert(bytes.end(), at, at + buffer.sizeBytes());
+      }
+    return bytes;
+  };
+  const auto fill = [&](const model::PrefillArena &into, uint32_t chunks, bool transient) {
+    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+      for (uint32_t index = 0; index < model::prefillTensorCount; ++index) {
+        const auto tensor = static_cast<model::PrefillTensor>(index);
+        if (std::ranges::count(kConstants, tensor) || (model::prefillContextTensor(tensor) && !transient)) continue;
+        if (const metal::MetalBuffer buffer = into.get(tensor, chunk)) std::memset(buffer.contents(), 0x5A, buffer.sizeBytes());
+      }
+      for (uint32_t index = 0; index < model::targetTensorCount; ++index) {
+        const auto tensor = static_cast<model::TargetTensor>(index);
+        if (model::targetTensorPhase(tensor) != model::TargetPhase::Carried && !transient) continue;
+        if (const metal::MetalBuffer buffer = into.target().get(tensor, chunk))
+          std::memset(buffer.contents(), 0x5A, buffer.sizeBytes());
+      }
+    }
+  };
+  const std::vector<uint8_t> kept = read(usual);
+  arena.writeConstants(split);
+  const std::vector<uint8_t> written = read(arena);
+  require(!kept.empty() && read(usual) == kept, "the split's constants lie over the usual arena's");
+  fill(arena, split.prefillChunks, true);
+  require(read(usual) == kept, "a command of the split's writes over the usual arena's constants");
+  require(read(arena) == written, "a command of the split's writes over its own constants");
+  fill(usual, geometry.prefillChunks, true);
+  require(read(arena) == written, "a usual command writes over the split's constants");
+
+  const auto at = [](const metal::MetalBuffer &buffer) { return static_cast<const uint8_t *>(buffer.contents()); };
+  const auto meet = [&](const metal::MetalBuffer &a, const metal::MetalBuffer &b) {
+    return at(a) < at(b) + b.sizeBytes() && at(b) < at(a) + a.sizeBytes();
+  };
+  // Every copy of a carried tensor and every tensor of the prompt's own, as one range each.
+  const model::TargetRows shape = model::prefillTargetRows(split, plans);
+  std::vector<std::pair<std::string, metal::MetalBuffer>> apart;
+  for (uint32_t index = 0; index < model::targetTensorCount; ++index) {
+    const auto tensor = static_cast<model::TargetTensor>(index);
+    if (model::targetTensorPhase(tensor) != model::TargetPhase::Carried || !arena.target().get(tensor, 0)) continue;
+    const uint32_t slots = model::targetTensorSlots(tensor, shape);
+    for (uint32_t chunk = 0; chunk < split.prefillChunks; ++chunk) {
+      const metal::MetalBuffer view = arena.target().get(tensor, chunk);
+      if (chunk < slots) apart.emplace_back("target tensor " + std::to_string(index) + " copy " + std::to_string(chunk), view);
+      else require(at(view) == at(arena.target().get(tensor, chunk % slots)), "a chunk takes another copy than its turn's");
+    }
+  }
+  for (uint32_t index = 0; index < model::prefillTensorCount; ++index) {
+    const auto tensor = static_cast<model::PrefillTensor>(index);
+    if (model::prefillContextTensor(tensor)) continue;
+    if (const metal::MetalBuffer view = arena.get(tensor, 0)) apart.emplace_back("prefill tensor " + std::to_string(index), view);
+  }
+  for (uint32_t index = 0; index < model::targetTensorCount; ++index)
+    if (model::targetTensorPhase(static_cast<model::TargetTensor>(index)) != model::TargetPhase::Carried)
+      if (const metal::MetalBuffer view = arena.target().get(static_cast<model::TargetTensor>(index), 0))
+        for (const auto &[name, other] : apart)
+          require(!meet(view, other), name + " lies in the transient tensors' memory");
+  require(apart.size() > 12, "the shared arena's tensors were not compared");
+  for (size_t i = 0; i < apart.size(); ++i)
+    for (size_t j = 0; j < i; ++j)
+      require(!meet(apart[i].second, apart[j].second), apart[i].first + " and " + apart[j].first + " share memory");
+
+  const metal::MetalBuffer captured = arena.get(model::PrefillTensor::Captured, 0);
+  const uint64_t row = uint64_t{byLayers ? split.draft.hiddenSize : split.target.capturedHiddenSize()} * 2;
+  require(split.draft.promptCaptureSize() * uint64_t{2} == row && !arena.get(model::PrefillTensor::CapturedLayer) == !byLayers,
+          "a prompt keeps other rows of the target's layers for the draft than its context takes");
+  // A command captures a window's rows and a page's more, and the draft's projection of the last ones reads whole tiles
+  // from wherever they begin: as many rows as its own plan says (a prompt of 20,000 tokens captured 904 from row 1,176,
+  // whose tiles end 8 rows past an allowance of 16).
+  constexpr uint32_t most = 2048 + 32;
+  const ops::ProjectionShape context{split.draft.hiddenSize, split.draft.promptCaptureSize()};
+  uint32_t past = 0;
+  if (byLayers) {
+    // However a command's captured rows fall to its chunks: each writes whole tiles, up to where the next one's begin
+    // and inside the tensor, and its layer's rows have room for the tiles its passes read.
+    const metal::MetalBuffer layer = arena.get(model::PrefillTensor::CapturedLayer, 5);
+    std::mt19937 rng(11);
+    for (int turn = 0; turn < 20'000; ++turn) {
+      uint32_t before = 0, left = most;
+      for (uint32_t chunk = 0; chunk < split.prefillChunks && left; ++chunk) {
+        const uint32_t captures = std::min({1u + uint32_t(rng() % (turn % 2 ? 40 : 1024)), left, 1024u}),
+                       writes = plans.draftLinear().storageRows(captures, context);
+        const metal::MetalBuffer rows = arena.captured(backend, chunk, before);
+        require(rows && at(rows) == at(captured) + before * row && rows.sizeBytes() >= uint64_t{writes} * row,
+                std::to_string(captures) + " rows of the draft's sum from " + std::to_string(before) + " leave its tensor");
+        require(split.capturedStride(captures) >= writes, "a chunk's sum begins inside the tiles the one before writes");
+        require(layer.sizeBytes() >= uint64_t{writes} * row, "a chunk's layer has no room for the tiles its passes read");
+        past = std::max(past, writes - captures);
+        before += split.capturedStride(captures), left -= captures;
+      }
+    }
+  }
+  for (uint32_t before = 0; !byLayers && before < most; ++before) {
+    const metal::MetalBuffer rows = arena.captured(backend, 5, before);
+    require(at(rows) == at(captured) + before * row, "a chunk's captured rows do not follow the ones before");
+    const uint32_t own = std::min(1024u, most - before);
+    for (const uint32_t captures : {own, own > 7 ? own - 7 : own, own / 2 + 1}) {
+      const uint32_t reads = plans.draftLinear().storageRows(captures, context);
+      past = std::max(past, reads - captures);
+      require(rows.sizeBytes() >= uint64_t{reads} * row,
+              std::to_string(captures) + " captured rows from " + std::to_string(before) + " end before their last tile does");
+    }
+  }
+  require(past > 16, "no plan of the draft's reads past its rows by more than half a tile, so that this shows nothing");
+  require(!arena.captured(backend, 5, split.commandCapturedRows() - 32), "rows are captured past what a command takes");
+  require(at(usual.captured(backend, 1, 300)) == at(usual.get(model::PrefillTensor::Captured, 1)),
+          "a chunk of the usual arena captures its rows in another's");
+
+  rejects([&] { const model::PrefillArena refused(backend, split, plans); }, "lies as its plan says",
+          "an arena whose chunks share rows was laid out whole");
+  if (!pieces.empty()) {
+    pieces.pop_back();
+    rejects([&] { const model::PrefillArena refused(backend, split, plans, plan, usual.buffer(), pieces); },
+            "not of its pieces' sizes", "an arena took a piece too few");
+  }
+}
+
+// What the draft lends the arena of the split's own chunks (engine::splitArenaPieces) is what a runtime of the same
+// lanes takes, of commands of four steps and of six: a start of one lane (--max-concurrent-requests 1) lent the default
+// lanes' and was refused. Neither the state format nor sharded selection changes it. (The usual arena of so small a
+// model does not hold the workspace of two steps' 2,048 rows, whatever the lanes.)
+void testTheDraftLendsWhatTheStartsLanesTake(const char *metallibPath) {
+  constexpr uint32_t usual = model::ExecutionLimits::defaultLanes;
+  for (const uint32_t steps : {4u, 6u}) {
+    std::vector<std::vector<uint64_t>> each;
+    for (const uint32_t lanes : {1u, 2u, usual, usual + 1}) {
+      const std::string name = std::to_string(lanes) + " lanes and " + std::to_string(steps) + " steps";
+      const test::TemporaryDirectory root("splash-lent-lanes");
+      RuntimeResourcesConfig config = test::museGlimmerConfig(metallibPath, root.path());
+      std::get<model::MuseGlimmerLayout>(config.model.target).splitPrefillSteps = steps;
+      config.lanes = lanes;
+      config.aneFfn.enabled = false;
+      const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(config, 4096);
+      model::RuntimeContext context = resources->modelContext();
+      require(context.lanes == lanes, "a start of " + name + " runs others");
+      const std::vector<uint64_t> pieces =
+          engine::splitArenaPieces(context.model, context.operators, config.kvFormat, lanes);
+      require(!pieces.empty(), "a split of " + name + " takes nothing of the draft's memory");
+      for (const uint64_t bytes : pieces)
+        context.splitArena.push_back(context.backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "lent-piece"));
+      try {
+        const std::unique_ptr<model::RuntimeModel> runtime = model::createRuntime(context);
+        require(runtime->commandLimits().lanes == lanes, "a runtime of " + name + " runs others");
+      } catch (const std::invalid_argument &error) {
+        throw std::runtime_error("a runtime of " + name + " does not take what it is lent: " + error.what());
+      }
+      for (const ops::GdnStateFormat state : {ops::GdnStateFormat::Float32, config.stateFormat})
+        for (const bool sharded : {false, true}) {
+          const model::RuntimeGeometry geometry = model::RuntimeGeometry::from(
+              context.model, config.kvFormat, state, model::StreamedParts::loaded(context.model), lanes, sharded);
+          const model::RuntimeGeometry split = geometry.splitGeometry().value();
+          require(model::splitArenaPlan(geometry, split, context.operators).lentBytes() == pieces,
+                  "a state format or sharded selection changes what a split of " + name + " takes");
+        }
+      each.push_back(pieces);
+    }
+    // The lanes size it for one of the tensors at least, or this test compares nothing.
+    require(each.front() != each.back(), "the lanes size nothing of what a split takes");
+  }
 }
 
 // Its norms, post norms and scaled logits run in chunks and steps alike, and the Neural Engine takes its FFNs.
@@ -1691,7 +1985,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
   config.exactCachedStates = false;
   config.maximumMemoryBytes -= running.cachedBytes();
   const std::array<std::pair<std::optional<DiskVolume>, std::string>, 3> refusals{{
-      {localVolume(11 * kGiB), "11.0 GiB available on /Volumes/Test is too little beyond the 10.0 GiB"},
+      {localVolume(6 * kGiB), "6.0 GiB available on /Volumes/Test is too little beyond the 10.0 GiB"},
       {std::nullopt, "its volume cannot be measured"},
       {DiskVolume{"/Volumes/Share", 500 * kGiB, 1000 * kGiB, false}, "/Volumes/Share is not a local volume"},
   }};
@@ -1709,18 +2003,18 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
   config.persistentCache = true;
   config.cacheRoot = caches.path() / "prefix-cache";
   config.diskVolume = [&](const std::filesystem::path &directory) {
-    return std::optional(localVolume(directory == config.cacheRoot ? 11 * kGiB : 500 * kGiB));
+    return std::optional(localVolume(directory == config.cacheRoot ? 6 * kGiB : 500 * kGiB));
   };
   const Started temporary = start();
   require(temporary.tier && !temporary.persistent && temporary.context == room.context &&
-              temporary.log.find("Persistent cache off: 11.0 GiB available on /Volumes/Test") !=
+              temporary.log.find("Persistent cache off: 6.0 GiB available on /Volumes/Test") !=
                   std::string::npos &&
               temporary.log.find("SSD cache off") == std::string::npos,
           "a persistent cache whose root had no room did not keep temporary files");
-  config.diskVolume = reading(localVolume(11 * kGiB));
+  config.diskVolume = reading(localVolume(6 * kGiB));
   const Started neither = start();
   require(!neither.tier && neither.context == room.context &&
-              offOnce(neither, "for its root, 11.0 GiB available on /Volumes/Test"),
+              offOnce(neither, "for its root, 6.0 GiB available on /Volumes/Test"),
           "a persistent cache with no room anywhere did not leave the tier off once");
 }
 
@@ -1755,7 +2049,7 @@ void testTheCacheMeasuresItsFilesFolder(const char *metallibPath) {
   require(measured() == std::pair{kTemporary, false},
           "an SSD cache of temporary files did not measure their directory's volume");
   config.persistentCache = true;
-  rootAvailable = 11 * kGiB;
+  rootAvailable = 6 * kGiB;
   require(measured() == std::pair{kTemporary, false},
           "a persistent cache whose root had no room did not measure its temporary files' volume");
 }
@@ -1773,10 +2067,10 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
           "an SSD cache whose files opened did not read the volume its start read to open them");
   require(startStreamed(config, first.context).context >= first.context,
           "a --max-context of the context a start spills for was not held");
-  config.diskVolume = reading(localVolume(11 * kGiB));
+  config.diskVolume = reading(localVolume(6 * kGiB));
   const StreamedStart refused = startStreamed(config);
   require(first.tier && !refused.tier && refused.context < first.context &&
-              refused.log.find("SSD cache off: 11.0 GiB available on /Volumes/Test") != std::string::npos,
+              refused.log.find("SSD cache off: 6.0 GiB available on /Volumes/Test") != std::string::npos,
           "a block-sparse target did not spill past what its memory holds, or spilled to an SSD cache "
           "whose volume has no room for it");
   config.relaunchContext = first.context;
@@ -2354,6 +2648,112 @@ void testABorrowedReplyRestoresLikeAnOrdinaryCapture(const char *metallibPath) {
   require(run(false) == borrowed, "the borrowed reply changed the continuation");
 }
 
+// A reply's first cycles run without the draft's proposals while their weights are read back (BatchPlan::proposes):
+// each takes one token, the one its reply takes anyhow; none reads what the images lent hold, nor leaves the draft's
+// rings other than cycles beside those weights do; and the cycles after them propose again. A small Muse Glimmer's
+// replies of the same prompt, greedy and sampled: with proposals throughout, with none for the first six cycles, and
+// with none while the images hold NaN.
+void testARepliesFirstCyclesWithoutProposals(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-plain-cycles");
+  auto config = test::museGlimmerConfig(metallibPath, root.path(), test::SyntheticFill::Hashed);
+  // Every cycle verifies the same rows (--verify-rows all): a reply repeats bit for bit, so the poisoned and plain
+  // runs below differ only in the lent images' bytes, never in a depth the costs measured.
+  config.verifyRows = model::VerifyRows::All;
+  const auto resources = RuntimeResources::create(config, 0);
+  auto runtime = runtimeOf(*resources);
+  constexpr uint32_t kWindowStride = 1024, kPrompt = 40, kReply = 48, kPlain = 6;
+  const uint32_t unitPages = config.model.targetKvLayout.windowUnitPages();
+  KvPool &pool = resources->kvPool();
+  const KvPool::RunwayHold runway(pool, unitPages ? (1 + unitPages) * kWindowStride : pool.runwayPages());
+  const std::vector<uint32_t> pages{0, 1, 2, 3};
+  std::vector<std::vector<uint32_t>> windows(unitPages);
+  for (uint32_t table = 0; table < unitPages; ++table)
+    for (const uint32_t at : pages) windows[table].push_back(at + (table + 1) * kWindowStride);
+  const model::RuntimeContext context = resources->modelContext();
+  const std::vector<metal::MetalBuffer> images =
+      context.model.images->buffers(context.model.firstProposalImage, context.model.lastProposalImage);
+  require(!images.empty(), "a small Muse Glimmer's draft has no proposal images");
+  struct Reply final {
+    std::vector<uint32_t> tokens;
+    std::vector<uint8_t> rings; // after the first kPlain cycles
+    uint32_t proposed = 0;
+  };
+  const auto run = [&](float temperature, uint32_t plain, bool poison) {
+    constexpr uint64_t id = 741;
+    std::vector<uint32_t> prompt(kPrompt);
+    for (uint32_t at = 0; at < kPrompt; ++at) prompt[at] = 11 + at * 7 % 90;
+    const SamplingParameters sampling{.temperature = temperature, .topP = 0.95F, .topK = 20, .seed = 211};
+    runtime->beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = kReply, .sampling = sampling}, 0);
+    // The rings' unwritten slots hold earlier runs' bytes (a lane's clear does not reach them all), so the capture
+    // below compares from zero: only what this run's prefill and cycles write can differ.
+    for (const model::DFlashDraftRingLayer &layer : context.stateStorage.draft(0))
+      for (const metal::MetalBuffer *tensor : {&layer.keys, &layer.values})
+        std::memset(tensor->contents(), 0, tensor->sizeBytes());
+    ModelBatchItem chunk{.requestId = id, .tokenCount = kPrompt, .pageTable = pages, .pageTableRevision = 1};
+    chunk.inputTokens = prompt;
+    chunk.windowTables = windows;
+    const auto prefill = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, kPrompt}}}, std::span(&chunk, 1));
+    require(prefill.size() == 1 && prefill.front().failure.empty(), "a prompt before plain cycles failed");
+    std::vector<std::vector<uint8_t>> kept;
+    if (poison)
+      for (const metal::MetalBuffer &image : images) {
+        auto *bytes = static_cast<uint8_t *>(image.contents());
+        kept.emplace_back(bytes, bytes + image.sizeBytes());
+        std::memset(bytes, 0xFF, image.sizeBytes());
+      }
+    Reply reply;
+    uint64_t position = kPrompt;
+    bool finished = false;
+    // The budget's end is the caller's to see (ModelStepResult::finished is a stop token's):
+    // a cycle past it is refused as a completed request.
+    for (uint32_t cycle = 0; !finished && reply.tokens.size() < kReply; ++cycle) {
+      require(cycle <= kReply, "a reply never ended");
+      if (cycle == kPlain) {
+        for (size_t image = 0; image < kept.size(); ++image)
+          std::memcpy(images[image].contents(), kept[image].data(), kept[image].size());
+        for (const model::DFlashDraftRingLayer &layer : context.stateStorage.draft(0))
+          for (const metal::MetalBuffer *tensor : {&layer.keys, &layer.values}) {
+            const auto *bytes = static_cast<const uint8_t *>(tensor->contents());
+            reply.rings.insert(reply.rings.end(), bytes, bytes + tensor->sizeBytes());
+          }
+      }
+      ModelBatchItem item{.requestId = id, .logicalPosition = position, .pageTable = pages, .pageTableRevision = 1};
+      item.windowTables = windows;
+      BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}};
+      plan.proposes = cycle >= plain;
+      const auto result = runtime->decode(plan, std::span(&item, 1));
+      require(result.size() == 1 && result[0].failure.empty() && !result[0].outputTokens.empty(),
+              "a cycle without proposals, or after one, failed");
+      // One token with a KV row, proposals none: the budget's last cycle may also emit its final token without one.
+      if (cycle < plain)
+        require(result[0].outputTokens.size() - result[0].outputTokensWithoutKv == 1 && !result[0].draftedTokens,
+                "a cycle without proposals proposed");
+      else
+        reply.proposed += result[0].draftedTokens;
+      reply.tokens.insert(reply.tokens.end(), result[0].outputTokens.begin(), result[0].outputTokens.end());
+      position += result[0].outputTokens.size() - result[0].outputTokensWithoutKv;
+      finished = result[0].finished;
+    }
+    runtime->end(id);
+    return reply;
+  };
+  for (const float temperature : {0.0F, 0.8F}) {
+    const std::string kind = temperature > 0 ? "sampled" : "greedy";
+    const Reply whole = run(temperature, 0, false), plain = run(temperature, kPlain, false),
+                lent = run(temperature, kPlain, true);
+    require(whole.proposed && plain.proposed && lent.proposed, "a " + kind + " reply's later cycles proposed nothing");
+    // Whole against plain is not held to the same words: a cycle without proposals runs the target's rows alone,
+    // where a cycle with them verifies a full step, and the last bits of a row's sums follow the step's shape, so a
+    // near-tied word can fall the other way (on this hashed model: one plain cycle's reply parts at token 7, six
+    // and all-plain at token 11; whole against itself is bit-identical, and --verify-rows auto against all parted
+    // only at token 48). What plain cycles must not do is read the lent weights, which the poisoned run proves
+    // exactly, shape for shape, below; the live build's answers are scored paired, as every step's are.
+    require(lent.tokens == plain.tokens, "a " + kind + " cycle without proposals read the lent images");
+    require(std::ranges::any_of(plain.rings, [](uint8_t byte) { return byte != 0; }) && lent.rings == plain.rings,
+            "a " + kind + " cycle without proposals left other draft rings beside lent images");
+  }
+}
+
 // The hot cache's page table and each staging buffer's (KvSpillPlan::tableBytes).
 void testThePlanCountsTheSpilledKvReadersTables(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-plan-spill-tables");
@@ -2719,11 +3119,23 @@ void testEngineFollowsTheGovernor(const char *metallibPath) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
+      // The one test alone, for work on it.
+      if (argc == 3 && std::string_view(argv[2]) == "plain-cycles") {
+        testARepliesFirstCyclesWithoutProposals(argv[1]);
+        std::cout << "plain cycles passed\n";
+        return EXIT_SUCCESS;
+      }
+      if (argc == 3 && std::string_view(argv[2]) == "missing-ane-layers") {
+        testMissingAneLayersRefuseStartup(argv[1]);
+        std::cout << "missing ANE layers refusal passed\n";
+        return EXIT_SUCCESS;
+      }
       require(argc == 2, "expected metallib path");
       testLoadedVisionIsRequiredOnlyWithVision();
       testPersistentCacheNamespace();
       testArenasArePlannedFromTheFiles(argv[1]);
       testWeightBudgetBeforeLoading(argv[1]);
+      testMissingAneLayersRefuseStartup(argv[1]);
       testIncompleteModelIsNamed(argv[1]);
       testStateStagingNeedsAStartedTier(argv[1]);
       testImagePatchCapIsBounded(argv[1]);
@@ -2765,6 +3177,10 @@ int main(int argc, char **argv) {
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);
       testASmallMuseGlimmerServes(argv[1]);
+      testAnArenaOverLentPieces(argv[1]);
+      testAnArenaInTheUsualOnesIdleTensors(argv[1], false);
+      testAnArenaInTheUsualOnesIdleTensors(argv[1], true);
+      testTheDraftLendsWhatTheStartsLanesTake(argv[1]);
       testTheMostLanesServeAlike(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);
       testJoinedExpertsCostNoRequestItsPlace(argv[1]);

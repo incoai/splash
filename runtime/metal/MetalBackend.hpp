@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef __OBJC__
@@ -86,6 +87,8 @@ public:
   // An id<MTLSharedEvent>.
   [[nodiscard]] void *nativeHandle() const noexcept;
   void signal(uint64_t value) const noexcept;
+  // The event's value; 0 of an empty event.
+  [[nodiscard]] uint64_t value() const noexcept;
   // Runs `callback` once at `value`, on a serial queue of the backend, never within notify(). It must not throw.
   void notify(uint64_t value, std::function<void()> callback) const;
 
@@ -188,10 +191,28 @@ struct EventStep {
   std::vector<MetalBuffer> writes{};
 };
 
-// In submission order; events by their `before`.
+// Paces one submission without host steps. Of buffers with signals, the first `ahead` commit after encoding; each later
+// buffer commits when the buffer `ahead` places earlier completes. The last buffer commits after the rest.
+class CommandPace final {
+public:
+  explicit CommandPace(uint32_t ahead);
+  // Commits the held buffers except the last, then runs `drain` on its own thread after all committed buffers finish.
+  // The last buffer then commits. Returns false if only the last buffer remains. Call on the submitting thread after
+  // submission.
+  bool giveUp(std::function<void()> drain);
+
+private:
+  struct State;
+  std::shared_ptr<State> state_;
+  friend class MetalBackend;
+};
+
+// Dispatches run in submission order; each event runs before its indexed dispatch. With `pace`, host steps run first
+// and buffers commit as paced.
 struct Command {
   std::span<const ComputeDispatch> dispatches;
   std::span<const EventStep> events;
+  const CommandPace *pace = nullptr;
 };
 
 struct CommandTiming {
@@ -262,8 +283,9 @@ static_assert(kCommandTimeoutSeconds > 0.0 && kResidencyKeepAliveSeconds > 0.0);
 // up pipelines; checkHealth, healthy, unhealthyReason, memoryStats and commandInFlight may run on any thread.
 class MetalBackend final {
 public:
-  // What the queue holds. A command takes one, one more for each signal and Hold, and one to three for each host step.
-  static constexpr uint32_t kMaximumCommandBuffers = 512;
+  // Maximum command buffers held by the queue: one per command, one per signal or Hold, and one to three per host step.
+  // A prompt split over the Neural Engine uses up to four per layer per step.
+  static constexpr uint32_t kMaximumCommandBuffers = 16384;
   // Buffers stay wired for the keep-alive after the last command; infinite: for the backend's life.
   explicit MetalBackend(std::string metallibPath,
                         double residencyKeepAliveSeconds = kResidencyKeepAliveSeconds,
@@ -338,6 +360,19 @@ public:
   // Call it before the host touches a buffer the tail uses. It drops a tail that still waits behind a host step or a
   // Hold. Throws if the tail failed or never ended.
   void settleTail();
+
+  // Runs beside in-flight commands on a separate queue. Dispatches run in order after all waits reach their values; the
+  // signal reaches `value` even if work fails. `done` runs on a Metal thread and reports whether work ran. No ticket
+  // owns an Aside; its owner must wait for the signal and `done`, including after `stop()`. Dispatches bind buffers and
+  // bytes only; no address tables or indirect grids. Throws if nothing is submitted.
+  struct Aside final {
+    std::span<const ComputeDispatch> dispatches;
+    std::span<const std::pair<SharedEvent, uint64_t>> waits;
+    SharedEvent signal;
+    uint64_t value = 0;
+    std::function<void(bool ran)> done;
+  };
+  void submitAside(const Aside &work);
 
   // Compiles the pipelines these dispatches need; throws as a submission would, but for a bound buffer without memory.
   void preparePipelines(std::span<const ComputeDispatch> dispatches);

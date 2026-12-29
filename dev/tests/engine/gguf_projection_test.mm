@@ -100,6 +100,9 @@ void section(const std::string &what) {
 
 // An Apple9 GPU computes the matrix tile outside its fp64 bounds: that family must not get quads unless these pass.
 bool matrixRuns(const Linear &linear) { return linear.calibration().matmulLanes == MatmulLanes::Quads; }
+bool int8PrefillRuns(const Linear &linear) {
+  return matrixRuns(linear) && linear.calibration().projection.prefillInt8Inputs != kNever;
+}
 
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
@@ -601,6 +604,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, ui
           ", dense and sparse inputs within fp64, lanes equal to one-lane projections, fp32 plain outputs rounding to bf16's");
 }
 
+// Keep the small M3/M4 row classes explicit: column plans cover 1-4 rows, while register plans cover 8 and 16.
 void smallProjectionRows(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t K = 2048, N = 512, columns = N + kPadding;
   const std::array<Fmt, 4> formats{IQ3XXS, IQ2S, IQ3S, Q4K};
@@ -1583,7 +1587,7 @@ std::vector<float> int8Rounded(std::vector<float> x, uint32_t inputs) {
 
 // In every format of quant_prefill_int8_inputs: the products of the rounded inputs, within the bf16 tile's error.
 void prefillInt8(MetalBackend &backend, const Linear &linear) {
-  if (linear.calibration().projection.prefillInt8Inputs == kNever) {
+  if (!int8PrefillRuns(linear)) {
     section("int8 prefill: skipped, the family does not run it");
     return;
   }
@@ -1983,7 +1987,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
 // The int8 rule's edges (zeros, one value, outliers, rint ties, rows below 2^-100) and the blocks' (d subnormal or 0,
 // codes all -128 or 127), each class of rows by prefillInt8's bounds.
 void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
-  if (linear.calibration().projection.prefillInt8Inputs == kNever) {
+  if (!int8PrefillRuns(linear)) {
     section("int8 prefill edges: skipped, the family does not run it");
     return;
   }
@@ -2184,6 +2188,107 @@ void leadingInputs(MetalBackend &backend, const Linear &linear) {
   }
   section("leading inputs: " + formatCount() + " formats' residual prefill over a view of 512 of 1024 "
           "inputs equal to them repacked");
+}
+
+// Views of any whole block of a projection's inputs (Projection::inputs), as the draft's context projection runs a target
+// layer at a time (DFlashDraft::addContextLayer): the plain and the residual prefill of each, on the bf16 tile and on
+// the int8 one where it takes the format, equal bit for bit those inputs repacked on their own; and the views of
+// inputs that lie side by side, added up in one buffer that is each residual pass's input and output, equal bit for
+// bit the same passes from buffer to buffer, write no row past the plan's storage (the int8 tile none past the
+// chunk's), and come as near the whole projection as the sum's roundings allow.
+void inputViews(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t N = 384, K = 1024, kCount = 512;
+  uint32_t cases = 0;
+  for (int fi = 0; fi < FMT_COUNT; ++fi) {
+    if (!testedFormat(fi)) continue;
+    const Fmt f = Fmt(fi);
+    const Tensor whole = tensor(backend, f, N, K);
+    const Projection wide(N, K, BlockWeights{{whole.segment}});
+    const auto compact = [&](uint32_t first) {
+      std::vector<uint8_t> part;
+      for (uint32_t row = 0; row < N; ++row) {
+        const auto begin = whole.native.begin() + uint64_t{row} * rowBytes(f, K) + rowBytes(f, first);
+        part.insert(part.end(), begin, begin + rowBytes(f, kCount));
+      }
+      const Packed planes = repack(f, part, N, kCount, nullptr);
+      return Projection(N, kCount,
+                        BlockWeights{{QuantizedSegment::planes(f, N, kCount, upload(backend, planes.w0),
+                                                               kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1)
+                                                                                             : MetalBuffer{},
+                                                               upload(backend, planes.meta))}});
+    };
+    std::vector<LinearTile> tiles{LinearTile::GgufPrefill};
+    if (int8PrefillRuns(linear) && quant_prefill_int8_inputs(uint32_t(fi)))
+      tiles.push_back(LinearTile::GgufPrefillInt8);
+    for (const LinearTile tile : tiles)
+      for (const uint32_t rows : {8u, 40u, 168u}) {
+        const std::string of = std::string(fmtName(fi)) + (tile == LinearTile::GgufPrefill ? "" : " int8") + " inputs ";
+        const auto planOf = [&](uint32_t inputs, LinearEpilogue epilogue) {
+          return Linear::plan({{N, inputs}, rows, epilogue}, {.tile = tile}, FloatOutput::BFloat16);
+        };
+        for (const uint32_t first : {0u, 256u, 512u})
+          for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+            const LinearPlan plan = planOf(kCount, epilogue);
+            const uint32_t storage = plan.storageRows();
+            const std::vector<uint16_t> x =
+                storageRows(activations(Inputs::Dense, storage, kCount), kCount, rows, storage);
+            const std::vector<uint16_t> aux = epilogue == LinearEpilogue::Residual
+                                                  ? storageRows(residuals(storage, N), N, storage, storage)
+                                                  : std::vector<uint16_t>{};
+            const std::string label = of + std::to_string(first) + " on, " + std::to_string(rows) + " rows" +
+                                      (epilogue == LinearEpilogue::None ? "" : ", residual");
+            const Outcome expected = run(backend, linear, plan, compact(first), nullptr, x, aux, kPoisonNaN, N, label);
+            const Outcome got = run(backend, linear, plan, wide.inputs(backend, first, kCount), nullptr, x, aux,
+                                    kPoisonNaN, N, label);
+            if (got.output != expected.output) fail(label + ": differs from those inputs repacked");
+            ++cases;
+          }
+        // The two halves' sum, in place and not, against the whole.
+        const LinearPlan begins = planOf(kCount, LinearEpilogue::None), adds = planOf(kCount, LinearEpilogue::Residual),
+                         atOnce = planOf(K, LinearEpilogue::None);
+        const uint32_t storage = begins.storageRows();
+        const std::vector<float> x = activations(Inputs::Dense, storage, K);
+        std::array<std::vector<float>, 2> halves;
+        for (uint32_t row = 0; row < storage; ++row)
+          for (uint32_t half = 0; half < 2; ++half)
+            halves[half].insert(halves[half].end(), x.begin() + uint64_t{row} * K + half * kCount,
+                                x.begin() + uint64_t{row} * K + (half + 1) * kCount);
+        const auto part = [&](uint32_t half) { return storageRows(halves[half], kCount, rows, storage); };
+        const Outcome first = run(backend, linear, begins, wide.inputs(backend, 0, kCount), nullptr, part(0), {},
+                                  kPoisonNaN, N, of + "summed");
+        const Outcome apart = run(backend, linear, adds, wide.inputs(backend, kCount, kCount), nullptr, part(1),
+                                  first.output, kPoisonNaN, N, of + "summed");
+        const Outcome direct = run(backend, linear, atOnce, wide, nullptr, storageRows(x, K, rows, atOnce.storageRows()),
+                                   {}, kPoisonNaN, N, of + "whole");
+        const Guarded a = bfloats(backend, part(0)), b = bfloats(backend, part(1));
+        const Guarded sum(backend, uint64_t{storage} * N * 2, 0xFF);
+        const Scratch scratch(backend, scratchSize(linear, adds, wide));
+        CommandGraph graph;
+        static_cast<void>(linear.add(graph, {.input = a.view, .output = sum.view, .scratch = scratch.bindings()},
+                                     wide.inputs(backend, 0, kCount), begins));
+        static_cast<void>(linear.add(graph, {.input = b.view, .output = sum.view, .residual = sum.view,
+                                             .scratch = scratch.bindings()},
+                                     wide.inputs(backend, kCount, kCount), adds));
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        const std::vector<uint16_t> inPlace = sum.halves();
+        const std::string label = of + "summed, " + std::to_string(rows) + " rows";
+        if (!sum.intact() || !scratch.intact()) fail(label + ": a write past a buffer");
+        if (inPlace != apart.output) fail(label + ": in place differs from buffer to buffer");
+        if (tile == LinearTile::GgufPrefillInt8 &&
+            std::any_of(inPlace.begin() + uint64_t{rows} * N, inPlace.end(), [](uint16_t v) { return v != 0xFFFF; }))
+          fail(label + ": writes a row past the chunk's");
+        double off = 0, size = 0;
+        for (uint64_t i = 0; i < uint64_t{rows} * N; ++i) {
+          const double want = bf16ToFloat(direct.output[i]), d = bf16ToFloat(inPlace[i]) - want;
+          off += d * d, size += want * want;
+        }
+        if (!(size > 0) || !(off <= size * 0.01 * 0.01))
+          fail(label + ": " + std::to_string(std::sqrt(off / size)) + " of the whole projection's size from it");
+        ++cases;
+      }
+  }
+  section("input views: " + std::to_string(cases) + " cases in " + formatCount() + " formats, repacked, in place and "
+          "against the whole projection");
 }
 
 // ---------------------------------------------------------------- row views
@@ -2754,6 +2859,7 @@ int main(int argc, char **argv) {
         prefillInt8Edges(backend, linear);
       }
       if (wants("leading")) leadingInputs(backend, linear);
+      if (wants("inputs")) inputViews(backend, linear);
       if (wants("row-views")) rowViews(backend, linear);
       if (wants("split-visibility")) {
         // The 27B out_proj then down, and gdn_in then gate/up: K 6144, 17408 and 5120.

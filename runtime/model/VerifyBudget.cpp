@@ -206,4 +206,12 @@ std::vector<float> VerifyBudget::laneChances(std::span<const float> tree, std::s
   return chances;
 }
 
+void VerifyBudget::averageChances(std::vector<float> &average, std::span<const float> tree, uint32_t trees) {
+  if (!trees) throw std::invalid_argument("a verify budget's average counts its trees from 1");
+  const float weight = std::max(kNewestTree, 1.0F / static_cast<float>(trees));
+  average.resize(std::max(average.size(), tree.size()));
+  for (size_t row = 0; row < average.size(); ++row)
+    average[row] += weight * ((row < tree.size() ? tree[row] : 0.0F) - average[row]);
+}
+
 } // namespace splash::model
