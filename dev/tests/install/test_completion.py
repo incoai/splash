@@ -320,7 +320,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 ["splash", ""],
-                "serve list remove claude codex opencode hermes pi".split(),
+                "serve list remove tokenize claude codex opencode hermes pi".split(),
             ),
             (["splash", "co"], ["codex"]),
             (
@@ -688,7 +688,9 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 "splash ",
-                sorted("serve list remove claude codex opencode hermes pi".split()),
+                sorted(
+                    "serve list remove tokenize claude codex opencode hermes pi".split()
+                ),
             ),
             ("splash co", ["codex"]),
             ("splash serve --model ", models),
